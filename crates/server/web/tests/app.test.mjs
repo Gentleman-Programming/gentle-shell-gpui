@@ -1692,6 +1692,8 @@ test('phone views: every workspace row opens its canonical conversation and Back
   assert.equal(sources.length, 1, 'detail stays lightweight even as the feed updates');
   const open = linkByHref(root, '#/s/m/b');
   assert.equal(open.getAttribute('aria-label'), 'Open Track orders');
+  assert.equal(open.textContent.endsWith('Open'), false, 'the chevron has no visible Open label');
+  assert.equal(byTag(open, 'USE').at(-1).getAttribute('href'), '#i-chev');
   await open.fire('click', { button: 0, ctrlKey: true, preventDefault: () => assert.fail('opening a new tab stays native') });
   assert.equal(location.hash, workspace);
   await follow(open);
@@ -2049,6 +2051,236 @@ async function chooseWorkspaceAgent(root) {
   await workspaceItem(root, 'Agent').click();
 }
 
+const workspaceCreationDialog = (appEl) => all(appEl).find((node) => node.getAttribute?.('role') === 'dialog');
+const workspaceCreationError = (dialog) => byTag(dialog, 'P').find((p) => p.getAttribute('role') === 'alert')?.textContent;
+
+test('Spaces creates by name once and opens the confirmed workspace before the catalog catches up', async (t) => {
+  const writes = [];
+  const existing = { name: 'Existing Space', root: '/fixture/existing', color: 'teal' };
+  const selected = { name: 'Actual / workspace', root: '/fixture/focused cwd' };
+  let finish;
+  const pending = new Promise((resolve) => { finish = resolve; });
+  const { root, appEl, sources, go } = await phoneViews(t, 'en-x-create-name', (path, options) => {
+    if (path === 'api/workspaces') return answer({ workspaces: [existing] });
+    assert.equal(path, 'api/workspaces/create');
+    writes.push([path, options.method, JSON.parse(options.body)]);
+    return pending;
+  });
+  sources[0].fire('machines', [studio([], { sessionsKnown: true })]);
+  assert.equal(buttonNamed(root, 'New workspace'), undefined);
+  go('#/spaces');
+  await nextTurn();
+  const space = buttonNamed(root, 'New workspace');
+  assert.ok(space, 'Spaces offers New workspace');
+  assert.equal(space.disabled, false);
+  assert.equal(space.getAttribute('aria-haspopup'), 'dialog');
+  space.focus();
+  await space.click();
+  const dialog = workspaceCreationDialog(appEl);
+  assert.equal(dialog.getAttribute('aria-label'), 'New workspace');
+  const [field] = byTag(dialog, 'INPUT');
+  assert.equal(field.getAttribute('aria-label'), 'Workspace name');
+  assert.equal(document.activeElement, field);
+  const [form] = byTag(dialog, 'FORM');
+  const create = buttonNamed(dialog, 'Create workspace');
+  for (const value of ['  ', '  eXISTING SPACE  ']) {
+    field.value = value;
+    await field.fire('input');
+    assert.equal(create.disabled, true);
+    await form.fire('submit');
+    assert.deepEqual(writes, []);
+    assert.equal(location.hash, '#/spaces');
+  }
+  assert.equal(workspaceCreationError(dialog), 'That workspace name is already in use.');
+  field.value = '  Requested name  ';
+  await field.fire('input');
+  assert.equal(create.disabled, false);
+  const submitting = form.fire('submit');
+  assert.deepEqual(writes, [['api/workspaces/create', 'POST', { name: 'Requested name' }]]);
+  await form.fire('submit');
+  assert.equal(writes.length, 1);
+  assert.equal(location.hash, '#/spaces');
+  finish(answer(selected));
+  await submitting;
+  await nextTurn();
+  assert.equal(workspaceCreationDialog(appEl), undefined);
+  assert.deepEqual(routeParts(location.hash), ['spaces', 'saved', selected.name, `@${selected.root}`]);
+  assert.equal(textOf(byTag(root, 'H1')[0]), selected.name);
+  assert.match(root.textContent, /No agents yet/);
+  assert.equal(buttonNamed(root, 'Add agent').disabled, false);
+  await buttonNamed(root, 'Add agent').click();
+  assert.equal(buttonNamed(workspaceMenu(root), 'New workspace'), undefined);
+  assert.equal(sources.length, 1, 'creation does not subscribe to or start a session');
+  assert.equal(writes.length, 1);
+});
+
+test('Espacios browses only host folders and opens the actual existing alias without starting an agent', async (t) => {
+  const writes = [];
+  const browses = [];
+  const selected = { name: 'Primer alias', root: '/canonical/project' };
+  let unavailable = true;
+  const { root, appEl, sources, go } = await phoneViews(t, 'es-ES-x-create-folder', (path, options) => {
+    if (path === 'api/workspaces') return answer({ workspaces: [{ ...selected, color: 'info' }] });
+    if (path.startsWith('api/browse?')) {
+      const query = new URLSearchParams(path.split('?')[1]);
+      browses.push([...query]);
+      if (['', '/host'].includes(query.get('path'))) return answer({ path: '/host', entries: [{ name: 'project', dir: true }, { name: 'file.md', dir: false }] });
+      if (unavailable) return answer({ error: 'private detail' }, 404);
+      return answer({ path: '/host/project', entries: [] });
+    }
+    assert.equal(path, 'api/workspaces/create');
+    writes.push([path, options.method, JSON.parse(options.body)]);
+    return answer(selected);
+  });
+  const machines = [studio([], { sessionsKnown: true }), studio([], { id: 'remote', name: 'Remote', host: false })];
+  sources[0].fire('machines', machines);
+  go('#/spaces');
+  await nextTurn();
+  await buttonNamed(root, 'Remote').click();
+  const opener = buttonNamed(root, 'Nuevo espacio');
+  assert.ok(opener, 'Espacios ofrece Nuevo espacio');
+  opener.focus();
+  await opener.click();
+  const dialog = workspaceCreationDialog(appEl);
+  const browse = buttonNamed(dialog, 'Explorar carpetas del equipo anfitrión');
+  await browse.click();
+  assert.match(dialog.textContent, /\/host/);
+  assert.equal(buttonNamed(dialog, 'file.md'), undefined);
+  assert.equal(browses.length, 1);
+  assert.deepEqual(writes, []);
+  await buttonNamed(dialog, 'project').click();
+  assert.match(dialog.textContent, /No se pudo leer la carpeta\./);
+  assert.doesNotMatch(dialog.textContent, /private detail/);
+  const choose = () => buttonNamed(dialog, 'Usar esta carpeta');
+  assert.equal(choose().disabled, true);
+  await choose().click();
+  assert.deepEqual(writes, []);
+  unavailable = false;
+  await buttonNamed(dialog, 'Reintentar').click();
+  assert.equal(choose().disabled, false);
+  await buttonNamed(dialog, 'Subir').click();
+  await buttonNamed(dialog, 'project').click();
+  sources[0].fire('error');
+  assert.equal(choose().disabled, true);
+  sources[0].fire('machines', machines);
+  assert.equal(choose().disabled, true, 'reconnection alone does not revalidate a folder');
+  await choose().click();
+  assert.deepEqual(writes, []);
+  await buttonNamed(dialog, 'Reintentar').click();
+  await choose().click();
+  assert.deepEqual(browses, ['', '/host/project', '/host/project', '/host', '/host/project', '/host/project']
+    .map((path) => [['machine', 'm'], ['path', path]]));
+  assert.deepEqual(writes, [['api/workspaces/create', 'POST', { root: '/host/project' }]]);
+  assert.deepEqual(routeParts(location.hash), ['spaces', 'saved', selected.name, `@${selected.root}`]);
+  assert.equal(textOf(byTag(root, 'H1')[0]), selected.name);
+  assert.equal(sources.length, 1);
+});
+
+test('Spaces refuses offline and stale actions and distinguishes rejected from uncertain creation', async (t) => {
+  const calls = [];
+  const outcomes = [
+    answer({ error: 'private detail' }, 400), answer({ error: 'private detail' }, 409),
+    answer({ error: 'private detail' }, 503), answer({ error: 'private detail' }, 504),
+  ];
+  const { root, appEl, sources, go } = await phoneViews(t, 'en-x-create-failures', (path, options) => {
+    if (path === 'api/workspaces') return answer({ workspaces: [] });
+    calls.push([path, options.method, JSON.parse(options.body)]);
+    return outcomes.shift() ?? assert.fail('the uncertain create is not retried');
+  });
+  const [feed] = sources;
+  const online = studio([], { sessionsKnown: true });
+  const opener = () => buttonNamed(root, 'New workspace');
+  go('#/spaces');
+  await nextTurn();
+  assert.ok(opener(), 'Spaces offers its action even while disconnected');
+  assert.equal(opener().disabled, true);
+  feed.fire('machines', [studio([], { id: 'other', host: false })]);
+  assert.equal(opener().disabled, true, 'no fallback to a connected remote machine');
+  feed.fire('machines', [online]);
+  opener().focus();
+  await opener().click();
+  const first = workspaceCreationDialog(appEl);
+  assert.equal(first.getAttribute('aria-modal'), 'true');
+  await document.fire('keydown', { key: 'Escape' });
+  assert.equal(workspaceCreationDialog(appEl), undefined);
+  assert.equal(document.activeElement, opener());
+  await opener().click();
+  const dialog = workspaceCreationDialog(appEl);
+  const [field] = byTag(dialog, 'INPUT');
+  const [form] = byTag(dialog, 'FORM');
+  field.value = 'Keep my draft';
+  await field.fire('input');
+  feed.fire('error');
+  assert.equal(opener().disabled, true);
+  assert.equal(buttonNamed(dialog, 'Create workspace').disabled, true);
+  await form.fire('submit');
+  assert.deepEqual(calls, []);
+  assert.equal(location.hash, '#/spaces');
+  feed.fire('open');
+  assert.equal(buttonNamed(dialog, 'Create workspace').disabled, true, 'reconnecting isn’t a fresh host listing');
+  feed.fire('machines', [online]);
+  for (const message of [
+    'Desktop couldn’t use that workspace name or folder.',
+    'That name is already in use, or the focused folder isn’t available on the host. Try a different name or browse host folders.',
+    'Workspace creation is unavailable. Check that a compatible Desktop app is running on the host.',
+    'Workspace creation couldn’t be confirmed. Check Spaces or Desktop before trying again.',
+  ]) {
+    await form.fire('submit');
+    assert.equal(workspaceCreationError(dialog), message);
+    assert.equal(field.value, 'Keep my draft');
+    assert.equal(location.hash, '#/spaces');
+    assert.deepEqual(workspaceLinks(root), []);
+    assert.doesNotMatch(appEl.textContent, /private detail/);
+  }
+  await form.fire('submit');
+  assert.deepEqual(calls, Array.from({ length: 4 }, () =>
+    ['api/workspaces/create', 'POST', { name: 'Keep my draft' }]));
+  assert.equal(buttonNamed(dialog, 'Create workspace').disabled, true);
+  await document.fire('keydown', { key: 'Escape' });
+  assert.equal(opener().disabled, true);
+  assert.match(root.textContent, /Workspace creation couldn’t be confirmed/);
+  go('#/');
+  go('#/spaces');
+  await nextTurn();
+  assert.equal(opener().disabled, true);
+  assert.match(root.textContent, /Workspace creation couldn’t be confirmed/);
+  assert.equal(sources.length, 1);
+});
+
+test('Spaces does not navigate or retry on a malformed acknowledgement or lost create reply', async (t) => {
+  for (const [kind, reply] of [
+    ['malformed', () => answer({ ok: true, name: 'No root' })],
+    ['lost', () => { throw new Error('private detail'); }],
+  ]) {
+    await t.test(kind, async (t) => {
+      const writes = [];
+      const { root, appEl, sources, go } = await phoneViews(t, `en-x-create-${kind}`, (path, options) => {
+        if (path === 'api/workspaces') return answer({ workspaces: [] });
+        writes.push([path, options.method, JSON.parse(options.body)]);
+        return reply();
+      });
+      sources[0].fire('machines', [studio([], { sessionsKnown: true })]);
+      go('#/spaces');
+      await nextTurn();
+      await buttonNamed(root, 'New workspace').click();
+      const dialog = workspaceCreationDialog(appEl);
+      const [field] = byTag(dialog, 'INPUT');
+      field.value = 'Draft';
+      await field.fire('input');
+      const [form] = byTag(dialog, 'FORM');
+      await form.fire('submit');
+      assert.equal(workspaceCreationError(dialog), 'Workspace creation couldn’t be confirmed. Check Spaces or Desktop before trying again.');
+      assert.equal(location.hash, '#/spaces');
+      assert.deepEqual(workspaceLinks(root), []);
+      assert.equal(buttonNamed(dialog, 'Create workspace').disabled, true);
+      await form.fire('submit');
+      assert.deepEqual(writes, [['api/workspaces/create', 'POST', { name: 'Draft' }]]);
+      assert.doesNotMatch(appEl.textContent, /private detail/);
+      assert.equal(sources.length, 1);
+    });
+  }
+});
+
 test('an empty saved workspace adds a provisional agent in its exact root and focuses its row', async (t) => {
   const writes = [];
   const saved = [{ name: 'JefCom', root: '/JefCom / ci', color: 'teal' }];
@@ -2185,9 +2417,12 @@ test('one Add agent row below the list opens the same anchored picker in empty a
     assert.equal(menu.style.top, '110px');
     const [agent, terminal] = byTag(menu, 'BUTTON');
     assert.equal(textOf(agent), 'Agente');
-    assert.equal(byTag(agent, 'USE')[0]?.getAttribute('href'), '#i-agents');
+    assert.equal(byTag(agent, 'USE')[0]?.getAttribute('href'), '#i-bot');
     assert.match(textOf(terminal), /^Terminal/);
-    assert.equal(byTag(terminal, 'USE')[0]?.getAttribute('href'), '#i-jobs');
+    assert.equal(byTag(terminal, 'USE')[0]?.getAttribute('href'), '#i-square-terminal');
+    const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+    assert.match(html, /<symbol id="i-bot"[^>]*><path d="M12 8V4H8"\/>/);
+    assert.match(html, /<symbol id="i-square-terminal"[^>]*><path d="m7 11 2-2-2-2"\/>/);
     assert.equal(byTag(terminal, 'SMALL')[0].textContent, 'El terminal remoto no está disponible.');
     assert.equal(terminal.getAttribute('aria-disabled'), 'true');
     assert.equal(document.activeElement, agent);
@@ -2278,12 +2513,15 @@ test('each workspace row has actions; renaming an agent is local to its machine 
   assert.equal(byTag(firstMenu, 'USE')[0].getAttribute('href'), '#i-more');
   await firstMenu.click();
   const actions = () => byTag(workspaceMenu(root), 'BUTTON').map(textOf);
-  assert.deepEqual(actions(), ['Rename agent on this phone', 'Stop agent…']);
+  assert.deepEqual(actions(), ['Rename agent', 'Stop agent…']);
   await workspaceMenu(root).fire('keydown', { key: 'Escape' });
   assert.equal(document.activeElement, firstMenu);
   await secondMenu.click();
-  assert.deepEqual(actions(), ['Rename agent on this phone', 'Stop agent…']);
-  await workspaceItem(root, 'Rename agent on this phone').click();
+  assert.deepEqual(actions(), ['Rename agent', 'Stop agent…']);
+  await workspaceItem(root, 'Rename agent').click();
+  const dialog = workspaceCreationDialog(appEl);
+  assert.equal(dialog.getAttribute('aria-label'), 'Rename agent');
+  assert.match(dialog.textContent, /This name changes only on this phone\./);
   const field = byTag(appEl, 'INPUT')[0];
   assert.equal(field.value, 'Original B');
   field.value = '  My phone label  ';
@@ -2303,7 +2541,7 @@ test('each workspace row has actions; renaming an agent is local to its machine 
   go(hostDetail);
   await nextTurn();
   await agentActions(root, 'My phone label').click();
-  await workspaceItem(root, 'Rename agent on this phone').click();
+  await workspaceItem(root, 'Rename agent').click();
   byTag(appEl, 'INPUT')[0].value = ' ';
   await byTag(appEl, 'FORM')[0].fire('submit', { preventDefault() {} });
   assert.deepEqual(agentNames(root), ['Original A', 'Original B']);
@@ -2347,7 +2585,7 @@ test('stopping a workspace agent writes once, only for the still-current target 
 
   const alias = 'My billing agent';
   await agentActions(root, 'New agent').click();
-  await workspaceItem(root, 'Rename agent on this phone').click();
+  await workspaceItem(root, 'Rename agent').click();
   byTag(appEl, 'INPUT')[0].value = alias;
   await byTag(appEl, 'FORM')[0].fire('submit', { preventDefault() {} });
   assert.equal(agentNames(root)[1], alias);

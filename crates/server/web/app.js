@@ -1,7 +1,7 @@
 // Gentle Shell on the phone: the host's sessions across every machine, by
 // state; a session's conversation; and new sessions. It speaks the host
 // server's HTTP API: Server-Sent Events in (api/events, api/session) and JSON
-// POSTs out (api/command, api/answer, api/open, api/workspaces/rename, api/bot-create), plus api/browse.
+// POSTs out (api/command, api/answer, api/open, api/workspaces/create, api/workspaces/rename, api/bot-create), plus api/browse.
 // Agent text is untrusted: it only ever reaches the page as text nodes.
 
 import { h, append, icon, s } from './dom.js';
@@ -217,6 +217,8 @@ function forgetStaleLatest(before, after) {
 }
 
 let events = null; // the host's machines stream, opened by boot()
+// A reopened stream is not a fresh host listing yet. Never write from its cached machine list.
+let workspaceCreationHost = null;
 function openEvents() {
   return stream(
     'api/events',
@@ -228,6 +230,7 @@ function openEvents() {
           for (const session of machine?.sessions || []) pendingWorkspaceAgents.delete(workspaceAgentKey(machine.id, session.id));
         }
         state.machines = list;
+        workspaceCreationHost = list.find((m) => m?.host === true && m.status === 'connected') || null;
         state.linked = true;
         state.tried = true;
         refreshWorkspaceReturnAgent();
@@ -237,6 +240,7 @@ function openEvents() {
     },
     (up) => {
       const changed = state.linked !== up;
+      if (!up) workspaceCreationHost = null;
       state.linked = up;
       state.tried = true;
       showBanner();
@@ -599,12 +603,41 @@ export function stateTag(group) {
   return h('span', { class: `st ${group}` }, h('span', { 'aria-hidden': 'true', class: 'mk' }, stateMark(group)), ui(TAGS[group]));
 }
 
+// An uncertain write is not safe to repeat. Keep that outcome even across navigation.
+let workspaceCreation = null;
+let acknowledgedWorkspace = null;
+
 export function inbox(spaces = false) {
   const sections = sessionMenu(spaces);
   const sub = h('p', { class: 'session-summary', role: 'status' });
   const catalogNote = spaces && h('p', { class: 'session-summary', role: 'status', hidden: true });
   let catalog = null;
   let left = false;
+  let creation;
+  const createNote = spaces && h('p', { class: 'session-summary', id: 'spaces-create-status', role: 'status' });
+  const create = spaces && h('button', { class: 'btn sec small', type: 'button', 'aria-haspopup': 'dialog',
+    'aria-describedby': 'spaces-create-status', onclick: () => {
+      if (!workspaceCreationHost || workspaceCreation || creation?.body.isConnected) return;
+      const from = location.hash;
+      creation = workspaceCreationSheet(() => catalog?.workspaces || [], (result) => {
+        if (result && !left && location.hash === from) {
+          history.pushState(null, '', workspaceHref('saved', result.name, result.root));
+          route();
+        } else if (!left) {
+          syncCreation();
+        } else {
+          view?.workspaceCreationChanged?.();
+        }
+      });
+    },
+  }, icon('plus'), ui('workspace_create'));
+  function syncCreation() {
+    create.disabled = !workspaceCreationHost || Boolean(workspaceCreation);
+    const message = workspaceCreation || (!workspaceCreationHost ? 'workspace_create_offline' : null);
+    const text = message ? ui(message) : '';
+    if (createNote.textContent !== text) createNote.textContent = text;
+    creation?.refresh();
+  }
   const searchLabel = ui(spaces ? 'search_spaces' : 'search_inbox');
   const search = h('input', { type: 'search', 'aria-label': searchLabel, placeholder: searchLabel, autocomplete: 'off' });
   const filters = h('div', { class: 'flt', role: 'group', 'aria-label': ui('filter_label'), hidden: true });
@@ -616,7 +649,8 @@ export function inbox(spaces = false) {
     h('div', { class: 'scroll session-scroll' },
       h('div', { class: 'session-hero' },
         h('p', { class: 'eyebrow' }, ui(spaces ? 'spaces_kicker' : 'inbox_kicker')),
-        h('h1', { tabindex: '-1' }, ui(spaces ? 'nav_spaces' : 'nav_inbox')), sub, catalogNote),
+        h('h1', { tabindex: '-1' }, ui(spaces ? 'nav_spaces' : 'nav_inbox')), sub, catalogNote,
+        spaces && h('div', { class: 'spaces-create' }, create, createNote)),
       h('label', { class: 'session-search' }, magnifier(), search), filters, list),
     sections.nav));
 
@@ -646,6 +680,7 @@ export function inbox(spaces = false) {
     const stale = isStale();
     all.sort((a, b) => sinceOf(b.session) - sinceOf(a.session));
     if (spaces) {
+      syncCreation();
       const query = search.value?.trim().toLowerCase() || '';
       const showCatalog = !selected || selected.host === true;
       const saved = showCatalog ? catalog?.workspaces || [] : [];
@@ -717,7 +752,169 @@ export function inbox(spaces = false) {
     draw();
   });
   const stopTick = every(30000, draw);
-  return { machines: draw, leave() { left = true; stopTick(); } };
+  return { machines: draw, workspaceCreationChanged: spaces ? syncCreation : undefined,
+    leave() { left = true; creation?.close(); stopTick(); } };
+}
+
+function workspaceCreationSheet(saved, changed) {
+  const inputLabel = ui('workspace_create_name');
+  const input = h('input', { type: 'text', autocomplete: 'off', 'aria-label': inputLabel,
+    'aria-describedby': 'workspace-create-context', oninput: () => { failure.textContent = ''; refresh(); } });
+  const submit = h('button', { class: 'btn primary', type: 'submit' }, ui('workspace_create_submit'));
+  const browseButton = h('button', { class: 'btn sec', type: 'button', onclick: () => browse('') }, icon('folder'), ui('workspace_create_browse'));
+  const form = h('form', { class: 'gform', onsubmit: (event) => {
+    event.preventDefault();
+    const problem = nameProblem();
+    if (problem) return showFailure(problem);
+    return create({ name: input.value.trim() });
+  } }, h('label', { class: 'field' }, h('span', { class: 'flabel' }, inputLabel), input),
+    h('p', { class: 'session-summary', id: 'workspace-create-context' }, ui('workspace_create_context')), submit, browseButton);
+
+  const heading = h('h3', { class: 'eyebrow', tabindex: '-1' });
+  const folderPath = h('bdi', { class: 'workspace-browser-path' });
+  const folderStatus = h('p', { class: 'session-summary', role: 'status' });
+  const folders = h('ul', { class: 'opts', 'aria-label': ui('workspace_create_browse') });
+  const up = h('button', { class: 'btn sec small', type: 'button', onclick: () => {
+    const parent = parentPath(listing?.path);
+    if (parent) return browse(parent);
+  } }, icon('up'), ui('workspace_folder_up'));
+  const retry = h('button', { class: 'btn sec small', type: 'button', onclick: () => browse(target) }, ui('workspace_folder_retry'));
+  const useFolder = h('button', { class: 'btn primary', type: 'button', onclick: () => {
+    if (listing && source === workspaceCreationHost?.id) return create({ root: listing.path });
+  } }, ui('workspace_folder_use'));
+  const nameBack = h('button', { class: 'btn sec small', type: 'button', onclick: () => {
+    ++browseId;
+    source = listing = null;
+    reading = false;
+    failure.textContent = '';
+    pane.replaceChildren(form);
+    refresh();
+    input.focus();
+  } }, icon('back'), ui('workspace_folder_back'));
+  const browser = h('div', { class: 'workspace-browser' }, nameBack, heading,
+    h('p', { class: 'session-summary' }, ui('workspace_folder_context')),
+    h('div', { class: 'workspace-browser-location' }, folderPath, up),
+    folderStatus, folders, retry);
+  const pane = h('div', {}, form);
+  const failure = h('p', { class: 'err', role: 'alert' });
+  const status = h('p', { class: 'session-summary', role: 'status', hidden: true });
+  const footer = h('div', { class: 'foot', hidden: true }, failure, status, useFolder);
+  const sheet = openSheet(ui('workspace_create'), pane, { footer, closeLabel: ui('workspace_dismiss') });
+  let source = null;
+  let target = '';
+  let listing = null;
+  let browseId = 0;
+  let reading = false;
+  let readFailed = false;
+  refresh();
+  input.focus();
+
+  function nameProblem() {
+    const name = input.value.trim();
+    if (!name || /\p{Cc}/u.test(name)) return 'workspace_create_invalid_name';
+    // Match Desktop's eq_ignore_ascii_case, rather than folding Unicode names.
+    const fold = (value) => value.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+    return saved().some((row) => fold(row.name) === fold(name)) ? 'workspace_create_duplicate' : null;
+  }
+
+  function showFailure(message) {
+    const text = ui(message);
+    if (failure.textContent !== text) failure.textContent = text;
+    footer.hidden = false;
+  }
+
+  function refresh() {
+    if (!sheet.body.isConnected) return;
+    const host = workspaceCreationHost;
+    const locked = Boolean(workspaceCreation);
+    if (source && source !== host?.id) {
+      // Don't offer a folder from before a disconnect or host change.
+      ++browseId;
+      source = listing = null;
+      reading = readFailed = false;
+      folders.replaceChildren();
+    }
+    const browsing = pane.contains(browser);
+    input.disabled = nameBack.disabled = locked;
+    const problem = nameProblem();
+    submit.disabled = !host || locked || Boolean(problem);
+    browseButton.disabled = !host || locked;
+    for (const row of folders.querySelectorAll('button')) row.disabled = !host || locked;
+    up.disabled = !host || locked || !parentPath(listing?.path);
+    retry.hidden = !readFailed && Boolean(source);
+    retry.disabled = !host || locked;
+    useFolder.hidden = !browsing;
+    useFolder.disabled = !host || locked || !listing;
+    folderPath.textContent = listing?.path || target;
+    const message = reading ? ui('workspace_folder_loading') : readFailed ? ui('workspace_folder_failed')
+      : listing && !folders.children.length ? ui('workspace_folder_empty') : '';
+    if (folderStatus.textContent !== message) folderStatus.textContent = message;
+    const note = workspaceCreation === 'workspace_creating' ? workspaceCreation : !host ? 'workspace_create_offline' : null;
+    const text = note ? ui(note) : '';
+    if (status.textContent !== text) status.textContent = text;
+    status.hidden = !text;
+    footer.hidden = !browsing && !text && !failure.textContent;
+    if (problem === 'workspace_create_duplicate' && !locked && !browsing) showFailure(problem);
+  }
+
+  async function browse(path) {
+    const host = workspaceCreationHost;
+    if (!host || workspaceCreation || !sheet.body.isConnected) return;
+    const id = ++browseId;
+    source = host.id;
+    target = path;
+    listing = null;
+    reading = true;
+    readFailed = false;
+    failure.textContent = '';
+    if (!pane.contains(browser)) pane.replaceChildren(browser);
+    heading.textContent = ui('workspace_folder_host', { machine: host.name });
+    heading.focus();
+    folders.replaceChildren();
+    refresh();
+    try {
+      const data = await request(`api/browse?machine=${encodeURIComponent(host.id)}&path=${encodeURIComponent(path)}`);
+      if (id !== browseId || !sheet.body.isConnected) return;
+      if (typeof data?.path !== 'string' || !data.path.trim() || !Array.isArray(data.entries)) throw new Error();
+      listing = data;
+      const dirs = data.entries.filter((entry) => entry?.dir === true && typeof entry.name === 'string' && entry.name)
+        .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+      append(folders, dirs.map(({ name }) => h('li', {}, h('button', { class: 'opt compact', type: 'button',
+        onclick: () => browse(joinPath(data.path, name)),
+      }, h('span', { class: 'oi' }, icon('folder')), h('span', { class: 'ol' }, h('b', {}, name)), icon('chev', 'go')))));
+    } catch {
+      if (id !== browseId || !sheet.body.isConnected) return;
+      readFailed = true;
+    }
+    reading = false;
+    refresh();
+  }
+
+  async function create(body) {
+    if (!sheet.body.isConnected || !workspaceCreationHost || workspaceCreation) return;
+    workspaceCreation = 'workspace_creating';
+    failure.textContent = '';
+    changed();
+    let result;
+    try {
+      const data = await request('api/workspaces/create', body);
+      if (typeof data?.name !== 'string' || !data.name.trim() || typeof data.root !== 'string' || !data.root.trim()) throw new Error();
+      result = acknowledgedWorkspace = { name: data.name, root: data.root };
+    } catch (error) {
+      const message = [400, 422].includes(error.status) ? 'workspace_create_invalid'
+        : error.status === 409 ? 'workspace_create_conflict'
+          : [401, 403, 404, 405, 501, 503].includes(error.status) ? 'workspace_create_unavailable' : 'workspace_create_unknown';
+      workspaceCreation = message === 'workspace_create_unknown' ? message : null;
+      showFailure(message);
+      changed();
+      return;
+    }
+    workspaceCreation = null;
+    sheet.close();
+    changed(result);
+  }
+
+  return { ...sheet, refresh };
 }
 
 const SPACE_COLORS = new Set(['accent', 'info', 'teal', 'success', 'champagne', 'warning', 'danger', 'purple']);
@@ -851,9 +1048,11 @@ function workspaceDetail(kind, id, root, requested) {
   screen.replaceChildren(detail);
 
   const savedRow = () => saved && catalog?.workspaces.find((row) => row.root === root && row.name === id);
+  // A live Desktop acknowledgement can arrive before the saved catalog exposes the row.
+  const confirmedRow = () => saved && acknowledgedWorkspace?.name === id && acknowledgedWorkspace.root === root ? acknowledgedWorkspace : null;
   const online = (m) => !isStale() && m?.status === 'connected';
   const canRename = () => online(findMachine()) && savedRow() && !renaming && !renameUnknown;
-  const canAdd = (m) => root && online(m) && (saved ? savedRow()
+  const canAdd = (m) => root && online(m) && (saved ? savedRow() || confirmedRow()
     : seenFolder || (m.host === true && catalog?.workspaces.filter((row) => row.root === root).length > 1));
   const label = (machine, session) => workspaceAgentLabel(machine, session.id) || sessionTitle(session);
 
@@ -882,7 +1081,8 @@ function workspaceDetail(kind, id, root, requested) {
     const stale = isStale();
     const machine = findMachine();
     const row = savedRow();
-    const available = Boolean(machine && (!saved || row));
+    const confirmed = row || confirmedRow();
+    const available = Boolean(machine && (!saved || confirmed));
     const known = sessionsKnown(machine, stale);
     const reported = available ? machine.sessions || [] : [];
 
@@ -925,8 +1125,9 @@ function workspaceDetail(kind, id, root, requested) {
     const notice = saved || machine?.host === true ? catalog?.notice : null;
     note.hidden = !notice || !available;
     if (notice && note.textContent !== ui(notice)) note.textContent = ui(notice);
-    const loading = (saved && !catalog) || (!state.machines && !stale);
-    const message = loading ? (saved && !catalog ? 'loading_spaces' : 'loading_sessions')
+    const loadingCatalog = saved && !confirmed && !catalog;
+    const loading = loadingCatalog || (!state.machines && !stale);
+    const message = loading ? (loadingCatalog ? 'loading_spaces' : 'loading_sessions')
       : !available ? 'workspace_unavailable'
         : !known ? (agents.size ? 'workspace_agents_partial' : 'workspace_agents_unavailable')
           : !agents.size ? 'workspace_empty' : null;
@@ -996,7 +1197,7 @@ function workspaceDetail(kind, id, root, requested) {
         h('span', { class: 'agent-status', id: descriptionId },
           pending ? h('small', {}, ui('workspace_agent_pending')) : stateTag(group),
           stopping && h('small', { role: 'status' }, ui('workspace_stop_requested')))),
-      h('span', { class: 'agent-open' }, ui('workspace_open'), icon('chev', 'm'))),
+      icon('chev', 'm agent-open')),
       menuButton('workspace_agent_actions', 'more', (opener) => showAgentMenu(opener, target), 'iconbtn', false, { name, key: session.id }));
   }
 
@@ -1094,8 +1295,8 @@ function workspaceDetail(kind, id, root, requested) {
 
   function showPicker(opener) {
     showMenu(opener, () => !opening && canAdd(findMachine()), [
-      { text: ui('workspace_picker_agent'), glyph: 'agents', action: addAgent },
-      { text: ui('workspace_picker_terminal'), glyph: 'jobs', note: ui('workspace_terminal_unavailable') },
+      { text: ui('workspace_picker_agent'), glyph: 'bot', action: addAgent },
+      { text: ui('workspace_picker_terminal'), glyph: 'square-terminal', note: ui('workspace_terminal_unavailable') },
     ]);
   }
 
@@ -1138,6 +1339,7 @@ function workspaceDetail(kind, id, root, requested) {
     const save = h('button', { class: 'btn primary', type: 'submit' }, ui('workspace_save'));
     const failure = h('p', { class: 'err', role: 'alert' });
     const sheet = openSheet(ui('workspace_rename_agent'), h('form', { class: 'gform', onsubmit: submit },
+      h('p', { class: 'session-summary' }, ui('workspace_agent_label_scope')),
       h('label', { class: 'field' }, h('span', { class: 'flabel' }, inputLabel), input), failure, save),
       { closeLabel: ui('workspace_dismiss') });
     input.focus();
@@ -1248,6 +1450,7 @@ function workspaceDetail(kind, id, root, requested) {
   if (saved || !machine || machine.host === true) readWorkspaces().then((result) => {
     if (left) return;
     catalog = result;
+    if (confirmedRow() && savedRow()) acknowledgedWorkspace = null;
     draw();
   });
   return {
