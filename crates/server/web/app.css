@@ -243,6 +243,9 @@ button.shead:hover .eyebrow { color: var(--fg) }
 [aria-checked=true] > .radio { border-color: var(--petal) }
 [aria-checked=true] > .radio::after { content: ""; width: 10px; height: 10px; border-radius: 50%; background: var(--petal) }
 .where-row { display: flex; align-items: center; gap: var(--gap); padding: 0 0 var(--gutter) var(--inset) }
+/* The chosen folder in the new-bot form: its path, and the way to change it. */
+.folderrow { display: flex; align-items: center; gap: var(--gap); min-height: 52px; padding: 4px var(--inset) 4px var(--gap); border-radius: var(--row-radius); background: var(--surface); border: 1px solid var(--edge); color: var(--muted) }
+.folderrow .path { font: var(--tab-size) var(--mono); color: var(--fg) }
 /* A folder or a path, the leaf strong and the rest quiet; a long one is cut at its start. */
 .path { flex: 1; min-width: 0; font: var(--tab-size)/1.5 var(--mono); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left }
 .path b { color: var(--fg); font-weight: 600 }
@@ -642,6 +645,21 @@ li.done > .ck-row .ck-label { color: var(--muted); text-decoration: line-through
 .sheet .acts { display: flex; gap: var(--gap); flex-wrap: wrap }
 .sheet .acts .btn { flex: 1 }
 .sheet .msg { color: var(--muted); overflow-wrap: anywhere }
+/* The search row a list sheet opens with: it stays under the sheet header while
+   the list moves, and its field is 16 px so iOS does not zoom when it opens. */
+.find { position: sticky; top: calc(var(--gap) * -1); z-index: 2; display: flex; align-items: center; gap: var(--gap); margin: calc(var(--gap) * -1) calc(var(--section) * -1) 0; padding: var(--gap) var(--section); background: var(--panel); border-radius: var(--panel-radius) var(--panel-radius) 0 0 }
+.find label { flex: 1; min-width: 0; display: flex; align-items: center; gap: var(--gap); height: 44px; padding: 0 var(--inset) 0 12px; border-radius: var(--row-radius); background: var(--well); border: 1px solid var(--line); color: var(--muted) }
+.find label:focus-within { border-color: var(--petal); color: var(--fg) }
+.find input { flex: 1; min-width: 0; height: 42px; border: 0; background: none; outline: 0; color: var(--fg); font-size: var(--title-size) }
+.find input::placeholder { color: var(--muted) }
+.find input::-webkit-search-cancel-button { display: none }
+.count { font-size: var(--meta-size); color: var(--muted); padding: 0 var(--gutter) 2px }
+.grp { display: grid; gap: 2px }
+/* Nothing matches: the sheet says what did not match and offers the way back. */
+.no-match { display: grid; gap: var(--gap); justify-items: center; text-align: center; padding: calc(var(--section) * 2) var(--section) }
+.no-match h3 { font-size: var(--title-size); font-weight: 650 }
+.no-match p { color: var(--muted); font-size: var(--tab-size); max-width: 28ch; overflow-wrap: anywhere }
+.no-match .btn { width: auto }
 /* Effort: one word each, so one row of choices. */
 .levels { display: flex; flex-wrap: wrap; gap: 2px; padding: 3px; background: var(--surface); border: 1px solid var(--edge); border-radius: var(--panel-radius) }
 .levels button { flex: 1 0 auto; min-width: 4.5rem; min-height: 44px; display: flex; align-items: center; justify-content: center; border-radius: var(--row-radius); color: var(--muted); font-weight: 550; text-align: center }

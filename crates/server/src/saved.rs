@@ -26,6 +26,10 @@ pub struct Saved {
     pub label: Option<String>,
     /// A bot session resumes only its own conversation, including after a restart.
     pub bot_id: Option<String>,
+    /// It was asleep when the server stopped, so it comes back listed and
+    /// with no agent of its own, until a client attaches to it or writes to
+    /// it. A server from before this field loads it as one that was awake.
+    pub hibernated: bool,
 }
 
 impl Saved {
@@ -40,6 +44,9 @@ impl Saved {
         });
         if let Some(bot_id) = &self.bot_id {
             value["botId"] = json!(bot_id);
+        }
+        if self.hibernated {
+            value["hibernated"] = json!(true);
         }
         value
     }
@@ -67,6 +74,7 @@ impl Saved {
             launch,
             label: text("label"),
             bot_id,
+            hibernated: value["hibernated"] == true,
         })
     }
 }
@@ -181,6 +189,7 @@ mod tests {
                 }),
                 label: Some("reviewer".into()),
                 bot_id: None,
+                hibernated: true,
             },
             Saved {
                 id: "b2".into(),
@@ -190,6 +199,7 @@ mod tests {
                 launch: None,
                 label: None,
                 bot_id: Some("0123456789abcdef".into()),
+                hibernated: false,
             },
         ];
         write(&path, &list).unwrap();
@@ -219,6 +229,25 @@ mod tests {
         assert_eq!(read_back[0].label, None);
         std::fs::write(&path, "{not json").unwrap();
         assert!(read(&path).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_list_from_before_hibernation_loads_as_a_session_that_was_awake() {
+        let dir = scratch("older");
+        let path = dir.join("sessions.json");
+        std::fs::write(
+            &path,
+            r#"[{"id":"a1","title":"web","cwd":"/home/me/web","sessionFile":"/home/me/.pi/s.jsonl","launch":null}]"#,
+        )
+        .unwrap();
+        let loaded = read(&path).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert!(!loaded[0].hibernated, "an old entry is not asleep");
+        assert_eq!(
+            loaded[0].session_file.as_deref(),
+            Some("/home/me/.pi/s.jsonl")
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

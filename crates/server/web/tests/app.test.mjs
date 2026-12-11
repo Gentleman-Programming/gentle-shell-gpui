@@ -721,6 +721,149 @@ test('leaving the Bots tab ignores late replies and asks nothing more', async (t
   assert.match(root.textContent, /Loading bots…/);
 });
 
+// Making a private bot from the Bots tab: its one action, and the sheet's form.
+function openCreate(t, route, machines = machinesForBots) {
+  const env = page(t, machines, route);
+  const view = app.botsOverview(env.root, botCatalog);
+  env.leaves.push(() => view.leave());
+  view.machines(machines);
+  return { ...env, view };
+}
+const sheetOf = (env) => ofClass(env.appEl, 'sheet-back')[0];
+// `route` answers the tab's lists, the folder browser and api/bot-create.
+const createRoute = (create = () => assert.fail('no create expected')) => async (path, request) => {
+  const url = new URL(path, 'https://phone.invalid/');
+  if (url.pathname === '/api/bots') return answer({ machine: url.searchParams.get('machine'), bots: [] });
+  if (url.pathname === '/api/browse') {
+    assert.equal(url.searchParams.get('machine'), 'one');
+    const at = url.searchParams.get('path');
+    if (at === '/Users/me/work') return answer({ path: at, entries: [] });
+    return answer({ path: '/Users/me', entries: [{ name: 'work', dir: true }, { name: 'notes.txt', dir: false }] });
+  }
+  assert.equal(url.pathname, '/api/bot-create');
+  assert.equal(request.method, 'POST');
+  return create(JSON.parse(request.body));
+};
+
+// The folder is the machine's own list: Change, the row to descend, and the way back.
+async function chooseWork(env) {
+  await buttonNamed(sheetOf(env), 'Change').click();
+  await settle();
+  await buttonNamed(sheetOf(env), 'work').click();
+  await settle();
+  await buttonNamed(sheetOf(env), 'Use this folder').click();
+}
+
+// The sheet's name field and instructions, filled as a reader would.
+async function fillText(env, name = 'Notes', instructions = 'Keep the notes tidy.') {
+  const [field] = byTag(sheetOf(env), 'INPUT').filter((el) => el.getAttribute('type') === 'text');
+  const [instructionsField] = byTag(sheetOf(env), 'TEXTAREA');
+  field.value = name;
+  await field.fire('input');
+  instructionsField.value = instructions;
+  await instructionsField.fire('input');
+  return { field, instructionsField };
+}
+
+test('New bot is the Bots tab’s one action, and its empty tab no longer sends the reader to a computer', async (t) => {
+  const env = openCreate(t, createRoute());
+  await settle();
+  assert.doesNotMatch(textOf(env.root), /computer/i, 'the empty tab points at the action, not at a desktop');
+  const action = buttonNamed(env.root, 'New bot');
+  assert.equal(action.className, 'btn primary');
+  assert.equal(byTag(env.root, 'BUTTON').filter((b) => hasClass(b, 'primary')).length, 1, 'one primary on the screen');
+  assert.ok(ofClass(env.root, 'foot').some((foot) => all(foot).includes(action)), 'in the footer, in thumb reach');
+  await action.click();
+  const sheet = sheetOf(env);
+  assert.ok(sheet, 'the create sheet opens');
+  assert.equal(sheet.className, 'sheet-back full');
+  assert.equal(textOf(byTag(sheet, 'H2')[0]), 'New bot');
+  // Only a connected machine can hold the bot; an offline one stays, disabled, with why.
+  const rows = () => ofClass(sheetOf(env), 'opt');
+  assert.deepEqual(rows().map((row) => ofClass(row, 'ol')[0].childNodes[0].textContent), ['One', 'Two', 'Off', 'Legacy']);
+  assert.deepEqual(rows().map((row) => row.getAttribute('aria-checked')), ['true', 'false', 'false', 'false']);
+  assert.deepEqual(rows().map((row) => row.getAttribute('disabled') === ''), [false, false, true, false]);
+  assert.match(textOf(rows()[2]), /Not reachable/, 'the offline one says why it cannot be picked');
+  // The host machine wins when it is here; another list starts on the first that answers.
+  const hosted = machinesForBots.map((machine) => machine.id === two ? { ...machine, host: true } : machine);
+  env.view.machines(hosted);
+  await settle();
+  await buttonNamed(env.root, 'New bot').click();
+  assert.deepEqual(rows().map((row) => row.getAttribute('aria-checked')), ['false', 'true', 'false', 'false']);
+  // Picking another machine moves the radio state with it, not only the folder row.
+  await rows()[0].click();
+  await settle();
+  assert.deepEqual(rows().map((row) => row.getAttribute('aria-checked')), ['true', 'false', 'false', 'false']);
+});
+
+test('the create sheet asks for a folder it cannot type, and Create waits for all four fields', async (t) => {
+  const env = openCreate(t, createRoute());
+  await settle();
+  await buttonNamed(env.root, 'New bot').click();
+  const create = () => buttonNamed(sheetOf(env), 'Create bot');
+  assert.equal(create().disabled, true, 'nothing chosen yet');
+  assert.match(textOf(sheetOf(env)), /No folder chosen/);
+  assert.match(textOf(sheetOf(env)), /Instructions \(required\)/, 'the machine refuses blank instructions');
+  assert.equal(byTag(sheetOf(env), 'INPUT').filter((el) => el.getAttribute('type') === 'text').length, 1, 'only the name is typed');
+  // The folder comes from the machine's own list: folders only, and the parent row above.
+  await buttonNamed(sheetOf(env), 'Change').click();
+  await settle();
+  assert.match(textOf(sheetOf(env)), /Folders on One/);
+  assert.deepEqual(ofClass(sheetOf(env), 'opt').map(textOf), ['work'], 'folders, never a file');
+  assert.equal(buttonNamed(sheetOf(env), 'Up').getAttribute('disabled') === '', false, 'the parent is there');
+  await buttonNamed(sheetOf(env), 'work').click();
+  await settle();
+  assert.match(textOf(sheetOf(env)), /~\/work/, 'the path reads from the reader’s home');
+  await buttonNamed(sheetOf(env), 'Use this folder').click();
+  assert.match(textOf(sheetOf(env)), /~\/work/, 'the chosen folder stays on the form');
+  assert.equal(create().disabled, true, 'a folder alone is not enough');
+  const { field, instructionsField } = await fillText(env);
+  assert.equal(field.value, 'Notes');
+  assert.equal(instructionsField.value, 'Keep the notes tidy.');
+  assert.equal(create().disabled, false, 'machine, folder, name and instructions are there');
+});
+
+test('a valid create posts exactly machine, name, cwd and instructions, then opens the new bot', async (t) => {
+  let sent = null;
+  let finish;
+  const env = openCreate(t, createRoute((body) => { sent = body; return new Promise((resolve) => { finish = resolve; }); }));
+  await settle();
+  await buttonNamed(env.root, 'New bot').click();
+  await chooseWork(env);
+  await fillText(env);
+  const create = buttonNamed(sheetOf(env), 'Create bot');
+  const making = create.click();
+  assert.equal(create.disabled, true, 'one create at a time');
+  assert.equal(textOf(create), 'Creating…');
+  finish(answer({ machine: 'one', bot: { id: '0123456789abcdef', name: 'Notes', cwd: '/Users/me/work', instructions: 'Keep the notes tidy.' } }));
+  await making;
+  await settle();
+  assert.deepEqual(sent, { machine: 'one', name: 'Notes', cwd: '/Users/me/work', instructions: 'Keep the notes tidy.' });
+  assert.equal(globalThis.location.hash, '#/bots/one/0123456789abcdef', 'the new bot’s own screen is next');
+  assert.equal(sheetOf(env), undefined, 'the sheet closes on the bot it made');
+});
+
+test('a refusal keeps what the reader typed, says why, and stays on the sheet', async (t) => {
+  const refusal = 'name must be nonblank text of up to 128 bytes without control characters';
+  const env = openCreate(t, createRoute(() => answer({ error: refusal }, 400)));
+  await settle();
+  await buttonNamed(env.root, 'New bot').click();
+  await chooseWork(env);
+  const { field, instructionsField } = await fillText(env);
+  const create = buttonNamed(sheetOf(env), 'Create bot');
+  await create.click();
+  await settle();
+  assert.equal(sheetOf(env) !== undefined, true, 'the sheet stays open');
+  assert.ok(textOf(sheetOf(env)).includes(refusal), 'the machine’s own reason is shown');
+  assert.equal(field.value, 'Notes', 'the name stays');
+  assert.equal(instructionsField.value, 'Keep the notes tidy.', 'the instructions stay');
+  assert.match(textOf(sheetOf(env)), /~\/work/, 'the folder stays');
+  assert.equal(buttonNamed(sheetOf(env), 'Create bot').disabled, false, 'it can be tried again');
+  // The line sits above the buttons, in the sheet’s footer.
+  const footer = ofClass(sheetOf(env), 'foot')[0];
+  assert.ok(footer.childNodes.indexOf(ofClass(footer, 'err')[0]) < footer.childNodes.indexOf(buttonNamed(sheetOf(env), 'Create bot')));
+});
+
 const dailyPath = 'api/bot-daily';
 // Whether the time and weekdays are hidden, as for a server that has none.
 const hiddenSchedule = (root) => {
@@ -1113,7 +1256,7 @@ const hasClass = (n, cls) => String(n.className || n.getAttribute?.('class') || 
 const textOf = (el) => el.textContent.replace(/\s+/g, ' ').trim();
 
 // Mounts a screen in a page of its own; `t` undoes the globals.
-function page(t, machines = []) {
+function page(t, machines = [], route) {
   const root = new Dom('div');
   root.isRoot = true;
   const appEl = new Dom('div');
@@ -1146,7 +1289,7 @@ function page(t, machines = []) {
   app.useShell(root, bar);
   app.useTexts(botCatalog);
   Object.assign(app.state, { machines, linked: true, tried: true, filter: null, latest: new Map(), openShown: false });
-  t.mock.method(globalThis, 'fetch', async (path, request) => answer({ ok: true, success: true, data: {}, session: 's9', _path: path, _body: request?.body }));
+  t.mock.method(globalThis, 'fetch', route ?? (async (path, request) => answer({ ok: true, success: true, data: {}, session: 's9', _path: path, _body: request?.body })));
   t.after(() => {
     for (const leave of leaves) leave();
     for (const name of ['document', 'Node', 'location', 'ResizeObserver', 'requestAnimationFrame', 'cancelAnimationFrame', 'EventSource']) delete globalThis[name];
@@ -1215,6 +1358,45 @@ test('the Inbox puts an unreachable machine’s sessions in Offline, dimmed and 
   const alive = cards.find((c) => textOf(c).includes('Alive'));
   assert.equal(all(alive).filter((n) => hasClass(n, 'spin')).length, 1, 'live work keeps its spinner');
 });
+
+test('the Inbox labels hibernated sessions in the selected language without changing their link', (t) => {
+  const { root, leaves } = page(t, [studio([
+    { id: session(1), state: 'idle', title: 'Sleeping session', hibernated: true },
+    { id: session(2), state: 'idle', title: 'Awake session' },
+  ])]);
+  const view = app.inbox();
+  leaves.push(view.leave);
+  ofClass(root, 'shead').find((head) => hasClass(head, 'open')).click();
+  const badgeOf = (id) => {
+    const card = cardsOf(root).find((card) => card.getAttribute('href') === `#/s/m/${id}`);
+    assert.ok(card, 'the session card keeps its usual link');
+    return ofClass(card, 'st')[0];
+  };
+  assert.equal(textOf(badgeOf(session(1))), 'Asleep');
+  assert.equal(badgeOf(session(1)).className, 'st');
+  assert.equal(textOf(badgeOf(session(2))), 'Open');
+
+  app.useTexts(JSON.parse(readFileSync(new URL('../../../core/locales/es.json', import.meta.url), 'utf8')));
+  view.machines();
+  assert.equal(textOf(badgeOf(session(1))), 'En reposo');
+  assert.equal(textOf(badgeOf(session(2))), 'Abierta');
+});
+
+for (const [source, status, linked] of [
+  ['machine', 'unreachable', true],
+  ['host', 'connected', false],
+]) {
+  test(`the Inbox shows Offline instead of Asleep when the ${source} is unreachable`, (t) => {
+    const { root, leaves } = page(t, [studio([
+      { id: session(1), state: 'idle', title: 'Sleeping session', hibernated: true },
+    ], { status })]);
+    app.state.linked = linked;
+    leaves.push(app.inbox().leave);
+    if (!linked) ofClass(root, 'shead').find((head) => hasClass(head, 'open')).click();
+    const [badge] = ofClass(cardsOf(root)[0], 'st');
+    assert.equal(textOf(badge), 'Offline');
+  });
+}
 
 test('when the host itself is gone every card stops spinning and says Offline', (t) => {
   const { root, leaves } = page(t, [studio([{ id: 'a', state: 'working', title: 'Alive', since: Date.now() }, { id: 'c', state: 'waiting', title: 'Asks', since: Date.now() }])]);
@@ -1444,6 +1626,151 @@ test('a sheet has a grabber, makes the page inert, keeps Tab inside and gives fo
   void sheet;
 });
 
+// The search row the model and the profile sheets open with. The models and
+// profiles are the ones those sheets already list, and `route` answers them.
+const modelList = [
+  { id: 'opus-5.5', name: 'Opus 5.5', provider: 'anthropic', contextWindow: 200000, reasoning: true },
+  { id: 'sonnet-5.5', name: 'Sonnet 5.5', provider: 'anthropic', contextWindow: 200000, reasoning: true, input: ['text', 'image'] },
+  { id: 'gemini-3-flash', name: 'Gemini 3 Flash', provider: 'google', contextWindow: 1000000, input: ['text', 'image'] },
+  { id: 'gemini-3-pro', name: 'Gemini 3 Pro', provider: 'google', contextWindow: 1000000, reasoning: true },
+  { id: 'gpt-5.2', name: 'GPT-5.2', provider: 'openai', contextWindow: 400000, reasoning: true },
+];
+const profileSet = {
+  balanced: { orchestrator: { model: 'Opus 5.5', thinking: 'medium' } },
+  'deep-review': { orchestrator: { model: 'Opus 5.5', thinking: 'high' } },
+  'fast-triage': { orchestrator: { model: 'Haiku 4.5', thinking: 'low' } },
+  reviewer: { orchestrator: { model: 'Sonnet 5.5', thinking: 'medium' } },
+};
+function listSheet(t, route) {
+  const env = page(t, [studio([{ id: 's1', state: 'idle', title: 'Work', cwd: '/work/x' }])], route);
+  const view = app.conversation('m', 's1');
+  env.leaves.push(() => view.leave());
+  const stream = env.sources.find((s) => s.url.startsWith('api/session'));
+  return { ...env, view, stream };
+}
+const sheetBodyOf = (env) => ofClass(env.appEl, 'sheet-body')[0];
+const listRows = (body) => byTag(body, 'LI').filter((li) => all(li).some((n) => n.tagName === 'BUTTON'));
+const rowName = (li) => byTag(li, 'B')[0].textContent;
+const shownRows = (body) => listRows(body).filter((li) => !li.hidden).map(rowName);
+const shownHeads = (body) => ofClass(body, 'grp').filter((grp) => !grp.hidden).map((grp) => textOf(ofClass(grp, 'eyebrow')[0]));
+const countLine = (body) => textOf(ofClass(body, 'count')[0]);
+const searchField = (body) => byTag(body, 'INPUT')[0];
+const clearField = (body) => byTag(ofClass(body, 'find')[0], 'BUTTON')[0];
+const noMatch = (body) => ofClass(body, 'no-match')[0];
+const typed = async (body, text) => {
+  const input = searchField(body());
+  input.value = text;
+  await input.fire('input');
+  return input;
+};
+
+test('the model sheet filters as the reader types, keeps only the provider headers with rows, and counts what is left', async (t) => {
+  const sent = [];
+  const env = listSheet(t, async (path, request) => {
+    if (path === 'api/command' && request?.method === 'POST') {
+      const { command } = JSON.parse(request.body);
+      sent.push(command);
+      if (command.type === 'get_available_models') return answer({ data: { models: modelList } });
+    }
+    return answer({ ok: true, success: true, data: {} });
+  });
+  env.stream.fire('snapshot', { messages: [], state: { model: { id: 'opus-5.5', name: 'Opus 5.5', provider: 'anthropic' }, isStreaming: false }, questions: [] });
+  await settle();
+  await buttonNamed(env.root, 'Model: Opus 5.5. Change it').click();
+  await settle();
+  const body = () => sheetBodyOf(env);
+  assert.equal(textOf(byTag(ofClass(env.appEl, 'sheet-back')[0], 'H2')[0]), 'Model');
+  // The row is a search: a field of its own, the count in words, and the clear control.
+  assert.equal(ofClass(body(), 'find')[0].getAttribute('role'), 'search');
+  assert.equal(searchField(body()).getAttribute('type'), 'search');
+  assert.equal(searchField(body()).getAttribute('aria-label'), 'Search models');
+  assert.equal(ofClass(body(), 'count')[0].getAttribute('role'), 'status');
+  assert.equal(ofClass(body(), 'count')[0].getAttribute('aria-live'), 'polite');
+  assert.equal(countLine(body()), '5 models');
+  assert.deepEqual(shownHeads(body()), ['Claude', 'Gemini', 'OpenAI']);
+  assert.equal(clearField(body()).hidden, true, 'nothing to clear yet');
+  // The row stays under the sheet header, its field is 44 px and its text 16 px.
+  assert.match(rule('.find'), /position: sticky/);
+  assert.match(rule('.find label'), /height: 44px/);
+  assert.match(rule('.find input'), /font-size: var\(--title-size\)/);
+  // A name narrows the rows and takes the empty provider headers with it.
+  await typed(body, 'gem');
+  assert.deepEqual(shownRows(body()), ['Gemini 3 Flash', 'Gemini 3 Pro']);
+  assert.deepEqual(shownHeads(body()), ['Gemini'], 'only the provider with rows is left');
+  assert.equal(countLine(body()), '2 of 5 models · matching “gem”');
+  assert.equal(clearField(body()).hidden, false);
+  // A provider and an id are searched as well as the name.
+  await typed(body, 'openai');
+  assert.deepEqual(shownRows(body()), ['GPT-5.2']);
+  assert.equal(countLine(body()), '1 of 5 models · matching “openai”');
+  await typed(body, 'Gemini-3-Flash'.toLowerCase());
+  assert.deepEqual(shownRows(body()), ['Gemini 3 Flash'], 'the id matches, in any case');
+  // Clear puts every row back and gives the caret to the field.
+  await clearField(body()).click();
+  assert.deepEqual(shownRows(body()).length, 5);
+  assert.deepEqual(shownHeads(body()), ['Claude', 'Gemini', 'OpenAI']);
+  assert.equal(countLine(body()), '5 models');
+  assert.equal(searchField(body()).value, '');
+  assert.equal(document.activeElement, searchField(body()));
+  // Nothing matches: the sheet says so and offers the way back.
+  await typed(body, 'gpt-6');
+  assert.deepEqual(shownRows(body()), []);
+  assert.deepEqual(shownHeads(body()), []);
+  assert.equal(countLine(body()), '0 of 5 models · matching “gpt-6”');
+  assert.equal(noMatch(body()).hidden, false);
+  assert.equal(textOf(byTag(noMatch(body()), 'H3')[0]), 'No model matches');
+  assert.match(textOf(byTag(noMatch(body()), 'P')[0]), /“gpt-6”/);
+  await buttonNamed(noMatch(body()), 'Show every model').click();
+  assert.equal(noMatch(body()).hidden, true);
+  assert.deepEqual(shownRows(body()).length, 5);
+  // Applying one still works exactly as before, from the filtered list.
+  await typed(body, 'gpt-5');
+  await byTag(listRows(body()).find((li) => rowName(li) === 'GPT-5.2'), 'BUTTON')[0].click();
+  await settle();
+  assert.deepEqual(sent.filter((command) => command.type === 'set_model'), [{ type: 'set_model', provider: 'openai', modelId: 'gpt-5.2' }]);
+  assert.equal(ofClass(env.appEl, 'sheet-back').length, 0, 'the sheet closes on the model it applied');
+});
+
+test('the profile sheet searches the names and the summary each profile already shows', async (t) => {
+  const asked = [];
+  const env = listSheet(t, async (path, request) => {
+    if (path === 'api/desktop' && request?.method === 'POST') {
+      const { method, params } = JSON.parse(request.body);
+      asked.push([method, params]);
+      if (method === 'get_config') return answer({ data: { value: { profiles: profileSet, active: 'balanced' } } });
+      if (method === 'apply_profile') return answer({ data: { status: 'applied' } });
+    }
+    return answer({ ok: true, success: true, data: {} });
+  });
+  await settle();
+  await buttonNamed(env.root, 'Profiles').click();
+  await settle();
+  const body = () => sheetBodyOf(env);
+  assert.equal(textOf(byTag(ofClass(env.appEl, 'sheet-back')[0], 'H2')[0]), 'Profiles');
+  assert.equal(searchField(body()).getAttribute('aria-label'), 'Search profiles');
+  assert.equal(countLine(body()), '4 profiles');
+  assert.deepEqual(shownRows(body()), ['balanced', 'deep-review', 'fast-triage', 'reviewer']);
+  await typed(body, 'rev');
+  assert.deepEqual(shownRows(body()), ['deep-review', 'reviewer']);
+  assert.equal(countLine(body()), '2 of 4 profiles · matching “rev”');
+  // What the profile sets is searched too, not only its name.
+  await typed(body, 'sonnet');
+  assert.deepEqual(shownRows(body()), ['reviewer']);
+  assert.equal(countLine(body()), '1 of 4 profiles · matching “sonnet”');
+  await typed(body, 'zzz');
+  assert.equal(noMatch(body()).hidden, false);
+  assert.equal(textOf(byTag(noMatch(body()), 'H3')[0]), 'No profile matches');
+  assert.match(textOf(byTag(noMatch(body()), 'P')[0]), /“zzz”/);
+  await buttonNamed(noMatch(body()), 'Show every profile').click();
+  assert.deepEqual(shownRows(body()).length, 4);
+  assert.equal(countLine(body()), '4 profiles');
+  // Applying one still works exactly as before, from the list the search drew.
+  await byTag(listRows(body()).find((li) => rowName(li) === 'reviewer'), 'BUTTON')[0].click();
+  await settle();
+  assert.deepEqual(asked.filter(([method]) => method === 'apply_profile'), [['apply_profile', { profile: 'reviewer', mode: 'session' }]]);
+  assert.match(textOf(body()), /Using “reviewer” in this session\./);
+});
+
 // The stylesheet.
 const sheetCss = readFileSync(new URL('../app.css', import.meta.url), 'utf8');
 test('icons are boxes, not text: a wrapper can never lift one off its centre', () => {
@@ -1556,4 +1883,18 @@ test('each status colour is defined once, with no stray duplicate of a rule', ()
     const count = [...css.matchAll(/([^{}]+)\{/g)].filter(([, sel]) => sel.split(',').map((s) => s.trim()).includes(selector)).length;
     assert.equal(count, 1, selector);
   }
+});
+
+test('the client only reads the catalogs the host injects into it', async () => {
+  // The host sends the phone bot, phone UI and bot status catalogs and nothing
+  // else (crates/server/src/web.rs, `localized_index`); a literal key from any
+  // other family renders as "undefined" on the screen and no other test sees it.
+  const { readFileSync } = await import('node:fs');
+  const source = readFileSync(new URL('../app.js', import.meta.url), 'utf8');
+  const prefixes = ['phone.bots.', 'phone.ui.', 'bots.status.'];
+  const exact = ['bots.title', 'bots.reload', 'bots.unavailable', 'bots.loading', 'bots.list_failed', 'bots.empty'];
+  const literals = [...source.matchAll(/texts\[(['"])([^'"]+)\1\]/g)].map((match) => match[2]);
+  assert.ok(literals.length > 0, 'the client reads its catalog by literal key');
+  const outside = literals.filter((key) => !exact.includes(key) && !prefixes.some((prefix) => key.startsWith(prefix)));
+  assert.deepEqual(outside, [], 'every literal key belongs to a catalog the host injects');
 });

@@ -169,7 +169,7 @@ impl Seen {
                     Activity::Working if !reached => Activity::Idle,
                     state => state,
                 };
-                json!({
+                let mut entry = json!({
                     "id": session.id,
                     "title": session.title,
                     "cwd": session.cwd,
@@ -177,7 +177,11 @@ impl Seen {
                     "since": session.since,
                     "error": session.error,
                     "restored": session.restored,
-                })
+                });
+                if session.hibernated {
+                    entry["hibernated"] = json!(true);
+                }
+                entry
             })
             .collect();
         json!({
@@ -293,7 +297,7 @@ impl Link {
                     ));
                 }
                 let allowed = match message["type"].as_str() {
-                    Some("bot_list") => peer.bot_definitions,
+                    Some("bot_list" | "bot_create") => peer.bot_definitions,
                     Some("bot_assignment_list" | "bot_assignment_submit") => peer.bot_assignments,
                     _ => true,
                 };
@@ -440,6 +444,23 @@ impl Hub {
             .find(|link| link.id == machine && !link.itself.load(Ordering::SeqCst))
             .cloned()
             .ok_or_else(|| Failure::Unknown(format!("there is no machine {machine:?}")))
+    }
+
+    /// Create `spec` on `machine`, and answer the definition the machine now
+    /// holds. Only a connection that advertised the private bot API takes it.
+    pub fn bot_create(&self, machine: &str, spec: &wire::BotSpec) -> Result<Value, Failure> {
+        let id = self.next("bot-create");
+        let reply = self.ask_bot(machine, &id, &wire::bot_create(&id, spec))?;
+        let Some(Ok(wire::BotReply::Created(bot))) = wire::parse_bot_reply(&reply, &id) else {
+            return Err(bad_bot_reply());
+        };
+        Ok(json!({
+            "machine": machine,
+            "bot": {
+                "id": bot.id, "name": bot.spec.name,
+                "cwd": bot.spec.cwd, "instructions": bot.spec.instructions,
+            },
+        }))
     }
 
     /// The owner's phone sees each bot's folder and instructions, as validated
@@ -1353,6 +1374,29 @@ mod tests {
             (&json!("connected"), &json!(10_000), &json!("linux"))
         );
         assert_eq!(entry["sessions"][0]["state"], "working");
+    }
+
+    #[test]
+    fn the_phone_feed_only_marks_hibernated_sessions() {
+        let mut seen = Seen::new();
+        seen.connected(1_000, None);
+        seen.listed(wire::parse_sessions(&json!({
+            "type": "sessions",
+            "sessions": [
+                {"id": "asleep", "title": "Asleep", "state": "idle", "hibernated": true},
+                {"id": "awake", "title": "Awake", "state": "idle"},
+            ],
+        })));
+
+        let entry = seen.to_json(THIS, "studio", true);
+        let sessions = entry["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0]["id"], "asleep");
+        assert_eq!(sessions[0]["state"], "idle");
+        assert_eq!(sessions[0]["hibernated"], true);
+        assert_eq!(sessions[1]["id"], "awake");
+        assert_eq!(sessions[1]["state"], "idle");
+        assert_eq!(sessions[1].get("hibernated"), None);
     }
 
     #[test]

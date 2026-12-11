@@ -1,10 +1,10 @@
 // Gentle Shell on the phone: the host's sessions across every machine, by
 // state; a session's conversation; and new sessions. It speaks the host
 // server's HTTP API: Server-Sent Events in (api/events, api/session) and JSON
-// POSTs out (api/command, api/answer, api/open), plus api/browse.
+// POSTs out (api/command, api/answer, api/open, api/bot-create), plus api/browse.
 // Agent text is untrusted: it only ever reaches the page as text nodes.
 
-import { h, append, icon } from './dom.js';
+import { h, append, icon, s } from './dom.js';
 import { markdown, setCopyLabels } from './rich.js';
 import { surface, snapshotOf, eventMessage, kindName, diffBlock } from './surfaces.js';
 
@@ -304,7 +304,7 @@ async function desktop(machine, session, method, params = {}) {
 // the sheet. It answers its close function.
 let sheetOpen = null;
 const FOCUSABLE = 'button, [href], input, textarea, select, [tabindex]:not([tabindex="-1"])';
-export function openSheet(title, content, { full = false } = {}) {
+export function openSheet(title, content, { full = false, footer = null } = {}) {
   sheetOpen?.();
   const back = h('div', { class: `sheet-back${full ? ' full' : ''}` });
   const body = h('div', { class: 'sheet-body' });
@@ -336,10 +336,14 @@ export function openSheet(title, content, { full = false } = {}) {
   };
   const opener = document.activeElement;
   const heading = h('h2', { tabindex: '-1' }, title);
-  back.append(h('section', { class: 'sheet', role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
+  const shell = h('section', { class: 'sheet', role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
     h('span', { class: 'grab', 'aria-hidden': 'true' }),
     h('header', {}, heading, h('button', { class: 'iconbtn', type: 'button', 'aria-label': 'Close', onclick: close }, icon('x'))),
-    body));
+    body);
+  // A sheet with a footer keeps its one action out of the scroll, as the
+  // screen's own footer does.
+  if (footer) shell.append(footer);
+  back.append(shell);
   back.addEventListener('click', (e) => {
     if (e.target === back) close();
   });
@@ -349,6 +353,65 @@ export function openSheet(title, content, { full = false } = {}) {
   heading.focus();
   sheetOpen = close;
   return { close, body };
+}
+
+// The magnifier a search row shows: the page's sprite has no search icon.
+function magnifier() {
+  return s('svg', { class: 'i', 'aria-hidden': 'true', viewBox: '0 0 24 24' },
+    s('circle', { cx: '11', cy: '11', r: '7' }), s('path', { d: 'm16.5 16.5 4 4' }));
+}
+
+// A sheet's list with the search row on top: the reader types, the rows narrow
+// as they go, and the count says how many are left in words. `groups` is
+// [{label, rows}] where a row is {text, node}: a group keeps its header while
+// one of its rows is shown, and a query that matches nothing is its own state.
+function searchable({ search, noun, headline, every, groups }) {
+  const input = h('input', { type: 'search', placeholder: search, 'aria-label': search, autocomplete: 'off' });
+  const clear = h('button', { class: 'iconbtn', type: 'button', 'aria-label': 'Clear the search', hidden: true, onclick: reset }, icon('x'));
+  const count = h('p', { class: 'count', role: 'status', 'aria-live': 'polite' });
+  const asked = h('p', {});
+  const empty = h('div', { class: 'no-match', hidden: true }, h('h3', {}, headline), asked,
+    h('button', { class: 'btn', type: 'button', onclick: reset }, every));
+  const blocks = groups.map((group) => {
+    const list = h('ul', { class: 'opts' }, group.rows.map((row) => row.node));
+    return { rows: group.rows, block: group.label ? h('div', { class: 'grp' }, h('h3', { class: 'eyebrow' }, group.label), list) : list };
+  });
+  const total = groups.reduce((sum, group) => sum + group.rows.length, 0);
+
+  function draw() {
+    const text = input.value.trim();
+    const needle = text.toLowerCase();
+    let shown = 0;
+    for (const { block, rows } of blocks) {
+      let here = 0;
+      for (const row of rows) {
+        const hit = !needle || row.text.toLowerCase().includes(needle);
+        row.node.hidden = !hit;
+        if (hit) here += 1;
+      }
+      shown += here;
+      block.hidden = !here;
+    }
+    empty.hidden = !(needle && !shown);
+    clear.hidden = !text;
+    asked.textContent = `Nothing here is called “${text}”.`;
+    count.textContent = needle ? `${shown} of ${total} ${noun} · matching “${text}”` : `${total} ${noun}`;
+  }
+
+  function reset() {
+    input.value = '';
+    draw();
+    input.focus();
+  }
+
+  input.addEventListener('input', draw);
+  draw();
+  return [
+    h('div', { class: 'find', role: 'search' }, h('label', {}, magnifier(), input), clear),
+    count,
+    blocks.map(({ block }) => block),
+    empty,
+  ];
 }
 
 // A picked or pasted image as a prompt's `images` carry it, base64. One
@@ -599,8 +662,9 @@ function card({ machine, session }, stale = false) {
   const off = machine.status === 'unreachable';
   const group = off ? 'offline' : groupOf(session.state);
   const title = session.title?.trim() || basename(session.cwd) || 'Untitled session';
-  // A working session on a host that went quiet no longer works as far as we know.
-  const shown = stale && group === 'working' ? 'offline' : group;
+  const asleep = session.hibernated === true;
+  // Working and Asleep are no longer current when the host goes quiet.
+  const shown = stale && (group === 'working' || asleep) ? 'offline' : group;
   const line = actionLine(machine, session);
   return h('a', { class: `card ${group}${off ? ' off' : ''}`, href: sessionHref(machine.id, session.id), 'data-key': key(machine.id, session.id) },
     h('span', { class: 'ct' }, title),
@@ -611,7 +675,7 @@ function card({ machine, session }, stale = false) {
     h('span', { class: 'chips' },
       session.cwd ? h('span', { class: 'chip', title: session.cwd }, icon('folder'), basename(session.cwd)) : null,
       h('span', { class: 'chip mac' }, icon(osIcon(machine.os)), machine.name),
-      stateTag(shown)));
+      asleep && shown !== 'offline' ? h('span', { class: 'st' }, ui('tag_asleep')) : stateTag(shown)));
 }
 
 function stateMark(group, off) {
@@ -1954,24 +2018,35 @@ export function conversation(machineId, sessionId) {
       const models = (await command({ type: 'get_available_models' }))?.data?.models || [];
       const current = bar.model || c.state?.model;
       const providers = [...new Set(models.map((m) => m.provider))];
-      refill(sheet.body, providers.map((provider) => [
-        h('h3', { class: 'eyebrow' }, PROVIDER_NAMES[provider] || models.find((m) => m.provider === provider)?.providerName || provider),
-        h('ul', { class: 'opts' }, models.filter((m) => m.provider === provider).map((m) => h('li', {}, h('button', {
-          class: `opt compact${current?.id === m.id && current?.provider === m.provider ? ' on' : ''}`, type: 'button',
-          onclick: async (e) => {
-            e.currentTarget.disabled = true;
-            try {
-              await command({ type: 'set_model', provider: m.provider, modelId: m.id });
-              bar.model = m;
-              sheet.close();
-              refreshAgent();
-            } catch (error) {
-              refill(sheet.body, h('p', { class: 'err' }, error.message));
-            }
-          },
-        }, h('span', { class: 'ol' }, h('b', {}, m.name || m.id), h('span', { class: 'd' }, [m.contextWindow ? `${Math.round(m.contextWindow / 1000)}k context` : '', m.reasoning ? 'reasoning' : '', Array.isArray(m.input) && m.input.includes('image') ? 'images' : ''].filter(Boolean).join(' · '))),
-        current?.id === m.id && current?.provider === m.provider ? icon('check', 'go') : null)))),
-      ]));
+      const row = (m) => {
+        const on = current?.id === m.id && current?.provider === m.provider;
+        return {
+          // The search reads all three: what it is called, its id and its provider.
+          text: [m.name, m.id, m.provider].filter(Boolean).join(' '),
+          node: h('li', {}, h('button', {
+            class: `opt compact${on ? ' on' : ''}`, type: 'button',
+            onclick: async (e) => {
+              e.currentTarget.disabled = true;
+              try {
+                await command({ type: 'set_model', provider: m.provider, modelId: m.id });
+                bar.model = m;
+                sheet.close();
+                refreshAgent();
+              } catch (error) {
+                refill(sheet.body, h('p', { class: 'err' }, error.message));
+              }
+            },
+          }, h('span', { class: 'ol' }, h('b', {}, m.name || m.id), h('span', { class: 'd' }, [m.contextWindow ? `${Math.round(m.contextWindow / 1000)}k context` : '', m.reasoning ? 'reasoning' : '', Array.isArray(m.input) && m.input.includes('image') ? 'images' : ''].filter(Boolean).join(' · '))),
+          on ? icon('check', 'go') : null)),
+        };
+      };
+      refill(sheet.body, models.length ? searchable({
+        search: 'Search models', noun: 'models', headline: 'No model matches', every: 'Show every model',
+        groups: providers.map((provider) => ({
+          label: PROVIDER_NAMES[provider] || models.find((m) => m.provider === provider)?.providerName || provider,
+          rows: models.filter((m) => m.provider === provider).map(row),
+        })),
+      }) : []);
     } catch (error) {
       refill(sheet.body, h('p', { class: 'err' }, error.message));
     }
@@ -2062,11 +2137,19 @@ export function conversation(machineId, sessionId) {
         refreshAgent();
         drawBar();
       };
-      refill(sheet.body, list.names.length
-        ? h('ul', { class: 'opts' }, list.names.map((name) => h('li', {}, h('button', {
+      const row = (name) => ({
+        // The search reads the name and the summary the row already shows.
+        text: `${name} ${list.summary(name)}`,
+        node: h('li', {}, h('button', {
           class: `opt compact${name === list.active ? ' on' : ''}`, type: 'button',
           onclick: () => apply(name).catch((error) => sheet.body.append(failed(error))),
-        }, h('span', { class: 'ol' }, h('b', {}, name), h('span', { class: 'd' }, list.summary(name))), name === list.active ? icon('check', 'go') : null))))
+        }, h('span', { class: 'ol' }, h('b', {}, name), h('span', { class: 'd' }, list.summary(name))), name === list.active ? icon('check', 'go') : null)),
+      });
+      refill(sheet.body, list.names.length
+        ? searchable({
+          search: 'Search profiles', noun: 'profiles', headline: 'No profile matches', every: 'Show every profile',
+          groups: [{ rows: list.names.map(row) }],
+        })
         : h('p', { class: 'hint' }, of.empty));
     } catch (error) {
       refill(sheet.body, failed(error));
@@ -2770,16 +2853,240 @@ export function botDeleteControl(t, target, deleted) {
   };
 }
 
+// The Bots tab's own form: a folder as the reader knows it, and the sheet
+// that makes a private bot.
+
+// A folder as the reader knows it: `~` for the machine's home, the rest after
+// it; anything else stays whole.
+function fromHome(path, home) {
+  const base = String(home || '').replace(/[\\/]+$/, '');
+  const full = String(path || '');
+  if (!base || !full.startsWith(base)) return full;
+  const rest = full.slice(base.length);
+  if (!rest) return '~';
+  return /^[\\/]/.test(rest) ? `~${rest}` : full;
+}
+
+// The form that makes a private bot, from the Bots tab: the machine it lives
+// on, a folder picked from that machine's own list, its name and what it is
+// for. The machine's own rule decides what a valid bot is (`BotSpec::parse`),
+// so all four are required and Create waits until they are there. A refusal
+// says why above the buttons and keeps everything the reader typed.
+function newBotSheet(texts, machines) {
+  const t = (name) => texts[`phone.bots.${name}`] ?? name;
+  const bytes = (text) => new TextEncoder().encode(text).length;
+  const connected = (machines || []).filter((machine) => machine.status === 'connected');
+  const pick = {
+    machine: (connected.find((machine) => machine.host) || connected[0])?.id ?? null, // the host if it is here
+    home: '', // where an empty browse lands: that machine's home
+    folder: '',
+    path: null,
+    entries: null,
+    browsing: false,
+    loading: false,
+    folderError: '',
+    name: '',
+    instructions: '',
+    sending: false,
+    error: '',
+    seq: 0, // the last browse asked for: an older answer is dropped
+  };
+  const selected = () => connected.find((machine) => machine.id === pick.machine) || null;
+  // The machine's rules: words and bytes under its limits, no control
+  // characters in a name and no NUL in instructions.
+  const nameOk = () => pick.name.trim() !== '' && bytes(pick.name) <= 128 && !/[\u0000-\u001f\u007f]/.test(pick.name);
+  const instructionsOk = () => pick.instructions.trim() !== '' &&
+    bytes(pick.instructions) <= 8192 && !pick.instructions.includes('\0');
+  const ready = () => !!selected() && !!pick.folder && nameOk() && instructionsOk();
+
+  const machineList = h('div', {});
+  const folderText = h('bdi', {}); // `bdi`: the path keeps its own reading order inside a cut-at-the-start span
+  const folderPath = h('span', { class: 'path' }, folderText);
+  const changeFolder = h('button', { class: 'btn sec small', type: 'button', onclick: () => browse('') }, t('new_folder_change'));
+  const nameInput = h('input', { type: 'text', autocomplete: 'off', oninput: () => {
+    pick.name = nameInput.value;
+    drawFoot();
+  } });
+  const instructionsInput = h('textarea', { rows: '4', oninput: () => {
+    pick.instructions = instructionsInput.value;
+    drawFoot();
+  } });
+  const form = h('div', { class: 'gform' },
+    h('div', { class: 'field' }, h('span', { class: 'eyebrow', id: 'new-bot-machine' }, t('new_machine')), machineList),
+    h('div', { class: 'field' }, h('span', { class: 'flabel' }, t('folder')),
+      h('span', { class: 'folderrow' }, icon('folder'), folderPath, changeFolder)),
+    h('label', { class: 'field' }, h('span', { class: 'flabel' }, t('new_name')), nameInput),
+    h('label', { class: 'field' }, h('span', { class: 'flabel' }, t('new_instructions')), instructionsInput),
+    h('p', { class: 'hint' }, t('new_hint')));
+  const browseView = h('div', { class: 'gform' });
+  const content = h('div', {});
+
+  const errorLine = h('p', { class: 'err', role: 'alert' });
+  const createLabel = h('span', {}, t('new_create'));
+  const createButton = h('button', { class: 'btn primary', type: 'button', onclick: create }, icon('check'), createLabel);
+  const footer = h('div', { class: 'foot' }, errorLine, createButton,
+    h('button', { class: 'btn sec', type: 'button', onclick: () => shut() }, t('new_cancel')));
+  const { close: shut } = openSheet(t('new_title'), content, { full: true, footer });
+
+  function drawMachines() {
+    const rows = (machines || []).map((machine) => {
+      const status = machineStatus(machine);
+      const checked = machine.id === pick.machine;
+      const selectable = machine.status === 'connected';
+      return h('li', {}, h('button', {
+        class: 'opt', type: 'button', role: 'radio', 'aria-checked': String(checked), disabled: !selectable,
+        onclick: () => choose(machine),
+      },
+      h('span', { class: 'oi' }, icon(machine.status === 'unreachable' ? 'off' : osIcon(machine.os))),
+      h('span', { class: 'ol' },
+        h('b', {}, machine.name, machine.host ? h('span', { class: 'tag' }, 'Host') : null),
+        h('span', {}, [osName(machine.os), status.text, machine.status === 'connected' ? sessionCounts(machine) : null].filter(Boolean).join(' · '))),
+      h('span', { class: 'radio' })));
+    });
+    refill(machineList, machines?.length
+      ? h('ul', { class: 'opts', role: 'radiogroup', 'aria-labelledby': 'new-bot-machine' }, rows)
+      : h('p', { class: 'hint' }, t('new_no_machines')));
+  }
+
+  function drawFolder() {
+    folderText.textContent = pick.folder ? fromHome(pick.folder, pick.home) : t('new_no_folder');
+    changeFolder.disabled = !selected();
+  }
+
+  // The same folder browser the Machines screen uses: the machine's folders,
+  // the parent above them, and the folder the reader is in as the choice.
+  function drawBrowse() {
+    const machine = selected();
+    const parent = parentPath(pick.path);
+    const dirs = (pick.entries || [])
+      .filter((entry) => entry?.dir && entry.name && !entry.name.startsWith('.'))
+      .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+    const on = t('new_folder_on').replace('{machine}', machine?.name || '');
+    const children = [
+      h('h2', { class: 'label eyebrow' }, on),
+      h('div', { class: 'where-row' },
+        h('span', { class: 'path' }, h('bdi', {}, pick.path ? fromHome(pick.path, pick.home) : '~')),
+        h('button', { class: 'btn sec small', type: 'button', disabled: !parent || pick.loading, onclick: () => browse(parent) },
+          icon('up'), t('new_folder_up'))),
+    ];
+    if (pick.loading) {
+      children.push(h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), t('new_folder_loading')));
+    } else if (pick.folderError) {
+      children.push(h('p', { class: 'err', role: 'alert' }, [t('new_folder_failed'), pick.folderError].filter(Boolean).join(' ')),
+        h('button', { class: 'btn sec small', type: 'button', onclick: () => browse(pick.path || '') }, t('new_folder_retry')));
+    } else if (pick.entries) {
+      children.push(dirs.length
+        ? h('ul', { class: 'opts', 'aria-label': on }, dirs.map((entry) => h('li', {}, h('button', {
+          class: 'opt compact', type: 'button', onclick: () => browse(joinPath(pick.path || '', entry.name)),
+        }, h('span', { class: 'oi' }, icon('folder')),
+        h('span', { class: 'ol' }, h('b', {}, entry.name, entry.repo ? h('span', { class: 'tag' }, 'Repo') : null)), icon('chev', 'go')))))
+        : h('p', { class: 'hint' }, t('new_folder_empty')));
+    }
+    children.push(h('button', {
+      class: 'btn primary', type: 'button', disabled: pick.loading || !pick.folder,
+      onclick: () => {
+        pick.browsing = false;
+        draw();
+      },
+    }, t('new_folder_use')));
+    refill(browseView, children);
+  }
+
+  function drawFoot() {
+    createButton.disabled = pick.sending || !ready();
+    createLabel.textContent = pick.sending ? t('new_creating') : t('new_create');
+    errorLine.textContent = pick.error;
+  }
+
+  function draw() {
+    footer.hidden = pick.browsing;
+    if (pick.browsing) {
+      refill(content, browseView);
+      drawBrowse();
+    } else {
+      refill(content, form);
+      drawMachines();
+      drawFolder();
+    }
+    drawFoot();
+  }
+
+  function choose(machine) {
+    if (machine.status !== 'connected' || machine.id === pick.machine) return;
+    pick.machine = machine.id;
+    // A folder is on one machine: another machine starts without one.
+    pick.folder = '';
+    pick.home = '';
+    pick.path = null;
+    pick.entries = null;
+    pick.folderError = '';
+    pick.seq++;
+    drawMachines();
+    drawFolder();
+    drawFoot();
+  }
+
+  async function browse(path) {
+    if (!pick.machine) return;
+    const seq = ++pick.seq;
+    pick.browsing = true;
+    pick.loading = true;
+    pick.folderError = '';
+    draw();
+    try {
+      const data = await request(`api/browse?machine=${encodeURIComponent(pick.machine)}&path=${encodeURIComponent(path)}`);
+      if (seq !== pick.seq) return;
+      if (typeof data?.path !== 'string') throw new Error();
+      pick.path = data.path;
+      // Browsing picks the folder, as on the Machines screen; an empty path
+      // asks for the home, which is what the form shows as `~`.
+      if (!path) pick.home = data.path;
+      pick.folder = data.path;
+      pick.entries = Array.isArray(data.entries) ? data.entries : [];
+    } catch (error) {
+      if (seq !== pick.seq) return;
+      pick.folderError = error.message;
+    }
+    pick.loading = false;
+    draw();
+  }
+
+  async function create() {
+    const machine = selected();
+    if (!machine || !ready() || pick.sending) return;
+    pick.sending = true;
+    pick.error = '';
+    drawFoot();
+    let bot;
+    try {
+      const data = await request('api/bot-create', { machine: machine.id, name: pick.name, cwd: pick.folder, instructions: pick.instructions });
+      if (data?.machine !== machine.id || typeof data.bot?.id !== 'string' || !/^[0-9a-f]{16}$/.test(data.bot.id)) throw new Error();
+      bot = data.bot;
+    } catch (error) {
+      pick.error = error.refused || [400, 404, 501].includes(error.status) ? error.message : t('new_failed');
+      pick.sending = false;
+      drawFoot();
+      return;
+    }
+    shut();
+    location.hash = `#/bots/${encodeURIComponent(machine.id)}/${bot.id}`;
+  }
+
+  draw();
+}
+
 // The Bots tab: each connected machine's bots and what their latest
 // assignment is doing, as Inbox cards. It only reads; a card opens that
-// bot's screen.
+// bot's screen, and its one action makes a new one.
 export function botsOverview(root, texts) {
   const t = (name) => texts[`phone.bots.${name}`];
   const asked = new Map(); // connected machine id -> {bots: null while reading, failed}
   let machines = null;
   let left = false;
   const body = h('div', { class: 'scroll' });
-  root.replaceChildren(navbar(texts['bots.title']), h('main', {}, body));
+  const newBot = h('button', { class: 'btn primary', type: 'button', onclick: () => newBotSheet(texts, machines) },
+    icon('plus'), t('new_title') || 'New bot');
+  root.replaceChildren(navbar(texts['bots.title']), h('main', {}, body), h('div', { class: 'foot' }, newBot));
 
   async function read(machine) {
     const entry = { bots: null, failed: false };
@@ -2821,6 +3128,7 @@ export function botsOverview(root, texts) {
   }
 
   function draw() {
+    newBot.disabled = !machines;
     if (!machines) {
       refill(body, h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), texts['bots.loading']));
       return;

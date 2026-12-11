@@ -64,6 +64,7 @@ mod overlays;
 mod panes;
 mod persistence;
 mod quit;
+pub(crate) mod remote_close;
 mod render;
 mod responsive;
 mod right_sidebar;
