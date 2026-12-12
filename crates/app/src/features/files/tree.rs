@@ -2,7 +2,9 @@
 //! inline create and rename, keyboard navigation), the working-tree changes
 //! and the branches, switched with icon tabs. While the focused tab works on
 //! another machine whose server reads its files, the tree lists that
-//! machine's folder there, read-only ([`FileTreeView::follow_files`]).
+//! machine's folder there ([`FileTreeView::follow_files`]): read-only,
+//! unless that server also changes its files (`fileWrites`), where the
+//! tree's changes run on that machine.
 
 use crate::shared::button::ActionButton;
 use std::collections::{HashMap, HashSet};
@@ -26,9 +28,11 @@ use super::ops::{self, ClipMode, Disk};
 use super::refs::{RefsEvent, RefsView};
 use super::{FileDrag, file_icon, status_color};
 use crate::features::git::{self, Folder, GitSnapshot};
+use crate::features::remote::Runner;
 use crate::platform::ides;
 use crate::shared::{language, themes, ui};
-use pi_rpc::remote::relay::changes;
+use gpui_kit::component::button::ButtonVariant;
+use pi_rpc::remote::relay::{FsChange, changes};
 
 const ROW_HEIGHT: f32 = 26.;
 const INDENT: f32 = 14.;
@@ -498,7 +502,7 @@ impl FileTreeView {
         }
     }
 
-    /// List `folder`, on another machine, in Files, read-only, while the
+    /// List `folder`, on another machine, in Files while the
     /// focused tab works there; `None` lists this computer's tree again, as
     /// it was left. Each machine folder starts closed.
     pub fn follow_files(&mut self, folder: Option<Folder>, cx: &mut Context<Self>) {
@@ -559,15 +563,40 @@ impl FileTreeView {
             .map_or(&self.root, |parked| &parked.root)
     }
 
-    /// Another machine's files aren't changed or opened in an app from
-    /// here: says why, and whether that is so.
+    /// Another machine's files aren't changed from here unless its server
+    /// changes them (`fileWrites`): says why, and whether that is so.
     fn read_only(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(machine) = self.there.as_ref().and_then(Folder::machine) else {
             return false;
         };
+        if crate::features::remote::offers_file_writes(machine, cx) == Some(true) {
+            return false;
+        }
         let why = crate::features::remote::read_only(machine.name(), cx);
         window.push_notification(Notification::info(why), cx);
         true
+    }
+
+    /// Another machine's files aren't opened in an app or shown in a folder
+    /// of this computer's: says why, and whether that is so.
+    fn here_only(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(machine) = self.there.as_ref().and_then(Folder::machine) else {
+            return false;
+        };
+        if crate::features::remote::offers_file_writes(machine, cx) != Some(true) {
+            return self.read_only(window, cx);
+        }
+        let why = language::text(cx, "remote.files_here_only").replace("{}", machine.name());
+        window.push_notification(Notification::info(why), cx);
+        true
+    }
+
+    /// The machine whose folder Files lists, when its server changes its
+    /// files there: what the tree's changes run on. `None` here.
+    fn writer(&self, cx: &App) -> Option<Runner> {
+        let machine = self.there.as_ref().and_then(Folder::machine)?;
+        (crate::features::remote::offers_file_writes(machine, cx) == Some(true))
+            .then(|| machine.clone())
     }
 
     /// Show the file at `path`: in the tab's preview pane, read on its
@@ -1264,7 +1293,7 @@ impl FileTreeView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.read_only(window, cx) {
+        if self.here_only(window, cx) {
             return;
         }
         let (path, _) = self.target();
@@ -1291,7 +1320,7 @@ impl FileTreeView {
     }
 
     fn reveal(&mut self, _: &RevealInFinder, window: &mut Window, cx: &mut Context<Self>) {
-        if self.read_only(window, cx) {
+        if self.here_only(window, cx) {
             return;
         }
         let (path, _) = self.target();
@@ -1313,10 +1342,7 @@ impl FileTreeView {
         let Some((path, is_dir)) = self.target_entry() else {
             return;
         };
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let name = self.disk().file_name(&path).unwrap_or_default();
         // Like Finder: the name is selected, the extension is not.
         let stem = match name.rfind('.') {
             Some(dot) if !is_dir && dot > 0 => dot,
@@ -1337,16 +1363,34 @@ impl FileTreeView {
         let Some((path, is_dir)) = self.target_entry() else {
             return;
         };
-        let parent = parent_of(&path);
-        let could_not_duplicate = language::text(cx, "files.tree.could_not_duplicate");
         let disk = self.disk();
+        let parent = parent_of(disk, &path);
+        let could_not_duplicate = language::text(cx, "files.tree.could_not_duplicate");
+        let writer = self.writer(cx);
         self.run(
-            vec![parent],
+            vec![parent.clone()],
             move || {
-                let dest = ops::copy_name(disk, &path, is_dir, |p| p.symlink_metadata().is_ok());
-                changes::copy_all(&path, &dest)
+                let failed =
+                    |e: String| format!("{could_not_duplicate} “{}”: {e}", file_name(disk, &path));
+                let Some(runner) = writer else {
+                    let dest =
+                        ops::copy_name(disk, &path, is_dir, |p| p.symlink_metadata().is_ok());
+                    return changes::copy_all(&path, &dest)
+                        .map(|_| dest)
+                        .map_err(|e| failed(e.to_string()));
+                };
+                let taken = names_there(&runner, &parent).map_err(failed)?;
+                let dest = ops::copy_name(disk, &path, is_dir, |p| {
+                    disk.file_name(p).is_some_and(|name| taken.contains(&name))
+                });
+                let copy = FsChange::Copy {
+                    from: there(&path),
+                    to: there(&dest),
+                };
+                runner
+                    .change(&copy)
                     .map(|_| dest)
-                    .map_err(|e| format!("{could_not_duplicate} “{}”: {e}", file_name(&path)))
+                    .map_err(|refused| failed(refused.message))
             },
             |this, dest, _, cx| {
                 this.selected = Some(dest);
@@ -1389,36 +1433,76 @@ impl FileTreeView {
         let dir = ops::paste_dir(disk, &target, target_is_dir, &source);
         let mut dirs = vec![dir.clone()];
         if mode == ClipMode::Cut {
-            dirs.push(parent_of(&source));
+            dirs.push(parent_of(disk, &source));
         }
         let into = dir.clone();
         let could_not_paste = language::text(cx, "files.tree.could_not_paste");
         let no_longer_exists = language::text(cx, "files.tree.no_longer_exists");
         let words = ops::Words::read(cx);
+        let writer = self.writer(cx);
         self.run(
             dirs,
             move || {
-                let exists = |p: &Path| p.symlink_metadata().is_ok();
-                if !exists(&source) {
-                    return Err(format!("“{}” {no_longer_exists}", file_name(&source)));
-                }
+                let failed =
+                    |e: String| format!("{could_not_paste} “{}”: {e}", file_name(disk, &source));
+                let gone = || format!("“{}” {no_longer_exists}", file_name(disk, &source));
+                let Some(runner) = writer else {
+                    let exists = |p: &Path| p.symlink_metadata().is_ok();
+                    if !exists(&source) {
+                        return Err(gone());
+                    }
+                    let Some(dest) = ops::paste_destination(
+                        disk,
+                        &source,
+                        source.is_dir(),
+                        &into,
+                        mode,
+                        &words,
+                        exists,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    match mode {
+                        ClipMode::Copy => changes::copy_all(&source, &dest),
+                        ClipMode::Cut => changes::move_entry(&source, &dest),
+                    }
+                    .map_err(|e| failed(e.to_string()))?;
+                    return Ok(Some((source, dest)));
+                };
+                // Whether it is still there, and a folder, as its own
+                // folder lists it there; then the names taken where it goes.
+                let name = disk.file_name(&source).ok_or_else(gone)?;
+                let from = parent_of(disk, &source);
+                let source_is_dir = runner
+                    .list(&from, true)
+                    .map_err(failed)?
+                    .entries
+                    .into_iter()
+                    .find(|entry| entry.name == name)
+                    .ok_or_else(gone)?
+                    .is_dir;
+                let taken = names_there(&runner, &into).map_err(failed)?;
                 let Some(dest) = ops::paste_destination(
                     disk,
                     &source,
-                    source.is_dir(),
+                    source_is_dir,
                     &into,
                     mode,
                     &words,
-                    exists,
+                    |p| disk.file_name(p).is_some_and(|name| taken.contains(&name)),
                 )?
                 else {
                     return Ok(None);
                 };
-                match mode {
-                    ClipMode::Copy => changes::copy_all(&source, &dest),
-                    ClipMode::Cut => changes::move_entry(&source, &dest),
-                }
-                .map_err(|e| format!("{could_not_paste} “{}”: {e}", file_name(&source)))?;
+                let (from, to) = (there(&source), there(&dest));
+                let change = match mode {
+                    ClipMode::Copy => FsChange::Copy { from, to },
+                    ClipMode::Cut => FsChange::Rename { from, to },
+                };
+                runner
+                    .change(&change)
+                    .map_err(|refused| failed(refused.message))?;
                 Ok(Some((source, dest)))
             },
             move |this, moved, _, cx| {
@@ -1448,9 +1532,11 @@ impl FileTreeView {
         let Some((path, _)) = self.target_entry() else {
             return;
         };
-        let parent = parent_of(&path);
+        let disk = self.disk();
+        let parent = parent_of(disk, &path);
         let could_not_move = language::text(cx, "files.tree.could_not_move");
         let to_trash = language::text(cx, "files.tree.to_trash");
+        let writer = self.writer(cx);
         // Keep the place in the list: the next row, else the previous one.
         let next = self.row_index(&path).and_then(|ix| {
             let depth = self.rows[ix].depth;
@@ -1463,19 +1549,123 @@ impl FileTreeView {
                 _ => None,
             }
         });
+        let asked = writer.clone();
         self.run(
             vec![parent],
             move || {
-                changes::move_to_trash(&path)
+                let failed = |e: String| {
+                    format!(
+                        "{could_not_move} “{}” {to_trash}: {e}",
+                        file_name(disk, &path)
+                    )
+                };
+                // `Some(why)`: that machine has no trash for it.
+                let Some(runner) = asked else {
+                    return changes::move_to_trash(&path)
+                        .map(|_| (path.clone(), None))
+                        .map_err(failed);
+                };
+                let trash = FsChange::Delete {
+                    path: there(&path),
+                    permanent: false,
+                };
+                match runner.change(&trash) {
+                    Ok(()) => Ok((path.clone(), None)),
+                    Err(refused) if refused.no_trash => Ok((path.clone(), Some(refused.message))),
+                    Err(refused) => Err(failed(refused.message)),
+                }
+            },
+            move |this, (path, no_trash), window, cx| match (no_trash, writer) {
+                (Some(why), Some(runner)) => {
+                    this.confirm_delete_for_good(path, runner, why, next, window, cx)
+                }
+                _ => this.deleted(&path, next, cx),
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// `path` is gone: the selection moves to `next`.
+    fn deleted(&mut self, path: &Path, next: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.forget(path);
+        self.selected = next;
+        self.rebuild_rows();
+        cx.notify();
+    }
+
+    /// `path`, on the machine `runner` reaches, couldn't go to a trash there
+    /// (`why`, as its server said it): ask before deleting it for good, and
+    /// only then do.
+    fn confirm_delete_for_good(
+        &mut self,
+        path: PathBuf,
+        runner: Runner,
+        why: String,
+        next: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = file_name(Disk::There, &path);
+        let why = why
+            .strip_prefix(&format!("{}: ", runner.name()))
+            .unwrap_or(&why)
+            .to_string();
+        let title = language::text(cx, "files.tree.delete_for_good_title").replace("{name}", &name);
+        let description = language::text(cx, "files.tree.delete_for_good_why")
+            .replace("{name}", &name)
+            .replace("{machine}", runner.name())
+            .replace("{reason}", &why);
+        let delete = language::text(cx, "files.tree.delete_for_good");
+        let this = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (this, path, runner, next) =
+                (this.clone(), path.clone(), runner.clone(), next.clone());
+            alert
+                .title(title.clone())
+                .description(description.clone())
+                .ok_text(delete.clone())
+                .ok_variant(ButtonVariant::Danger)
+                .show_cancel(true)
+                .on_ok(move |_, window, cx| {
+                    let (path, runner, next) = (path.clone(), runner.clone(), next.clone());
+                    let _ = this.update(cx, |this, cx| {
+                        this.delete_for_good(path, runner, next, window, cx)
+                    });
+                    true
+                })
+        });
+    }
+
+    /// Delete `path`, on the machine `runner` reaches, for good.
+    fn delete_for_good(
+        &mut self,
+        path: PathBuf,
+        runner: Runner,
+        next: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let could_not_delete = language::text(cx, "files.tree.could_not_delete");
+        self.run(
+            vec![parent_of(Disk::There, &path)],
+            move || {
+                let delete = FsChange::Delete {
+                    path: there(&path),
+                    permanent: true,
+                };
+                runner
+                    .change(&delete)
                     .map(|_| path.clone())
-                    .map_err(|e| format!("{could_not_move} “{}” {to_trash}: {e}", file_name(&path)))
+                    .map_err(|refused| {
+                        format!(
+                            "{could_not_delete} “{}”: {}",
+                            file_name(Disk::There, &path),
+                            refused.message
+                        )
+                    })
             },
-            move |this, path, _, cx| {
-                this.forget(&path);
-                this.selected = next;
-                this.rebuild_rows();
-                cx.notify();
-            },
+            move |this, path, _, cx| this.deleted(&path, next, cx),
             window,
             cx,
         );
@@ -1508,20 +1698,35 @@ impl FileTreeView {
     /// `from` now lives at `to`: open folders, the selection and the
     /// clipboard follow it; its cached listings are dropped and re-read.
     fn moved(&mut self, from: &Path, to: &Path) {
+        let disk = self.disk();
         let follow = |path: &Path| -> Option<PathBuf> {
-            let rest = path.strip_prefix(from).ok()?;
-            Some(if rest.as_os_str().is_empty() {
-                to.to_path_buf()
-            } else {
-                to.join(rest)
-            })
+            match disk {
+                Disk::Here => {
+                    let rest = path.strip_prefix(from).ok()?;
+                    Some(if rest.as_os_str().is_empty() {
+                        to.to_path_buf()
+                    } else {
+                        to.join(rest)
+                    })
+                }
+                Disk::There => {
+                    let path = path.to_string_lossy();
+                    let from = from.to_string_lossy();
+                    let rest = gentle_core::remote_path::relative(&path, &from)?;
+                    Some(if rest.is_empty() {
+                        to.to_path_buf()
+                    } else {
+                        disk.join(to, rest)
+                    })
+                }
+            }
         };
         self.expanded = self
             .expanded
             .drain()
             .map(|p| follow(&p).unwrap_or(p))
             .collect();
-        self.children.retain(|dir, _| !dir.starts_with(from));
+        self.children.retain(|dir, _| !disk.inside(dir, from));
         if let Some(path) = self.selected.as_deref().and_then(follow) {
             self.selected = Some(path);
         }
@@ -1534,19 +1739,20 @@ impl FileTreeView {
 
     /// `path` is gone: drop what the tree remembers under it.
     fn forget(&mut self, path: &Path) {
-        self.expanded.retain(|p| !p.starts_with(path));
-        self.children.retain(|dir, _| !dir.starts_with(path));
+        let disk = self.disk();
+        self.expanded.retain(|p| !disk.inside(p, path));
+        self.children.retain(|dir, _| !disk.inside(dir, path));
         if self
             .selected
             .as_deref()
-            .is_some_and(|p| p.starts_with(path))
+            .is_some_and(|p| disk.inside(p, path))
         {
             self.selected = None;
         }
         if self
             .clipboard
             .as_ref()
-            .is_some_and(|(p, _)| p.starts_with(path))
+            .is_some_and(|(p, _)| disk.inside(p, path))
         {
             self.clipboard = None;
         }
@@ -1564,7 +1770,7 @@ impl FileTreeView {
         let dir = if target_is_dir {
             target
         } else {
-            parent_of(&target)
+            parent_of(self.disk(), &target)
         };
         if dir != self.root
             && self.expanded.insert(dir.clone())
@@ -1658,33 +1864,48 @@ impl FileTreeView {
                         return;
                     }
                 };
-                if from.file_name().is_some_and(|n| n == name) {
+                let disk = self.disk();
+                if disk.file_name(&from).is_some_and(|n| n == name) {
                     return;
                 }
-                let to = from.with_file_name(name);
+                let parent = parent_of(disk, &from);
+                let to = disk.join(&parent, name);
                 let could_not_rename = language::text(cx, "files.tree.could_not_rename");
                 let already_exists = language::text(cx, "files.ops.already_exists");
+                let writer = self.writer(cx);
                 self.run(
-                    vec![parent_of(&from)],
+                    vec![parent],
                     move || {
+                        let failed = |why: String| {
+                            format!("{could_not_rename} “{}”: {why}", file_name(disk, &from))
+                        };
+                        if let Some(runner) = writer {
+                            let rename = FsChange::Rename {
+                                from: there(&from),
+                                to: there(&to),
+                            };
+                            return runner
+                                .change(&rename)
+                                .map(|_| (from.clone(), to))
+                                .map_err(|refused| failed(refused.message));
+                        }
                         changes::rename(&from, &to)
                             .map(|_| (from.clone(), to))
                             .map_err(|e| {
-                                let why = if e.kind() == std::io::ErrorKind::AlreadyExists {
+                                failed(if e.kind() == std::io::ErrorKind::AlreadyExists {
                                     already_exists
                                 } else {
                                     e.to_string()
-                                };
-                                format!("{could_not_rename} “{}”: {why}", file_name(&from))
+                                })
                             })
                     },
-                    |this, (from, to), _, cx| {
+                    move |this, (from, to), _, cx| {
                         this.moved(&from, &to);
                         this.selected = Some(to.clone());
                         let reopened: Vec<PathBuf> = this
                             .expanded
                             .iter()
-                            .filter(|p| p.starts_with(&to))
+                            .filter(|p| disk.inside(p, &to))
                             .cloned()
                             .collect();
                         this.reload_dirs(reopened, cx);
@@ -1709,23 +1930,36 @@ impl FileTreeView {
                 };
                 let created = path.clone();
                 let could_not_create = language::text(cx, "files.tree.could_not_create");
+                let disk = self.disk();
+                let writer = self.writer(cx);
                 self.run(
                     vec![dir.clone()],
                     move || {
+                        let failed = |why: String| {
+                            format!("{could_not_create} “{}”: {why}", file_name(disk, &created))
+                        };
+                        if let Some(runner) = writer {
+                            let create = FsChange::Create {
+                                path: there(&created),
+                                is_dir,
+                            };
+                            return runner
+                                .change(&create)
+                                .map(|_| created.clone())
+                                .map_err(|refused| failed(refused.message));
+                        }
                         changes::create(&created, is_dir)
                             .map(|_| created.clone())
-                            .map_err(|e| {
-                                format!("{could_not_create} “{}”: {e}", file_name(&created))
-                            })
+                            .map_err(|e| failed(e.to_string()))
                     },
-                    move |this, path, _, cx| {
+                    move |this, path, window, cx| {
                         // `a/b/c.rs` shows with its new folders open.
-                        let folders: Vec<PathBuf> = path
-                            .ancestors()
-                            .skip(1)
-                            .take_while(|p| *p != dir)
-                            .map(Path::to_path_buf)
-                            .collect();
+                        let mut folders = Vec::new();
+                        let mut up = disk.parent(&path);
+                        while let Some(folder) = up.filter(|folder| *folder != dir) {
+                            up = disk.parent(&folder);
+                            folders.push(folder);
+                        }
                         for folder in folders {
                             if this.expanded.insert(folder.clone()) {
                                 this.load_dir(folder, cx);
@@ -1733,7 +1967,8 @@ impl FileTreeView {
                         }
                         this.selected = Some(path.clone());
                         if !is_dir {
-                            cx.emit(FileTreeEvent::Open(path));
+                            // Read on its machine when it was made there.
+                            this.open_file(path, window, cx);
                         }
                         cx.notify();
                     },
@@ -2046,9 +2281,14 @@ impl FileTreeView {
         let menu = menu
             .action_context(self.focus.clone())
             .min_w(rems(250. / 16.).to_pixels(rem_size));
-        if let Some(machine) = self.there.as_ref().and_then(Folder::machine) {
+        if let Some(machine) = self.there.as_ref().and_then(Folder::machine)
+            && crate::features::remote::offers_file_writes(machine, cx) != Some(true)
+        {
             return self.read_only_menu(menu, is_dir, machine.name(), cx);
         }
+        // Another machine's file isn't one to open in an app or show in a
+        // folder here.
+        let here = self.there.is_none();
         let menu = if is_dir {
             menu.item(item(
                 "files.tree.menu_new_file",
@@ -2072,11 +2312,14 @@ impl FileTreeView {
                     IconName::Plus,
                     Box::new(OpenInNewTab),
                 ))
-                .item(item(
-                    "files.tree.menu_open_default",
-                    IconName::ArrowUpRight,
-                    Box::new(OpenWithDefaultApp),
-                ))
+                .item(
+                    item(
+                        "files.tree.menu_open_default",
+                        IconName::ArrowUpRight,
+                        Box::new(OpenWithDefaultApp),
+                    )
+                    .disabled(!here),
+                )
         };
         let menu = menu
             .separator()
@@ -2096,11 +2339,14 @@ impl FileTreeView {
                 Box::new(CopyRelativePath),
             ))
             .separator()
-            .item(item(
-                reveal_key(),
-                IconName::FolderInput,
-                Box::new(RevealInFinder),
-            ))
+            .item(
+                item(
+                    reveal_key(),
+                    IconName::FolderInput,
+                    Box::new(RevealInFinder),
+                )
+                .disabled(!here),
+            )
             .separator();
         let menu = if entry {
             menu.item(item(
@@ -2625,14 +2871,29 @@ fn status_letter(status: char) -> char {
     if status == '?' { 'U' } else { status }
 }
 
-fn file_name(path: &Path) -> String {
-    path.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
+fn file_name(disk: Disk, path: &Path) -> String {
+    disk.file_name(path)
         .unwrap_or_else(|| path.display().to_string())
 }
 
-fn parent_of(path: &Path) -> PathBuf {
-    path.parent().unwrap_or(path).to_path_buf()
+fn parent_of(disk: Disk, path: &Path) -> PathBuf {
+    disk.parent(path).unwrap_or_else(|| path.to_path_buf())
+}
+
+/// A path of the machine Files lists, as its server takes it.
+fn there(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// The names in the folder `dir` of the machine `runner` reaches, ignored
+/// ones included: what a copy's name must not take there.
+fn names_there(runner: &Runner, dir: &Path) -> Result<HashSet<String>, String> {
+    Ok(runner
+        .list(dir, true)?
+        .entries
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect())
 }
 
 fn paths(state: &GitState) -> Vec<&str> {
@@ -3514,5 +3775,356 @@ mod remote_tests {
         tree.update(cx, |tree, cx| tree.follow_files(None, cx));
         assert_eq!(rows(&tree, cx), here, "as it was left");
         let _ = std::fs::remove_dir_all(&local);
+    }
+
+    /// A tree listing the folder `there` of a machine of the list whose
+    /// server says `hello`; that folder is `here` on this computer (a
+    /// played machine), and the tree's window shows dialogs.
+    #[cfg(unix)]
+    struct OnMachine<'a> {
+        tree: Entity<FileTreeView>,
+        folder: Folder,
+        heard: git::tests::Heard,
+        cx: &'a mut VisualTestContext,
+        _kept: std::net::TcpStream,
+    }
+
+    #[cfg(unix)]
+    fn on_machine<'a>(
+        hello: serde_json::Value,
+        there: &Path,
+        here: &Path,
+        tag: &str,
+        cx: &'a mut TestAppContext,
+    ) -> OnMachine<'a> {
+        use crate::features::remote::{self, SavedMachine, SessionRef};
+        use gentle_core::remote_machines::SshAddress;
+        use pi_rpc::remote::relay::SessionInfo;
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(super::ShowIgnored {
+                value: false,
+                path: None,
+            });
+        });
+        let (local, store) = (
+            scratch(&format!("{tag}-here")),
+            scratch(&format!("{tag}-store")),
+        );
+        let saved = SavedMachine::over_ssh(&SshAddress::parse("me@studio").unwrap());
+        let at = SessionRef {
+            machine: saved.fingerprint.clone(),
+            machine_name: saved.name.clone(),
+            session: "far".into(),
+            title: "far".into(),
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let ours = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let kept = listener.accept().unwrap().0;
+        let connection =
+            pi_rpc::remote::Connection::plain(pi_rpc::remote::Stream::Tcp(ours), "studio".into())
+                .unwrap();
+        let (played, heard) = git::tests::connection_at(there, here);
+        let session = SessionInfo {
+            cwd: Some(there.to_string_lossy().into_owned()),
+            ..SessionInfo::named("far", "far")
+        };
+        let folder = cx.update(|cx| {
+            remote::load(
+                Some(store.join("settings.json")),
+                Some(store.join("remote")),
+                false,
+                cx,
+            );
+            remote::serve_machine(saved, connection, &hello, vec![session], cx);
+            remote::run_over(&at.machine, played, cx);
+            remote::files_folder(&at, cx).expect("its files are listed there")
+        });
+        let mut built = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let tree = gpui_kit::AppContext::new(cx, |cx| FileTreeView::new(local, window, cx));
+            built = Some(tree.clone());
+            gpui_kit::base::Root::new(tree, window, cx)
+        });
+        let tree = built.expect("the tree was built");
+        tree.update(cx, |tree, cx| tree.follow_files(Some(folder.clone()), cx));
+        cx.run_until_parked();
+        OnMachine {
+            tree,
+            folder,
+            heard,
+            cx,
+            _kept: kept,
+        }
+    }
+
+    #[cfg(unix)]
+    type Act = fn(&mut FileTreeView, &mut gpui_kit::Window, &mut gpui_kit::Context<FileTreeView>);
+
+    /// Select `path` (`None`: the root) and do `act`, then wait for it.
+    #[cfg(unix)]
+    fn act_on(
+        tree: &Entity<FileTreeView>,
+        path: Option<PathBuf>,
+        act: Act,
+        cx: &mut VisualTestContext,
+    ) {
+        cx.update(|window, cx| {
+            tree.update(cx, |tree, cx| {
+                tree.selected = path;
+                act(tree, window, cx);
+            })
+        });
+        cx.run_until_parked();
+    }
+
+    /// Type `name` into the tree's name field and press Enter, then wait.
+    #[cfg(unix)]
+    fn name(tree: &Entity<FileTreeView>, name: &str, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            tree.update(cx, |tree, cx| {
+                let input = tree.editing.as_ref().expect("a name field").input.clone();
+                input.update(cx, |state, cx| {
+                    state.set_value(name.to_string(), window, cx)
+                });
+                tree.finish_edit(true, window, cx);
+            })
+        });
+        cx.run_until_parked();
+    }
+
+    /// The `type`s of the file changes `heard` was asked for, with their
+    /// paths (`path`, or `from` and `to`) and `permanent`.
+    #[cfg(unix)]
+    fn changes_asked(heard: &git::tests::Heard) -> Vec<serde_json::Value> {
+        heard
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| {
+                ["fs_create", "fs_rename", "fs_copy", "fs_delete"]
+                    .contains(&m["type"].as_str().unwrap_or_default())
+            })
+            .map(|m| {
+                let mut m = m.clone();
+                m.as_object_mut().unwrap().remove("id");
+                m
+            })
+            .collect()
+    }
+
+    /// S6: on a machine whose server changes its files (`fileWrites`),
+    /// New File, New Folder, Rename, Duplicate, Copy/Cut and Paste make
+    /// their change there, and the tree lists it; a new file opens read
+    /// there. Open in an app and Reveal still say why they don't.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_machine_that_changes_its_files_changes_them_there(cx: &mut TestAppContext) {
+        let here = scratch("writes-there");
+        std::fs::create_dir_all(here.join("docs")).unwrap();
+        std::fs::write(here.join("notes.md"), "notes").unwrap();
+        let there = PathBuf::from(format!("/gs-tree-writes-{}/app", std::process::id()));
+        let hello = serde_json::json!({"type": "hello", "version": 1,
+            "files": true, "fileWrites": true});
+        let opened: Rc<RefCell<Vec<OpenFile>>> = Rc::default();
+        let seen = opened.clone();
+        cx.update(|cx| {
+            cx.on_action(move |open: &OpenFile, _| seen.borrow_mut().push(open.clone()));
+        });
+        let OnMachine {
+            tree,
+            folder,
+            heard,
+            cx,
+            ..
+        } = on_machine(hello, &there, &here, "writes", cx);
+        let at = |name: &str| folder.join(name);
+        assert_eq!(rows(&tree, cx), vec![at("docs"), at("notes.md")]);
+
+        // A new file, made there, listed and opened there.
+        act_on(&tree, None, |t, w, cx| t.new_file(&NewFile, w, cx), cx);
+        name(&tree, "todo.txt", cx);
+        assert!(here.join("todo.txt").is_file());
+        assert!(rows(&tree, cx).contains(&at("todo.txt")));
+        assert_eq!(
+            *opened.borrow(),
+            [OpenFile {
+                root: folder.clone(),
+                path: at("todo.txt"),
+            }]
+        );
+        // A new folder.
+        act_on(&tree, None, |t, w, cx| t.new_folder(&NewFolder, w, cx), cx);
+        name(&tree, "assets", cx);
+        assert!(here.join("assets").is_dir());
+        assert!(rows(&tree, cx).contains(&at("assets")));
+
+        // Renamed there.
+        let notes = Some(at("notes.md"));
+        act_on(&tree, notes, |t, w, cx| t.rename(&Rename, w, cx), cx);
+        name(&tree, "readme.md", cx);
+        assert!(!here.join("notes.md").exists());
+        assert_eq!(
+            std::fs::read_to_string(here.join("readme.md")).unwrap(),
+            "notes"
+        );
+        let shown = rows(&tree, cx);
+        assert!(shown.contains(&at("readme.md")) && !shown.contains(&at("notes.md")));
+
+        // Duplicated beside itself there.
+        let readme = Some(at("readme.md"));
+        act_on(
+            &tree,
+            readme.clone(),
+            |t, w, cx| t.duplicate(&Duplicate, w, cx),
+            cx,
+        );
+        assert_eq!(
+            std::fs::read_to_string(here.join("readme copy.md")).unwrap(),
+            "notes"
+        );
+        assert!(rows(&tree, cx).contains(&at("readme copy.md")));
+
+        // Copied, then cut, into a folder there.
+        let docs = Some(at("docs"));
+        act_on(&tree, readme, |t, w, cx| t.copy(&CopyEntry, w, cx), cx);
+        act_on(
+            &tree,
+            docs.clone(),
+            |t, w, cx| t.paste(&PasteEntry, w, cx),
+            cx,
+        );
+        assert!(here.join("readme.md").is_file() && here.join("docs/readme.md").is_file());
+        let todo = Some(at("todo.txt"));
+        act_on(&tree, todo, |t, w, cx| t.cut(&CutEntry, w, cx), cx);
+        act_on(&tree, docs, |t, w, cx| t.paste(&PasteEntry, w, cx), cx);
+        assert!(!here.join("todo.txt").exists() && here.join("docs/todo.txt").is_file());
+        let shown = rows(&tree, cx);
+        assert!(shown.contains(&at("docs/todo.txt")) && !shown.contains(&at("todo.txt")));
+
+        let path = |name: &str| serde_json::json!(at(name).to_string_lossy());
+        assert_eq!(
+            changes_asked(&heard),
+            [
+                serde_json::json!({"type": "fs_create", "path": path("todo.txt"), "isDir": false}),
+                serde_json::json!({"type": "fs_create", "path": path("assets"), "isDir": true}),
+                serde_json::json!({"type": "fs_rename", "from": path("notes.md"), "to": path("readme.md")}),
+                serde_json::json!({"type": "fs_copy", "from": path("readme.md"), "to": path("readme copy.md")}),
+                serde_json::json!({"type": "fs_copy", "from": path("readme.md"), "to": path("docs/readme.md")}),
+                serde_json::json!({"type": "fs_rename", "from": path("todo.txt"), "to": path("docs/todo.txt")}),
+            ]
+        );
+
+        // Open in an app and Reveal act on this computer: each says why
+        // not, and nothing is asked there.
+        let asked = heard.lock().unwrap().len();
+        let here_only: [Act; 2] = [
+            |t, w, cx| t.reveal(&RevealInFinder, w, cx),
+            |t, w, cx| t.open_with_default_app(&OpenWithDefaultApp, w, cx),
+        ];
+        for act in here_only {
+            let toasts = cx.update(|window, cx| window.notifications(cx).len());
+            act_on(&tree, Some(at("readme.md")), act, cx);
+            assert_eq!(
+                cx.update(|window, cx| window.notifications(cx).len()),
+                toasts + 1
+            );
+        }
+        assert_eq!(heard.lock().unwrap().len(), asked);
+        let _ = std::fs::remove_dir_all(&here);
+    }
+
+    /// S2: Move to Trash on a machine with no trash for it asks before
+    /// deleting it for good: cancelled, it stays; confirmed, it is gone
+    /// there and from the tree.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn without_a_trash_there_it_asks_before_deleting_for_good(cx: &mut TestAppContext) {
+        let here = scratch("no-trash-there");
+        std::fs::write(here.join("old.log"), "x").unwrap();
+        std::fs::write(here.join("keep.md"), "x").unwrap();
+        let there = PathBuf::from(format!("/gs-tree-no-trash-{}/app", std::process::id()));
+        let hello = serde_json::json!({"type": "hello", "version": 1,
+            "files": true, "fileWrites": true});
+        let OnMachine {
+            tree,
+            folder,
+            heard,
+            cx,
+            ..
+        } = on_machine(hello, &there, &here, "no-trash", cx);
+        let at = |name: &str| folder.join(name);
+        let asking =
+            |cx: &mut VisualTestContext| cx.update(|window, cx| window.has_active_dialog(cx));
+        let trash: Act = |t, w, cx| t.move_to_trash(&MoveToTrash, w, cx);
+
+        // Cancelled: nothing more is asked, and it stays.
+        act_on(&tree, Some(at("keep.md")), trash, cx);
+        assert!(asking(cx), "asks before deleting for good");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!asking(cx));
+        assert!(here.join("keep.md").is_file());
+
+        // Confirmed: deleted for good there, and gone from the tree.
+        act_on(&tree, Some(at("old.log")), trash, cx);
+        assert!(asking(cx));
+        assert!(here.join("old.log").is_file(), "nothing deleted yet");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(!asking(cx));
+        assert!(!here.join("old.log").exists());
+        assert_eq!(rows(&tree, cx), vec![at("keep.md")]);
+
+        let path = |name: &str| serde_json::json!(at(name).to_string_lossy());
+        assert_eq!(
+            changes_asked(&heard),
+            [
+                serde_json::json!({"type": "fs_delete", "path": path("keep.md"), "permanent": false}),
+                serde_json::json!({"type": "fs_delete", "path": path("old.log"), "permanent": false}),
+                serde_json::json!({"type": "fs_delete", "path": path("old.log"), "permanent": true}),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&here);
+    }
+
+    /// S4: a machine of the list whose server doesn't change its files
+    /// (no `fileWrites`) keeps today's read-only tree: each change says
+    /// why it isn't made, and nothing is asked there.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_machine_that_only_reads_its_files_keeps_them_read_only(cx: &mut TestAppContext) {
+        let here = scratch("reads-there");
+        std::fs::write(here.join("notes.md"), "notes").unwrap();
+        let there = PathBuf::from(format!("/gs-tree-reads-{}/app", std::process::id()));
+        let hello = serde_json::json!({"type": "hello", "version": 1, "files": true});
+        let OnMachine {
+            tree,
+            folder,
+            heard,
+            cx,
+            ..
+        } = on_machine(hello, &there, &here, "reads", cx);
+        let notes = folder.join("notes.md");
+        assert_eq!(rows(&tree, cx), vec![notes.clone()]);
+        let acts: [Act; 4] = [
+            |t, w, cx| t.new_file(&NewFile, w, cx),
+            |t, w, cx| t.rename(&Rename, w, cx),
+            |t, w, cx| t.duplicate(&Duplicate, w, cx),
+            |t, w, cx| t.move_to_trash(&MoveToTrash, w, cx),
+        ];
+        for act in acts {
+            let toasts = cx.update(|window, cx| window.notifications(cx).len());
+            act_on(&tree, Some(notes.clone()), act, cx);
+            assert_eq!(
+                cx.update(|window, cx| window.notifications(cx).len()),
+                toasts + 1
+            );
+            tree.read_with(cx, |tree, _| assert!(tree.editing.is_none()));
+        }
+        assert!(changes_asked(&heard).is_empty());
+        assert!(here.join("notes.md").is_file());
+        let _ = std::fs::remove_dir_all(&here);
     }
 }

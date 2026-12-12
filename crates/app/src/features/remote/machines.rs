@@ -138,6 +138,10 @@ pub struct Machine {
     /// the machine's owner: its tabs' Files show them there, read-only
     /// ([`files_folder`]).
     files: bool,
+    /// Its server said in its `hello` that it creates, renames, copies and
+    /// deletes its files for the machine's owner: its tabs' Files change
+    /// them there ([`offers_file_writes`]).
+    file_writes: bool,
     /// Its server said in its `hello` that it signs in to providers there
     /// for the machine's owner, with its own helper and `auth.json`: its
     /// tabs' Sign in acts there ([`login_target`]).
@@ -691,6 +695,7 @@ impl Machine {
             exec: false,
             engram: false,
             files: false,
+            file_writes: false,
             login: false,
             runner,
             last_seen: None,
@@ -1948,6 +1953,7 @@ fn attached(
     machine.exec = plain::runs_exec(hello);
     machine.engram = plain::runs_engram(hello);
     machine.files = plain::runs_files(hello);
+    machine.file_writes = plain::runs_file_writes(hello);
     machine.login = plain::runs_login(hello);
     machine
         .runner
@@ -2715,6 +2721,7 @@ fn unreached(saved: Saved, state: State) -> Machine {
         exec: false,
         engram: false,
         files: false,
+        file_writes: false,
         login: false,
         runner,
         last_seen: None,
@@ -2800,6 +2807,13 @@ pub fn engram_machines(cx: &App) -> Vec<EngramMachine> {
 /// connection serves any more.
 pub fn offers_files(runner: &Runner, cx: &App) -> Option<bool> {
     offers(runner, |machine| machine.files, cx)
+}
+
+/// Whether the machine `runner` reaches is still in the list, as
+/// [`offers_files`] says it, and its server creates, renames, copies and
+/// deletes its files.
+pub fn offers_file_writes(runner: &Runner, cx: &App) -> Option<bool> {
+    offers(runner, |machine| machine.file_writes, cx)
 }
 
 /// Whether the machine `runner` reaches is still in the list, as
@@ -2944,6 +2958,7 @@ pub(crate) fn serve_machine(
     machine.exec = plain::runs_exec(hello);
     machine.engram = plain::runs_engram(hello);
     machine.files = plain::runs_files(hello);
+    machine.file_writes = plain::runs_file_writes(hello);
     machine.login = plain::runs_login(hello);
     machine.list(sessions);
     cx.global_mut::<Remote>().machines.list.push(machine);

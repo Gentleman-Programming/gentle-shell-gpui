@@ -1685,6 +1685,10 @@
   "files.tree.no_longer_exists": "ya no existe",
   "files.tree.could_not_move": "No se pudo mover",
   "files.tree.to_trash": "a la papelera",
+  "files.tree.could_not_delete": "No se pudo eliminar",
+  "files.tree.delete_for_good_title": "¿Eliminar “{name}” de forma permanente?",
+  "files.tree.delete_for_good_why": "No se pudo mover “{name}” a la papelera en {machine}: {reason}. ¿Eliminarlo de forma permanente? No se puede deshacer.",
+  "files.tree.delete_for_good": "Eliminar de forma permanente",
   "files.tree.could_not_rename": "No se pudo renombrar",
   "files.tree.could_not_create": "No se pudo crear",
   "files.viewer.plain_text": "Texto sin formato",
@@ -4027,5 +4031,6 @@
   "remote.terminal_offline": "No hay conexión con {}, así que esta pestaña no puede abrir una terminal allí hasta que la haya.",
   "remote.here_only": "El agente de esta pestaña se ejecuta en {}. Esto lee esta computadora, así que no está disponible para ella; su conversación sí, y su Git está en la barra lateral (cambios, ramas, historial).",
   "remote.files_read_only": "Los archivos de {} son de solo lectura aquí. Edítalos, créalos, renómbralos, muévelos o elimínalos con el agente de esta pestaña o una terminal en {}.",
+  "remote.files_here_only": "Abrir en una app y mostrar en una carpeta solo funcionan con los archivos de esta computadora, no con los de {}.",
   "remote.files_only": "El agente de esta pestaña se ejecuta en {}. Sus Archivos muestran los de esa máquina, de solo lectura, pero su servidor no ejecuta Git para esta aplicación, así que cambios, ramas e historial no están disponibles para ella."
 }

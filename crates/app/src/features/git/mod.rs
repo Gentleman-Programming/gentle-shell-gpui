@@ -319,7 +319,8 @@ pub(crate) mod tests {
     /// Another machine, played over 127.0.0.1: its server runs each exec
     /// it is sent as `gentle-shell-server` would (the program directly, in
     /// the folder, with the variables) and answers how it ended, and lists
-    /// and reads its files (`fs_list`, `fs_read`) as it would; what it
+    /// and reads its files (`fs_list`, `fs_read`) and changes them
+    /// (`fs_create`, `fs_rename`, `fs_copy`, `fs_delete`) as it would; what it
     /// was asked comes in `Heard`. `up: false` drops its end at once.
     pub(crate) fn played_machine(up: bool) -> (crate::features::remote::Runner, Heard) {
         play(up, None)
@@ -417,6 +418,9 @@ pub(crate) mod tests {
         use pi_rpc::remote::relay::{self as wire, FsEntry, FsFile};
         use std::io::Read as _;
         let id = message["id"].as_str()?;
+        if let Some(answer) = change_answer(id, message, here) {
+            return Some(answer);
+        }
         let path = here(message["path"].as_str()?);
         let refused = |why: String| serde_json::json!({"type": "error", "id": id, "message": why});
         Some(match message["type"].as_str()? {
@@ -459,6 +463,40 @@ pub(crate) mod tests {
                 Err(error) => refused(format!("{}: {error}", path.display())),
             },
             _ => return None,
+        })
+    }
+
+    /// A played machine's answer to `fs_create`, `fs_rename`, `fs_copy` or
+    /// `fs_delete`, made with the server's own changes in `here`'s folder:
+    /// `fs_done`, or `error` with why. It has no trash: a delete that isn't
+    /// `permanent` is refused with `noTrash`, and changes nothing.
+    fn change_answer(
+        id: &str,
+        message: &serde_json::Value,
+        here: &dyn Fn(&str) -> PathBuf,
+    ) -> Option<serde_json::Value> {
+        use pi_rpc::remote::relay::{self as wire, changes};
+        let at = |key: &str| message[key].as_str().map(here);
+        let made = match message["type"].as_str()? {
+            "fs_create" => changes::create(&at("path")?, message["isDir"].as_bool()?),
+            "fs_rename" => changes::rename(&at("from")?, &at("to")?),
+            "fs_copy" => changes::copy_all(&at("from")?, &at("to")?),
+            "fs_delete" if message["permanent"] != true => {
+                return Some(wire::fs_refused(id, "no trash on this machine", true));
+            }
+            "fs_delete" => {
+                let path = at("path")?;
+                if path.is_dir() {
+                    std::fs::remove_dir_all(&path)
+                } else {
+                    std::fs::remove_file(&path)
+                }
+            }
+            _ => return None,
+        };
+        Some(match made {
+            Ok(()) => wire::fs_done(id),
+            Err(error) => wire::fs_refused(id, &error.to_string(), false),
         })
     }
 

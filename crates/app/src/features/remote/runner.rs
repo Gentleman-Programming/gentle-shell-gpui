@@ -1,13 +1,16 @@
 //! Running a program on another machine for a tab that follows one of its
 //! sessions (`exec`, `pi_rpc::remote::Execs`), or reading its Engram
-//! (`engram`) or its files (`fs_list`, `fs_read`): a [`Runner`] is the
+//! (`engram`) or its files (`fs_list`, `fs_read`), or changing them
+//! (`fs_create`, `fs_rename`, `fs_copy`, `fs_delete`): a [`Runner`] is the
 //! machine's way to do it off the UI thread, kept up to date with its
 //! connection by `machines.rs`.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use pi_rpc::remote::relay::{EngramAnswer, EngramRead, Exec, ExecOutput, FsFile, FsListing};
+use pi_rpc::remote::relay::{
+    EngramAnswer, EngramRead, Exec, ExecOutput, FsChange, FsFile, FsListing, FsRefusal,
+};
 use pi_rpc::remote::{Connection, Execs};
 
 /// A machine's way to run a program there, for work off the UI thread:
@@ -90,6 +93,23 @@ impl Runner {
         execs
             .read_file(&connection, &path.to_string_lossy(), limit)
             .map_err(|why| format!("{}: {why}", self.name))
+    }
+
+    /// Make `change` to its files and wait, blocking, for it to be made;
+    /// why not, as [`Self::list`] says it, and whether it was a delete that
+    /// machine has no trash for ([`FsRefusal::no_trash`]). Ask only a
+    /// machine whose server changes its files (`machines.rs`).
+    pub fn change(&self, change: &FsChange) -> Result<(), FsRefusal> {
+        let (connection, execs) = self.link().map_err(|message| FsRefusal {
+            message,
+            no_trash: false,
+        })?;
+        execs
+            .change_file(&connection, change)
+            .map_err(|why| FsRefusal {
+                message: format!("{}: {}", self.name, why.message),
+                no_trash: why.no_trash,
+            })
     }
 
     /// Whether it is `other`, the same machine over the same connection

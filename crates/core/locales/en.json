@@ -1685,6 +1685,10 @@
   "files.tree.no_longer_exists": "no longer exists",
   "files.tree.could_not_move": "Couldn't move",
   "files.tree.to_trash": "to the Trash",
+  "files.tree.could_not_delete": "Couldn't delete",
+  "files.tree.delete_for_good_title": "Delete “{name}” permanently?",
+  "files.tree.delete_for_good_why": "Couldn't move “{name}” to the trash on {machine}: {reason}. Delete it permanently? This can't be undone.",
+  "files.tree.delete_for_good": "Delete permanently",
   "files.tree.could_not_rename": "Couldn't rename",
   "files.tree.could_not_create": "Couldn't create",
   "files.viewer.plain_text": "Plain text",
@@ -4027,5 +4031,6 @@
   "remote.terminal_offline": "{} isn't connected, so this tab can't open a terminal there until it is.",
   "remote.here_only": "This tab's agent runs on {}. This reads this computer, so it isn't available for it; its conversation is, and its Git is in the sidebar (Changes, Branches, history).",
   "remote.files_read_only": "{}'s files are read-only here. Edit, create, rename, move or delete them with this tab's agent or a terminal on {}.",
+  "remote.files_here_only": "Opening in an app and showing in a folder work only with this computer's files, not {}'s.",
   "remote.files_only": "This tab's agent runs on {}. Its Files show that machine's, read-only, but its server doesn't run Git for this app, so Changes, Branches and history aren't available for it."
 }
