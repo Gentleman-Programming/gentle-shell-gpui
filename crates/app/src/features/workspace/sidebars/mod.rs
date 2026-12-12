@@ -249,12 +249,17 @@ impl Workspace {
             .collect()
     }
 
-    /// The machine (its key) whose session a tab follows: such a tab lists
-    /// under that machine, not under its workspace.
+    /// The machine (its key) a tab lists under instead of its workspace:
+    /// the one all its panes run on, split or not, with its agent there;
+    /// for a tab mixing machines, the one whose session its focused pane
+    /// follows.
     pub(in super::super) fn tab_machine(&self, state: &TabState, cx: &App) -> Option<String> {
         let TabState::Built { focused, .. } = state else {
             return None;
         };
+        if let Some(machine) = self.split_tab_machine(state, cx) {
+            return Some(machine);
+        }
         let session = self.panes.get(focused)?.session.as_ref()?.read(cx);
         session.remote_session().map(|at| at.machine.clone())
     }
