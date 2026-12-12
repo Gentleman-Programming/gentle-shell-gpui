@@ -148,6 +148,7 @@ pub fn run(
         crate::shared::kisses::init(cx);
         crate::shared::panel_borders::init(cx);
         crate::features::genui::mode::init(cx);
+        crate::features::screen_desktop::init(cx);
         crate::features::session::input_style::init(cx);
         crate::features::session::chat_width::init(cx);
         crate::shared::language::init(cx);
@@ -283,6 +284,22 @@ pub fn run(
                                 "closed",
                                 "the window is closed",
                             ));
+                        }
+                        continue;
+                    }
+                    // Desktop control asks the user in this window when it needs to.
+                    instance::Incoming::Screen { request, reply } => {
+                        let answered = handle.update(cx, |_, window, cx| {
+                            crate::features::screen_desktop::request(
+                                request,
+                                reply.clone(),
+                                window,
+                                cx,
+                            )
+                        });
+                        if answered.is_err() {
+                            let _ = reply
+                                .send(gentle_core::screen::error("closed", "the window is closed"));
                         }
                         continue;
                     }

@@ -75,6 +75,8 @@ webkit2gtk = "2.0"
 # Desktop apps an agent drives (`gentle-screen`): X11 window lists, captures
 # and XTEST input. The version GPUI already locks.
 x11rb = { version = "0.13", features = ["xtest"] }
+# Desktop input risk: AT-SPI roles and D-Bus proxies, already locked by GPUI.
+atspi = { version = "=0.29.0", default-features = false, features = ["proxies", "zbus"] }
 # Video theme backgrounds (`platform/video/linux.rs`): GStreamer decodes into
 # an appsink. 0.24 is the newest whose Rust floor (1.83) fits ours; it brings
 # its own glib (WebKitGTK's gtk 0.18 keeps glib 0.18).
@@ -108,6 +110,7 @@ windows = { version = "0.62", features = [
     "Win32_System_Power",
     "Win32_System_Threading",
     "Win32_System_Variant",
+    "Win32_UI_Accessibility",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",

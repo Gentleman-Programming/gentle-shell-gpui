@@ -5,7 +5,8 @@
 //! runs them through the OS (`features/screen`); this module only reads and
 //! words them.
 //!
-//! Input only reaches apps `gentle-screen launch` started (and their child
+//! Without the user's desktop-control grant (`crate::screen_desktop`),
+//! input only reaches apps `gentle-screen launch` started (and their child
 //! processes), never an app the user is using: see [`may_drive`].
 
 use serde::{Deserialize, Serialize};
@@ -46,7 +47,9 @@ pub enum Op {
     },
     /// Click at `x`, `y` in the window (its screenshot's pixels).
     Click {
-        window: u64,
+        /// `None`: a point of the whole screen (desktop control only).
+        #[serde(default)]
+        window: Option<u64>,
         x: f64,
         y: f64,
         #[serde(default)]
@@ -60,7 +63,9 @@ pub enum Op {
     Key { window: u64, keys: String },
     /// Scroll by `dy` (positive is down) at `x`, `y`, or the window's middle.
     Scroll {
-        window: u64,
+        /// `None`: a point of the whole screen (desktop control only).
+        #[serde(default)]
+        window: Option<u64>,
         #[serde(default)]
         x: Option<f64>,
         #[serde(default)]
@@ -88,10 +93,8 @@ impl Op {
     /// The window an input op drives.
     pub fn input_window(&self) -> Option<u64> {
         match self {
-            Op::Click { window, .. }
-            | Op::Type { window, .. }
-            | Op::Key { window, .. }
-            | Op::Scroll { window, .. } => Some(*window),
+            Op::Click { window, .. } | Op::Scroll { window, .. } => *window,
+            Op::Type { window, .. } | Op::Key { window, .. } => Some(*window),
             _ => None,
         }
     }
@@ -151,6 +154,30 @@ pub fn pick<'a>(windows: &'a [Window], app: Option<&str>, pid: Option<u32>) -> O
 pub fn matches(w: &Window, app: Option<&str>, pid: Option<u32>) -> bool {
     app.is_none_or(|app| w.app.to_lowercase().contains(&app.to_lowercase()))
         && pid.is_none_or(|pid| w.pid == pid)
+}
+
+/// Whether input for `target` would reach its app, judged from `windows`
+/// listed frontmost first after bringing it forward: the frontmost window
+/// at `at` (a point in `target`'s own coordinates) for a click or scroll;
+/// for keys and text, whether its app has the keyboard (`focused`), since
+/// a desktop shell's bars stay above every window without taking keys. Another app's window
+/// there (another app, or Gentle Shell asking the user something) means no.
+pub fn reaches(windows: &[Window], target: &Window, at: Option<(f64, f64)>, focused: bool) -> bool {
+    // Where the window is now: raising it may have moved it (restored from
+    // minimized, placed by the window manager).
+    let Some(target) = windows.iter().find(|w| w.id == target.id) else {
+        return false;
+    };
+    let front = match at {
+        None => return focused,
+        Some((x, y)) => {
+            let (x, y) = (target.x + x, target.y + y);
+            windows
+                .iter()
+                .find(|w| (w.x..w.x + w.width).contains(&x) && (w.y..w.y + w.height).contains(&y))
+        }
+    };
+    front.is_some_and(|w| w.pid == target.pid)
 }
 
 // ── Keys ────────────────────────────────────────────────────────────────────
@@ -260,14 +287,18 @@ gentle-screen: launch desktop apps, look at their windows and use them
   gentle-screen windows [--app NAME] [--pid N]
   gentle-screen screenshot [--window ID | --app NAME | --pid N]   (the whole screen without one)
   gentle-screen click <window> <x> <y> [--right] [--double]
+  gentle-screen click --screen <x> <y> [--right] [--double]   (a point of the whole screen)
   gentle-screen type <window> <text>
   gentle-screen key <window> <keys>        enter, cmd+s, ctrl+shift+tab (several, spaced)
   gentle-screen scroll <window> <dy> [--at X,Y]
+  gentle-screen scroll --screen <dy> [--at X,Y]
   gentle-screen quit <pid>
   gentle-screen --json '<op>'
 
-x and y are pixels of that window's screenshot. Input only reaches apps
-`launch` started. Answers {\"ok\": …} or {\"error\": {\"kind\", \"message\"}} (exit 1).";
+x and y are pixels of that window's screenshot (with --screen, of the whole
+screen's: input there needs desktop control). Input reaches apps
+`launch` started, and the user's other apps once they allow desktop
+control in the Gentle Shell app. Answers {\"ok\": …} or {\"error\": {\"kind\", \"message\"}} (exit 1).";
 
 /// The op in `gentle-screen`'s arguments.
 pub fn parse_args(args: &[String]) -> Result<Op, String> {
@@ -344,19 +375,27 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
             app: flag("--app").map(str::to_string),
             pid: pid(flag("--pid"))?,
         }),
-        "click" => Ok(Op::Click {
-            window: window()?,
-            x: number(word(2)?, "x")?,
-            y: number(word(3)?, "y")?,
-            button: if has("--right") {
-                Button::Right
-            } else if has("--middle") {
-                Button::Middle
+        "click" => {
+            // `--screen`: a point of the whole screen, with no window word.
+            let (window, at) = if has("--screen") {
+                (None, 1)
             } else {
-                Button::Left
-            },
-            count: if has("--double") { 2 } else { 1 },
-        }),
+                (Some(window()?), 2)
+            };
+            Ok(Op::Click {
+                window,
+                x: number(word(at)?, "x")?,
+                y: number(word(at + 1)?, "y")?,
+                button: if has("--right") {
+                    Button::Right
+                } else if has("--middle") {
+                    Button::Middle
+                } else {
+                    Button::Left
+                },
+                count: if has("--double") { 2 } else { 1 },
+            })
+        }
         "type" => Ok(Op::Type {
             window: window()?,
             text: words
@@ -384,9 +423,14 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
                     Ok::<_, String>((number(x.trim(), "x")?, number(y.trim(), "y")?))
                 })
                 .transpose()?;
+            let (window, first) = if has("--screen") {
+                (None, 1)
+            } else {
+                (Some(window()?), 2)
+            };
             Ok(Op::Scroll {
-                window: window()?,
-                dy: number(word(2)?, "dy")?,
+                window,
+                dy: number(word(first)?, "dy")?,
                 x: at.map(|a| a.0),
                 y: at.map(|a| a.1),
             })
@@ -426,7 +470,7 @@ mod tests {
         assert_eq!(
             parse_args(&args("click 42 10 20.5 --double")).unwrap(),
             Op::Click {
-                window: 42,
+                window: Some(42),
                 x: 10.,
                 y: 20.5,
                 button: Button::Left,
@@ -444,7 +488,7 @@ mod tests {
         assert_eq!(
             parse_args(&args("scroll 42 300 --at 5,6")).unwrap(),
             Op::Scroll {
-                window: 42,
+                window: Some(42),
                 x: Some(5.),
                 y: Some(6.),
                 dy: 300.
@@ -463,7 +507,7 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Op>(json).unwrap(),
             Op::Click {
-                window: 7,
+                window: Some(7),
                 x: 1.,
                 y: 2.,
                 button: Button::Left,
@@ -523,5 +567,159 @@ mod tests {
         assert_eq!(pick(&list, Some("calc"), None).map(|w| w.id), Some(2));
         assert_eq!(pick(&list, None, Some(10)).map(|w| w.id), Some(1));
         assert_eq!(pick(&list, Some("finder"), Some(20)), None);
+    }
+}
+
+#[cfg(test)]
+mod reach_tests {
+    use super::*;
+
+    fn win(id: u64, pid: u32, x: f64, y: f64, w: f64, h: f64) -> Window {
+        Window {
+            id,
+            pid,
+            app: format!("app{pid}"),
+            title: String::new(),
+            x,
+            y,
+            width: w,
+            height: h,
+        }
+    }
+
+    #[test]
+    fn a_click_reaches_the_target_only_where_nothing_else_covers_it() {
+        let target = win(1, 10, 100., 100., 400., 300.);
+        let dialog = win(2, 99, 200., 150., 100., 80.); // Gentle Shell, in front
+        let list = [dialog, target.clone()];
+        assert!(
+            !reaches(&list, &target, Some((150., 100.)), false),
+            "under the dialog"
+        );
+        assert!(
+            reaches(&list, &target, Some((10., 10.)), false),
+            "beside it"
+        );
+    }
+
+    #[test]
+    fn the_targets_own_windows_in_front_still_count_as_the_target() {
+        let target = win(1, 10, 0., 0., 400., 300.);
+        let its_dialog = win(3, 10, 50., 50., 100., 100.);
+        assert!(reaches(
+            &[its_dialog.clone(), target.clone()],
+            &target,
+            Some((60., 60.)),
+            false,
+        ));
+        assert!(reaches(&[its_dialog, target.clone()], &target, None, true));
+    }
+
+    #[test]
+    fn keys_reach_the_target_only_when_its_app_has_the_keyboard_focus() {
+        let target = win(1, 10, 0., 0., 400., 300.);
+        // A desktop shell's bars stay above every window (seelen-ui, docks).
+        let bar = win(2, 99, 0., 0., 1920., 40.);
+        let list = [bar, target.clone()];
+        assert!(reaches(&list, &target, None, true));
+        assert!(!reaches(&list, &target, None, false));
+    }
+
+    #[test]
+    fn a_target_no_longer_listed_or_a_point_outside_every_window_is_not_reached() {
+        let target = win(1, 10, 0., 0., 100., 100.);
+        assert!(!reaches(&[], &target, None, true));
+        assert!(!reaches(
+            std::slice::from_ref(&target),
+            &target,
+            Some((150., 50.)),
+            false,
+        ));
+    }
+}
+
+#[cfg(test)]
+mod reach_moved_tests {
+    use super::*;
+
+    #[test]
+    fn a_window_that_moved_when_raised_is_judged_where_it_is_now() {
+        // Listed minimized (Windows parks it at -32000) before focusing...
+        let before = Window {
+            id: 1,
+            pid: 10,
+            app: "a".into(),
+            title: String::new(),
+            x: -32000.,
+            y: -32000.,
+            width: 160.,
+            height: 28.,
+        };
+        // ...and restored to its real place once raised.
+        let now = Window {
+            x: 100.,
+            y: 100.,
+            width: 400.,
+            height: 300.,
+            ..before.clone()
+        };
+        assert!(reaches(
+            std::slice::from_ref(&now),
+            &before,
+            Some((50., 50.)),
+            false,
+        ));
+    }
+}
+
+#[cfg(test)]
+mod screen_point_tests {
+    use super::*;
+
+    fn args(line: &str) -> Vec<String> {
+        line.split(' ').map(str::to_string).collect()
+    }
+
+    #[test]
+    fn click_and_scroll_can_aim_at_a_point_of_the_whole_screen() {
+        assert_eq!(
+            parse_args(&args("click --screen 1722 1416")).unwrap(),
+            Op::Click {
+                window: None,
+                x: 1722.,
+                y: 1416.,
+                button: Button::Left,
+                count: 1
+            }
+        );
+        assert_eq!(
+            parse_args(&args("scroll --screen 300 --at 10,20")).unwrap(),
+            Op::Scroll {
+                window: None,
+                x: Some(10.),
+                y: Some(20.),
+                dy: 300.
+            }
+        );
+        // The tool's JSON simply leaves the window out.
+        let op: Op = serde_json::from_value(serde_json::json!({"op":"click","x":5,"y":6})).unwrap();
+        assert_eq!(op.input_window(), None);
+        assert!(matches!(op, Op::Click { window: None, .. }));
+    }
+
+    #[test]
+    fn a_window_still_aims_inside_it() {
+        assert_eq!(
+            parse_args(&args("click 42 10 20")).unwrap().input_window(),
+            Some(42)
+        );
+        assert_eq!(
+            parse_args(&args("scroll 42 300")).unwrap().input_window(),
+            Some(42)
+        );
+        assert_eq!(
+            parse_args(&args("type 42 hi")).unwrap().input_window(),
+            Some(42)
+        );
     }
 }

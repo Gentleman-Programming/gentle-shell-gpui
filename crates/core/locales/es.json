@@ -4049,5 +4049,21 @@
   "remote.terminal_offline": "No hay conexión con {}, así que esta pestaña no puede abrir una terminal allí hasta que la haya.",
   "remote.here_only": "El agente de esta pestaña se ejecuta en {}. Esto lee esta computadora, así que no está disponible para ella; su conversación sí, y su Git está en la barra lateral (cambios, ramas, historial).",
   "remote.files_read_only": "Los archivos de {} son de solo lectura aquí. Edítalos, créalos, renómbralos, muévelos o elimínalos con el agente de esta pestaña o una terminal en {}.",
-  "remote.files_only": "El agente de esta pestaña se ejecuta en {}. Sus Archivos muestran los de esa máquina, de solo lectura, pero su servidor no ejecuta Git para esta aplicación, así que cambios, ramas e historial no están disponibles para ella."
+  "remote.files_only": "El agente de esta pestaña se ejecuta en {}. Sus Archivos muestran los de esa máquina, de solo lectura, pero su servidor no ejecuta Git para esta aplicación, así que cambios, ramas e historial no están disponibles para ella.",
+  "screen_desktop.grant.title": "¿Dejas que el agente controle este equipo?",
+  "screen_desktop.grant.description": "Un agente quiere usar el ratón y el teclado durante 30 minutos. Los gestores de contraseñas, los ajustes del sistema y Gentle Shell están bloqueados. Se te pedirá confirmación si se detectan riesgos como enviar, pagar o borrar. Las acciones no reconocidas pueden ejecutarse sin aviso. Detén el control con {keys} o el botón de la barra de título.",
+  "screen_desktop.grant.allow": "Permitir 30 minutos",
+  "screen_desktop.grant.deny": "No permitir",
+  "screen_desktop.risk.title": "¿Permites esta acción?",
+  "screen_desktop.risk.press": "En {app}, el agente quiere pulsar «{label}».",
+  "screen_desktop.risk.default_button": "En {app}, el agente quiere pulsar el botón predeterminado «{label}».",
+  "screen_desktop.risk.send_field": "En {app}, el agente quiere pulsar Intro en «{label}», lo que puede enviarlo.",
+  "screen_desktop.risk.unreadable": "En {app}, el agente quiere actuar sobre algo que Gentle Shell no puede leer, así que no sabe si envía, paga o borra.",
+  "screen_desktop.risk.allow": "Permitir",
+  "screen_desktop.risk.deny": "No permitir",
+  "screen_desktop.notice.text": "El agente controla este equipo · {minutes} min",
+  "screen_desktop.notice.stop": "Parar",
+  "screen_desktop.notice.yolo_off": "Saltar confirmaciones 1 h",
+  "screen_desktop.notice.yolo_on": "Confirmaciones desactivadas · {minutes} min",
+  "screen_desktop.panel.title": "Control del equipo"
 }

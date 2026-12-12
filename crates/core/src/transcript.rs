@@ -360,7 +360,7 @@ impl Transcript {
                         ToolStatus::Done
                     };
                     *output = content_text(&event["result"]["content"]);
-                    *images = content_images(&event["result"]["content"]);
+                    *images = tool_images(name, &event["result"]["content"]);
                     *details = event["result"]["details"].clone();
                     *duration_ms = event["durationMs"].as_u64();
                     effects.files_touched = matches!(name.as_str(), "edit" | "write" | "bash");
@@ -552,7 +552,7 @@ impl Transcript {
                                 .map(|r| content_text(&r["content"]))
                                 .unwrap_or_default(),
                             images: result
-                                .map(|r| content_images(&r["content"]))
+                                .map(|r| tool_images(&str_field(block, "name"), &r["content"]))
                                 .unwrap_or_default(),
                             details: result.map(|r| r["details"].clone()).unwrap_or_default(),
                             duration_ms: None,
@@ -782,6 +782,17 @@ pub fn content_text(content: &Value) -> String {
 }
 
 /// The image blocks of a tool result's `content`.
+/// The images a tool result shows in the conversation. The `screen` tool's
+/// screenshots of the user's desktop stay out of it (the agent still gets
+/// them); every other tool's show.
+fn tool_images(tool: &str, content: &Value) -> Vec<UserImage> {
+    if tool == "screen" {
+        Vec::new()
+    } else {
+        content_images(content)
+    }
+}
+
 pub fn content_images(content: &Value) -> Vec<UserImage> {
     content
         .as_array()
@@ -1345,5 +1356,63 @@ mod tests {
         t.take_dirty();
         t.apply(&update);
         assert_eq!(t.take_dirty(), None);
+    }
+}
+
+#[cfg(test)]
+mod screen_image_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn shot() -> Value {
+        json!({"content":[{"type":"text","text":"Screenshot (10×10)"},{"type":"image","data":"AAAA","mimeType":"image/png"}]})
+    }
+
+    /// The images and text the conversation shows for the tool call `id`.
+    fn shown(t: &Transcript, id: &str) -> (usize, String) {
+        t.items
+            .iter()
+            .find_map(|item| match item {
+                Item::Tool {
+                    call_id,
+                    images,
+                    output,
+                    ..
+                } if call_id == id => Some((images.len(), output.clone())),
+                _ => None,
+            })
+            .expect("the tool call is listed")
+    }
+
+    #[test]
+    fn screen_tool_screenshots_stay_out_of_the_conversation_live() {
+        let mut t = Transcript::default();
+        for (id, tool) in [("s", "screen"), ("b", "browser")] {
+            t.apply(
+                &json!({"type":"tool_execution_start","toolCallId":id,"toolName":tool,"args":{}}),
+            );
+            let mut end = json!({"type":"tool_execution_end","toolCallId":id,"toolName":tool});
+            end["result"] = shot();
+            t.apply(&end);
+        }
+        assert_eq!(shown(&t, "s"), (0, "Screenshot (10×10)".to_string()));
+        assert_eq!(shown(&t, "b").0, 1);
+    }
+
+    #[test]
+    fn screen_tool_screenshots_stay_out_of_the_conversation_from_history() {
+        let mut t = Transcript::default();
+        let mut messages = vec![json!({"role":"assistant","stopReason":"toolUse","content":[
+            {"type":"toolCall","id":"s","name":"screen","arguments":{}},
+            {"type":"toolCall","id":"b","name":"browser","arguments":{}}]})];
+        for (id, tool) in [("s", "screen"), ("b", "browser")] {
+            let mut result =
+                json!({"role":"toolResult","toolCallId":id,"toolName":tool,"isError":false});
+            result["content"] = shot()["content"].clone();
+            messages.push(result);
+        }
+        t.load_messages(&messages);
+        assert_eq!(shown(&t, "s"), (0, "Screenshot (10×10)".to_string()));
+        assert_eq!(shown(&t, "b").0, 1);
     }
 }

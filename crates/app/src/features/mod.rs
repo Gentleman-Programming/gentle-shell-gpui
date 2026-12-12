@@ -26,6 +26,7 @@ pub mod providers;
 pub mod remote;
 pub mod review;
 pub mod screen;
+pub mod screen_desktop;
 pub mod session;
 pub mod sessions;
 pub mod settings;
