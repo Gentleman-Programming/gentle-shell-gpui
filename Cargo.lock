@@ -515,6 +515,7 @@ checksum = "c77886257be21c9cd89a4ae7e64860c6f0eefca799bb79127913052bd0eefb3d"
 dependencies = [
  "atspi-common",
  "atspi-proxies",
+ "zbus",
 ]
 
 [[package]]
@@ -2422,6 +2423,7 @@ dependencies = [
  "alacritty_terminal",
  "anyhow",
  "async-channel",
+ "atspi",
  "base64 0.23.1",
  "block2 0.6.2",
  "core-foundation 0.10.1",

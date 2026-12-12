@@ -1,8 +1,8 @@
 // Gentle Shell GPUI: the `screen` tool. Agents launch desktop apps, look at
 // their windows and use them, through `gentle-screen` (the app's command);
-// a screenshot comes back as an image the conversation shows. Input only
-// reaches apps this tool launched. Written by the app; edits here are
-// overwritten.
+// screenshots reach the agent without a grant. All mouse and keyboard input
+// needs the user's desktop-control grant. Written by the app; edits here
+// are overwritten.
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
@@ -10,7 +10,28 @@ import { execFile } from "node:child_process";
 import { promises as fs } from "node:fs";
 
 // The app's executable, filled in when the app writes this file.
-const APP = __GENTLE_APP__;
+const APP = here(__GENTLE_APP__);
+
+/**
+ * A path the app gave (its executable, a screenshot it wrote) as this agent
+ * reads it. An agent in WSL runs Linux while the app runs on Windows: there
+ * `C:\…` is `/mnt/c/…`, and Windows interop runs the app's `.exe`.
+ */
+function here(path: string): string {
+	const windows = process.platform === "linux" && /^(?:\\\\\?\\)?([A-Za-z]):[\\/](.*)$/.exec(path);
+	return windows ? `/mnt/${windows[1].toLowerCase()}/${windows[2].replace(/\\/g, "/")}` : path;
+}
+
+/** Why the app couldn't run, said so the agent knows what to fix. */
+function failure(error: (Error & { code?: unknown }) | null, stderr: string, tool: string): Error {
+	if (error?.code === "ENOENT") {
+		return new Error(
+			`${tool} can't run the Gentle Shell app at ${APP}` +
+				(APP.startsWith("/mnt/") ? " (an agent in WSL needs Windows interop on to run it)" : ""),
+		);
+	}
+	return new Error(stderr.trim() || error?.message || `${tool} gave no answer`);
+}
 
 const OPS = ["launch", "windows", "screenshot", "click", "type", "key", "scroll", "quit"];
 
@@ -26,7 +47,7 @@ function run(op: Json, signal?: AbortSignal): Promise<Json> {
 				return resolve(JSON.parse(text) as Json);
 			} catch {}
 		}
-		reject(new Error(stderr.trim() || error?.message || "gentle-screen gave no answer"));
+		reject(failure(error, stderr, "gentle-screen"));
 	});
 	return promise;
 }
@@ -40,7 +61,8 @@ export default function gentleScreen(pi: ExtensionAPI) {
 			"launch {command: [program, ...args], app?, cwd?, wait?} starts it and answers its first window (app names the app when the command hands off, e.g. ['open', '-a', 'Calculator'] with app 'Calculator'). " +
 			"windows {app?, pid?} lists windows (frontmost first). screenshot {window | app | pid} shows you a window (or the whole screen with none). " +
 			"click {window, x, y, button?, count?}, type {window, text}, key {window, keys: 'enter', 'cmd+s', 'ctrl+shift+tab'}, scroll {window, dy, x?, y?}: x and y are pixels of that window's screenshot. " +
-			"quit {pid} stops an app you launched. Input only reaches apps launched with this tool, never the user's own. Take a screenshot after each step to check it.",
+			"click and scroll without a window act at a point of the whole-screen screenshot (the taskbar, the desktop, an icon), for the user's apps. " +
+			"quit {pid} stops an app you launched. Every click, scroll, key and type operation requires desktop control, even in apps you launched. Gentle Shell asks the user for a 30-minute grant before the first input and again after Stop, expiry or restart. It asks them to confirm detected risky input (pressing Send, Pay or Delete, Return in a message box), and never reaches password managers, system settings or Gentle Shell itself. Don't touch the user's apps unless the task needs them. When nothing was sent, the error kind says why: not_allowed (desktop control is off and the user didn't turn it on), declined (the user said no; don't retry it without asking them), blocked (never reachable), covered (another window is in front; take a screenshot and try again), stopped (the user ended control; ask before going on). Take a screenshot after each step to check it.",
 		parameters: Type.Object({
 			op: StringEnum(OPS, { description: "What to do" }),
 			command: Type.Optional(Type.Array(Type.String(), { description: "launch: the program and its arguments" })),
@@ -62,8 +84,9 @@ export default function gentleScreen(pi: ExtensionAPI) {
 			if (answer.error) throw new Error(JSON.stringify(answer.error));
 			const ok = (answer.ok ?? {}) as Json;
 			if (p.op === "screenshot" && typeof ok.path === "string") {
-				const data = (await fs.readFile(ok.path)).toString("base64");
-				await fs.rm(ok.path, { force: true });
+				const file = here(ok.path);
+				const data = (await fs.readFile(file)).toString("base64");
+				await fs.rm(file, { force: true });
 				const what = ok.window ? `window ${ok.window}` : "the screen";
 				return {
 					content: [

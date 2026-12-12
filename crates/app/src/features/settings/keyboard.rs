@@ -2,6 +2,7 @@
 //! and every action with its keys, changed through `keymap.json`.
 
 use crate::shared::button::ActionButton;
+use crate::shared::keymap::display_keys;
 use gentle_core::keymap::{self as core_keymap, ActionRow, Edit, Source};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -73,25 +74,6 @@ impl KeymapUi {
     pub(super) fn cancel_capture(&mut self) {
         self.capture = None;
     }
-}
-
-/// `cmd-shift-b ctrl-space f` as the platform shows keys (`⌘⇧B ⌃Space F`).
-fn display_keys(keys: &str) -> String {
-    let os = if cfg!(target_os = "macos") {
-        OperatingSystem::Mac
-    } else if cfg!(target_os = "windows") {
-        OperatingSystem::Windows
-    } else {
-        OperatingSystem::Linux
-    };
-    keys.split_whitespace()
-        .map(|stroke| {
-            Keystroke::parse_with_os(stroke, os)
-                .map(|k| k.display(os).to_string())
-                .unwrap_or_else(|_| stroke.to_string())
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 /// An action's name in the interface language; the id stays as it is.
@@ -326,6 +308,10 @@ impl SettingsView {
     fn capture_panel(&self, capture: &Capture, cx: &mut Context<Self>) -> Div {
         let keys = capture.keys.clone();
         let action = capture.action.clone();
+        let unsupported = action == gentle_core::screen_desktop::chord::STOP_ACTION
+            && keys.as_deref().is_some_and(|keys| {
+                gentle_core::screen_desktop::chord::parse_chord(keys).is_none()
+            });
         v_flex()
             .debug_selector(|| "shortcut-capture".into())
             .mt_2()
@@ -348,6 +334,12 @@ impl SettingsView {
                         .into_any_element(),
                 }),
             )
+            .when(unsupported, |panel| {
+                panel.child(note(
+                    Tone::Danger,
+                    language::text(cx, "screen_desktop.stop.requirements"),
+                ))
+            })
             .when_some(capture.conflict.clone(), |panel, conflict| {
                 panel.child(note(Tone::Warning, conflict))
             })
@@ -375,7 +367,7 @@ impl SettingsView {
                             .primary()
                             .small()
                             .label(language::text(cx, "settings.keyboard.shortcuts.save"))
-                            .disabled(keys.is_none())
+                            .disabled(keys.is_none() || unsupported)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(keys) = keys.clone() {
                                     this.save_keymap_edit(&action, Edit::Change(keys), cx);

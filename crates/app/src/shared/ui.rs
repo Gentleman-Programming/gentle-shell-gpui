@@ -611,6 +611,11 @@ pub fn apply_theme(cx: &mut App) {
         let background = themes::window_background();
         cx.defer(move |cx| {
             for window in cx.windows() {
+                // Only Kit app windows get acrylic. A transparent, passive
+                // desktop indicator must not blur the entire display.
+                if window.downcast::<gpui_kit::base::Root>().is_none() {
+                    continue;
+                }
                 let _ = window.update(cx, |_, window, _| {
                     window.set_background_appearance(background)
                 });

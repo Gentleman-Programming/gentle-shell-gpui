@@ -9,7 +9,28 @@ use std::path::{Path, PathBuf};
 
 use gentle_core::keymap::{self, Keymap};
 
+use gpui_kit::{Keystroke, OperatingSystem};
+
 use super::data_dir;
+
+/// `cmd-shift-b ctrl-space f` as the platform shows keys (`⌘⇧B ⌃Space F`).
+pub(crate) fn display_keys(keys: &str) -> String {
+    let os = if cfg!(target_os = "macos") {
+        OperatingSystem::Mac
+    } else if cfg!(target_os = "windows") {
+        OperatingSystem::Windows
+    } else {
+        OperatingSystem::Linux
+    };
+    keys.split_whitespace()
+        .map(|stroke| {
+            Keystroke::parse_with_os(stroke, os)
+                .map(|k| k.display(os).to_string())
+                .unwrap_or_else(|_| stroke.to_string())
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 
 pub fn path() -> Option<PathBuf> {
     data_dir::app().map(|dir| dir.join("keymap.json"))

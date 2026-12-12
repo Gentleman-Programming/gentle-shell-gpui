@@ -51,6 +51,9 @@ struct Message {
     browser: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     workspace: Option<WorkspaceCommand>,
+    /// A `gentle-screen` desktop-control request; answered with one JSON line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    screen: Option<serde_json::Value>,
 }
 
 /// What reaches the running app from a later launch or a command.
@@ -63,6 +66,11 @@ pub enum Incoming {
     /// A `gentle-browser` operation and where its answer goes.
     Browser {
         op: serde_json::Value,
+        reply: std::sync::mpsc::Sender<serde_json::Value>,
+    },
+    /// A `gentle-screen` desktop-control request and where its answer goes.
+    Screen {
+        request: serde_json::Value,
         reply: std::sync::mpsc::Sender<serde_json::Value>,
     },
 }
@@ -168,6 +176,7 @@ fn forward(path: &Path, request: &OpenRequest) -> bool {
         request: request.clone(),
         browser: None,
         workspace: None,
+        screen: None,
     };
     let Ok(mut line) = serde_json::to_vec(&message) else {
         return false;
@@ -197,17 +206,48 @@ fn browser_at(
     op: &serde_json::Value,
     timeout: Duration,
 ) -> Result<serde_json::Value, String> {
+    ask_at(path, timeout, |message| message.browser = Some(op.clone()))
+}
+
+/// Ask the running app whether `gentle-screen` input may reach one of the
+/// user's apps (`request` is a `gentle_core::screen_desktop::Request`),
+/// waiting up to `timeout`. Any error means no: desktop control needs the
+/// app running.
+pub fn screen(request: &serde_json::Value, timeout: Duration) -> Result<serde_json::Value, String> {
+    let path = running_record().ok_or("no data folder to find the Gentle Shell app in")?;
+    screen_at(&path, request, timeout)
+}
+
+fn screen_at(
+    path: &Path,
+    request: &serde_json::Value,
+    timeout: Duration,
+) -> Result<serde_json::Value, String> {
+    ask_at(path, timeout, |message| {
+        message.screen = Some(request.clone())
+    })
+}
+
+/// Send one JSON-answered message (`fill` sets its payload) to the app
+/// recorded at `path` and read its answer.
+fn ask_at(
+    path: &Path,
+    timeout: Duration,
+    fill: impl FnOnce(&mut Message),
+) -> Result<serde_json::Value, String> {
     let record = read_record(path)?;
     let addr = SocketAddr::from(([127, 0, 0, 1], record.port));
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(400))
         .map_err(|_| "the Gentle Shell app isn't running".to_string())?;
     let _ = stream.set_read_timeout(Some(timeout));
-    let message = Message {
+    let mut message = Message {
         token: record.token,
         request: OpenRequest::default(),
-        browser: Some(op.clone()),
+        browser: None,
         workspace: None,
+        screen: None,
     };
+    fill(&mut message);
     let mut line = serde_json::to_vec(&message).map_err(|e| e.to_string())?;
     line.push(b'\n');
     stream.write_all(&line).map_err(|e| e.to_string())?;
@@ -254,6 +294,7 @@ fn workspace_at(path: &Path, command: &WorkspaceCommand) -> Result<Option<Worksp
         request: OpenRequest::default(),
         browser: None,
         workspace: Some(command.clone()),
+        screen: None,
     };
     let mut line = serde_json::to_vec(&message).map_err(|e| e.to_string())?;
     line.push(b'\n');
@@ -340,6 +381,14 @@ fn listen(path: &Path) -> std::io::Result<async_channel::Receiver<Incoming>> {
                         .spawn(move || answer_browser(stream, op, &tx));
                     continue;
                 }
+                if let Some(request) = message.screen {
+                    // It may wait for the user to confirm a risky input.
+                    let tx = tx.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("screen-op".into())
+                        .spawn(move || answer_screen(stream, request, &tx));
+                    continue;
+                }
                 let _ = stream.write_all(b"ok\n");
                 if tx.send_blocking(Incoming::Open(message.request)).is_err() {
                     return;
@@ -386,6 +435,32 @@ fn answer_browser(
     } else {
         answer.recv_timeout(wait).unwrap_or_else(|_| {
             gentle_core::browser::error("timeout", "the app didn't answer in time")
+        })
+    };
+    let mut line = answer.to_string();
+    line.push('\n');
+    let _ = stream.write_all(line.as_bytes());
+}
+
+/// How long a desktop-control request may wait for the user's confirmation.
+pub const SCREEN_WAIT: Duration = Duration::from_secs(120);
+
+/// Hand a desktop-control `request` to the app and write its answer back as
+/// one JSON line; no answer in time is a refusal.
+fn answer_screen(
+    mut stream: TcpStream,
+    request: serde_json::Value,
+    tx: &async_channel::Sender<Incoming>,
+) {
+    let (reply, answer) = std::sync::mpsc::channel();
+    let answer = if tx
+        .send_blocking(Incoming::Screen { request, reply })
+        .is_err()
+    {
+        gentle_core::screen::error("closed", "the app is closing")
+    } else {
+        answer.recv_timeout(SCREEN_WAIT).unwrap_or_else(|_| {
+            gentle_core::screen::error("declined", "the user didn't answer in time")
         })
     };
     let mut line = answer.to_string();
@@ -466,7 +541,7 @@ mod tests {
         assert!(forward(&path, &request), "a live primary accepts");
         match rx.recv_blocking().unwrap() {
             Incoming::Open(received) => assert_eq!(received, request),
-            Incoming::Browser { .. } | Incoming::Workspace { .. } => {
+            Incoming::Browser { .. } | Incoming::Workspace { .. } | Incoming::Screen { .. } => {
                 panic!("an open request arrives as Open")
             }
         }
@@ -503,6 +578,26 @@ mod tests {
         std::fs::write(&path, r#"{"port":1,"token":"x","pid":1}"#).unwrap();
         let silent = super::browser_at(&path, &op, wait).unwrap_err();
         assert_eq!(silent, "the Gentle Shell app isn't running");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn desktop_control_is_refused_when_the_app_is_not_running() {
+        let dir =
+            std::env::temp_dir().join(format!("gs-screen-record-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("instance.json");
+        let request = serde_json::json!({ "op": "holds", "epoch": 0 });
+        let wait = std::time::Duration::from_secs(1);
+        assert!(
+            super::screen_at(&path, &request, wait).is_err(),
+            "no record"
+        );
+        std::fs::write(&path, r#"{"port":1,"token":"x","pid":1}"#).unwrap();
+        assert_eq!(
+            super::screen_at(&path, &request, wait).unwrap_err(),
+            "the Gentle Shell app isn't running"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

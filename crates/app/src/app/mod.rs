@@ -30,7 +30,7 @@ use crate::{
     platform::instance, shared::assets, shared::language, shared::themes,
 };
 
-actions!(gentle, [ZoomIn, ZoomOut, ActualSize]);
+actions!(gentle, [ZoomIn, ZoomOut, ActualSize, StopDesktopControl]);
 
 /// Key context of the workspace while pane mode is on.
 const PANE_MODE: &str = "GentleWorkspace && pane_mode";
@@ -148,6 +148,7 @@ pub fn run(
         crate::shared::kisses::init(cx);
         crate::shared::panel_borders::init(cx);
         crate::features::genui::mode::init(cx);
+        crate::features::screen_desktop::init(cx);
         crate::features::session::input_style::init(cx);
         crate::features::session::chat_width::init(cx);
         crate::shared::language::init(cx);
@@ -165,6 +166,9 @@ pub fn run(
         cx.on_action(|_: &ZoomIn, cx| step_interface_size(interface_size::bigger, cx));
         cx.on_action(|_: &ZoomOut, cx| step_interface_size(interface_size::smaller, cx));
         cx.on_action(|_: &ActualSize, cx| themes::set_interface_size(interface_size::DEFAULT, cx));
+        cx.on_action(|_: &StopDesktopControl, cx| {
+            crate::features::screen_desktop::stop_pressed(cx)
+        });
         set_menus(cx);
         // The menu bar is the one surface that keeps its labels: `set_menus`
         // fixes them, so it runs again whenever the language changes.
@@ -283,6 +287,22 @@ pub fn run(
                                 "closed",
                                 "the window is closed",
                             ));
+                        }
+                        continue;
+                    }
+                    // Desktop control asks the user in this window when it needs to.
+                    instance::Incoming::Screen { request, reply } => {
+                        let answered = handle.update(cx, |_, window, cx| {
+                            crate::features::screen_desktop::request(
+                                request,
+                                reply.clone(),
+                                window,
+                                cx,
+                            )
+                        });
+                        if answered.is_err() {
+                            let _ = reply
+                                .send(gentle_core::screen::error("closed", "the window is closed"));
                         }
                         continue;
                     }
@@ -497,6 +517,8 @@ pub(crate) fn bind_keys_from(user: keymap::Keymap, cx: &mut App) -> Vec<String> 
         messages.push(issue.describe());
     }
     cx.set_global(LoadedKeymap(user));
+    // The desktop-control stop watcher reads its keys from what was bound.
+    crate::features::screen_desktop::keymap_changed(&bound_keys(cx), cx);
     messages
 }
 
@@ -642,6 +664,9 @@ crate::app::shortcuts::define_shortcuts! {
     ("Navigation", "Restore maximized browser card", "escape", crate::features::browser::RestoreCard, Some(crate::features::browser::CONTEXT)),
     ("Agents", "Dismiss, or press twice to stop the response", "escape", session::Abort, Some("GentleSession && !pane_mode")),
     ("Agents", "Stop response", command("cmd-.", "ctrl-."), session::Stop, Some(session::CONTEXT)),
+    // Also watched while another app has the keyboard, during a desktop
+    // control grant (`features/screen_desktop/panic.rs`).
+    ("Agents", "Stop desktop control", gentle_core::screen_desktop::chord::DEFAULT_STOP, StopDesktopControl, None),
     ("Agents", "Toggle Agents panel", command("cmd-shift-a", "ctrl-shift-a"), session::ToggleAgents, Some(session::CONTEXT)),
     // ⌘N in an agent: a new session in a new agent tab, as ⌘T, never in
     // place of the conversation it shows.
