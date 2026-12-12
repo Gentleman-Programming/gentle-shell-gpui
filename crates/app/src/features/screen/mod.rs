@@ -8,7 +8,7 @@
 //!   uses (points on macOS, pixels on Windows and Linux), top-left origin.
 //! - `capture_window(&Window)` / `capture_screen()`: PNG bytes, any scale
 //!   (`cli` scales a window's to its size, so its pixels are click points).
-//! - `parent(pid)`: a process's parent, for `may_drive`; `alive(pid)`.
+//! - `parent(pid)`: a process's parent, for `is_launched`; `alive(pid)`.
 //! - `input_ready()`: Ok, or why input can't be sent (a permission).
 //! - `focus(&Window)`, then `click`, `type_text`, `key`, `scroll` with
 //!   window-relative coordinates.

@@ -6,9 +6,9 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use gentle_core::screen::{
-    Op, Window, error, matches, may_drive, ok, parse_args, parse_keys, pick, reaches,
+    Op, Window, error, is_launched, matches, ok, parse_args, parse_keys, pick, reaches,
 };
-use gentle_core::screen_blocklist::{AppIdentity, OWN_LABEL};
+use gentle_core::screen_blocklist::AppIdentity;
 use gentle_core::screen_desktop::type_pieces;
 use gentle_core::screen_risk::op_risk;
 use serde_json::{Value, json};
@@ -35,9 +35,9 @@ pub fn run(args: Vec<String>) -> i32 {
 }
 
 fn answer(op: Op) -> Result<Value, Value> {
-    let mut launched = Launched::load();
     match op {
         Op::Windows { app, pid } => {
+            let launched = Launched::load();
             let list: Vec<Value> = windows()?
                 .into_iter()
                 .filter(|w| matches(w, app.as_deref(), pid))
@@ -51,7 +51,7 @@ fn answer(op: Op) -> Result<Value, Value> {
             app,
             wait,
         } => launch(
-            &mut launched,
+            &mut Launched::load(),
             command,
             cwd,
             app.as_deref(),
@@ -73,6 +73,7 @@ fn answer(op: Op) -> Result<Value, Value> {
             save(&png, Some(found))
         }
         Op::Quit { pid } => {
+            let mut launched = Launched::load();
             if !launched.pids.contains(&pid) {
                 return Err(error(
                     "not_allowed",
@@ -84,7 +85,7 @@ fn answer(op: Op) -> Result<Value, Value> {
             launched.save();
             Ok(ok(json!({ "quit": pid })))
         }
-        input => drive(&launched, input),
+        input => drive(input),
     }
 }
 
@@ -99,52 +100,30 @@ fn describe(w: &Window, launched: &Launched) -> Value {
         "app": w.app,
         "title": w.title,
         "x": w.x, "y": w.y, "width": w.width, "height": w.height,
-        "launched": launched.allows(w.pid),
+        "launched": launched.contains(w.pid),
     })
 }
 
-/// Click, type, key or scroll in a window of an app `launch` started, or,
-/// under the user's desktop-control grant, of any app the app allows.
-fn drive(launched: &Launched, op: Op) -> Result<Value, Value> {
+/// Mouse and keyboard input always requires a grant. A launch record
+/// can outlive the app or the grant and is never a substitute for one.
+fn drive(op: Op) -> Result<Value, Value> {
     let Some(id) = op.input_window() else {
-        return drive_screen(launched, &op);
+        return drive_screen(&op);
     };
     let list = windows()?;
     let w = list
         .iter()
         .find(|w| w.id == id)
         .ok_or_else(|| error("not_found", "no such window (see `gentle-screen windows`)"))?;
-    // Blocked apps are never reached, even ones `launch` started or adopted;
-    // only a Gentle Shell the agent started itself (a build under test) is
-    // not the user's.
-    let own_build = |reason: &&str| *reason == OWN_LABEL && launched.allows(w.pid);
-    if let Some(reason) = blocked(w).filter(|r| !own_build(r)) {
-        return Err(error(
-            "blocked",
-            format!("gentle-screen never drives {reason}"),
-        ));
-    }
-    // Apps `launch` started need nothing more; any other app needs the
-    // running app's desktop-control grant, asked before anything is sent.
-    let epoch = if launched.allows(w.pid) {
-        None
-    } else {
-        Some(authorize(w, &op)?)
-    };
-    // Stop, panic or the timeout cut input under way.
-    let still = || {
-        epoch.is_none_or(|epoch| {
-            ask_app(&json!({ "op": "holds", "epoch": epoch }), HOLDS_WAIT).is_ok()
-        })
-    };
-    if !still() {
+    let epoch = authorize(w, &op)?;
+    if !holds(epoch) {
         return Err(stopped());
     }
     // Before each piece of text and each key chord: the grant still holds
     // and the target's app is still in front (a window that came forward
     // meanwhile, such as Gentle Shell asking the user, gets nothing).
     let go_on = || {
-        if !still() {
+        if !holds(epoch) {
             Err(STOPPED.to_string())
         } else if !windows().is_ok_and(|now| reaches(&now, w, None, native::focused(w))) {
             Err(COVERED.to_string())
@@ -155,7 +134,7 @@ fn drive(launched: &Launched, op: Op) -> Result<Value, Value> {
     native::input_ready().map_err(|e| error("permission", e))?;
     native::focus(w).map_err(|e| error("failed", e))?;
     // Input goes where the window is now, the same place just checked.
-    let now = in_front(w, &op)?;
+    let now = in_front(w, &op, epoch)?;
     let w = &now;
     let done = match op {
         Op::Click {
@@ -168,7 +147,6 @@ fn drive(launched: &Launched, op: Op) -> Result<Value, Value> {
             inside(w, x, y)?;
             native::click(w, x, y, button, count)
         }
-        // Under a grant, typing goes in short pieces so Stop cuts it.
         // Text goes in short pieces, each checked like a key chord.
         Op::Type { text, .. } => type_pieces(&text)
             .into_iter()
@@ -198,13 +176,16 @@ fn drive(launched: &Launched, op: Op) -> Result<Value, Value> {
 /// be its app's, never another app or Gentle Shell asking the user
 /// something. Window managers raise windows a moment later, so it looks
 /// again for up to half a second. Gives the window as listed now.
-fn in_front(w: &Window, op: &Op) -> Result<Window, Value> {
+fn in_front(w: &Window, op: &Op, epoch: u64) -> Result<Window, Value> {
     let at = match *op {
         Op::Click { x, y, .. } => Some((x, y)),
         Op::Scroll { x, y, .. } => Some((x.unwrap_or(w.width / 2.), y.unwrap_or(w.height / 2.))),
         _ => None,
     };
     for attempt in 0..5 {
+        if !holds(epoch) {
+            return Err(stopped());
+        }
         let list = windows()?;
         if reaches(&list, w, at, at.is_none() && native::focused(w))
             && let Some(now) = list.into_iter().find(|n| n.id == w.id)
@@ -225,10 +206,8 @@ fn in_front(w: &Window, op: &Op) -> Result<Window, Value> {
 }
 
 /// Click or scroll at a point of the whole screen (`--screen`): the taskbar,
-/// the desktop, an icon, any window. The app there gets the same rules as
-/// its windows: the blocklist, then desktop control (unless `launch` started
-/// it) with its confirmation.
-fn drive_screen(launched: &Launched, op: &Op) -> Result<Value, Value> {
+/// the desktop, an icon, any window. Authorize the app under the point.
+fn drive_screen(op: &Op) -> Result<Value, Value> {
     let screen = native::screen_window().map_err(|e| error("failed", e))?;
     let (x, y) = match *op {
         Op::Click { x, y, .. } => (x, y),
@@ -245,33 +224,20 @@ fn drive_screen(launched: &Launched, op: &Op) -> Result<Value, Value> {
     };
     inside(&screen, x, y)?;
     let owner = native::window_at(x, y).map_err(|e| error("failed", e))?;
-    if let Some(reason) = blocked(&owner) {
-        return Err(error(
-            "blocked",
-            format!("gentle-screen never drives {reason}"),
-        ));
-    }
-    let epoch = if launched.allows(owner.pid) {
-        None
-    } else {
-        Some(authorize(&owner, op)?)
-    };
+    let epoch = authorize(&owner, op)?;
     native::input_ready().map_err(|e| error("permission", e))?;
     // Asking the user brought Gentle Shell forward: give the point back.
-    if epoch.is_some() {
-        let _ = native::focus(&owner);
-    }
-    // Stop or panic while asking or refocusing cut this click too; checked
-    // before the point, so the point is the last thing checked.
-    let holds = epoch
-        .is_none_or(|epoch| ask_app(&json!({ "op": "holds", "epoch": epoch }), HOLDS_WAIT).is_ok());
-    if !holds {
+    if !holds(epoch) {
         return Err(stopped());
     }
+    let _ = native::focus(&owner);
     // Only into the app approved: a window that came over the point meanwhile
     // gets nothing.
     let mut there = false;
     for attempt in 0..5 {
+        if !holds(epoch) {
+            return Err(stopped());
+        }
         there = native::window_at(x, y).is_ok_and(|now| now.pid == owner.pid);
         if there {
             break;
@@ -300,6 +266,12 @@ const COVERED: &str = "another window came in front";
 /// How long a grant check between pieces of input may wait for the app.
 const HOLDS_WAIT: Duration = Duration::from_secs(2);
 
+/// Require a positive answer for this exact grant, not just any JSON success.
+fn holds(epoch: u64) -> bool {
+    ask_app(&json!({ "op": "holds", "epoch": epoch }), HOLDS_WAIT)
+        .is_ok_and(|answer| answer["ok"]["epoch"].as_u64() == Some(epoch))
+}
+
 fn stopped() -> Value {
     error(
         "stopped",
@@ -319,26 +291,24 @@ fn input_error(e: String) -> Value {
     }
 }
 
-/// Why input may never reach `w`'s app (`gentle_core::screen_blocklist`).
-/// This process isn't the app, so the app itself is caught by its id and
-/// name, not its pid.
-fn blocked(w: &Window) -> Option<&'static str> {
-    let app = AppIdentity {
+/// Use the same target identity for the local blocklist and the grant request.
+fn identity(w: &Window) -> AppIdentity {
+    AppIdentity {
         pid: w.pid,
         id: native::app_id(w),
         name: w.app.clone(),
-    };
-    gentle_core::screen_blocklist::blocked_reason(&app, u32::MAX)
+    }
 }
 
-/// Ask the running app to let input reach `w`, one of the user's apps;
-/// the grant's epoch when it does. No app, no grant: the launched-apps rule.
+/// Check the blocklist before reading the target, then ask the running app.
 fn authorize(w: &Window, op: &Op) -> Result<u64, Value> {
-    let app = AppIdentity {
-        pid: w.pid,
-        id: native::app_id(w),
-        name: w.app.clone(),
-    };
+    let app = identity(w);
+    if let Some(reason) = gentle_core::screen_blocklist::blocked_reason(&app, u32::MAX) {
+        return Err(error(
+            "blocked",
+            format!("gentle-screen never drives {reason}"),
+        ));
+    }
     // The grant is required even if the reader finds no risk signal.
     let (under, focus) = read_target(w, op);
     // Judged on the whole labels; only the reason's start travels.
@@ -396,17 +366,13 @@ fn capped(risk: gentle_core::screen_risk::Risk) -> gentle_core::screen_risk::Ris
     }
 }
 
-/// The grant's epoch in the app's `answer` about `app`. No grant (or no
-/// app to ask) keeps the launched-apps rule's `not_allowed`; any other
-/// refusal is passed on as the app gave it.
+/// Missing app or permission is always a refusal. Preserve specific errors.
 fn granted(answer: Result<Value, Value>, app: &str) -> Result<u64, Value> {
     match answer {
         Err(answer) if answer["error"]["kind"] != "not_granted" => Err(answer),
         Err(_) => Err(error(
             "not_allowed",
-            format!(
-                "{app} wasn't started by `gentle-screen launch`; input only reaches apps it launched, never one you're using, unless the user turns desktop control on in the Gentle Shell app"
-            ),
+            format!("{app} requires an active desktop-control grant in Gentle Shell"),
         )),
         Ok(answer) => answer["ok"]["epoch"]
             .as_u64()
@@ -501,12 +467,14 @@ fn launch(
         // of it, or (when the command hands off, `open -a`) from `app`.
         let found = list.into_iter().find(|w| {
             !before.contains(&w.id)
-                && (launched.allows(w.pid) || app.is_some_and(|app| matches(w, Some(app), None)))
+                && (launched.contains(w.pid) || app.is_some_and(|app| matches(w, Some(app), None)))
         });
         if let Some(w) = found {
-            if !launched.allows(w.pid) {
+            if !launched.contains(w.pid) {
                 // Matched by name only: never adopt an app input may not reach.
-                if let Some(reason) = blocked(&w) {
+                if let Some(reason) =
+                    gentle_core::screen_blocklist::blocked_reason(&identity(&w), u32::MAX)
+                {
                     return Err(error(
                         "blocked",
                         format!("gentle-screen never drives {reason}"),
@@ -553,8 +521,7 @@ fn kill(pid: u32) {
         .status();
 }
 
-/// The processes `launch` started (`<data dir>/screen/launched.json`),
-/// the only ones input may reach.
+/// Launch tracking for discovery and quit, never permission to send input.
 struct Launched {
     pids: Vec<u32>,
 }
@@ -587,8 +554,8 @@ impl Launched {
         let _ = std::fs::write(path, serde_json::to_string(&self.pids).unwrap_or_default());
     }
 
-    fn allows(&self, pid: u32) -> bool {
-        may_drive(pid, &self.pids, native::parent)
+    fn contains(&self, pid: u32) -> bool {
+        is_launched(pid, &self.pids, native::parent)
     }
 }
 
@@ -597,17 +564,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn no_grant_or_no_app_keeps_the_launched_apps_refusal() {
+    fn no_grant_or_no_app_refuses_input_even_for_launched_apps() {
         for answer in [
             error("not_granted", "desktop control is off"),
             error("not_granted", "the Gentle Shell app isn't running"),
         ] {
             let refused = granted(Err(answer), "Firefox").unwrap_err();
-            assert_eq!(refused["error"]["kind"], "not_allowed");
-            let message = refused["error"]["message"].as_str().unwrap();
-            assert!(
-                message.starts_with("Firefox wasn't started by `gentle-screen launch`"),
-                "{message}"
+            assert_eq!(
+                refused,
+                error(
+                    "not_allowed",
+                    "Firefox requires an active desktop-control grant in Gentle Shell"
+                )
             );
         }
     }

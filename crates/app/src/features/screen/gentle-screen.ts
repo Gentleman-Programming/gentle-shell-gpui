@@ -1,8 +1,8 @@
 // Gentle Shell GPUI: the `screen` tool. Agents launch desktop apps, look at
 // their windows and use them, through `gentle-screen` (the app's command);
-// a screenshot comes back as an image the conversation shows. Input only
-// reaches apps this tool launched. Written by the app; edits here are
-// overwritten.
+// screenshots reach the agent without a grant. All mouse and keyboard input
+// needs the user's desktop-control grant. Written by the app; edits here
+// are overwritten.
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
@@ -62,7 +62,7 @@ export default function gentleScreen(pi: ExtensionAPI) {
 			"windows {app?, pid?} lists windows (frontmost first). screenshot {window | app | pid} shows you a window (or the whole screen with none). " +
 			"click {window, x, y, button?, count?}, type {window, text}, key {window, keys: 'enter', 'cmd+s', 'ctrl+shift+tab'}, scroll {window, dy, x?, y?}: x and y are pixels of that window's screenshot. " +
 			"click and scroll without a window act at a point of the whole-screen screenshot (the taskbar, the desktop, an icon), for the user's apps. " +
-			"quit {pid} stops an app you launched. Input reaches apps launched with this tool. When the user asks you to use their own apps (their browser, an app they opened), act on those windows the same way: Gentle Shell asks them once to allow desktop control for 30 minutes, asks them to confirm risky input (pressing Send, Pay or Delete, Return in a message box), and never reaches password managers, system settings or Gentle Shell itself. Don't touch the user's apps unless the task needs them. When nothing was sent, the error kind says why: not_allowed (desktop control is off and the user didn't turn it on), declined (the user said no; don't retry it without asking them), blocked (never reachable), covered (another window is in front; take a screenshot and try again), stopped (the user ended control; ask before going on). Take a screenshot after each step to check it.",
+			"quit {pid} stops an app you launched. Every click, scroll, key and type operation requires desktop control, even in apps you launched. Gentle Shell asks the user for a 30-minute grant before the first input and again after Stop, expiry or restart. It asks them to confirm detected risky input (pressing Send, Pay or Delete, Return in a message box), and never reaches password managers, system settings or Gentle Shell itself. Don't touch the user's apps unless the task needs them. When nothing was sent, the error kind says why: not_allowed (desktop control is off and the user didn't turn it on), declined (the user said no; don't retry it without asking them), blocked (never reachable), covered (another window is in front; take a screenshot and try again), stopped (the user ended control; ask before going on). Take a screenshot after each step to check it.",
 		parameters: Type.Object({
 			op: StringEnum(OPS, { description: "What to do" }),
 			command: Type.Optional(Type.Array(Type.String(), { description: "launch: the program and its arguments" })),

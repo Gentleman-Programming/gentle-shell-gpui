@@ -5,9 +5,8 @@
 //! runs them through the OS (`features/screen`); this module only reads and
 //! words them.
 //!
-//! Without the user's desktop-control grant (`crate::screen_desktop`),
-//! input only reaches apps `gentle-screen launch` started (and their child
-//! processes), never an app the user is using: see [`may_drive`].
+//! Mouse and keyboard input require a live grant ([`crate::screen_desktop`]).
+//! Launch tracking only identifies processes and their descendants.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -123,10 +122,9 @@ pub fn error(kind: &str, message: impl Into<String>) -> Value {
     json!({ "error": { "kind": kind, "message": message.into() } })
 }
 
-/// Whether input may reach a window of `pid`: it is a process `launch`
-/// started, or one of their children (`parent` names a process's parent).
-/// Everything else is the user's.
-pub fn may_drive(pid: u32, launched: &[u32], parent: impl Fn(u32) -> Option<u32>) -> bool {
+/// Whether `pid` is tracked by `launch` or descends from a tracked process.
+/// This is metadata for window discovery, never permission to send input.
+pub fn is_launched(pid: u32, launched: &[u32], parent: impl Fn(u32) -> Option<u32>) -> bool {
     let mut current = Some(pid);
     // A process tree is shallow; the bound only guards a cycle.
     for _ in 0..64 {
@@ -296,9 +294,9 @@ gentle-screen: launch desktop apps, look at their windows and use them
   gentle-screen --json '<op>'
 
 x and y are pixels of that window's screenshot (with --screen, of the whole
-screen's: input there needs desktop control). Input reaches apps
-`launch` started, and the user's other apps once they allow desktop
-control in the Gentle Shell app. Answers {\"ok\": …} or {\"error\": {\"kind\", \"message\"}} (exit 1).";
+screen's). Every click, scroll, key and text entry needs an active desktop-control
+grant in Gentle Shell, even after `launch`. Listing windows and taking screenshots
+do not require a grant. Answers {\"ok\": …} or {\"error\": {\"kind\", \"message\"}} (exit 1).";
 
 /// The op in `gentle-screen`'s arguments.
 pub fn parse_args(args: &[String]) -> Result<Op, String> {
@@ -531,7 +529,7 @@ mod tests {
     }
 
     #[test]
-    fn input_reaches_launched_apps_and_their_children_only() {
+    fn launch_tracking_includes_descendants_but_not_unrelated_apps() {
         // 100 launched 200, which started 300; 500 is the user's.
         let parent = |pid: u32| match pid {
             300 => Some(200),
@@ -539,12 +537,12 @@ mod tests {
             100 | 500 => Some(1),
             _ => None,
         };
-        assert!(may_drive(100, &[100], parent));
-        assert!(may_drive(300, &[100], parent));
-        assert!(!may_drive(500, &[100], parent));
-        assert!(!may_drive(500, &[], parent));
+        assert!(is_launched(100, &[100], parent));
+        assert!(is_launched(300, &[100], parent));
+        assert!(!is_launched(500, &[100], parent));
+        assert!(!is_launched(500, &[], parent));
         // A loop in a broken process table ends.
-        assert!(!may_drive(7, &[100], |p| Some(p + 1)));
+        assert!(!is_launched(7, &[100], |p| Some(p + 1)));
     }
 
     #[test]

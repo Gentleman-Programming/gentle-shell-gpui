@@ -1,10 +1,8 @@
-//! Desktop control: the one app-wide grant that lets an agent's
-//! `gentle-screen` input reach the user's apps, not only the ones it
-//! launched. The grant lives only here, in the running app's memory, and
-//! only the user gives it: the first input to one of their apps brings the
-//! window forward and asks ([`request`]); a risky input asks again. Any
-//! failure to ask, or to answer, is a refusal. The rules are
-//! `gentle_core::screen_desktop`.
+//! All `gentle-screen` mouse and keyboard input needs the app-wide grant,
+//! including input to launched apps. Only the user grants control, and only
+//! in the running app's memory. The first input brings the window forward
+//! and asks ([`request`]); a detected risk can require confirmation too.
+//! Failure to ask or answer is a refusal. See `gentle_core::screen_desktop`.
 
 use std::cell::Cell;
 use std::rc::Rc;
