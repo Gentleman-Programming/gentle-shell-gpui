@@ -551,18 +551,25 @@ struct PathPaint {
     style: RunStyle,
 }
 
+const TEMP_IMAGE_PREFIX: &str = "gentle-shell-image-";
+const TEMP_IMAGE_SUFFIX: &str = ".png";
+const MAX_WRITE_IMAGE_ATTEMPTS: u64 = 64;
+const LEGACY_TEMP_IMAGE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+static NEXT_TEMP_IMAGE_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Saves each pasted image as a PNG in `dir`, for the shell to open. A PNG
 /// is written as it came; anything else is decoded and encoded as PNG.
 fn save_images(images: Vec<Vec<u8>>, dir: &Path) -> Vec<SavedImage> {
-    let serial = std::time::SystemTime::now()
+    let pid = std::process::id();
+    let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos() as u64);
     images
         .into_iter()
-        .enumerate()
-        .filter_map(|(index, bytes)| {
+        .filter_map(|bytes| {
             let (png, width, height, pixels) = as_png(&bytes)?;
-            let path = write_image(dir, &png, serial + index as u64)?;
+            let seq = NEXT_TEMP_IMAGE_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = write_image(dir, &png, pid, stamp.wrapping_add(seq))?;
             Some(SavedImage {
                 path,
                 width,
@@ -573,10 +580,24 @@ fn save_images(images: Vec<Vec<u8>>, dir: &Path) -> Vec<SavedImage> {
         .collect()
 }
 
+/// Reads the image's dimensions from its header without decoding pixels,
+/// returning `None` when the header is invalid or exceeds `MAX_IMAGE_SIDE`.
+fn image_dimensions_within_cap(bytes: &[u8]) -> Option<(usize, usize)> {
+    let (width, height) = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()?;
+    let (width, height) = (width as usize, height as usize);
+    within_image_cap(width, height).then_some((width, height))
+}
+
 /// `bytes` as the PNG file to save and as RGBA pixels to show; `None` when
 /// they aren't an image, or are over the cap.
 fn as_png(bytes: &[u8]) -> Option<(Vec<u8>, usize, usize, Vec<u8>)> {
     const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+    // Reject oversized dimensions from the header before allocating pixel buffers.
+    image_dimensions_within_cap(bytes)?;
     let picture = image::load_from_memory(bytes).ok()?;
     let rgba = picture.to_rgba8();
     let (width, height) = (rgba.width() as usize, rgba.height() as usize);
@@ -691,11 +712,11 @@ fn picture_size(natural: (usize, usize), pane: Size<Pixels>) -> Size<Pixels> {
     size(px(natural_width * scale), px(natural_height * scale))
 }
 
-/// Writes `bytes` to a new `gentle-shell-image-N.png` in `dir` that only its
-/// owner may read; `None` when it can't be written.
-fn write_image(dir: &Path, bytes: &[u8], serial: u64) -> Option<String> {
+/// Writes `bytes` to a new `gentle-shell-image-<pid>-<serial>.png` in `dir`
+/// that only its owner may read, retrying on name collisions; `None` when it
+/// can't be written.
+fn write_image(dir: &Path, bytes: &[u8], pid: u32, serial: u64) -> Option<String> {
     use std::io::Write as _;
-    let path = dir.join(format!("gentle-shell-image-{serial}.png"));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -703,9 +724,86 @@ fn write_image(dir: &Path, bytes: &[u8], serial: u64) -> Option<String> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(&path).ok()?;
-    file.write_all(bytes).ok()?;
-    Some(path.display().to_string())
+    for attempt in 0..MAX_WRITE_IMAGE_ATTEMPTS {
+        let candidate = serial.wrapping_add(attempt);
+        let path = dir.join(format!(
+            "{TEMP_IMAGE_PREFIX}{pid}-{candidate}{TEMP_IMAGE_SUFFIX}"
+        ));
+        match options.open(&path) {
+            Ok(mut file) => {
+                if file.write_all(bytes).is_err() {
+                    let _ = std::fs::remove_file(&path);
+                    return None;
+                }
+                return Some(path.display().to_string());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Removes leftover `gentle-shell-image-*.png` files left in the temp folder
+/// by crashed or force-quit launches, without touching active instances.
+pub(crate) fn sweep_stale_temp_images() {
+    sweep_stale_temp_images_in(
+        &std::env::temp_dir(),
+        std::process::id(),
+        crate::features::screen::process_alive,
+        std::time::SystemTime::now(),
+    );
+}
+
+fn sweep_stale_temp_images_in(
+    dir: &Path,
+    current_pid: u32,
+    is_alive: impl Fn(u32) -> bool,
+    now: std::time::SystemTime,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut alive_cache: HashMap<u32, bool> = HashMap::new();
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let Some(stem) = name
+            .strip_prefix(TEMP_IMAGE_PREFIX)
+            .and_then(|rest| rest.strip_suffix(TEMP_IMAGE_SUFFIX))
+        else {
+            continue;
+        };
+        let stale = if let Some((pid_str, serial_str)) = stem.split_once('-') {
+            if serial_str.is_empty() || !serial_str.bytes().all(|b| b.is_ascii_digit()) {
+                false
+            } else if let Ok(pid) = pid_str.parse::<u32>() {
+                pid != current_pid && !*alive_cache.entry(pid).or_insert_with(|| is_alive(pid))
+            } else {
+                false
+            }
+        } else if !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit()) {
+            entry
+                .metadata()
+                .ok()
+                .and_then(|meta| meta.modified().ok())
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age >= LEGACY_TEMP_IMAGE_MAX_AGE)
+        } else {
+            false
+        };
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// The paths of the images a paste saved, typed as one word each and
@@ -4685,6 +4783,136 @@ mod tests {
         images.keep(dir.join("never-written.png"));
         drop(images);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn write_image_retries_on_name_collision_instead_of_dropping() {
+        let dir = std::env::temp_dir().join(format!(
+            "gs-terminal-write-collision-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid = std::process::id();
+        let first = super::write_image(&dir, b"first", pid, 7).expect("first write succeeds");
+        let second = super::write_image(&dir, b"second", pid, 7)
+            .expect("second write must retry on AlreadyExists instead of dropping");
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(&first).unwrap(), b"first");
+        assert_eq!(std::fs::read(&second).unwrap(), b"second");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sweep_stale_temp_images_removes_dead_pid_and_old_legacy_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "gs-terminal-sweep-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dead = dir.join("gentle-shell-image-11111-1.png");
+        let live = dir.join("gentle-shell-image-22222-1.png");
+        let current = dir.join("gentle-shell-image-33333-1.png");
+        let legacy = dir.join("gentle-shell-image-999999.png");
+        let unrelated = dir.join("other.png");
+        let bogus = dir.join("gentle-shell-image-notes.png");
+        let subdir = dir.join("gentle-shell-image-11111-2.png");
+        for path in [&dead, &live, &current, &legacy, &unrelated, &bogus] {
+            std::fs::write(path, b"png").unwrap();
+        }
+        std::fs::create_dir_all(&subdir).unwrap();
+        #[cfg(unix)]
+        let symlink = {
+            let link = dir.join("gentle-shell-image-11111-3.png");
+            std::os::unix::fs::symlink(&unrelated, &link).unwrap();
+            link
+        };
+
+        let now = std::time::SystemTime::now();
+        // First pass with `now`: legacy file is fresh and stays.
+        super::sweep_stale_temp_images_in(&dir, 33333, |pid| pid == 22222, now);
+        assert!(!dead.exists(), "dead PID temp PNG should be swept");
+        assert!(live.exists(), "live PID temp PNG must be kept");
+        assert!(current.exists(), "current PID temp PNG must be kept");
+        assert!(legacy.exists(), "fresh legacy temp PNG must be kept");
+        assert!(unrelated.exists(), "unrelated file must not be touched");
+        assert!(bogus.exists(), "non-numeric suffix must not be touched");
+        assert!(subdir.is_dir(), "directory must not be touched");
+        #[cfg(unix)]
+        assert!(
+            symlink.symlink_metadata().is_ok(),
+            "symlink must not be touched"
+        );
+
+        // Second pass past 24h: old legacy temp PNG is swept too.
+        let later = now + super::LEGACY_TEMP_IMAGE_MAX_AGE + std::time::Duration::from_secs(60);
+        super::sweep_stale_temp_images_in(&dir, 33333, |pid| pid == 22222, later);
+        assert!(!legacy.exists(), "old legacy temp PNG should be swept");
+        assert!(live.exists());
+        assert!(current.exists());
+        assert!(unrelated.exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn as_png_rejects_oversized_header_before_decoding() {
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut crc = 0xffff_ffffu32;
+            for &byte in bytes {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+                }
+            }
+            !crc
+        }
+
+        fn ihdr_only_png(width: u32, height: u32) -> Vec<u8> {
+            let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+            let mut ihdr = Vec::with_capacity(17);
+            ihdr.extend_from_slice(b"IHDR");
+            ihdr.extend_from_slice(&width.to_be_bytes());
+            ihdr.extend_from_slice(&height.to_be_bytes());
+            ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+            png.extend_from_slice(&13u32.to_be_bytes());
+            png.extend_from_slice(&ihdr);
+            png.extend_from_slice(&crc32(&ihdr).to_be_bytes());
+            // Minimal IDAT chunk marker so the PNG header reader stops at IDAT
+            // without decoding any pixel data.
+            let idat = b"IDAT\x00";
+            png.extend_from_slice(&1u32.to_be_bytes());
+            png.extend_from_slice(idat);
+            png.extend_from_slice(&crc32(idat).to_be_bytes());
+            png
+        }
+
+        assert_eq!(
+            super::image_dimensions_within_cap(&ihdr_only_png(64, 64)),
+            Some((64, 64))
+        );
+        assert_eq!(
+            super::image_dimensions_within_cap(&ihdr_only_png(
+                super::MAX_IMAGE_SIDE as u32,
+                super::MAX_IMAGE_SIDE as u32
+            )),
+            Some((super::MAX_IMAGE_SIDE, super::MAX_IMAGE_SIDE))
+        );
+        assert_eq!(
+            super::image_dimensions_within_cap(&ihdr_only_png(super::MAX_IMAGE_SIDE as u32 + 1, 1)),
+            None
+        );
+        let huge = ihdr_only_png(50_000, 50_000);
+        assert_eq!(super::image_dimensions_within_cap(&huge), None);
+        assert!(super::as_png(&huge).is_none());
     }
 
     /// The card's header is the catalog's text with the picture's number
