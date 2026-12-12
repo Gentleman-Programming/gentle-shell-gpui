@@ -11,6 +11,8 @@
 
 use crate::screen_blocklist::{AppIdentity, blocked_reason};
 
+pub mod chord;
+
 pub const SESSION_MS: u64 = 30 * 60 * 1000;
 pub const YOLO_MS: u64 = 60 * 60 * 1000;
 

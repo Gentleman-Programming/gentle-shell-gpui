@@ -20,10 +20,20 @@ use serde_json::Value;
 
 use crate::shared::language;
 
+mod indicator;
 mod notice;
 mod panic;
 
 pub use notice::title_button;
+pub(crate) use panic::keymap_changed;
+
+/// The stop shortcut pressed inside the app (the keymap's action): the
+/// same panic stop the watcher gives from other apps.
+pub(crate) fn stop_pressed(cx: &mut App) {
+    if active(cx) {
+        end(End::Panic, cx);
+    }
+}
 
 struct DesktopControl {
     session: Session,
@@ -48,6 +58,17 @@ pub fn init(cx: &mut App) {
         ticking: false,
         notices: 0,
     });
+    #[cfg(not(target_os = "linux"))]
+    cx.observe_displays(|event, cx| {
+        use gpui_kit::{DisplayChanges, DisplayEvent};
+        if matches!(event, DisplayEvent::Changed { changes, .. } if !changes.contains(DisplayChanges::BOUNDS)) {
+            return;
+        }
+        if active(cx) {
+            indicator::show(cx);
+        }
+    })
+    .detach();
     // The notice lives in one window: closing it ends the grant, so control
     // never runs unseen.
     cx.on_window_closed(|cx, closed| {
@@ -58,6 +79,7 @@ pub fn init(cx: &mut App) {
                 control.window = None;
                 panic::disarm();
             });
+            indicator::close(cx);
         }
     })
     .detach();
@@ -78,6 +100,11 @@ fn grant(window: &mut Window, cx: &mut App) {
     });
     notice::show(window, cx);
     panic::arm(cx);
+    indicator::show(
+        cx,
+        #[cfg(target_os = "linux")]
+        window.scale_factor(),
+    );
     // The title bar's button appears.
     cx.refresh_windows();
     tick(cx);
@@ -89,6 +116,7 @@ fn end(why: End, cx: &mut App) {
         control.session.end(why);
     });
     panic::disarm();
+    indicator::close(cx);
     notice::ended(cx);
 }
 
@@ -119,6 +147,7 @@ fn tick(cx: &mut App) {
                 });
                 if !active {
                     panic::disarm();
+                    indicator::close(cx);
                     notice::ended(cx);
                 }
                 let go_on = active || yolo;
@@ -264,11 +293,16 @@ fn ask_grant(
     cx: &mut App,
     answered: impl Fn(bool, &mut Window, &mut App) + 'static,
 ) {
+    // The text names the stop shortcut as the keymap has it now; with none
+    // that works from other apps it says so instead of promising one.
+    let description = if panic::is_set(cx) {
+        language::text(cx, "screen_desktop.grant.description").replace("{keys}", &panic::label(cx))
+    } else {
+        language::text(cx, "screen_desktop.grant.description_no_shortcut")
+    };
     let text = [
         language::text(cx, "screen_desktop.grant.title").into(),
-        language::text(cx, "screen_desktop.grant.description")
-            .replace("{keys}", panic::KEYS)
-            .into(),
+        description.into(),
         language::text(cx, "screen_desktop.grant.allow").into(),
         language::text(cx, "screen_desktop.grant.deny").into(),
     ];

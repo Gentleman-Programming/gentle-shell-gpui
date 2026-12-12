@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::io::Cursor;
 use std::time::Duration;
 
+use crate::platform::desktop_indicator;
 use atspi::object_ref::ObjectRefOwned;
 use atspi::proxy::{
     accessible::AccessibleProxy, bus::BusProxy, component::ComponentProxy, text::TextProxy,
@@ -17,7 +18,7 @@ use gentle_core::screen_risk::{Element, Focus, Role};
 use x11rb::connection::{Connection as _, RequestConnection as _};
 use x11rb::protocol::xproto::{
     self, Atom, AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _, EventMask,
-    ImageFormat, ImageOrder, MapState, StackMode,
+    ImageFormat, ImageOrder, MapState, StackMode, WindowClass,
 };
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
@@ -270,13 +271,16 @@ pub fn window_at(at_x: f64, at_y: f64) -> Result<Window, String> {
     let mut current = d.root;
     // A window tree is shallow; the bound only guards a broken one.
     for _ in 0..16 {
-        let child = d
-            .conn
-            .translate_coordinates(d.root, current, px, py)
-            .map_err(x)?
-            .reply()
-            .map_err(x)?
-            .child;
+        let child = if current == d.root {
+            top_level_at(&d, px, py)?
+        } else {
+            d.conn
+                .translate_coordinates(d.root, current, px, py)
+                .map_err(x)?
+                .reply()
+                .map_err(x)?
+                .child
+        };
         if child == x11rb::NONE {
             break;
         }
@@ -315,6 +319,72 @@ pub fn window_at(at_x: f64, at_y: f64) -> Result<Window, String> {
         });
     }
     Err("no app can be told at that point (a Wayland window, or no window): click inside a window instead".into())
+}
+
+/// The top-level window the X server finds at a point, unless it is the
+/// desktop-control indicator, which the pointer passes through: then the
+/// window below it that covers the point (`NONE` if there is none).
+fn top_level_at(d: &Display, px: i16, py: i16) -> Result<xproto::Window, String> {
+    let hit = d
+        .conn
+        .translate_coordinates(d.root, d.root, px, py)
+        .map_err(x)?
+        .reply()
+        .map_err(x)?
+        .child;
+    if hit == x11rb::NONE || !desktop_indicator::is_overlay(&d.conn, hit) {
+        return Ok(hit);
+    }
+    // X11 may report a window by its bounding shape even when its input
+    // shape is empty. Require both shapes to match before attributing input.
+    use x11rb::protocol::shape::{ConnectionExt as _, SK};
+    let stack = d.conn.query_tree(d.root).map_err(x)?.reply().map_err(x)?;
+    for &below in stack
+        .children
+        .iter()
+        .rev()
+        .skip_while(|w| **w != hit)
+        .skip(1)
+    {
+        let attributes = d
+            .conn
+            .get_window_attributes(below)
+            .map_err(x)?
+            .reply()
+            .map_err(x)?;
+        if attributes.map_state != MapState::VIEWABLE {
+            continue;
+        }
+        let g = d.conn.get_geometry(below).map_err(x)?.reply().map_err(x)?;
+        let dx = i32::from(px) - i32::from(g.x) - i32::from(g.border_width);
+        let dy = i32::from(py) - i32::from(g.y) - i32::from(g.border_width);
+        let border = i32::from(g.border_width);
+        if !(-border..i32::from(g.width) + border).contains(&dx)
+            || !(-border..i32::from(g.height) + border).contains(&dy)
+        {
+            continue;
+        }
+        let covers = |kind| -> Result<bool, String> {
+            let shape = d
+                .conn
+                .shape_get_rectangles(below, kind)
+                .map_err(x)?
+                .reply()
+                .map_err(x)?;
+            Ok(shape.rectangles.iter().any(|r| {
+                (0..i32::from(r.width)).contains(&(dx - i32::from(r.x)))
+                    && (0..i32::from(r.height)).contains(&(dy - i32::from(r.y)))
+            }))
+        };
+        if covers(SK::BOUNDING)? && covers(SK::INPUT)? {
+            return Ok(if attributes.class == WindowClass::INPUT_ONLY {
+                x11rb::NONE
+            } else {
+                below
+            });
+        }
+    }
+    Ok(x11rb::NONE)
 }
 
 /// The accessibility element under `x`, `y` (X11 root pixels) and up to
@@ -759,7 +829,17 @@ pub fn key(_: &Window, chord: &Chord) -> Result<(), String> {
             held.push(code);
         }
     }
-    let sym = match chord.key {
+    let sym = keysym(chord.key);
+    let tapped = keyboard.tap(&d, sym, m.shift);
+    for code in held.into_iter().rev() {
+        d.press(code, false)?;
+    }
+    tapped?;
+    d.sync()
+}
+
+pub(crate) fn keysym(key: Key) -> u32 {
+    match key {
         Key::Char(c) => char_keysym(c),
         Key::Enter => 0xff0d,
         Key::Tab => 0xff09,
@@ -776,13 +856,7 @@ pub fn key(_: &Window, chord: &Chord) -> Result<(), String> {
         Key::PageUp => 0xff55,
         Key::PageDown => 0xff56,
         Key::F(n) => 0xffbe + u32::from(n.max(1)) - 1,
-    };
-    let tapped = keyboard.tap(&d, sym, m.shift);
-    for code in held.into_iter().rev() {
-        d.press(code, false)?;
     }
-    tapped?;
-    d.sync()
 }
 
 const SHIFT_L: u32 = 0xffe1;

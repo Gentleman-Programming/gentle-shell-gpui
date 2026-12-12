@@ -73,8 +73,9 @@ raw-window-handle = "0.6"
 # snapshot. The version wry already locks.
 webkit2gtk = "2.0"
 # Desktop apps an agent drives (`gentle-screen`): X11 window lists, captures
-# and XTEST input. The version GPUI already locks.
-x11rb = { version = "0.13", features = ["xtest"] }
+# and XTEST input; RandR finds monitors and Shape makes the frame click-through
+# (`platform/desktop_indicator`). The version GPUI already locks.
+x11rb = { version = "0.13", features = ["xtest", "shape", "randr"] }
 # Desktop input risk: AT-SPI roles and D-Bus proxies, already locked by GPUI.
 atspi = { version = "=0.29.0", default-features = false, features = ["proxies", "zbus"] }
 # Video theme backgrounds (`platform/video/linux.rs`): GStreamer decodes into

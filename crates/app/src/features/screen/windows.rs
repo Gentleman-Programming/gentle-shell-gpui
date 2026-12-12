@@ -808,6 +808,12 @@ struct Needs {
     alt: bool,
 }
 
+/// Virtual key to observe for a global shortcut on this keyboard layout.
+pub(crate) fn keycode(key: Key) -> Option<i32> {
+    let (vk, _) = virtual_key(key).ok()?;
+    Some(i32::from(vk.0))
+}
+
 fn virtual_key(key: Key) -> Result<(VIRTUAL_KEY, Needs), String> {
     let vk = match key {
         Key::Char(ch) => {

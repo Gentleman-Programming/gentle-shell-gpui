@@ -15,6 +15,11 @@
 
 pub mod cli;
 
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) use native::keycode;
+#[cfg(target_os = "linux")]
+pub(crate) use native::keysym;
+
 /// The `screen` tool every agent loads (`gentle-screen.ts`), written into
 /// the app's extensions folder with this executable's path in it.
 pub fn install_extension() -> Option<std::path::PathBuf> {
