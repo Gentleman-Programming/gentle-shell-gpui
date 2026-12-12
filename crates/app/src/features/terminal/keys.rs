@@ -622,10 +622,31 @@ mod tests {
         assert_eq!(bytes(&meta_b), b"\x1bb");
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn option_non_ascii_base_keys_compose_across_layouts_on_macos() {
+        // Non-ASCII base keys on non-Spanish layouts (e.g. German Option+ä,
+        // French Option+é) follow the same rule as Spanish Option+Ñ: macOS
+        // text input composes or delivers them instead of emitting ESC + UTF-8,
+        // and an empty/missing key_char yields no raw bytes from key_to_bytes.
+        for (base, composed) in [("ä", "æ"), ("é", "ë")] {
+            let direct = ks(base, Some(composed), alt());
+            assert!(is_text_input(&direct), "{direct:?}");
+            assert_eq!(bytes(&direct), composed.as_bytes());
+
+            for empty in [ks(base, Some(""), alt()), ks(base, None, alt())] {
+                assert!(is_text_input(&empty), "{empty:?}");
+                assert_eq!(key_to_bytes(&empty, false), None);
+            }
+        }
+    }
+
     #[test]
     fn alt_never_emits_esc_plus_non_ascii_utf8() {
-        assert_eq!(key_to_bytes(&ks("ñ", None, alt()), false), None);
-        assert_eq!(key_to_bytes(&ks("ñ", Some(""), alt()), false), None);
+        for base in ["ñ", "ä", "é"] {
+            assert_eq!(key_to_bytes(&ks(base, None, alt()), false), None);
+            assert_eq!(key_to_bytes(&ks(base, Some(""), alt()), false), None);
+        }
         assert_eq!(bytes(&ks("b", None, alt())), b"\x1bb");
     }
 }
