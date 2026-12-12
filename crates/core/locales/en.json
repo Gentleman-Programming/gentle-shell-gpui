@@ -2678,6 +2678,7 @@
   "devices.hub.off": "Turn on Use devices to see simulators and emulators here, live and touchable.",
   "devices.hub.settings": "Configuration → Devices",
   "devices.hub.retry": "Try again",
+  "devices.hub.camera_off": "Your Android Emulator can't show a picture as the camera, so Android devices start without one. Update it to 36 or later (Android Studio → SDK Manager → SDK Tools) to use it.",
   "music.title": "Music",
   "music.subtitle": "Composed live by gentle-stream",
   "music.stop_tip": "Stop the music",
