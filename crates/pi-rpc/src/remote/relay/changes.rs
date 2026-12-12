@@ -106,7 +106,20 @@ pub fn move_to_trash(path: &Path) -> Result<(), String> {
 pub fn atomic_write(
     path: &Path,
     write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
-) -> io::Result<()> {
+) -> io::Result<fs::Metadata> {
+    atomic_write_if(path, write, || Ok(()))
+}
+
+/// [`atomic_write`], asking `still` once everything is written, right
+/// before the new file replaces the old one: an `Err` there leaves the file
+/// as it was (a save that finds it written meanwhile). The new file's
+/// metadata, read from it before it takes the name, so a write landing
+/// right after isn't taken for it.
+pub fn atomic_write_if(
+    path: &Path,
+    write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+    still: impl FnOnce() -> io::Result<()>,
+) -> io::Result<fs::Metadata> {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let target = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let permissions = match fs::metadata(&target) {
@@ -141,7 +154,10 @@ pub fn atomic_write(
             file.set_permissions(permissions)?;
         }
         file.sync_all()?;
-        fs::rename(&temp, &target)
+        let written = file.metadata()?;
+        still()?;
+        fs::rename(&temp, &target)?;
+        Ok(written)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temp);

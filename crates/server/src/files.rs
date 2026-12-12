@@ -12,7 +12,8 @@ use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 use pi_rpc::remote::relay::{
-    FOLDER_LIMIT, FsChange, FsEntry, FsFile, FsRefusal, FsStamp, FsWriteRefusal, changes, listing,
+    FOLDER_LIMIT, FS_READ_LIMIT, FsChange, FsEntry, FsFile, FsRefusal, FsStamp, FsWriteRefusal,
+    changes, listing,
 };
 
 /// The folder `path`'s entries, ignored ones only with `show_ignored`,
@@ -76,36 +77,67 @@ fn modified(meta: &std::fs::Metadata) -> Option<u64> {
 
 /// Save `data` as the regular file `path` (a symlink's target), only while
 /// it still has the size and last write `expect` says, atomically, as the
-/// app's file pane saves; its size and last write after. A file written
-/// since is left as it is, and the refusal says how it is now. Checked
-/// just before the write: one that lands between the check and the save
-/// isn't noticed.
+/// app's file pane saves; its size and last write after, the saved file's
+/// own. A file written since is left as it is, and the refusal says how it
+/// is now. Checked before writing and again right before the new file
+/// takes its place; a write landing between that and the rename, or into
+/// the old file by someone who had it open, isn't noticed. A file larger
+/// than a read reads whole ([`FS_READ_LIMIT`]) was never read whole, and
+/// isn't saved.
 pub fn write(path: &str, data: &[u8], expect: FsStamp) -> Result<FsStamp, FsWriteRefusal> {
     let failed = |error: std::io::Error| FsWriteRefusal {
         message: format!("{path}: {error}"),
         conflict: None,
     };
-    let meta = std::fs::metadata(path).map_err(failed)?;
-    regular(path, &meta).map_err(|message| FsWriteRefusal {
-        message,
-        conflict: None,
-    })?;
-    let now = FsStamp {
-        len: meta.len(),
-        modified: modified(&meta),
-    };
-    if now != expect {
+    if expect.len > FS_READ_LIMIT {
         return Err(FsWriteRefusal {
-            message: format!("{path} was written since it was read"),
-            conflict: Some(now),
+            message: format!("{path} is larger than {FS_READ_LIMIT} bytes, read only in part"),
+            conflict: None,
         });
     }
-    changes::atomic_write(Path::new(path), |out| out.write_all(data)).map_err(failed)?;
-    let meta = std::fs::metadata(path).map_err(failed)?;
-    Ok(FsStamp {
-        len: meta.len(),
-        modified: modified(&meta),
-    })
+    let stamp_now = || -> Result<FsStamp, FsWriteRefusal> {
+        let meta = std::fs::metadata(path).map_err(failed)?;
+        regular(path, &meta).map_err(|message| FsWriteRefusal {
+            message,
+            conflict: None,
+        })?;
+        Ok(FsStamp {
+            len: meta.len(),
+            modified: modified(&meta),
+        })
+    };
+    let written_since = |now: FsStamp| FsWriteRefusal {
+        message: format!("{path} was written since it was read"),
+        conflict: Some(now),
+    };
+    let now = stamp_now()?;
+    if now != expect {
+        return Err(written_since(now));
+    }
+    // Why the last look said no, kept for the answer.
+    let mut late = None;
+    let saved = changes::atomic_write_if(
+        Path::new(path),
+        |out| out.write_all(data),
+        || match stamp_now() {
+            Ok(now) if now == expect => Ok(()),
+            Ok(now) => {
+                late = Some(written_since(now));
+                Err(std::io::Error::other("written since it was read"))
+            }
+            Err(refused) => {
+                late = Some(refused);
+                Err(std::io::Error::other("gone since it was read"))
+            }
+        },
+    );
+    match saved {
+        Ok(meta) => Ok(FsStamp {
+            len: meta.len(),
+            modified: modified(&meta),
+        }),
+        Err(error) => Err(late.unwrap_or_else(|| failed(error))),
+    }
 }
 
 /// Make `change` here; why not when it couldn't be made. A delete moves to
@@ -264,12 +296,59 @@ mod tests {
         assert_eq!(refused.conflict, Some(stamp(&dir.at("f.txt"))));
         assert_eq!(fs::read_to_string(dir.at("f.txt")).unwrap(), "the agent's");
 
+        // The same length, written later: only its time tells, and it does.
+        let read_as = stamp(&dir.at("f.txt"));
+        let later = fs::File::options()
+            .write(true)
+            .open(dir.at("f.txt"))
+            .unwrap();
+        std::io::Write::write_all(&mut &later, b"THE AGENT'S").unwrap();
+        later
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
+            .unwrap();
+        drop(later);
+        let refused = write(&dir.at("f.txt"), b"mine", read_as).unwrap_err();
+        assert_eq!(refused.conflict, Some(stamp(&dir.at("f.txt"))));
+        assert_eq!(fs::read_to_string(dir.at("f.txt")).unwrap(), "THE AGENT'S");
+
+        // A file larger than a read reads whole is never cut to what was read.
+        let huge = FsStamp {
+            len: pi_rpc::remote::relay::FS_READ_LIMIT + 1,
+            modified: None,
+        };
+        let refused = write(&dir.at("f.txt"), b"part", huge).unwrap_err();
+        assert_eq!(refused.conflict, None, "{}", refused.message);
+        assert_eq!(fs::read_to_string(dir.at("f.txt")).unwrap(), "THE AGENT'S");
+
         fs::create_dir(dir.at("folder")).unwrap();
         for path in [dir.at("missing.txt"), dir.at("folder")] {
             let refused = write(&path, b"x", after).unwrap_err();
             assert_eq!(refused.conflict, None, "{}", refused.message);
         }
         assert!(fs::symlink_metadata(dir.at("missing.txt")).is_err());
+    }
+
+    /// Saved through a symlink, the file it points to takes the content and
+    /// the link stays a link.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_through_a_link_writes_its_target() {
+        let dir = Scratch::new("write-link");
+        fs::write(dir.at("real.txt"), "old").unwrap();
+        std::os::unix::fs::symlink(dir.at("real.txt"), dir.at("link.txt")).unwrap();
+        let file = read(&dir.at("link.txt"), 0).unwrap();
+        let read_as = FsStamp {
+            len: file.len,
+            modified: file.modified,
+        };
+        write(&dir.at("link.txt"), b"new", read_as).unwrap();
+        assert_eq!(fs::read_to_string(dir.at("real.txt")).unwrap(), "new");
+        assert!(
+            fs::symlink_metadata(dir.at("link.txt"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
     }
 
     /// Each change is made as asked; none replaces an existing entry, and a
