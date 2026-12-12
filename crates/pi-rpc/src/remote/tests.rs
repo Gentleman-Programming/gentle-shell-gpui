@@ -1876,3 +1876,460 @@ fn a_reading_peer_that_keeps_talking_gets_every_message_before_finish_closes() {
         let _ = talker.join();
     }
 }
+
+/// This machine's older server, and what the app does about it: one that
+/// says it retires itself when idle (`stopWhenIdle`) is asked to and kept
+/// for use, whatever it announces first; one from before that is left
+/// running, its update reported as pending, and is never stopped. The
+/// server is a shell script run as `stdio`, as the app runs the one beside
+/// it, answering from the files the test writes.
+#[cfg(unix)]
+mod local_idle {
+    use super::*;
+    use std::ffi::OsString;
+
+    /// The version the app connects as: newer than the servers here.
+    const OURS: &str = "0.1.30";
+
+    /// A server from before `stop_server` had an idle variant, saying
+    /// nothing of terminals.
+    const OLD: &str = r#"{"type":"hello","version":1,"server":"0.1.29"}"#;
+
+    /// The same, saying it retires itself when idle.
+    const OLD_RETIRING: &str =
+        r#"{"type":"hello","version":1,"server":"0.1.29","stopWhenIdle":true}"#;
+
+    /// A local server run as `stdio`: its `hello` as the test gives it,
+    /// `list` from the file the test writes, a `terminal_list` recorded and
+    /// answered empty, a conversation for `attach`, and each `stop_server`
+    /// recorded and then done with as the test asked (say it will retire,
+    /// announcing its sessions first, retire and exit, stay silent, stop at
+    /// once). `FAKE_COUNT` numbers its starts, so the next start can be
+    /// another server.
+    const SCRIPT: &str = r#"#!/bin/sh
+hello="$FAKE_HELLO"
+if [ -n "$FAKE_COUNT" ]; then
+  started=$(cat "$FAKE_COUNT" 2>/dev/null)
+  case "$started" in
+    ''|*[!0-9]*) started=0 ;;
+  esac
+  started=$((started + 1))
+  printf '%s\n' "$started" > "$FAKE_COUNT"
+  if [ "$started" -gt 1 ] && [ -n "$FAKE_HELLO_AGAIN" ]; then
+    hello="$FAKE_HELLO_AGAIN"
+  fi
+fi
+printf '%s\n' "$hello"
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"list"'*)
+      sessions=$(cat "$FAKE_SESSIONS" 2>/dev/null)
+      if [ -z "$sessions" ]; then sessions='[]'; fi
+      printf '{"type":"sessions","sessions":%s}\n' "$sessions"
+      ;;
+    *'"type":"terminal_list"'*)
+      if [ -n "$FAKE_REQUESTS" ]; then printf 'terminal_list\n' >> "$FAKE_REQUESTS"; fi
+      printf '{"type":"terminals","id":"watch","terminals":[]}\n'
+      ;;
+    *'"type":"attach"'*)
+      printf '{"type":"snapshot","session":"s1","messages":[{"role":"user","content":"hello"}],"state":{"isStreaming":false},"questions":[]}\n'
+      ;;
+    *'"type":"stop_server"'*)
+      printf '%s\n' "$line" >> "$FAKE_STOPS"
+      case "$line" in
+        *'"when":"idle"'*)
+          if [ "$FAKE_RETIRING" = "1" ]; then
+            if [ "$FAKE_ANNOUNCE" = "1" ]; then
+              announced=$(cat "$FAKE_SESSIONS" 2>/dev/null)
+              if [ -z "$announced" ]; then announced='[]'; fi
+              printf '{"type":"sessions","sessions":%s}\n' "$announced"
+            fi
+            printf '{"type":"retiring"}\n'
+            if [ "$FAKE_EXIT_AFTER" = "1" ]; then
+              sleep 0.2
+              exit 0
+            fi
+          fi
+          ;;
+        *)
+          if [ "$FAKE_STOP_EXITS" = "1" ]; then
+            exit 0
+          fi
+          ;;
+      esac
+      ;;
+  esac
+done
+"#;
+
+    /// The sessions a server lists, one agent, in `state`.
+    fn listed(state: &str) -> String {
+        format!(r#"[{{"id":"s1","title":"agent","state":"{state}"}}]"#)
+    }
+
+    /// A folder of its own for one test's fake server, on disk.
+    fn scratch(name: &str) -> TempDir {
+        let temp = TempDir::new(name);
+        std::fs::create_dir_all(&temp.0).unwrap();
+        temp
+    }
+
+    /// The fake server's program, and the environment telling it how to
+    /// behave (its `FAKE_…` settings).
+    fn fake_server(
+        temp: &TempDir,
+        settings: &[(&str, &str)],
+    ) -> (PathBuf, Vec<(String, OsString)>) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let program = temp.join("server");
+        std::fs::write(&program, SCRIPT).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let env = settings
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), OsString::from(value)))
+            .collect();
+        (program, env)
+    }
+
+    /// Connect as the app does, with `retire` the time an older server is
+    /// given to say it will retire when idle.
+    fn connect(
+        program: &Path,
+        env: &[(String, OsString)],
+        retire: Duration,
+    ) -> anyhow::Result<super::super::local::Reached> {
+        super::super::local::connect_with(program, env, OURS, retire)
+    }
+
+    /// The `stop_server` messages the fake server recorded, in order.
+    fn stops(log: &Path) -> Vec<Value> {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
+    }
+
+    /// Wait up to `within` for the fake server to have recorded `count`
+    /// stops; all it recorded.
+    fn stops_within(log: &Path, count: usize, within: Duration) -> Vec<Value> {
+        let deadline = Instant::now() + within;
+        loop {
+            let recorded = stops(log);
+            if recorded.len() >= count || Instant::now() > deadline {
+                return recorded;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The requests for a terminal listing the fake server recorded.
+    fn terminal_requests(log: &Path) -> usize {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    }
+
+    #[test]
+    fn an_older_server_that_says_it_retires_is_asked_once_and_kept_for_use() {
+        let temp = scratch("local-retire");
+        let log = temp.join("stops");
+        let (program, env) = fake_server(
+            &temp,
+            &[
+                ("FAKE_HELLO", OLD_RETIRING),
+                ("FAKE_STOPS", log.to_str().unwrap()),
+                ("FAKE_RETIRING", "1"),
+                ("FAKE_STOP_EXITS", "1"),
+            ],
+        );
+        let reached = connect(&program, &env, Duration::from_millis(200)).unwrap();
+        assert!(
+            reached.update_pending,
+            "an update of this machine's server is pending"
+        );
+        let recorded = stops_within(&log, 1, Duration::from_secs(5));
+        // Asked to retire, never stopped at once.
+        assert_eq!(recorded, [json!({"type": "stop_server", "when": "idle"})]);
+        // The connection is the app's to use: not drained, not replaced.
+        reached.connection.send(&json!({"type": "list"})).unwrap();
+        let answer = first_within(reached.connection.incoming(), Duration::from_secs(5));
+        assert_eq!(
+            answer.map(|message| message["type"].clone()),
+            Some(json!("sessions"))
+        );
+    }
+
+    #[test]
+    fn a_server_as_new_as_the_app_or_newer_is_left_alone() {
+        for (name, server) in [
+            ("same", "0.1.30"),
+            ("newer", "0.1.31"),
+            // One whose version can't be read: never older, so never
+            // replaced (two apps don't replace each other's server).
+            ("unreadable", "dev"),
+        ] {
+            let temp = scratch(name);
+            let log = temp.join("stops");
+            let hello = format!(r#"{{"type":"hello","version":1,"server":"{server}"}}"#);
+            let (program, env) = fake_server(
+                &temp,
+                &[
+                    ("FAKE_HELLO", &hello),
+                    ("FAKE_STOPS", log.to_str().unwrap()),
+                    ("FAKE_STOP_EXITS", "1"),
+                ],
+            );
+            let reached = connect(&program, &env, Duration::from_millis(100)).unwrap();
+            assert!(!reached.update_pending, "{server}");
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(stops(&log).is_empty(), "{server} was stopped");
+        }
+    }
+
+    #[test]
+    fn a_local_server_whose_protocol_differs_is_refused_as_before() {
+        let temp = scratch("local-protocol");
+        let log = temp.join("stops");
+        let hello = format!(
+            r#"{{"type":"hello","version":{},"server":"0.1.29","stopWhenIdle":true}}"#,
+            PROTOCOL_VERSION + 1
+        );
+        let (program, env) = fake_server(
+            &temp,
+            &[
+                ("FAKE_HELLO", &hello),
+                ("FAKE_STOPS", log.to_str().unwrap()),
+                ("FAKE_RETIRING", "1"),
+            ],
+        );
+        let error = error_text(connect(&program, &env, Duration::from_millis(100)));
+        assert!(error.contains("protocol version"), "{error}");
+        assert!(stops(&log).is_empty());
+    }
+
+    #[test]
+    fn the_next_connect_reaches_the_new_server_and_its_sessions_attach_again() {
+        let temp = scratch("local-next");
+        let log = temp.join("stops");
+        let started = temp.join("started");
+        let sessions = temp.join("sessions");
+        std::fs::write(&sessions, listed("idle")).unwrap();
+        let newer = format!(r#"{{"type":"hello","version":1,"server":"{OURS}"}}"#);
+        let (program, env) = fake_server(
+            &temp,
+            &[
+                ("FAKE_HELLO", OLD_RETIRING),
+                ("FAKE_HELLO_AGAIN", &newer),
+                ("FAKE_COUNT", started.to_str().unwrap()),
+                ("FAKE_STOPS", log.to_str().unwrap()),
+                ("FAKE_SESSIONS", sessions.to_str().unwrap()),
+                ("FAKE_RETIRING", "1"),
+                ("FAKE_EXIT_AFTER", "1"),
+                ("FAKE_STOP_EXITS", "1"),
+            ],
+        );
+        // Asked to retire when idle, it retires and exits: the app's
+        // connection closes, which is what its reconnect path waits for.
+        let first = connect(&program, &env, Duration::from_millis(200)).unwrap();
+        assert!(first.update_pending);
+        assert_eq!(
+            closes_within(first.connection.incoming(), Duration::from_secs(10)),
+            Some(vec![])
+        );
+        drop(first.connection);
+
+        // The app reaches the server it ships, and the tab following the
+        // session attaches again: same id, a fresh snapshot.
+        let second = connect(&program, &env, Duration::from_millis(200)).unwrap();
+        assert!(!second.update_pending, "the update went through");
+        assert_eq!(second.hello["server"], OURS);
+        let connection = Arc::new(second.connection);
+        let incoming = connection.incoming();
+        connection.send(&json!({"type": "list"})).unwrap();
+        let answer = first_within(incoming.clone(), Duration::from_secs(5)).expect("the listing");
+        assert_eq!(answer["sessions"][0]["id"], "s1");
+
+        let (follower, records) = RemoteSession::new("s1");
+        follower.attach(connection);
+        let snapshot = first_within(incoming, Duration::from_secs(5)).expect("the snapshot");
+        follower.deliver(&snapshot);
+        match records.recv_blocking() {
+            Ok(crate::Incoming::Event(event)) => {
+                assert_eq!(event["type"], SNAPSHOT);
+                assert_eq!(event["messages"][0]["content"], "hello");
+            }
+            other => panic!("expected the snapshot, got {other:?}"),
+        }
+    }
+
+    /// The old server exits while the app waits for `retiring`: the app
+    /// reaches the server this one ships, and no update is left pending.
+    #[test]
+    fn current_server_reached_after_missing_retiring_clears_pending() {
+        let temp = scratch("local-replacement");
+        let count = temp.join("starts");
+        let log = temp.join("stops");
+        let current = format!(r#"{{"type":"hello","version":1,"server":"{OURS}"}}"#);
+        let (program, env) = fake_server(
+            &temp,
+            &[
+                ("FAKE_HELLO", OLD_RETIRING),
+                ("FAKE_COUNT", count.to_str().unwrap()),
+                ("FAKE_HELLO_AGAIN", &current),
+                ("FAKE_STOPS", log.to_str().unwrap()),
+            ],
+        );
+        let reached = connect(&program, &env, Duration::from_millis(300)).unwrap();
+        assert_eq!(reached.hello["server"], OURS);
+        assert_eq!(
+            stops_within(&log, 1, Duration::from_secs(5)),
+            [json!({"type": "stop_server", "when": "idle"})]
+        );
+        assert!(
+            !reached.update_pending,
+            "the server it reached is the one this app ships"
+        );
+    }
+
+    #[test]
+    fn an_older_server_without_the_capability_is_never_stopped() {
+        let temp = scratch("local-no-stop");
+        let log = temp.join("stops");
+        let requests = temp.join("requests");
+        let sessions = temp.join("sessions");
+        std::fs::write(&sessions, listed("idle")).unwrap();
+        let (program, env) = fake_server(
+            &temp,
+            &[
+                ("FAKE_HELLO", OLD),
+                ("FAKE_STOPS", log.to_str().unwrap()),
+                ("FAKE_REQUESTS", requests.to_str().unwrap()),
+                ("FAKE_SESSIONS", sessions.to_str().unwrap()),
+                // The quiet window a server counts before retiring, at its
+                // shortest (`GENTLE_SHELL_SERVER_QUIET_SECS`): the wait
+                // below is longer than it.
+                ("GENTLE_SHELL_SERVER_QUIET_SECS", "1"),
+            ],
+        );
+        let reached = connect(&program, &env, Duration::from_millis(300)).unwrap();
+        assert!(reached.update_pending, "the update waits for its owner");
+        // Every session idle, well past that window: nothing stops it, and
+        // nothing asks it what it is doing either.
+        std::thread::sleep(Duration::from_millis(2500));
+        assert!(
+            stops(&log).is_empty(),
+            "the app stopped it: {:?}",
+            stops(&log)
+        );
+        assert_eq!(terminal_requests(&requests), 0);
+        // The connection is the app's to use, and it stays that way.
+        reached.connection.send(&json!({"type": "list"})).unwrap();
+        let answer = first_within(reached.connection.incoming(), Duration::from_secs(5));
+        assert_eq!(
+            answer.map(|message| message["type"].clone()),
+            Some(json!("sessions"))
+        );
+        assert!(stops(&log).is_empty());
+    }
+
+    #[test]
+    fn a_server_that_announces_before_its_retiring_is_still_recognized() {
+        let temp = scratch("local-announce");
+        let log = temp.join("stops");
+        let sessions = temp.join("sessions");
+        std::fs::write(&sessions, listed("idle")).unwrap();
+        let (program, env) = fake_server(
+            &temp,
+            &[
+                ("FAKE_HELLO", OLD_RETIRING),
+                ("FAKE_STOPS", log.to_str().unwrap()),
+                ("FAKE_SESSIONS", sessions.to_str().unwrap()),
+                ("FAKE_ANNOUNCE", "1"),
+                ("FAKE_RETIRING", "1"),
+            ],
+        );
+        let reached = connect(&program, &env, Duration::from_millis(500)).unwrap();
+        assert!(reached.update_pending);
+        // The session list it announced first is dropped and the answer
+        // behind it is found: asked to retire when idle, and only that.
+        assert_eq!(
+            stops(&log),
+            [json!({"type": "stop_server", "when": "idle"})]
+        );
+        // Well past the time it was given to answer: nothing was stopped.
+        std::thread::sleep(Duration::from_millis(1200));
+        assert_eq!(
+            stops(&log),
+            [json!({"type": "stop_server", "when": "idle"})]
+        );
+        // Its connection is still the app's to use.
+        reached.connection.send(&json!({"type": "list"})).unwrap();
+        let answer = first_within(reached.connection.incoming(), Duration::from_secs(5));
+        assert_eq!(
+            answer.map(|message| message["type"].clone()),
+            Some(json!("sessions"))
+        );
+    }
+
+    #[test]
+    fn an_older_server_that_never_answers_retiring_is_left_alone_and_pending() {
+        let temp = scratch("local-silent");
+        let log = temp.join("stops");
+        let (program, env) = fake_server(
+            &temp,
+            &[
+                ("FAKE_HELLO", OLD_RETIRING),
+                ("FAKE_STOPS", log.to_str().unwrap()),
+            ],
+        );
+        let start = Instant::now();
+        let reached = connect(&program, &env, Duration::from_millis(300)).unwrap();
+        let took = start.elapsed();
+        // Asked once, and given no answer: the wait ends at its deadline and
+        // nothing else is sent.
+        assert!(took < Duration::from_secs(2), "connect waited {took:?}");
+        assert_eq!(
+            stops(&log),
+            [json!({"type": "stop_server", "when": "idle"})]
+        );
+        assert!(reached.update_pending);
+        std::thread::sleep(Duration::from_millis(1200));
+        assert_eq!(
+            stops(&log),
+            [json!({"type": "stop_server", "when": "idle"})]
+        );
+    }
+
+    #[test]
+    fn a_server_that_never_answers_retiring_leaves_no_reader_on_the_connection() {
+        let temp = scratch("local-stale");
+        let log = temp.join("stops");
+        let sessions = temp.join("sessions");
+        std::fs::write(&sessions, listed("idle")).unwrap();
+        let (program, env) = fake_server(
+            &temp,
+            &[
+                ("FAKE_HELLO", OLD_RETIRING),
+                ("FAKE_STOPS", log.to_str().unwrap()),
+                ("FAKE_SESSIONS", sessions.to_str().unwrap()),
+            ],
+        );
+        let reached = connect(&program, &env, Duration::from_millis(300)).unwrap();
+        assert!(reached.update_pending);
+        // The first thing the app does on the connection it gets back is the
+        // `list` `attached` sends: the wait left no reader to take its reply.
+        reached.connection.send(&json!({"type": "list"})).unwrap();
+        let answer = first_within(reached.connection.incoming(), Duration::from_secs(5));
+        assert_eq!(
+            answer.map(|message| message["type"].clone()),
+            Some(json!("sessions"))
+        );
+        // Reaching the server again sent it nothing.
+        assert_eq!(
+            stops(&log),
+            [json!({"type": "stop_server", "when": "idle"})]
+        );
+    }
+}

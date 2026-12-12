@@ -128,6 +128,15 @@ pub struct Machine {
     shell_folders: ShellFolders,
     /// The system its server runs on, as its `hello` said.
     os: Option<String>,
+    /// Its server is older than the app and this app doesn't stop it, so an
+    /// update of this machine's server is pending: Configuration › App says
+    /// so (`Remote::server_update_pending`), until a server that isn't older
+    /// answers.
+    pub update_pending: bool,
+    /// Its server said in its `hello` that it retires itself when idle, so an
+    /// older one updates by itself once nothing runs; one that didn't keeps
+    /// the previous version until it is restarted.
+    pub retires_when_idle: bool,
     /// Its server said in its `hello` that it runs `exec` for the machine's
     /// owner: its tabs' git runs there ([`session_folder`]).
     exec: bool,
@@ -626,12 +635,13 @@ impl Machine {
     }
 
     /// Keep `saved` connected, starting with `connection` when there is one
-    /// (and its server's `hello`). `identity` is this computer's key, for a
+    /// (and its server's `hello`, and whether its server is an older one the
+    /// app replaces once idle). `identity` is this computer's key, for a
     /// paired host.
     fn follow(
         saved: Saved,
         identity: Option<Identity>,
-        connection: Option<(Connection, Value)>,
+        connection: Option<(Connection, Value, bool)>,
         cx: &mut App,
     ) -> Self {
         let state = if connection.is_some() {
@@ -651,12 +661,13 @@ impl Machine {
                     }
                 };
                 let state = match connected {
-                    Ok((connection, hello)) => {
+                    Ok((connection, hello, update_pending)) => {
                         let connection = Arc::new(connection);
                         let incoming = connection.incoming();
                         let source = Arc::downgrade(&connection);
-                        let execs =
-                            cx.update(|cx| attached(&target.fingerprint, connection, &hello, cx));
+                        let execs = cx.update(|cx| {
+                            attached(&target.fingerprint, connection, &hello, update_pending, cx)
+                        });
                         serve(&target.fingerprint, &source, incoming, &execs, cx).await
                     }
                     Err(error) => failure(&error, &target, false),
@@ -688,6 +699,8 @@ impl Machine {
             terminal_refresh: 0,
             shell_folders: ShellFolders::default(),
             os: None,
+            update_pending: false,
+            retires_when_idle: false,
             exec: false,
             engram: false,
             files: false,
@@ -1916,13 +1929,17 @@ fn is_current_connection(fingerprint: &str, source: &Weak<Connection>, cx: &App)
 
 /// `connection` to the machine is up, its server's `hello` saying how it
 /// closes, whether it runs exec and reads Engram, what it runs on and whether it is the
-/// host: it is asked for its sessions so tabs can attach again, and the
-/// host is asked for the machine list. The execs its runner sends over
-/// it, whose answers whoever reads it gives them ([`serve`]).
+/// host: it is asked for its sessions, the host for the machine list, and
+/// the tabs following them attach again. The execs its runner sends over
+/// it, whose answers whoever reads it gives them ([`serve`]). `update_pending`
+/// says its server is older and that the app stops none of them: this one's
+/// owner updates it, and a server that isn't older clears it, and the restart
+/// Configuration › App was asking about, once it answers.
 fn attached(
     fingerprint: &str,
     connection: Arc<Connection>,
     hello: &Value,
+    update_pending: bool,
     cx: &mut App,
 ) -> Arc<Execs> {
     let execs = Arc::new(Execs::default());
@@ -1940,11 +1957,19 @@ fn attached(
             let _ = connection.send(&wire::machines());
         }
     }
+    // A server that isn't older answers: its update is not pending any more,
+    // so the restart Configuration › App was asking about goes with it.
+    if fingerprint == remote_machines::THIS_MACHINE && !update_pending && cx.has_global::<Remote>()
+    {
+        cx.global_mut::<Remote>().restart_asking = false;
+    }
     let Some(machine) = self::machine(fingerprint, cx) else {
         return execs;
     };
     let close_undo = plain::closes_with_undo(hello);
     machine.os = plain::server_os(hello).map(str::to_string);
+    machine.update_pending = update_pending;
+    machine.retires_when_idle = plain::stops_when_idle(hello);
     machine.exec = plain::runs_exec(hello);
     machine.engram = plain::runs_engram(hello);
     machine.files = plain::runs_files(hello);
@@ -2712,6 +2737,8 @@ fn unreached(saved: Saved, state: State) -> Machine {
         terminal_refresh: 0,
         shell_folders: ShellFolders::default(),
         os: None,
+        update_pending: false,
+        retires_when_idle: false,
         exec: false,
         engram: false,
         files: false,
@@ -2946,6 +2973,7 @@ pub(crate) fn serve_machine(
     machine.files = plain::runs_files(hello);
     machine.login = plain::runs_login(hello);
     machine.list(sessions);
+    machine.retires_when_idle = plain::stops_when_idle(hello);
     cx.global_mut::<Remote>().machines.list.push(machine);
 }
 
@@ -2959,12 +2987,36 @@ pub(crate) fn reconnect(
     hello: &Value,
     cx: &mut App,
 ) {
+    reconnect_as(fingerprint, connection, hello, false, cx);
+}
+
+/// [`reconnect`] with an older server: one the app replaces once it is
+/// idle, so its update is pending until one that isn't older answers.
+#[cfg(test)]
+pub(crate) fn reconnect_pending(
+    fingerprint: &str,
+    connection: Connection,
+    hello: &Value,
+    cx: &mut App,
+) {
+    reconnect_as(fingerprint, Some(connection), hello, true, cx);
+}
+
+/// [`reconnect`] with `update_pending` saying its server is an older one.
+#[cfg(test)]
+fn reconnect_as(
+    fingerprint: &str,
+    connection: Option<Connection>,
+    hello: &Value,
+    update_pending: bool,
+    cx: &mut App,
+) {
     lost(fingerprint, cx);
     if let Some(connection) = connection {
         let connection = Arc::new(connection);
         let incoming = connection.incoming();
         let source = Arc::downgrade(&connection);
-        let execs = attached(fingerprint, connection, hello, cx);
+        let execs = attached(fingerprint, connection, hello, update_pending, cx);
         let target = fingerprint.to_string();
         let reading = cx.spawn(async move |cx| {
             serve(&target, &source, incoming, &execs, cx).await;
@@ -3066,15 +3118,20 @@ pub fn follow(
 /// as a paired host with its pinned key, or, for this machine, through the
 /// server program the app ships with. With its server's `hello` (a paired
 /// host's comes over TLS from its pairing host, with the same capabilities
-/// and without the machine list's role).
+/// and without the machine list's role), and whether an update of this
+/// machine's server is pending: an older server here is asked to retire
+/// when it can and is never stopped by the app, and only this machine's
+/// server is ever replaced, so another machine's is left as it is.
 pub(super) fn reach(
     target: &Saved,
     identity: Option<&Identity>,
-) -> anyhow::Result<(Connection, Value)> {
-    let server = if target.is_this_machine() {
+) -> anyhow::Result<(Connection, Value, bool)> {
+    if target.is_this_machine() {
         let (program, env) = super::this_machine_server()?;
-        pi_rpc::remote::local::connect(&program, &env, env!("CARGO_PKG_VERSION"))?
-    } else if let Some(ssh) = target.ssh() {
+        let reached = pi_rpc::remote::local::connect(&program, &env, env!("CARGO_PKG_VERSION"))?;
+        return Ok((reached.connection, reached.hello, reached.update_pending));
+    }
+    let server = if let Some(ssh) = target.ssh() {
         pi_rpc::remote::ssh::connect(&ssh.destination, ssh.port)?
     } else if let Some(tailnet) = target.tailnet() {
         pi_rpc::remote::tailnet::connect(&tailnet.host, tailnet.port)?
@@ -3082,7 +3139,7 @@ pub(super) fn reach(
         let identity = identity.ok_or_else(|| anyhow::anyhow!(NO_DIR))?;
         pi_rpc::remote::connect(&target.host, target.port, &target.fingerprint, identity)?
     };
-    Ok(server)
+    Ok((server.0, server.1, false))
 }
 
 fn refused_by_host(reason: &str) -> State {
@@ -3214,6 +3271,9 @@ fn pair(link: &str, device: &str, cx: &mut App) {
             port: link.port,
             fingerprint: link.fingerprint,
         };
+        // A paired machine is never this one, so no server of this
+        // machine's to replace: nothing pending.
+        let paired = paired.map(|(connection, hello)| (connection, hello, false));
         cx.update(|cx| added(new, identity, paired, cx));
     });
     cx.global_mut::<Remote>().machines._adding = pairing;
@@ -3270,7 +3330,7 @@ fn add_server(address: &ServerAddress, cx: &mut App) {
 fn added(
     new: Saved,
     identity: Identity,
-    reached: anyhow::Result<(Connection, Value)>,
+    reached: anyhow::Result<(Connection, Value, bool)>,
     cx: &mut App,
 ) {
     let machines = &mut cx.global_mut::<Remote>().machines;
