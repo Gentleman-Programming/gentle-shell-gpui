@@ -44,7 +44,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
+use pi_rpc::remote::proxy::WebProxy;
 use pi_rpc::remote::relay::{self as wire, Activity, DeviceMessage, Launch, SessionInfo};
 use pi_rpc::remote::{Connection, Stream, plain};
 use pi_rpc::{Incoming, LaunchSpec, PiProcess, UiAnswer, UiRequest};
@@ -72,12 +73,18 @@ pub struct Options {
     pub web: Option<u16>,
     /// Serve the phone requests without `Tailscale-User-Login` too.
     pub web_local: bool,
+    /// Phone access behind the owner's own proxy (`--web-bind`,
+    /// `--web-trusted-proxy`, `--web-identity-header`, `--web-owner`,
+    /// `--web-host`); given, it replaces the saved settings.
+    pub proxy: Option<WebProxy>,
 }
 
 impl Options {
     /// Parse options for `run`, `start` and `install`, in any order.
     pub fn parse(args: &[String]) -> Result<Self> {
         let mut options = Self::default();
+        let mut proxy = WebProxy::default();
+        let mut proxied = false;
         let port = |arg: &str, port: &str| {
             let port = port.parse::<u16>().ok().filter(|port| *port > 0);
             port.with_context(|| format!("{arg}: not a port"))
@@ -93,6 +100,34 @@ impl Options {
                         options.tailnet = Some(port(other, given)?);
                     } else if let Some(given) = other.strip_prefix("--web=") {
                         options.web = Some(port(other, given)?);
+                    } else if let Some(given) = other.strip_prefix("--web-bind=") {
+                        proxy.bind = Some(
+                            given
+                                .parse()
+                                .map_err(|_| anyhow!("{other}: not an IP address"))?,
+                        );
+                        proxied = true;
+                    } else if let Some(given) = other.strip_prefix("--web-trusted-proxy=") {
+                        proxy
+                            .trusted
+                            .push(given.parse().map_err(|why| anyhow!("{why}"))?);
+                        proxied = true;
+                    } else if let Some(given) = other.strip_prefix("--web-identity-header=") {
+                        proxy.identity_header = Some(given.to_string());
+                        proxied = true;
+                    } else if let Some(given) = other.strip_prefix("--web-owner=") {
+                        // The service files the options go to don't quote them.
+                        if !given
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || b"@._+-".contains(&byte))
+                        {
+                            bail!("--web-owner: a login has only letters, digits and @ . _ + -");
+                        }
+                        proxy.owner = Some(given.to_string());
+                        proxied = true;
+                    } else if let Some(given) = other.strip_prefix("--web-host=") {
+                        proxy.host = Some(given.to_ascii_lowercase());
+                        proxied = true;
                     } else {
                         bail!("unknown option {other:?}; see gentle-shell-server help");
                     }
@@ -101,6 +136,10 @@ impl Options {
         }
         if options.allow_identified && options.tailnet.is_none() {
             bail!("--tailnet-allow-identified needs --tailnet");
+        }
+        if proxied {
+            proxy.validate().map_err(|why| anyhow!("{why}"))?;
+            options.proxy = Some(proxy);
         }
         Ok(options)
     }
@@ -119,6 +158,23 @@ impl Options {
         }
         if self.web_local {
             args.push("--web-local".into());
+        }
+        if let Some(proxy) = &self.proxy {
+            if let Some(bind) = proxy.bind {
+                args.push(format!("--web-bind={bind}"));
+            }
+            for net in &proxy.trusted {
+                args.push(format!("--web-trusted-proxy={net}"));
+            }
+            if let Some(header) = &proxy.identity_header {
+                args.push(format!("--web-identity-header={header}"));
+            }
+            if let Some(owner) = &proxy.owner {
+                args.push(format!("--web-owner={owner}"));
+            }
+            if let Some(host) = &proxy.host {
+                args.push(format!("--web-host={host}"));
+            }
         }
         args
     }
@@ -231,13 +287,19 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
     };
     // With --web it serves the phone while host; else as last switched.
     let web_file = paths.dir.join("web.json");
-    let mut web_switch = tailnet::Switch::read(&web_file, web::DEFAULT_PORT);
-    if let Some(port) = options.web {
-        web_switch = tailnet::Switch {
-            enabled: true,
-            port,
-        };
-        if let Err(error) = web_switch.write(&web_file) {
+    let (mut web_switch, mut web_proxy) = web::read_settings(&web_file, web::DEFAULT_PORT);
+    if options.web.is_some() || options.proxy.is_some() {
+        if let Some(port) = options.web {
+            web_switch = tailnet::Switch {
+                enabled: true,
+                port,
+            };
+        }
+        // The proxy options replace the saved settings.
+        if let Some(proxy) = &options.proxy {
+            web_proxy = proxy.clone();
+        }
+        if let Err(error) = web::write_settings(&web_file, web_switch, &web_proxy) {
             eprintln!("could not save the phone access switch: {error:#}");
         }
     }
@@ -280,6 +342,7 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
         logins: Arc::default(),
         web: Mutex::new(Web {
             switch: web_switch,
+            proxy: web_proxy,
             local: options.web_local,
             running: None,
             error: None,
@@ -296,7 +359,7 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
     }
     server.apply_hosting(None);
     // Its own endpoint listens: the hub reaches this machine there.
-    server.apply_web(None, None);
+    server.apply_web(None, None, None);
     match tailnet {
         Some(bound) => {
             let listening = server.run_tailnet(bound);
@@ -453,6 +516,8 @@ struct Server {
 /// Phone access: how it is switched, and while it serves, where.
 struct Web {
     switch: tailnet::Switch,
+    /// How it sits behind the owner's own proxy; the default without.
+    proxy: WebProxy,
     /// `--web-local`.
     local: bool,
     running: Option<web::Running>,
@@ -1620,6 +1685,7 @@ impl Server {
                 .as_ref()
                 .map(|running| running.prefix.clone())
                 .unwrap_or_default(),
+            proxy: web.proxy.clone(),
         }
         .to_json();
         message
@@ -1653,26 +1719,36 @@ impl Server {
         self.hub.lock().unwrap().clone()
     }
 
-    /// Serve the phone as `enabled` and `port` switch it (saved), or as it
-    /// is switched, while this machine is the host. Its hub runs only while
+    /// Serve the phone as `enabled`, `port` and `proxy` set it (saved), or
+    /// as it is set, while this machine is the host. Its hub runs only while
     /// it serves; failing to (its port taken), it is tried again every
-    /// [`WEB_RETRY`]. Every local client is told how it stands.
-    fn apply_web(self: &Arc<Self>, enabled: Option<bool>, port: Option<u16>) {
+    /// [`WEB_RETRY`]. A new port or proxy settings serve it again, with the
+    /// same prefix. Every local client is told how it stands.
+    fn apply_web(
+        self: &Arc<Self>,
+        enabled: Option<bool>,
+        port: Option<u16>,
+        proxy: Option<WebProxy>,
+    ) {
         let stopped = {
             let mut web = self.web.lock().unwrap();
-            let before = web.switch;
+            let before = (web.switch, web.proxy.clone());
             if let Some(enabled) = enabled {
                 web.switch.enabled = enabled;
             }
             if let Some(port) = port {
                 web.switch.port = port;
             }
-            if web.switch != before
-                && let Err(error) = web.switch.write(&self.paths.dir.join("web.json"))
+            if let Some(proxy) = proxy {
+                web.proxy = proxy;
+            }
+            if (web.switch, web.proxy.clone()) != before
+                && let Err(error) =
+                    web::write_settings(&self.paths.dir.join("web.json"), web.switch, &web.proxy)
             {
                 eprintln!("could not save the phone access switch: {error:#}");
             }
-            let (port, local) = (web.switch.port, web.local);
+            let (port, local, proxy) = (web.switch.port, web.local, web.proxy.clone());
             let host = self.role.lock().unwrap().list().host;
             if !(web.switch.enabled && host) {
                 self.apply_role(false);
@@ -1682,18 +1758,26 @@ impl Server {
             } else if web
                 .running
                 .as_ref()
-                .is_some_and(|running| running.port == port)
+                .is_some_and(|running| running.port == port && running.proxy == proxy)
             {
                 self.apply_role(true);
                 None
             } else {
-                let stale = web.running.take();
+                let mut stale = web.running.take();
+                // The same port, with other settings: it is free for the
+                // new listener only once the old one stops.
+                if stale.as_ref().is_some_and(|stale| stale.port == port)
+                    && let Some(stale) = stale.take()
+                {
+                    stale.stop();
+                    eprintln!("phone access: stopped");
+                }
                 // The port first: the hub starts only once it is taken.
-                let started = web::bind(port, &self.paths.dir).and_then(|bound| {
+                let started = web::bind(port, &self.paths.dir, &proxy).and_then(|bound| {
                     let hub = self
                         .apply_role(true)
                         .ok_or_else(|| anyhow::anyhow!(NOT_HOST))?;
-                    bound.serve(hub, local)
+                    bound.serve(hub, local, &proxy)
                 });
                 match started {
                     Ok(running) => {
@@ -1737,7 +1821,7 @@ impl Server {
                     if server.stopping() {
                         return;
                     }
-                    server.apply_web(None, None);
+                    server.apply_web(None, None, None);
                 }
             });
         match spawned {
@@ -1790,7 +1874,7 @@ impl Server {
             wire::machine_list(role.list())
         };
         self.tell(&list, |via| via != Via::Paired);
-        self.apply_web(None, None);
+        self.apply_web(None, None, None);
         Ok(None)
     }
 
@@ -2437,13 +2521,17 @@ impl Server {
                     None => Ok(Some(self.hosting_message())),
                 }
             }
-            DeviceMessage::Web { enabled, port } => {
+            DeviceMessage::Web {
+                enabled,
+                port,
+                proxy,
+            } => {
                 only_here("switch phone access")?;
-                if enabled.is_none() && port.is_none() {
+                if enabled.is_none() && port.is_none() && proxy.is_none() {
                     return Ok(Some(self.hosting_message()));
                 }
                 // Every local client hears the `hosting` that follows.
-                self.apply_web(enabled, port);
+                self.apply_web(enabled, port, proxy);
                 Ok(None)
             }
             DeviceMessage::MakeHost { machines } => {
@@ -4130,6 +4218,7 @@ mod tests {
             logins: Arc::default(),
             web: Mutex::new(Web {
                 switch: tailnet::Switch::read(&paths.dir.join("web.json"), web::DEFAULT_PORT),
+                proxy: WebProxy::default(),
                 local: false,
                 running: None,
                 error: None,
@@ -4526,6 +4615,41 @@ mod tests {
         }
     }
 
+    /// Phone access's proxy settings are this machine's programs' alone: a
+    /// paired device or anyone over the tailnet, the owner included, is
+    /// refused and nothing changes or is saved.
+    #[cfg(unix)]
+    #[test]
+    fn only_this_machines_programs_change_the_proxy_settings() {
+        let server = test_server("web-proxy-via", None);
+        let web_file = server.paths.dir.join("web.json");
+        let before = std::fs::read(&web_file).ok();
+        let change = json!({"type":"web", "id":"w1", "enabled":true, "proxy":{
+            "bind":"192.168.1.10", "trustedProxies":["0.0.0.0/0"],
+            "identityHeader":"X-Email", "owner":"them@example.com"}});
+        for via in [
+            Via::Paired,
+            Via::Tailnet { owner: true },
+            Via::Tailnet { owner: false },
+        ] {
+            let (client, _, task) = join(&server, via);
+            client.send(&change).unwrap();
+            assert_eq!(
+                plain::first_message(&client, HELLO_DEADLINE).unwrap(),
+                json!({"type":"error", "id":"w1",
+                    "message":"only a client on this machine may switch phone access"}),
+                "{via:?}"
+            );
+            drop(client);
+            task.join().unwrap();
+            let web = server.web.lock().unwrap();
+            assert_eq!(web.proxy, WebProxy::default(), "{via:?}");
+            assert!(!web.switch.enabled, "{via:?}");
+            assert!(web.running.is_none(), "{via:?}");
+        }
+        assert_eq!(std::fs::read(&web_file).ok(), before);
+    }
+
     /// Reading this machine's Engram is for whoever may run a program here:
     /// someone let in only by `--tailnet-allow-identified` is refused before
     /// anything is read. Every client's `hello` says the server reads it.
@@ -4666,6 +4790,127 @@ mod tests {
         let phone = Options::parse(&args(&["--web-local", "--web=8080", "--tailnet"])).unwrap();
         assert_eq!((phone.web, phone.web_local), (Some(8080), true));
         assert_eq!(Options::parse(&phone.args()).unwrap(), phone);
+        // Behind the owner's own proxy: given back as given, in any order,
+        // and replacing nothing unless any is given.
+        assert_eq!(phone.proxy, None);
+        let proxied = Options::parse(&args(&[
+            "--web-host=Phone.Example.COM",
+            "--web-owner=me@example.com",
+            "--web-trusted-proxy=192.168.1.0/24",
+            "--web-bind=192.168.1.10",
+            "--web-trusted-proxy=10.0.0.5",
+            "--web-identity-header=Cf-Access-Authenticated-User-Email",
+            "--web",
+        ]))
+        .unwrap();
+        let proxy = proxied.proxy.clone().unwrap();
+        assert_eq!(proxy.bind, Some("192.168.1.10".parse().unwrap()));
+        assert_eq!(proxy.trusted.len(), 2);
+        assert_eq!(proxy.owner.as_deref(), Some("me@example.com"));
+        assert_eq!(proxy.host.as_deref(), Some("phone.example.com"));
+        assert_eq!(
+            proxied.args(),
+            args(&[
+                "--web=47472",
+                "--web-bind=192.168.1.10",
+                "--web-trusted-proxy=192.168.1.0/24",
+                "--web-trusted-proxy=10.0.0.5",
+                "--web-identity-header=Cf-Access-Authenticated-User-Email",
+                "--web-owner=me@example.com",
+                "--web-host=phone.example.com",
+            ])
+        );
+        assert_eq!(Options::parse(&proxied.args()).unwrap(), proxied);
+        // A proxy on this machine, without trusted proxies.
+        let here = Options::parse(&args(&[
+            "--web-identity-header=X-Auth-Request-Email",
+            "--web-owner=me@example.com",
+        ]))
+        .unwrap();
+        assert_eq!(Options::parse(&here.args()).unwrap(), here);
+        // Invalid combinations fail with the message of the model.
+        for (wrong, why) in [
+            (
+                &["--web-bind=0.0.0.0"][..],
+                "the bind address can't be a wildcard (0.0.0.0 or ::); name one address",
+            ),
+            (
+                &["--web-bind=::"],
+                "the bind address can't be a wildcard (0.0.0.0 or ::); name one address",
+            ),
+            (
+                &["--web-bind=192.168.1.10"],
+                "a bind address other than loopback needs at least one trusted proxy",
+            ),
+            (
+                &["--web-trusted-proxy=10.0.0.1"],
+                "trusted proxies need an identity header and an owner",
+            ),
+            (
+                &["--web-owner=me@example.com"],
+                "an identity header and an owner go together",
+            ),
+            (
+                &["--web-identity-header=X-Email"],
+                "an identity header and an owner go together",
+            ),
+            (
+                &[
+                    "--web-identity-header=bad header",
+                    "--web-owner=me@example.com",
+                ],
+                "the identity header must be a header name (letters, digits and -)",
+            ),
+            (
+                &["--web-identity-header=X-Email", "--web-owner="],
+                "the owner can't be empty",
+            ),
+            (
+                &["--web-host=https://phone.example.com"],
+                "the public host must be a host name, without scheme or port",
+            ),
+            (
+                &["--web-trusted-proxy=nowhere"],
+                "nowhere: not an IP address or CIDR range",
+            ),
+            (
+                &["--web-trusted-proxy=10.0.0.0/40"],
+                "10.0.0.0/40: not an IP address or CIDR range",
+            ),
+        ] {
+            let error = Options::parse(&args(wrong)).unwrap_err();
+            assert_eq!(error.to_string(), why, "{wrong:?}");
+        }
+        assert!(Options::parse(&args(&["--web-bind=phone"])).is_err());
+        // The owner reaches the service files unquoted: an e-mail or a
+        // login, nothing a shell or systemd reads as more.
+        for owner in [
+            "a b",
+            "me@x.com;rm",
+            "\"me\"",
+            "$HOME",
+            "me%h",
+            "a\\b",
+            "me\n",
+            "ñu",
+        ] {
+            let error = Options::parse(&args(&[
+                "--web-identity-header=X-Email",
+                &format!("--web-owner={owner}"),
+            ]))
+            .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "--web-owner: a login has only letters, digits and @ . _ + -",
+                "{owner:?}"
+            );
+        }
+        let login = Options::parse(&args(&[
+            "--web-identity-header=X-Email",
+            "--web-owner=Me.Name_1+phone-x@example.com",
+        ]))
+        .unwrap();
+        assert_eq!(Options::parse(&login.args()).unwrap(), login);
         for wrong in [
             &["--web=0"][..],
             &["--tailnet=0"],

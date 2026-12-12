@@ -1,9 +1,10 @@
 //! Phone access: the host's web client and its API, over plain HTTP/1.1 on
 //! loopback (`127.0.0.1`, and `::1` when the machine has it), for
 //! `tailscale serve --bg http://127.0.0.1:<port>/<prefix>` to put HTTPS in
-//! front of on the owner's tailnet. One request per connection; the event
-//! streams stay open. Every path below is served only under `/<prefix>`
-//! ([`prefix`]); anything else is 404.
+//! front of on the owner's tailnet, or on the one address `--web-bind`
+//! names, for the owner's own HTTPS reverse proxy ([`WebProxy`]). One
+//! request per connection; the event streams stay open. Every path below
+//! is served only under `/<prefix>` ([`prefix`]); anything else is 404.
 //!
 //! - `GET /`, `/app.js`, `/app.css`, `/manifest.webmanifest`, `/sw.js`,
 //!   `/icon.svg`: the client, built into the server (`crates/server/web`).
@@ -42,19 +43,24 @@
 //! - `POST /api/bot-daily` `{machine,botId,daily}`: set that rule, or turn it
 //!   off with `null`; the same answer.
 //!
-//! Who gets in ([`admit`]): only connections from this machine, naming it
-//! (`127.0.0.1`, `localhost`, `::1`) or its own MagicDNS name as the host,
-//! so a web page elsewhere can't reach it by renaming itself to loopback.
-//! `tailscale serve` adds `Tailscale-User-Login`, which must be this
-//! machine's owner in Tailscale; a request without it is served only with
-//! `--web-local`, for testing on this machine. That is read from Tailscale
-//! again after [`MACHINE_FOR`]. No CORS, and no change a page of another
+//! Who gets in ([`admit`]): only connections from this machine or, behind
+//! the owner's own proxy, from its trusted proxies (`--web-trusted-proxy`),
+//! naming this machine (`127.0.0.1`, `localhost`, `::1`), the proxy's public
+//! host (`--web-host`) or its own MagicDNS name as the host, so a web page
+//! elsewhere can't reach it by renaming itself to loopback. `tailscale
+//! serve` adds `Tailscale-User-Login`, which must be this machine's owner in
+//! Tailscale; a request without it is served only with `--web-local` (from
+//! this machine), for testing. That is read from Tailscale again after
+//! [`MACHINE_FOR`]. With `--web-identity-header` and `--web-owner`, the
+//! proxy's header names the owner instead (compared ASCII case-insensitively,
+//! `Tailscale-User-Login` ignored and Tailscale never asked); verifying the
+//! proxy's signed token is not done. No CORS, and no change a page of another
 //! site asks for ([`same_site`], any method but `GET`): `Sec-Fetch-Site:
-//! cross-site`, or an `Origin` other than this server's own, gets 403, and a `POST` must be
-//! `application/json` (415), which a page elsewhere can't send without
-//! CORS. API answers are never cached. Any process on this machine can
-//! send those headers, so the prefix, which only the owner and `tailscale
-//! serve` know, is what keeps another account out.
+//! cross-site`, or an `Origin` other than this server's own, gets 403, and a
+//! `POST` must be `application/json` (415), which a page elsewhere can't
+//! send without CORS. API answers are never cached. Any process on this
+//! machine can send those headers, so the prefix, which only the owner and
+//! the proxy know, is what keeps another account out.
 //!
 //! Limits: [`CONNECTIONS`] at once (one more is closed at once), a request's
 //! head and body within [`READ_DEADLINE`] in all, its head read and let in
@@ -70,6 +76,7 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
+use pi_rpc::remote::proxy::WebProxy;
 use serde_json::{Value, json};
 
 use crate::hub::{Failure, Hub};
@@ -246,6 +253,9 @@ pub struct Running {
     pub port: u16,
     /// The secret first path segment it serves under.
     pub prefix: String,
+    /// The proxy settings it serves with: it is served again when they
+    /// change.
+    pub proxy: WebProxy,
     stop: Arc<AtomicBool>,
     threads: Vec<std::thread::JoinHandle<()>>,
 }
@@ -269,16 +279,59 @@ pub struct Bound {
     state: std::path::PathBuf,
 }
 
-/// Take loopback `port` for the phone, with the prefix kept in `state`.
-pub fn bind(port: u16, state: &Path) -> Result<Bound> {
+/// What `web.json` in `file` keeps: whether phone access is on and its port
+/// (`default_port` without), and how it sits behind the owner's own proxy;
+/// the default proxy when none is saved or the saved one fails
+/// [`WebProxy::validate`] (said on stderr).
+pub fn read_settings(file: &Path, default_port: u16) -> (crate::tailnet::Switch, WebProxy) {
+    let switch = crate::tailnet::Switch::read(file, default_port);
+    let saved = std::fs::read_to_string(file)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .filter(Value::is_object);
+    let proxy = saved
+        .map(|saved| WebProxy::from_json(&saved))
+        .transpose()
+        .unwrap_or_else(|why| {
+            eprintln!("phone access: ignoring the saved proxy settings: {why}");
+            None
+        })
+        .unwrap_or_default();
+    (switch, proxy)
+}
+
+/// Keep `switch` and `proxy` in `file`, owner only: `{"enabled","port"}`,
+/// and the proxy's fields when it isn't the default.
+pub fn write_settings(file: &Path, switch: crate::tailnet::Switch, proxy: &WebProxy) -> Result<()> {
+    let mut text = json!({"enabled": switch.enabled, "port": switch.port});
+    if *proxy != WebProxy::default()
+        && let (Some(text), Value::Object(fields)) = (text.as_object_mut(), proxy.to_json())
+    {
+        text.extend(fields);
+    }
+    crate::saved::write_private(file, &text.to_string())
+}
+
+/// Take `port` for the phone, with the prefix kept in `state`: on the one
+/// address `proxy` names, else on loopback (`127.0.0.1` and `::1`).
+pub fn bind(port: u16, state: &Path, proxy: &WebProxy) -> Result<Bound> {
     let prefix = prefix(state)?;
-    let mut listeners = vec![
-        TcpListener::bind((Ipv4Addr::LOCALHOST, port))
-            .with_context(|| format!("could not listen on 127.0.0.1 port {port}"))?,
-    ];
-    match TcpListener::bind((Ipv6Addr::LOCALHOST, port)) {
-        Ok(listener) => listeners.push(listener),
-        Err(error) => eprintln!("phone access: not on [::1]:{port}: {error}"),
+    let mut listeners = Vec::new();
+    match proxy.bind {
+        Some(address) => listeners.push(
+            TcpListener::bind((address, port))
+                .with_context(|| format!("could not listen on {address} port {port}"))?,
+        ),
+        None => {
+            listeners.push(
+                TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+                    .with_context(|| format!("could not listen on 127.0.0.1 port {port}"))?,
+            );
+            match TcpListener::bind((Ipv6Addr::LOCALHOST, port)) {
+                Ok(listener) => listeners.push(listener),
+                Err(error) => eprintln!("phone access: not on [::1]:{port}: {error}"),
+            }
+        }
     }
     for listener in &listeners {
         // Polled, so a stop needs no caller to wake it.
@@ -293,15 +346,17 @@ pub fn bind(port: u16, state: &Path) -> Result<Bound> {
 }
 
 impl Bound {
-    /// Serve `hub`'s machines; `local`: without `Tailscale-User-Login` too
+    /// Serve `hub`'s machines, admitting as `proxy` says; `local`: without
+    /// the header that names the owner too, from this machine
     /// (`--web-local`). Failing, nothing it started is left listening.
-    pub fn serve(self, hub: Arc<Hub>, local: bool) -> Result<Running> {
+    pub fn serve(self, hub: Arc<Hub>, local: bool, proxy: &WebProxy) -> Result<Running> {
         // Notifications: a phone that subscribed hears of what needs its
         // owner while phone access serves; one sender per hub, however
         // often serving starts again.
         let push = notifications(&hub, &self.state);
         let auth = Arc::new(Auth {
             local,
+            proxy: proxy.clone(),
             prefix: self.prefix.clone(),
             machine: Mutex::default(),
             push,
@@ -310,9 +365,16 @@ impl Bound {
         let mut running = Running {
             port: self.port,
             prefix: self.prefix,
+            proxy: proxy.clone(),
             stop: Arc::new(AtomicBool::new(false)),
             threads: Vec::new(),
         };
+        let addresses: Vec<String> = self
+            .listeners
+            .iter()
+            .filter_map(|listener| listener.local_addr().ok())
+            .map(|address| address.ip().to_string())
+            .collect();
         for listener in self.listeners {
             let (hub, auth, stop, open) = (
                 hub.clone(),
@@ -331,7 +393,11 @@ impl Bound {
                 }
             }
         }
-        eprintln!("phone access: listening on 127.0.0.1 port {}", running.port);
+        eprintln!(
+            "phone access: listening on {} port {}",
+            addresses.join(" and "),
+            running.port
+        );
         Ok(running)
     }
 }
@@ -377,8 +443,11 @@ fn accept(
 
 /// Who may use phone access.
 struct Auth {
-    /// `--web-local`: requests without `Tailscale-User-Login` too.
+    /// `--web-local`: requests without the header that names the owner
+    /// too, from this machine.
     local: bool,
+    /// How it sits behind the owner's own proxy; the default without.
+    proxy: WebProxy,
     prefix: String,
     /// What Tailscale says of this machine, and when it was read.
     machine: Mutex<Option<(Instant, Machine)>>,
@@ -449,23 +518,32 @@ fn under<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
     (secret && rest.starts_with('/')).then_some(rest)
 }
 
-/// Whether a request from `peer` naming `host`, with the
-/// `Tailscale-User-Login` `login`, is served; why not. `machine` reads this
-/// machine as Tailscale says it.
-fn admit(
+/// Whether a request from `peer` naming `host`, whose headers `header`
+/// reads (every value of one), is served; why not. A login header sent
+/// twice names nobody. `machine` reads this machine as Tailscale says it,
+/// and is not asked when `proxy` names the owner's login header.
+fn admit<'a>(
     peer: IpAddr,
     host: Option<&str>,
-    login: Option<&str>,
+    header: impl Fn(&str) -> Vec<&'a str>,
     local: bool,
+    proxy: &WebProxy,
     machine: impl Fn() -> Result<Machine, String>,
 ) -> Result<(), String> {
-    if !peer.is_loopback() {
-        return Err("phone access answers only on this machine".into());
+    let here = peer.to_canonical().is_loopback();
+    if !here && !proxy.trusts(peer) {
+        return Err(if proxy.trusted.is_empty() {
+            "phone access answers only on this machine"
+        } else {
+            "phone access answers only on this machine or through a trusted proxy"
+        }
+        .into());
     }
     let name = host.map(host_name).unwrap_or_default();
     let named = match name.as_str() {
         "127.0.0.1" | "localhost" | "::1" => true,
         "" => false,
+        name if proxy.host.as_deref().is_some_and(|own| own == name) => true,
         name => machine().is_ok_and(|machine| {
             machine
                 .name
@@ -475,8 +553,16 @@ fn admit(
     if !named {
         return Err("phone access answers only as this machine or its own tailnet name".into());
     }
-    match login {
-        Some(login) => {
+    if let (Some(name), Some(owner)) = (&proxy.identity_header, &proxy.owner) {
+        return match header(name).as_slice() {
+            [login] if login.trim().eq_ignore_ascii_case(owner.trim()) => Ok(()),
+            [login] => Err(format!("{} is not phone access's owner", login.trim())),
+            [] if local && here => Ok(()),
+            _ => Err("phone access answers through your proxy, to its owner".into()),
+        };
+    }
+    match header("tailscale-user-login").as_slice() {
+        &[login] => {
             let owner = machine()?.owner;
             if owner.is_empty() {
                 Err("this machine is tagged in Tailscale, so it has no owner to let in".into())
@@ -486,8 +572,8 @@ fn admit(
                 Err(format!("{login} is not this machine's owner in Tailscale"))
             }
         }
-        None if local => Ok(()),
-        None => Err("phone access answers through tailscale serve, to this machine's owner".into()),
+        [] if local && here => Ok(()),
+        _ => Err("phone access answers through tailscale serve, to this machine's owner".into()),
     }
 }
 
@@ -553,6 +639,15 @@ impl Request {
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.as_str())
+    }
+
+    /// Every value of the header `name`, as sent.
+    fn header_values(&self, name: &str) -> Vec<&str> {
+        self.headers
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+            .collect()
     }
 
     fn query(&self, name: &str) -> Option<&str> {
@@ -761,8 +856,9 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
     let admitted = admit(
         peer.ip(),
         request.header("host"),
-        request.header("tailscale-user-login"),
+        |name| request.header_values(name),
         auth.local,
+        &auth.proxy,
         || auth.machine(),
     )
     // Only what changes something needs to come from its own pages: a GET
@@ -1386,6 +1482,41 @@ mod tests {
         })
     }
 
+    /// `admit` with the settings of today (no proxy), the request's login
+    /// in `Tailscale-User-Login`.
+    fn tailscale(
+        peer: IpAddr,
+        host: Option<&str>,
+        login: Option<&str>,
+        local: bool,
+        machine: impl Fn() -> Result<Machine, String>,
+    ) -> Result<(), String> {
+        let headers: Vec<(&str, &str)> = login
+            .map(|login| ("Tailscale-User-Login", login))
+            .into_iter()
+            .collect();
+        ask(peer, host, &headers, local, &WebProxy::default(), machine)
+    }
+
+    /// `admit` for a request with `headers`.
+    fn ask(
+        peer: IpAddr,
+        host: Option<&str>,
+        headers: &[(&str, &str)],
+        local: bool,
+        proxy: &WebProxy,
+        machine: impl Fn() -> Result<Machine, String>,
+    ) -> Result<(), String> {
+        let header = |name: &str| {
+            headers
+                .iter()
+                .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| *value)
+                .collect()
+        };
+        admit(peer, host, header, local, proxy, machine)
+    }
+
     #[test]
     fn only_this_machine_named_as_itself_or_its_own_tailnet_name_gets_in() {
         let loopback: IpAddr = "127.0.0.1".parse().unwrap();
@@ -1393,7 +1524,7 @@ mod tests {
         let local = Some("127.0.0.1:47472");
         // The owner through tailscale serve.
         assert!(
-            admit(
+            tailscale(
                 loopback,
                 Some("Box.Tail1.ts.net"),
                 Some("me@example.com"),
@@ -1403,7 +1534,7 @@ mod tests {
             .is_ok()
         );
         assert!(
-            admit(
+            tailscale(
                 "::1".parse().unwrap(),
                 Some("[::1]:47472"),
                 Some("me@example.com"),
@@ -1414,7 +1545,7 @@ mod tests {
         );
         // Another machine of the tailnet is not this one.
         assert_eq!(
-            admit(
+            tailscale(
                 loopback,
                 Some("other.tail1.ts.net"),
                 Some("me@example.com"),
@@ -1425,27 +1556,463 @@ mod tests {
         );
         // Someone else, or nobody without --web-local.
         assert_eq!(
-            admit(loopback, local, Some("you@example.com"), true, owner),
+            tailscale(loopback, local, Some("you@example.com"), true, owner),
             Err("you@example.com is not this machine's owner in Tailscale".into())
         );
-        assert!(admit(loopback, local, None, false, owner).is_err());
-        assert!(admit(loopback, Some("localhost:47472"), None, true, owner).is_ok());
+        assert!(tailscale(loopback, local, None, false, owner).is_err());
+        assert!(tailscale(loopback, Some("localhost:47472"), None, true, owner).is_ok());
         // Not from this machine, or a page renamed to loopback.
-        assert!(admit("100.64.0.2".parse().unwrap(), local, None, true, owner).is_err());
-        assert!(admit(loopback, Some("evil.example:47472"), None, true, owner).is_err());
-        assert!(admit(loopback, None, None, true, owner).is_err());
+        assert!(tailscale("100.64.0.2".parse().unwrap(), local, None, true, owner).is_err());
+        assert!(tailscale(loopback, Some("evil.example:47472"), None, true, owner).is_err());
+        assert!(tailscale(loopback, None, None, true, owner).is_err());
         // Tailscale can't say who owns the machine, or it is tagged: nobody.
         let unknown = || Err("tailscale is not running".to_string());
-        assert!(admit(loopback, local, Some("me@example.com"), false, unknown).is_err());
-        assert!(admit(loopback, Some("box.tail1.ts.net"), None, true, unknown).is_err());
+        assert!(tailscale(loopback, local, Some("me@example.com"), false, unknown).is_err());
+        assert!(tailscale(loopback, Some("box.tail1.ts.net"), None, true, unknown).is_err());
         let tagged = || machine("");
-        assert!(admit(loopback, local, Some(""), false, tagged).is_err());
+        assert!(tailscale(loopback, local, Some(""), false, tagged).is_err());
+    }
+
+    const HEADER: &str = "Cf-Access-Authenticated-User-Email";
+
+    fn behind_proxy() -> WebProxy {
+        WebProxy {
+            bind: Some("192.168.1.10".parse().unwrap()),
+            trusted: vec!["192.168.1.0/24".parse().unwrap()],
+            identity_header: Some(HEADER.into()),
+            owner: Some("me@example.com".into()),
+            host: Some("phone.example.com".into()),
+        }
+    }
+
+    /// Tailscale is never asked.
+    fn silent() -> Result<Machine, String> {
+        panic!("Tailscale was asked");
+    }
+
+    #[test]
+    fn only_trusted_proxies_besides_this_machine_get_in_and_others_are_told_so() {
+        let proxy = behind_proxy();
+        let owner = [(HEADER, "me@example.com")];
+        let host = Some("phone.example.com");
+        for peer in ["192.168.1.2", "::ffff:192.168.1.2", "127.0.0.1", "::1"] {
+            let peer: IpAddr = peer.parse().unwrap();
+            assert_eq!(
+                ask(peer, host, &owner, false, &proxy, silent),
+                Ok(()),
+                "{peer}"
+            );
+        }
+        for peer in ["10.0.0.2", "192.168.2.2", "fd00::1", "::ffff:10.0.0.2"] {
+            assert_eq!(
+                ask(peer.parse().unwrap(), host, &owner, false, &proxy, silent),
+                Err("phone access answers only on this machine or through a trusted proxy".into()),
+                "{peer}"
+            );
+        }
+        // With no trusted proxy, the refusal is the one of today.
+        let local_proxy = WebProxy {
+            bind: None,
+            trusted: Vec::new(),
+            ..behind_proxy()
+        };
+        for proxy in [&local_proxy, &WebProxy::default()] {
+            assert_eq!(
+                ask(
+                    "192.168.1.2".parse().unwrap(),
+                    host,
+                    &owner,
+                    true,
+                    proxy,
+                    silent
+                ),
+                Err("phone access answers only on this machine".into())
+            );
+        }
+    }
+
+    #[test]
+    fn the_proxys_public_host_is_let_in_without_asking_tailscale() {
+        let proxy = behind_proxy();
+        let owner = [(HEADER, "me@example.com")];
+        let peer: IpAddr = "192.168.1.2".parse().unwrap();
+        for host in [
+            "phone.example.com",
+            "Phone.Example.COM",
+            "phone.example.com:443",
+            "PHONE.example.com:8443",
+        ] {
+            assert_eq!(
+                ask(peer, Some(host), &owner, false, &proxy, silent),
+                Ok(()),
+                "{host}"
+            );
+        }
+        // Another name is refused, and only then is Tailscale asked: its
+        // MagicDNS name is let in as ever, loopback needs no one.
+        let own = || machine("me@example.com");
+        let refused =
+            Err("phone access answers only as this machine or its own tailnet name".into());
+        assert_eq!(
+            ask(peer, Some("evil.example"), &owner, false, &proxy, own),
+            refused
+        );
+        assert_eq!(
+            ask(
+                peer,
+                Some("phone.example.com.evil.example"),
+                &owner,
+                false,
+                &proxy,
+                own
+            ),
+            refused
+        );
+        assert_eq!(ask(peer, None, &owner, false, &proxy, own), refused);
+        assert_eq!(
+            ask(peer, Some("box.tail1.ts.net"), &owner, false, &proxy, own),
+            Ok(())
+        );
+        let down = || Err("tailscale is not running".to_string());
+        assert_eq!(
+            ask(peer, Some("box.tail1.ts.net"), &owner, false, &proxy, down),
+            refused
+        );
+        assert_eq!(
+            ask(peer, Some("localhost:47472"), &owner, false, &proxy, silent),
+            Ok(())
+        );
+        // Without a public host, its name is just another one.
+        let nameless = WebProxy {
+            host: None,
+            ..behind_proxy()
+        };
+        assert_eq!(
+            ask(
+                peer,
+                Some("phone.example.com"),
+                &owner,
+                false,
+                &nameless,
+                own
+            ),
+            refused
+        );
+    }
+
+    #[test]
+    fn an_identity_header_names_the_owner_and_tailscale_is_never_asked() {
+        let proxy = behind_proxy();
+        let peer: IpAddr = "192.168.1.2".parse().unwrap();
+        let host = Some("phone.example.com");
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        // The owner, however the proxy cases the login or the header.
+        for owner in ["me@example.com", "ME@Example.COM"] {
+            assert_eq!(
+                ask(peer, host, &[(HEADER, owner)], false, &proxy, silent),
+                Ok(()),
+                "{owner}"
+            );
+        }
+        assert_eq!(
+            ask(
+                peer,
+                host,
+                &[("cf-access-authenticated-user-email", "me@example.com")],
+                false,
+                &proxy,
+                silent
+            ),
+            Ok(())
+        );
+        // Another login.
+        assert_eq!(
+            ask(
+                peer,
+                host,
+                &[(HEADER, "you@example.com")],
+                false,
+                &proxy,
+                silent
+            ),
+            Err("you@example.com is not phone access's owner".into())
+        );
+        // Tailscale's header is ignored: neither lets in nor keeps out.
+        assert_eq!(
+            ask(
+                peer,
+                host,
+                &[("Tailscale-User-Login", "me@example.com")],
+                false,
+                &proxy,
+                silent
+            ),
+            Err("phone access answers through your proxy, to its owner".into())
+        );
+        assert_eq!(
+            ask(
+                peer,
+                host,
+                &[
+                    ("Tailscale-User-Login", "you@example.com"),
+                    (HEADER, "me@example.com")
+                ],
+                false,
+                &proxy,
+                silent
+            ),
+            Ok(())
+        );
+        // No header: refused, unless --web-local from this machine.
+        let nobody = Err("phone access answers through your proxy, to its owner".to_string());
+        assert_eq!(ask(peer, host, &[], false, &proxy, silent), nobody);
+        assert_eq!(ask(peer, host, &[], true, &proxy, silent), nobody);
+        assert_eq!(ask(loopback, host, &[], false, &proxy, silent), nobody);
+        assert_eq!(ask(loopback, host, &[], true, &proxy, silent), Ok(()));
+        assert_eq!(
+            ask(loopback, Some("[::1]:47472"), &[], true, &proxy, silent),
+            Ok(())
+        );
+        // A proxy on this machine: no bind, no trusted proxy.
+        let here = WebProxy {
+            identity_header: Some("X-Auth-Request-Email".into()),
+            owner: Some("me@example.com".into()),
+            ..WebProxy::default()
+        };
+        assert_eq!(
+            ask(
+                loopback,
+                Some("127.0.0.1:47472"),
+                &[("X-Auth-Request-Email", "me@example.com")],
+                false,
+                &here,
+                silent
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            ask(
+                loopback,
+                Some("127.0.0.1:47472"),
+                &[("X-Auth-Request-Email", "x@example.com")],
+                false,
+                &here,
+                silent
+            ),
+            Err("x@example.com is not phone access's owner".into())
+        );
+    }
+
+    #[test]
+    fn a_login_header_sent_twice_names_nobody() {
+        let proxy = behind_proxy();
+        let peer: IpAddr = "192.168.1.2".parse().unwrap();
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let host = Some("phone.example.com");
+        let twice = Err("phone access answers through your proxy, to its owner".to_string());
+        for headers in [
+            [(HEADER, "me@example.com"), (HEADER, "you@example.com")],
+            [(HEADER, "me@example.com"), (HEADER, "me@example.com")],
+            [
+                ("cf-access-authenticated-user-email", "you@example.com"),
+                (HEADER, "me@example.com"),
+            ],
+        ] {
+            assert_eq!(
+                ask(peer, host, &headers, false, &proxy, silent),
+                twice,
+                "{headers:?}"
+            );
+            // Not even --web-local from this machine lets it in.
+            assert_eq!(
+                ask(loopback, host, &headers, true, &proxy, silent),
+                twice,
+                "{headers:?}"
+            );
+        }
+        // Tailscale's own header, twice, is ignored behind a proxy...
+        assert_eq!(
+            ask(
+                peer,
+                host,
+                &[
+                    ("Tailscale-User-Login", "you@example.com"),
+                    ("tailscale-user-login", "me@example.com"),
+                    (HEADER, "me@example.com"),
+                ],
+                false,
+                &proxy,
+                silent
+            ),
+            Ok(())
+        );
+        // ...and names nobody through tailscale serve.
+        let own = || machine("me@example.com");
+        assert_eq!(
+            ask(
+                loopback,
+                Some("box.tail1.ts.net"),
+                &[
+                    ("Tailscale-User-Login", "me@example.com"),
+                    ("tailscale-user-login", "me@example.com"),
+                ],
+                true,
+                &WebProxy::default(),
+                own
+            ),
+            Err("phone access answers through tailscale serve, to this machine's owner".into())
+        );
+    }
+
+    #[test]
+    fn with_tailscale_web_local_lets_a_request_without_a_login_in_only_from_this_machine() {
+        let own = || machine("me@example.com");
+        // Settings that can't be saved (trusted proxies, no header) still
+        // never let a header-less request in from afar.
+        let trusting = WebProxy {
+            trusted: vec!["192.168.1.0/24".parse().unwrap()],
+            ..WebProxy::default()
+        };
+        let far: IpAddr = "192.168.1.2".parse().unwrap();
+        assert_eq!(
+            ask(far, Some("127.0.0.1"), &[], true, &trusting, own),
+            Err("phone access answers through tailscale serve, to this machine's owner".into())
+        );
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        assert_eq!(
+            ask(loopback, Some("127.0.0.1"), &[], true, &trusting, own),
+            Ok(())
+        );
+        assert_eq!(
+            ask(loopback, Some("127.0.0.1"), &[], false, &trusting, own),
+            Err("phone access answers through tailscale serve, to this machine's owner".into())
+        );
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("gss-web-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_proxy_settings_are_kept_with_the_switch_and_bad_saved_ones_are_ignored() {
+        use crate::tailnet::Switch;
+        let dir = scratch("settings");
+        let file = dir.join("web.json");
+        let on = Switch {
+            enabled: true,
+            port: 8080,
+        };
+        // Nothing saved: off, on the default port, no proxy.
+        let (switch, proxy) = read_settings(&file, 47472);
+        assert_eq!((switch.enabled, switch.port), (false, 47472));
+        assert_eq!(proxy, WebProxy::default());
+        // The default proxy adds nothing to the switch's two fields.
+        write_settings(&file, on, &WebProxy::default()).unwrap();
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(saved, json!({"enabled": true, "port": 8080}));
+        assert_eq!(read_settings(&file, 47472), (on, WebProxy::default()));
+        // Another one is kept next to them, owner only.
+        write_settings(&file, on, &behind_proxy()).unwrap();
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(saved["enabled"], true);
+        assert_eq!(saved["port"], 8080);
+        assert_eq!(saved["bind"], "192.168.1.10");
+        assert_eq!(saved["trustedProxies"], json!(["192.168.1.0/24"]));
+        assert_eq!(saved["identityHeader"], HEADER);
+        assert_eq!(saved["owner"], "me@example.com");
+        assert_eq!(saved["host"], "phone.example.com");
+        assert_eq!(read_settings(&file, 47472), (on, behind_proxy()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // Saved settings that can't go together: the switch stays, the
+        // proxy is the default.
+        std::fs::write(
+            &file,
+            r#"{"enabled":true,"port":8080,"bind":"0.0.0.0","trustedProxies":["10.0.0.1"]}"#,
+        )
+        .unwrap();
+        assert_eq!(read_settings(&file, 47472), (on, WebProxy::default()));
+        // As a file of an older server, or one that isn't JSON.
+        std::fs::write(&file, r#"{"enabled":true,"port":8080}"#).unwrap();
+        assert_eq!(read_settings(&file, 47472), (on, WebProxy::default()));
+        std::fs::write(&file, "not json").unwrap();
+        assert_eq!(read_settings(&file, 47472).1, WebProxy::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn it_listens_on_the_one_address_the_proxy_names_or_on_loopback() {
+        let dir = scratch("bind");
+        // A port free a moment ago may be taken by a test running alongside
+        // before `bind` takes it: then it tries another.
+        let bind_free = |proxy: &WebProxy| {
+            for _ in 0..10 {
+                let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                    .unwrap()
+                    .local_addr()
+                    .unwrap()
+                    .port();
+                let bound = bind(port, &dir, proxy);
+                let taken = bound
+                    .as_ref()
+                    .err()
+                    .and_then(|error| error.root_cause().downcast_ref::<std::io::Error>())
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::AddrInUse);
+                if !taken {
+                    return bound;
+                }
+            }
+            panic!("no free port in 10 tries")
+        };
+        let named = WebProxy {
+            bind: Some("127.0.0.1".parse().unwrap()),
+            ..WebProxy::default()
+        };
+        let bound = bind_free(&named).unwrap();
+        let addresses: Vec<_> = bound
+            .listeners
+            .iter()
+            .map(|listener| listener.local_addr().unwrap().ip())
+            .collect();
+        assert_eq!(addresses, ["127.0.0.1".parse::<IpAddr>().unwrap()]);
+        drop(bound);
+        // Another address of this machine is not there: it says which.
+        let elsewhere = WebProxy {
+            bind: Some("192.0.2.1".parse().unwrap()),
+            trusted: vec!["192.0.2.0/24".parse().unwrap()],
+            identity_header: Some(HEADER.into()),
+            owner: Some("me@example.com".into()),
+            host: None,
+        };
+        let error = bind_free(&elsewhere).err().unwrap();
+        assert!(
+            format!("{error:#}").contains("could not listen on 192.0.2.1 port"),
+            "{error:#}"
+        );
+        // Without one, loopback as ever.
+        let bound = bind_free(&WebProxy::default()).unwrap();
+        assert!(
+            bound.listeners.iter().all(|listener| listener
+                .local_addr()
+                .unwrap()
+                .ip()
+                .is_loopback())
+        );
+        drop(bound);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn what_tailscale_says_of_this_machine_is_read_again_after_five_minutes() {
         let auth = Auth {
             local: false,
+            proxy: WebProxy::default(),
             prefix: String::new(),
             machine: Mutex::default(),
             push: None,

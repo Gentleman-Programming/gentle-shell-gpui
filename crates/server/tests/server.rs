@@ -7038,6 +7038,183 @@ fn phone_url_says_how_the_phone_reaches_this_machine_or_why_not() {
     assert!(!status().contains("phone access"));
 }
 
+/// Phone access behind the owner's own proxy: the options set it (kept
+/// across a restart, shown in `hosting`), only the owner named by the
+/// proxy's header gets in, a `web` message changes it while serving without
+/// a new prefix, and `phone-url` says where the proxy forwards to.
+#[test]
+fn phone_access_behind_the_owners_proxy_is_set_kept_changed_and_told_by_phone_url() {
+    use pi_rpc::remote::proxy::WebProxy;
+    let scratch = Scratch::new("webproxy");
+    let port = free_port();
+    let start = |extra: &[String]| {
+        let started = scratch.command("start").args(extra).output().unwrap();
+        assert!(started.status.success(), "{started:?}");
+    };
+    // An invalid combination fails before anything starts.
+    let wrong = scratch
+        .command("start")
+        .arg("--web-bind=0.0.0.0")
+        .output()
+        .unwrap();
+    assert!(!wrong.status.success(), "{wrong:?}");
+    assert!(
+        String::from_utf8_lossy(&wrong.stderr).contains("the bind address can't be a wildcard"),
+        "{wrong:?}"
+    );
+
+    start(&[
+        format!("--web={port}"),
+        "--web-bind=127.0.0.1".into(),
+        "--web-identity-header=X-Auth-Email".into(),
+        "--web-owner=me@example.com".into(),
+        "--web-host=Phone.Example.com".into(),
+    ]);
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    let proxy = WebProxy {
+        bind: Some("127.0.0.1".parse().unwrap()),
+        identity_header: Some("X-Auth-Email".into()),
+        owner: Some("me@example.com".into()),
+        host: Some("phone.example.com".into()),
+        ..WebProxy::default()
+    };
+    assert_eq!(
+        (web.on, web.error.clone(), web.proxy.clone()),
+        (true, None, proxy.clone())
+    );
+    let prefix = web.prefix;
+    let ask = |host: &str, header: &str| {
+        raw(
+            port,
+            &format!("GET /{prefix}/ HTTP/1.1\r\nHost: {host}\r\n{header}\r\n"),
+        )
+    };
+    let status = |answer: String| answer.lines().next().unwrap_or_default().to_string();
+    assert!(status(ask("phone.example.com", "X-Auth-Email: ME@example.com\r\n")).contains(" 200"),);
+    assert!(
+        status(ask(
+            "phone.example.com",
+            "X-Auth-Email: you@example.com\r\n"
+        ))
+        .contains(" 403")
+    );
+    // Tailscale's header is ignored, and without the proxy's, nobody gets in.
+    assert!(
+        status(ask(
+            "phone.example.com",
+            "Tailscale-User-Login: me@example.com\r\n"
+        ))
+        .contains(" 403")
+    );
+    assert!(status(ask("phone.example.com", "")).contains(" 403"));
+
+    // phone-url: where the proxy forwards to, and the public address.
+    let url = scratch.command("phone-url").output().unwrap();
+    assert!(url.status.success(), "{url:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&url.stdout),
+        format!(
+            "Forward https://phone.example.com/{prefix}/ on your reverse proxy to \
+             http://127.0.0.1:{port}/{prefix}/\n\
+             Then open https://phone.example.com/{prefix}/ on your phone, signed in through \
+             your proxy as the owner.\n"
+        )
+    );
+
+    // Another header and owner while serving: it serves again, same prefix.
+    let other = WebProxy {
+        identity_header: Some("X-Other".into()),
+        owner: Some("you@example.com".into()),
+        ..proxy.clone()
+    };
+    client.send(&relay::web_proxy(&other)).unwrap();
+    let web = web_of(&client);
+    assert_eq!(
+        (web.prefix.as_str(), web.proxy.clone()),
+        (prefix.as_str(), other.clone())
+    );
+    assert!(status(ask("phone.example.com", "X-Auth-Email: me@example.com\r\n")).contains(" 403"));
+    assert!(status(ask("phone.example.com", "X-Other: you@example.com\r\n")).contains(" 200"));
+    // An invalid one is refused and changes nothing.
+    client
+        .send(&json!({"type": "web", "proxy": {"owner": "x@example.com"}}))
+        .unwrap();
+    let refused = plain::first_message(&client, Duration::from_secs(10)).unwrap();
+    assert_eq!(refused["type"], "error", "{refused}");
+    client.send(&relay::web(None)).unwrap();
+    assert_eq!(web_of(&client).proxy, other);
+
+    // Kept owner-only across a restart, with no option given.
+    use std::os::unix::fs::PermissionsExt as _;
+    let file = scratch.0.join("state/web.json");
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(saved["owner"], "you@example.com");
+    assert!(scratch.command("stop").output().unwrap().status.success());
+    drop(client);
+    start(&[]);
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    // It serves once the server has started it.
+    let mut web = web_of(&client);
+    for _ in 0..100 {
+        if !web.prefix.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        client.send(&relay::web(None)).unwrap();
+        web = web_of(&client);
+    }
+    assert_eq!(
+        (web.prefix.as_str(), web.proxy.clone()),
+        (prefix.as_str(), other)
+    );
+
+    // Back to the default: loopback, Tailscale's header.
+    client
+        .send(&relay::web_proxy(&WebProxy::default()))
+        .unwrap();
+    let web = web_of(&client);
+    assert_eq!(
+        (web.prefix.as_str(), web.proxy),
+        (prefix.as_str(), WebProxy::default())
+    );
+    assert!(
+        status(ask(
+            &format!("127.0.0.1:{port}"),
+            "Tailscale-User-Login: me@example.com\r\n"
+        ))
+        .contains(" 403")
+    );
+
+    // A public host with no identity header: phone-url claims no sign-in
+    // through the proxy, and says who it answers to.
+    let bare = WebProxy {
+        host: Some("phone.example.com".into()),
+        ..WebProxy::default()
+    };
+    client.send(&relay::web_proxy(&bare)).unwrap();
+    assert_eq!(web_of(&client).proxy, bare);
+    let url = scratch.command("phone-url").output().unwrap();
+    assert!(url.status.success(), "{url:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&url.stdout),
+        format!(
+            "Forward https://phone.example.com/{prefix}/ on your reverse proxy to \
+             http://127.0.0.1:{port}/{prefix}/\n\
+             Then open https://phone.example.com/{prefix}/ on your phone. With no identity \
+             header it answers to this machine's owner in Tailscale, or, with --web-local, to \
+             anyone your proxy forwards from this machine: then only the secret prefix and \
+             your network protect it.\n"
+        )
+    );
+}
+
 /// A stand-in `ssh` in `scratch`'s `bin` that notes each call in
 /// `bin/ssh.log` and fails, with the login shell the server reads its
 /// search PATH from: the `bin` folder.
@@ -7140,6 +7317,7 @@ fn phone_access_is_off_while_this_machine_is_not_the_host_and_says_why() {
         port,
         error: Some("this machine isn't the host: make it the host to serve phone access".into()),
         prefix: String::new(),
+        proxy: Default::default(),
     };
     assert_eq!(web_of(&client), off);
     assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
@@ -7178,7 +7356,8 @@ fn phone_access_is_off_while_this_machine_is_not_the_host_and_says_why() {
             on: false,
             port,
             error: None,
-            prefix: String::new()
+            prefix: String::new(),
+            proxy: Default::default()
         }
     );
     use std::os::unix::fs::PermissionsExt as _;
