@@ -79,13 +79,20 @@ pub fn change(change: &FsChange) -> Result<(), FsRefusal> {
         FsChange::Create { path, is_dir } => {
             changes::create(Path::new(path), *is_dir).map_err(|e| refused(path, e))
         }
-        FsChange::Rename { from, to } => match changes::rename(Path::new(from), Path::new(to)) {
-            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
-                changes::move_entry(Path::new(from), Path::new(to)).map_err(|e| refused(from, e))
+        FsChange::Rename { from, to } => {
+            into_itself(from, to)?;
+            match changes::rename(Path::new(from), Path::new(to)) {
+                Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+                    changes::move_entry(Path::new(from), Path::new(to))
+                        .map_err(|e| refused(from, e))
+                }
+                // The entry in the way is the one named.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(refused(to, e)),
+                other => other.map_err(|e| refused(from, e)),
             }
-            other => other.map_err(|e| refused(from, e)),
-        },
+        }
         FsChange::Copy { from, to } => {
+            into_itself(from, to)?;
             if std::fs::symlink_metadata(to).is_ok() {
                 return Err(refused(
                     to,
@@ -121,6 +128,18 @@ pub fn change(change: &FsChange) -> Result<(), FsRefusal> {
             .map_err(|e| refused(path, e))
         }
     }
+}
+
+/// Why `from` can't go to `to`: `to` is `from` itself or inside it, where a
+/// copy would copy itself forever and a move can't put it.
+fn into_itself(from: &str, to: &str) -> Result<(), FsRefusal> {
+    if Path::new(to).starts_with(from) {
+        return Err(FsRefusal {
+            message: format!("{from} can't go into itself ({to})"),
+            no_trash: false,
+        });
+    }
+    Ok(())
 }
 
 /// Why `path`, whose metadata `meta` is, isn't read: it isn't a regular
@@ -204,6 +223,11 @@ mod tests {
         })
         .unwrap_err();
         assert!(!refused.no_trash);
+        assert!(
+            refused.message.starts_with(&dir.at("b.txt")),
+            "names the entry in the way: {}",
+            refused.message
+        );
         assert_eq!(fs::read_to_string(dir.at("a.txt")).unwrap(), "a");
         assert_eq!(fs::read_to_string(dir.at("b.txt")).unwrap(), "b");
         assert!(
@@ -232,6 +256,26 @@ mod tests {
         })
         .unwrap();
         assert!(fs::symlink_metadata(dir.at("src copy")).is_err());
+        // A folder never goes into itself: nothing is copied or moved.
+        for into in [
+            FsChange::Copy {
+                from: dir.at("src"),
+                to: dir.at("src/inner"),
+            },
+            FsChange::Rename {
+                from: dir.at("src"),
+                to: dir.at("src/inner"),
+            },
+        ] {
+            let refused = change(&into).unwrap_err();
+            assert!(
+                refused.message.contains("into itself"),
+                "{}",
+                refused.message
+            );
+        }
+        assert!(fs::symlink_metadata(dir.at("src/inner")).is_err());
+        assert_eq!(fs::read_to_string(dir.at("src/c.txt")).unwrap(), "a");
         for gone in [
             FsChange::Delete {
                 path: dir.at("missing"),

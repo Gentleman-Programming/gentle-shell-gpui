@@ -65,8 +65,22 @@ pub fn copy_all(from: &Path, to: &Path) -> io::Result<()> {
         }
         Ok(())
     } else {
-        fs::copy(from, to).map(drop)
+        copy_file(from, to)
     }
+}
+
+/// Copy the file `from` to a new file `to`, with its permissions; an
+/// entry already at `to`, even one made since it was looked for, is left
+/// as it is (`fs::copy` would write over it).
+fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
+    let mut source = fs::File::open(from)?;
+    let permissions = source.metadata()?.permissions();
+    let mut copy = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)?;
+    io::copy(&mut source, &mut copy)?;
+    copy.set_permissions(permissions)
 }
 
 /// Into the platform trash (the macOS Trash, the freedesktop trash, the
@@ -122,6 +136,14 @@ mod tests {
             fs::read_to_string(dir.join("src copy/inner/a.rs")).unwrap(),
             "a"
         );
+
+        // A copy never writes over a file already there.
+        fs::write(dir.join("taken.rs"), "mine").unwrap();
+        let refused = copy_all(&dir.join("b.rs"), &dir.join("taken.rs")).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(dir.join("taken.rs")).unwrap(), "mine");
+        copy_all(&dir.join("b.rs"), &dir.join("b copy.rs")).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("b copy.rs")).unwrap(), "b");
 
         let refused = rename(&dir.join("b.rs"), &dir.join("src")).unwrap_err();
         assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists);

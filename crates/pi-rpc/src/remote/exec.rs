@@ -34,6 +34,11 @@ use super::relay::{
 /// output on the way, up to two [`wire::EXEC_OUTPUT_LIMIT`] streams.
 const ANSWER_MARGIN: Duration = Duration::from_secs(30);
 
+/// How long a file change may take to be answered: a copy or a move of a
+/// large folder, or a cross-disk move, runs as long as it has to there,
+/// and an answer given up on would report a change that is still made.
+const CHANGE_WAIT: Duration = Duration::from_secs(600);
+
 /// Why a run ended without an answer once its connection was lost.
 pub const LOST: &str = "the connection to the machine was lost";
 
@@ -132,7 +137,7 @@ impl Execs {
     }
 
     /// Make `change` to the files of the machine `connection` reaches, and
-    /// wait, blocking, up to [`ANSWER_MARGIN`] for it to be made. An `Err`
+    /// wait, blocking, up to [`CHANGE_WAIT`] for it to be made. An `Err`
     /// says why it wasn't, and whether it was a delete that machine has no
     /// trash for ([`FsRefusal::no_trash`]).
     pub fn change_file(&self, connection: &Connection, change: &FsChange) -> Result<(), FsRefusal> {
@@ -145,7 +150,7 @@ impl Execs {
                 connection,
                 "fs",
                 |id| wire::fs_change(id, change),
-                ANSWER_MARGIN,
+                CHANGE_WAIT,
             )
             .map_err(refused)?;
         wire::parse_fs_done_answer(&answer)
