@@ -102,6 +102,8 @@ pub enum SessionEvent {
     /// The session's Engram status was clicked: the Memory screen on the
     /// project and memory it names.
     OpenMemory(gentle_core::engram::MemoryTarget),
+    /// Configuration on Where agents run (a WSL distro's Engram port).
+    OpenRunsOn,
     /// The thinking level was set (and the backend took it): the window
     /// plays that level's surge.
     Effort(String),
@@ -478,7 +480,9 @@ impl SessionView {
             }),
             // Ctrl+C must beat Copy (Ctrl+C off macOS) unless text is
             // selected, and every other key drops its pending first press
-            // (and a pending first Esc).
+            // (and a pending first Esc). The composer's editing chords
+            // (Ctrl+U, Ctrl+K, Ctrl+C) beat them all: what is typed is
+            // cleared before the interrupt takes the press.
             // The model picker's, the `@` file menu's and the `/` menu's
             // ↑/↓/Enter must beat the focused search field and composer (and
             // the `@` menu's arrows beat ↑/↓ prompt history).
@@ -486,7 +490,8 @@ impl SessionView {
                 let consumed = weak
                     .update(cx, |this, cx| {
                         this.escape_key(&event.keystroke, cx);
-                        this.interrupt_key(&event.keystroke, window, cx)
+                        this.composer_edit_key(&event.keystroke, window, cx)
+                            || this.interrupt_key(&event.keystroke, window, cx)
                             || this.history_picker_key(&event.keystroke, window, cx)
                             || this.model_picker_key(&event.keystroke, window, cx)
                             || this.path_menu_key(&event.keystroke, window, cx)

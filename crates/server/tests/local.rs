@@ -535,6 +535,141 @@ fn until_exit(client: &Connection, terminal: &str, input: &str) -> String {
     String::from_utf8_lossy(&output).into_owned()
 }
 
+#[cfg(windows)]
+#[test]
+fn first_host_recovery_fences_late_requests_and_survives_restart() {
+    let state = State::new("first-host-wire");
+    let (client, hello) = relay_client(&state);
+    let (reconnected, reconnect_hello) = relay_client(&state);
+    assert_eq!(hello["firstHostRecovery"], true);
+    assert_eq!(reconnect_hello["firstHostRecovery"], true);
+    let cancel = json!({"type":"first_host_resolve", "id":"r", "key":"late"});
+    assert_eq!(
+        request(&reconnected, cancel),
+        json!({"type":"first_host_result", "id":"r", "key":"late", "outcome":"cancelled"})
+    );
+    let apply = json!({"type":"first_host_apply", "id":"a", "key":"late", "machines":[]});
+    assert_eq!(
+        request(&client, apply),
+        json!({"type":"first_host_result", "id":"a", "key":"late", "outcome":"cancelled"})
+    );
+    assert_eq!(
+        request(&client, json!({"type":"machines"})),
+        json!({"type":"machines", "host":false, "hostMoved":null, "machines":[]})
+    );
+    let original = json!({"name":"original", "host":"", "port":0, "fingerprint":"original-key"});
+    let replacement =
+        json!({"name":"replacement", "host":"", "port":0, "fingerprint":"replacement-key"});
+    client
+        .send(&json!({"type":"first_host_apply", "id":"b", "key":"applied", "machines":[original]}))
+        .unwrap();
+    loop {
+        let reply = receive(&client);
+        if reply["type"] == "first_host_result" {
+            assert_eq!(
+                reply,
+                json!({"type":"first_host_result", "id":"b", "key":"applied", "outcome":"applied", "role":{"type":"machines", "host":true, "hostMoved":null, "machines":[original]}})
+            );
+            break;
+        }
+    }
+    reconnected
+        .send(&json!({"type":"first_host_resolve", "id":"r1", "key":"applied"}))
+        .unwrap();
+    loop {
+        let reply = receive(&reconnected);
+        if reply["type"] == "first_host_result" {
+            assert_eq!(
+                reply,
+                json!({"type":"first_host_result", "id":"r1", "key":"applied", "outcome":"applied", "role":{"type":"machines", "host":true, "hostMoved":null, "machines":[original]}})
+            );
+            break;
+        }
+    }
+    assert_eq!(
+        request(
+            &client,
+            json!({"type":"first_host_apply", "id":"again", "key":"applied", "machines":[replacement]})
+        ),
+        json!({"type":"first_host_result", "id":"again", "key":"applied", "outcome":"applied", "role":{"type":"machines", "host":true, "hostMoved":null, "machines":[original]}})
+    );
+    assert_eq!(
+        request(
+            &client,
+            json!({"type":"first_host_apply", "id":"other", "key":"other", "machines":[replacement]})
+        ),
+        json!({"type":"first_host_result", "id":"other", "key":"other", "outcome":"unknown"})
+    );
+    assert_eq!(
+        request(&client, json!({"type":"machines"})),
+        json!({"type":"machines", "host":true, "hostMoved":null, "machines":[original]})
+    );
+    drop(reconnected);
+    drop(client);
+    assert_eq!(state.output("stop").trim(), "stopped");
+    let (client, _) = relay_client(&state);
+    assert_eq!(
+        request(
+            &client,
+            json!({"type":"first_host_resolve", "id":"r2", "key":"applied"})
+        ),
+        json!({"type":"first_host_result", "id":"r2", "key":"applied", "outcome":"applied", "role":{"type":"machines", "host":true, "hostMoved":null, "machines":[original]}})
+    );
+    assert_eq!(
+        request(&client, json!({"type":"step_down", "host":"ssh://other"})),
+        json!({"type":"machines", "host":false, "hostMoved":"ssh://other", "machines":[]})
+    );
+    client
+        .send(&json!({"type":"first_host_resolve", "id":"r3", "key":"applied"}))
+        .unwrap();
+    loop {
+        let reply = receive(&client);
+        if reply["type"] == "first_host_result" {
+            assert_eq!(
+                reply,
+                json!({"type":"first_host_result", "id":"r3", "key":"applied", "outcome":"applied", "role":{"type":"machines", "host":false, "hostMoved":"ssh://other", "machines":[]}})
+            );
+            break;
+        }
+        assert_eq!(reply["type"], "hosting");
+    }
+    assert_eq!(
+        request(
+            &client,
+            json!({"type":"first_host_apply", "id":"a3", "key":"applied", "machines":[]})
+        ),
+        json!({"type":"first_host_result", "id":"a3", "key":"applied", "outcome":"applied", "role":{"type":"machines", "host":false, "hostMoved":"ssh://other", "machines":[]}})
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn first_host_unreadable_receipts_return_unknown_on_both_operations() {
+    let state = State::new("first-host-unknown");
+    std::fs::create_dir(&state.0).unwrap();
+    std::fs::write(state.0.join("machines.json"), "invalid json").unwrap();
+    let (client, _) = relay_client(&state);
+    for (id, message) in [
+        (
+            "r",
+            json!({"type":"first_host_resolve", "id":"r", "key":"uncertain"}),
+        ),
+        (
+            "a",
+            json!({"type":"first_host_apply", "id":"a", "key":"uncertain", "machines":[]}),
+        ),
+    ] {
+        assert_eq!(
+            request(&client, message),
+            json!({"type":"first_host_result", "id":id, "key":"uncertain", "outcome":"unknown"})
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(state.0.join("machines.json")).unwrap(),
+        "invalid json"
+    );
+}
+
 #[test]
 fn a_local_server_starts_answers_and_stops() {
     let state = State::new("local");
@@ -742,4 +877,45 @@ fn closing_a_terminal_leaves_other_sessions_alone() {
             "{shell}: a process in another session was signalled"
         );
     }
+}
+
+/// A server that `stdio` run over SSH starts on demand keeps none of that SSH
+/// session's environment, so its sessions don't believe they run over SSH
+/// (issue #1042).
+#[cfg(unix)]
+#[test]
+fn a_server_started_by_stdio_over_ssh_keeps_no_ssh_environment() {
+    let state = State::new("ssh-env");
+    std::fs::create_dir(&state.0).unwrap();
+    let bridge = state
+        .command("stdio")
+        .env("SSH_CLIENT", "203.0.113.7 51234 22")
+        .env("SSH_CONNECTION", "203.0.113.7 51234 198.51.100.2 22")
+        .env("SSH_TTY", "/dev/pts/9")
+        .env("SHELL", "/bin/sh")
+        .env("HOME", &state.0)
+        .env_remove("ENV")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let client = Connection::plain(Stream::Child(bridge), "test".into()).unwrap();
+    plain::greet(&client, DEADLINE).unwrap().unwrap();
+    let opened = request(
+        &client,
+        json!({"type":"terminal_open","id":"o","cwd":state.0,"rows":24,"cols":80}),
+    );
+    let terminal = opened["terminal"]
+        .as_str()
+        .expect("terminal id")
+        .to_string();
+    let output = until_exit(
+        &client,
+        &terminal,
+        "printf 'ENV[%s|%s|%s]\\n' \"$SSH_CLIENT\" \"$SSH_CONNECTION\" \"$SSH_TTY\"; exit\n",
+    );
+    assert!(
+        output.contains("ENV[||]"),
+        "the server's shell sees SSH_*: {output:?}"
+    );
 }

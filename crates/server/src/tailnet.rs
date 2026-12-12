@@ -148,6 +148,10 @@ impl Tailscale {
     }
 
     fn json(&self, args: &[&str]) -> Result<Value> {
+        // The server has no window, so a console child would flash one of its
+        // own on Windows (`CREATE_NO_WINDOW`, from `pi_rpc::command`): the
+        // listener spawns one of these on every request, and the screen would
+        // flicker with them while a phone is connected.
         let mut command = pi_rpc::command(&self.program);
         // The server's CLI may be relative to its inherited working directory.
         #[cfg(windows)]

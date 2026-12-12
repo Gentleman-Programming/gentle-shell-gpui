@@ -1260,6 +1260,7 @@ fn host_name() -> String {
     named(
         status.as_ref().ok().and_then(|status| status.machine()),
         || {
+            // No console window of its own on Windows, like the tailscale CLI.
             let mut command = pi_rpc::command("hostname");
             // Keep the server's inherited working directory, not the GUI's neutral one.
             #[cfg(windows)]

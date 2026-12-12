@@ -1686,18 +1686,49 @@ impl HostPart {
                     .into_any_element()
             });
         let windows = (self.offer == HostOffer::Windows).then(|| {
-            let text = if self.is_host {
+            let text = if self.blocked_reason
+                == Some("settings.remote.machines.windows_host_confirmation_pending")
+            {
+                language::text(
+                    cx,
+                    "settings.remote.machines.windows_host_confirmation_pending",
+                )
+            } else if self.is_host {
                 language::text(cx, "settings.remote.machines.windows_host_active")
             } else if let Some(reason) = self.blocked_reason {
                 language::text(cx, reason)
             } else {
                 language::text(cx, "settings.remote.machines.host_windows")
             };
-            div()
-                .debug_selector(|| format!("remote-host-guidance:{text}"))
-                .text_xs()
-                .text_color(ui::muted())
-                .child(text)
+            v_flex()
+                .min_w_0()
+                .child(
+                    div()
+                        .debug_selector(|| format!("remote-host-guidance:{text}"))
+                        .text_xs()
+                        .text_color(ui::muted())
+                        .child(text),
+                )
+                .when(
+                    self.blocked_reason
+                        == Some("settings.remote.machines.windows_host_confirmation_pending"),
+                    |row| {
+                        row.child(
+                            h_flex().flex_wrap().child(
+                                Button::new(("remote-retry-first-host", ix))
+                                    .debug_selector(|| "remote-retry-first-host".into())
+                                    .ghost()
+                                    .xsmall()
+                                    .disabled(!connected)
+                                    .label(language::text(
+                                        cx,
+                                        "settings.remote.machines.windows_host_retry",
+                                    ))
+                                    .on_click(|_, _, cx| remote::retry_first_host(cx)),
+                            ),
+                        )
+                    },
+                )
         });
         (make_host, windows)
     }
