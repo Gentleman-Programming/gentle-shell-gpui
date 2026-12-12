@@ -4,10 +4,23 @@
 
 mod apc;
 mod boxdrawing;
+mod card;
 mod colors;
+mod images;
 mod keys;
+mod paste;
 
 pub(crate) use keys::{CONTEXT as KEY_CONTEXT, SendKeystroke, shortcut_catalog};
+pub(crate) use paste::sweep_stale_temp_images;
+
+use card::{Hovered, PathBounds, PathPaint, hovered_path, paint_card, path_spans};
+use images::{
+    DecodedImage, ImageLayer, ImagePaint, ImageStore, image_paints, paint_images, render_image,
+};
+use paste::{
+    ClipboardPaste, PastedImage, SavedImage, TempImages, clipboard_paste, paste_sends_ctrl_v,
+    pasted_paths_text, save_images,
+};
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -26,20 +39,13 @@ use gpui_kit::component::{WindowExt as _, notification::Notification};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rio_vt::ansi::CursorShape;
-use rio_vt::ansi::graphics::{
-    KITTY_PLACEHOLDER, KittyOverlayGeometry, OverlayViewport, UpdateQueues, atlas_overlay_geometry,
-    kitty_overlay_geometry,
-};
-use rio_vt::ansi::kitty_virtual::{
-    IncompletePlacement, PlaceholderRun, compute_run_geometry, resolve_virtual_placement,
-};
+use rio_vt::ansi::graphics::{KITTY_PLACEHOLDER, OverlayViewport};
 use rio_vt::config::colors::{AnsiColor, NamedColor};
 use rio_vt::corcovado::channel::Sender as MachineSender;
 use rio_vt::crosswords::grid::Scroll;
-use rio_vt::crosswords::grid::row::Row;
 use rio_vt::crosswords::pos::{Column, Line, Pos, Side};
 use rio_vt::crosswords::square::{Square, Wide};
-use rio_vt::crosswords::style::{Style, StyleFlags};
+use rio_vt::crosswords::style::StyleFlags;
 use rio_vt::crosswords::{Crosswords, CrosswordsSize, Mode};
 use rio_vt::event::sync::FairMutex;
 use rio_vt::event::{EventListener, Msg, RioEvent, TerminalDamage, WindowId, WindowSize};
@@ -463,43 +469,6 @@ fn windows_argv(args: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// What a paste of the clipboard carries: its text, or else its images.
-#[derive(Debug, PartialEq)]
-enum ClipboardPaste {
-    Text(String),
-    Images(Vec<Vec<u8>>),
-    Nothing,
-}
-
-fn clipboard_paste(item: &ClipboardItem) -> ClipboardPaste {
-    if let Some(text) = item.text().filter(|text| !text.is_empty()) {
-        return ClipboardPaste::Text(text);
-    }
-    let images: Vec<Vec<u8>> = item
-        .entries()
-        .iter()
-        .filter_map(|entry| match entry {
-            ClipboardEntry::Image(image) => Some(image.bytes.clone()),
-            _ => None,
-        })
-        .collect();
-    if images.is_empty() {
-        ClipboardPaste::Nothing
-    } else {
-        ClipboardPaste::Images(images)
-    }
-}
-
-/// Whether an image-only paste goes to the program inside as its own Ctrl+V:
-/// on macOS, while a full-screen program runs (the alternate screen) and it
-/// didn’t ask to take pastes itself, so the ⌘V pi and Gentle Shell expect
-/// reaches them. Text pastes always go through `paste_text`; a program that
-/// asked for bracketed paste, and a plain prompt, get the pane’s own image
-/// paste.
-fn paste_sends_ctrl_v(full_screen: bool, bracketed_paste: bool) -> bool {
-    cfg!(target_os = "macos") && full_screen && !bracketed_paste
-}
-
 impl TerminalView {
     /// The modes the program inside asked for: the alternate screen says a
     /// full-screen program runs, bracketed paste that it takes pastes itself.
@@ -508,334 +477,6 @@ impl TerminalView {
     }
 }
 
-/// A pasted image saved for the shell: where, and its pixels for the card.
-struct SavedImage {
-    path: String,
-    width: usize,
-    height: usize,
-    /// RGBA8, as the engine's images come.
-    pixels: Vec<u8>,
-}
-
-/// An image pasted in this pane: the file its picture was saved as, and
-/// the picture for the card while the pointer rests on the path.
-struct PastedImage {
-    path: String,
-    image: DecodedImage,
-}
-
-/// A pasted image's path as the visible rows show it: for each row it runs
-/// through, `(row, first column, cells)`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PathSpan {
-    image: usize,
-    parts: Vec<(usize, usize, usize)>,
-}
-
-/// Where a frame painted each pasted path, with its image: for the pointer.
-type PathBounds = Vec<(Bounds<Pixels>, usize)>;
-
-/// The pasted image whose path the pointer is on, and the rectangle it
-/// is on: for its card.
-type Hovered = (usize, Bounds<Pixels>);
-
-/// Space around the card of a pasted picture.
-const CARD_PADDING: f32 = 3.;
-
-/// What a frame keeps of a pasted image for its card: the picture, its
-/// pixel size, and the header line in the pane's own foreground.
-struct PathPaint {
-    index: usize,
-    image: Arc<RenderImage>,
-    natural: (usize, usize),
-    style: RunStyle,
-}
-
-const TEMP_IMAGE_PREFIX: &str = "gentle-shell-image-";
-const TEMP_IMAGE_SUFFIX: &str = ".png";
-const MAX_WRITE_IMAGE_ATTEMPTS: u64 = 64;
-const LEGACY_TEMP_IMAGE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
-static NEXT_TEMP_IMAGE_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Saves each pasted image as a PNG in `dir`, for the shell to open. A PNG
-/// is written as it came; anything else is decoded and encoded as PNG.
-fn save_images(images: Vec<Vec<u8>>, dir: &Path) -> Vec<SavedImage> {
-    let pid = std::process::id();
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_nanos() as u64);
-    images
-        .into_iter()
-        .filter_map(|bytes| {
-            let (png, width, height, pixels) = as_png(&bytes)?;
-            let seq = NEXT_TEMP_IMAGE_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let path = write_image(dir, &png, pid, stamp.wrapping_add(seq))?;
-            Some(SavedImage {
-                path,
-                width,
-                height,
-                pixels,
-            })
-        })
-        .collect()
-}
-
-/// Reads the image's dimensions from its header without decoding pixels,
-/// returning `None` when the header is invalid or exceeds `MAX_IMAGE_SIDE`.
-fn image_dimensions_within_cap(bytes: &[u8]) -> Option<(usize, usize)> {
-    let (width, height) = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?
-        .into_dimensions()
-        .ok()?;
-    let (width, height) = (width as usize, height as usize);
-    within_image_cap(width, height).then_some((width, height))
-}
-
-/// `bytes` as the PNG file to save and as RGBA pixels to show; `None` when
-/// they aren't an image, or are over the cap.
-fn as_png(bytes: &[u8]) -> Option<(Vec<u8>, usize, usize, Vec<u8>)> {
-    const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-    // Reject oversized dimensions from the header before allocating pixel buffers.
-    image_dimensions_within_cap(bytes)?;
-    let picture = image::load_from_memory(bytes).ok()?;
-    let rgba = picture.to_rgba8();
-    let (width, height) = (rgba.width() as usize, rgba.height() as usize);
-    if !within_image_cap(width, height) {
-        return None;
-    }
-    let pixels = rgba.into_raw();
-    if bytes.starts_with(&PNG_SIGNATURE) {
-        return Some((bytes.to_vec(), width, height, pixels));
-    }
-    let mut png = std::io::Cursor::new(Vec::new());
-    picture.write_to(&mut png, image::ImageFormat::Png).ok()?;
-    Some((png.into_inner(), width, height, pixels))
-}
-
-/// Where the visible rows show each pasted image's path: every place it
-/// occurs, across the soft wrap of a line too.
-fn path_spans(rows: &[Row<Square>], pasted: &[PastedImage]) -> Vec<PathSpan> {
-    let mut spans = Vec::new();
-    let mut first = 0;
-    while first < rows.len() {
-        // One logical line: this row and every row it soft-wraps into, as
-        // its characters and the cell of each.
-        let mut text = Vec::new();
-        let mut cells = Vec::new();
-        let mut last = first;
-        loop {
-            for (col, square) in rows[last].inner.iter().enumerate() {
-                if matches!(square.wide(), Wide::Spacer | Wide::LeadingSpacer) {
-                    continue;
-                }
-                let c = square.c();
-                text.push(if c.is_control() { ' ' } else { c });
-                cells.push((last, col));
-            }
-            let wrapped = rows[last]
-                .inner
-                .last()
-                .is_some_and(|square| square.wrapline());
-            last += 1;
-            if !wrapped || last == rows.len() {
-                break;
-            }
-        }
-        for (image, pasted) in pasted.iter().enumerate() {
-            let needle: Vec<char> = pasted.path.chars().collect();
-            if needle.is_empty() || text.len() < needle.len() {
-                continue;
-            }
-            for start in 0..=text.len() - needle.len() {
-                if text[start..start + needle.len()] != needle[..] {
-                    continue;
-                }
-                let mut parts: Vec<(usize, usize, usize)> = Vec::new();
-                let mut end = None;
-                for (row, col) in cells[start..start + needle.len()].iter().copied() {
-                    if end != Some((row, col)) {
-                        parts.push((row, col, 0));
-                    }
-                    if let Some((_, _, count)) = parts.last_mut() {
-                        *count += 1;
-                    }
-                    end = Some((row, col + 1));
-                }
-                spans.push(PathSpan { image, parts });
-            }
-        }
-        first = last;
-    }
-    spans
-}
-
-/// The pasted image whose path contains `position`, if any, and the
-/// rectangle the pointer is on.
-fn hovered_path(
-    path_bounds: &[(Bounds<Pixels>, usize)],
-    position: Point<Pixels>,
-) -> Option<Hovered> {
-    path_bounds
-        .iter()
-        .find(|(bounds, _)| bounds.contains(&position))
-        .map(|(bounds, index)| (*index, *bounds))
-}
-
-/// Where a path's card (its header line and picture, `card` big) fits in
-/// the pane: under the path, or above it when the pane ends first.
-fn card_bounds(path: Bounds<Pixels>, card: Size<Pixels>, pane: Bounds<Pixels>) -> Bounds<Pixels> {
-    let pane_end = pane.origin + pane.size.into();
-    let mut origin = point(
-        path.origin.x,
-        path.origin.y + path.size.height + px(CARD_PADDING),
-    );
-    if origin.y + card.height > pane_end.y {
-        origin.y = path.origin.y - card.height - px(CARD_PADDING);
-    }
-    if origin.x + card.width > pane_end.x {
-        origin.x = pane_end.x - card.width;
-    }
-    Bounds::new(
-        point(origin.x.max(pane.origin.x), origin.y.max(pane.origin.y)),
-        card,
-    )
-}
-
-/// The size of a pasted picture in its card: its own, until the pane's
-/// width or three fifths of its height make it smaller.
-fn picture_size(natural: (usize, usize), pane: Size<Pixels>) -> Size<Pixels> {
-    let (natural_width, natural_height) = (natural.0.max(1) as f32, natural.1.max(1) as f32);
-    let scale = (f32::from(pane.width) / natural_width)
-        .min(f32::from(pane.height) * 0.6 / natural_height)
-        .min(1.);
-    size(px(natural_width * scale), px(natural_height * scale))
-}
-
-/// Writes `bytes` to a new `gentle-shell-image-<pid>-<serial>.png` in `dir`
-/// that only its owner may read, retrying on name collisions; `None` when it
-/// can't be written.
-fn write_image(dir: &Path, bytes: &[u8], pid: u32, serial: u64) -> Option<String> {
-    use std::io::Write as _;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    for attempt in 0..MAX_WRITE_IMAGE_ATTEMPTS {
-        let candidate = serial.wrapping_add(attempt);
-        let path = dir.join(format!(
-            "{TEMP_IMAGE_PREFIX}{pid}-{candidate}{TEMP_IMAGE_SUFFIX}"
-        ));
-        match options.open(&path) {
-            Ok(mut file) => {
-                if file.write_all(bytes).is_err() {
-                    let _ = std::fs::remove_file(&path);
-                    return None;
-                }
-                return Some(path.display().to_string());
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) => return None,
-        }
-    }
-    None
-}
-
-/// Removes leftover `gentle-shell-image-*.png` files left in the temp folder
-/// by crashed or force-quit launches, without touching active instances.
-pub(crate) fn sweep_stale_temp_images() {
-    sweep_stale_temp_images_in(
-        &std::env::temp_dir(),
-        std::process::id(),
-        crate::features::screen::process_alive,
-        std::time::SystemTime::now(),
-    );
-}
-
-fn sweep_stale_temp_images_in(
-    dir: &Path,
-    current_pid: u32,
-    is_alive: impl Fn(u32) -> bool,
-    now: std::time::SystemTime,
-) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut alive_cache: HashMap<u32, bool> = HashMap::new();
-    for entry in entries.flatten() {
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if !file_type.is_file() {
-            continue;
-        }
-        let file_name = entry.file_name();
-        let Some(name) = file_name.to_str() else {
-            continue;
-        };
-        let Some(stem) = name
-            .strip_prefix(TEMP_IMAGE_PREFIX)
-            .and_then(|rest| rest.strip_suffix(TEMP_IMAGE_SUFFIX))
-        else {
-            continue;
-        };
-        let stale = if let Some((pid_str, serial_str)) = stem.split_once('-') {
-            if serial_str.is_empty() || !serial_str.bytes().all(|b| b.is_ascii_digit()) {
-                false
-            } else if let Ok(pid) = pid_str.parse::<u32>() {
-                pid != current_pid && !*alive_cache.entry(pid).or_insert_with(|| is_alive(pid))
-            } else {
-                false
-            }
-        } else if !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit()) {
-            entry
-                .metadata()
-                .ok()
-                .and_then(|meta| meta.modified().ok())
-                .and_then(|modified| now.duration_since(modified).ok())
-                .is_some_and(|age| age >= LEGACY_TEMP_IMAGE_MAX_AGE)
-        } else {
-            false
-        };
-        if stale {
-            let _ = std::fs::remove_file(entry.path());
-        }
-    }
-}
-
-/// The paths of the images a paste saved, typed as one word each and
-/// separated by single spaces: quoted as the shell that reads them needs,
-/// like a dropped file's path, since the temp folder may have a space.
-fn pasted_paths_text(paths: &[String], windows: bool) -> String {
-    paths
-        .iter()
-        .map(|path| gentle_core::paths::shell_path(path, windows))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// The PNGs a paste wrote to the temp folder. They live as long as the pane
-/// that wrote them, so the shell may still open one, and go with it.
-#[derive(Default)]
-struct TempImages(Vec<PathBuf>);
-
-impl TempImages {
-    /// `path` goes with the pane.
-    fn keep(&mut self, path: impl Into<PathBuf>) {
-        self.0.push(path.into());
-    }
-}
-
-impl Drop for TempImages {
-    fn drop(&mut self) {
-        for path in self.0.drain(..) {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-}
 fn mono_font() -> Font {
     font(ui::terminal_mono())
 }
@@ -2303,313 +1944,6 @@ fn build_frame(
     frame
 }
 
-/// The most an image may be on a side, in pixels, for the pane to convert
-/// it: conversion runs on the UI thread, and the engine takes images of up
-/// to 10000 x 10000.
-const MAX_IMAGE_SIDE: usize = 4096;
-
-/// Whether the pane converts an image this big.
-fn within_image_cap(width: usize, height: usize) -> bool {
-    width <= MAX_IMAGE_SIDE && height <= MAX_IMAGE_SIDE
-}
-
-/// The images the engine decoded, by the keys it addresses them with (a
-/// Kitty image id, or a sixel/iTerm2 graphic id above `1 << 32`), and the
-/// ones it dropped since the last repaint: their textures are freed then.
-#[derive(Default)]
-struct ImageStore {
-    images: HashMap<u64, DecodedImage>,
-    dropped: Vec<Arc<RenderImage>>,
-}
-
-struct DecodedImage {
-    image: Arc<RenderImage>,
-    width: usize,
-    height: usize,
-}
-
-impl ImageStore {
-    /// Keeps what an update from the engine carries and forgets what it
-    /// removed; the same key uploaded again replaces its pixels.
-    fn update(&mut self, queues: UpdateQueues) {
-        for key in queues.remove_queue {
-            if let Some(old) = self.images.remove(&key) {
-                self.dropped.push(old.image);
-            }
-        }
-        for (image_id, data) in queues.pending_images {
-            self.keep(u64::from(image_id), data.width, data.height, &data.pixels);
-        }
-        for data in queues.pending {
-            self.keep(
-                (1 << 32) + data.id.get(),
-                data.width,
-                data.height,
-                &data.pixels,
-            );
-        }
-    }
-
-    fn keep(&mut self, key: u64, width: usize, height: usize, pixels: &[u8]) {
-        if !within_image_cap(width, height) {
-            return;
-        }
-        let Some(image) = render_image(width, height, pixels) else {
-            return;
-        };
-        let decoded = DecodedImage {
-            image,
-            width,
-            height,
-        };
-        if let Some(old) = self.images.insert(key, decoded) {
-            self.dropped.push(old.image);
-        }
-    }
-}
-
-/// The engine's pixels (RGBA8, or RGB8; the top row first) as GPUI paints
-/// them: its `RenderImage` reads BGRA.
-fn render_image(width: usize, height: usize, pixels: &[u8]) -> Option<Arc<RenderImage>> {
-    let buffer = image::RgbaImage::from_raw(
-        width as u32,
-        height as u32,
-        bgra_pixels(width, height, pixels)?,
-    )?;
-    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
-}
-
-/// `pixels` with red and blue exchanged and, for RGB, an opaque alpha
-/// added; `None` when its length fits neither layout.
-fn bgra_pixels(width: usize, height: usize, pixels: &[u8]) -> Option<Vec<u8>> {
-    let count = width.checked_mul(height).filter(|count| *count > 0)?;
-    let bytes = pixels.len() / count;
-    if !matches!(bytes, 3 | 4) || !pixels.len().is_multiple_of(count) {
-        return None;
-    }
-    let mut out = Vec::with_capacity(count * 4);
-    for pixel in pixels.chunks_exact(bytes) {
-        let alpha = if bytes == 4 { pixel[3] } else { 255 };
-        out.extend_from_slice(&[pixel[2], pixel[1], pixel[0], alpha]);
-    }
-    Some(out)
-}
-
-/// The layer of a frame an image paints in, by the engine's reading of
-/// the Kitty z-index.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ImageLayer {
-    Background,
-    BelowText,
-    AboveText,
-}
-
-impl ImageLayer {
-    fn from_z(z_index: i32) -> Self {
-        if z_index < i32::MIN / 2 {
-            Self::Background
-        } else if z_index < 0 {
-            Self::BelowText
-        } else {
-            Self::AboveText
-        }
-    }
-}
-
-/// An image the frame paints: the whole image is placed so that the
-/// placement's part of it, `visible`, lands where the engine put it.
-struct ImagePaint {
-    image: Arc<RenderImage>,
-    whole: Bounds<Pixels>,
-    visible: Bounds<Pixels>,
-    layer: ImageLayer,
-}
-
-impl ImagePaint {
-    fn new(
-        image: Arc<RenderImage>,
-        geometry: KittyOverlayGeometry,
-        layer: ImageLayer,
-    ) -> Option<Self> {
-        let [u0, v0, u1, v1] = geometry.source_rect;
-        let (du, dv) = (u1 - u0, v1 - v0);
-        if geometry.width <= 0. || geometry.height <= 0. || du <= 0. || dv <= 0. {
-            return None;
-        }
-        Some(Self {
-            image,
-            whole: Bounds::new(
-                point(
-                    px(geometry.x - u0 * geometry.width / du),
-                    px(geometry.y - v0 * geometry.height / dv),
-                ),
-                size(px(geometry.width / du), px(geometry.height / dv)),
-            ),
-            visible: Bounds::new(
-                point(px(geometry.x), px(geometry.y)),
-                size(px(geometry.width), px(geometry.height)),
-            ),
-            layer,
-        })
-    }
-}
-
-/// The images the engine placed, each once its pixels arrived: the sixel
-/// and iTerm2 ones and the Unicode placeholders under the text, then
-/// Kitty's by z-index.
-fn image_paints(
-    term: &Crosswords<Listener>,
-    images: &ImageStore,
-    rows: &[Row<Square>],
-    styles: &[Vec<Style>],
-    combining: impl Fn(&Square) -> Vec<char>,
-    viewport: &OverlayViewport,
-) -> Vec<ImagePaint> {
-    let mut paints = Vec::new();
-    let graphics = &term.graphics;
-    for placement in &graphics.atlas_placements {
-        let geometry = |_: &DecodedImage| atlas_overlay_geometry(placement, viewport);
-        if let Some(paint) =
-            placement_paint(images, placement.image_key, geometry, ImageLayer::BelowText)
-        {
-            paints.push(paint);
-        }
-    }
-    paints.extend(placeholder_paints(
-        term, images, rows, styles, combining, viewport,
-    ));
-    let mut kitty: Vec<_> = graphics.kitty_placements.values().collect();
-    kitty.sort_by_key(|placement| {
-        (
-            placement.z_index,
-            placement.image_id,
-            placement.placement_id,
-        )
-    });
-    for placement in kitty {
-        let geometry = |image: &DecodedImage| {
-            kitty_overlay_geometry(placement, image.width, image.height, viewport)
-        };
-        let layer = ImageLayer::from_z(placement.z_index);
-        if let Some(paint) = placement_paint(images, u64::from(placement.image_id), geometry, layer)
-        {
-            paints.push(paint);
-        }
-    }
-    paints
-}
-
-/// An image the engine placed, when its pixels arrived and some of it lies
-/// in the viewport.
-fn placement_paint(
-    images: &ImageStore,
-    key: u64,
-    geometry: impl FnOnce(&DecodedImage) -> Option<KittyOverlayGeometry>,
-    layer: ImageLayer,
-) -> Option<ImagePaint> {
-    let decoded = images.images.get(&key)?;
-    ImagePaint::new(decoded.image.clone(), geometry(decoded)?, layer)
-}
-
-/// The Kitty Unicode-placeholder images in the visible rows: each run of
-/// placeholder cells that shows one row of an image, as the engine decodes
-/// it from the cells' colors and combining marks. They paint under the text.
-fn placeholder_paints(
-    term: &Crosswords<Listener>,
-    images: &ImageStore,
-    rows: &[Row<Square>],
-    styles: &[Vec<Style>],
-    combining: impl Fn(&Square) -> Vec<char>,
-    viewport: &OverlayViewport,
-) -> Vec<ImagePaint> {
-    let mut paints = Vec::new();
-    for (screen_line, cells) in rows.iter().enumerate() {
-        if !cells.kitty_virtual_placeholder {
-            continue;
-        }
-        let mut run: Option<(IncompletePlacement, usize)> = None;
-        for (col, square) in cells.inner.iter().enumerate() {
-            let cell = (square.c() == KITTY_PLACEHOLDER).then(|| {
-                let style = styles[screen_line][col];
-                IncompletePlacement::from_cell(style.fg, style.underline_color, &combining(square))
-            });
-            // A run ends at a cell that doesn't extend it.
-            let ends = run
-                .as_ref()
-                .is_some_and(|(open, _)| cell.as_ref().is_none_or(|next| !open.can_append(next)));
-            if ends && let Some((done, start)) = run.take() {
-                paints.extend(run_paints(
-                    term,
-                    images,
-                    done.complete(),
-                    screen_line,
-                    start,
-                    viewport,
-                ));
-            }
-            match (run.as_mut(), cell) {
-                (Some((open, _)), Some(_)) => open.append(),
-                (None, Some(cell)) => run = Some((cell, col)),
-                _ => {}
-            }
-        }
-        if let Some((done, start)) = run.take() {
-            paints.extend(run_paints(
-                term,
-                images,
-                done.complete(),
-                screen_line,
-                start,
-                viewport,
-            ));
-        }
-    }
-    paints
-}
-
-/// The image a run of placeholder cells shows, when its pixels arrived and
-/// some of it lies in the viewport.
-fn run_paints(
-    term: &Crosswords<Listener>,
-    images: &ImageStore,
-    run: PlaceholderRun,
-    screen_line: usize,
-    start_col: usize,
-    viewport: &OverlayViewport,
-) -> Option<ImagePaint> {
-    let placement = resolve_virtual_placement(
-        &term.graphics.kitty_virtual_placements,
-        run.image_id,
-        run.placement_id,
-    )?;
-    let decoded = images.images.get(&u64::from(run.image_id))?;
-    let geometry = compute_run_geometry(
-        &run,
-        placement.columns,
-        placement.rows,
-        decoded.width as u32,
-        decoded.height as u32,
-        (placement.x, placement.y, placement.width, placement.height),
-        viewport.cell_width,
-        viewport.cell_height,
-        viewport.origin_x,
-        viewport.origin_y,
-        screen_line,
-        start_col,
-    )?;
-    ImagePaint::new(
-        decoded.image.clone(),
-        KittyOverlayGeometry {
-            x: geometry.x,
-            y: geometry.y,
-            width: geometry.width,
-            height: geometry.height,
-            source_rect: geometry.source_rect,
-        },
-        ImageLayer::BelowText,
-    )
-}
-
 fn paint_frame(
     frame: Frame,
     bounds: Bounds<Pixels>,
@@ -2659,7 +1993,15 @@ fn paint_frame(
         paint_images(&frame.images, ImageLayer::AboveText, window);
     });
     if let Some(hovered) = frame.hovered {
-        paint_card(&frame, hovered, bounds, &shaped, window, cx);
+        paint_card(
+            &frame.paths,
+            frame.cell,
+            hovered,
+            bounds,
+            &shaped,
+            window,
+            cx,
+        );
     }
     if let Some(cursor) = frame.cursor.as_ref() {
         let b = cursor.bounds;
@@ -2686,88 +2028,6 @@ fn paint_frame(
 
     for image in frame.freed {
         let _ = window.drop_image(image);
-    }
-}
-
-/// The card's header line: the catalog's text with the picture's number and
-/// pixel size filled in.
-fn image_card_header(text: &str, number: usize, natural: (usize, usize)) -> String {
-    text.replace("{index}", &number.to_string())
-        .replace("{width}", &natural.0.to_string())
-        .replace("{height}", &natural.1.to_string())
-}
-/// The card of a pasted picture while the pointer rests on its path: its
-/// header line over the whole picture, next to the path.
-fn paint_card(
-    frame: &Frame,
-    hovered: Hovered,
-    pane: Bounds<Pixels>,
-    shaped: &dyn Fn(&str, &RunStyle) -> ShapedLine,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    let (index, over) = hovered;
-    let Some(picture) = frame.paths.iter().find(|path| path.index == index) else {
-        return;
-    };
-    let image = picture_size(picture.natural, pane.size);
-    let header = image_card_header(
-        &language::text(cx, "terminal.image_card.header"),
-        picture.index + 1,
-        picture.natural,
-    );
-    let header_width = px(header.chars().count() as f32 * f32::from(frame.cell.width));
-    let card = card_bounds(
-        over,
-        size(
-            image.width.max(header_width),
-            frame.cell.height + image.height,
-        ),
-        pane,
-    );
-    let panel = Bounds::new(
-        card.origin - gpui_kit::point(px(CARD_PADDING), px(CARD_PADDING)),
-        card.size + size(px(2. * CARD_PADDING), px(2. * CARD_PADDING)),
-    );
-    window.paint_quad(quad(
-        panel,
-        px(4.),
-        colors::hsla(colors::background_default()),
-        px(1.),
-        ui::petal_active(),
-        BorderStyle::default(),
-    ));
-    let line = shaped(&header, &picture.style);
-    let _ = line.paint(
-        card.origin,
-        frame.cell.height,
-        TextAlign::Left,
-        None,
-        window,
-        cx,
-    );
-    let at = card.origin + gpui_kit::point(px(0.), frame.cell.height);
-    let _ = window.paint_image(
-        panel,
-        Bounds::new(at, image),
-        Corners::default(),
-        picture.image.clone(),
-        0,
-        false,
-    );
-}
-
-/// One layer of the frame's images; GPUI clips each to its visible part.
-fn paint_images(images: &[ImagePaint], layer: ImageLayer, window: &mut Window) {
-    for image in images.iter().filter(|image| image.layer == layer) {
-        let _ = window.paint_image(
-            image.visible,
-            image.whole,
-            Corners::default(),
-            image.image.clone(),
-            0,
-            false,
-        );
     }
 }
 
@@ -2999,16 +2259,17 @@ impl Render for TerminalView {
 
 #[cfg(test)]
 mod tests {
+    use super::card::PathSpan;
+    use super::images::{MAX_IMAGE_SIDE, within_image_cap};
+    use super::paste::as_png;
     use super::{
-        BACKSLASH, CellMetrics, ClipboardPaste, DEFAULT_CURSOR, DecodedImage, Frame, Geometry,
-        ImageLayer, ImagePaint, ImageStore, Listener, MAX_IMAGE_SIDE, PastedImage, PathSpan,
-        SCROLLBACK_LINES, TempImages, as_png, bgra_pixels, build_frame, card_bounds,
-        clipboard_paste, hovered_path, image_card_header, pasted_paths_text, path_spans,
-        picture_size, render_image, same_advance, save_images, windows_argv, within_image_cap,
+        BACKSLASH, CellMetrics, DEFAULT_CURSOR, DecodedImage, Frame, Geometry, ImageLayer,
+        ImageStore, Listener, PastedImage, SCROLLBACK_LINES, build_frame, path_spans, render_image,
+        same_advance, windows_argv,
     };
-    use gpui_kit::{Bounds, ClipboardEntry, ClipboardItem, point, px, size};
+    use gpui_kit::{Bounds, point, px, size};
     use rio_vt::ansi::CursorShape;
-    use rio_vt::ansi::graphics::{KITTY_PLACEHOLDER, KittyOverlayGeometry, UpdateQueues};
+    use rio_vt::ansi::graphics::{KITTY_PLACEHOLDER, UpdateQueues};
     use rio_vt::ansi::kitty_virtual::{encode_placeholder, id_to_rgb};
     use rio_vt::crosswords::grid::Scroll;
     use rio_vt::crosswords::pos::Side;
@@ -4047,7 +3308,7 @@ mod tests {
     }
 
     /// A transparent `size` x `size` PNG.
-    fn png_bytes(size: usize) -> Vec<u8> {
+    pub(super) fn png_bytes(size: usize) -> Vec<u8> {
         let mut png = std::io::Cursor::new(Vec::new());
         image::RgbaImage::from_raw(size as u32, size as u32, vec![0; 4 * size * size])
             .unwrap()
@@ -4119,72 +3380,6 @@ mod tests {
                 .batches
                 .iter()
                 .all(|batch| !batch.text.contains(KITTY_PLACEHOLDER))
-        );
-    }
-
-    #[test]
-    fn engine_pixels_become_bgra_images() {
-        let rgba = [10, 20, 30, 40, 50, 60, 70, 80];
-        assert_eq!(
-            bgra_pixels(2, 1, &rgba),
-            Some(vec![30, 20, 10, 40, 70, 60, 50, 80])
-        );
-        assert_eq!(
-            bgra_pixels(1, 2, &[10, 20, 30, 40, 50, 60]),
-            Some(vec![30, 20, 10, 255, 60, 50, 40, 255])
-        );
-        assert_eq!(bgra_pixels(2, 1, &[1, 2, 3]), None);
-        assert_eq!(bgra_pixels(0, 1, &[]), None);
-    }
-
-    #[test]
-    fn image_layers_follow_rio_thresholds() {
-        assert_eq!(ImageLayer::from_z(i32::MIN), ImageLayer::Background);
-        assert_eq!(ImageLayer::from_z(i32::MIN / 2 - 1), ImageLayer::Background);
-        assert_eq!(ImageLayer::from_z(i32::MIN / 2), ImageLayer::BelowText);
-        assert_eq!(ImageLayer::from_z(-1), ImageLayer::BelowText);
-        assert_eq!(ImageLayer::from_z(0), ImageLayer::AboveText);
-    }
-
-    #[test]
-    fn a_crop_places_the_whole_image_behind_its_visible_part() {
-        let paint = ImagePaint::new(
-            render_image(4, 4, &[0; 64]).unwrap(),
-            KittyOverlayGeometry {
-                x: 100.,
-                y: 50.,
-                width: 40.,
-                height: 20.,
-                source_rect: [0.25, 0.5, 0.75, 1.0],
-            },
-            ImageLayer::AboveText,
-        )
-        .unwrap();
-        // The lower-right quarter of the image is the visible 40 x 20 at
-        // (100, 50): the whole image is 80 x 40 at (80, 30).
-        assert_eq!(
-            paint.whole,
-            Bounds::new(point(px(80.), px(30.)), size(px(80.), px(40.)))
-        );
-        assert_eq!(
-            paint.visible,
-            Bounds::new(point(px(100.), px(50.)), size(px(40.), px(20.)))
-        );
-        // Nothing visible: no paint.
-        let empty = KittyOverlayGeometry {
-            x: 0.,
-            y: 0.,
-            width: 0.,
-            height: 1.,
-            source_rect: [0., 0., 1., 1.],
-        };
-        assert!(
-            ImagePaint::new(
-                render_image(1, 1, &[0; 4]).unwrap(),
-                empty,
-                ImageLayer::AboveText
-            )
-            .is_none()
         );
     }
 
@@ -4424,52 +3619,6 @@ mod tests {
         );
     }
 
-    /// The pointer picks the path whose cells hold it, and gets the rectangle
-    /// it is on for the card.
-    #[test]
-    fn the_pointer_picks_the_pasted_path_under_it() {
-        let first = (
-            Bounds::new(point(px(0.), px(0.)), size(px(144.), px(16.))),
-            0,
-        );
-        let over_first = Some((0, first.0));
-        let second = (
-            Bounds::new(point(px(0.), px(16.)), size(px(104.), px(16.))),
-            1,
-        );
-        let hits = [first, second];
-        let over_second = Some((1, second.0));
-        assert_eq!(hovered_path(&hits, point(px(50.), px(8.))), over_first);
-        assert_eq!(hovered_path(&hits, point(px(150.), px(8.))), None);
-        assert_eq!(hovered_path(&hits, point(px(50.), px(0.))), over_first);
-        assert_eq!(hovered_path(&hits, point(px(120.), px(24.))), None);
-        assert_eq!(hovered_path(&hits, point(px(50.), px(24.))), over_second);
-    }
-
-    /// The card with the picture goes under the path, or above it when the
-    /// pane ends first, and stays inside the pane's left and right edges.
-    #[test]
-    fn the_card_of_a_pasted_picture_stays_in_the_pane() {
-        let pane = Bounds::new(point(px(0.), px(0.)), size(px(400.), px(100.)));
-        let path = Bounds::new(point(px(0.), px(0.)), size(px(144.), px(16.)));
-        let card = size(px(200.), px(36.));
-        assert_eq!(
-            card_bounds(path, card, pane),
-            Bounds::new(point(px(0.), px(19.)), size(px(200.), px(36.)))
-        );
-        // A path near the pane's bottom: above it, ending a padding over it.
-        let near_bottom = Bounds::new(point(px(0.), px(84.)), size(px(144.), px(16.)));
-        assert_eq!(
-            card_bounds(near_bottom, card, pane),
-            Bounds::new(point(px(0.), px(45.)), size(px(200.), px(36.)))
-        );
-        // A card wider than the room on the right moves left to the pane's edge.
-        assert_eq!(
-            card_bounds(path, size(px(400.), px(36.)), pane).origin.x,
-            px(0.)
-        );
-    }
-
     /// A pasted path stays plain text — the frame built with the pasted image
     /// has the text, backgrounds and engine images of the frame built without
     /// it — and is hovered over the run of its cells, from the pane's origin.
@@ -4549,90 +3698,6 @@ mod tests {
                     0,
                 ),
             ]
-        );
-    }
-
-    /// The card's picture keeps its own size until the pane's width or three
-    /// fifths of its height makes it smaller.
-    #[test]
-    fn a_pasted_picture_shrinks_only_to_fit_the_pane() {
-        let picture = |natural: (usize, usize), width: f32, height: f32| {
-            let got = picture_size(natural, size(px(width), px(height)));
-            (f32::from(got.width), f32::from(got.height))
-        };
-        let near = |got: (f32, f32), want: (f32, f32)| {
-            (got.0 - want.0).abs() < 0.01 && (got.1 - want.1).abs() < 0.01
-        };
-        // Its own size.
-        assert!(near(picture((200, 50), 400., 100.), (200., 50.)));
-        // Wider than the pane: the pane's width.
-        assert!(near(picture((800, 100), 400., 100.), (400., 50.)));
-        // Taller than three fifths of the pane: that height.
-        assert!(near(picture((100, 300), 400., 100.), (20., 60.)));
-        // A picture without pixels still gets one.
-        assert!(near(picture((0, 0), 400., 100.), (1., 1.)));
-    }
-
-    #[test]
-    fn a_pasted_image_is_saved_as_a_png_file() {
-        let dir = std::env::temp_dir().join(format!(
-            "gs-pasted-image-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut bmp = std::io::Cursor::new(Vec::new());
-        image::RgbaImage::from_raw(2, 2, vec![7; 16])
-            .unwrap()
-            .write_to(&mut bmp, image::ImageFormat::Bmp)
-            .unwrap();
-        let png = png_bytes(2);
-        let saved = save_images(vec![bmp.into_inner(), png.clone()], &dir);
-        let saved: Vec<String> = saved.into_iter().map(|image| image.path).collect();
-        assert_eq!(saved.len(), 2);
-        for path in &saved {
-            assert!(path.starts_with(&dir.display().to_string()));
-            assert!(path.ends_with(".png"));
-            assert_eq!(
-                &std::fs::read(path).unwrap()[..8],
-                &[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
-            );
-        }
-        // A PNG is kept byte for byte; a screenshot in another format
-        // becomes one.
-        assert_eq!(std::fs::read(&saved[1]).unwrap(), png);
-        assert_ne!(saved[0], saved[1]);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn clipboard_text_wins_over_its_images() {
-        let image = || {
-            ClipboardEntry::Image(gpui_kit::Image::from_bytes(
-                gpui_kit::ImageFormat::Png,
-                vec![1, 2, 3],
-            ))
-        };
-        assert_eq!(
-            clipboard_paste(&ClipboardItem {
-                entries: vec![image()]
-            }),
-            ClipboardPaste::Images(vec![vec![1, 2, 3]])
-        );
-        assert_eq!(
-            clipboard_paste(&ClipboardItem {
-                entries: vec![ClipboardEntry::String("ls".to_string().into()), image()]
-            }),
-            ClipboardPaste::Text("ls".into())
-        );
-        assert_eq!(
-            clipboard_paste(&ClipboardItem {
-                entries: vec![ClipboardEntry::String(String::new().into())]
-            }),
-            ClipboardPaste::Nothing
         );
     }
 
@@ -4730,204 +3795,6 @@ mod tests {
         assert!(!super::needs_utf8_locale(None, None, utf8));
     }
 
-    /// A pasted image's path is typed as one word, quoted as the shell that
-    /// reads it needs (the temp folder may have a space in its name), and
-    /// several are separated by single spaces: as a dropped file's path is.
-    #[test]
-    fn pasted_paths_are_quoted_as_a_dropped_path_is() {
-        let plain = ["/tmp/gentle-shell-image-1.png".to_string()];
-        assert_eq!(
-            pasted_paths_text(&plain, false),
-            "/tmp/gentle-shell-image-1.png"
-        );
-        let spaced = [
-            "/tmp/with space/gentle-shell-image-1.png".to_string(),
-            "/tmp/with space/gentle-shell-image-2.png".to_string(),
-        ];
-        assert_eq!(
-            pasted_paths_text(&spaced, false),
-            "'/tmp/with space/gentle-shell-image-1.png' '/tmp/with space/gentle-shell-image-2.png'"
-        );
-        let windows = [r"C:\Temp gs827\gentle-shell-image-1.png".to_string()];
-        assert_eq!(
-            pasted_paths_text(&windows, true),
-            r#""C:\Temp gs827\gentle-shell-image-1.png""#
-        );
-    }
-
-    /// The PNGs a paste wrote go away with the pane that wrote them, and
-    /// nothing else does; a file gone already, or never written, is no
-    /// complaint.
-    #[test]
-    fn the_pngs_a_paste_wrote_go_away_with_the_pane() {
-        let dir = std::env::temp_dir().join(format!(
-            "gs-terminal-temp-images-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let kept = dir.join("gentle-shell-image-1.png");
-        let other = dir.join("not-the-panes.png");
-        std::fs::write(&kept, b"png").unwrap();
-        std::fs::write(&other, b"png").unwrap();
-        let mut images = TempImages::default();
-        images.keep(&kept);
-        assert!(kept.exists(), "the file stays while the pane lives");
-        drop(images);
-        assert!(!kept.exists(), "the pane's PNG goes with it");
-        assert!(other.exists(), "nothing else is touched");
-        let mut images = TempImages::default();
-        images.keep(dir.join("never-written.png"));
-        drop(images);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn write_image_retries_on_name_collision_instead_of_dropping() {
-        let dir = std::env::temp_dir().join(format!(
-            "gs-terminal-write-collision-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let pid = std::process::id();
-        let first = super::write_image(&dir, b"first", pid, 7).expect("first write succeeds");
-        let second = super::write_image(&dir, b"second", pid, 7)
-            .expect("second write must retry on AlreadyExists instead of dropping");
-        assert_ne!(first, second);
-        assert_eq!(std::fs::read(&first).unwrap(), b"first");
-        assert_eq!(std::fs::read(&second).unwrap(), b"second");
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn sweep_stale_temp_images_removes_dead_pid_and_old_legacy_only() {
-        let dir = std::env::temp_dir().join(format!(
-            "gs-terminal-sweep-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let dead = dir.join("gentle-shell-image-11111-1.png");
-        let live = dir.join("gentle-shell-image-22222-1.png");
-        let current = dir.join("gentle-shell-image-33333-1.png");
-        let legacy = dir.join("gentle-shell-image-999999.png");
-        let unrelated = dir.join("other.png");
-        let bogus = dir.join("gentle-shell-image-notes.png");
-        let subdir = dir.join("gentle-shell-image-11111-2.png");
-        for path in [&dead, &live, &current, &legacy, &unrelated, &bogus] {
-            std::fs::write(path, b"png").unwrap();
-        }
-        std::fs::create_dir_all(&subdir).unwrap();
-        #[cfg(unix)]
-        let symlink = {
-            let link = dir.join("gentle-shell-image-11111-3.png");
-            std::os::unix::fs::symlink(&unrelated, &link).unwrap();
-            link
-        };
-
-        let now = std::time::SystemTime::now();
-        // First pass with `now`: legacy file is fresh and stays.
-        super::sweep_stale_temp_images_in(&dir, 33333, |pid| pid == 22222, now);
-        assert!(!dead.exists(), "dead PID temp PNG should be swept");
-        assert!(live.exists(), "live PID temp PNG must be kept");
-        assert!(current.exists(), "current PID temp PNG must be kept");
-        assert!(legacy.exists(), "fresh legacy temp PNG must be kept");
-        assert!(unrelated.exists(), "unrelated file must not be touched");
-        assert!(bogus.exists(), "non-numeric suffix must not be touched");
-        assert!(subdir.is_dir(), "directory must not be touched");
-        #[cfg(unix)]
-        assert!(
-            symlink.symlink_metadata().is_ok(),
-            "symlink must not be touched"
-        );
-
-        // Second pass past 24h: old legacy temp PNG is swept too.
-        let later = now + super::LEGACY_TEMP_IMAGE_MAX_AGE + std::time::Duration::from_secs(60);
-        super::sweep_stale_temp_images_in(&dir, 33333, |pid| pid == 22222, later);
-        assert!(!legacy.exists(), "old legacy temp PNG should be swept");
-        assert!(live.exists());
-        assert!(current.exists());
-        assert!(unrelated.exists());
-
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn as_png_rejects_oversized_header_before_decoding() {
-        fn crc32(bytes: &[u8]) -> u32 {
-            let mut crc = 0xffff_ffffu32;
-            for &byte in bytes {
-                crc ^= u32::from(byte);
-                for _ in 0..8 {
-                    let mask = (crc & 1).wrapping_neg();
-                    crc = (crc >> 1) ^ (0xedb8_8320 & mask);
-                }
-            }
-            !crc
-        }
-
-        fn ihdr_only_png(width: u32, height: u32) -> Vec<u8> {
-            let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
-            let mut ihdr = Vec::with_capacity(17);
-            ihdr.extend_from_slice(b"IHDR");
-            ihdr.extend_from_slice(&width.to_be_bytes());
-            ihdr.extend_from_slice(&height.to_be_bytes());
-            ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
-            png.extend_from_slice(&13u32.to_be_bytes());
-            png.extend_from_slice(&ihdr);
-            png.extend_from_slice(&crc32(&ihdr).to_be_bytes());
-            // Minimal IDAT chunk marker so the PNG header reader stops at IDAT
-            // without decoding any pixel data.
-            let idat = b"IDAT\x00";
-            png.extend_from_slice(&1u32.to_be_bytes());
-            png.extend_from_slice(idat);
-            png.extend_from_slice(&crc32(idat).to_be_bytes());
-            png
-        }
-
-        assert_eq!(
-            super::image_dimensions_within_cap(&ihdr_only_png(64, 64)),
-            Some((64, 64))
-        );
-        assert_eq!(
-            super::image_dimensions_within_cap(&ihdr_only_png(
-                super::MAX_IMAGE_SIDE as u32,
-                super::MAX_IMAGE_SIDE as u32
-            )),
-            Some((super::MAX_IMAGE_SIDE, super::MAX_IMAGE_SIDE))
-        );
-        assert_eq!(
-            super::image_dimensions_within_cap(&ihdr_only_png(super::MAX_IMAGE_SIDE as u32 + 1, 1)),
-            None
-        );
-        let huge = ihdr_only_png(50_000, 50_000);
-        assert_eq!(super::image_dimensions_within_cap(&huge), None);
-        assert!(super::as_png(&huge).is_none());
-    }
-
-    /// The card's header is the catalog's text with the picture's number
-    /// and pixel size filled in, whatever each language writes there.
-    #[test]
-    fn the_image_card_header_is_filled_from_the_catalog_text() {
-        assert_eq!(
-            image_card_header("[Image#{index}] png · {width}×{height}", 1, (1200, 800)),
-            "[Image#1] png · 1200×800"
-        );
-        assert_eq!(
-            image_card_header("[Imagen#{index}] png · {width}×{height}", 3, (64, 64)),
-            "[Imagen#3] png · 64×64"
-        );
-    }
     #[test]
     fn mouse_positions_map_to_clamped_cells() {
         let geometry = Geometry {
