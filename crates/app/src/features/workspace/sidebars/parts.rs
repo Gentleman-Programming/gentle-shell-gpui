@@ -515,7 +515,7 @@ impl Workspace {
             }))
             .drag_over::<WorkspaceDrag>(|style, _, _, _| style.bg(ui::petal().opacity(0.18)))
             .on_drop(cx.listener(move |this, drag: &WorkspaceDrag, window, cx| {
-                this.move_workspace(drag.index, index, window, cx);
+                this.drop_workspace_on_row(drag.index, index, window, cx);
             }))
     }
 }

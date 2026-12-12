@@ -162,7 +162,10 @@ impl Workspace {
     /// The tabs on screen, in the order the Accordion draws them.
     fn listed_tabs(&self, cx: &App) -> Vec<TabEntry> {
         let searching = self.searching(cx);
-        (0..self.spaces.len())
+        self.sidebar_project_sections()
+            .iter()
+            .flat_map(|section| section.visible_members(&self.collapsed_project_groups, searching))
+            .copied()
             .filter(|space| searching || self.sidebar_space_listed(*space))
             .flat_map(|space| self.accordion_tabs(space, cx))
             .collect()
@@ -728,6 +731,33 @@ mod tests {
         cx.update(|window, cx| ws.update(cx, |ws, cx| ws.on_prev_tab(&PrevTab, window, cx)));
         draw(cx);
         assert_eq!(shown(&ws, cx), 13);
+    }
+
+    /// Tab browsing walks the workspaces as the Accordion draws them: a
+    /// group's members together under its header, none of them while the
+    /// group is folded.
+    #[::gpui::test]
+    fn tab_browsing_follows_project_groups(cx: &mut TestAppContext) {
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        ws.update(cx, |ws, _| {
+            let mut grouped = Space::new("A2".into(), std::env::temp_dir());
+            grouped.tabs = vec![saved(31)];
+            grouped.project_group = Some("A".into());
+            ws.spaces.push(grouped);
+            ws.spaces[0].project_group = Some("A".into());
+        });
+        draw(cx);
+        let listed = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| {
+            ws.read_with(cx, |ws, cx| {
+                ws.listed_tabs(cx).iter().map(|t| t.id).collect::<Vec<_>>()
+            })
+        };
+        // Stored A1, solo, A2; drawn A1, A2 under group A, then solo.
+        assert_eq!(listed(&ws, cx), vec![11, 12, 31, 21, 22]);
+        ws.update(cx, |ws, cx| ws.toggle_sidebar_project("A", cx));
+        draw(cx);
+        assert_eq!(listed(&ws, cx), vec![21, 22]);
     }
 
     /// Activity in a folded workspace keeps no row: nothing can scroll its
