@@ -74,7 +74,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
@@ -103,9 +103,17 @@ jobs:
           mkdir -p ~/apt-archives/partial
           APT="sudo apt-get -o Acquire::Retries=3 -o Dir::Cache::Archives=$HOME/apt-archives"
           $APT update
+          # The ubuntu-22.04 image ships libunwind-14-dev (via libc++-dev), and it
+          # Breaks: libunwind-dev, which libgstreamer1.0-dev depends on: apt fails
+          # with "held broken packages". Removing it first (libc++ follows; this
+          # build has no C++) lets apt solve, and the guard skips other images.
+          if dpkg -s libunwind-14-dev >/dev/null 2>&1; then
+            $APT remove -y libunwind-14-dev
+          fi
           $APT install -y --no-install-recommends libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
             libvulkan-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev \
-            libwebkit2gtk-4.1-dev libgtk-3-dev
+            libwebkit2gtk-4.1-dev libgtk-3-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
           sudo chown -R "$USER" ~/apt-archives
       - name: Save apt packages
         if: runner.os == 'Linux' && steps.apt-cache.outputs.cache-hit != 'true'
@@ -116,6 +124,9 @@ jobs:
       - name: Package macOS app
         if: runner.os == 'macOS'
         run: packaging/macos/bundle.sh "${{ matrix.target }}" "$VERSION"
+      - name: Package macOS server
+        if: runner.os == 'macOS'
+        run: packaging/server/package.sh "${{ matrix.target }}" "$VERSION"
       - name: Package Linux tarball
         if: runner.os == 'Linux'
         run: packaging/linux/package.sh "${{ matrix.target }}" "$VERSION"
@@ -123,13 +134,16 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          cargo --config packaging/windows/cargo-config.toml build --profile dist --locked -p gentle-shell-gpui --target "${{ matrix.target }}"
+          cargo --config packaging/windows/cargo-config.toml build --profile dist --locked -p gentle-shell-gpui -p gentle-shell-server --target "${{ matrix.target }}"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $exe = "target/${{ matrix.target }}/dist/gentle-shell-gpui.exe"
+          $server = "target/${{ matrix.target }}/dist/gentle-shell-server.exe"
           & ./packaging/windows/check-runtime.ps1 -Exe $exe
+          & ./packaging/windows/check-runtime.ps1 -Exe $server
           New-Item -ItemType Directory -Force dist | Out-Null
-          # The zip is what the in-app updater downloads.
-          Compress-Archive -Force -Path $exe `
+          # The zip is what the in-app updater downloads: the app and the
+          # server its agents run in, side by side.
+          Compress-Archive -Force -Path $exe, $server `
             -DestinationPath "dist/gentle-shell-gpui-$env:VERSION-windows-x86_64.zip"
           # The installer is what people download (per-user, no admin).
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
@@ -139,9 +153,13 @@ jobs:
           }
           & $iscc "/DAppVersion=$env:VERSION" `
             "/DSourceExe=$((Resolve-Path $exe).Path)" `
+            "/DServerExe=$((Resolve-Path $server).Path)" `
             "/DOutputDir=$((Resolve-Path dist).Path)" `
             "/DIconFile=$((Resolve-Path packaging/icons/icon.ico).Path)" `
             packaging/windows/installer.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # The headless server, for install.ps1 (same static CRT).
+          & ./packaging/server/package.ps1 -Version $env:VERSION -Target "${{ matrix.target }}"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -151,21 +169,71 @@ jobs:
             dist/gentle-shell-gpui-${{ env.VERSION }}-*.dmg
             dist/gentle-shell-gpui-${{ env.VERSION }}-*.tar.gz
             dist/gentle-shell-gpui-${{ env.VERSION }}-*-setup.exe
+            dist/gentle-shell-server-${{ env.VERSION }}-*.tar.gz
+            dist/gentle-shell-server-${{ env.VERSION }}-*.zip
+          if-no-files-found: error
+
+  # The headless server for Linux: static musl binaries, which run on any
+  # distribution (glibc or musl, Alpine included), each built natively.
+  server-linux:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - name: musl C toolchain (ring's C code)
+        timeout-minutes: 15
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends musl-tools
+      - name: Package Linux server
+        run: |
+          packaging/server/package.sh "${{ matrix.target }}" "$VERSION"
+          binary="target/${{ matrix.target }}/dist/gentle-shell-server"
+          file "$binary"
+          file "$binary" | grep -Eq 'statically linked|static-pie linked' || { echo "::error::$binary is not static"; exit 1; }
+          "$binary" version
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: asset-server-${{ matrix.target }}
+          path: dist/gentle-shell-server-${{ env.VERSION }}-*.tar.gz
           if-no-files-found: error
 
   release:
-    needs: [version, build]
+    needs: [version, build, server-linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: packaging/server
+          path: src
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: asset-*
           merge-multiple: true
           path: dist
+      - name: Server install scripts
+        run: cp src/packaging/server/install.sh src/packaging/server/install.ps1 dist/
       - name: Checksums
         working-directory: dist
         run: |
@@ -177,6 +245,13 @@ jobs:
             "gentle-shell-gpui-$VERSION-windows-x86_64.zip"
             "gentle-shell-gpui-$VERSION-windows-x86_64-setup.exe"
             "gentle-shell-gpui-$VERSION-linux-x86_64.tar.gz"
+            "gentle-shell-server-$VERSION-linux-x86_64.tar.gz"
+            "gentle-shell-server-$VERSION-linux-aarch64.tar.gz"
+            "gentle-shell-server-$VERSION-macos-x86_64.tar.gz"
+            "gentle-shell-server-$VERSION-macos-aarch64.tar.gz"
+            "gentle-shell-server-$VERSION-windows-x86_64.zip"
+            "install.sh"
+            "install.ps1"
           )
           for asset in "${expected[@]}"; do
             [[ -f "$asset" ]] || { echo "::error::missing $asset"; exit 1; }

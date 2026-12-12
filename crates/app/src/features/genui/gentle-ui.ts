@@ -462,6 +462,16 @@ function problems(noun: string) {
 	};
 }
 
+/**
+ * An option's value: what the answer carries back, so it is cut like an answer
+ * (MAX.text, the app's MAX_VALUE), not like an id. Options given as plain
+ * strings are their own label too, and cutting them cuts what people read.
+ */
+function optionValue(value: unknown): string | undefined {
+	const text = typeof value === "number" ? String(value) : typeof value === "string" ? value.trim() : "";
+	return text === "" ? undefined : Array.from(text).slice(0, MAX.text).join("");
+}
+
 /** A trimmed non-empty string or a number, cut to MAX.id. */
 function idText(value: unknown): string | undefined {
 	const id = typeof value === "number" ? String(value) : typeof value === "string" ? value.trim() : "";
@@ -686,7 +696,7 @@ function normalizeForm(raw: unknown): Json {
 		const type = f.type === undefined || f.type === null ? "text" : lower(f.type);
 		if (!FIELD_TYPES.includes(type)) return fail(`field "${id}": unknown type ${JSON.stringify(f.type)} (one of ${FIELD_TYPES.join(", ")})`);
 		const options = list(f.options).slice(0, LIMITS.options).flatMap((o) => {
-			const value = isObject(o) ? idText(o.value) : idText(o);
+			const value = isObject(o) ? optionValue(o.value) : optionValue(o);
 			// Labels are questions and answers people read whole (the app's limit too).
 			return value === undefined ? [] : [{ value, label: (isObject(o) && optionalText(o.label, MAX.text)) || value }];
 		});
@@ -2473,10 +2483,13 @@ export default function gentleUi(pi: ExtensionAPI) {
 			}
 			const id = typeof event.id === "string" ? event.id : "";
 			const baseVersion = typeof event.version === "number" ? event.version : undefined;
+			// A relayed event's tag (gentle-shell-server adds it per client): the
+			// outcome carries it back, so only the client that sent it takes it.
+			const reply = typeof event.reply === "string" ? { reply: event.reply } : {};
 			// Every event is answered, whatever its kind: the app's card shows
 			// Sending until then, and Sent, or the error with Retry.
 			const answer = (outcome: { ok: true; current: number } | { ok: false; error: string }) => {
-				ctx.ui.setWidget(OUTCOME_WIDGET, [JSON.stringify({ id, version: baseVersion ?? 0, ...outcome })]);
+				ctx.ui.setWidget(OUTCOME_WIDGET, [JSON.stringify({ id, version: baseVersion ?? 0, ...outcome, ...reply })]);
 				ctx.ui.setWidget(OUTCOME_WIDGET, undefined);
 			};
 			workspaceRoot = ctx.cwd;
@@ -2506,7 +2519,7 @@ export default function gentleUi(pi: ExtensionAPI) {
 					{ customType: EVENT_MESSAGE, display: true, content, details: { ...surface, inserted: true, template, changes: [], summary: [] } },
 					ctx.isIdle() ? { triggerTurn: false } : { deliverAs: "steer" },
 				);
-				ctx.ui.setWidget(OUTCOME_WIDGET, [JSON.stringify({ id: surface.id, version: 0, ok: true, current: 1 })]);
+				ctx.ui.setWidget(OUTCOME_WIDGET, [JSON.stringify({ id: surface.id, version: 0, ok: true, current: 1, ...reply })]);
 				ctx.ui.setWidget(OUTCOME_WIDGET, undefined);
 				return;
 			}

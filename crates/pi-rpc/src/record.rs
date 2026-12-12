@@ -107,6 +107,20 @@ impl UiMethod {
             Self::Select { .. } | Self::Confirm { .. } | Self::Input { .. } | Self::Editor { .. }
         )
     }
+
+    /// Whether this dialog can take `answer`: any can be cancelled, a
+    /// confirm takes yes or no, a select one of its options, an input or an
+    /// editor any text.
+    pub fn accepts(&self, answer: &crate::UiAnswer) -> bool {
+        use crate::UiAnswer;
+        match (self, answer) {
+            (_, UiAnswer::Cancelled) => true,
+            (Self::Confirm { .. }, UiAnswer::Confirmed(_)) => true,
+            (Self::Select { options, .. }, UiAnswer::Value(value)) => options.contains(value),
+            (Self::Input { .. } | Self::Editor { .. }, UiAnswer::Value(_)) => true,
+            _ => false,
+        }
+    }
 }
 
 /// Parse one LF-terminated record (the terminator and an optional CR are stripped).

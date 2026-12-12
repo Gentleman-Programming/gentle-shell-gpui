@@ -77,7 +77,7 @@ impl ForkView {
                 },
             ),
             cx.observe(&session, |this, _, cx| {
-                if this.creating && this.session.read(cx).process().is_none() {
+                if this.creating && !this.session.read(cx).local_backend_up() {
                     this.creating = false;
                     this.messages.clear();
                     this.selected = None;
@@ -117,7 +117,7 @@ impl ForkView {
         let conversation = self.conversation;
         let original = self.original.clone();
         let sent = self.session.update(cx, |agent, cx| {
-            if agent.process().is_none() || agent.fork_pending {
+            if !agent.local_backend_up() || agent.fork_pending {
                 return false;
             }
             agent.request(
@@ -194,7 +194,7 @@ impl ForkView {
             {
                 return Err(language::text(cx, "session.fork.conversation_changed"));
             }
-            if agent.process().is_none()
+            if !agent.local_backend_up()
                 || agent.fork_pending
                 || agent.stoppable()
                 || agent.usage.compacting

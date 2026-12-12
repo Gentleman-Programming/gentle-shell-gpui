@@ -31,7 +31,13 @@ use gpui_kit::{
     Context, Hsla, IntoElement, ParentElement as _, Render, SharedString, Styled as _, Window,
 };
 
+use crate::features::git::Folder;
 use crate::shared::ui;
+
+/// Changes or Branches finished a Git action of its own in the work tree at
+/// this folder (here or on another machine), which may have moved its
+/// history or HEAD; emitted whether or not the action succeeded.
+pub struct GitRan(pub Folder);
 
 /// A row dragged out of the file tree, the payload the agent tab takes
 /// (S12): dropped on one it attaches like a path dropped from Finder, so a
@@ -162,6 +168,7 @@ fn content_language(path: &Path) -> (Option<&'static str>, Option<&'static str>)
         (_, "java") => ("java", "Java"),
         (_, "kt" | "kts") => ("kotlin", "Kotlin"),
         (_, "swift") => ("swift", "Swift"),
+        (_, "dart") => ("dart", "Dart"),
         (_, "rb") => ("ruby", "Ruby"),
         (_, "lua") => ("lua", "Lua"),
         (_, "zig") => ("zig", "Zig"),
@@ -201,6 +208,23 @@ fn status_color(status: char) -> Hsla {
 mod tests {
     use super::{content_language, human_size};
     use std::path::Path;
+
+    /// `.dart` is Dart (#671), and its neighbors keep their language.
+    #[test]
+    fn dart_resolves_to_dart_and_neighbors_keep_their_language() {
+        assert_eq!(
+            content_language(Path::new("lib/main.dart")),
+            (Some("dart"), Some("Dart"))
+        );
+        assert_eq!(
+            content_language(Path::new("pubspec.yaml")),
+            (Some("yaml"), Some("YAML"))
+        );
+        assert_eq!(
+            content_language(Path::new("src/main.rs")),
+            (Some("rust"), Some("Rust"))
+        );
+    }
 
     #[test]
     fn languages_and_sizes() {

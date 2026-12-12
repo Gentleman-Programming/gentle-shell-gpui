@@ -5,9 +5,9 @@ use crate::shared::language;
 
 impl Workspace {
     /// Puts a freshly built file, diff or history pane in the current tab: it
-    /// replaces the tab's existing pane of the same kind, else splits the
-    /// largest pane along its long side, else (no room for two panes) gets
-    /// its own tab.
+    /// replaces a pane of the same kind without unsaved changes, else splits
+    /// the largest pane along its long side, else (no room for two panes)
+    /// gets its own tab.
     pub(super) fn place_preview(
         &mut self,
         new: PaneId,
@@ -22,10 +22,9 @@ impl Workspace {
         let tree = tab.built_tree().unwrap();
         let preview = tree.leaves().into_iter().find(|id| {
             *id != new
-                && self
-                    .panes
-                    .get(id)
-                    .is_some_and(|p| Some(p.item.kind) == kind)
+                && self.panes.get(id).is_some_and(|p| {
+                    Some(p.item.kind) == kind && !p.item.unsaved.as_ref().is_some_and(|u| u(cx))
+                })
         });
         if let Some(old) = preview
             && let Some(pane) = self.panes.remove(&new)
@@ -135,10 +134,18 @@ impl Workspace {
 
     // ── Workspaces ──────────────────────────────────────────────────────────
 
+    /// An agent's folder; a shell of this computer's folder as last read
+    /// from its process (after it wrote or gained focus, never here:
+    /// [`TerminalView::shell_cwd`]); else the folder the pane opened in.
+    ///
+    /// [`TerminalView::shell_cwd`]: crate::features::terminal::TerminalView::shell_cwd
     pub(super) fn pane_cwd(&self, pane: &Pane, cx: &App) -> PathBuf {
         match &pane.session {
             Some(session) => session.read(cx).cwd().clone(),
-            None => pane.cwd.clone(),
+            None => pane
+                .terminal_view()
+                .and_then(|view| view.read(cx).shell_cwd())
+                .unwrap_or_else(|| pane.cwd.clone()),
         }
     }
 
@@ -157,6 +164,18 @@ impl Workspace {
         if let Some(path) = resume.clone() {
             session.update(cx, |s, cx| s.resume_when_ready(path, cx));
         }
+        self.agent_pane(session, cwd, resume, window, cx)
+    }
+
+    /// A pane for the agent `session`, in `cwd`.
+    pub(super) fn agent_pane(
+        &mut self,
+        session: Entity<SessionView>,
+        cwd: PathBuf,
+        resume: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> PaneId {
         let id = self.alloc_id();
         let focus = session.read(cx).composer().read(cx).focus_handle(cx);
         let title = {
@@ -246,6 +265,20 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Another machine's agent: its files, pages and devices are there.
+        if session.read(cx).is_remote() {
+            match event {
+                SessionEvent::OpenFile { .. } | SessionEvent::OpenWeb(_) => {
+                    self.refuse_for_remote(Some(session), window, cx);
+                    return;
+                }
+                SessionEvent::AgentWeb(_)
+                | SessionEvent::DesignCanvas(_)
+                | SessionEvent::Device(_)
+                | SessionEvent::DeviceCommand(_) => return,
+                _ => {}
+            }
+        }
         match event {
             // Tab titles, running dots and the saved conversation follow
             // each session; its other changes don't touch the chrome.
@@ -259,11 +292,17 @@ impl Workspace {
                 };
                 // A new conversation in the pane sets apart the notices of
                 // the last one.
+                let waited = pane.needs_you;
                 let changed = pane.sync_chrome(cx) || pane.conversation != conversation;
                 pane.conversation = conversation;
+                // Answered (here or from a paired device): its notices are moot.
+                let answered = waited && !pane.needs_you;
                 if pane.session_file != file {
                     pane.session_file = file;
                     self.schedule_save(cx);
+                }
+                if answered && self.read_notices_of(id, cx) {
+                    cx.notify();
                 }
                 // An agent that just started may have the docs skill.
                 if let Some((Overlay::Docs(view), _)) = &self.overlay {
@@ -312,8 +351,7 @@ impl Workspace {
                 self.finish_fork(id, session, original.clone(), window, cx);
             }
             SessionEvent::OpenMemory(target) => {
-                let cwd = session.read(cx).cwd().clone();
-                self.open_memory(cwd, target.clone(), window, cx)
+                self.open_memory(Some(session), target.clone(), window, cx)
             }
             SessionEvent::Effort(level) => {
                 if let Some(level) = crate::shared::surge::Level::of(level) {
@@ -443,6 +481,14 @@ impl Workspace {
                             TerminalEvent::Exited => this.close_pane_now(id, window, cx),
                             TerminalEvent::CloseRequested => this.close_pane(id, window, cx),
                             TerminalEvent::TitleChanged => {}
+                            // It may have moved (`cd`): the docked panels
+                            // follow the focused shell without a redraw.
+                            TerminalEvent::ShellWrote => {
+                                if this.focused_pane() == Some(id) {
+                                    this.sync_sidebar_cwd(cx);
+                                    this.sync_docked(window, cx);
+                                }
+                            }
                         }
                     },
                 )
@@ -497,6 +543,25 @@ impl Workspace {
         self.panes.get(&id)?.item.view.clone().downcast().ok()
     }
 
+    /// Pane `id`'s agent: its own, or the one floating in its canvas.
+    pub(super) fn pane_agent(&self, id: PaneId, cx: &App) -> Option<Entity<SessionView>> {
+        self.panes
+            .get(&id)?
+            .session
+            .clone()
+            .or_else(|| self.canvas_view(id)?.read(cx).agent_session())
+    }
+
+    /// Whether built tab `tab` has an agent a server runs, which "Leave
+    /// running in background" can leave there.
+    pub(super) fn tab_runs_on_server(&self, tab: &Tab, cx: &App) -> bool {
+        tab.is_built()
+            && tab.leaves().into_iter().any(|id| {
+                self.pane_agent(id, cx)
+                    .is_some_and(|agent| agent.read(cx).on_server(cx).is_some())
+            })
+    }
+
     /// A pane for an already built file view of `path`.
     pub(super) fn file_pane(&mut self, item: PaneItem, path: PathBuf, cx: &App) -> PaneId {
         let cwd = path
@@ -530,6 +595,223 @@ impl Workspace {
         pane.sync_chrome(cx);
         self.panes.insert(id, pane);
         id
+    }
+
+    pub(super) fn relay_terminal_pane<'a>(
+        &self,
+        machine: &str,
+        id: &str,
+        cx: &'a App,
+    ) -> Option<(PaneId, &'a crate::features::terminal::TerminalView)> {
+        self.panes.iter().find_map(|(&pane, entry)| {
+            let terminal = entry.terminal_view()?.read(cx);
+            terminal
+                .follows_terminal(machine, id)
+                .then_some((pane, terminal))
+        })
+    }
+
+    pub(super) fn show_relay_terminal(
+        &mut self,
+        machine: String,
+        title: SharedString,
+        connection: crate::features::remote::RelayTerminal,
+        beside: Option<PaneId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::features::terminal::{TerminalEvent, TerminalView};
+        let existing = self.relay_terminal_pane(&machine, connection.id(), cx);
+        if let Some((id, terminal)) = existing
+            && !terminal.can_reattach()
+        {
+            self.reveal_pane(id, window, cx);
+            return;
+        }
+        let replace = existing.map(|(id, _)| id);
+        // Attach replays recent output, so start with an empty emulator.
+        let terminal =
+            cx.new(|cx| TerminalView::new_remote(machine, title, connection, window, cx));
+        let title_view = terminal.clone();
+        let item = PaneItem {
+            kind: PaneKind::Terminal,
+            view: terminal.clone().into(),
+            focus: terminal.focus_handle(cx),
+            title: Rc::new(move |cx| title_view.read(cx).title()),
+            unsaved: None,
+        };
+        let id = if let Some(id) = replace {
+            let pane = self.panes.get_mut(&id).unwrap();
+            pane.item = item;
+            pane._subscriptions.clear();
+            pane.sync_chrome(cx);
+            id
+        } else {
+            // This root only places the tab; the relay supplies the shell's folder.
+            self.register_built_pane(item, self.root(), None, cx)
+        };
+        let subscription =
+            cx.subscribe_in(
+                &terminal,
+                window,
+                move |this, _, event, window, cx| match event {
+                    TerminalEvent::Exited => {
+                        if let Some((space, index)) =
+                            this.spaces.iter().enumerate().find_map(|(space, entry)| {
+                                entry
+                                    .tabs
+                                    .iter()
+                                    .position(|tab| tab.state.contains(&id))
+                                    .map(|index| (space, index))
+                            })
+                        {
+                            this.close_panes_now_in_tab(space, index, &[id], window, cx);
+                        }
+                    }
+                    TerminalEvent::TitleChanged => {
+                        if let Some(pane) = this.panes.get_mut(&id)
+                            && pane.sync_chrome(cx)
+                        {
+                            cx.notify();
+                        }
+                    }
+                    TerminalEvent::CloseRequested => this.close_pane(id, window, cx),
+                    // Only a shell of this computer tells it.
+                    TerminalEvent::ShellWrote => {}
+                },
+            );
+        self.panes
+            .get_mut(&id)
+            .unwrap()
+            ._subscriptions
+            .push(subscription);
+        if replace.is_some() {
+            self.reveal_pane(id, window, cx);
+            return;
+        }
+        // Beside a pane of the shown tab, along the side `tile` picks.
+        let beside = beside.filter(|pane| self.tab().is_some_and(|tab| tab.state.contains(pane)));
+        let axis = beside.and_then(|pane| {
+            match self
+                .pane_sizes(window)
+                .into_iter()
+                .find(|(id, ..)| *id == pane)
+            {
+                Some((_, w, h)) => tile_axis(w, h),
+                None => Some(SplitAxis::Horizontal),
+            }
+        });
+        match beside.zip(axis) {
+            Some((pane, axis)) => self.split_built_pane(pane, id, axis, false, window, cx),
+            None => self.push_pane_tab(id, window, cx),
+        }
+    }
+
+    /// A new terminal for the shown tab when it is another machine's: on
+    /// that machine, never this computer (`beside` the focused pane, else a
+    /// tab of its own), or a notification of why it can't open there.
+    /// Whether the tab is such a tab.
+    pub(super) fn open_remote_terminal(
+        &mut self,
+        beside: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((machine, start)) = self.tab_terminal_start(cx) else {
+            return false;
+        };
+        let beside = self.focused_pane().filter(|_| beside);
+        self.open_terminal_there(&machine, start, beside, window, cx);
+        true
+    }
+
+    /// A new terminal on the machine whose key is `machine`, in `start`'s
+    /// folder there (`beside` that pane, else a tab of its own), or a
+    /// notification of why it can't open there (`start`'s `Err`).
+    pub(super) fn open_terminal_there(
+        &mut self,
+        machine: &str,
+        start: Result<String, String>,
+        beside: Option<PaneId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::features::remote::StartTerminal;
+        match start {
+            Ok(cwd) => {
+                let (rows, cols) = crate::features::terminal::INITIAL_GRID;
+                let start = StartTerminal::Open { cwd, rows, cols };
+                self.open_relay_terminal(machine, start, beside, window, cx);
+            }
+            Err(why) => window.push_notification(Notification::info(why), cx),
+        }
+    }
+
+    /// The machine (its key) the shown tab's new terminal opens on when it
+    /// is another machine's, with where it opens there (`Ok`): that
+    /// session's or terminal's folder as the machine lists it, else the
+    /// account's home (`~`); or why it can't (`Err`). `None` for this
+    /// computer. The focused pane decides when it is an agent or a terminal
+    /// (of this computer or of another machine); with none of those
+    /// focused, the first of the tab's panes that follows a session on
+    /// another machine or is a terminal there.
+    pub(super) fn tab_terminal_start(&self, cx: &App) -> Option<(String, Result<String, String>)> {
+        let tab = self.tab()?;
+        match tab
+            .focused()
+            .and_then(|id| self.pane_terminal_start(id, cx))
+        {
+            Some(focused) => focused,
+            None => tab
+                .leaves()
+                .into_iter()
+                .find_map(|id| self.pane_terminal_start(id, cx).flatten()),
+        }
+    }
+
+    /// Where a new terminal beside pane `id` opens: on another machine
+    /// (`Some(Some(..))`, as [`Self::tab_terminal_start`] says), on this
+    /// computer (`Some(None)`, an agent or terminal here), or nothing to
+    /// tell (`None`, any other pane).
+    fn pane_terminal_start(
+        &self,
+        id: PaneId,
+        cx: &App,
+    ) -> Option<Option<(String, Result<String, String>)>> {
+        use crate::features::remote;
+        let pane = self.panes.get(&id)?;
+        let home = || "~".to_owned();
+        if let Some(session) = &pane.session {
+            let Some(at) = session.read(cx).remote_session() else {
+                return Some(None);
+            };
+            let start =
+                remote::terminal_machine(&at.machine, &at.machine_name, cx).map(|machine| {
+                    machine
+                        .sessions
+                        .iter()
+                        .find(|session| session.id == at.session)
+                        .and_then(|session| session.cwd.clone())
+                        .unwrap_or_else(home)
+                });
+            return Some(Some((at.machine.clone(), start)));
+        }
+        let relay = pane.terminal_view();
+        let Some((view, fingerprint)) = relay.as_ref().and_then(|view| {
+            let view = view.read(cx);
+            Some((view, view.relay_machine()?))
+        }) else {
+            return (pane.item.kind == PaneKind::Terminal).then_some(None);
+        };
+        let start = remote::terminal_machine(fingerprint, &view.title(), cx).map(|machine| {
+            machine
+                .terminals
+                .iter()
+                .flatten()
+                .find(|info| view.follows_terminal(fingerprint, &info.terminal))
+                .map_or_else(home, |info| info.cwd.clone())
+        });
+        Some(Some((fingerprint.to_owned(), start)))
     }
 
     pub(super) fn new_pane(
@@ -611,8 +893,11 @@ impl Workspace {
                 // Started once its tab is shown (see `start_shown`).
                 let id = self.new_agent_pane(saved.cwd.clone(), None, resume, false, window, cx);
                 if let Some(session) = self.panes.get(&id).and_then(|p| p.session.clone()) {
-                    let title = saved.title.clone();
-                    session.update(cx, |s, _| s.set_restored_title(title));
+                    let (title, served) = (saved.title.clone(), saved.served.clone());
+                    session.update(cx, |s, cx| {
+                        s.set_restored_title(title, cx);
+                        s.follow_served(served);
+                    });
                 }
                 if let Some(pane) = self.panes.get_mut(&id) {
                     pane.sync_chrome(cx);
@@ -752,6 +1037,12 @@ impl Workspace {
         }
         self.focus_active(window, cx);
         self.start_shown(window, cx);
+        // One selection: the tab shown selects its machine (another
+        // machine's session) or its workspace (this computer).
+        self.selected_machine = self.spaces[space_index]
+            .tabs
+            .get(self.spaces[space_index].active)
+            .and_then(|tab| self.tab_machine(&tab.state, cx));
         self.schedule_save(cx);
         cx.notify();
     }
@@ -785,7 +1076,11 @@ impl Workspace {
             return;
         }
         if let Some(pane) = self.focused_pane().and_then(|id| self.panes.get(&id)) {
-            pane.item.focus.focus(window, cx);
+            // An agent waiting on a question hands the keyboard to it.
+            match &pane.session {
+                Some(session) => session.read(cx).keyboard_target(cx).focus(window, cx),
+                None => pane.item.focus.focus(window, cx),
+            }
         } else {
             self.focus.focus(window, cx);
         }
@@ -826,6 +1121,20 @@ impl Workspace {
         }
         self.focus_active(window, cx);
         cx.notify();
+    }
+
+    /// Mark read the notices from the session pane `id` shows now; whether
+    /// any was unread.
+    pub(super) fn read_notices_of(&self, id: PaneId, cx: &mut App) -> bool {
+        let Some(pane) = self.panes.get(&id) else {
+            return false;
+        };
+        let origin = notices::Origin {
+            pane: id,
+            conversation: pane.conversation,
+        };
+        self.notices
+            .update(cx, |store, _| store.mark_read_from(origin))
     }
 
     /// Whether a notice's pane is still open and still shows the session
@@ -889,6 +1198,15 @@ impl Workspace {
             Some(what) => what,
             None => {
                 let pane = &self.panes[&focused];
+                // The relay terminal's workspace folder is only for tab
+                // placement; another machine's diff has no file here.
+                if pane
+                    .terminal_view()
+                    .is_some_and(|view| view.read(cx).is_remote())
+                    || pane.machine_folder(cx).is_some()
+                {
+                    return;
+                }
                 // Browser pages aren't created by duplicating an existing stage.
                 let kind = if pane.item.kind == PaneKind::Browser {
                     PaneKind::Agent
@@ -1039,8 +1357,59 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if kind == PaneKind::Terminal && self.open_remote_terminal(true, window, cx) {
+            return;
+        }
         let cwd = self.active_cwd(cx);
         self.tile(Some((kind, cwd)), window, cx);
+    }
+
+    /// An agent action belongs to its issuer even when another pane now has
+    /// focus. Window actions without an issuer belong to the focused pane.
+    pub(super) fn refuse_for_remote(
+        &self,
+        source: Option<&Entity<SessionView>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let Some(reason) = self.remote_refusal(source, cx) else {
+            return false;
+        };
+        window.push_notification(Notification::info(reason), cx);
+        true
+    }
+
+    /// Why a screen that reads this computer is refused for `source` (else
+    /// the focused pane's agent) when it follows another machine's session;
+    /// `None` for an agent of this computer.
+    pub(super) fn remote_refusal(
+        &self,
+        source: Option<&Entity<SessionView>>,
+        cx: &App,
+    ) -> Option<String> {
+        let at = self.remote_at(source, cx)?;
+        // Its machine may run its Git, which none of these screens is.
+        Some(match crate::features::remote::session_folder(&at, cx) {
+            Some(_) => crate::features::remote::here_only(&at.machine_name, cx),
+            None => crate::features::remote::conversation_only(&at.machine_name),
+        })
+    }
+
+    /// The other machine's session `source` (else the focused pane's agent)
+    /// follows; `None` for an agent of this computer.
+    pub(super) fn remote_at(
+        &self,
+        source: Option<&Entity<SessionView>>,
+        cx: &App,
+    ) -> Option<crate::features::remote::SessionRef> {
+        let session = match source {
+            Some(session) => Some(session.clone()),
+            None => self
+                .focused_pane()
+                .and_then(|id| self.panes.get(&id))
+                .and_then(|pane| pane.session.clone()),
+        };
+        session.and_then(|session| session.read(cx).remote_session().cloned())
     }
 
     /// Drop `moving` on `target` at `zone`: beside it on that side, or swap
@@ -1287,8 +1656,11 @@ impl Workspace {
     /// Close `pane`, asking first when it holds unsaved edits or its agent
     /// is working or waiting on you.
     pub(super) fn close_pane(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.end_relay_pane(pane, window, cx) {
+            return;
+        }
         let unsaved = self.unsaved_titles([pane], cx);
-        let busy = self.busy_titles([pane]);
+        let busy = self.busy_titles([pane], cx);
         if unsaved.is_empty() && busy.is_empty() {
             self.close_pane_now(pane, window, cx);
         } else {
@@ -1296,6 +1668,18 @@ impl Workspace {
                 this.close_pane_now(pane, window, cx)
             });
         }
+    }
+
+    /// Explicit close of a relay shell waits for the relay to end it.
+    fn end_relay_pane(&self, pane: PaneId, window: &mut Window, cx: &mut App) -> bool {
+        let Some(terminal) = self.panes.get(&pane).and_then(|pane| pane.terminal_view()) else {
+            return false;
+        };
+        if !terminal.read(cx).is_remote() {
+            return false;
+        }
+        terminal.update(cx, |terminal, cx| terminal.end_relay(window, cx));
+        true
     }
 
     /// Titles of the file panes among `panes` with edits not yet saved.
@@ -1313,12 +1697,23 @@ impl Workspace {
     }
 
     /// Titles of the agents among `panes` in the middle of something:
-    /// running a turn or waiting on a dialog. Closing one stops it.
-    pub(super) fn busy_titles(&self, panes: impl IntoIterator<Item = PaneId>) -> Vec<SharedString> {
+    /// running a turn or waiting on a dialog. Closing one stops it; one a
+    /// server runs (this machine's or another's) isn't asked about: it runs
+    /// on hidden for a while, so reopening the tab brings it back as it was.
+    pub(super) fn busy_titles(
+        &self,
+        panes: impl IntoIterator<Item = PaneId>,
+        cx: &App,
+    ) -> Vec<SharedString> {
         panes
             .into_iter()
             .filter_map(|id| self.panes.get(&id))
             .filter(|p| p.running || p.needs_you)
+            .filter(|p| {
+                p.session
+                    .as_ref()
+                    .is_none_or(|session| session.read(cx).on_server(cx).is_none())
+            })
             .map(|p| p.title.clone())
             .collect()
     }
@@ -1442,14 +1837,30 @@ impl Workspace {
         };
         if self.spaces[space].tabs[index].state.len() == 1 {
             self.close_tab_now(index, window, cx);
+        } else {
+            self.close_panes_now_in_tab(space, index, &[pane], window, cx);
+        }
+    }
+
+    fn close_panes_now_in_tab(
+        &mut self,
+        space: usize,
+        index: usize,
+        panes: &[PaneId],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if panes.len() == self.spaces[space].tabs[index].state.len() {
+            self.close_tab_now_in_space(space, index, window, cx);
             return;
         }
-        self.remember_close(space, index, &[pane], cx);
-        let active = index == self.spaces[space].active;
-        self.spaces[space].tabs[index].state.remove_pane(&pane);
-        // Dropping a session drops its PiProcess, which shuts the backend down.
-        self.drop_pane(pane);
-        if active {
+        self.remember_close(space, index, panes, cx);
+        for pane in panes {
+            self.spaces[space].tabs[index].state.remove_pane(pane);
+            // Dropping a session drops its PiProcess, which shuts the backend down.
+            self.drop_pane(*pane, cx);
+        }
+        if space == self.current && index == self.spaces[space].active {
             self.focus_active(window, cx);
         }
         self.announce_close(window, cx);
@@ -1499,23 +1910,103 @@ impl Workspace {
             self.close_unbuilt_tab(space, index, window, cx);
             return;
         }
-        let leaves = tab.leaves();
+        if self.ask_remote_close(space, index, window, cx) {
+            return;
+        }
+        let leaves = self.spaces[space].tabs[index].leaves();
         let unsaved = self.unsaved_titles(leaves.clone(), cx);
-        let busy = self.busy_titles(leaves);
+        let busy = self.busy_titles(leaves, cx);
+        self.close_tab_after_checks(space, index, unsaved, busy, window, cx);
+    }
+
+    /// Close tab `index` once its unsaved files and busy agents were settled:
+    /// ask "Close anyway?" when there are any, else close it now.
+    pub(super) fn close_tab_after_checks(
+        &mut self,
+        space: usize,
+        index: usize,
+        unsaved: Vec<SharedString>,
+        busy: Vec<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if unsaved.is_empty() && busy.is_empty() {
-            self.close_tab_now_in_space(space, index, window, cx);
-        } else {
-            let id = tab.id;
-            self.confirm_close(unsaved, busy, window, cx, move |this, window, cx| {
-                // The tab may have moved while the dialog was open.
-                let index = this
-                    .spaces
-                    .get(space)
-                    .and_then(|s| s.tabs.iter().position(|t| t.id == id));
-                if let Some(index) = index {
-                    this.close_tab_now_in_space(space, index, window, cx);
+            self.request_tab_close(space, index, window, cx);
+            return;
+        }
+        let Some(id) = self
+            .spaces
+            .get(space)
+            .and_then(|s| s.tabs.get(index))
+            .map(|tab| tab.id)
+        else {
+            return;
+        };
+        let then = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            // The tab may have moved while the dialog was open.
+            let index = this
+                .spaces
+                .get(space)
+                .and_then(|s| s.tabs.iter().position(|t| t.id == id));
+            if let Some(index) = index {
+                this.request_tab_close(space, index, window, cx);
+            }
+        };
+        self.confirm_close(unsaved, busy, window, cx, then);
+    }
+
+    fn request_tab_close(
+        &mut self,
+        space: usize,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut panes = self.spaces[space].tabs[index].leaves();
+        panes.retain(|pane| !self.end_relay_pane(*pane, window, cx));
+        if !panes.is_empty() {
+            self.close_panes_now_in_tab(space, index, &panes, window, cx);
+        }
+    }
+
+    /// "Leave running in background": close tab `id` of workspace `space`,
+    /// its agents left running in their servers, detached, where they list
+    /// as detached sessions. It asks first only for unsaved files.
+    pub(super) fn leave_tab_running(
+        &mut self,
+        space: usize,
+        id: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self
+            .spaces
+            .get(space)
+            .and_then(|s| s.tabs.iter().find(|t| t.id == id))
+        else {
+            return;
+        };
+        let unsaved = self.unsaved_titles(tab.leaves(), cx);
+        let leave = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            // The tab may have moved while a question was open.
+            let Some(index) = this
+                .spaces
+                .get(space)
+                .and_then(|s| s.tabs.iter().position(|t| t.id == id))
+            else {
+                return;
+            };
+            for pane in this.spaces[space].tabs[index].leaves() {
+                if let Some(agent) = this.pane_agent(pane, cx) {
+                    agent.update(cx, |agent, _| agent.leave_running());
                 }
-            });
+            }
+            this.close_tab_now_in_space(space, index, window, cx);
+        };
+        if unsaved.is_empty() {
+            leave(self, window, cx);
+        } else {
+            self.confirm_close(unsaved, Vec::new(), window, cx, leave);
         }
     }
 
@@ -1534,6 +2025,7 @@ impl Workspace {
             (saved, id, pinned)
         };
         let Some(saved) = saved else { return };
+        close_unbuilt_agents(&saved, cx);
         let title = saved
             .layout
             .leaves()
@@ -1577,7 +2069,7 @@ impl Workspace {
         self.remember_close(space, index, &leaves, cx);
         let tab = self.spaces[space].tabs.remove(index);
         for pane in tab.leaves() {
-            self.drop_pane(pane);
+            self.drop_pane(pane, cx);
         }
         self.finish_tab_close(space, index, window, cx);
     }
@@ -1625,19 +2117,163 @@ impl Workspace {
     }
 }
 
+/// The agents of a tab closed before it was built, never attached, end in
+/// this machine's server as a built tab's would (`SessionView::close_agent`).
+pub(super) fn close_unbuilt_agents(saved: &SavedTab, cx: &mut App) {
+    for served in saved
+        .layout
+        .leaves()
+        .iter()
+        .filter_map(|p| p.served.as_ref())
+    {
+        let undo = Some(pi_rpc::remote::relay::UNDO_CLOSE_SECS);
+        let here = gentle_core::remote_machines::THIS_MACHINE;
+        let _ = crate::features::remote::close_session(here, served, undo, cx);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::rc::Rc;
 
     use gpui_kit::component::WindowExt as _;
-    use gpui_kit::{Context, EntityId, TestAppContext, Window};
+    use gpui_kit::{AppContext as _, Context, EntityId, TestAppContext, Window};
 
+    use super::super::Invisible;
     use super::super::tab_panel::tests::with_workspace;
     use super::{
         DropZone, PaneId, PaneKind, PaneTree, SavedPane, SavedTab, Space, SplitAxis, Tab, TabState,
         Workspace,
     };
     use crate::features::palette::PaletteAction;
+    use crate::shared::pane::{PaneFactories, PaneItem};
+
+    fn file_preview(
+        ws: &mut Workspace,
+        name: &'static str,
+        dirty: bool,
+        cx: &mut Context<Workspace>,
+    ) -> PaneId {
+        let item = PaneItem {
+            kind: PaneKind::File,
+            view: cx.new(|_| Invisible).into(),
+            focus: cx.focus_handle(),
+            title: Rc::new(move |_| name.into()),
+            unsaved: Some(Rc::new(move |_| dirty)),
+        };
+        ws.file_pane(item, ws.root().join(name), cx)
+    }
+
+    fn install_file_factory(cx: &mut Context<Workspace>) {
+        let factories = PaneFactories::get(cx);
+        cx.set_global(PaneFactories {
+            file: Some(Rc::new(|_, _, cx| PaneItem {
+                kind: PaneKind::File,
+                view: cx.new(|_| Invisible).into(),
+                focus: cx.focus_handle(),
+                title: Rc::new(|_| "a.txt".into()),
+                unsaved: Some(Rc::new(|_| false)),
+            })),
+            ..factories
+        });
+    }
+
+    #[gpui::test]
+    fn opening_a_dirty_file_focuses_the_existing_editor(cx: &mut TestAppContext) {
+        let space = Space::new("A".into(), std::env::temp_dir());
+        with_workspace(cx, vec![space], 0, |ws, window, cx| {
+            install_file_factory(cx);
+            let path = ws.root().join("a.txt");
+            let editor = file_preview(ws, "a.txt", true, cx);
+            ws.push_pane_tab(editor, window, cx);
+            let original_view = ws.panes[&editor].item.view.entity_id();
+            let root = ws.root();
+            ws.split(
+                SplitAxis::Horizontal,
+                Some((PaneKind::Terminal, root)),
+                false,
+                window,
+                cx,
+            );
+            assert_ne!(ws.focused_pane(), Some(editor));
+            let panes = ws.panes.len();
+            let leaves = ws.tab().unwrap().leaves().len();
+
+            ws.open_file(path, window, cx);
+
+            assert_eq!(
+                ws.panes.len(),
+                panes,
+                "opening a dirty file created another pane"
+            );
+            assert_eq!(ws.tab().unwrap().leaves().len(), leaves);
+            assert_eq!(ws.panes[&editor].item.view.entity_id(), original_view);
+            assert_eq!(ws.focused_pane(), Some(editor));
+        });
+    }
+
+    #[gpui::test]
+    fn opening_a_clean_file_reuses_its_existing_editor(cx: &mut TestAppContext) {
+        let space = Space::new("A".into(), std::env::temp_dir());
+        with_workspace(cx, vec![space], 0, |ws, window, cx| {
+            install_file_factory(cx);
+            let path = ws.root().join("a.txt");
+            let editor = file_preview(ws, "a.txt", false, cx);
+            ws.push_pane_tab(editor, window, cx);
+            let original_view = ws.panes[&editor].item.view.entity_id();
+
+            ws.open_file(path, window, cx);
+
+            assert_eq!(ws.panes.len(), 1);
+            assert_eq!(ws.tab().unwrap().leaves(), vec![editor]);
+            assert_ne!(ws.panes[&editor].item.view.entity_id(), original_view);
+            assert_eq!(ws.focused_pane(), Some(editor));
+        });
+    }
+
+    #[gpui::test]
+    fn a_new_preview_keeps_the_unsaved_editor_open(cx: &mut TestAppContext) {
+        let space = Space::new("A".into(), std::env::temp_dir());
+        with_workspace(cx, vec![space], 0, |ws, window, cx| {
+            let editor = file_preview(ws, "a.txt", true, cx);
+            ws.push_pane_tab(editor, window, cx);
+            let original_view = ws.panes[&editor].item.view.entity_id();
+
+            let preview = file_preview(ws, "b.txt", false, cx);
+            ws.place_preview(preview, window, cx);
+
+            assert_eq!(
+                ws.panes[&editor].item.view.entity_id(),
+                original_view,
+                "the unsaved editor was replaced"
+            );
+            assert!(
+                ws.space()
+                    .unwrap()
+                    .tabs
+                    .iter()
+                    .any(|tab| tab.leaves().contains(&editor))
+            );
+            assert_eq!(ws.focused_pane(), Some(preview));
+        });
+    }
+
+    #[gpui::test]
+    fn a_new_preview_reuses_a_clean_editor(cx: &mut TestAppContext) {
+        let space = Space::new("A".into(), std::env::temp_dir());
+        with_workspace(cx, vec![space], 0, |ws, window, cx| {
+            let editor = file_preview(ws, "a.txt", false, cx);
+            ws.push_pane_tab(editor, window, cx);
+            let preview = file_preview(ws, "b.txt", false, cx);
+            let preview_view = ws.panes[&preview].item.view.entity_id();
+
+            ws.place_preview(preview, window, cx);
+
+            assert_eq!(ws.tab().unwrap().leaves(), vec![editor]);
+            assert_eq!(ws.panes[&editor].item.view.entity_id(), preview_view);
+        });
+    }
 
     /// A new terminal tab, shown: its id and its pane.
     fn open_terminal_tab(
@@ -1649,6 +2285,208 @@ mod tests {
         ws.open_tab(PaneKind::Terminal, root, None, None, window, cx);
         let tab = ws.tab().unwrap();
         (tab.id, tab.focused().unwrap())
+    }
+
+    /// Drawing never reads a shell's folder from the system (the docked
+    /// panels and new panes use the folder last read): only its writes, at
+    /// most once a second, and its focus do.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn drawing_never_reads_a_shells_folder(cx: &mut TestAppContext) {
+        use gpui_kit::Focusable as _;
+
+        use crate::features::files::FileTreeView;
+        use crate::features::terminal::{SHELL_CWD_READS, TerminalView};
+
+        cx.executor().allow_parking();
+        let dir = std::env::temp_dir().join(format!(
+            "gentle-shell-draw-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let space = Space::new("A".into(), dir.clone());
+        let (workspace, mut cx) =
+            super::super::render::tests::drawn_workspace(cx, space, 1280., 1.);
+        cx.update(|window, cx| {
+            let mut factories = PaneFactories::get(cx);
+            factories.terminal = Some(Rc::new(|cwd, window, cx| {
+                // A shell that writes nothing.
+                let shell = || {
+                    let script = "exec sleep 30";
+                    ("/bin/sh".to_string(), vec!["-c".to_string(), script.into()])
+                };
+                let view = cx.new(|cx| TerminalView::with_shell(cwd, shell, window, cx));
+                PaneItem {
+                    kind: PaneKind::Terminal,
+                    focus: view.focus_handle(cx),
+                    view: view.into(),
+                    title: Rc::new(|_| "Terminal".into()),
+                    unsaved: None,
+                }
+            }));
+            cx.set_global(factories);
+            crate::features::files::init(cx);
+            let tree = cx.new(|cx| FileTreeView::new(dir.clone(), window, cx));
+            workspace.update(cx, |ws, cx| {
+                ws.set_sidebar(tree, window, cx);
+                ws.open_tab(PaneKind::Terminal, dir.clone(), None, None, window, cx);
+            });
+        });
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        for _ in 0..3 {
+            draw(&mut cx);
+        }
+        let reads = SHELL_CWD_READS.with(std::cell::Cell::get);
+        for _ in 0..5 {
+            draw(&mut cx);
+            workspace.read_with(&cx, |ws, cx| ws.active_cwd(cx));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(SHELL_CWD_READS.with(std::cell::Cell::get), reads);
+    }
+
+    /// A shell of this computer that `cd`s and writes moves, with no
+    /// redraw, the docked Git and Files it is focused for (and the folder
+    /// new panes open in) to where it went, read from its process: not the
+    /// folder it opened in.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_local_terminal_after_cd_moves_the_docked_git_there(cx: &mut TestAppContext) {
+        use std::time::{Duration, Instant};
+
+        use gpui_kit::{Entity, Focusable as _};
+
+        use crate::features::files::FileTreeView;
+        use crate::features::terminal::TerminalView;
+
+        // The shell's output comes from its PTY's thread.
+        cx.executor().allow_parking();
+        let dir = std::env::temp_dir().join(format!(
+            "gentle-shell-cwd-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let moved = dir.join("moved");
+        std::fs::create_dir_all(&moved).unwrap();
+        let space = Space::new("A".into(), dir.clone());
+        let slot: Rc<std::cell::RefCell<Option<Entity<Workspace>>>> = Rc::default();
+        let found = slot.clone();
+        let root = dir.clone();
+        with_workspace(cx, vec![space], 0, move |ws, window, cx| {
+            let mut factories = PaneFactories::get(cx);
+            factories.terminal = Some(Rc::new(|cwd, window, cx| {
+                let shell = || {
+                    let script = "cd moved && echo moved && exec sleep 30";
+                    ("/bin/sh".to_string(), vec!["-c".to_string(), script.into()])
+                };
+                let view = cx.new(|cx| TerminalView::with_shell(cwd, shell, window, cx));
+                PaneItem {
+                    kind: PaneKind::Terminal,
+                    focus: view.focus_handle(cx),
+                    view: view.into(),
+                    title: Rc::new(|_| "Terminal".into()),
+                    unsaved: None,
+                }
+            }));
+            cx.set_global(factories);
+            crate::features::files::init(cx);
+            let tree = cx.new(|cx| FileTreeView::new(root.clone(), window, cx));
+            ws.set_sidebar(tree, window, cx);
+            ws.open_tab(PaneKind::Terminal, root, None, None, window, cx);
+            *found.borrow_mut() = Some(cx.entity());
+        });
+        let workspace = slot.borrow_mut().take().unwrap();
+        let expected = moved.canonicalize().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let followed = loop {
+            cx.run_until_parked();
+            let followed = workspace.read_with(cx, |ws, cx| {
+                (ws.sidebar_cwd.clone(), Some(ws.active_cwd(cx)))
+            });
+            if followed.0.as_ref() == Some(&expected) || Instant::now() > deadline {
+                break followed;
+            }
+            cx.executor().advance_clock(Duration::from_secs(1));
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(followed, (Some(expected.clone()), Some(expected)));
+    }
+
+    #[gpui::test]
+    fn relay_terminal_same_kind_split_never_uses_local_factory(cx: &mut TestAppContext) {
+        use std::cell::Cell;
+        use std::net::{TcpListener, TcpStream};
+
+        use pi_rpc::remote::{Connection, Stream};
+
+        use crate::features::remote::RelayTerminal;
+
+        let space = Space::new("A".into(), std::env::temp_dir());
+        with_workspace(cx, vec![space], 0, |ws, window, cx| {
+            let calls = Rc::new(Cell::new(0));
+            let counter = calls.clone();
+            let mut factories = PaneFactories::get(cx);
+            let local_terminal = factories.terminal.take().unwrap();
+            factories.terminal = Some(Rc::new(move |cwd, window, cx| {
+                counter.set(counter.get() + 1);
+                local_terminal(cwd, window, cx)
+            }));
+            cx.set_global(factories);
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let desktop = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (_peer, _) = listener.accept().unwrap();
+            let connection = Connection::plain(Stream::Tcp(desktop), "relay".into()).unwrap();
+            let terminal = RelayTerminal::for_test(connection, "shell");
+            ws.show_relay_terminal(
+                "relay".into(),
+                "Remote shell".into(),
+                terminal,
+                None,
+                window,
+                cx,
+            );
+            let relay = ws.focused_pane().unwrap();
+            let original_tab = ws.tab().unwrap().id;
+            let original_view = ws.panes[&relay].item.view.entity_id();
+
+            let outcomes =
+                [Some(SplitAxis::Horizontal), Some(SplitAxis::Vertical), None].map(|axis| {
+                    // On the unfixed build, refocus the relay after each local pane opens.
+                    if ws.focused_pane() != Some(relay) {
+                        ws.activate(0, window, cx);
+                        ws.focus_pane(relay, window, cx);
+                    }
+                    match axis {
+                        Some(axis) => ws.split(axis, None, false, window, cx),
+                        None => ws.tile(None, window, cx),
+                    }
+                    let tab = ws.tab().unwrap();
+                    let unchanged = ws.space().unwrap().tabs.len() == 1
+                        && tab.id == original_tab
+                        && tab.built_tree() == Some(&PaneTree::Leaf(relay))
+                        && ws.focused_pane() == Some(relay)
+                        && ws.panes[&relay].item.view.entity_id() == original_view
+                        && ws.panes[&relay]
+                            .terminal_view()
+                            .unwrap()
+                            .read(cx)
+                            .follows_terminal("relay", "shell");
+                    (calls.replace(0), unchanged)
+                });
+            assert_eq!(
+                outcomes,
+                [(0, true); 3],
+                "local factory calls and unchanged relay pane after Split Right, Split Down, Tile"
+            );
+        });
     }
 
     fn views(ws: &Workspace, panes: &[PaneId]) -> Vec<EntityId> {
@@ -1723,6 +2561,7 @@ mod tests {
                     path: None,
                     session: None,
                     title: None,
+                    served: None,
                 }),
                 pinned: false,
                 focused: 0,
@@ -1985,6 +2824,7 @@ mod tests {
             path: None,
             session: Some(conversation),
             title: Some("Saved conversation".into()),
+            served: None,
         };
         let space = Space::new("shop".into(), std::env::temp_dir());
         with_workspace(cx, vec![space], 0, move |workspace, window, cx| {
@@ -2010,6 +2850,7 @@ mod tests {
             cwd: root.join("shop.worktrees").join("restore-me"),
             path: None,
             session: Some(conversation),
+            served: None,
             title: None,
         };
         let space = Space::new("shop".into(), root.clone());

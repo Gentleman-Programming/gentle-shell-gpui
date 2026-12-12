@@ -1,0 +1,37 @@
+[package]
+name = "gentle-shell-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The headless server: agent sessions that keep running with no window, for
+# machines without a desktop (a build box, a cloud VM). Its own crate because
+# the app links GPUI, which needs a display stack a server doesn't have.
+[[bin]]
+name = "gentle-shell-server"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+async-channel.workspace = true
+serde_json.workspace = true
+pi-rpc = { path = "../pi-rpc" }
+dunce = "1"
+# Windows: the local endpoint's token, random and compared in constant time.
+# Both already in Cargo.lock through pi-rpc.
+ring = "0.17"
+subtle = "2.6"
+# Phone access: parsing HTTP requests on loopback (`web.rs`). Already in
+# Cargo.lock.
+httparse = "1.10"
+# Web Push (`push.rs`): base64url keys and tokens, and the POST to the push
+# service, with the platform's certificates. Both already in Cargo.lock
+# through pi-rpc and the app.
+base64 = "0.22"
+ureq = { version = "3", features = ["platform-verifier"] }
+
+[target.'cfg(unix)'.dependencies]
+# PTY and controlling-terminal syscalls (Linux and macOS terminals); already
+# pinned in Cargo.lock.
+libc = "0.2"

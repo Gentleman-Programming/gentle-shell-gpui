@@ -60,7 +60,7 @@ impl Workspace {
             .px(rems(RAIL_INSET / 16.))
             .gap_1();
 
-        for space in self.sidebar_spaces() {
+        for space in self.sidebar_spaces(cx) {
             let index = space.index;
             let color = space.mark.hue();
             let tabs = self.sidebar_tabs(index, cx);
@@ -187,10 +187,13 @@ impl Workspace {
                     {
                         number += 1;
                         let selected = tab.shown && pane.is_some() && pane == tab.pane;
+                        let asleep = pane.is_some_and(|id| self.pane_asleep(id, cx));
                         let color = if needs_you {
                             ui::warning()
                         } else if running {
                             ui::accent()
+                        } else if asleep {
+                            ui::faint()
                         } else if selected {
                             ui::fg()
                         } else {

@@ -174,6 +174,11 @@ impl SettingsView {
         self.runs_on.choice = choice;
         self.runs_on.found = None;
         self.check_runs_on(cx);
+        // The update card follows the new environment at once, without a
+        // restart: an open tab keeps the one its agent started in
+        // (`follow_runs_on`), and the rest is read again from the new homes
+        // below.
+        self.reload(cx);
         self.runs_on.homes = cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .spawn(async { backend::sync_homes() })
@@ -344,7 +349,10 @@ impl SettingsView {
     /// Whether the saved backend has `gentle-shell`, under the controls.
     fn render_runs_on_status(&self, cx: &App) -> Div {
         let line = |tone: Tone, text: String| div().pt_2().child(note(tone, text));
-        let label = self.runs_on.choice.label();
+        let label = self
+            .runs_on
+            .choice
+            .label_text(&|key| language::text(cx, key));
         match (
             &self.runs_on.choice,
             self.runs_on.checking,

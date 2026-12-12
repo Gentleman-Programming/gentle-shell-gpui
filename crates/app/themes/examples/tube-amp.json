@@ -1,0 +1,16 @@
+{
+  "name": "Tube Amp",
+  "bg": "#140c09",
+  "text": "#f3e6d6",
+  "accent": "#ff9a3c",
+  "background": {
+    "scene": "tube-amp",
+    "sky": [
+      "#0b0605",
+      "#150c09",
+      "#24130b"
+    ],
+    "speed": 1,
+    "veil": 0.3
+  }
+}

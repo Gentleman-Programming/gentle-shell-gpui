@@ -433,8 +433,13 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Closing a pane (also as part of a tab or workspace close) closes its stage.
-    pub(super) fn drop_pane(&mut self, id: PaneId) {
+    /// Closing a pane (also as part of a tab or workspace close) closes its
+    /// stage, and ends its agent where a server runs it
+    /// (`SessionView::close_agent`).
+    pub(super) fn drop_pane(&mut self, id: PaneId, cx: &mut App) {
+        if let Some(agent) = self.pane_agent(id, cx) {
+            agent.update(cx, |agent, cx| agent.close_agent(cx));
+        }
         if let Some(pane) = self.panes.remove(&id)
             && pane.item.kind == PaneKind::Browser
         {
@@ -457,6 +462,18 @@ impl Workspace {
             title: panel.title(cx),
             maximized: panel.is_maximized(),
             docked: panel.pane().is_some() || stage.docked(cx),
+        })
+    }
+
+    /// Whether a shown card fills the window, over the panes. A card docked
+    /// again keeps its maximized flag but draws in its column.
+    pub(super) fn card_maximized(&self, cx: &App) -> bool {
+        self.stages.iter().any(|stage| {
+            let panel = stage.panel.read(cx);
+            stage.shown
+                && !panel.responsive_suspended()
+                && panel.mode() == floating::Mode::Floating
+                && panel.is_maximized()
         })
     }
 
@@ -784,6 +801,16 @@ impl Workspace {
                 .filter(|id| self.panes.get(id).is_some_and(|p| p.session.is_some()))
                 .collect()
         };
+        // Every agent pane hears what its server last listed of its session
+        // (asleep: it starts its agent for any message of the tab), and the
+        // one on screen wakes it. Both only act on a change.
+        for (id, pane) in &self.panes {
+            let Some(session) = &pane.session else {
+                continue;
+            };
+            let on_screen = shown.contains(id);
+            session.update(cx, |session, cx| session.sync_sleep(on_screen, cx));
+        }
         if shown == self.web_shown {
             return;
         }
@@ -1647,6 +1674,7 @@ mod tests {
                     tabs_sidebar_width: gentle_core::workspaces::SIDEBAR_DEFAULT_WIDTH,
                     files_sidebar_width: gentle_core::workspaces::SIDEBAR_DEFAULT_WIDTH,
                     badge_picker: None,
+                    bots: Default::default(),
                     open_menu: None,
                     workspace_rename: None,
                     tab_selection: None,
@@ -1671,6 +1699,8 @@ mod tests {
                     pane_mode: false,
                     pane_mode_focus: cx.focus_handle(),
                     leader: None,
+                    selected_machine: None,
+                    tab_remote_roots: HashMap::new(),
                     which_key: None,
                     tab_list: crate::features::workspace::sidebars::TabList::new(cx),
                     closed: Vec::new(),

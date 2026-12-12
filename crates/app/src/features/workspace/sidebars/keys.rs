@@ -164,7 +164,7 @@ impl Workspace {
         let searching = self.searching(cx);
         (0..self.spaces.len())
             .filter(|space| searching || self.sidebar_space_listed(*space))
-            .flat_map(|space| self.visible_tabs(space, cx))
+            .flat_map(|space| self.accordion_tabs(space, cx))
             .collect()
     }
 
@@ -235,9 +235,10 @@ impl Workspace {
         }
     }
 
-    /// Every workspace's tabs, for the palette.
+    /// Every workspace's tabs, for the palette, then this machine's
+    /// sessions no tab holds, under the workspace the sidebar lists them in.
     pub(in super::super) fn palette_tabs(&self, cx: &App) -> Vec<TabRow> {
-        (0..self.spaces.len())
+        let tabs = (0..self.spaces.len())
             .flat_map(|space| self.sidebar_tabs(space, cx))
             .map(|tab| TabRow {
                 id: tab.id,
@@ -245,8 +246,22 @@ impl Workspace {
                 workspace: self.spaces[tab.space].name.clone(),
                 icon: tab.kind.icon(),
                 current: tab.shown,
-            })
-            .collect()
+                detached: None,
+            });
+        let detached = self.detached_sessions(cx).into_iter().map(|d| TabRow {
+            id: 0,
+            title: d.at.title.clone(),
+            workspace: match d.placement {
+                gentle_core::remote_machines::Placement::Workspace(index) => {
+                    self.spaces[index].name.clone()
+                }
+                _ => language::text(cx, "workspace.sidebar.other_folders"),
+            },
+            icon: IconName::Unlink,
+            current: false,
+            detached: Some(d.at),
+        });
+        tabs.chain(detached).collect()
     }
 
     fn cancel_browsing(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
@@ -485,7 +500,7 @@ impl Workspace {
 
 /// How far a list showing `list` must scroll to show all of `row`; `None`
 /// when it already does.
-fn reveal_by(row: Bounds<Pixels>, list: Bounds<Pixels>) -> Option<Pixels> {
+pub(super) fn reveal_by(row: Bounds<Pixels>, list: Bounds<Pixels>) -> Option<Pixels> {
     if row.top() < list.top() {
         Some(list.top() - row.top())
     } else if row.bottom() > list.bottom() {
@@ -581,6 +596,7 @@ mod tests {
                     path: None,
                     session: None,
                     title: None,
+                    served: None,
                 }),
                 pinned: false,
                 focused: 0,

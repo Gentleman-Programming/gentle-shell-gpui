@@ -8,9 +8,20 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 async-channel.workspace = true
+# Remote hosts (`remote/`): the pairing link and key text, the Ed25519
+# identity and SHA-256 fingerprint, TLS 1.3 with raw public keys over ring
+# (the provider the app's `ureq` already uses), and the constant-time
+# comparison of pairing codes. All were already in `Cargo.lock`.
+base64 = "0.22"
 dunce = "1"
+# The project listing a remote tab's Files reads (`remote/relay/listing.rs`),
+# with the app's `.gitignore` rules. Already in `Cargo.lock` through the app.
+ignore = "0.4"
+ring = "0.17"
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 serde.workspace = true
 serde_json.workspace = true
+subtle = "2.6"
 which = "8"
 
 # Windows: the neutral folder children start in (the user's profile, read

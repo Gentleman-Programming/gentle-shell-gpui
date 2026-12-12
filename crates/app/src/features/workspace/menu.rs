@@ -339,7 +339,10 @@ impl Workspace {
 
     /// Primary workspace menu stays available in either placement. It lists
     /// the workspaces used most recently (the shown one always), in the
-    /// window's order; Search workspaces… reaches the rest.
+    /// window's order; Search workspaces… reaches the rest. Then the machines
+    /// this computer reaches, each with its sessions and, when connected, a
+    /// new one: what the sidebar's Machines holds, for horizontal tabs. One
+    /// item is checked: the selection the shortcuts act on.
     pub(super) fn open_workspace_selector(
         &mut self,
         position: Point<Pixels>,
@@ -359,18 +362,74 @@ impl Workspace {
         .into_iter()
         .map(|index| (index, self.spaces[index].name.clone()))
         .collect();
+        let selected = self.selected_machine.clone();
+        let shown = self.focused_pane().and_then(|pane| {
+            let at = self
+                .panes
+                .get(&pane)?
+                .session
+                .as_ref()?
+                .read(cx)
+                .remote_session()?;
+            Some((at.machine.clone(), at.session.clone()))
+        });
+        let machines: Vec<_> = crate::features::remote::get(cx)
+            .map(|state| {
+                state
+                    .machines()
+                    .iter()
+                    // This machine's sessions are the workspaces' tabs.
+                    .filter(|m| gentle_core::remote_machines::in_machines(&m.saved))
+                    .map(|m| {
+                        let sessions: Vec<_> = m
+                            .sessions
+                            .iter()
+                            .map(|info| {
+                                let at = crate::features::remote::SessionRef {
+                                    machine: m.saved.fingerprint.clone(),
+                                    machine_name: m.saved.name.clone(),
+                                    session: info.id.clone(),
+                                    title: info.title.clone(),
+                                };
+                                // Its title, and what it does unless idle.
+                                let label = match m.status(info) {
+                                    Some(status)
+                                        if status.tone
+                                            != gentle_core::remote_machines::Tone::Quiet
+                                            || m.last_seen.is_some() =>
+                                    {
+                                        format!("{} · {}", info.title, status.short)
+                                    }
+                                    _ => info.title.clone(),
+                                };
+                                (at, label)
+                            })
+                            .collect();
+                        (
+                            m.saved.fingerprint.clone(),
+                            m.saved.name.clone(),
+                            m.state == crate::features::remote::MachineState::Connected,
+                            m.bots.supported,
+                            sessions,
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         self.open_owned_menu(
             "workspace-selector",
             position,
             move |mut menu, _, cx| {
                 for (index, name) in names {
                     let weak = workspace.clone();
-                    menu = menu.item(PopupMenuItem::new(name).checked(index == current).on_click(
-                        move |_, window, cx| {
-                            let _ =
-                                weak.update(cx, |ws, cx| ws.switch_workspace(index, window, cx));
-                        },
-                    ));
+                    menu = menu.item(
+                        PopupMenuItem::new(name)
+                            .checked(index == current && selected.is_none())
+                            .on_click(move |_, window, cx| {
+                                let _ = weak
+                                    .update(cx, |ws, cx| ws.switch_workspace(index, window, cx));
+                            }),
+                    );
                 }
                 let weak = workspace.clone();
                 menu = menu.item(
@@ -382,11 +441,90 @@ impl Workspace {
                         let _ = weak.update(cx, |ws, cx| ws.open_workspace_switcher(window, cx));
                     }),
                 );
+                menu = menu.item(Self::bots_menu_item(
+                    language::text(cx, "bots.title"),
+                    gentle_core::remote_machines::THIS_MACHINE.to_owned(),
+                    workspace.clone(),
+                ));
+                if !machines.is_empty() {
+                    menu = menu
+                        .separator()
+                        .label(language::text(cx, "workspace.machines.section"));
+                }
+                for (fingerprint, name, connected, bots, sessions) in machines {
+                    let weak = workspace.clone();
+                    let machine = fingerprint.clone();
+                    let on_machine = selected.as_deref() == Some(fingerprint.as_str())
+                        && shown.as_ref().is_none_or(|(m, _)| *m != fingerprint);
+                    menu = menu.item(
+                        PopupMenuItem::new(name.clone())
+                            .icon(Icon::new(IconName::Server))
+                            .checked(on_machine)
+                            .on_click(move |_, _, cx| {
+                                let _ = weak.update(cx, |ws, cx| {
+                                    ws.selected_machine = Some(machine.clone());
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                    for (at, label) in sessions {
+                        let weak = workspace.clone();
+                        let checked = shown.as_ref().is_some_and(|(m, s)| {
+                            *m == at.machine
+                                && *s == at.session
+                                && selected.as_deref() == Some(m.as_str())
+                        });
+                        menu = menu.item(
+                            PopupMenuItem::new(label)
+                                .icon(Icon::new(IconName::MessageSquare))
+                                .checked(checked)
+                                .on_click(move |_, window, cx| {
+                                    let _ = weak.update(cx, |ws, cx| {
+                                        ws.on_open_remote_session(
+                                            &crate::features::remote::OpenSession(at.clone()),
+                                            window,
+                                            cx,
+                                        )
+                                    });
+                                }),
+                        );
+                    }
+                    if bots {
+                        menu = menu.item(Self::bots_menu_item(
+                            language::text(cx, "bots.on_machine").replace("{}", &name),
+                            fingerprint.clone(),
+                            workspace.clone(),
+                        ));
+                    }
+                    if connected {
+                        let weak = workspace.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(
+                                language::text(cx, "workspace.machines.new_session_on")
+                                    .replace("{}", &name),
+                            )
+                            .icon(Icon::new(IconName::Plus))
+                            .on_click(move |_, window, cx| {
+                                let _ = weak.update(cx, |ws, cx| {
+                                    ws.open_remote_explorer(fingerprint.clone(), None, window, cx)
+                                });
+                            }),
+                        );
+                    }
+                }
                 Self::tab_placement_menu(menu.separator(), layout, compact, workspace, cx)
             },
             window,
             cx,
         );
+    }
+
+    fn bots_menu_item(label: String, target: String, workspace: WeakEntity<Self>) -> PopupMenuItem {
+        PopupMenuItem::new(label)
+            .icon(Icon::new(IconName::Bot))
+            .on_click(move |_, window, cx| {
+                let _ = workspace.update(cx, |ws, cx| ws.reveal_bots(target.clone(), window, cx));
+            })
     }
 
     /// Right-click on empty space of the tab area opens this menu.

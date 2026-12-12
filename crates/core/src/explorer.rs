@@ -2,6 +2,8 @@
 //! directory show, in what order, for a filter, which folder a typed or
 //! pasted absolute path names, and how a folder in a WSL distro reads.
 
+use std::path::{Component, Path, PathBuf};
+
 use crate::backend::Backend;
 
 /// One directory entry as the explorer lists it.
@@ -39,12 +41,7 @@ pub fn visible(entries: &[Entry], filter: &str) -> Vec<Entry> {
 /// in `backend`'s WSL distro (`/mnt/c/a` is `C:\a`), and names nothing on
 /// another backend. `windows` is whether this computer runs Windows.
 pub fn typed_path(typed: &str, backend: &Backend, windows: bool) -> Option<String> {
-    let typed = typed.trim();
-    let typed = ['"', '\'']
-        .iter()
-        .find_map(|q| typed.strip_prefix(*q)?.strip_suffix(*q))
-        .unwrap_or(typed)
-        .trim();
+    let typed = unquoted(typed);
     if !windows {
         return typed.starts_with('/').then(|| typed.to_string());
     }
@@ -67,12 +64,75 @@ pub fn typed_path(typed: &str, backend: &Backend, windows: bool) -> Option<Strin
     Some(if path.len() == 2 { path + r"\" } else { path })
 }
 
+/// The folder `typed` names on a remote machine when it is a path rather
+/// than a filter: `/a`, `~` or `~/a` (the machine's home), or a Windows
+/// server's `C:\a`; with `/` between its parts, as the machine reads it.
+pub fn typed_remote_path(typed: &str) -> Option<String> {
+    let typed = unquoted(typed);
+    let mut chars = typed.chars();
+    let drive = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars
+            .as_str()
+            .strip_prefix(':')
+            .is_some_and(|rest| rest.starts_with(['\\', '/']));
+    (typed.starts_with(['/', '~']) || drive).then(|| typed.replace('\\', "/"))
+}
+
+/// A typed path split for completing it: its folder (up to and with the
+/// last `/` or `\`; `~` alone is the home) and the start of the entry it
+/// names there. `None` when it has no folder part.
+pub fn typed_parent(typed: &str) -> Option<(&str, &str)> {
+    if typed == "~" {
+        return Some(("~", ""));
+    }
+    let at = typed.rfind(['/', '\\'])?;
+    Some((&typed[..=at], &typed[at + 1..]))
+}
+
+/// `typed` trimmed, without the quotes "Copy as path" puts around it.
+fn unquoted(typed: &str) -> &str {
+    let typed = typed.trim();
+    ['"', '\'']
+        .iter()
+        .find_map(|q| typed.strip_prefix(*q)?.strip_suffix(*q))
+        .unwrap_or(typed)
+        .trim()
+}
+
 /// One segment of the path the explorer shows: its label, and the folder
 /// (as this computer reads it) a click on it goes to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Crumb {
     pub label: String,
     pub path: String,
+}
+
+/// `dir`'s segments as this computer reads them, one crumb per folder:
+/// the whole root first — `C:\` on Windows, `/` elsewhere — then each
+/// folder. A drive prefix on its own (`C:`) is drive-relative: it names the
+/// process's current folder on that drive rather than the drive's root, so
+/// it never stands as a crumb of its own and merges with the root that
+/// follows it.
+pub fn local_crumbs(dir: &Path) -> Vec<Crumb> {
+    let mut path = PathBuf::new();
+    let mut crumbs = Vec::new();
+    let mut components = dir.components().peekable();
+    while let Some(component) = components.next() {
+        path.push(component);
+        let mut label = component.as_os_str().to_string_lossy().into_owned();
+        if matches!(component, Component::Prefix(_))
+            && matches!(components.peek(), Some(Component::RootDir))
+        {
+            components.next();
+            path.push(Component::RootDir);
+            label.push(std::path::MAIN_SEPARATOR);
+        }
+        crumbs.push(Crumb {
+            label,
+            path: path.to_string_lossy().into_owned(),
+        });
+    }
+    crumbs
 }
 
 /// `dir`'s segments as `backend`'s WSL distro reads them, when `dir` is in
@@ -102,8 +162,74 @@ pub fn distro_crumbs(dir: &str, backend: &Backend) -> Option<Vec<Crumb>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Crumb, Entry, distro_crumbs, typed_path, visible};
+    use super::{
+        Crumb, Entry, distro_crumbs, local_crumbs, typed_parent, typed_path, typed_remote_path,
+        visible,
+    };
     use crate::backend::Backend;
+
+    #[test]
+    fn a_typed_path_splits_into_its_folder_and_what_completes_there() {
+        assert_eq!(typed_parent("/home/ism"), Some(("/home/", "ism")));
+        assert_eq!(typed_parent("/home/"), Some(("/home/", "")));
+        assert_eq!(typed_parent("/"), Some(("/", "")));
+        assert_eq!(typed_parent("~"), Some(("~", "")));
+        assert_eq!(typed_parent("~/co"), Some(("~/", "co")));
+        assert_eq!(typed_parent(r"C:\Us"), Some((r"C:\", "Us")));
+        assert_eq!(typed_parent("src"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_path_merges_its_drive_root_into_one_crumb() {
+        let crumb = |label: &str, path: &str| Crumb {
+            label: label.into(),
+            path: path.into(),
+        };
+        // `C:` alone is drive-relative: it would go to the process's
+        // current folder on that drive, not the drive's root.
+        assert_eq!(
+            local_crumbs(std::path::Path::new(r"C:\Users\me")),
+            vec![
+                crumb(r"C:\", r"C:\"),
+                crumb("Users", r"C:\Users"),
+                crumb("me", r"C:\Users\me"),
+            ]
+        );
+        assert_eq!(
+            local_crumbs(std::path::Path::new(r"E:\doc\repositorios")),
+            vec![
+                crumb(r"E:\", r"E:\"),
+                crumb("doc", r"E:\doc"),
+                crumb("repositorios", r"E:\doc\repositorios"),
+            ]
+        );
+        // A share's prefix carries its own root too.
+        assert_eq!(
+            local_crumbs(std::path::Path::new(r"\\server\share\docs")),
+            vec![
+                crumb(r"\\server\share\", r"\\server\share\"),
+                crumb("docs", r"\\server\share\docs"),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_local_path_shows_one_crumb_per_folder_from_the_root() {
+        let crumb = |label: &str, path: &str| Crumb {
+            label: label.into(),
+            path: path.into(),
+        };
+        assert_eq!(
+            local_crumbs(std::path::Path::new("/home/me")),
+            vec![
+                crumb("/", "/"),
+                crumb("home", "/home"),
+                crumb("me", "/home/me")
+            ]
+        );
+    }
 
     fn entry(name: &str, is_dir: bool) -> Entry {
         Entry {
@@ -114,6 +240,20 @@ mod tests {
 
     fn names(entries: &[Entry]) -> Vec<&str> {
         entries.iter().map(|e| e.name.as_str()).collect()
+    }
+
+    #[test]
+    fn a_remote_path_is_absolute_or_from_home_and_reads_with_slashes() {
+        assert_eq!(typed_remote_path("/srv/app").as_deref(), Some("/srv/app"));
+        assert_eq!(typed_remote_path(" ~/code ").as_deref(), Some("~/code"));
+        assert_eq!(typed_remote_path("'~'").as_deref(), Some("~"));
+        assert_eq!(
+            typed_remote_path(r"C:\Users\me").as_deref(),
+            Some("C:/Users/me")
+        );
+        // A filter, not a path.
+        assert_eq!(typed_remote_path("src"), None);
+        assert_eq!(typed_remote_path("c:"), None);
     }
 
     #[test]

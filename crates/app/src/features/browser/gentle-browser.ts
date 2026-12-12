@@ -41,7 +41,7 @@ export default function gentleBrowser(pi: ExtensionAPI) {
 		description:
 			"Drive a web page in the Gentle Shell app's browser, where the user watches it. " +
 			"open {url, name?, profile?, hidden?} opens a page (named so later calls find it; profile agent by default, shared for the user's sign-ins). " +
-			"tabs lists every page. snapshot {tab, text?, root?} is an outline with refs (e12) to act on. " +
+			"tabs lists every page. snapshot {tab, textOnly?, root?, nodes?} is an outline with refs (e12) to act on (textOnly: just the page's text). " +
 			"click / hover / focus / check / uncheck {tab, target}; fill {tab, target, text}; type {tab, target?, text}; select {tab, target, text: option}; " +
 			"press {tab, text: keys like Enter or Meta+a}; scroll {tab, target?, dy?}; wait {tab, target, gone?, timeout?}; " +
 			"goto {tab, url}; back / forward / reload / state {tab}; eval {tab, js} (an expression, or statements with return; awaited); " +
@@ -56,7 +56,8 @@ export default function gentleBrowser(pi: ExtensionAPI) {
 			profile: Type.Optional(Type.String({ description: "open: agent, shared, private, repo:<path>, session:<id>, or a profile name" })),
 			hidden: Type.Optional(Type.Boolean({ description: "open: keep it out of sight (still live)" })),
 			target: Type.Optional(Type.String()),
-			text: Type.Optional(Type.String({ description: "fill/type text, select option, press keys" })),
+			text: Type.Optional(Type.String({ description: "fill/type text, select option, press keys (not snapshot: use textOnly)" })),
+			textOnly: Type.Optional(Type.Boolean({ description: "snapshot: the page's text instead of the outline" })),
 			js: Type.Optional(Type.String()),
 			dy: Type.Optional(Type.Number()),
 			gone: Type.Optional(Type.Boolean()),
@@ -69,7 +70,9 @@ export default function gentleBrowser(pi: ExtensionAPI) {
 				? { op: "act", action: p.op, tab: p.tab, target: p.target, text: p.text, dy: p.dy }
 				: p.op === "open"
 					? { op: "open", url: p.url, name: p.name, profile: p.profile, show: !p.hidden }
-					: { ...p, op: p.op };
+					: p.op === "snapshot"
+						? { op: "snapshot", tab: p.tab, root: p.root, nodes: p.nodes, text: p.textOnly === true }
+						: { ...p, op: p.op };
 			delete op.hidden;
 			const answer = await run(op, signal);
 			if (answer.error) throw new Error(JSON.stringify(answer.error));

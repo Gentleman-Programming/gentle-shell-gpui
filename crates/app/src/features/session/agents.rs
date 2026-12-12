@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::App;
 use gpui_kit::assets::IconName;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::text::TextViewState;
 use gpui_kit::component::{Icon, Selectable as _, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -29,10 +30,61 @@ use gentle_core::activity::{
     helper_progress, is_active_status,
 };
 use gentle_core::gentle_state::{Job, JobOutcome, JobTally};
+use gentle_core::header_layout::label_width;
 use gentle_core::transcript::format_tokens;
 
 /// How often the job output on screen is read again while the job runs.
 const JOB_OUTPUT_POLL: Duration = Duration::from_secs(1);
+
+/// The agents table's fixed columns after the name: header key and width (px
+/// at 100 %), sized for their values; rows and header share them.
+const AGENT_COLUMNS: [(&str, f32); 4] = [
+    ("session.agents.column.status", 72.),
+    ("session.agents.column.time", 56.),
+    ("session.agents.column.turns", 40.),
+    ("session.agents.column.tools", 40.),
+];
+
+/// How close to a helper thread's end still counts as at the end, for the
+/// auto-follow: the same read as the transcript's.
+const THREAD_FOLLOW_TOLERANCE: Pixels = px(48.);
+
+/// The auto-follow of one helper thread surface's scroll: its handle (the
+/// area tracks it, so deciding can read and pin the scroll) and the
+/// [`gentle_core::activity::ThreadFollow`] state each render decides with.
+/// The Agents window and the docked panel each keep their own, for the one
+/// thread each of them can show.
+#[derive(Default)]
+pub(crate) struct Follow {
+    pub(crate) scroll: ScrollHandle,
+    state: Cell<gentle_core::activity::ThreadFollow>,
+}
+
+impl Follow {
+    /// One render of the thread's surface: pin the scroll to the thread's
+    /// end while the view sits there, so new output keeps the view at the
+    /// end however long the helper runs; scrolled up, the view holds where
+    /// the user left it, and the end follows again once they return to it.
+    /// The reading is of the last draw: the pin lands at this render's, so
+    /// it reaches the end of the output this render shows.
+    pub(crate) fn follow(&self) {
+        let at_bottom = {
+            let scroll = &self.scroll;
+            -scroll.offset().y + THREAD_FOLLOW_TOLERANCE >= scroll.max_offset().y
+        };
+        let (pin, state) = self.state.get().frame(at_bottom);
+        self.state.set(state);
+        if pin {
+            self.scroll.scroll_to_bottom();
+        }
+    }
+
+    /// Another thread shows, or the surface shows none: follow the next
+    /// thread from its end again, however the last one was left scrolled.
+    pub(crate) fn reset(&self) {
+        self.state.set(Default::default());
+    }
+}
 
 /// The block index the Activity thread's answers take in the session's
 /// Markdown caches (segment plans, open code cards), whose keys are the
@@ -266,6 +318,8 @@ pub struct AgentsPanel {
     pub expanded_tools: std::collections::HashSet<(String, usize)>,
     /// The Markdown of the thread on screen (drawn from `&self`).
     pub(super) thread_markdown: RefCell<ThreadMarkdown>,
+    /// The thread's auto-follow scroll (drawn from `&self`).
+    pub(crate) follow: Follow,
 }
 
 /// The rendered Markdown of the thread the Activity tab shows: one state
@@ -288,6 +342,8 @@ pub(super) struct ThreadMarkdown {
 pub struct AgentsDockState {
     pub open: bool,
     pub activity: Option<String>,
+    /// The thread's auto-follow scroll (drawn from `&self`).
+    pub(crate) follow: Follow,
 }
 
 pub fn status_color(status: &str) -> Hsla {
@@ -605,6 +661,10 @@ impl SessionView {
             self.reset_thread_markdown("");
             self.expanded_code
                 .retain(|&(_, block, _)| block != THREAD_BLOCK);
+            // A new thread shows, or back to a list: follow whatever
+            // appears from its end again, however the last one was read.
+            self.agents_dock.follow.reset();
+            self.agents_panel.follow.reset();
         }
         match wanted {
             Some(id) => self.desktop.output_mut().watch_thread(&id),
@@ -1274,7 +1334,12 @@ impl SessionView {
                 self.render_agents_table(&visible, selected_id.as_deref(), now, cx)
             }
             AgentsTab::Activity => match selected {
-                Some(helper) => self.render_helper_activity(helper, cx),
+                Some(helper) => {
+                    // New output of the helper keeps the window's view at
+                    // the thread's end, however long it runs (issue #622).
+                    self.agents_panel.follow.follow();
+                    self.render_helper_activity(helper, cx)
+                }
                 None => no_subagents(),
             },
             AgentsTab::Jobs if jobs.is_empty() => empty_state(IconName::Activity, no_jobs_text),
@@ -1300,14 +1365,27 @@ impl SessionView {
             .p_3()
             .gap_3()
             .child(tabs)
-            .child(
+            .child(if tab == AgentsTab::Activity {
+                // The thread's auto-follow needs the scroll it can pin: an
+                // area that keeps one, as `ui` spells it (issue #622).
+                div()
+                    .id("agents-left")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.agents_panel.follow.scroll)
+                    .child(left_body)
+                    .vertical_scrollbar(&self.agents_panel.follow.scroll)
+                    .into_any_element()
+            } else {
                 div()
                     .id("agents-left")
                     .flex_1()
                     .min_h_0()
                     .scroll_y()
-                    .child(left_body),
-            );
+                    .child(left_body)
+                    .into_any_element()
+            });
 
         let right = v_flex()
             .id("agents-detail")
@@ -1510,8 +1588,26 @@ impl SessionView {
             div()
                 .w(rems(w / 16.))
                 .flex_shrink_0()
+                .whitespace_nowrap()
                 .text_right()
                 .child(text)
+        };
+        // Headers keep the columns' widths (the rows' numbers fit them in any
+        // language) and never wrap: a longer translation ends in "…" and the
+        // whole label is a hover away.
+        let header = |(key, w): (&'static str, f32)| {
+            let label: SharedString = language::text(cx, key).into();
+            div()
+                .id(key)
+                .w(rems(w / 16.))
+                .flex_shrink_0()
+                .text_right()
+                .truncate()
+                .tooltip({
+                    let label = label.clone();
+                    move |window, cx| ui::tooltip(label.clone()).build(window, cx)
+                })
+                .child(label)
         };
         let agent_head = language::text(cx, "session.agents.column.agent");
         let head = h_flex()
@@ -1522,22 +1618,8 @@ impl SessionView {
             .text_color(ui::faint())
             .child(div().w(rems(10. / 16.)).flex_shrink_0())
             .child(div().flex_1().min_w_0().truncate().child(agent_head))
-            .child(column(
-                72.,
-                language::text(cx, "session.agents.column.status"),
-            ))
-            .child(column(
-                56.,
-                language::text(cx, "session.agents.column.time"),
-            ))
-            .child(column(
-                40.,
-                language::text(cx, "session.agents.column.turns"),
-            ))
-            .child(column(
-                40.,
-                language::text(cx, "session.agents.column.tools"),
-            ));
+            .children(AGENT_COLUMNS.map(header));
+        let widths = AGENT_COLUMNS.map(|(_, w)| w);
         let rows = helpers.iter().enumerate().map(|(ix, helper)| {
             let id = helper.id().to_string();
             let is_selected = selected == Some(helper.id());
@@ -1627,25 +1709,25 @@ impl SessionView {
                         ),
                 )
                 .child(
-                    column(72., helper.status().to_string())
+                    column(widths[0], helper.status().to_string())
                         .truncate()
                         .text_xs()
                         .text_color(color),
                 )
                 .child(
-                    column(56., duration(helper.elapsed_ms(now)))
+                    column(widths[1], duration(helper.elapsed_ms(now)))
                         .text_size(ui::code_rems(12.))
                         .font_family(ui::mono())
                         .text_color(ui::muted()),
                 )
                 .child(
-                    column(40., count(helper.turns()))
+                    column(widths[2], count(helper.turns()))
                         .text_size(ui::code_rems(12.))
                         .font_family(ui::mono())
                         .text_color(ui::muted()),
                 )
                 .child(
-                    column(40., count(helper.tool_calls()))
+                    column(widths[3], count(helper.tool_calls()))
                         .text_size(ui::code_rems(12.))
                         .font_family(ui::mono())
                         .text_color(ui::muted()),
@@ -1671,14 +1753,18 @@ impl SessionView {
                     .child(value),
             )
         };
+        // A card never squeezes its label: it keeps the width its label needs
+        // on one line (English labels fit the narrowest pane, so it changes
+        // nothing there) and moves to the next line of its row instead.
         let stat = |label: String, value: String| {
+            let label = label.to_uppercase();
             ui::card()
                 .flex_1()
-                .min_w_0()
+                .min_w(rems(label_width(&label, 24.) / 16.))
                 .px_3()
                 .py_2()
                 .gap_0p5()
-                .child(ui::section_label(label))
+                .child(ui::section_label(label).truncate())
                 .child(
                     div()
                         .truncate()
@@ -1688,6 +1774,7 @@ impl SessionView {
                         .child(value),
                 )
         };
+        let stats = || h_flex().w_full().flex_wrap().gap_2();
         match helper {
             Helper::Structured(agent, _) => {
                 let color = status_color(&agent.status);
@@ -1711,8 +1798,7 @@ impl SessionView {
                         ),
                     )
                     .child(
-                        h_flex()
-                            .gap_2()
+                        stats()
                             .child(stat(
                                 language::text(cx, "session.agents.detail.model"),
                                 agent.model.clone().unwrap_or_else(|| {
@@ -1726,8 +1812,7 @@ impl SessionView {
                     )
                     .when(helper.live().is_some() || agent.turns.is_some(), |d| {
                         d.child(
-                            h_flex()
-                                .gap_2()
+                            stats()
                                 .child(stat(
                                     language::text(cx, "session.agents.column.time"),
                                     duration(helper.elapsed_ms(now)),
@@ -1801,8 +1886,7 @@ impl SessionView {
                             }),
                     )
                     .child(
-                        h_flex()
-                            .gap_2()
+                        stats()
                             .child(stat(
                                 language::text(cx, "session.agents.column.time"),
                                 duration(s.elapsed_ms(now)),

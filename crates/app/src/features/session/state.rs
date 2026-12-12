@@ -1,11 +1,14 @@
 //! Groups of [`super::SessionView`] fields that always change together.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::future::Future;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use pi_rpc::{PiProcess, UiMethod};
+use pi_rpc::remote::RemoteSession;
+use pi_rpc::{PiProcess, Response, UiAnswer, UiMethod};
 use serde_json::Value;
 
 use super::view;
@@ -18,13 +21,98 @@ const DEFAULT_THINKING_LEVELS: [&str; 5] = ["off", "minimal", "low", "medium", "
 
 pub(super) enum BackendStatus {
     Starting,
-    Ready(Arc<PiProcess>),
+    Ready(Link),
     Failed(String),
     /// The tab's folder doesn't exist (a removed worktree, an unplugged
     /// drive): nothing was started, and a conversation to resume waits in
     /// `pending_session` for the folder to come back.
     FolderMissing,
     Exited(Option<i32>),
+}
+
+/// What a tab talks to once its backend is up: its own process, or a
+/// session of another machine followed through this computer's connection
+/// to it.
+#[derive(Clone)]
+pub(super) enum Link {
+    Local(Arc<PiProcess>),
+    Remote(Arc<RemoteSession>),
+}
+
+/// A [`Link`] that doesn't keep its backend alive: what a request's answer
+/// remembers, so it applies only while the tab still talks to the same one.
+pub(super) enum WeakLink {
+    Local(Weak<PiProcess>),
+    Remote(Weak<RemoteSession>),
+}
+
+/// A response on its way, holding only its channel (see `PiProcess::request`).
+pub(super) type Answer = Pin<Box<dyn Future<Output = anyhow::Result<Response>>>>;
+
+impl Link {
+    /// Send `command` now; the future resolves to its response.
+    pub(super) fn request(&self, command: Value) -> Answer {
+        match self {
+            Link::Local(process) => Box::pin(process.request(command)),
+            Link::Remote(session) => Box::pin(session.request(command)),
+        }
+    }
+
+    /// Answer the dialog `id`.
+    pub(super) fn respond_ui(&self, id: &str, answer: UiAnswer) -> anyhow::Result<()> {
+        match self {
+            Link::Local(process) => process.respond_ui(id, answer),
+            Link::Remote(session) => session.respond_ui(id, answer),
+        }
+    }
+
+    /// The dialog `id` passed its timeout unanswered. A host resolves its
+    /// own questions and tells its devices.
+    pub(super) fn expire_ui(&self, id: &str) {
+        match self {
+            Link::Local(process) => process.expire_ui(id),
+            Link::Remote(_) => {}
+        }
+    }
+
+    /// Ask the backend to stop, without waiting for it; a remote session is
+    /// detached, and keeps running on its host.
+    pub(super) fn shutdown(&self, grace: Duration) {
+        match self {
+            Link::Local(process) => process.shutdown(grace),
+            Link::Remote(session) => session.detach(),
+        }
+    }
+
+    /// The backend's process, when it runs on this computer.
+    pub(super) fn process(&self) -> Option<&Arc<PiProcess>> {
+        match self {
+            Link::Local(process) => Some(process),
+            Link::Remote(_) => None,
+        }
+    }
+
+    pub(super) fn downgrade(&self) -> WeakLink {
+        match self {
+            Link::Local(process) => WeakLink::Local(Arc::downgrade(process)),
+            Link::Remote(session) => WeakLink::Remote(Arc::downgrade(session)),
+        }
+    }
+}
+
+impl WeakLink {
+    /// Whether this is `link`.
+    pub(super) fn is(&self, link: &Link) -> bool {
+        match (self, link) {
+            (WeakLink::Local(weak), Link::Local(process)) => {
+                Weak::as_ptr(weak) == Arc::as_ptr(process)
+            }
+            (WeakLink::Remote(weak), Link::Remote(session)) => {
+                Weak::as_ptr(weak) == Arc::as_ptr(session)
+            }
+            _ => false,
+        }
+    }
 }
 
 /// The `gentle-shell --mode rpc` process and what waits on its start.
@@ -225,6 +313,8 @@ pub(super) struct Usage {
     pub(super) cost: f64,
     /// A compaction (manual or automatic) is running.
     pub(super) compacting: bool,
+    /// Compactions finished since the tab opened.
+    pub(super) compactions: u64,
     /// `get_state.autoCompactionEnabled`.
     pub(super) auto_compaction: Option<bool>,
     /// Context usage crossed the alert threshold.
@@ -275,22 +365,6 @@ pub(super) struct ExtensionUi {
     pub(super) widgets: BTreeMap<String, Vec<String>>,
     /// Rate-limit usage extensions reported, by window (`seven_day`).
     pub(super) rate_limits: BTreeMap<String, view::RateLimit>,
-    /// When each warning toast was last shown, to drop repeats.
-    pub(super) recent_toasts: HashMap<String, Instant>,
-}
-
-impl ExtensionUi {
-    /// False when the same message toasted within the last ten minutes.
-    pub(super) fn first_toast(&mut self, message: &str) -> bool {
-        const WINDOW: Duration = Duration::from_secs(600);
-        self.recent_toasts.retain(|_, at| at.elapsed() < WINDOW);
-        if self.recent_toasts.contains_key(message) {
-            return false;
-        }
-        self.recent_toasts
-            .insert(message.to_string(), Instant::now());
-        true
-    }
 }
 
 /// What the agent is doing besides the conversation: its phase, queued
@@ -4328,6 +4402,9 @@ pub(in crate::features::session) mod desktop {
                             });
                             Applied::default()
                         }
+                        // A newer Gentle Shell's store this app never reads
+                        // (`pi_settings`, `mcp`, `claude_bridge`).
+                        Err(DesktopRpcError::UnknownConfigStore(_)) => Applied::default(),
                         Err(error) => report(Report::Failure(error)),
                     },
                     // The apply may have written any of these stores, and the
@@ -4401,7 +4478,7 @@ mod tests {
     use super::desktop::subscription::{Report as SubscriptionReport, Subscription};
     use super::desktop::supervision::{Agents, Report as SupervisionReport};
     use super::desktop::{self, Desktop, Report, Step};
-    use super::{ExtensionUi, ModelInfo, TodoIsland};
+    use super::{ModelInfo, TodoIsland};
     use crate::features::browser::CanvasNotice;
     use crate::features::profiles::{
         ConfigChange, ConfigFailure, ConfigOutcome, ConfigSupport, ProfileApply,
@@ -4441,14 +4518,6 @@ mod tests {
         assert!(!todo.open);
         assert_eq!((todo.motion_from, todo.motion_to), (0.0, 0.0));
         assert!(todo.tasks.is_empty());
-    }
-
-    #[test]
-    fn repeated_toasts_show_once() {
-        let mut ui = ExtensionUi::default();
-        assert!(ui.first_toast("Usage is high"));
-        assert!(!ui.first_toast("Usage is high"));
-        assert!(ui.first_toast("Something else"));
     }
 
     // Gentle Desktop's channel: the records below are the wire documents the
@@ -7654,6 +7723,28 @@ mod tests {
                 revision: Some("sha256:edited".into()),
             }]
         );
+    }
+
+    #[test]
+    fn config_change_of_a_store_the_app_does_not_read_is_ignored() {
+        // Gentle Shell 5.2 also watches `pi_settings`, `mcp` and
+        // `claude_bridge`; a change there is nothing for this app to re-read.
+        let mut desktop = config_ready();
+        let applied = desktop.config_apply(&desktop_widget(record(json!({
+            "schema": SCHEMA,
+            "kind": "event",
+            "seq": 2,
+            "event": "config_changed",
+            "data": {
+                "store": "pi_settings",
+                "scope": "global+project",
+                "revision": "sha256:edited",
+                "status": "ok",
+                "source": "external",
+            },
+        }))));
+        assert!(applied.sends.is_empty() && applied.report.is_none());
+        assert!(desktop.take_config_changes().is_empty());
     }
 
     #[test]
