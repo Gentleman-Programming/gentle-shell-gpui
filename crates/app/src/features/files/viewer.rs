@@ -2896,10 +2896,11 @@ fn hunk_header(line: &str) -> Option<((usize, usize), (usize, usize))> {
 /// Where `query` appears in a diff of the file at `path` showing `patch`:
 /// the line of each match, ignoring case.
 fn diff_matches(patch: &str, path: &SharedString, query: &str) -> Vec<DiffLinePosition> {
+    let matcher = gentle_core::find::Matcher::new(query);
     patch_lines(patch)
         .into_iter()
         .flat_map(|line| {
-            let found = gentle_core::find::matches(line.text, query).len();
+            let found = matcher.matches(line.text).len();
             std::iter::repeat_n(
                 DiffLinePosition::new(path.clone(), line.side, line.line),
                 found,

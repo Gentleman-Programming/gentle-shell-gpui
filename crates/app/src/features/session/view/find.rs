@@ -59,13 +59,14 @@ pub(in crate::features::session) fn conversation_matches(
     if query.is_empty() {
         return found;
     }
+    let matcher = gentle_core::find::Matcher::new(query);
     for (item, entry) in (from..).zip(items) {
         for (block, text) in searchable(entry) {
-            found.extend(
-                gentle_core::find::matches(text, query)
-                    .into_iter()
-                    .map(|range| Match { item, block, range }),
-            );
+            found.extend(matcher.matches(text).into_iter().map(|range| Match {
+                item,
+                block,
+                range,
+            }));
         }
     }
     found

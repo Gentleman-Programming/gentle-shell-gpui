@@ -6,14 +6,29 @@ use std::ops::Range;
 /// The byte ranges in `text` where `query` appears, ignoring case, in order
 /// and without overlap. An empty query matches nothing.
 pub fn matches(text: &str, query: &str) -> Vec<Range<usize>> {
-    if query.is_empty() {
-        return Vec::new();
+    Matcher::new(query).matches(text)
+}
+
+/// A query compiled once, to find it in many texts (every line of a diff,
+/// every block of a conversation) without compiling it again for each.
+pub struct Matcher(Option<regex::Regex>);
+
+impl Matcher {
+    pub fn new(query: &str) -> Self {
+        Self((!query.is_empty()).then(|| {
+            regex::RegexBuilder::new(&regex::escape(query))
+                .case_insensitive(true)
+                .build()
+                .expect("an escaped query is a valid pattern")
+        }))
     }
-    let pattern = regex::RegexBuilder::new(&regex::escape(query))
-        .case_insensitive(true)
-        .build()
-        .expect("an escaped query is a valid pattern");
-    pattern.find_iter(text).map(|found| found.range()).collect()
+
+    /// As [`matches`], for this matcher's query.
+    pub fn matches(&self, text: &str) -> Vec<Range<usize>> {
+        self.0.as_ref().map_or_else(Vec::new, |pattern| {
+            pattern.find_iter(text).map(|found| found.range()).collect()
+        })
+    }
 }
 
 /// The current match among `count`: none until there are matches; moving
