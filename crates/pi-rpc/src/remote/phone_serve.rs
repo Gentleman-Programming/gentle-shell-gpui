@@ -19,7 +19,21 @@ pub fn probe(verify: impl FnOnce(&str) -> Option<String>) -> Option<String> {
             let app = PathBuf::from("/Applications/Tailscale.app/Contents/MacOS/Tailscale");
             app.is_file().then_some(app)
         })?;
-    probe_with(|args| read_status(Command::new(program).args(args)), verify)
+    // The Windows launcher changes the child's working directory. Resolve an
+    // explicit relative path against our own directory before passing it on.
+    #[cfg(windows)]
+    let program = if program
+        .parent()
+        .is_some_and(|dir| !dir.as_os_str().is_empty())
+    {
+        std::path::absolute(program).ok()?
+    } else {
+        program
+    };
+    probe_with(
+        |args| read_status(crate::command(program).args(args)),
+        verify,
+    )
 }
 
 /// Execute the status query through a caller-supplied runner and verify the response.
