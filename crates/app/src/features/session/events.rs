@@ -181,10 +181,12 @@ impl SessionView {
                 // The tool may have made a place an answer names next.
                 self.paths.forget_missing();
                 let details = &event["result"]["details"];
-                // The session feed's todo section, when it reports one, is
-                // the list's source; the tool result is the older Shells'.
+                // The session feed's todo section, when it reports one with
+                // tasks, is the list's source; the tool result is the older
+                // Shells'. An empty section says nothing, so the tool result
+                // still speaks: only Board draws while the list is empty.
                 if event["toolName"] == "todo"
-                    && self.desktop.sections().todo().is_none()
+                    && self.desktop.sections().todo_with_tasks().is_none()
                     && let Some(tasks) = tools::todo_tasks(details)
                 {
                     self.apply_todo(tasks, cx);

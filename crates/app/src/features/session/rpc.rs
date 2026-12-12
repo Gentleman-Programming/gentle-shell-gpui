@@ -349,7 +349,7 @@ impl SessionView {
             return;
         }
         let sections = self.desktop.sections();
-        let todo = sections.todo();
+        let todo = sections.todo_with_tasks();
         let context = sections.context().map(|context| {
             context.map(|context| (context.percent, context.tokens, context.window))
         });
@@ -1189,7 +1189,7 @@ impl SessionView {
     /// The task list as the conversation's last `todo` call left it, unless
     /// the session feed reports the list itself.
     fn sync_todo_from_history(&mut self) {
-        if self.desktop.sections().todo().is_some() {
+        if self.desktop.sections().todo_with_tasks().is_some() {
             return;
         }
         for item in self.transcript.items.iter().rev() {

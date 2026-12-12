@@ -1142,6 +1142,74 @@ fn the_session_feed_drives_the_todo_list_and_the_command_menu(cx: &mut TestAppCo
     assert_eq!(composer_text(&view, cx), "/custom:command ");
 }
 
+/// The feed's todo section, when it reports no tasks, must not hide the
+/// tasks the agent wrote: while the list is empty only Board draws anything,
+/// which is what the reporter saw on Windows.
+#[gpui::test]
+fn an_empty_feed_section_does_not_hide_the_written_tasks(cx: &mut TestAppContext) {
+    use pi_rpc::Incoming;
+
+    let (view, cx) = tab(cx);
+    view.update(cx, |view, cx| {
+        let probe = view.desktop.ready(true).sends.remove(0);
+        let snapshot = view
+            .desktop
+            .ui(&response(
+                probe.request.request_id(),
+                json!({
+                    "schema": SCHEMA, "command": PROMPT_COMMAND, "widget": WIDGET_KEY,
+                    "methods": ["capabilities", "get_snapshot"], "events": ["session_snapshot"],
+                }),
+            ))
+            .sends
+            .remove(0);
+        // The feed reports a todo section with no tasks.
+        view.desktop.ui(&response(
+            snapshot.request.request_id(),
+            json!({"schema": SCHEMA, "sequence": 1, "state": {"session": {
+                "todo": {
+                    "items": [], "progress": {"done": 0, "total": 0, "open": 0},
+                    "current": null, "truncated": false,
+                },
+                "activity": {"state": "idle", "streaming": false, "phase": null, "phaseLabel": null,
+                             "blockedLabel": null, "agents": 0, "jobs": 0, "label": "Idle"},
+            }}}),
+        ));
+        view.sync_sections(cx);
+        view.pane_width.set(1200.);
+    });
+    cx.run_until_parked();
+    assert!(!drawn(cx, "todo-island"), "an empty list shows no island");
+
+    // The agent writes the list.
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            vec![Incoming::Event(json!({
+                "type": "tool_execution_end", "toolName": "todo",
+                "result": {"details": {"gentleTodo": {"tasks": [
+                    {"title": "Wire the feed", "status": "pending", "note": null},
+                    {"title": "Ship it", "status": "pending", "note": null},
+                ]}}},
+            }))],
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        let titles: Vec<&str> = view.todo.tasks.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            ["Wire the feed", "Ship it"],
+            "the tasks the agent wrote are the list"
+        );
+    });
+    assert!(
+        drawn(cx, "todo-island"),
+        "the island shows the written tasks"
+    );
+}
+
 /// A tab under the window's text-selection layer, as the app's Root draws it.
 struct Selectable(Entity<SessionView>);
 
