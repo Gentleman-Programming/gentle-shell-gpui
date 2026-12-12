@@ -690,6 +690,10 @@ impl SettingsView {
             );
         }
         let web = state.web().cloned();
+        let phone = state
+            .tailnet()
+            .and_then(|tailnet| tailnet.phone.as_ref())
+            .map(|phone| (phone.url.clone(), phone.qr.clone()));
         let on = web.as_ref().map(|web| web.on);
         let status = match &web {
             Some(web) if web.on => Some(match &web.error {
@@ -777,7 +781,69 @@ impl SettingsView {
                                 window.push_notification(Notification::success(copied.clone()), cx);
                             }),
                     ),
-            ),
+            )
+            .children(self.remote_phone_page(phone, cx)),
+        )
+    }
+
+    /// The phone's page as a QR and a link, once the `tailscale serve`
+    /// command above has run: the phone opens it in its browser. Only when
+    /// the tailnet names this machine with a MagicDNS name.
+    fn remote_phone_page(
+        &self,
+        phone: Option<(String, std::rc::Rc<qr::Qr>)>,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let (url, code) = phone?;
+        let copied = language::text(cx, "session.view.copied");
+        Some(
+            h_flex()
+                .pt_3()
+                .gap_4()
+                .flex_wrap()
+                .items_start()
+                .child(qr::view(code, rems(184. / 16.)))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w(rems(200. / 16.))
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(ui::muted())
+                                .child(language::text(cx, "settings.remote.web.open")),
+                        )
+                        .child(
+                            div()
+                                .id("remote-web-url")
+                                .p_2()
+                                .rounded_md()
+                                .bg(ui::well())
+                                .text_size(ui::code_rems(12.))
+                                .font_family(ui::mono())
+                                .text_color(ui::fg())
+                                .child(url.clone()),
+                        )
+                        .child(
+                            h_flex().child(
+                                Button::new("remote-copy-web-url")
+                                    .ghost()
+                                    .small()
+                                    .icon(Icon::new(IconName::Copy))
+                                    .label(language::text(cx, "settings.remote.web.copy_url"))
+                                    .on_click(move |_, window, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            url.clone(),
+                                        ));
+                                        window.push_notification(
+                                            Notification::success(copied.clone()),
+                                            cx,
+                                        );
+                                    }),
+                            ),
+                        ),
+                ),
         )
     }
 

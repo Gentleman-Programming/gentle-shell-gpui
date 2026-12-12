@@ -369,6 +369,15 @@ impl TailnetAddress {
         })
     }
 
+    /// The page `tailscale serve` puts on the owner's tailnet for the phone,
+    /// `https://<machine>.<tailnet>.ts.net/`: only for a MagicDNS name, the
+    /// one Tailscale's certificate covers. Not the listener's port, which
+    /// speaks the desktop protocol, not HTTP.
+    pub fn phone_url(&self) -> Option<String> {
+        let name = self.host.strip_suffix(".ts.net")?;
+        (!name.is_empty() && !self.host.contains(':')).then(|| format!("https://{}/", self.host))
+    }
+
     /// `tailscale://host:port`.
     pub fn to_url(&self) -> String {
         if self.host.contains(':') {
@@ -970,6 +979,31 @@ mod tests {
                 TailnetAddress::parse(text).is_err(),
                 "{text:?} was accepted"
             );
+        }
+    }
+
+    #[test]
+    fn the_phone_url_is_the_https_page_of_a_magicdns_name_and_nothing_else() {
+        let phone = |text: &str| TailnetAddress::parse(text).unwrap().phone_url();
+        // The page `tailscale serve` puts on `https://<machine>.<tailnet>.ts.net/`.
+        assert_eq!(
+            phone("tailscale://box.tail1234.ts.net:47471").as_deref(),
+            Some("https://box.tail1234.ts.net/")
+        );
+        // The listener's port is the desktop protocol's, never the page's.
+        assert_eq!(
+            phone("ts://Box.Tail1234.ts.net:9").as_deref(),
+            Some("https://box.tail1234.ts.net/")
+        );
+        // Tailscale's certificate names the MagicDNS name only.
+        for text in [
+            "tailscale://box",
+            "tailscale://100.64.0.7",
+            "tailscale://[fd7a:115c:a1e0::7]",
+            "tailscale://box.example.com",
+            "tailscale://ts.net",
+        ] {
+            assert_eq!(phone(text), None, "{text:?} got a phone URL");
         }
     }
 

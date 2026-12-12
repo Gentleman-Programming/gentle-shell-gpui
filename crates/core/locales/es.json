@@ -494,6 +494,8 @@
   "settings.remote.web.not_serving": "El acceso desde el teléfono está apagado: {}",
   "settings.remote.web.command": "Ejecuta esto una vez en esta máquina para llegar a ella desde tu teléfono en la tailnet:",
   "settings.remote.web.copy": "Copiar comando",
+  "settings.remote.web.copy_url": "Copiar enlace",
+  "settings.remote.web.open": "Luego escanea esto con la cámara del teléfono, o abre el enlace en su navegador. Usa la misma tailnet y la sesión de Tailscale del dueño de esta máquina:",
   "settings.remote.web.needs_host": "El acceso desde el teléfono lo sirve el host, la máquina que guarda tu lista de máquinas. Haz host a esta máquina en Máquinas para activarlo aquí, o actívalo en el host: en una máquina sin escritorio, gentle-shell-server phone-url te dice allí cómo llegar.",
   "settings.remote.web.needs_host_windows": "El acceso desde el teléfono lo sirve el host, y esta máquina Windows no puede ser el host: su servidor solo funciona mientras alguien tiene la sesión iniciada. Haz host a una máquina Mac o Linux en Máquinas, y tu teléfono llega a los agentes de esta máquina a través de ella.",
   "settings.remote.notify.section": "Notificaciones",

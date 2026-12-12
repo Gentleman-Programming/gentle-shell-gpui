@@ -236,6 +236,15 @@ pub struct Pairing {
 pub struct Tailnet {
     pub address: String,
     pub qr: Rc<Qr>,
+    /// The phone's page (`https://<machine>.<tailnet>.ts.net/`) and its QR,
+    /// when the address is a MagicDNS name. No credential either: the secret
+    /// path is `tailscale serve`'s.
+    pub phone: Option<Phone>,
+}
+
+pub struct Phone {
+    pub url: String,
+    pub qr: Rc<Qr>,
 }
 
 pub struct Remote {
@@ -606,16 +615,22 @@ pub(crate) fn heard_from_this_machine(message: &Value, cx: &mut App) -> bool {
         Some("hosting") => {
             remote.hosting = wire::parse_hosting(message);
             remote.web = wire::WebStatus::parse(message);
-            let address = remote
+            let parsed = remote
                 .hosting
                 .as_ref()
                 .and_then(|hosting| hosting.tailnet.as_ref()?.address.as_deref())
-                .and_then(|address| TailnetAddress::parse(address).ok())
-                .map(|address| address.to_url());
+                .and_then(|address| TailnetAddress::parse(address).ok());
+            let address = parsed.as_ref().map(|address| address.to_url());
             if remote.tailnet.as_ref().map(|shown| &shown.address) != address.as_ref() {
                 remote.tailnet = address.and_then(|address| {
                     let qr = Rc::new(Qr::new(&address)?);
-                    Some(Tailnet { address, qr })
+                    let phone = parsed
+                        .and_then(|parsed| parsed.phone_url())
+                        .and_then(|url| {
+                            let qr = Rc::new(Qr::new(&url)?);
+                            Some(Phone { url, qr })
+                        });
+                    Some(Tailnet { address, qr, phone })
                 });
             }
         }

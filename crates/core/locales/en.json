@@ -494,6 +494,8 @@
   "settings.remote.web.not_serving": "Phone access is off: {}",
   "settings.remote.web.command": "Run this once on this machine to reach it from your phone on the tailnet:",
   "settings.remote.web.copy": "Copy command",
+  "settings.remote.web.copy_url": "Copy link",
+  "settings.remote.web.open": "Then scan this with your phone's camera, or open the link in its browser. Be on the same tailnet and signed in to Tailscale as this machine's owner:",
   "settings.remote.web.needs_host": "Phone access is served by the host, the machine that keeps your machine list. Make this machine the host under Machines to switch it on here, or switch it on on the host: on a machine without a desktop, gentle-shell-server phone-url there says how to reach it.",
   "settings.remote.web.needs_host_windows": "Phone access is served by the host, and this Windows machine can't be the host: its server runs only while someone is signed in. Make a Mac or Linux machine the host under Machines, and your phone reaches this machine's agents through it.",
   "settings.remote.notify.section": "Notifications",
