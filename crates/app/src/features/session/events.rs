@@ -153,6 +153,13 @@ impl SessionView {
             Some("session_info_changed") => {
                 self.session_name = event["name"].as_str().map(str::to_string);
             }
+            Some(crate::features::remote::LISTED_TITLE) => {
+                // The machine's session list renamed the session the tab
+                // follows: it keeps following it under its new title.
+                if let (Some(at), Some(title)) = (&mut self.remote, event["title"].as_str()) {
+                    at.title = title.to_string();
+                }
+            }
             Some("thinking_level_changed") => {
                 self.models.thinking = event["level"].as_str().unwrap_or("off").to_string();
             }

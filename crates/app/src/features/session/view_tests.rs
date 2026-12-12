@@ -74,6 +74,17 @@ fn tab_in(
     })
 }
 
+/// A local tab's title is its session's name, else its folder's name:
+/// remote tabs, whose title follows renames, share `title()` with it.
+#[gpui::test]
+fn a_local_tabs_title_is_its_name_else_its_folder(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join("local-title-tab");
+    let (tab, cx) = tab_in(cx, dir);
+    assert_eq!(tab.read_with(cx, |tab, _| tab.title()), "local-title-tab");
+    tab.update(cx, |tab, cx| tab.renamed_on_disk("Named".into(), cx));
+    assert_eq!(tab.read_with(cx, |tab, _| tab.title()), "Named");
+}
+
 /// The same tab in a window with the app's root, so a warning it raises is
 /// shown (and can be counted): [`warnings`].
 fn rooted_tab(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTestContext) {

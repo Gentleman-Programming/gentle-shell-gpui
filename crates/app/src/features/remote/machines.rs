@@ -2082,6 +2082,23 @@ pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
     match message["type"].as_str() {
         Some("sessions") => {
             machine.list(pi_rpc::remote::relay::parse_sessions(message));
+            // A rename the host makes itself (a title a model wrote for an
+            // unnamed session) is announced through this list, not the
+            // session's own events: each tab following one of its sessions
+            // hears the title it has now.
+            for follower in machine.followers() {
+                let Some(listed) = machine
+                    .sessions
+                    .iter()
+                    .find(|listed| listed.id == follower.session())
+                else {
+                    continue;
+                };
+                follower.deliver(&wire::event(
+                    follower.session(),
+                    json!({"type": super::LISTED_TITLE, "title": listed.title}),
+                ));
+            }
             cx.refresh_windows();
             return;
         }

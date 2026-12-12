@@ -789,10 +789,17 @@ impl SessionView {
     }
 
     /// What the tab is called: "<session> · <machine>" for another
-    /// machine's session, else [`Self::named_title`], else the folder.
+    /// machine's session — its name as the session said it
+    /// (`session_info_changed`, its snapshot), else the title its machine
+    /// listed when the tab opened, which a later list refreshes — else
+    /// [`Self::named_title`], else the folder.
     pub fn title(&self) -> String {
         if let Some(at) = &self.remote {
-            return format!("{} · {}", at.title, at.machine_name);
+            let title = self
+                .session_name
+                .clone()
+                .unwrap_or_else(|| at.title.clone());
+            return format!("{title} · {}", at.machine_name);
         }
         self.named_title()
             .unwrap_or_else(|| ui::split_path(&self.cwd).1)

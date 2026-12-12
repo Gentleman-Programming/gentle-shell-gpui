@@ -86,6 +86,14 @@ pub struct SessionRef {
     pub title: String,
 }
 
+/// The event a machine's session list hands a tab following one of its
+/// sessions: the title the host lists for that session now. A host
+/// renames a session without telling the session itself (a title a model
+/// wrote for an unnamed one) and announces it through the list, so the
+/// open tab hears it here; a name the session announces itself
+/// (`session_info_changed`) still wins over it.
+pub(crate) const LISTED_TITLE: &str = "remote_listed_title";
+
 /// Open `SessionRef` as a tab of the shown workspace.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = remote, no_json)]
