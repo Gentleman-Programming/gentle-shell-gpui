@@ -610,6 +610,44 @@ mod tests {
         })
     }
 
+    /// Activity draws the tabs apart from the saved list. Move up and
+    /// dragging follow what is drawn and switch to Manual, which keeps every
+    /// workspace as it was drawn and stops activity from reordering.
+    #[::gpui::test]
+    fn moving_a_tab_follows_the_drawn_order_and_switches_to_manual(cx: &mut TestAppContext) {
+        use super::super::super::tab_order;
+        use gentle_core::workspaces::TabOrder;
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        ws.update(cx, |ws, cx| {
+            ws.touch_tab(12, cx);
+            ws.touch_tab(22, cx);
+        });
+        draw(cx);
+        assert_eq!(order(&ws, 0, cx), vec![12, 11]);
+        assert_eq!(order(&ws, 1, cx), vec![22, 21]);
+        ws.read_with(cx, |ws, cx| {
+            // Tab 12 (saved second) is drawn first: no Move up for it.
+            assert_eq!(ws.drawn_tab_neighbour(0, 1, -1, cx), None);
+            assert_eq!(ws.drawn_tab_neighbour(0, 1, 1, cx), Some(0));
+            assert_eq!(ws.drawn_tab_neighbour(0, 0, -1, cx), Some(1));
+        });
+        // Tab 11 dropped on tab 12, drawn first.
+        ws.update(cx, |ws, cx| ws.move_tab(11, 1, cx));
+        draw(cx);
+        assert_eq!(order(&ws, 0, cx), vec![11, 12]);
+        assert_eq!(order(&ws, 1, cx), vec![22, 21], "others stay as drawn");
+        assert_eq!(shown(&ws, cx), 11);
+        cx.update(|_, cx| assert_eq!(tab_order::choice(cx), TabOrder::Manual));
+        ws.update(cx, |ws, cx| ws.touch_tab(12, cx));
+        draw(cx);
+        assert_eq!(
+            order(&ws, 0, cx),
+            vec![11, 12],
+            "activity no longer moves it"
+        );
+    }
+
     /// Activity in a tab of another workspace moves only that tab to the
     /// front of its own workspace: the shown workspace and tab, the
     /// keyboard focus and the folds stay. Ordering by opening ignores it.

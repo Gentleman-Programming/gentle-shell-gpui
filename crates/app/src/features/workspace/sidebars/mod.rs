@@ -424,8 +424,10 @@ impl Workspace {
             id,
             can_rename: tab.kind == PaneKind::Agent && tab.pane.is_some() && space == self.current,
             pinned: tab.pinned,
-            can_up: index > 0 && tabs[index - 1].pinned == tab.pinned,
-            can_down: index + 1 < tabs.len() && tabs[index + 1].pinned == tab.pinned,
+            // Neighbours as drawn, which the order may sort apart from the
+            // saved list.
+            can_up: self.drawn_tab_neighbour(space, index, -1, cx).is_some(),
+            can_down: self.drawn_tab_neighbour(space, index, 1, cx).is_some(),
             compact: false,
             on_server: self.tab_runs_on_server(&tabs[index], cx),
         };
