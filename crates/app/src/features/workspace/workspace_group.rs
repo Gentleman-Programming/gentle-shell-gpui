@@ -6,10 +6,14 @@
 //! stamp orders them newest first, otherwise the drawn order holds. A
 //! section header folds its section; the folded sections are saved in the
 //! app's `settings.json` too (`workspaceGroupFolded`). While the pointer is
-//! over the sidebar the sections freeze ([`FrozenView`]), as the drawn
-//! order does.
+//! over the sidebar the sections freeze by identity
+//! ([`gentle_core::workspace_groups::FrozenSections`], over
+//! `gentle_core::workspaces::FrozenOrder`): each section keeps the
+//! workspaces it froze with, by name, as the drawn order does.
 
-use gentle_core::workspace_groups::{self, GroupStatus, GroupedItem, WorkspaceGroupBy};
+use gentle_core::workspace_groups::{
+    self, FrozenSpace, GroupStatus, GroupedItem, WorkspaceGroupBy,
+};
 
 use super::*;
 use crate::shared::themes;
@@ -81,26 +85,36 @@ pub fn toggle_folded(status: workspace_groups::GroupStatus, cx: &mut App) {
 }
 
 impl Workspace {
-    /// The sections the sidebar draws while grouped, fresh (before the
-    /// sidebar's freeze): this computer's workspaces in their drawn
-    /// order, each carrying its index in the saved list (the identity a
-    /// frozen section keeps), with the status the sidebar reads, in the
-    /// workspace order. The failing sessions are looked up once for the
-    /// whole set, not once per workspace.
-    pub(super) fn fresh_group_sections(&self, cx: &App) -> Vec<workspace_groups::GroupedSection> {
+    /// This computer's workspaces as the grouped freeze reads them: each
+    /// with its name — the identity a frozen section keeps — and the
+    /// section its agents put it in now, in the saved list's order. The
+    /// failing sessions are looked up once for the whole set.
+    pub(super) fn group_keys(&self, cx: &App) -> Vec<FrozenSpace> {
         let failed = self.failed_here(cx);
+        self.spaces
+            .iter()
+            .map(|space| FrozenSpace {
+                status: self.space_group_status(space, &failed, cx),
+                name: space.name.clone(),
+            })
+            .collect()
+    }
+
+    /// The sections the setting and the statuses give right now, before
+    /// the sidebar's freeze: this computer's workspaces in their drawn
+    /// order, each carrying its index in the saved list — the position a
+    /// row resolves by at render. `keys` are the same workspaces as the
+    /// freeze reads them, their statuses looked up once for the set.
+    pub(super) fn fresh_group_sections(
+        &self,
+        keys: &[FrozenSpace],
+        cx: &App,
+    ) -> Vec<workspace_groups::GroupedSection> {
         let stamps = self.workspace_stamps();
         let spaces: Vec<(usize, GroupStatus, u64)> = self
             .fresh_workspace_order(cx)
             .into_iter()
-            .map(|index| {
-                let space = &self.spaces[index];
-                (
-                    index,
-                    self.space_group_status(space, &failed, cx),
-                    stamps[index].activity_key(),
-                )
-            })
+            .map(|index| (index, keys[index].status, stamps[index].activity_key()))
             .collect();
         workspace_groups::status_sections(&spaces, &[], super::workspace_order::choice(cx))
     }
@@ -127,13 +141,14 @@ impl Workspace {
             .collect()
     }
 
-    /// The sections to draw: the fresh ones, frozen while the pointer is
-    /// over the sidebar, so a row never jumps out from under a click
-    /// when an agent's state changes elsewhere.
+    /// The sections to draw: the fresh ones, frozen by identity while
+    /// the pointer is over the sidebar — each section keeps the
+    /// workspaces it froze with, by name, so a row never jumps out from
+    /// under a click when an agent's state changes elsewhere.
     pub(super) fn drawn_group_sections(&self, cx: &App) -> Vec<workspace_groups::GroupedSection> {
+        let keys = self.group_keys(cx);
         self.grouped_view
-            .drawn(&self.fresh_group_sections(cx))
-            .to_vec()
+            .drawn(&keys, &self.fresh_group_sections(&keys, cx))
     }
 
     /// What section `space` belongs to: an agent waiting for an answer

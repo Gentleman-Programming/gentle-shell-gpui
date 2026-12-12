@@ -3,13 +3,14 @@
 //! workspace or another machine's session carries, the up to three
 //! sections the sidebar draws while grouped (Needs you, Working, Idle)
 //! and the order inside them, which sections the user folded
-//! (`workspaceGroupFolded`) and the freeze that keeps the rows from
-//! moving while the pointer is over the sidebar.
+//! (`workspaceGroupFolded`) and the identity-keyed freeze
+//! ([`FrozenSections`], over `workspaces::FrozenOrder`) that keeps the
+//! rows from moving while the pointer is over the sidebar.
 
 use serde_json::Value;
 
 use crate::remote_machines::Tone;
-use crate::workspaces::{FrozenRows, WorkspaceOrder};
+use crate::workspaces::{FrozenOrder, WorkspaceOrder};
 
 /// How the sidebar groups its rows. The user's choice in Configuration,
 /// saved in the app's `settings.json` ([`Self::SETTINGS_KEY`]). None
@@ -238,24 +239,175 @@ pub fn status_sections(
     sections
 }
 
-/// The sections the sidebar draws, frozen while the pointer is over it,
-/// as [`crate::workspaces::FrozenView`] freezes the drawn order: an
-/// agent's state changing in the background never moves a row out
-/// from under a click. The fresh sections apply when the pointer leaves,
-/// and at once when a setting changes. A frozen set that no longer
-/// covers the same number of rows (a workspace or session came or went)
-/// never applies.
-impl FrozenRows for Vec<GroupedSection> {
-    fn frozen_rows(&self) -> usize {
-        self.iter().map(|section| section.items.len()).sum()
+/// A workspace's identity in the grouped freeze: its name, beside the
+/// section it froze in. Identity is the name alone ([`PartialEq`]), so
+/// while frozen a workspace keeps the section it froze in, however its
+/// agents' state changes behind the freeze; the status a key carries
+/// is the section its workspace froze in (for `keys`, the one its
+/// agents put it in now, which a workspace that came sorts by).
+#[derive(Debug, Clone)]
+pub struct FrozenSpace {
+    /// The section the workspace froze in — or, on a key the sidebar
+    /// reads now, the one its agents put it in.
+    pub status: GroupStatus,
+    /// The workspace's name: its identity, unique among this computer's
+    /// workspaces by the rule that picks a name nobody else uses.
+    pub name: String,
+}
+
+impl PartialEq for FrozenSpace {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
     }
+}
+
+impl Eq for FrozenSpace {}
+
+/// The grouped sections frozen while the pointer is over the sidebar: a
+/// thin extension of [`FrozenOrder`] — the same identity-keyed freeze,
+/// held through the `hover(false)` gpui reports when a drag starts and
+/// applied when the pointer leaves, when a drag ends outside the list
+/// or when a setting changes — holding each section's workspaces by
+/// name instead of a flat order's rows. While frozen, each section
+/// keeps the workspaces (by name) it froze with: a workspace that's
+/// gone is dropped, a workspace that came appends to the section its
+/// status puts it in, at that section's end — the simplest rule that
+/// never moves a survivor — and everything else keeps its frozen
+/// section and its frozen place in it. `keys` are this computer's
+/// workspaces in their saved order, each with its name and the section
+/// its agents put it in now; `fresh` are the sections the setting and
+/// the statuses give ([`status_sections`]). The sections freeze this
+/// computer's workspaces only: the ones #881 draws hold no other
+/// machine's session.
+#[derive(Clone, Default)]
+pub struct FrozenSections {
+    view: FrozenOrder<FrozenSpace>,
+}
+
+impl FrozenSections {
+    /// The sections to draw now, from the fresh ones the statuses give:
+    /// the frozen ones while the pointer is over the sidebar — each
+    /// keeping the workspaces it froze with — else the fresh ones.
+    pub fn drawn(&self, keys: &[FrozenSpace], fresh: &[GroupedSection]) -> Vec<GroupedSection> {
+        if self.view.frozen_keys().is_empty() {
+            return fresh.to_vec();
+        }
+        let flat = section_rows(fresh);
+        let drawn = self.view.drawn(keys, &flat);
+        let frozen = self.view.frozen_keys();
+        let mut sections: Vec<GroupedSection> = GroupStatus::ALL
+            .iter()
+            .map(|&status| GroupedSection {
+                status,
+                items: Vec::new(),
+            })
+            .collect();
+        for at in drawn {
+            // A frozen workspace keeps the section it froze in; one that
+            // came under the freeze goes by the section its agents put
+            // it in now.
+            let status = frozen
+                .iter()
+                .find(|key| key.name == keys[at].name)
+                .map(|key| key.status)
+                .unwrap_or(keys[at].status);
+            sections
+                .iter_mut()
+                .find(|section| section.status == status)
+                .expect("a section for every status")
+                .items
+                .push(GroupedItem::Space(at));
+        }
+        sections.retain(|section| !section.items.is_empty());
+        sections
+    }
+
+    /// Whether a drag holds the freeze open ([`FrozenOrder::drag_active`]).
+    pub fn drag_active(&self) -> bool {
+        self.view.drag_active()
+    }
+
+    /// The pointer entered or left the list
+    /// ([`FrozenOrder::pointer`]). Whether what is drawn changed.
+    pub fn pointer(
+        &mut self,
+        over: bool,
+        dragging: bool,
+        keys: &[FrozenSpace],
+        fresh: &[GroupedSection],
+    ) -> bool {
+        let before = self.drawn(keys, fresh);
+        self.view
+            .pointer(over, dragging, keys, &section_rows(fresh));
+        before != self.drawn(keys, fresh)
+    }
+
+    /// The drag ended, the pointer going up over the list or outside it
+    /// ([`FrozenOrder::drag_ended`]). Whether what is drawn changed.
+    pub fn drag_ended(
+        &mut self,
+        over: bool,
+        keys: &[FrozenSpace],
+        fresh: &[GroupedSection],
+    ) -> bool {
+        let before = self.drawn(keys, fresh);
+        self.view.drag_ended(over, keys, &section_rows(fresh));
+        before != self.drawn(keys, fresh)
+    }
+
+    /// A setting changed, or the list itself moved
+    /// ([`FrozenOrder::changed`]). Whether what is drawn changed.
+    pub fn changed(&mut self, keys: &[FrozenSpace], fresh: &[GroupedSection]) -> bool {
+        let before = self.drawn(keys, fresh);
+        self.view.changed(keys, &section_rows(fresh));
+        before != self.drawn(keys, fresh)
+    }
+}
+
+/// The positions into `keys` of the workspaces the sections hold, in
+/// their drawn order: a section's items carry each workspace's index in
+/// the saved list, which `keys` follows.
+fn section_rows(sections: &[GroupedSection]) -> Vec<usize> {
+    sections
+        .iter()
+        .flat_map(|section| section.items.iter())
+        .filter_map(|item| match item {
+            GroupedItem::Space(index) => Some(*index),
+            // The other machines' sessions never reach the grouped
+            // sections (#881 draws this computer's workspaces only).
+            GroupedItem::Session { .. } => None,
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workspaces::FrozenView;
     use serde_json::json;
+
+    /// A key: a workspace named `name`, its agents putting it in
+    /// `status` now.
+    fn key(name: &str, status: GroupStatus) -> FrozenSpace {
+        FrozenSpace {
+            status,
+            name: name.into(),
+        }
+    }
+
+    /// The sections `items` describes: (status, the workspaces in it, by
+    /// their position in the saved list).
+    fn sections(items: &[(GroupStatus, &[usize])]) -> Vec<GroupedSection> {
+        items
+            .iter()
+            .map(|&(status, items)| GroupedSection {
+                status,
+                items: items
+                    .iter()
+                    .map(|&index| GroupedItem::Space(index))
+                    .collect(),
+            })
+            .collect()
+    }
 
     #[test]
     fn the_group_by_round_trips_and_unknown_values_are_none() {
@@ -421,64 +573,116 @@ mod tests {
         assert_eq!(folded_from_json(&json!(null)), Vec::<GroupStatus>::new());
     }
 
-    /// The sections freeze while the pointer is over the sidebar, so a
-    /// row never jumps out from under a click.
+    /// The sections freeze by identity while the pointer is over the
+    /// sidebar, so a row never jumps out from under a click: a frozen
+    /// section keeps the workspaces it froze with, and a status change
+    /// moves nothing — a frozen workspace stays in the section it froze
+    /// in. Leaving applies the fresh sections again.
     #[test]
     fn the_drawn_sections_freeze_while_the_pointer_is_over_the_list() {
-        let mut view: FrozenView<Vec<GroupedSection>> = FrozenView::default();
-        let fresh = vec![GroupedSection {
-            status: GroupStatus::Working,
-            items: vec![GroupedItem::Space(0)],
-        }];
-        assert!(!view.pointer(true, &fresh));
-        // A status change doesn't move the rows under the pointer.
-        let changed = vec![GroupedSection {
-            status: GroupStatus::Idle,
-            items: vec![GroupedItem::Space(0)],
-        }];
-        assert_eq!(view.drawn(&changed)[0].status, GroupStatus::Working);
+        let mut view = FrozenSections::default();
+        // Two workspaces, "a" working and "b" idle, in their saved order.
+        let keys = [key("a", GroupStatus::Working), key("b", GroupStatus::Idle)];
+        let fresh = sections(&[(GroupStatus::Working, &[0]), (GroupStatus::Idle, &[1])]);
+        assert!(!view.pointer(true, false, &keys, &fresh));
+        // A status change doesn't move the rows under the pointer: "a"
+        // now needs you, but it froze in Working.
+        let keys = [key("a", GroupStatus::NeedsYou), key("b", GroupStatus::Idle)];
+        let changed = sections(&[(GroupStatus::NeedsYou, &[0]), (GroupStatus::Idle, &[1])]);
+        assert_eq!(view.drawn(&keys, &changed), fresh);
         // Leaving applies the fresh sections again.
-        assert!(view.pointer(false, &changed));
-        assert_eq!(view.drawn(&changed)[0].status, GroupStatus::Idle);
-        assert!(!view.pointer(false, &changed));
+        assert!(view.pointer(false, false, &keys, &changed));
+        assert_eq!(view.drawn(&keys, &changed), changed);
+        assert!(!view.pointer(false, false, &keys, &changed));
     }
 
-    /// A setting change applies at once, even under the pointer, and
-    /// stays frozen there.
+    /// While the composition changes under the freeze — a workspace gone,
+    /// another come, even at the same count, where positions would point
+    /// at different rows — the survivors keep their frozen places: the
+    /// gone one drops and the one that came appends to the section its
+    /// status puts it in, at that section's end.
+    #[test]
+    fn a_frozen_set_follows_names_not_positions() {
+        let mut view = FrozenSections::default();
+        // Saved order "a", "b", "c": "a" needs you, the others idle.
+        let keys = [
+            key("a", GroupStatus::NeedsYou),
+            key("b", GroupStatus::Idle),
+            key("c", GroupStatus::Idle),
+        ];
+        let fresh = sections(&[(GroupStatus::NeedsYou, &[0]), (GroupStatus::Idle, &[2, 1])]);
+        assert!(!view.pointer(true, false, &keys, &fresh));
+        // "b" is deleted and "d" created, idle: the same count. The
+        // survivors keep their rows — "d" appends to the Idle section.
+        let keys = [
+            key("a", GroupStatus::NeedsYou),
+            key("c", GroupStatus::Idle),
+            key("d", GroupStatus::Idle),
+        ];
+        let fresh = sections(&[(GroupStatus::NeedsYou, &[0]), (GroupStatus::Idle, &[1, 2])]);
+        assert_eq!(
+            view.drawn(&keys, &fresh),
+            sections(&[(GroupStatus::NeedsYou, &[0]), (GroupStatus::Idle, &[1, 2]),]),
+            "the survivors keep their rows; the one that came appends"
+        );
+        // A workspace that came working opens that section, in its place
+        // among the sections, without moving a survivor.
+        let keys = [
+            key("a", GroupStatus::NeedsYou),
+            key("c", GroupStatus::Idle),
+            key("e", GroupStatus::Working),
+        ];
+        let fresh = sections(&[
+            (GroupStatus::NeedsYou, &[0]),
+            (GroupStatus::Working, &[2]),
+            (GroupStatus::Idle, &[1]),
+        ]);
+        assert_eq!(
+            view.drawn(&keys, &fresh),
+            fresh,
+            "the one that came lands in its own section, in its place"
+        );
+        // "c" starts working behind the freeze: the frozen sections keep
+        // it where it froze, in Idle. Leaving applies the fresh
+        // sections, which now hold it in Working.
+        let keys = [
+            key("a", GroupStatus::NeedsYou),
+            key("c", GroupStatus::Working),
+            key("e", GroupStatus::Idle),
+        ];
+        let fresh = sections(&[
+            (GroupStatus::NeedsYou, &[0]),
+            (GroupStatus::Working, &[1]),
+            (GroupStatus::Idle, &[2]),
+        ]);
+        assert_eq!(
+            view.drawn(&keys, &fresh),
+            sections(&[(GroupStatus::NeedsYou, &[0]), (GroupStatus::Idle, &[1, 2]),]),
+            "a survivor keeps the section it froze in"
+        );
+        assert!(view.pointer(false, false, &keys, &fresh));
+        assert_eq!(view.drawn(&keys, &fresh), fresh);
+    }
+
+    /// A change of the order setting applies at once, even under the
+    /// pointer — the rows reorder inside their sections — and stays
+    /// frozen there.
     #[test]
     fn a_setting_change_applies_at_once_under_the_pointer() {
-        let mut view: FrozenView<Vec<GroupedSection>> = FrozenView::default();
-        let fresh = vec![GroupedSection {
-            status: GroupStatus::Idle,
-            items: vec![GroupedItem::Space(0)],
-        }];
-        view.pointer(true, &fresh);
-        let next = vec![GroupedSection {
-            status: GroupStatus::Working,
-            items: vec![GroupedItem::Space(0)],
-        }];
-        assert!(view.changed(&next));
-        assert_eq!(view.drawn(&next)[0].status, GroupStatus::Working);
+        let mut view = FrozenSections::default();
+        // Two idle workspaces; the saved order draws A then B.
+        let keys = [key("a", GroupStatus::Idle), key("b", GroupStatus::Idle)];
+        let fresh = sections(&[(GroupStatus::Idle, &[0, 1])]);
+        view.pointer(true, false, &keys, &fresh);
+        // The order setting changes, so the fresh sections draw B first:
+        // the new order applies at once, under the pointer, and stays
+        // frozen there.
+        let next = sections(&[(GroupStatus::Idle, &[1, 0])]);
+        assert!(view.changed(&keys, &next));
+        assert_eq!(view.drawn(&keys, &next), next);
         // Without the pointer a change draws the fresh sections anyway.
-        let mut loose: FrozenView<Vec<GroupedSection>> = FrozenView::default();
-        assert!(!loose.changed(&next));
-        assert_eq!(loose.drawn(&fresh)[0].status, GroupStatus::Idle);
-    }
-
-    /// A frozen set that no longer covers the same number of rows (a
-    /// workspace or session came or went) never applies.
-    #[test]
-    fn frozen_sections_that_no_longer_cover_the_same_rows_never_draw() {
-        let mut view: FrozenView<Vec<GroupedSection>> = FrozenView::default();
-        let fresh = vec![GroupedSection {
-            status: GroupStatus::Idle,
-            items: vec![GroupedItem::Space(0)],
-        }];
-        view.pointer(true, &fresh);
-        let grown = vec![GroupedSection {
-            status: GroupStatus::Idle,
-            items: vec![GroupedItem::Space(0), GroupedItem::Space(1)],
-        }];
-        assert_eq!(view.drawn(&grown)[0].items.len(), 2);
+        let mut loose = FrozenSections::default();
+        assert!(!loose.changed(&keys, &next));
+        assert_eq!(loose.drawn(&keys, &fresh), fresh);
     }
 }

@@ -4,7 +4,9 @@
 //! section and the folded state is saved. Rows keep their own
 //! components: a workspace its row with its tabs, only placed in its
 //! section. Sections with no row stay hidden, and while the pointer is
-//! over the sidebar nothing moves ([`FrozenView`]).
+//! over the sidebar nothing moves: the sections freeze by identity
+//! (each keeping the workspaces it froze with, by name), as the drawn
+//! order does ([`gentle_core::workspace_groups::FrozenSections`]).
 
 use super::machines::Detached;
 use super::*;
@@ -290,6 +292,120 @@ mod tests {
                 vec!["old".to_string(), "new".to_string()],
             ],
             "leaving applies the fresh order"
+        );
+    }
+
+    /// While the pointer is over the sidebar, a workspace going and
+    /// another coming behind the freeze — even at the same count, where
+    /// frozen positions would point at different rows — never moves a
+    /// survivor's row: each frozen section keeps the workspaces (by
+    /// name) it froze with, the gone one drops and the one that came
+    /// appends to the section its status puts it in, at that section's
+    /// end. Leaving applies the fresh sections.
+    #[gpui_kit::test]
+    fn a_frozen_section_keeps_its_rows_when_one_workspace_goes_and_another_comes(
+        cx: &mut TestAppContext,
+    ) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-status-groups-swap-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let root = scratch.0.clone();
+        // Last activity draws them needs (30), new (20), old (10): the
+        // saved order is not the drawn one.
+        let spaces = vec![
+            Space::new("needs".into(), root.clone()),
+            Space::new("old".into(), root.clone()),
+            Space::new("new".into(), root.clone()),
+        ];
+        type Captured = gpui::Entity<Workspace>;
+        let captured: Rc<RefCell<Option<Captured>>> = Rc::default();
+        let out = captured.clone();
+        with_workspace(cx, spaces, 0, move |_, _, cx| {
+            *out.borrow_mut() = Some(cx.entity());
+        });
+        let workspace = captured.borrow_mut().take().unwrap();
+        // A waiting pane in "needs"; the other two are idle.
+        cx.update(|cx| {
+            let window = cx.windows()[0];
+            window
+                .update(cx, |_, window, cx| {
+                    workspace.update(cx, |ws, cx| {
+                        ws.open_tab(PaneKind::Terminal, root.clone(), None, None, window, cx);
+                        let panes: Vec<_> =
+                            ws.spaces[0].tabs.iter().flat_map(Tab::leaves).collect();
+                        let pane = ws.panes.get_mut(&panes[0]).unwrap();
+                        pane.needs_you = true;
+                        ws.spaces[0].last_active = 30;
+                        ws.spaces[1].last_active = 10;
+                        ws.spaces[2].last_active = 20;
+                    });
+                })
+                .unwrap();
+        });
+        cx.update(|cx| cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status)));
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        // The pointer over the sidebar freezes what is drawn: Needs you
+        // holds "needs", Idle "new" then "old".
+        cx.update(|cx| {
+            let window = cx.windows()[0];
+            window
+                .update(cx, |_, _, cx| {
+                    workspace.update(cx, |ws, cx| ws.workspace_order_hover(true, cx))
+                })
+                .unwrap();
+        });
+        assert_eq!(
+            drawn_names(&workspace, cx),
+            vec![
+                vec!["needs".to_string()],
+                vec!["new".to_string(), "old".to_string()],
+            ]
+        );
+        // Behind the freeze "old" is deleted and "fresh" created: the
+        // same count, so frozen positions would point at different rows.
+        // The survivors keep their rows — "old" drops, "fresh" (idle,
+        // last active just now) appends to the end of the Idle section.
+        cx.update(|cx| {
+            let window = cx.windows()[0];
+            window
+                .update(cx, |_, window, cx| {
+                    workspace.update(cx, |ws, cx| {
+                        ws.delete_workspace(1, window, cx);
+                        ws.push_space(Some("fresh".into()), root.clone());
+                        ws.spaces[2].last_active = 50;
+                    });
+                })
+                .unwrap();
+        });
+        assert_eq!(
+            drawn_names(&workspace, cx),
+            vec![
+                vec!["needs".to_string()],
+                vec!["new".to_string(), "fresh".to_string()],
+            ],
+            "the survivors keep their rows; the one that came appends to \
+             the section its status puts it in"
+        );
+        // Leaving applies the fresh sections: "fresh", last active most
+        // recently, now leads Idle.
+        cx.update(|cx| {
+            let window = cx.windows()[0];
+            window
+                .update(cx, |_, _, cx| {
+                    workspace.update(cx, |ws, cx| ws.workspace_order_hover(false, cx))
+                })
+                .unwrap();
+        });
+        assert_eq!(
+            drawn_names(&workspace, cx),
+            vec![
+                vec!["needs".to_string()],
+                vec!["fresh".to_string(), "new".to_string()],
+            ],
+            "leaving applies the fresh sections"
         );
     }
 

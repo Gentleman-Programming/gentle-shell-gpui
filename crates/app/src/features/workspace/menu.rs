@@ -340,8 +340,9 @@ impl Workspace {
     /// Primary workspace menu stays available in either placement. It lists
     /// the workspaces used most recently (the shown one always), in the
     /// order they are drawn; Search workspaces… reaches the rest. Then the machines
-    /// this computer reaches, each with its sessions and, when connected, a
-    /// new one: what the sidebar's Machines holds, for horizontal tabs. One
+    /// this computer reaches, each with its sessions in the order they are
+    /// drawn, and, when connected, a new one: what the sidebar's Machines
+    /// holds, for horizontal tabs. One
     /// item is checked: the selection the shortcuts act on.
     pub(super) fn open_workspace_selector(
         &mut self,
@@ -391,10 +392,13 @@ impl Workspace {
                     // This machine's sessions are the workspaces' tabs.
                     .filter(|m| gentle_core::remote_machines::in_machines(&m.saved))
                     .map(|m| {
-                        let sessions: Vec<_> = m
-                            .sessions
-                            .iter()
-                            .map(|info| {
+                        // The chip lists a machine's sessions in the order
+                        // the sidebar draws them ([`workspace_order`]).
+                        let sessions: Vec<_> = self
+                            .machine_session_order(m, cx)
+                            .into_iter()
+                            .map(|at| {
+                                let info = &m.sessions[at];
                                 let at = crate::features::remote::SessionRef {
                                     machine: m.saved.fingerprint.clone(),
                                     machine_name: m.saved.name.clone(),
