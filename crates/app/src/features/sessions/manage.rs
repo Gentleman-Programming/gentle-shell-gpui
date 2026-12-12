@@ -161,7 +161,7 @@ pub(super) fn trash_session(
     if let Some(blocker) = delete_blocker(session, open, agent, local_pids) {
         return Err(DeleteError::Blocked(blocker));
     }
-    crate::platform::trash::move_to_trash(&session.path).map_err(DeleteError::Trash)
+    pi_rpc::remote::relay::changes::move_to_trash(&session.path).map_err(DeleteError::Trash)
 }
 
 /// The listed session's file: its own for a file row, found by id for one

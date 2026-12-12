@@ -1,0 +1,138 @@
+//! Creating, renaming, moving, copying and trashing files and folders, as
+//! the app's Files tree does: the app's own tree changes this computer with
+//! these, and a server changes its machine with them for a remote tab's
+//! tree, so both follow the same rules. None replaces an existing entry.
+//! Blocking I/O: call off the UI thread.
+
+use std::fs;
+use std::io;
+use std::path::Path;
+
+/// A new empty file or folder, with the folders on the way; never replaces
+/// an existing entry.
+pub fn create(path: &Path, is_dir: bool) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if is_dir {
+        fs::create_dir(path)
+    } else {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map(drop)
+    }
+}
+
+/// Rename in place, refusing to replace another entry
+/// ([`io::ErrorKind::AlreadyExists`]). A case-only rename on a
+/// case-insensitive disk is allowed: both names are the same entry.
+pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    if to != from && fs::symlink_metadata(to).is_ok() && !same_entry(from, to) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "an entry with that name already exists",
+        ));
+    }
+    fs::rename(from, to)
+}
+
+/// Move `from` to `to` (which must not exist), copying across disks.
+pub fn move_entry(from: &Path, to: &Path) -> io::Result<()> {
+    match fs::rename(from, to) {
+        Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
+            copy_all(from, to)?;
+            remove_all(from)
+        }
+        other => other,
+    }
+}
+
+/// Copy a file, or a folder with everything in it, to `to`. Symlinks are
+/// copied as links on Unix.
+pub fn copy_all(from: &Path, to: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(from)?;
+    #[cfg(unix)]
+    if meta.file_type().is_symlink() {
+        return std::os::unix::fs::symlink(fs::read_link(from)?, to);
+    }
+    if meta.is_dir() {
+        fs::create_dir(to)?;
+        for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            copy_all(&entry.path(), &to.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else {
+        fs::copy(from, to).map(drop)
+    }
+}
+
+/// Into the platform trash (the macOS Trash, the freedesktop trash, the
+/// Recycle Bin), so it can be restored.
+pub fn move_to_trash(path: &Path) -> Result<(), String> {
+    #[allow(unused_mut)]
+    let mut context = ::trash::TrashContext::new();
+    // NSFileManager needs no Finder automation permission (and plays no sound).
+    #[cfg(target_os = "macos")]
+    ::trash::macos::TrashContextExtMacos::set_delete_method(
+        &mut context,
+        ::trash::macos::DeleteMethod::NsFileManager,
+    );
+    context.delete(path).map_err(|e| e.to_string())
+}
+
+fn remove_all(path: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(path)?.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
+#[cfg(unix)]
+fn same_entry(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    match (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn same_entry(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copies_folders_and_refuses_to_rename_over_entries() {
+        let dir = std::env::temp_dir().join(format!("gentle-changes-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src/inner")).unwrap();
+        fs::write(dir.join("src/inner/a.rs"), "a").unwrap();
+        fs::write(dir.join("b.rs"), "b").unwrap();
+
+        copy_all(&dir.join("src"), &dir.join("src copy")).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("src copy/inner/a.rs")).unwrap(),
+            "a"
+        );
+
+        let refused = rename(&dir.join("b.rs"), &dir.join("src")).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(dir.join("b.rs")).unwrap(), "b");
+        rename(&dir.join("b.rs"), &dir.join("c.rs")).unwrap();
+        assert!(dir.join("c.rs").is_file());
+
+        create(&dir.join("new/deep.rs"), false).unwrap();
+        assert!(create(&dir.join("new/deep.rs"), false).is_err());
+        move_entry(&dir.join("new"), &dir.join("src/new")).unwrap();
+        assert!(dir.join("src/new/deep.rs").is_file());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

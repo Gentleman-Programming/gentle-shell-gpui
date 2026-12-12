@@ -17,6 +17,9 @@ dunce = "1"
 # The project listing a remote tab's Files reads (`remote/relay/listing.rs`),
 # with the app's `.gitignore` rules. Already in `Cargo.lock` through the app.
 ignore = "0.4"
+# Moving a file to the trash (`remote/relay/changes.rs`), for the app's Files
+# and a server's remote Files alike. Already in `Cargo.lock` through the app.
+trash = "5"
 ring = "0.17"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 serde.workspace = true

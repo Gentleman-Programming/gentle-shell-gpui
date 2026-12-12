@@ -22,12 +22,13 @@ use gpui_kit::*;
 
 use super::changes::{ChangesEvent, ChangesView};
 use super::listing::{Entry, list_dir};
-use super::ops::{self, ClipMode};
+use super::ops::{self, ClipMode, Disk};
 use super::refs::{RefsEvent, RefsView};
 use super::{FileDrag, file_icon, status_color};
 use crate::features::git::{self, Folder, GitSnapshot};
-use crate::platform::{ides, trash};
+use crate::platform::ides;
 use crate::shared::{language, themes, ui};
+use pi_rpc::remote::relay::changes;
 
 const ROW_HEIGHT: f32 = 26.;
 const INDENT: f32 = 14.;
@@ -1041,9 +1042,15 @@ impl FileTreeView {
     /// The folder `path` is in: of another machine's, as a path there reads
     /// (a `\` is part of a name there).
     fn parent(&self, path: &Path) -> Option<PathBuf> {
-        match &self.there {
-            Some(_) => gentle_core::remote_path::parent(&path.to_string_lossy()).map(PathBuf::from),
-            None => path.parent().map(Path::to_path_buf),
+        self.disk().parent(path)
+    }
+
+    /// Which computer the listed paths are on.
+    fn disk(&self) -> Disk {
+        if self.there.is_some() {
+            Disk::There
+        } else {
+            Disk::Here
         }
     }
 
@@ -1332,11 +1339,12 @@ impl FileTreeView {
         };
         let parent = parent_of(&path);
         let could_not_duplicate = language::text(cx, "files.tree.could_not_duplicate");
+        let disk = self.disk();
         self.run(
             vec![parent],
             move || {
-                let dest = ops::copy_name(&path, is_dir, |p| p.symlink_metadata().is_ok());
-                ops::copy_all(&path, &dest)
+                let dest = ops::copy_name(disk, &path, is_dir, |p| p.symlink_metadata().is_ok());
+                changes::copy_all(&path, &dest)
                     .map(|_| dest)
                     .map_err(|e| format!("{could_not_duplicate} “{}”: {e}", file_name(&path)))
             },
@@ -1377,7 +1385,8 @@ impl FileTreeView {
             return;
         };
         let (target, target_is_dir) = self.target();
-        let dir = ops::paste_dir(&target, target_is_dir, &source);
+        let disk = self.disk();
+        let dir = ops::paste_dir(disk, &target, target_is_dir, &source);
         let mut dirs = vec![dir.clone()];
         if mode == ClipMode::Cut {
             dirs.push(parent_of(&source));
@@ -1393,14 +1402,21 @@ impl FileTreeView {
                 if !exists(&source) {
                     return Err(format!("“{}” {no_longer_exists}", file_name(&source)));
                 }
-                let Some(dest) =
-                    ops::paste_destination(&source, source.is_dir(), &into, mode, &words, exists)?
+                let Some(dest) = ops::paste_destination(
+                    disk,
+                    &source,
+                    source.is_dir(),
+                    &into,
+                    mode,
+                    &words,
+                    exists,
+                )?
                 else {
                     return Ok(None);
                 };
                 match mode {
-                    ClipMode::Copy => ops::copy_all(&source, &dest),
-                    ClipMode::Cut => ops::move_entry(&source, &dest),
+                    ClipMode::Copy => changes::copy_all(&source, &dest),
+                    ClipMode::Cut => changes::move_entry(&source, &dest),
                 }
                 .map_err(|e| format!("{could_not_paste} “{}”: {e}", file_name(&source)))?;
                 Ok(Some((source, dest)))
@@ -1450,7 +1466,7 @@ impl FileTreeView {
         self.run(
             vec![parent],
             move || {
-                trash::move_to_trash(&path)
+                changes::move_to_trash(&path)
                     .map(|_| path.clone())
                     .map_err(|e| format!("{could_not_move} “{}” {to_trash}: {e}", file_name(&path)))
             },
@@ -1635,7 +1651,7 @@ impl FileTreeView {
         match editing.target {
             EditTarget::Rename(from) => {
                 let words = ops::Words::read(cx);
-                let name = match ops::check_name(&typed, &words) {
+                let name = match ops::check_name(self.disk(), &typed, &words) {
                     Ok(name) => name,
                     Err(message) => {
                         window.push_notification(Notification::warning(message), cx);
@@ -1647,12 +1663,20 @@ impl FileTreeView {
                 }
                 let to = from.with_file_name(name);
                 let could_not_rename = language::text(cx, "files.tree.could_not_rename");
+                let already_exists = language::text(cx, "files.ops.already_exists");
                 self.run(
                     vec![parent_of(&from)],
                     move || {
-                        ops::rename(&from, &to, &words)
+                        changes::rename(&from, &to)
                             .map(|_| (from.clone(), to))
-                            .map_err(|e| format!("{could_not_rename} “{}”: {e}", file_name(&from)))
+                            .map_err(|e| {
+                                let why = if e.kind() == std::io::ErrorKind::AlreadyExists {
+                                    already_exists
+                                } else {
+                                    e.to_string()
+                                };
+                                format!("{could_not_rename} “{}”: {why}", file_name(&from))
+                            })
                     },
                     |this, (from, to), _, cx| {
                         this.moved(&from, &to);
@@ -1676,7 +1700,7 @@ impl FileTreeView {
                     return;
                 }
                 let words = ops::Words::read(cx);
-                let path = match ops::new_entry_path(&dir, &typed, &words) {
+                let path = match ops::new_entry_path(self.disk(), &dir, &typed, &words) {
                     Ok(path) => path,
                     Err(message) => {
                         window.push_notification(Notification::warning(message), cx);
@@ -1688,7 +1712,7 @@ impl FileTreeView {
                 self.run(
                     vec![dir.clone()],
                     move || {
-                        ops::create(&created, is_dir)
+                        changes::create(&created, is_dir)
                             .map(|_| created.clone())
                             .map_err(|e| {
                                 format!("{could_not_create} “{}”: {e}", file_name(&created))

@@ -261,6 +261,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 
+pub mod changes;
 pub mod listing;
 
 /// The longest session or request id a device may send.
