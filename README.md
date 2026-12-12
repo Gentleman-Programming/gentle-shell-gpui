@@ -19,6 +19,8 @@
 
 <p align="center">
   <strong>
+    <a href="https://gentlemanprogramming.com/gentle-shell-desktop/">Website</a>
+    &nbsp;·&nbsp;
     <a href="https://github.com/Gentleman-Programming/gentle-shell-gpui/releases/latest">Download</a>
     &nbsp;·&nbsp;
     <a href="#get-started">Quickstart</a>
@@ -419,7 +421,7 @@ Everyone who has committed to this repository is credited in [CREDITS.md](CREDIT
 `gentle-shell-gpui` is part of [Gentleman Programming](https://github.com/Gentleman-Programming), the ecosystem built by [Alan Buscaglia](https://github.com/Gentleman-Programming) around one practical belief: capable agents are more useful when the human's intent, review load and delivery judgment stay visible all the way through the work.
 
 <p align="center">
-  <a href="https://gentlemanprogramming.com/"><img src="https://img.shields.io/badge/Website-Gentleman%20Programming-F095C8?style=for-the-badge&labelColor=1A1218" alt="Gentleman Programming website"></a>
+  <a href="https://gentlemanprogramming.com/gentle-shell-desktop/"><img src="https://img.shields.io/badge/Website-Gentleman%20Programming-F095C8?style=for-the-badge&labelColor=1A1218" alt="Gentleman Programming website"></a>
   <a href="https://www.youtube.com/c/GentlemanProgramming"><img src="https://img.shields.io/badge/YouTube-Gentleman%20Programming-D7A0B8?style=for-the-badge&labelColor=1A1218" alt="Gentleman Programming YouTube"></a>
   <a href="https://github.com/Gentleman-Programming"><img src="https://img.shields.io/badge/GitHub-Gentleman--Programming-F095C8?style=for-the-badge&labelColor=1A1218" alt="Gentleman Programming GitHub"></a>
 </p>
