@@ -135,7 +135,7 @@ fn config_folder(env: Env<'_>) -> PathBuf {
         return PathBuf::from(folder);
     }
     if let Some(folder) = named(env.shell_config_home)
-        && Path::new(folder).is_absolute()
+        && Path::new(folder).has_root()
     {
         return PathBuf::from(folder);
     }
@@ -257,6 +257,19 @@ mod tests {
             ..env()
         });
         assert_eq!(relative.config, at(HOME, ".pi/gentle-ai"));
+        #[cfg(windows)]
+        {
+            let drive_absolute = resolve(Env {
+                shell_config_home: Some(r"C:\config\shell"),
+                ..env()
+            });
+            assert_eq!(drive_absolute.config, Path::new(r"C:\config\shell"));
+            let drive_relative = resolve(Env {
+                shell_config_home: Some(r"C:config\shell"),
+                ..env()
+            });
+            assert_eq!(drive_relative.config, at(HOME, ".pi/gentle-ai"));
+        }
     }
 
     const SHELL_HOME: &str = "/home/me/.gentle-shell/agent";
