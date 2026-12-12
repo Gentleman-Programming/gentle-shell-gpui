@@ -686,7 +686,7 @@ impl SessionView {
             // it is the one that shrinks in a narrow pane, where the chip
             // drops its "+N more providers".
             .when_some(
-                self.render_plan_limits_chip(legacy_chips_shown, narrow, cx),
+                self.render_plan_limits_chip(legacy_chips_shown, narrow, collapse, cx),
                 |this, chip| this.child(div().flex_shrink_0().child(chip)),
             );
 

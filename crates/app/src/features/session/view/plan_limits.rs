@@ -275,7 +275,8 @@ impl SessionView {
     /// the card lists them all. Whenever the session has a model it is there:
     /// without usage it shows a muted "–" whose card says why (loading, the
     /// error of the last request, or no windows reported), except while the
-    /// legacy limit chips are shown. While it has nothing to show it asks for
+    /// legacy limit chips are shown or the pane is `tiny` (the empty chip
+    /// yields its room to the model picker). While it has nothing to show it asks for
     /// the subscription usage itself — outside the render pass, at most once
     /// per [`PLAN_SEED_EVERY`] (seeding is idempotent, like the Usage
     /// screen's).
@@ -283,6 +284,7 @@ impl SessionView {
         &self,
         legacy_chips_shown: bool,
         compact: bool,
+        tiny: bool,
         cx: &mut Context<Self>,
     ) -> Option<Popover> {
         let snapshot = self.subscription_snapshot(cx);
@@ -331,7 +333,8 @@ impl SessionView {
             }
         };
         let Some(chip) = chip else {
-            if plan_chip_shape(false, has_model, legacy_chips_shown) == PlanChipShape::Hidden {
+            if plan_chip_shape(false, has_model, legacy_chips_shown, tiny) == PlanChipShape::Hidden
+            {
                 return None;
             }
             // The empty state: the gauge and a muted "–" the size of the

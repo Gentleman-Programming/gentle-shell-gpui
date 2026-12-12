@@ -596,8 +596,9 @@ pub fn account_id_from_token(token: &str) -> Option<String> {
 /// How the composer's plan-limits chip is drawn for a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlanChipShape {
-    /// Not drawn: no model yet, or the legacy limit chips already show the
-    /// only numbers there are.
+    /// Not drawn: no model yet, the legacy limit chips already show the
+    /// only numbers there are, or it has nothing to say and the pane has no
+    /// room to spare.
     Hidden,
     /// Drawn with a "–" and a card that says why it has nothing.
     Empty,
@@ -607,11 +608,18 @@ pub enum PlanChipShape {
 
 /// What the plan-limits chip draws: the usage it has wins; without any it is
 /// there (so its card can be opened and say why) whenever the session has a
-/// model, unless the legacy limit chips are shown.
-pub fn plan_chip_shape(has_data: bool, has_model: bool, legacy_chips_shown: bool) -> PlanChipShape {
+/// model, unless the legacy limit chips are shown or the pane is `tiny` (the
+/// composer's own collapse width): an empty chip is decoration there and
+/// yields its room to the model picker.
+pub fn plan_chip_shape(
+    has_data: bool,
+    has_model: bool,
+    legacy_chips_shown: bool,
+    tiny: bool,
+) -> PlanChipShape {
     if has_data {
         PlanChipShape::Data
-    } else if has_model && !legacy_chips_shown {
+    } else if has_model && !legacy_chips_shown && !tiny {
         PlanChipShape::Empty
     } else {
         PlanChipShape::Hidden
@@ -1089,13 +1097,38 @@ mod tests {
     #[test]
     fn the_plan_chip_is_drawn_whenever_the_session_has_a_model() {
         // Data wins, whatever else.
-        assert_eq!(plan_chip_shape(true, true, false), PlanChipShape::Data);
-        assert_eq!(plan_chip_shape(true, false, true), PlanChipShape::Data);
+        assert_eq!(
+            plan_chip_shape(true, true, false, false),
+            PlanChipShape::Data
+        );
+        assert_eq!(
+            plan_chip_shape(true, false, true, false),
+            PlanChipShape::Data
+        );
+        // Data stays even in a tiny pane.
+        assert_eq!(
+            plan_chip_shape(true, true, false, true),
+            PlanChipShape::Data
+        );
         // No data: there with a model, so its card can say why.
-        assert_eq!(plan_chip_shape(false, true, false), PlanChipShape::Empty);
+        assert_eq!(
+            plan_chip_shape(false, true, false, false),
+            PlanChipShape::Empty
+        );
         // No model yet, or the legacy chips already show the numbers.
-        assert_eq!(plan_chip_shape(false, false, false), PlanChipShape::Hidden);
-        assert_eq!(plan_chip_shape(false, true, true), PlanChipShape::Hidden);
+        assert_eq!(
+            plan_chip_shape(false, false, false, false),
+            PlanChipShape::Hidden
+        );
+        assert_eq!(
+            plan_chip_shape(false, true, true, false),
+            PlanChipShape::Hidden
+        );
+        // Nothing to say in a tiny pane: it yields to the model picker.
+        assert_eq!(
+            plan_chip_shape(false, true, false, true),
+            PlanChipShape::Hidden
+        );
     }
 
     #[test]

@@ -2333,6 +2333,30 @@ fn the_plan_chip_is_drawn_empty_once_the_session_has_a_model(cx: &mut TestAppCon
     assert!(drawn(cx, "plan-limits-chip"), "a model and no data");
 }
 
+/// In a pane too small for the model picker's name, the empty chip (a dash
+/// with nothing to say) yields its room to the picker; it comes back when
+/// the pane widens.
+#[gpui::test]
+fn the_empty_plan_chip_yields_in_a_tiny_pane(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let set_width = |view: &Entity<SessionView>, cx: &mut VisualTestContext, width: f32| {
+        view.update(cx, |view, cx| {
+            view.pane_width.set(width);
+            cx.notify();
+        });
+    };
+    view.update(cx, |view, cx| {
+        view.models.current = a_model();
+        cx.notify();
+    });
+    set_width(&view, cx, 700.);
+    assert!(drawn(cx, "plan-limits-chip"), "wide pane");
+    set_width(&view, cx, 300.);
+    assert!(!drawn(cx, "plan-limits-chip"), "tiny pane");
+    set_width(&view, cx, 700.);
+    assert!(drawn(cx, "plan-limits-chip"), "wide again");
+}
+
 /// An empty chip still opens, and its card says what is going on instead of
 /// staying silent: here the last request failed.
 #[gpui::test]
