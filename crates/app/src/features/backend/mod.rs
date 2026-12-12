@@ -74,7 +74,7 @@ pub fn for_tab(cwd: &Path) -> Backend {
 }
 
 /// How `choice` reads `path`, a path on this computer, or why it can't.
-fn reach(choice: &Backend, path: &Path) -> Result<String> {
+pub(crate) fn reach(choice: &Backend, path: &Path) -> Result<String> {
     choice.path(&path.to_string_lossy()).ok_or_else(|| {
         anyhow!(
             "{} can't reach {}. Open the project from a folder it can reach.",
@@ -150,7 +150,7 @@ pub fn own_shell(choice: &Backend) -> Option<String> {
 /// copied into `choice`, which may not see this computer's files (a
 /// container): its path there, `~/.cache/gentle-shell-gpui/<hash>-<name>`.
 /// Named by content, so app versions side by side never mix; copied once.
-fn stage(choice: &Backend, file: &Path) -> Option<String> {
+pub(crate) fn stage(choice: &Backend, file: &Path) -> Option<String> {
     static STAGED: LazyLock<Mutex<HashSet<(Backend, String)>>> = LazyLock::new(Mutex::default);
     let bytes = std::fs::read(file).ok()?;
     let hash = {

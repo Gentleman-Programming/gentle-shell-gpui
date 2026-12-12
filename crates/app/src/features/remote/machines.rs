@@ -100,6 +100,9 @@ pub struct Machine {
     /// Session ids hidden during the close-with-undo window, with their
     /// last listed hibernation flag. They never appear in the visible list.
     closed: Vec<(String, bool)>,
+    /// The sessions (and their `undo`) a tab closed while it wasn't
+    /// connected, closed once it is ([`close_once_connected`]).
+    closing: Vec<(String, Option<u64>)>,
     /// Its server said in its `hello` that a `close` with `undo` keeps the
     /// agent running that long; one that didn't stops it at once.
     close_undo: bool,
@@ -671,6 +674,7 @@ impl Machine {
             state,
             sessions: Vec::new(),
             closed: Vec::new(),
+            closing: Vec::new(),
             close_undo: false,
             terminal_sessions: false,
             idle_timeout: None,
@@ -791,9 +795,9 @@ fn machine<'a>(fingerprint: &str, cx: &'a mut App) -> Option<&'a mut Machine> {
 /// Whether another machine's server opens terminals for this computer, as
 /// its `hello` says: over SSH, the tailnet or paired alike (it refuses a
 /// client that may not run programs there). This machine's own terminals
-/// are this computer's, not its server's.
+/// are this computer's, not its server's, and a WSL distro's are its tabs'.
 fn terminal_capability(saved: &Saved, hello: &Value) -> bool {
-    !saved.is_this_machine() && plain::supports_terminal_sessions(hello)
+    !saved.is_implicit() && plain::supports_terminal_sessions(hello)
 }
 
 /// This connection's last confirmed timeout and any request still waiting for a reply.
@@ -1933,7 +1937,11 @@ fn attached(
     if cx.has_global::<Remote>() {
         let machines = &mut cx.global_mut::<Remote>().machines;
         // Made host from another computer: this one shares its list too.
-        if machines.host.is_none() && plain::is_host(hello) {
+        // Never a WSL distro's server: only this computer reaches it.
+        if machines.host.is_none()
+            && plain::is_host(hello)
+            && !fingerprint.starts_with(remote_machines::WSL_SCHEME)
+        {
             machines.set_host(Some(fingerprint.to_string()));
         }
         if machines.host.as_deref() == Some(fingerprint) {
@@ -1976,6 +1984,7 @@ fn attached(
     machine.reset_assignment_connection();
     machine.state = State::Connected;
     machine.last_seen = None;
+    let closing = std::mem::take(&mut machine.closing);
     if machine
         .followers
         .iter()
@@ -1999,6 +2008,9 @@ fn attached(
     }
     request_idle_timeout(fingerprint, None, cx);
     refresh_bots(fingerprint, cx);
+    for (session, undo) in closing {
+        let _ = close(fingerprint, &session, undo, cx);
+    }
     refresh_terminals(fingerprint, cx);
     cx.refresh_windows();
     execs
@@ -2226,7 +2238,7 @@ fn heard_list(from: &str, list: MachineList, cx: &mut App) {
             .machines
             .into_iter()
             .filter_map(|machine| serde_json::from_value::<Saved>(machine).ok())
-            .filter(|machine| !machine.is_this_machine())
+            .filter(|machine| !machine.is_implicit())
             .collect();
         adopt(machines, cx);
         return;
@@ -2251,7 +2263,8 @@ fn heard_list(from: &str, list: MachineList, cx: &mut App) {
 /// host's list was last heard, as this computer's machines: saved as the
 /// copy read at start, the machines gone from it forgotten, the new ones
 /// connected, and sent to the host when it differs from `heard`. The host
-/// itself stays, whatever its list says.
+/// itself stays, whatever its list says, and so do the machines the app
+/// adds itself (this machine, a WSL distro's server), never saved.
 fn adopt(heard: Vec<Saved>, cx: &mut App) {
     let machines = &mut cx.global_mut::<Remote>().machines;
     let host = machines.host.clone();
@@ -2282,7 +2295,7 @@ fn adopt(heard: Vec<Saved>, cx: &mut App) {
     let shared = remote_machines::merge_shared(&base, &local, &heard);
     let mut list = shared.clone();
     let kept = machines.list.iter().find(|machine| {
-        !machine.saved.is_this_machine() && Some(&machine.saved.fingerprint) == host.as_ref()
+        !machine.saved.is_implicit() && Some(&machine.saved.fingerprint) == host.as_ref()
     });
     if let Some(kept) = kept
         && !list
@@ -2301,7 +2314,7 @@ fn adopt(heard: Vec<Saved>, cx: &mut App) {
     }
     let machines = &mut cx.global_mut::<Remote>().machines;
     let listed = |machine: &Machine| {
-        machine.saved.is_this_machine()
+        machine.saved.is_implicit()
             || list
                 .iter()
                 .any(|saved| saved.fingerprint == machine.saved.fingerprint)
@@ -2538,6 +2551,23 @@ pub fn close(
     Ok(())
 }
 
+/// [`close`], or, while the machine whose key is `fingerprint` isn't
+/// connected yet, once it is: a tab closed before its server connected
+/// still ends its agent there.
+pub fn close_once_connected(
+    fingerprint: &str,
+    session: &str,
+    undo: Option<u64>,
+    cx: &mut App,
+) -> Result<(), String> {
+    let machine = machine(fingerprint, cx).ok_or(GONE)?;
+    if machine.connection.is_none() {
+        machine.closing.push((session.to_string(), undo));
+        return Ok(());
+    }
+    close(fingerprint, session, undo, cx)
+}
+
 /// Whether the machine whose key is `fingerprint` runs
 /// `gentle-shell-server` (this machine's, or one reached over SSH or the
 /// tailnet), whose closed sessions can be brought back.
@@ -2662,15 +2692,16 @@ pub(super) fn tell_this_machine(message: &Value, cx: &App) -> Result<(), String>
         .map_err(|err| format!("{err:#}"))
 }
 
-/// How this machine's server stands; `None` when the app doesn't reach it
-/// (tests). Connecting until it listed its sessions.
-pub fn this_machine(cx: &App) -> Option<State> {
+/// How the server whose key is `fingerprint` stands, the one that runs a
+/// tab's agent (this machine's, a WSL distro's); `None` when the app
+/// doesn't reach it (tests). Connecting until it listed its sessions.
+pub fn server_state(fingerprint: &str, cx: &App) -> Option<State> {
     let machine = cx
         .try_global::<Remote>()?
         .machines
         .list
         .iter()
-        .find(|machine| machine.saved.is_this_machine())?;
+        .find(|machine| machine.saved.fingerprint == fingerprint)?;
     Some(match &machine.state {
         State::Connected if !machine.listed => State::Connecting,
         state => state.clone(),
@@ -2681,9 +2712,17 @@ pub fn this_machine(cx: &App) -> Option<State> {
 /// tabs do with its server in that state, without starting one.
 #[cfg(all(test, unix))]
 pub(crate) fn set_this_machine(state: State, cx: &mut App) {
+    set_server(Saved::this_machine(), state, cx);
+}
+
+/// Put `saved` first in the list as `state`, never reached, in place of the
+/// one with its key: what the tabs whose agents its server runs do with it
+/// in that state, without starting one.
+#[cfg(all(test, unix))]
+pub(crate) fn set_server(saved: Saved, state: State, cx: &mut App) {
     let list = &mut cx.global_mut::<Remote>().machines.list;
-    list.retain(|machine| !machine.saved.is_this_machine());
-    list.insert(0, unreached(Saved::this_machine(), state));
+    list.retain(|machine| machine.saved.fingerprint != saved.fingerprint);
+    list.insert(0, unreached(saved, state));
 }
 
 /// `saved` in `state`, never reached.
@@ -2695,6 +2734,7 @@ fn unreached(saved: Saved, state: State) -> Machine {
         state,
         sessions: Vec::new(),
         closed: Vec::new(),
+        closing: Vec::new(),
         close_undo: false,
         terminal_sessions: false,
         idle_timeout: None,
@@ -2754,8 +2794,8 @@ pub fn files_folder(at: &SessionRef, cx: &App) -> Option<crate::features::backen
     listed_folder(at, |machine| machine.files, cx)
 }
 
-/// A machine in the list, other than this computer, whose server reads its
-/// Engram: one Memory's machine picker offers.
+/// A machine in the list, other than this computer and its WSL distros,
+/// whose server reads its Engram: one Memory's machine picker offers.
 pub struct EngramMachine {
     pub fingerprint: String,
     pub name: String,
@@ -2766,8 +2806,8 @@ pub struct EngramMachine {
     pub folder: Option<crate::features::backend::Folder>,
 }
 
-/// The machines in the list, other than this computer, whose server reads
-/// its Engram, in the list's order.
+/// The machines in the list, other than this computer and its WSL distros,
+/// whose server reads its Engram, in the list's order.
 pub fn engram_machines(cx: &App) -> Vec<EngramMachine> {
     let Some(remote) = cx.try_global::<Remote>() else {
         return Vec::new();
@@ -2776,7 +2816,7 @@ pub fn engram_machines(cx: &App) -> Vec<EngramMachine> {
         .machines
         .list
         .iter()
-        .filter(|machine| machine.engram && !machine.saved.is_this_machine())
+        .filter(|machine| machine.engram && !machine.saved.is_implicit())
         .map(|machine| {
             let sessions = machine.sessions.iter().filter_map(|s| s.cwd.as_deref());
             let terminals = machine.terminals.iter().flatten().map(|t| t.cwd.as_str());
@@ -2890,9 +2930,10 @@ fn listed_folder(
     ))
 }
 
-/// Whether this machine's server, as it last listed its sessions, still
-/// runs `served`: listed, and its agent not stopped on a failure.
-pub fn serves(served: Option<&str>, cx: &App) -> bool {
+/// Whether the server whose key is `fingerprint` (this machine's, a WSL
+/// distro's), as it last listed its sessions, still runs `served`: listed,
+/// and its agent not stopped on a failure.
+pub fn serves(fingerprint: &str, served: Option<&str>, cx: &App) -> bool {
     let Some(served) = served else {
         return false;
     };
@@ -2902,7 +2943,7 @@ pub fn serves(served: Option<&str>, cx: &App) -> bool {
                 .machines
                 .list
                 .iter()
-                .find(|machine| machine.saved.is_this_machine())
+                .find(|machine| machine.saved.fingerprint == fingerprint)
         })
         .is_some_and(|machine| {
             machine.listed
@@ -2975,12 +3016,25 @@ pub(crate) fn reconnect(
     }
 }
 
-/// Run a local tab's agent in this machine's server, started by `launch`
-/// in `cwd`, resuming `resume`: the session `served` again when the server
-/// still has it (just followed when `attach`, else restarted), a closed one
-/// it keeps running hidden too, else a new one. The receiver gets the
-/// session's id, or why not.
+/// The server inside WSL `distro`, which runs the agents of the tabs there,
+/// in the list from now on (once; never saved nor shared).
+pub fn ensure_wsl(distro: &str, cx: &mut App) {
+    let saved = Saved::in_wsl(distro);
+    if cx.has_global::<Remote>() && machine(&saved.fingerprint, cx).is_none() {
+        let machine = Machine::follow(saved, None, None, cx);
+        cx.global_mut::<Remote>().machines.list.push(machine);
+        cx.refresh_windows();
+    }
+}
+
+/// Run a tab's agent in the server whose key is `fingerprint` (this
+/// machine's for a local tab, a WSL distro's for a tab there), started by
+/// `launch` in `cwd` (as that server reads it), resuming `resume`: the
+/// session `served` again when the server still has it (just followed when
+/// `attach`, else restarted), a closed one it keeps running hidden too,
+/// else a new one. The receiver gets the session's id, or why not.
 pub fn start_here(
+    fingerprint: &str,
     served: Option<&str>,
     attach: bool,
     cwd: &str,
@@ -2997,12 +3051,16 @@ pub fn start_here(
     let machine = machines
         .list
         .iter_mut()
-        .find(|machine| machine.saved.is_this_machine())
+        .find(|machine| machine.saved.fingerprint == fingerprint)
         .ok_or(GONE)?;
     let connection = machine
         .connection
         .clone()
-        .ok_or("this machine's server isn't connected")?;
+        .ok_or(if machine.saved.is_this_machine() {
+            "this machine's server isn't connected"
+        } else {
+            "its server isn't connected"
+        })?;
     let (answer, answered) = async_channel::bounded(1);
     let listed = served.filter(|served| {
         machine.sessions.iter().any(|s| s.id == *served)
@@ -3063,8 +3121,9 @@ pub fn follow(
 }
 
 /// Connect to `target` the way it was added: over SSH, over the tailnet,
-/// as a paired host with its pinned key, or, for this machine, through the
-/// server program the app ships with. With its server's `hello` (a paired
+/// as a paired host with its pinned key, for this machine through the
+/// server program the app ships with, or, for a WSL distro's server,
+/// through `wsl.exe`. With its server's `hello` (a paired
 /// host's comes over TLS from its pairing host, with the same capabilities
 /// and without the machine list's role).
 pub(super) fn reach(
@@ -3074,6 +3133,8 @@ pub(super) fn reach(
     let server = if target.is_this_machine() {
         let (program, env) = super::this_machine_server()?;
         pi_rpc::remote::local::connect(&program, &env, env!("CARGO_PKG_VERSION"))?
+    } else if let Some(distro) = target.wsl() {
+        pi_rpc::remote::wsl::connect(distro)?
     } else if let Some(ssh) = target.ssh() {
         pi_rpc::remote::ssh::connect(&ssh.destination, ssh.port)?
     } else if let Some(tailnet) = target.tailnet() {
@@ -3325,9 +3386,16 @@ fn added(
     cx.refresh_windows();
 }
 
+/// Whether `fingerprint` is a machine the app adds itself
+/// ([`Saved::is_implicit`]): never removed nor renamed.
+fn implicit(fingerprint: &str, cx: &mut App) -> bool {
+    fingerprint == remote_machines::THIS_MACHINE
+        || machine(fingerprint, cx).is_some_and(|machine| machine.saved.is_implicit())
+}
+
 /// Forget the machine whose key is `fingerprint`: its connection closes.
 pub fn remove(fingerprint: &str, cx: &mut App) {
-    if !cx.has_global::<Remote>() || fingerprint == remote_machines::THIS_MACHINE {
+    if !cx.has_global::<Remote>() || implicit(fingerprint, cx) {
         return;
     }
     let machines = &mut cx.global_mut::<Remote>().machines;
@@ -3361,7 +3429,7 @@ pub fn remove(fingerprint: &str, cx: &mut App) {
 /// can't be one. A save that fails is kept in the list's error.
 pub fn rename(fingerprint: &str, name: &str, cx: &mut App) -> Result<(), &'static str> {
     let name = remote_machines::parse_name(name)?;
-    if !cx.has_global::<Remote>() || fingerprint == remote_machines::THIS_MACHINE {
+    if !cx.has_global::<Remote>() || implicit(fingerprint, cx) {
         return Ok(());
     }
     let machines = &mut cx.global_mut::<Remote>().machines;

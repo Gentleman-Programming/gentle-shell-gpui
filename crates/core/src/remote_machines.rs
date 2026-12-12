@@ -59,9 +59,34 @@ impl Machine {
         }
     }
 
+    /// The server inside this computer's WSL distro `distro`, which runs the
+    /// agents of the tabs there: never saved, reached with `wsl.exe`.
+    pub fn in_wsl(distro: &str) -> Self {
+        Self {
+            name: format!("{distro} (WSL)"),
+            host: String::new(),
+            port: 0,
+            fingerprint: format!("{WSL_SCHEME}{distro}"),
+        }
+    }
+
     /// Whether it is this machine.
     pub fn is_this_machine(&self) -> bool {
         self.fingerprint == THIS_MACHINE
+    }
+
+    /// Its distro, when it is the server inside one of this computer's WSL
+    /// distros ([`Machine::in_wsl`]).
+    pub fn wsl(&self) -> Option<&str> {
+        self.fingerprint
+            .strip_prefix(WSL_SCHEME)
+            .filter(|distro| !distro.is_empty())
+    }
+
+    /// Whether the app adds it itself, never saved nor shared: this
+    /// machine, or a WSL distro's server.
+    pub fn is_implicit(&self) -> bool {
+        self.is_this_machine() || self.wsl().is_some()
     }
 
     /// Its SSH address, when it is reached over SSH.
@@ -81,16 +106,19 @@ impl Machine {
     }
 
     /// Whether it is a headless server (`gentle-shell-server`), reached
-    /// over SSH or the tailnet, or this machine's own, where sessions can be
-    /// started from here.
+    /// over SSH or the tailnet, or this machine's own or a WSL distro's,
+    /// where sessions can be started from here.
     pub fn is_server(&self) -> bool {
-        self.is_this_machine() || self.ssh().is_some() || self.tailnet().is_some()
+        self.is_implicit() || self.ssh().is_some() || self.tailnet().is_some()
     }
 
     /// Where it is reached, as shown under its name.
     pub fn address(&self) -> String {
         if self.is_this_machine() {
             return "its own gentle-shell-server".into();
+        }
+        if self.wsl().is_some() {
+            return self.fingerprint.clone();
         }
         match (self.ssh(), self.tailnet()) {
             (Some(ssh), _) => ssh.to_url(),
@@ -103,11 +131,16 @@ impl Machine {
 /// This machine's key in the machine list ([`Machine::this_machine`]).
 pub const THIS_MACHINE: &str = "local://this-machine";
 
+/// How a WSL distro's server's key starts ([`Machine::in_wsl`]), as
+/// `pi_rpc::remote::wsl::label` names its connection.
+pub const WSL_SCHEME: &str = "wsl://";
+
 /// Whether `machine` lists under the sidebar's Machines: every machine but
-/// this one, whose sessions list under Workspaces ([`place_sessions`]).
-/// With no other machine, Machines isn't shown.
+/// this one and a WSL distro's server, whose sessions list under Workspaces
+/// ([`place_sessions`], [`host_folder`]). With no other
+/// machine, Machines isn't shown.
 pub fn in_machines(machine: &Machine) -> bool {
-    !machine.is_this_machine()
+    !machine.is_implicit()
 }
 
 /// Where one of this machine's sessions lists in the sidebar: under
@@ -158,6 +191,21 @@ pub fn place_sessions(
         .collect()
 }
 
+/// The folder a session of `machine` runs in (`cwd`, as its server says),
+/// as this computer reads it: for a WSL distro's server, `/home/a` is
+/// `\\wsl.localhost\<distro>\home\a` and `/mnt/c/a` is `C:\a`; any other
+/// machine's as it is. Its sessions list under the workspace holding it
+/// ([`place_sessions`]).
+pub fn host_folder(machine: &Machine, cwd: &str) -> String {
+    match machine.wsl() {
+        Some(distro) => crate::backend::Backend::Wsl {
+            distro: distro.to_string(),
+        }
+        .host_path(cwd),
+        None => cwd.to_string(),
+    }
+}
+
 /// Whether a machine's row offers Make host: making it the machine that
 /// keeps the machine list every computer shares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,14 +215,16 @@ pub enum HostOffer {
     /// it can't serve the other devices while the person is away.
     Windows,
     /// It was paired from a link: this computer is one of its paired
-    /// devices there, which may not make it host.
+    /// devices there, which may not make it host. Or it is a WSL distro's
+    /// server, which only this computer reaches.
     Never,
 }
 
 /// Whether `machine`'s row offers Make host, its server running on `os`
-/// (as its `hello` says; `None` before it connects).
+/// (as its `hello` says; `None` before it connects). A WSL distro's server
+/// never is: only this computer reaches it.
 pub fn host_offer(machine: &Machine, os: Option<&str>) -> HostOffer {
-    if !machine.is_server() {
+    if !machine.is_server() || machine.wsl().is_some() {
         HostOffer::Never
     } else if os == Some("windows") {
         HostOffer::Windows
@@ -746,6 +796,36 @@ mod tests {
     }
 
     #[test]
+    fn a_wsl_distro_s_session_lists_under_the_workspace_holding_its_folder_here() {
+        let wsl = Machine::in_wsl("Ubuntu");
+        // Its server says where it runs as the distro reads it.
+        assert_eq!(
+            host_folder(&wsl, "/home/ana/api/src"),
+            r"\\wsl.localhost\Ubuntu\home\ana\api\src"
+        );
+        assert_eq!(host_folder(&wsl, "/mnt/c/Work/site"), r"C:\Work\site");
+        // Any other machine's folder is as it says.
+        let here = Machine::this_machine();
+        assert_eq!(host_folder(&here, "/home/ana/api"), "/home/ana/api");
+        let roots = [r"\\wsl.localhost\Ubuntu\home\ana\api", r"C:\Work"];
+        let folders = [
+            host_folder(&wsl, "/home/ana/api/src"),
+            host_folder(&wsl, "/mnt/c/Work/site"),
+            host_folder(&wsl, "/srv/other"),
+        ];
+        let sessions: Vec<(&str, Option<&str>)> =
+            folders.iter().map(|f| ("s", Some(f.as_str()))).collect();
+        assert_eq!(
+            place_sessions(&sessions, &[], &roots, true),
+            [
+                Placement::Workspace(0),
+                Placement::Workspace(1),
+                Placement::Elsewhere
+            ]
+        );
+    }
+
+    #[test]
     fn closing_its_tab_leaves_the_session_detached_where_it_can_be_stopped() {
         let sessions = [("a", Some("/code/app")), ("b", None)];
         let roots = ["/code/app"];
@@ -758,6 +838,29 @@ mod tests {
             place_sessions(&sessions, &[], &roots, false),
             [Placement::Workspace(0), Placement::Elsewhere]
         );
+    }
+
+    #[test]
+    fn a_wsl_distro_s_server_is_an_implicit_machine_named_by_its_distro() {
+        let wsl = Machine::in_wsl("Ubuntu-24.04");
+        // The same key `pi_rpc::remote::wsl::label` gives its connection.
+        assert_eq!(wsl.fingerprint, "wsl://Ubuntu-24.04");
+        assert_eq!(wsl.name, "Ubuntu-24.04 (WSL)");
+        assert_eq!(wsl.wsl(), Some("Ubuntu-24.04"));
+        assert_eq!(wsl.address(), "wsl://Ubuntu-24.04");
+        // Its server starts the distro's tabs, as this machine's does.
+        assert!(wsl.is_server() && wsl.is_implicit() && !wsl.is_this_machine());
+        assert!(wsl.ssh().is_none() && wsl.tailnet().is_none());
+        // Never listed under Machines, never offered as the host: the
+        // other computers can't reach it.
+        assert!(!in_machines(&wsl));
+        assert_eq!(host_offer(&wsl, Some("linux")), HostOffer::Never);
+        // This machine is implicit too; the saved ones aren't.
+        assert!(Machine::this_machine().is_implicit());
+        assert_eq!(Machine::this_machine().wsl(), None);
+        let ssh = ServerAddress::parse("me@vps").unwrap().machine();
+        assert!(!ssh.is_implicit() && ssh.wsl().is_none());
+        assert!(!machine("studio", "studio.local", "SHA256:a").is_implicit());
     }
 
     #[test]

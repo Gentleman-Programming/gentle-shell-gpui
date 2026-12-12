@@ -43,13 +43,12 @@ impl Workspace {
             TabState::Unbuilt(_) => tab
                 .state
                 .saved_focused()
-                .and_then(|pane| pane.served.as_deref())
-                .is_some_and(|id| {
-                    crate::features::remote::asleep(
-                        gentle_core::remote_machines::THIS_MACHINE,
-                        id,
-                        cx,
-                    )
+                .and_then(|pane| Some((pane.served.as_deref()?, &pane.cwd)))
+                .is_some_and(|(id, cwd)| {
+                    // This machine's server, or the WSL distro's whose share holds it.
+                    let backend = crate::features::backend::for_tab(cwd);
+                    let machine = crate::features::session::served_on(&backend);
+                    crate::features::remote::asleep(&machine, id, cx)
                 }),
         }
     }

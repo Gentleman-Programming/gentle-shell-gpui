@@ -1066,8 +1066,9 @@ impl SettingsView {
                 })
             });
         let list_error = state.machines_error().map(str::to_string);
-        // This machine's sessions list under Workspaces in the sidebar,
-        // where new ones start too.
+        // This machine shows how its server stands only: its sessions list
+        // under Workspaces in the sidebar, where new ones start too. So
+        // does a WSL distro's server: its sessions are its tabs'.
         let rows: Vec<Div> = machines
             .into_iter()
             .enumerate()
@@ -1076,7 +1077,7 @@ impl SettingsView {
                     v_flex()
                         .child(self.machine_row(ix, &saved, &connection, host, cx))
                         .children(idle_timeout)
-                        .when(!saved.is_this_machine(), |rows| {
+                        .when(!saved.is_implicit(), |rows| {
                             rows.children(self.new_session_row(
                                 ix,
                                 &saved,
@@ -1319,8 +1320,9 @@ impl SettingsView {
                     })
                     .child(ui::chip(label, color))
                     .children(make_host)
-                    // This machine is always there, under its own name.
-                    .when(!saved.is_this_machine(), |row| {
+                    // This machine and a WSL distro's server are always
+                    // there, under their own names.
+                    .when(!saved.is_implicit(), |row| {
                         row.child(
                             Button::new(("remote-rename-machine", ix))
                                 .ghost()

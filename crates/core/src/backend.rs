@@ -214,6 +214,23 @@ impl Backend {
     }
 }
 
+/// The WSL distros in use, each once: `saved`'s (the backend new agent
+/// tabs use), then those of the workspace `roots` under
+/// `\\wsl.localhost\<distro>\`, in order. Their servers hold the sessions
+/// of the tabs there.
+pub fn distros_in_use(saved: &Backend, roots: &[&str]) -> Vec<String> {
+    let mut distros: Vec<String> = Vec::new();
+    let folders = roots.iter().filter_map(|root| Backend::for_folder(root));
+    for backend in std::iter::once(saved.clone()).chain(folders) {
+        if let Backend::Wsl { distro } = backend
+            && !distros.contains(&distro)
+        {
+            distros.push(distro);
+        }
+    }
+    distros
+}
+
 /// `(distro, rest)` of `\\wsl.localhost\<distro>\<rest>` or
 /// `\\wsl$\<distro>\<rest>`, either slash, also in the verbatim form
 /// Windows canonicalizes it to (`\\?\UNC\wsl.localhost\…`).
@@ -438,6 +455,34 @@ mod tests {
         assert_eq!(Backend::for_folder(r"C:\Users\ana\api"), None);
         assert_eq!(Backend::for_folder(r"\\server\share\api"), None);
         assert_eq!(Backend::for_folder("/home/ana/api"), None);
+    }
+
+    #[test]
+    fn wsl_is_in_use_through_the_saved_backend_or_a_workspace_in_a_distro_s_share() {
+        let roots = [
+            r"\\wsl.localhost\Debian\home\ana",
+            r"C:\Users\ana\api",
+            r"\\wsl$\Ubuntu\home\ana\web",
+            r"\\wsl.localhost\Debian\srv",
+        ];
+        // Each distro once: the saved backend's first.
+        assert_eq!(distros_in_use(&wsl(), &roots), ["Ubuntu", "Debian"]);
+        assert_eq!(
+            distros_in_use(&Backend::Local, &roots),
+            ["Debian", "Ubuntu"]
+        );
+        let orb = Backend::Command {
+            prefix: vec!["orb".into()],
+        };
+        assert_eq!(
+            distros_in_use(&orb, &[r"C:\a"]),
+            Vec::<String>::new(),
+            "a command backend is not WSL"
+        );
+        assert_eq!(
+            distros_in_use(&Backend::Local, &["/home/ana"]),
+            Vec::<String>::new()
+        );
     }
 
     #[test]

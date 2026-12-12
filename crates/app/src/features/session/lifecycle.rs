@@ -168,7 +168,8 @@ impl SessionView {
             // A session this machine's server still runs is followed again,
             // on a fresh snapshot: restarting its agent would end its jobs
             // and helpers.
-            self.attach_served = crate::features::remote::serves(self.served.as_deref(), cx);
+            self.attach_served =
+                crate::features::remote::serves(&self.served_machine(), self.served.as_deref(), cx);
             self.restart_backend(window, cx);
         }
     }
@@ -458,7 +459,6 @@ impl SessionView {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| cwd.display().to_string());
-        let folder = cwd.to_string_lossy().into_owned();
         self._io = cx.spawn_in(window, async move |this, cx| {
             let (runs_on, cwd) = match runs_on {
                 Some(runs_on) => (runs_on, cwd),
@@ -468,18 +468,31 @@ impl SessionView {
                         .await
                 }
             };
-            // This computer's agents run in its server, so they outlive the
-            // app, and never in the app: a tab whose server is down says
-            // why, and its Try again asks the server again. A WSL distro or
-            // a container runs its agent from the app, as before.
-            let here = matches!(runs_on, gentle_core::backend::Backend::Local);
-            if here && let Err(why) = this_machine_up(&this, cx).await {
-                let _ = this.update(cx, |this, cx| {
-                    this.backend.status = BackendStatus::Failed(why);
-                    cx.notify();
-                });
-                return;
+            // This computer's agents run in its server, and a WSL distro's in
+            // the server inside it, so they outlive the app and other devices
+            // see them, and never in the app: a tab whose server is down says
+            // why, and its Try again asks the server again. A container runs
+            // its agent from the app, as before.
+            let server = super::server_for(&runs_on);
+            if let Some(server) = &server {
+                if let Some(distro) = server.wsl() {
+                    let distro = distro.to_string();
+                    let ensured = this.update(cx, |_, cx| {
+                        crate::features::remote::ensure_wsl(&distro, cx);
+                    });
+                    if ensured.is_err() {
+                        return;
+                    }
+                }
+                if let Err(why) = server_up(&this, server, cx).await {
+                    let _ = this.update(cx, |this, cx| {
+                        this.backend.status = BackendStatus::Failed(why);
+                        cx.notify();
+                    });
+                    return;
+                }
             }
+            let to_server = server.is_some();
             let built = cx
                 .background_executor()
                 .spawn(async move {
@@ -497,9 +510,16 @@ impl SessionView {
                         let path = path.to_string_lossy();
                         runs_on.path(&path).unwrap_or_else(|| path.into_owned())
                     });
-                    // What this machine's server adds to its own launch for
-                    // the tab.
-                    let launch = here.then(|| served_launch(&env, &files));
+                    // The tab's folder as its server reads it, and what that
+                    // server adds to its own launch for the tab.
+                    let launch = if to_server {
+                        Some((
+                            crate::features::backend::reach(&runs_on, &cwd)?,
+                            served_launch(&runs_on, &env, &files)?,
+                        ))
+                    } else {
+                        None
+                    };
                     anyhow::Ok((spec, runs_on, resume, resolved, launch))
                 })
                 .await;
@@ -513,10 +533,11 @@ impl SessionView {
                     return;
                 }
             };
-            let started = match launch {
-                Some(launch) => {
+            let started = match server.zip(launch) {
+                Some((server, (folder, launch))) => {
                     let asked = this.update(cx, |_, cx| {
                         crate::features::remote::start_here(
+                            &server.fingerprint,
                             served.as_deref(),
                             attach,
                             &folder,
@@ -525,15 +546,18 @@ impl SessionView {
                             cx,
                         )
                     });
+                    let fail = |trouble: ServerTrouble<'_>, cx: &mut AsyncWindowContext| {
+                        this.update(cx, |_, cx| agent_error(&server, trouble, cx))
+                            .unwrap_or_default()
+                    };
                     let started = match asked {
                         Err(_) => return,
-                        Ok(Err(why)) => Err(local_agent_error(ServerTrouble::Down(&why))),
+                        Ok(Err(why)) => Err(fail(ServerTrouble::Down(&why), cx)),
                         Ok(Ok(answer)) => match answer.recv().await {
-                            Ok(started) => started
-                                .map_err(|why| local_agent_error(ServerTrouble::Refused(&why))),
-                            Err(_) => Err(local_agent_error(ServerTrouble::Down(
-                                "its connection closed",
-                            ))),
+                            Ok(started) => {
+                                started.map_err(|why| fail(ServerTrouble::Refused(&why), cx))
+                            }
+                            Err(_) => Err(fail(ServerTrouble::Down("its connection closed"), cx)),
                         },
                     };
                     let id = match started {
@@ -550,8 +574,8 @@ impl SessionView {
                         this.served = Some(id.clone());
                         crate::features::remote::follow(
                             &crate::features::remote::SessionRef {
-                                machine: gentle_core::remote_machines::THIS_MACHINE.into(),
-                                machine_name: "This machine".into(),
+                                machine: server.fingerprint.clone(),
+                                machine_name: server.name.clone(),
                                 session: id,
                                 title,
                             },
@@ -818,18 +842,26 @@ impl SessionView {
     }
 }
 
-/// Wait while this machine's server is still being reached (the app just
-/// started; the bridge starts the server when none runs), within
-/// [`THIS_MACHINE_WAIT`]: up, or what the tab says instead.
-async fn this_machine_up(
+/// Wait while the tab's `server` (this machine's, a WSL distro's) is still
+/// being reached (the app just started; the bridge starts the server when
+/// none runs), within [`server_wait`]: up, or what the tab says instead.
+async fn server_up(
     this: &WeakEntity<SessionView>,
+    server: &gentle_core::remote_machines::Machine,
     cx: &mut AsyncWindowContext,
 ) -> Result<(), String> {
     use crate::features::remote::MachineState;
-    let deadline = std::time::Instant::now() + THIS_MACHINE_WAIT;
+    let wait = server_wait(server);
+    let deadline = std::time::Instant::now() + wait;
+    let fail = |trouble: ServerTrouble<'_>, cx: &mut AsyncWindowContext| {
+        this.update(cx, |_, cx| agent_error(server, trouble, cx))
+            .unwrap_or_default()
+    };
     loop {
         let state = this
-            .update(cx, |_, cx| crate::features::remote::this_machine(cx))
+            .update(cx, |_, cx| {
+                crate::features::remote::server_state(&server.fingerprint, cx)
+            })
             .ok()
             .flatten();
         let why = match state {
@@ -841,42 +873,109 @@ async fn this_machine_up(
                 continue;
             }
             Some(MachineState::Connecting) => ServerTrouble::NoAnswer {
-                secs: THIS_MACHINE_WAIT.as_secs(),
+                secs: wait.as_secs(),
             },
             Some(MachineState::Unreachable(why) | MachineState::Refused(why)) => {
-                return Err(local_agent_error(ServerTrouble::Down(&why)));
+                return Err(fail(ServerTrouble::Down(&why), cx));
             }
-            None => ServerTrouble::Down("this machine's server isn't connected"),
+            None if server.is_this_machine() => {
+                ServerTrouble::Down("this machine's server isn't connected")
+            }
+            None => ServerTrouble::Down("its server isn't connected"),
         };
-        return Err(local_agent_error(why));
+        return Err(fail(why, cx));
     }
 }
 
-/// How long a tab waits for this machine's server before it says the
-/// server didn't answer.
+/// How long a tab waits for its server before it says the server didn't
+/// answer.
 const THIS_MACHINE_WAIT: Duration = Duration::from_secs(15);
 
-/// What this machine's server adds to its own launch for a local tab: the
-/// tab's variables (`env`, and its canvas in `files`), the app's instance
-/// record (as `features::backend::launch_spec` gives a local agent), and the
-/// app's toolchain, instructions and extensions.
+/// How long a tab waits for its `server`: a WSL distro's past its
+/// transport's `hello` deadline (a cold distro starts slowly), so the
+/// transport's own reason comes first; this machine's [`THIS_MACHINE_WAIT`].
+fn server_wait(server: &gentle_core::remote_machines::Machine) -> Duration {
+    if server.wsl().is_some() {
+        pi_rpc::remote::wsl::HELLO_DEADLINE + THIS_MACHINE_WAIT
+    } else {
+        THIS_MACHINE_WAIT
+    }
+}
+
+/// What a tab whose agent its `server` didn't start says, over its Try
+/// again: this machine's server in its words (`local_agent_error`), a WSL
+/// distro's naming the distro.
+fn agent_error(
+    server: &gentle_core::remote_machines::Machine,
+    trouble: ServerTrouble,
+    cx: &App,
+) -> String {
+    let Some(distro) = server.wsl() else {
+        return local_agent_error(trouble);
+    };
+    let words = |why: &str| why.trim().trim_end_matches('.').to_string();
+    let (key, detail) = match trouble {
+        ServerTrouble::Down(why) => ("session.lifecycle.wsl_server.down", words(why)),
+        ServerTrouble::Refused(why) => ("session.lifecycle.wsl_server.refused", words(why)),
+        ServerTrouble::NoAnswer { secs } => {
+            ("session.lifecycle.wsl_server.no_answer", secs.to_string())
+        }
+    };
+    language::text(cx, key)
+        .replacen("{}", distro, 1)
+        .replacen("{}", &detail, 1)
+}
+
+/// What the tab's server adds to its own launch for it on `runs_on`: the
+/// tab's variables (`env`, and its canvas in `files`). For a local tab, the
+/// app's instance record (as `features::backend::launch_spec` gives a local
+/// agent) and the app's toolchain, instructions and extensions; for a WSL
+/// distro's, its canvas as the distro reads it and the app's instructions
+/// and extensions copied into the distro, as `launch_spec` gives an agent
+/// the app runs there. Why not, when the distro can't read or get one.
 fn served_launch(
+    runs_on: &gentle_core::backend::Backend,
     env: &[(String, String)],
     files: &[(String, &std::path::Path)],
-) -> pi_rpc::remote::relay::Launch {
+) -> anyhow::Result<pi_rpc::remote::relay::Launch> {
+    use crate::features::backend::{reach, stage};
     let text = |path: &std::path::Path| path.to_string_lossy().into_owned();
-    let mut variables = env.to_vec();
-    variables.extend(files.iter().map(|(key, file)| (key.clone(), text(file))));
-    if let Some(record) = crate::platform::instance::record_path() {
-        variables.push((crate::platform::instance::AGENT_ENV.into(), text(&record)));
-    }
     let options = pi_rpc::LaunchOptions::current();
-    pi_rpc::remote::relay::Launch {
-        env: variables,
-        system_prompt: options.system_prompt.as_deref().map(text),
-        extensions: options.extensions.iter().map(|file| text(file)).collect(),
-        path: options.extra_path.iter().map(|dir| text(dir)).collect(),
+    let mut variables = env.to_vec();
+    if matches!(runs_on, gentle_core::backend::Backend::Local) {
+        variables.extend(files.iter().map(|(key, file)| (key.clone(), text(file))));
+        if let Some(record) = crate::platform::instance::record_path() {
+            variables.push((crate::platform::instance::AGENT_ENV.into(), text(&record)));
+        }
+        return Ok(pi_rpc::remote::relay::Launch {
+            env: variables,
+            system_prompt: options.system_prompt.as_deref().map(text),
+            extensions: options.extensions.iter().map(|file| text(file)).collect(),
+            path: options.extra_path.iter().map(|dir| text(dir)).collect(),
+        });
     }
+    for (key, file) in files {
+        variables.push((key.clone(), reach(runs_on, file)?));
+    }
+    let staged = |file: &std::path::Path| {
+        stage(runs_on, file).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Couldn't copy {} into {}, a file the app gives every agent.",
+                file.display(),
+                runs_on.label()
+            )
+        })
+    };
+    Ok(pi_rpc::remote::relay::Launch {
+        env: variables,
+        system_prompt: options.system_prompt.as_deref().map(staged).transpose()?,
+        extensions: options
+            .extensions
+            .iter()
+            .map(|file| staged(file))
+            .collect::<anyhow::Result<_>>()?,
+        path: Vec::new(),
+    })
 }
 
 /// Apply what the backend sends to the tab `this`, in order, until it stops
@@ -1815,8 +1914,151 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A WSL distro or a command backend still runs its agent from the
-    /// app, whatever this machine's server does.
+    /// A WSL tab's agent runs in the server inside its distro, never in the
+    /// app: the tab asks that server for its session, which is then that
+    /// machine's (`wsl://<distro>`), so closing the tab ends it there and
+    /// other devices reaching that server see it.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_wsl_tab_runs_its_agent_in_the_distro_s_server(cx: &mut gpui::TestAppContext) {
+        use gentle_core::remote_machines::Machine as Saved;
+        use pi_rpc::remote::relay::SessionInfo;
+        use std::io::BufRead as _;
+
+        let dir = temp_dir("wsl-served");
+        cx.executor().allow_parking();
+        let (view, cx) = tab_on(&dir.join("gentle-shell"), cx);
+        cx.update(|_, cx| crate::features::remote::load(None, None, false, cx));
+        let wsl = Saved::in_wsl("Ubuntu");
+        // The key its connection is labeled with too.
+        assert_eq!(wsl.fingerprint, pi_rpc::remote::wsl::label("Ubuntu"));
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let connection = pi_rpc::remote::Connection::plain(
+            pi_rpc::remote::Stream::Unix(ours),
+            wsl.fingerprint.clone(),
+        )
+        .unwrap();
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(theirs).lines() {
+                let Ok(line) = line else { break };
+                let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    continue;
+                };
+                let kind = message["type"].as_str().unwrap_or_default();
+                if ["attach", "restart", "open", "close"].contains(&kind) {
+                    let session = message["session"].as_str().unwrap_or_default();
+                    let _ = sent.send(format!("{kind} {session}").trim_end().to_string());
+                }
+            }
+        });
+        cx.update(|_, cx| {
+            crate::features::remote::serve_machine(
+                wsl.clone(),
+                connection,
+                &serde_json::json!({"type": "hello", "closeUndo": true}),
+                vec![SessionInfo::named("running", "running")],
+                cx,
+            )
+        });
+        view.update_in(cx, |view, window, cx| {
+            view.runs_on = Some(gentle_core::backend::Backend::Wsl {
+                distro: "Ubuntu".into(),
+            });
+            view.follow_served(Some("running".into()));
+            view.start(window, cx);
+        });
+        let mut asked = Vec::new();
+        within(|| {
+            cx.run_until_parked();
+            asked.extend(received.try_iter());
+            !asked.is_empty() && view.read_with(cx, |view, _| view.backend.is_ready())
+        });
+        assert_eq!(asked, ["attach running"]);
+        view.read_with(cx, |view, cx| {
+            assert!(view.process().is_none(), "the app started the agent");
+            assert_eq!(
+                view.on_server(cx),
+                Some(("wsl://Ubuntu".to_string(), "running".to_string()))
+            );
+        });
+        // Closing the tab ends its agent in the distro's server.
+        view.update(cx, |view, cx| view.close_agent(cx));
+        let mut closed = Vec::new();
+        within(|| {
+            cx.run_until_parked();
+            closed.extend(received.try_iter());
+            !closed.is_empty()
+        });
+        assert_eq!(closed, ["close running"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A WSL tab waits for its distro's server at least as long as that
+    /// server's transport waits for its `hello` (a cold distro starts
+    /// slowly), so it doesn't say the server didn't answer before the
+    /// transport gave up; a local tab still waits 15 s.
+    #[test]
+    fn a_wsl_tab_waits_for_its_server_at_least_the_transport_s_hello_deadline() {
+        use gentle_core::remote_machines::Machine as Saved;
+        assert!(super::server_wait(&Saved::in_wsl("Ubuntu")) > pi_rpc::remote::wsl::HELLO_DEADLINE);
+        assert_eq!(
+            super::server_wait(&Saved::this_machine()),
+            std::time::Duration::from_secs(15)
+        );
+    }
+
+    /// With the distro's server out of reach, a WSL tab fails naming the
+    /// distro and why, and starts no agent in the app.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_wsl_tab_without_its_distro_s_server_fails_and_starts_no_agent(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::BackendStatus;
+        use crate::features::remote::{MachineState, set_server};
+        use gentle_core::remote_machines::Machine as Saved;
+
+        let dir = temp_dir("wsl-unserved");
+        cx.executor().allow_parking();
+        let (view, cx) = tab_on(&dir.join("gentle-shell"), cx);
+        let missing = "gentle-shell-server is not installed in WSL Ubuntu, or not on its PATH nor \
+                       in ~/.local/bin.";
+        cx.update(|_, cx| {
+            crate::features::remote::load(None, None, false, cx);
+            set_server(
+                Saved::in_wsl("Ubuntu"),
+                MachineState::Unreachable(missing.into()),
+                cx,
+            );
+        });
+        view.update_in(cx, |view, window, cx| {
+            view.runs_on = Some(gentle_core::backend::Backend::Wsl {
+                distro: "Ubuntu".into(),
+            });
+            view.start(window, cx);
+        });
+        let expected = "This tab's agent runs in the gentle-shell-server inside WSL Ubuntu, which \
+                        couldn't be reached: gentle-shell-server is not installed in WSL Ubuntu, \
+                        or not on its PATH nor in ~/.local/bin.";
+        let failed = within(|| {
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| {
+                matches!(&view.backend.status, BackendStatus::Failed(error) if error == expected)
+            })
+        });
+        let status = view.read_with(cx, |view, _| match &view.backend.status {
+            BackendStatus::Failed(error) => format!("failed: {error}"),
+            BackendStatus::Ready(_) => "an agent started".into(),
+            _ => "not failed".into(),
+        });
+        assert!(failed, "the tab did not fail with {expected:?}: {status}");
+        view.read_with(cx, |view, _| assert!(view.process().is_none()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A command backend still runs its agent from the app, whatever this
+    /// machine's server does.
     #[cfg(unix)]
     #[gpui::test]
     fn a_command_backend_runs_its_agent_from_the_app_with_the_server_down(

@@ -2118,17 +2118,21 @@ impl Workspace {
 }
 
 /// The agents of a tab closed before it was built, never attached, end in
-/// this machine's server as a built tab's would (`SessionView::close_agent`).
+/// their server (this machine's, or the WSL distro's their folder runs in)
+/// as a built tab's would (`SessionView::close_agent`), once that server
+/// is connected when it isn't yet.
 pub(super) fn close_unbuilt_agents(saved: &SavedTab, cx: &mut App) {
-    for served in saved
-        .layout
-        .leaves()
-        .iter()
-        .filter_map(|p| p.served.as_ref())
-    {
+    for pane in saved.layout.leaves() {
+        let Some(served) = &pane.served else {
+            continue;
+        };
         let undo = Some(pi_rpc::remote::relay::UNDO_CLOSE_SECS);
-        let here = gentle_core::remote_machines::THIS_MACHINE;
-        let _ = crate::features::remote::close_session(here, served, undo, cx);
+        let backend = crate::features::backend::for_tab(&pane.cwd);
+        if let gentle_core::backend::Backend::Wsl { distro } = &backend {
+            crate::features::remote::ensure_wsl(distro, cx);
+        }
+        let machine = crate::features::session::served_on(&backend);
+        let _ = crate::features::remote::close_once_connected(&machine, served, undo, cx);
     }
 }
 
@@ -2809,6 +2813,69 @@ mod tests {
             }
             assert!(tabs[0].state.contains(&kept));
         });
+    }
+
+    /// Closing a restored WSL agent tab never built, while the distro's
+    /// server isn't connected yet, ends its agent there once it is: the
+    /// close isn't dropped, so no agent keeps running unseen in the distro.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn an_unbuilt_wsl_tab_closed_before_its_server_connects_ends_its_agent_there(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::features::remote::{MachineState, reconnect, set_server};
+        use gentle_core::remote_machines::Machine as Saved;
+        use std::io::BufRead as _;
+
+        cx.executor().allow_parking();
+        cx.update(|cx| crate::features::remote::load(None, None, false, cx));
+        let wsl = Saved::in_wsl("Ubuntu");
+        cx.update(|cx| set_server(wsl.clone(), MachineState::Connecting, cx));
+        let saved = SavedTab {
+            stamps: Default::default(),
+            layout: PaneTree::Leaf(SavedPane {
+                kind: PaneKind::Agent,
+                cwd: PathBuf::from(r"\\wsl.localhost\Ubuntu\home\shop"),
+                path: None,
+                session: None,
+                title: None,
+                served: Some("s1".into()),
+            }),
+            pinned: false,
+            focused: 0,
+        };
+        cx.update(|cx| super::close_unbuilt_agents(&saved, cx));
+
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let connection = pi_rpc::remote::Connection::plain(
+            pi_rpc::remote::Stream::Unix(ours),
+            wsl.fingerprint.clone(),
+        )
+        .unwrap();
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(theirs).lines() {
+                let Ok(line) = line else { break };
+                if let Ok(message) = serde_json::from_str::<serde_json::Value>(&line)
+                    && message["type"] == "close"
+                {
+                    let _ = sent.send(message);
+                }
+            }
+        });
+        let hello = serde_json::json!({"type": "hello", "closeUndo": true});
+        cx.update(|cx| reconnect(&wsl.fingerprint, Some(connection), &hello, cx));
+        let close = received
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the distro's server was asked to close s1");
+        assert_eq!(
+            close,
+            serde_json::json!({
+                "type": "close",
+                "session": "s1",
+                "undo": pi_rpc::remote::relay::UNDO_CLOSE_SECS,
+            })
+        );
     }
 
     #[gpui::test]
