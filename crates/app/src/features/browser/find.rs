@@ -26,6 +26,8 @@ pub(super) struct Find {
     _events: Subscription,
     /// The page's answer to the last search.
     _answer: Option<Task<()>>,
+    /// The page's answer to the last move to a match.
+    _moved: Option<Task<()>>,
 }
 
 /// A JavaScript string literal for `text`.
@@ -54,6 +56,11 @@ fn go_script(index: usize) -> String {
 /// Remove every mark from the page.
 fn clear_script() -> String {
     format!("{SCRIPT};\n__gentleFind.clear()")
+}
+
+/// The page's answer to a move says it has no such match any more (-1).
+fn match_gone(raw: &str) -> bool {
+    raw.trim().parse::<f64>().is_ok_and(|index| index < 0.)
 }
 
 /// The number of matches in the page's answer (a JSON number); anything
@@ -94,6 +101,7 @@ impl BrowserPanel {
                     generation: 0,
                     _events: events,
                     _answer: None,
+                    _moved: None,
                 })
             }
         };
@@ -151,11 +159,36 @@ impl BrowserPanel {
     }
 
     /// Move to the next or previous match (both wrap).
+    /// When the page no longer has the match (it navigated or redrew), the
+    /// query is found again in what it shows now.
     fn step(&mut self, step: fn(Cursor) -> Cursor, cx: &mut Context<Self>) {
-        let Some(find) = &self.find else { return };
+        let Some(find) = &mut self.find else { return };
         let cursor = step(find.cursor);
         if let Some(index) = cursor.index() {
-            self.surface.read(cx).evaluate(&go_script(index));
+            let generation = find.generation;
+            let (tx, rx) = async_channel::bounded(1);
+            let started = self
+                .surface
+                .read(cx)
+                .evaluate_with(&go_script(index), move |raw| {
+                    let _ = tx.try_send(match_gone(&raw));
+                });
+            find._moved = started.then(|| {
+                cx.spawn(async move |this, cx| {
+                    if rx.recv().await != Ok(true) {
+                        return;
+                    }
+                    let _ = this.update(cx, |this, cx| {
+                        let Some(find) = this.find.as_ref() else {
+                            return;
+                        };
+                        if find.open && find.generation == generation {
+                            let query = find.bar.read(cx).query(cx);
+                            this.search(&query, cx);
+                        }
+                    });
+                })
+            });
         }
         self.show_count(cursor, cx);
     }
@@ -190,7 +223,7 @@ impl BrowserPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::{find_script, match_count};
+    use super::{find_script, match_count, match_gone};
 
     /// The page's answer is a JSON number; a script that failed in the page
     /// answers something else, which counts as no matches.
@@ -203,6 +236,18 @@ mod tests {
         assert_eq!(match_count("null"), 0);
         assert_eq!(match_count("\"oops\""), 0);
         assert_eq!(match_count("-1"), 0);
+    }
+
+    /// Only a page that answers it has no such match finds again; one that
+    /// failed to answer (no number) is left alone, so it can't loop.
+    #[test]
+    fn a_move_finds_again_only_when_the_page_lost_the_match() {
+        assert!(match_gone("-1"));
+        assert!(match_gone("-1.0"));
+        assert!(!match_gone("2"));
+        assert!(!match_gone("0"));
+        assert!(!match_gone(""));
+        assert!(!match_gone("null"));
     }
 
     /// The query reaches the page as a string literal: quotes, backslashes

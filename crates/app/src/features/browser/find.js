@@ -86,7 +86,8 @@
 		if (current >= 0 && marks[current]) paint(marks[current], false);
 		current = index >= 0 && index < marks.length ? index : -1;
 		const mark = marks[current];
-		if (!mark || !mark.isConnected) return current;
+		// No such mark in the page now (it navigated or redrew): -1.
+		if (!mark || !mark.isConnected) return -1;
 		paint(mark, true);
 		mark.scrollIntoView({ block: "center", inline: "nearest" });
 		return current;
