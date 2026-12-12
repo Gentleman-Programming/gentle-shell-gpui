@@ -305,8 +305,9 @@ impl Workspace {
             .item(
                 PopupMenuItem::new(language::text(cx, "workspace.menu.rename"))
                     .icon(Icon::new(IconName::Pencil))
-                    // Renaming needs a live session, which an unbuilt tab
-                    // doesn't have (and building it just to rename isn't worth it).
+                    // Only an agent's conversation has a name; a tab not
+                    // built or shown yet is built and shown first, and the
+                    // name waits for its agent.
                     .disabled(!can_rename)
                     .on_click(move |_, window, cx| {
                         let _ = rename.update(cx, |this, cx| {
@@ -2062,6 +2063,50 @@ pub(super) mod tests {
                 ws.panes[&pane].item.focus.is_focused(window),
                 "covered: back to the pane"
             );
+        });
+    }
+
+    /// Rename from the tab menu of an agent tab: what is typed and confirmed
+    /// with Enter is its title at once, even while its agent isn't up yet
+    /// (the name waits for it), and the agent tabs keep Rename.
+    #[gpui::test]
+    fn renaming_an_agent_tab_from_its_menu_shows_the_typed_name(cx: &mut TestAppContext) {
+        use super::super::view::tests::workspace_window;
+        use crate::features::session::SessionView;
+
+        let (workspace, mut cx) = workspace_window(cx);
+        let tab = cx.update(|window, cx| {
+            // Shown agents start nothing real.
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+            workspace.update(cx, |ws, cx| {
+                ws.spaces[0].sidebar_expanded = true;
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+                for _ in 0..2 {
+                    let cwd = std::env::temp_dir();
+                    let session =
+                        cx.new(|cx| SessionView::new(cwd.clone(), None, window, cx, false));
+                    let pane = ws.agent_pane(session, cwd, None, window, cx);
+                    ws.push_pane_tab(pane, window, cx);
+                }
+                ws.spaces[0].tabs[1].id
+            })
+        });
+        draw(&mut cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.rename_tab_from_menu(0, tab, window, cx))
+        });
+        draw(&mut cx);
+        cx.simulate_input("Plan del sprint");
+        cx.simulate_keystrokes("enter");
+        draw(&mut cx);
+        workspace.read_with(&cx, |ws, cx| {
+            assert!(ws.renaming.is_none(), "Enter closes the field");
+            let rows = ws.sidebar_tabs(0, cx);
+            let renamed = rows.iter().find(|row| row.id == tab).unwrap();
+            assert_eq!(renamed.title.as_ref(), "Plan del sprint");
+            assert!(rows.iter().all(|row| row.kind == PaneKind::Agent));
         });
     }
 }

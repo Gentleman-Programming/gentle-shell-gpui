@@ -296,6 +296,9 @@ pub struct SessionView {
     /// Where each skill comes from, by command name (`skill:…`).
     skill_sources: HashMap<String, SkillSource>,
     session_name: Option<String>,
+    /// A name given here that its agent hasn't answered yet: shown over
+    /// `session_name`, and sent once the agent is up ([`Self::rename`]).
+    pending_name: gentle_core::session_name::PendingName,
     session_file: Option<PathBuf>,
     fork_pending: bool,
     /// Which conversation the tab shows, counting each time another one
@@ -592,6 +595,7 @@ impl SessionView {
             skill_dirs: Vec::new(),
             skill_sources: HashMap::new(),
             session_name: None,
+            pending_name: Default::default(),
             session_file: None,
             fork_pending: false,
             conversation: 0,
@@ -796,14 +800,17 @@ impl SessionView {
             .unwrap_or_else(|| ui::split_path(&self.cwd).1)
     }
 
-    /// What the conversation is about, when something says so: the session's
-    /// name (`/name`, the one a model wrote from the first prompt, or the one
-    /// Gentle Shell gives it from the task the agent declared), the title an
-    /// extension set, the title a restored tab had, else the first prompt's
-    /// first line until one of those arrives.
+    /// What the conversation is about, when something says so: a name given
+    /// here its agent hasn't answered yet, the session's name (`/name`, the
+    /// one a model wrote from the first prompt, or the one Gentle Shell gives
+    /// it from the task the agent declared), the title an extension set, the
+    /// title a restored tab had, else the first prompt's first line until one
+    /// of those arrives.
     pub fn named_title(&self) -> Option<String> {
-        self.session_name
-            .clone()
+        self.pending_name
+            .shown()
+            .map(str::to_string)
+            .or_else(|| self.session_name.clone())
             .or_else(|| self.title.clone())
             .or_else(|| self.restored_title.clone())
             .or_else(|| {
