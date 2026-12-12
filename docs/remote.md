@@ -322,6 +322,8 @@ In the desktop **Machines** sidebar, click **+** on a connected machine:
 - **Agent** opens the remote folder picker. Choose a folder to start a Gentle Shell agent there.
 - **Terminal** opens a shell in the remote account's home directory, without a folder picker. It is there when the machine's server has terminals: a Linux or macOS server of this version, reached over SSH, the tailnet or paired. Windows servers and older ones don't; they still offer **Agent**.
 
+The shell starts with `TERM=xterm-256color` and `TERM_PROGRAM=GentleShell`, as a terminal on this computer does, so a shell config can check `TERM_PROGRAM`, for example to skip auto-starting a multiplexer (tmux, Zellij, Herdr) inside a Gentle Shell pane.
+
 From a tab of that machine (one following its session, or one of its terminals), a new terminal (**New Terminal Tab**, or a terminal split beside the focused pane) opens there too, never on this computer: in the session's folder, or the focused terminal's, as a terminal here opens in a tab's folder; in the home folder (`~`) when the machine lists none. In a tab that mixes panes of this computer and of other machines, the focused pane decides: a terminal or agent of this computer opens the new terminal here, one of another machine opens it there; any other focused pane leaves it to the tab's panes of another machine. The Git history's **Open terminal** on another machine's repository opens a terminal there too, in the repository's folder. When it can't, it says why in terms of terminals: that machine's server doesn't offer them, or the machine isn't connected.
 
 A terminal request the machine doesn't answer within 10 seconds (open, attach, list, close) fails with a warning instead of waiting for good; closing a detached terminal's pane then closes it anyway. A shell the machine opens after its open failed that way is closed there as soon as it answers, so no shell is left running with no pane to show or end it. When the machine's terminals can't be listed, a line under it says why (its tooltip has the whole reason) until a listing works; it isn't asked again by itself, only when the machine reconnects, a terminal opens or ends, or a focused shell of it writes (below).
@@ -335,6 +337,91 @@ Live relay terminals appear automatically under their owning machine in the expa
 The row's **×**, closing the terminal's pane or an individual terminal tab, **End Terminal** in the terminal's context menu, and typing `exit` all end the remote shell, as closing a local terminal window or typing `exit` there would: closing hangs up what it started, background jobs included, and a job started with `nohup` keeps running; after `exit`, the jobs it left in the background keep running. There is no undo. Quitting Desktop or losing the connection only detaches: the shell keeps running on the relay. A pane that loses its connection keeps its scrollback. Shells aren't restored when the relay restarts, and remote terminal tabs aren't restored with the workspace.
 
 Copy and paste still work when you initiate them. A remote shell can't read or replace your desktop clipboard through terminal escape sequences.
+
+## Panes an agent opens and controls (`gentle-pane`)
+
+Ask an agent to "open a terminal beside us", "start the dev server and tell me when it's up" or "stop what runs in that terminal" and it uses `gentle-pane`: it splits the pane that shows its conversation with a terminal or another agent on its own machine (this computer for a local tab, that machine for a remote one), and lists, reads, types into and closes the panes of that tab. The server that starts the agent teaches it the commands (appended to its system prompt), on this computer or another one, so you don't have to name them.
+
+```sh
+gentle-pane split --terminal [--right|--down] [--cwd <dir>] [-- <command…>]
+gentle-pane split --agent    [--right|--down] [--cwd <dir>]
+gentle-pane list [--json]
+gentle-pane read <pane> [--lines <n>]
+gentle-pane wait <pane> <text> [--timeout <seconds>]
+gentle-pane run <pane> -- <command…>
+gentle-pane keys <pane> <key>… | --text <text>
+gentle-pane close <pane>
+gentle-pane --help
+```
+
+| Command | Example | What it does |
+| --- | --- | --- |
+| `split` | `gentle-pane split --terminal --down -- 'npm run dev'` | Splits the agent's own pane; prints where the new pane opened and its id. |
+| `list` | `gentle-pane list` | The tab's terminal and agent panes: id, kind (`terminal` or `agent`), machine, folder; `*` after the id marks the agent's own pane. `--json` prints the same as a JSON array (`id`, `kind`, `machine`, `cwd`, `self`). |
+| `read` | `gentle-pane read p3 --lines 100` | A terminal's last lines, from its screen and scrollback, blank rows at the bottom left out (default 50, at most 2000). |
+| `wait` | `gentle-pane wait p3 'Local:' --timeout 60` | Returns once the text appears in the terminal's last 2000 lines (looked at every 200 ms; default 30 s, at most 300). |
+| `run` | `gentle-pane run p3 -- cargo test` | Types the command and Enter into an existing terminal. |
+| `keys` | `gentle-pane keys p3 ctrl-c` | Presses keys in a terminal, in order: `enter`, `tab`, `esc`, `backspace`, `up`, `down`, `left`, `right`, `ctrl-<letter>`. `--text <text>` types the text instead, with no Enter. |
+| `close` | `gentle-pane close p3` | Closes a pane as its **×** does, asking you first when that would (unsaved edits, an agent at work). |
+
+| `split` part | Default and rules |
+| --- | --- |
+| `--terminal` / `--agent` | One is required: a shell, or another Gentle Shell agent. |
+| `--right` / `--down` | At most one. Without it the app picks the side from the pane's shape. |
+| `--cwd <dir>` | The folder it starts in; relative to the agent's current folder, which is also the default. It must exist. |
+| `-- <command…>` | Terminals only: typed into the new terminal once, with Enter, with no confirmation. One word goes as written (a whole shell line: `-- 'cargo test && cargo run'`); several are quoted for a POSIX shell. `run` takes its command the same way. |
+
+**Which panes.** Every terminal and agent pane of the tab that holds the agent's pane, including the ones you opened yourself; panes in other tabs or windows are out of reach. `read`, `wait`, `run` and `keys` work on terminals only. `close` works on any pane of the tab but the agent's own. Commands typed with `run`, `keys` or `split -- …` go in without confirmation; they show in the terminal.
+
+**Pane ids.** `p` and a number (`p3`), the same while the pane lives, never reused by another pane of that window while the app runs. `split` prints the new pane's; `list` shows them all. An id is good only in its tab: a pane moved to another tab is no longer the agent's.
+
+**Where a split opens.** Beside the pane that shows the session, in whatever tab holds it, even one that isn't shown; the shown tab and the focus stay where they are. When both panes don't fit, the new one gets a tab of its own in the same workspace (and so is out of the agent's tab). A terminal for another machine is a relay terminal there ([above](#terminals-on-a-relay)), so that machine's server must offer terminals (Linux or macOS); an agent there is a new session on that machine.
+
+**How it reaches the app.**
+
+```mermaid
+sequenceDiagram
+  participant Agent as Agent (gentle-pane)
+  participant Server as gentle-shell-server (same machine)
+  participant App as Gentle Shell Desktop
+  Agent->>Server: pane {id, session, token, op} (local endpoint)
+  Server->>App: pane_request {id, session, op}
+  App-->>Server: pane_result {id, ok | error}
+  Server-->>Agent: pane_done {id, ok} | error
+```
+
+- **Who may ask.** The server gives each agent it starts `GENTLE_SHELL_SESSION` (its session id) and `GENTLE_SHELL_PANE_TOKEN` (a random 256-bit token), puts `<server state>/bin`, with `gentle-pane` in it, first on the agent's PATH, and appends `<server state>/pane-instructions.md` (how to use it) to the agent's system prompt, after any instructions its launch brings. `pane` is accepted only from the server's local endpoint and only with that session's token.
+- **Which app.** Only a desktop app attached with `"panes": true` and allowed to run programs there (the same rule as terminals: never phone access, never someone let in only by `--tailnet-allow-identified`). With several, the one that last attached, sent a request or answered a question in that session. Every window of that app is asked; the first one showing the session answers.
+- **The wait.** The server waits 10 seconds for `pane_result`, or for `wait`, its `--timeout` plus 5 seconds; `gentle-pane` waits that long plus a margin for the server to say so. A terminal or agent on another machine that `split` can't show (too late, or its pane closed meanwhile) is ended or closed there before the answer: a terminal on its own connection, its `terminal_close` written before that connection closes, else on a fresh one; a failure is logged and may leave it running there, where it is listed and can be ended.
+
+**What it prints.** `split`: one line (`Opened a terminal pane (right) in /home/me/app: p7`; `(below)`, or `in a tab of its own` when there was no room beside the conversation). `list`: a table, or JSON with `--json`. `read`: the lines. `wait`, `run`, `keys` and `close`: nothing. Success exits 0. A usage mistake exits 2 (`Error: … Run gentle-pane --help.`). Anything else exits 1 with `Error: <reason>` on stderr:
+
+| Message | Why |
+| --- | --- |
+| `not inside a Gentle Shell session (GENTLE_SHELL_SESSION is not set)` | The agent wasn't started by the server (or the variable was removed). |
+| `<dir> is not a folder` | `split`'s `--cwd`, or the current folder, doesn't exist. |
+| `gentle-shell-server is not running on this machine` | No server answers at the local endpoint. |
+| `this session's pane token doesn't match` / `there is no such session` | The id or token isn't that session's. |
+| `no Gentle Shell Desktop is showing this session` | No app attached to it controls panes: none open, only phones, or an app too old to send `panes`. |
+| `no pane in Gentle Shell Desktop shows this session` | The app is attached but no window shows the session in a pane. |
+| `no pane <id> in this tab` | No pane with that id in the agent's tab (it closed, moved to another tab, or never was). |
+| `<id> is not a terminal` | `read`, `wait`, `run` or `keys` on an agent or another kind of pane. |
+| `an agent can't close its own pane` | `close` named the agent's own pane. |
+| `the person was asked to confirm closing <id>` | Closing it needs a confirmation (an agent at work, unsaved edits); the app asked, and the pane stays unless the person confirms. |
+| `<id> didn't close` | `close` on a pane of this computer that stayed open with nobody asked to confirm. |
+| `<id>'s terminal has exited` | `run` or `keys` on a terminal whose shell has ended. |
+| `<id>'s terminal didn't end` | `close` on another machine's terminal that machine didn't end in time. |
+| `<text> didn't appear in <id> within <s> seconds` | `wait` timed out. |
+| `this machine's server doesn't offer terminals` | `split --terminal` for another machine whose server has none (Windows, or an older server). |
+| `the pane showing this session isn't open` | Its tab isn't open yet, so the pane couldn't go beside it. |
+| `the pane took too long to open` | The terminal or agent on another machine started too close to the 10 seconds (the app gives up 2 seconds sooner, as the server's wait started first); it is ended or closed there, never shown late, and a failure to end it is logged. |
+| `the pane request couldn't be read` / `the app sent an answer this server can't read (update Gentle Shell Desktop)` | The app and the server don't speak the same version of the request: update the older one. |
+| `the app didn't answer within <s> seconds` | No `pane_result` in time (10, or `wait`'s timeout plus 5). |
+| `the app showing this session went away` / `gentle-shell-server stopped before answering` | A connection closed mid-wait. |
+
+The request reaches the window through its focused element, as the app's other remote messages do: while a dialog has the focus, it may answer that no pane shows the session.
+
+Not done: agents of the WSL and command backends (they run outside the server, so they have no `gentle-pane`), and panes outside the agent's own tab.
 
 ## The Gentle Desktop channel through the relay
 
@@ -539,7 +626,7 @@ ssh host gentle-shell-server rpc <id>       # the same from another machine
 > {"type":"extension_ui_response","id":"q1","confirmed":true}
 ```
 
-End of input (once the commands sent have their responses), and on Unix Ctrl+C or SIGTERM, detach and exit with 0: the agent runs on (on Windows Ctrl+C ends it at once, see the Windows notes above). If the session ends (closed, its agent stopped, the server stopped), `rpc` says so on stderr and exits with 1. It never starts an agent of its own and never opens the session's file. Not done: Gentle Shell using the server by itself, or the server opening terminal panes (tmux, herdr).
+End of input (once the commands sent have their responses), and on Unix Ctrl+C or SIGTERM, detach and exit with 0: the agent runs on (on Windows Ctrl+C ends it at once, see the Windows notes above). If the session ends (closed, its agent stopped, the server stopped), `rpc` says so on stderr and exits with 1. It never starts an agent of its own and never opens the session's file. Not done: Gentle Shell using the server by itself. An agent asks the app showing its session to open and control the panes of its tab with `gentle-pane` ([above](#panes-an-agent-opens-and-controls-gentle-pane)); the server opens no panes of its own (tmux, herdr).
 
 ## Security in one table
 
@@ -549,6 +636,7 @@ End of input (once the commands sent have their responses), and on Unix Ctrl+C o
 | Who can connect? | Phone access: the host's owner in Tailscale, through `tailscale serve` (its `Tailscale-User-Login`). SSH: whoever sshd admits. Tailscale: the machine's owner (by `tailscale whois`); with `--tailnet-allow-identified` anyone Tailscale identifies, who can read the machine list but not change it or the host. Pairing host: devices that paired with a one-time code, confirmed by the owner on that machine, and whose key it still lists; they can't change pairing, choose how an agent starts, or stop the server. |
 | Locally, on the server's machine? | Unix: a socket in a 0700 folder. Windows: `127.0.0.1` plus a 256-bit token in the account's `%LOCALAPPDATA%`, compared in constant time. |
 | What can a client do? | What the person could do at that machine's own app: run prompts, answer questions, open and close sessions, list folders. The machine's owner (local, SSH, a paired device, the owner over the tailnet) may also run a program there directly (`exec`), read its Engram (`engram`, read-only), list and read its files (`fs_list`, `fs_read`, read-only), sign in to model providers there with its own helper (`login_open`, `login_input`, `login_close`) and, on Linux and macOS, open a terminal there. Nothing an account there couldn't. |
+| Can an agent open and control panes? | Only in the tab that shows its own session (`gentle-pane`): it asks its machine's server over the local endpoint with the session's token, and the desktop app showing that session opens the terminal or agent with its own grant. It can read what that tab's terminals print and type into them, the ones you opened included, and close any pane there but its own. Phones never get the request. Commands and keys it sends go in without confirmation, as the agent could already run them. |
 | Encryption | SSH, WireGuard (Tailscale), or TLS with a pinned key (pairing host). |
 
 More in [`security.md`](security.md).

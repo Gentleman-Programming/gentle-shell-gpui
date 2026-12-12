@@ -1,6 +1,8 @@
 //! Pane size math: minimum pane sizes and split fits, the tiling direction
 //! for a new pane, and where a dragged pane lands.
 
+use pi_rpc::remote::pane::Direction;
+
 use super::*;
 
 /// Smallest useful pane; splits and divider drags stop here.
@@ -30,6 +32,34 @@ pub(super) fn tile_axis(w: f32, h: f32) -> Option<SplitAxis> {
     [long, short]
         .into_iter()
         .find(|axis| fits_split(*axis, w, h))
+}
+
+/// How a pane an agent asked for splits a `w`×`h` pane (`size`, `None` when
+/// unknown): along `direction` when the agent named one, else the side
+/// tiling picks (beside when nothing fits or the size is unknown); and
+/// whether both halves fit there, else the new pane gets a tab of its own
+/// (as it does when a tab is what was asked).
+pub(super) fn agent_split(
+    direction: Option<Direction>,
+    size: Option<(f32, f32)>,
+) -> (SplitAxis, bool) {
+    let axis = match direction {
+        Some(Direction::Right) => SplitAxis::Horizontal,
+        Some(Direction::Down) => SplitAxis::Vertical,
+        Some(Direction::Tab) => return (SplitAxis::Horizontal, false),
+        None => size
+            .and_then(|(w, h)| tile_axis(w, h))
+            .unwrap_or(SplitAxis::Horizontal),
+    };
+    (axis, size.is_none_or(|(w, h)| fits_split(axis, w, h)))
+}
+
+/// The side a split along `axis` puts the new pane on, as an agent reads it.
+pub(super) fn direction_of(axis: SplitAxis) -> Direction {
+    match axis {
+        SplitAxis::Horizontal => Direction::Right,
+        SplitAxis::Vertical => Direction::Down,
+    }
 }
 
 /// Where a pane dragged over another one lands: near an edge it moves to
@@ -127,7 +157,41 @@ pub(super) fn leaf_sizes(
 
 #[cfg(test)]
 mod tests {
-    use super::{DropZone, SplitAxis, tile_axis};
+    use super::{Direction, DropZone, SplitAxis, agent_split, direction_of, tile_axis};
+
+    #[test]
+    fn an_agents_split_goes_where_it_asked_else_where_tiling_would() {
+        use Direction::{Down, Right, Tab};
+        use SplitAxis::{Horizontal, Vertical};
+        let wide = Some((1200., 800.));
+        let cases = [
+            ((Some(Right), wide), (Horizontal, true)),
+            ((Some(Down), wide), (Vertical, true)),
+            // Asked for a side that doesn't fit: that side, in a tab of its own.
+            ((Some(Right), Some((500., 800.))), (Horizontal, false)),
+            ((Some(Down), Some((1200., 300.))), (Vertical, false)),
+            // No side asked: the longer one while it fits, else the other.
+            ((None, wide), (Horizontal, true)),
+            ((None, Some((600., 800.))), (Vertical, true)),
+            ((None, Some((640., 500.))), (Vertical, true)),
+            // Neither fits: beside, in a tab of its own.
+            ((None, Some((500., 300.))), (Horizontal, false)),
+            // Size unknown: as asked, else beside.
+            ((None, None), (Horizontal, true)),
+            ((Some(Down), None), (Vertical, true)),
+            // A tab asked for: a tab of its own, whatever the room.
+            ((Some(Tab), wide), (Horizontal, false)),
+        ];
+        for ((direction, size), expected) in cases {
+            assert_eq!(
+                agent_split(direction, size),
+                expected,
+                "{direction:?} {size:?}"
+            );
+        }
+        assert_eq!(direction_of(Horizontal), Right);
+        assert_eq!(direction_of(Vertical), Down);
+    }
 
     #[test]
     fn tiling_splits_the_longer_side_while_it_fits() {

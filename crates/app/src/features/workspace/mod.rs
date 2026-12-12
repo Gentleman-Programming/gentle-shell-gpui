@@ -50,6 +50,7 @@ use crate::shared::ui;
 use gentle_core::commands::Screen;
 
 mod actions;
+mod agent_panes;
 mod badge;
 mod browser_pane;
 mod closed;

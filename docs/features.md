@@ -7,7 +7,7 @@ Everything the Gentle Shell app does, screen by screen. The [README](../README.m
 | Section | What's in it |
 | --- | --- |
 | [How it works](#how-it-works) | One Gentle Shell per tab, and the limits of an RPC host. |
-| [Your workspace](#your-workspace) | Workspaces and tiling, vertical tabs, `gsd` and the folder explorer, terminals, files, Git, the command palette, sessions, instances and notifications. |
+| [Your workspace](#your-workspace) | Workspaces and tiling, vertical tabs, `gsd` and the folder explorer, terminals, panes the agent opens, files, Git, the command palette, sessions, instances and notifications. |
 | [The conversation](#the-conversation) | Start screen, streaming answers and tool cards, the composer, attachments, session chips, changed files and sounds. |
 | [Generative UI](#generative-ui) | Diagrams, panels, run plans, change review, sequence diagrams, data models, state machines, timelines and HTML pages. |
 | [Agents and control](#agents-and-control) | Agents, profiles, permissions, review mode, where agents run, providers, and usage. |
@@ -130,6 +130,21 @@ Ctrl+C still interrupts, and pressed twice within 700 ms at an idle prompt it al
 On Windows and Linux a focused terminal also receives the app's Ctrl+T, Ctrl+W, Ctrl+B, Ctrl+K, Ctrl+O, Ctrl+Q, Ctrl+[ and Ctrl+] chords, the control keys a shell or Vim relies on; outside a terminal those keys keep their command, and inside one the Shift chords (Ctrl+Shift+T, Ctrl+Shift+W…) still work, and F6 / Shift+F6 move to the next / previous pane. Ctrl+1…9 also stay with the shell (Ctrl+2…8 are terminal control codes, Ctrl+6 is Vim's alternate buffer), so the tab chords work everywhere except a focused terminal. Alt+1…9 stay with the shell too (its digit argument in readline or Emacs), so the workspace N chords also work everywhere except a focused terminal. The next / previous workspace and agent chords (Ctrl+Alt+Page Down / Up, Ctrl+Shift+Page Down / Up) stay the app's inside a terminal. On Windows, AltGr characters (`@`, `#`, `[`, `€`… on Spanish or German layouts) are typed into the terminal as text.
 
 To keep Ctrl for terminals and the composer altogether, **Configuration → Keyboard → Command key** (Linux only) switches the app's own shortcuts from Ctrl (the default) to Super, the Windows key: Super takes Ctrl's place in each of them (Super+K opens the palette, Super+W closes the pane, Super+Shift+T opens a terminal tab), and Ctrl+letter then reaches a terminal or the composer untouched. The change applies at once, without a restart, and is saved in the app's settings. A chord the desktop keeps for Super stays on Ctrl, because the desktop acts on it before the app sees it; the setting lists them for the desktop in use (GNOME: Super alone, Super+L, Super+A, Super+V, Super+Tab, Super+1…9…; KDE Plasma: Meta+W, Meta+E, Meta+T…; any other desktop: both lists), and Keyboard › Shortcuts shows each shortcut's keys in use. Hints and tooltips name the key chosen. Editing keys inside a view (Copy, Paste, Undo, Save, Select all in the file tree, the editor and a canvas) stay on Ctrl, as in any Linux editor. On Windows the setting is not offered and the app's shortcuts stay on Ctrl: Windows keeps Win with any letter or digit for itself (Win+L, Win+D, Win+E, Win+K, Win+1…), so Super could only take a scattered few of them. On macOS ⌘ is the command key and nothing changes.
+
+---
+
+### Panes the agent opens — Ask for a terminal beside you
+
+Ask the agent to "open a terminal beside us", "start another agent below" or "run the dev server in a pane" and it splits the pane that shows your conversation: a terminal (running the command, if you asked for one) or another agent, in the folder you're working in, on the agent's own machine. When you ask, it can also list the panes of its tab, read what a terminal printed, wait for a server to come up, type a command or keys (Ctrl+C) into a terminal, and close a pane. Your tab and focus stay where they are.
+
+<details>
+<summary><kbd>More</kbd> <strong>How the agent does it</strong></summary>
+
+<br>
+
+The agent runs `gentle-pane` (`split`, `list`, `read`, `wait`, `run`, `keys`, `close`), which the server that starts the agent teaches it, on this computer or another one; you don't have to name the commands. Say where ("on the right", "below") to choose the side, otherwise the app picks one that fits; when nothing fits, the new pane gets a tab of its own in the same workspace. The pane opens even if the conversation's tab isn't the one shown. A command it passes runs once in the new terminal, without asking. It reaches every terminal and agent pane of the conversation's tab, including terminals you opened there: it can read what they print and type into them without asking, and close any of them but its own pane, as its × does. Panes in other tabs are out of its reach. On a remote machine's tab the terminal or agent opens on that machine (a terminal needs its server to offer terminals: Linux or macOS). Agents running in WSL or through a command backend can't do this yet. Details in [Remote work](remote.md#panes-an-agent-opens-and-controls-gentle-pane).
+
+</details>
 
 ---
 

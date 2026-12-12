@@ -377,7 +377,7 @@ pub fn uninstall(paths: &Paths) -> Result<()> {
 }
 
 /// This program, as the service should run it.
-fn dunce_exe() -> Result<PathBuf> {
+pub(crate) fn dunce_exe() -> Result<PathBuf> {
     let exe = std::env::current_exe()?;
     Ok(std::fs::canonicalize(&exe)
         .map(|path| strip_verbatim(&path))

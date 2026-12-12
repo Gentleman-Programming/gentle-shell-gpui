@@ -16,32 +16,33 @@ const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 
 /// A stand-in for `gentle-shell --mode rpc`: it answers every command with
 /// success, `get_messages` with one message ("hello", or `$GENTLE_UI_MODE`
-/// when set, with ` prompt=<file>` when started with
-/// `--append-system-prompt <file>`, or "resumed <file>" when started with
-/// `--session <file>`), `get_state` naming its conversation file
-/// `conversation.jsonl` in its folder, `ask` with a confirm dialog whose id
-/// is the command's `tag`, `run` and `settle` with a run's start and end,
-/// `say` with the user's prompt "Fix the titles", `name` with the session
-/// named "Auth fixes", `crash` by exiting with 3, `job` with a background job
-/// that runs and `jobend` with that job done, `latestart` with an
-/// `agent_start` a second after it was written, `held-turn` answering at
-/// once and starting only when told, `slow-turn` answering after three
-/// seconds then starting one second after its answer, `fails` with a failed
-/// response, a `prompt` or `steer` whose message says `reject` with a failed
-/// response and nothing else, `slow` with its answer a second later, from a
-/// subshell so the stand-in reads commands meanwhile, and an Agent UI event
-/// with the outcome widget, its `reply` back. `no-state` makes every
-/// `get_state` after it fail, and `slow-state` makes it answer two seconds
-/// later from a subshell (so the stand-in reads commands meanwhile), noting
-/// that read in `slow-state-read`, both to test a conversation file that
-/// can't be read in time. Each start appends
-/// its pid and its arguments to `agents.pids` and `agents.args` in the
-/// server's state folder.
+/// when set, or "resumed <file>" when started with `--session <file>`),
+/// `get_state` naming its conversation file `conversation.jsonl` in its
+/// folder, `ask` with a confirm dialog whose id is the command's `tag`,
+/// `run` and `settle` with a run's start and end, `say` with the user's
+/// prompt "Fix the titles", `name` with the session named "Auth fixes",
+/// `crash` by exiting with 3, `env` with its `GENTLE_SHELL_SESSION`,
+/// `GENTLE_SHELL_PANE_TOKEN`, `PATH` and each `--append-system-prompt`
+/// argument in order (`prompts`), `job` with a background job that runs
+/// and `jobend` with that job done, `latestart` with an `agent_start` a
+/// second after it was written, `held-turn` answering at once and starting
+/// only when told, `slow-turn` answering after three seconds then starting
+/// one second after its answer, `fails` with a failed response, a `prompt`
+/// or `steer` whose message says `reject` with a failed response and
+/// nothing else, `slow` with its answer a second later, from a subshell so
+/// the stand-in reads commands meanwhile, and an Agent UI event with the
+/// outcome widget, its `reply` back. `no-state` makes every `get_state`
+/// after it fail, and `slow-state` makes it answer two seconds later from a
+/// subshell (so the stand-in reads commands meanwhile), noting that read in
+/// `slow-state-read`, both to test a conversation file that can't be read
+/// in time. Each start appends its pid and its arguments to `agents.pids`
+/// and `agents.args` in the server's state folder.
 const STAND_IN: &str = r#"#!/bin/sh
 message=${GENTLE_UI_MODE:-hello}
+prompts=
 prev=
 for arg; do
-  [ "$prev" = --append-system-prompt ] && message="$message prompt=$arg"
+  [ "$prev" = --append-system-prompt ] && prompts="$prompts,\"$arg\""
   [ "$prev" = --session ] && message="resumed $arg"
   prev=$arg
 done
@@ -62,6 +63,7 @@ while IFS= read -r line; do
   data='{}'
   case "$line" in
     *'"type":"get_messages"'*) data="{\"messages\":[{\"role\":\"user\",\"content\":\"$message\"}]}" ;;
+    *'"type":"env"'*) data="{\"session\":\"$GENTLE_SHELL_SESSION\",\"token\":\"$GENTLE_SHELL_PANE_TOKEN\",\"path\":\"$PATH\",\"prompts\":[${prompts#,}]}" ;;
     *'"type":"no-state"'*) [ -d "$GENTLE_SHELL_SERVER_DIR" ] && : > "$GENTLE_SHELL_SERVER_DIR/no-state" ;;
     *'"type":"slow-state"'*) [ -d "$GENTLE_SHELL_SERVER_DIR" ] && : > "$GENTLE_SHELL_SERVER_DIR/slow-state" ;;
     *'"type":"get_state"'*)
@@ -4894,11 +4896,18 @@ fn a_local_client_chooses_how_an_agent_starts_and_restarts_it_under_the_same_id(
         .unwrap()
         .to_string();
     client.send(&relay::attach(&session)).unwrap();
-    // The server's own gentle-shell, with the tab's variable and the app's
-    // instructions.
+    // The server's own gentle-shell, with the tab's variable, the app's
+    // instructions and then the server's, once each.
     assert_eq!(
         next(&client, "snapshot")["messages"][0]["content"],
-        format!("chosen prompt={}", prompt.display())
+        "chosen"
+    );
+    client
+        .send(&relay::request(&session, "p1", json!({"type": "env"})))
+        .unwrap();
+    assert_eq!(
+        next(&client, "response")["record"]["data"]["prompts"],
+        json!([prompt, checked_pane_guidance(&scratch)])
     );
 
     // A server has no window: Agent UI events reach the agent.
@@ -4925,6 +4934,14 @@ fn a_local_client_chooses_how_an_agent_starts_and_restarts_it_under_the_same_id(
     assert_eq!(
         next(&client, "snapshot")["messages"][0]["content"],
         format!("resumed {}", conversation.display())
+    );
+    // Restarted, it is told the same, once each.
+    client
+        .send(&relay::request(&session, "p2", json!({"type": "env"})))
+        .unwrap();
+    assert_eq!(
+        next(&client, "response")["record"]["data"]["prompts"],
+        json!([prompt, checked_pane_guidance(&scratch)])
     );
     client.send(&json!({"type": "list"})).unwrap();
     let listed = next(&client, "sessions");
@@ -7686,6 +7703,641 @@ fn a_listed_session_takes_its_first_prompt_then_its_name() {
     );
 }
 
+/// `gentle-pane <args>` as the session's agent runs it: the shim in the
+/// agent's PATH's first folder `bin`, in `cwd`, with `session` and `token`
+/// as the agent was given them.
+fn gentle_pane(
+    scratch: &Scratch,
+    bin: &Path,
+    (session, token): (&str, &str),
+    cwd: &Path,
+    args: &[&str],
+) -> std::process::Child {
+    let mut command = Command::new(bin.join("gentle-pane"));
+    command
+        .args(args)
+        .current_dir(cwd)
+        .env("GENTLE_SHELL_SERVER_DIR", scratch.0.join("state"))
+        .env("GENTLE_SHELL_SESSION", session)
+        .env("GENTLE_SHELL_PANE_TOKEN", token)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command.spawn().unwrap()
+}
+
+/// A finished command's exit code, stdout and stderr.
+fn outcome(output: std::process::Output) -> (Option<i32>, String, String) {
+    (
+        output.status.code(),
+        String::from_utf8(output.stdout).unwrap(),
+        String::from_utf8(output.stderr).unwrap(),
+    )
+}
+
+/// An agent controls the panes of the tab that shows its session: its
+/// agent was given the session's id and pane token and `gentle-pane` on
+/// its PATH, which reaches the server; the server asks the app attached
+/// with `panes` that used the session last, and the command prints what the
+/// app did (where a split opened and its id, the list, a terminal's text),
+/// or why it didn't. A wrong token is refused before any app is asked.
+#[test]
+fn an_agent_controls_its_panes_through_the_app_that_used_its_session_last() {
+    let scratch = Scratch::new("pane");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let first = scratch.client();
+    first
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&first, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    first.send(&relay::attach_with_panes(&session)).unwrap();
+    next(&first, "snapshot");
+    let second = scratch.client();
+    second.send(&relay::attach_with_panes(&session)).unwrap();
+    next(&second, "snapshot");
+    // A client attached without panes (a phone) is never asked.
+    let viewer = scratch.client();
+    viewer.send(&relay::attach(&session)).unwrap();
+    next(&viewer, "snapshot");
+
+    // The first app asks the agent something: it used the session last.
+    first
+        .send(&relay::request(&session, "e1", json!({"type": "env"})))
+        .unwrap();
+    let env = next(&first, "response")["record"]["data"].clone();
+    assert_eq!(env["session"], session.as_str(), "{env}");
+    let token = env["token"].as_str().unwrap().to_string();
+    assert_eq!(token.len(), 64, "256 random bits in hex: {token}");
+    assert!(token.chars().all(|c| c.is_ascii_hexdigit()), "{token}");
+    let bin = scratch.0.join("state/bin");
+    let path = env["path"].as_str().unwrap();
+    assert_eq!(
+        std::env::split_paths(path).next().as_deref(),
+        Some(bin.as_path()),
+        "{path}"
+    );
+    assert!(
+        std::env::split_paths(path).count() > 1,
+        "the agent's own PATH follows: {path}"
+    );
+
+    let split = gentle_pane(
+        &scratch,
+        &bin,
+        (&session, &token),
+        &project,
+        &["split", "--terminal", "--down", "--", "echo", "hi"],
+    );
+    let request = next(&first, "pane_request");
+    assert_eq!(request["session"], session.as_str());
+    assert_eq!(
+        request["op"],
+        json!({"op": "split", "kind": "terminal", "direction": "down",
+            "cwd": project.to_str().unwrap(), "command": ["echo", "hi"]})
+    );
+    let id = request["id"].as_str().unwrap().to_string();
+    // Only the app asked may answer.
+    second
+        .send(&relay::pane_result(
+            &id,
+            &Ok(json!({"pane": "p2", "direction": "right"})),
+        ))
+        .unwrap();
+    assert_eq!(
+        next(&second, "error")["message"],
+        "there is no such pane request"
+    );
+    first
+        .send(&relay::pane_result(
+            &id,
+            &Ok(json!({"pane": "p2", "direction": "down"})),
+        ))
+        .unwrap();
+    assert_eq!(
+        outcome(split.wait_with_output().unwrap()),
+        (
+            Some(0),
+            format!(
+                "Opened a terminal pane (below) in {}: p2\n",
+                project.display()
+            ),
+            String::new()
+        )
+    );
+
+    // Every other op goes the same way; the command prints what the app
+    // answered as the op says.
+    let answered = |args: &[&str], op: Value, answer: Result<Value, String>| {
+        let child = gentle_pane(&scratch, &bin, (&session, &token), &project, args);
+        let request = next(&first, "pane_request");
+        assert_eq!(request["op"], op, "{args:?}");
+        first
+            .send(&relay::pane_result(
+                request["id"].as_str().unwrap(),
+                &answer,
+            ))
+            .unwrap();
+        outcome(child.wait_with_output().unwrap())
+    };
+    let panes = json!([
+        {"id": "p1", "kind": "agent", "machine": "this computer",
+            "cwd": "/w/app", "self": true},
+        {"id": "p2", "kind": "terminal", "machine": "this computer",
+            "cwd": "/w", "self": false},
+    ]);
+    assert_eq!(
+        answered(
+            &["list"],
+            json!({"op": "list"}),
+            Ok(json!({"panes": panes}))
+        ),
+        (
+            Some(0),
+            "ID   KIND      MACHINE        FOLDER\n\
+             p1*  agent     this computer  /w/app\n\
+             p2   terminal  this computer  /w\n"
+                .into(),
+            String::new()
+        )
+    );
+    assert_eq!(
+        answered(
+            &["list", "--json"],
+            json!({"op": "list"}),
+            Ok(json!({"panes": panes}))
+        ),
+        (Some(0), format!("{panes}\n"), String::new())
+    );
+    assert_eq!(
+        answered(
+            &["read", "p2", "--lines", "5"],
+            json!({"op": "read", "pane": "p2", "lines": 5}),
+            Ok(json!({"text": "$ ls\nsrc  Cargo.toml\n"}))
+        ),
+        (Some(0), "$ ls\nsrc  Cargo.toml\n".into(), String::new())
+    );
+    assert_eq!(
+        answered(
+            &["read", "p9"],
+            json!({"op": "read", "pane": "p9", "lines": 50}),
+            Err("no pane p9 in this tab".into())
+        ),
+        (
+            Some(1),
+            String::new(),
+            "Error: no pane p9 in this tab\n".into()
+        )
+    );
+    assert_eq!(
+        answered(
+            &["wait", "p2", "ready", "--timeout", "3"],
+            json!({"op": "wait", "pane": "p2", "text": "ready", "timeout_secs": 3}),
+            Ok(json!({"found": true}))
+        ),
+        (Some(0), String::new(), String::new())
+    );
+    assert_eq!(
+        answered(
+            &["wait", "p2", "ready", "--timeout", "3"],
+            json!({"op": "wait", "pane": "p2", "text": "ready", "timeout_secs": 3}),
+            Ok(json!({"found": false}))
+        ),
+        (
+            Some(1),
+            String::new(),
+            "Error: ready didn't appear in p2 within 3 seconds\n".into()
+        )
+    );
+    assert_eq!(
+        answered(
+            &["wait", "p2", "ready"],
+            json!({"op": "wait", "pane": "p2", "text": "ready", "timeout_secs": 30}),
+            Err("ready didn't appear in p2 within 30 seconds".into())
+        ),
+        (
+            Some(1),
+            String::new(),
+            "Error: ready didn't appear in p2 within 30 seconds\n".into()
+        )
+    );
+    assert_eq!(
+        answered(
+            &["run", "p2", "--", "npm", "run", "dev"],
+            json!({"op": "run", "pane": "p2", "command": ["npm", "run", "dev"]}),
+            Ok(json!({}))
+        ),
+        (Some(0), String::new(), String::new())
+    );
+    assert_eq!(
+        answered(
+            &["keys", "p2", "ctrl-c", "enter"],
+            json!({"op": "keys", "pane": "p2", "keys": ["ctrl-c", "enter"]}),
+            Ok(json!({}))
+        ),
+        (Some(0), String::new(), String::new())
+    );
+    assert_eq!(
+        answered(
+            &["keys", "p2", "--text", "y"],
+            json!({"op": "keys", "pane": "p2", "text": "y"}),
+            Ok(json!({}))
+        ),
+        (Some(0), String::new(), String::new())
+    );
+    assert_eq!(
+        answered(
+            &["close", "p2"],
+            json!({"op": "close", "pane": "p2"}),
+            Ok(json!({}))
+        ),
+        (Some(0), String::new(), String::new())
+    );
+
+    // Now the second app uses it; a relative --cwd is the caller's folder's.
+    second
+        .send(&relay::request(&session, "e2", json!({"type": "env"})))
+        .unwrap();
+    next(&second, "response");
+    let split = gentle_pane(
+        &scratch,
+        &bin,
+        (&session, &token),
+        scratch.project(),
+        &["split", "--agent", "--cwd", "project"],
+    );
+    let request = next(&second, "pane_request");
+    assert_eq!(
+        request["op"],
+        json!({"op": "split", "kind": "agent", "cwd": project.to_str().unwrap()})
+    );
+    second
+        .send(&relay::pane_result(
+            request["id"].as_str().unwrap(),
+            &Err("there's no room for it".into()),
+        ))
+        .unwrap();
+    assert_eq!(
+        outcome(split.wait_with_output().unwrap()),
+        (
+            Some(1),
+            String::new(),
+            "Error: there's no room for it\n".into()
+        )
+    );
+
+    let wrong = gentle_pane(
+        &scratch,
+        &bin,
+        (&session, "wrong"),
+        &project,
+        &["split", "--terminal"],
+    );
+    assert_eq!(
+        outcome(wrong.wait_with_output().unwrap()),
+        (
+            Some(1),
+            String::new(),
+            "Error: this session's pane token doesn't match\n".into()
+        )
+    );
+}
+
+/// `gentle-shell-server pane …` (what `gentle-pane` runs) with a usage
+/// mistake, outside a session, or with no server: why, on stderr, with an
+/// exit code a script tells apart; `--help` on stdout.
+#[test]
+fn gentle_pane_says_what_is_wrong_before_asking_anyone() {
+    let scratch = Scratch::new("panecli");
+    let pane = |args: &[&str], vars: &[(&str, &str)]| {
+        let mut command = scratch.command("pane");
+        command
+            .args(args)
+            .env_remove("GENTLE_SHELL_SESSION")
+            .env_remove("GENTLE_SHELL_PANE_TOKEN")
+            .current_dir(scratch.project());
+        for (key, value) in vars {
+            command.env(key, value);
+        }
+        outcome(command.output().unwrap())
+    };
+    assert_eq!(
+        pane(&["split"], &[]),
+        (
+            Some(2),
+            String::new(),
+            "Error: Choose one of --terminal or --agent. Run gentle-pane --help.\n".into()
+        )
+    );
+    for usage in [
+        (
+            &["read", "3"][..],
+            "Error: Pane ids look like p3. Run gentle-pane --help.\n",
+        ),
+        (
+            &["wait", "p3", "ok", "--timeout", "301"],
+            "Error: --timeout needs seconds from 1 to 300. Run gentle-pane --help.\n",
+        ),
+        (
+            &["run", "p3", "ls"],
+            "Error: run needs -- and the command to run. Run gentle-pane --help.\n",
+        ),
+        (
+            &["keys", "p3", "f1", "ctrl-1"],
+            "Error: Unknown keys: f1, ctrl-1 (keys: enter, tab, esc, backspace, up, down, left, right, ctrl-<letter>). Run gentle-pane --help.\n",
+        ),
+        (
+            &["close"],
+            "Error: close needs a pane id (see gentle-pane list). Run gentle-pane --help.\n",
+        ),
+        (
+            &["move", "p3"],
+            "Error: Unknown command: move. Run gentle-pane --help.\n",
+        ),
+    ] {
+        let (args, stderr) = usage;
+        assert_eq!(
+            pane(args, &[]),
+            (Some(2), String::new(), stderr.to_string()),
+            "{args:?}"
+        );
+    }
+    for help in [
+        &["--help"][..],
+        &["list", "--help"],
+        &["keys", "p3", "--help"],
+    ] {
+        assert_eq!(
+            pane(help, &[]),
+            (
+                Some(0),
+                format!("{}\n", pi_rpc::remote::pane::HELP),
+                String::new()
+            ),
+            "{help:?}"
+        );
+    }
+    assert_eq!(
+        pane(&["split", "--terminal"], &[]),
+        (
+            Some(1),
+            String::new(),
+            "Error: not inside a Gentle Shell session (GENTLE_SHELL_SESSION is not set)\n".into()
+        )
+    );
+    assert_eq!(
+        pane(&["split", "--terminal"], &[("GENTLE_SHELL_SESSION", "s1")]),
+        (
+            Some(1),
+            String::new(),
+            "Error: not inside a Gentle Shell session (GENTLE_SHELL_PANE_TOKEN is not set)\n"
+                .into()
+        )
+    );
+    let inside = [
+        ("GENTLE_SHELL_SESSION", "s1"),
+        ("GENTLE_SHELL_PANE_TOKEN", "t"),
+    ];
+    assert_eq!(
+        pane(&["split", "--terminal", "--cwd", "nowhere"], &inside),
+        (
+            Some(1),
+            String::new(),
+            format!(
+                "Error: {} is not a folder\n",
+                std::fs::canonicalize(scratch.project())
+                    .unwrap()
+                    .join("nowhere")
+                    .display()
+            )
+        )
+    );
+    for args in [&["split", "--terminal"][..], &["list"]] {
+        assert_eq!(
+            pane(args, &inside),
+            (
+                Some(1),
+                String::new(),
+                "Error: gentle-shell-server is not running on this machine\n".into()
+            ),
+            "{args:?}"
+        );
+    }
+}
+
+/// The file the server gives every agent it starts with
+/// `--append-system-prompt`: how to open a pane with `gentle-pane`.
+fn checked_pane_guidance(scratch: &Scratch) -> PathBuf {
+    let file = scratch.0.join("state").join("pane-instructions.md");
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("`gentle-pane split --terminal`"), "{text}");
+    assert!(
+        text.contains("`in a tab of its own`, that pane is outside your tab"),
+        "{text}"
+    );
+    file
+}
+
+/// An agent opened with no launch (a remote app's `open`) is still told
+/// how to open a pane beside its conversation, once.
+#[test]
+fn every_agent_the_server_starts_is_told_how_to_split_its_pane() {
+    let scratch = Scratch::new("guide");
+    let project = scratch.project().join("project");
+    let client = scratch.client();
+    client
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.send(&relay::attach(&session)).unwrap();
+    next(&client, "snapshot");
+    client
+        .send(&relay::request(&session, "p1", json!({"type": "env"})))
+        .unwrap();
+    assert_eq!(
+        next(&client, "response")["record"]["data"]["prompts"],
+        json!([checked_pane_guidance(&scratch)])
+    );
+}
+
+/// A server that couldn't write `gentle-pane` this run doesn't tell its
+/// agents to run it, even with guidance an older run left.
+#[test]
+fn an_agent_is_not_told_about_gentle_pane_when_the_server_could_not_write_it() {
+    let scratch = Scratch::new("noshim");
+    let state = scratch.0.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    // A file where the shim's folder goes: it can't be written.
+    std::fs::write(state.join("bin"), "").unwrap();
+    std::fs::write(state.join("pane-instructions.md"), "stale").unwrap();
+    let project = scratch.project().join("project");
+    let client = scratch.client();
+    client
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.send(&relay::attach(&session)).unwrap();
+    next(&client, "snapshot");
+    client
+        .send(&relay::request(&session, "p1", json!({"type": "env"})))
+        .unwrap();
+    assert_eq!(
+        next(&client, "response")["record"]["data"]["prompts"],
+        json!([])
+    );
+}
+
+/// Session `session`'s agent's `GENTLE_SHELL_PANE_TOKEN`, asked through
+/// `client`, attached to it, under `id`.
+fn pane_token(client: &Connection, session: &str, id: &str) -> String {
+    client
+        .send(&relay::request(session, id, json!({"type": "env"})))
+        .unwrap();
+    next(client, "response")["record"]["data"]["token"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// A restarted session's agent is given the token it had, and the server
+/// still accepts it.
+#[test]
+fn a_restarted_session_keeps_its_pane_token() {
+    let scratch = Scratch::new("panerestart");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let app = scratch.client();
+    app.send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&app, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    app.send(&relay::attach_with_panes(&session)).unwrap();
+    next(&app, "snapshot");
+    let token = pane_token(&app, &session, "e1");
+
+    app.send(&relay::restart(
+        &session,
+        project.to_str().unwrap(),
+        None,
+        None,
+    ))
+    .unwrap();
+    next(&app, "detached");
+    app.send(&relay::attach_with_panes(&session)).unwrap();
+    next(&app, "snapshot");
+    assert_eq!(pane_token(&app, &session, "e2"), token);
+
+    let split = gentle_pane(
+        &scratch,
+        &scratch.0.join("state/bin"),
+        (&session, &token),
+        &project,
+        &["split", "--terminal", "--right"],
+    );
+    let request = next(&app, "pane_request");
+    app.send(&relay::pane_result(
+        request["id"].as_str().unwrap(),
+        &Ok(json!({"pane": "p2", "direction": "right"})),
+    ))
+    .unwrap();
+    assert_eq!(outcome(split.wait_with_output().unwrap()).0, Some(0));
+}
+
+/// A session woken from hibernation: its new agent is told the same
+/// session and pane token, finds `gentle-pane` first on its PATH and is
+/// told how to use it, so `gentle-pane` works as before it slept.
+#[test]
+fn a_woken_session_keeps_its_pane_token_and_gentle_pane() {
+    let scratch = Scratch::new("panewake");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let app = scratch.client();
+    app.send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&app, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    app.send(&relay::attach_with_panes(&session)).unwrap();
+    next(&app, "snapshot");
+    let token = pane_token(&app, &session, "e1");
+
+    quiet();
+    hibernated(&app, &session);
+    // Still attached: a request wakes it, and the new agent is told the
+    // same session, token, PATH and guidance.
+    app.send(&relay::request(&session, "e2", json!({"type": "env"})))
+        .unwrap();
+    let env = next(&app, "response")["record"]["data"].clone();
+    assert_eq!(agents_started(&scratch).len(), 2);
+    assert_eq!(env["session"], session.as_str());
+    assert_eq!(env["token"], token.as_str());
+    let bin = scratch.0.join("state/bin");
+    assert_eq!(
+        std::env::split_paths(env["path"].as_str().unwrap()).next(),
+        Some(bin.clone())
+    );
+    assert_eq!(env["prompts"], json!([checked_pane_guidance(&scratch)]));
+
+    let split = gentle_pane(
+        &scratch,
+        &bin,
+        (&session, &token),
+        &project,
+        &["split", "--terminal", "--right"],
+    );
+    let request = next(&app, "pane_request");
+    app.send(&relay::pane_result(
+        request["id"].as_str().unwrap(),
+        &Ok(json!({"pane": "p2", "direction": "right"})),
+    ))
+    .unwrap();
+    assert_eq!(outcome(split.wait_with_output().unwrap()).0, Some(0));
+}
+
+/// A server that stops while `gentle-pane` waits for the app: the command
+/// says so at once, not that the app took too long.
+#[test]
+fn pane_split_says_when_the_server_stopped_before_answering() {
+    let scratch = Scratch::new("panestop");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let app = scratch.client();
+    app.send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&app, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    app.send(&relay::attach_with_panes(&session)).unwrap();
+    next(&app, "snapshot");
+    let token = pane_token(&app, &session, "e1");
+
+    let split = gentle_pane(
+        &scratch,
+        &scratch.0.join("state/bin"),
+        (&session, &token),
+        &project,
+        &["split", "--terminal"],
+    );
+    next(&app, "pane_request");
+    assert!(scratch.command("stop").output().unwrap().status.success());
+    assert_eq!(
+        outcome(split.wait_with_output().unwrap()),
+        (
+            Some(1),
+            String::new(),
+            "Error: gentle-shell-server stopped before answering\n".into()
+        )
+    );
+}
+
 fn bot_delete_request(bot: &Value) -> Value {
     json!({"type": "bot_delete", "id": "delete", "botId": bot})
 }
@@ -7929,10 +8581,16 @@ fn state_dir(scratch: &Scratch) -> PathBuf {
 /// What the server started each of its agents with, oldest first: the
 /// stand-in records its arguments there.
 fn agents_started(scratch: &Scratch) -> Vec<String> {
+    // Without the `gentle-pane` guidance every agent gets: the tests of
+    // panes check it on their own (`env`'s `prompts`).
+    let guidance = format!(
+        " --append-system-prompt {}",
+        state_dir(scratch).join("pane-instructions.md").display()
+    );
     std::fs::read_to_string(state_dir(scratch).join("agents.args"))
         .unwrap_or_default()
         .lines()
-        .map(str::to_string)
+        .map(|args| args.replacen(&guidance, "", 1))
         .collect()
 }
 

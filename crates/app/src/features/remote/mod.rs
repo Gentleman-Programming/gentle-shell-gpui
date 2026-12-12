@@ -51,8 +51,8 @@ pub(crate) use machines::attach_deferred;
 pub(crate) use machines::set_terminal_list;
 pub(crate) use machines::{
     AssignmentDelivery, AssignmentHistory, AssignmentRun, BotCreateError, IdleTimeout,
-    close_detached_terminal, create_bot, follow_shell_folders, login_target, refresh_assignments,
-    refresh_bots, refresh_idle_timeouts, refresh_terminals, refuse_bot_delete,
+    close_detached_terminal, create_bot, follow_shell_folders, login_target, machine_name,
+    refresh_assignments, refresh_bots, refresh_idle_timeouts, refresh_terminals, refuse_bot_delete,
     request_assignment_run, request_bot_daily, request_bot_delete, set_idle_timeout, shell_focused,
     shell_wrote, start_new_assignment, submit_assignment, take_bot_delete_refusal, terminal_ended,
     terminal_machine, terminal_target,
@@ -62,7 +62,7 @@ pub use machines::{
     engram_folder, engram_machines, files_folder, follow, is_server, make_host, offers_close_undo,
     offers_engram, offers_exec, offers_files, open_session, opening as opening_session,
     remove as remove_machine, rename as rename_machine, serves, session_cwd, session_folder,
-    start_here, terminal_folder, this_machine,
+    session_ref, start_here, start_session, terminal_folder, this_machine,
 };
 #[cfg(test)]
 pub(crate) use machines::{reconnect, serve_machine};
@@ -90,6 +90,120 @@ pub struct SessionRef {
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = remote, no_json)]
 pub struct OpenSession(pub SessionRef);
+
+/// An agent of the machine whose key is `machine` asked its server for
+/// `op` on the panes of the tab that shows its session `session`
+/// (`gentle-pane`, the server's `pane_request`): the workspace showing it
+/// does it and answers on `answer`.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = remote, no_json)]
+pub struct PaneRequest {
+    pub machine: String,
+    pub session: String,
+    pub op: pi_rpc::remote::pane::PaneOp,
+    pub answer: PaneAnswer,
+}
+
+/// Why an agent's pane wasn't split, as its `gentle-pane` prints it: no
+/// pane shows its session, or the request named no folder.
+pub const NO_PANE: &str = "no pane in Gentle Shell Desktop shows this session";
+pub const NO_FOLDER: &str = "the pane request named no folder";
+/// The agent's machine opens no terminals for this computer.
+pub const NO_TERMINALS: &str = "this machine's server doesn't offer terminals";
+
+/// How much sooner than its server an app gives up on a pane: the server's
+/// wait started before the request reached the app.
+const PANE_MARGIN_MS: u64 = 2_000;
+
+/// The one `pane_result` a `pane_request` gets, on the connection of the
+/// machine that sent it. Dropped unanswered (nothing showed the session,
+/// the window or the pane went away first), it says [`NO_PANE`].
+#[derive(Clone)]
+pub struct PaneAnswer(std::sync::Arc<std::sync::Mutex<PendingPane>>);
+
+struct PendingPane {
+    connection: std::sync::Arc<pi_rpc::remote::Connection>,
+    id: String,
+    answered: bool,
+    /// A workspace showing the session took the request: no other splits.
+    claimed: bool,
+    /// When it arrived, on the app's clock.
+    asked: std::time::Instant,
+    /// How long its server waits for the answer ([`wire::pane_wait`]).
+    waits: std::time::Duration,
+}
+
+impl PaneAnswer {
+    /// The answer to request `id`, which arrived `asked` (the app's clock)
+    /// and its server waits `waits` for ([`wire::pane_wait`]).
+    pub(crate) fn new(
+        connection: std::sync::Arc<pi_rpc::remote::Connection>,
+        id: &str,
+        asked: std::time::Instant,
+        waits: std::time::Duration,
+    ) -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(PendingPane {
+            connection,
+            id: id.to_string(),
+            answered: false,
+            claimed: false,
+            asked,
+            waits,
+        })))
+    }
+
+    /// Answer what the op did (`pane_result`'s `ok`), or why it didn't;
+    /// only the first answer is sent.
+    pub fn send(&self, outcome: Result<Value, String>) {
+        self.0.lock().unwrap().send(&outcome);
+    }
+
+    /// Take the request for the workspace that shows the session: `true`
+    /// for the first to ask only, so one pane opens with several windows.
+    pub fn claim(&self) -> bool {
+        !std::mem::replace(&mut self.0.lock().unwrap().claimed, true)
+    }
+
+    /// Whether at `now` (the app's clock) its server stopped waiting for
+    /// the answer (its wait, less [`PANE_MARGIN_MS`]): a pane opened then
+    /// would show up long after its agent heard it failed.
+    pub fn late(&self, now: std::time::Instant) -> bool {
+        let pending = self.0.lock().unwrap();
+        let waited = now.saturating_duration_since(pending.asked);
+        waited
+            >= pending
+                .waits
+                .saturating_sub(std::time::Duration::from_millis(PANE_MARGIN_MS))
+    }
+}
+
+impl PendingPane {
+    fn send(&mut self, outcome: &Result<Value, String>) {
+        if !std::mem::replace(&mut self.answered, true) {
+            let _ = self.connection.send(&wire::pane_result(&self.id, outcome));
+        }
+    }
+}
+
+impl Drop for PendingPane {
+    fn drop(&mut self) {
+        self.send(&Err(NO_PANE.into()));
+    }
+}
+
+impl PartialEq for PaneAnswer {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::fmt::Debug for PaneAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("PaneAnswer")
+            .field(&self.0.lock().unwrap().id)
+            .finish()
+    }
+}
 
 /// Browse the folders of the machine whose key it is, to start a session in
 /// one (the folder explorer, on that machine).
