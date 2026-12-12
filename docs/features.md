@@ -639,6 +639,8 @@ One screen for documentation as code in the workspace's `docs/`: ADRs, C4 diagra
 
 It installs what is missing (the skill into Gentle Shell, the diagram renderer into the app), starts agent tabs that document the project, a feature, a decision (ADR) or what the code changed, and lists every document as current, stale, unverified or with issues (the skill's `docs-check`), each opening on click.
 
+With a tab of another machine focused (its agent, a shell, a diff or file there), the screen acts on that machine and the agent's folder there, and its header names both: **Install** installs the skill there through its `gentle-shell-server`, the asks open a session there with the prompt, and the documents are listed, checked and opened (read-only) there. A machine whose server doesn't run programs or read files for the app yet says so plainly instead. See [Remote access](remote.md#architecture-docs-on-another-machine).
+
 </details>
 
 <p align="right"><a href="#top">Back to top ↑</a></p>

@@ -118,10 +118,15 @@ impl Ask {
 
 impl DocsView {
     fn render_setup(&self, cx: &mut Context<Self>) -> Div {
-        // The docs skill, in Gentle Shell.
+        // The docs skill, in Gentle Shell where it acts.
         let skill_ok = self.skill_ready();
+        // Another machine whose server doesn't run programs: no Install.
+        let runs = self.runs_programs();
         let skill_repo = super::SKILL_SOURCE.trim_start_matches("git:");
         let skill_line = match &self.skill {
+            _ if !runs && !skill_ok => self
+                .why_not(self.reach.exec, "docs.remote.no_exec", cx)
+                .unwrap_or_default(),
             SkillState::Missing => format!(
                 "{} {skill_repo} {}",
                 language::text(cx, "docs.skill.line_missing_prefix"),
@@ -143,37 +148,37 @@ impl DocsView {
             _ => tone_icon(IconName::BookOpen, ui::muted()),
         };
         let installing_skill = matches!(self.skill, SkillState::Installing);
-        let skill = row(
-            skill_icon,
-            language::text(cx, "docs.skill.title"),
-            skill_line,
-        )
-        .when(skill_ok, |d| d.bg(ui::success().opacity(0.08)))
-        .when(!skill_ok, |d| {
-            d.child(
-                ActionButton::new("docs-install-skill")
-                    .small()
-                    .primary()
-                    .icon(Icon::new(if matches!(self.skill, SkillState::Failed(_)) {
-                        IconName::RefreshCw
-                    } else {
-                        IconName::ArrowDown
-                    }))
-                    .label(language::text(
-                        cx,
-                        if installing_skill {
-                            "docs.action.installing"
-                        } else if matches!(self.skill, SkillState::Failed(_)) {
-                            "docs.action.retry"
+        let skill_title = match self.machine() {
+            Some(_) => self.on_machine("docs.skill.title_on", cx),
+            None => language::text(cx, "docs.skill.title"),
+        };
+        let skill = row(skill_icon, skill_title, skill_line)
+            .when(skill_ok, |d| d.bg(ui::success().opacity(0.08)))
+            .when(!skill_ok && runs, |d| {
+                d.child(
+                    ActionButton::new("docs-install-skill")
+                        .small()
+                        .primary()
+                        .icon(Icon::new(if matches!(self.skill, SkillState::Failed(_)) {
+                            IconName::RefreshCw
                         } else {
-                            "docs.action.install"
-                        },
-                    ))
-                    .loading(installing_skill)
-                    .disabled(installing_skill)
-                    .on_click(cx.listener(|this, _, _, cx| this.install_skill(cx))),
-            )
-        });
+                            IconName::ArrowDown
+                        }))
+                        .label(language::text(
+                            cx,
+                            if installing_skill {
+                                "docs.action.installing"
+                            } else if matches!(self.skill, SkillState::Failed(_)) {
+                                "docs.action.retry"
+                            } else {
+                                "docs.action.install"
+                            },
+                        ))
+                        .loading(installing_skill)
+                        .disabled(installing_skill)
+                        .on_click(cx.listener(|this, _, _, cx| this.install_skill(cx))),
+                )
+            });
         // The diagram renderer, in the app.
         let renderer = diagram_renderer(cx).clone();
         let renderer_ok = matches!(renderer, DiagramRenderer::Ready(_));
@@ -321,19 +326,32 @@ impl DocsView {
             )
         })
         .when(self.skill_ready(), |d| {
-            d.child(
-                div()
-                    .px_1()
-                    .text_xs()
-                    .text_color(ui::faint())
-                    .child(language::text(cx, "docs.ask.each_hint")),
-            )
+            let hint = match self.machine() {
+                Some(_) => self.on_machine("docs.ask.each_hint_on", cx),
+                None => language::text(cx, "docs.ask.each_hint"),
+            };
+            d.child(div().px_1().text_xs().text_color(ui::faint()).child(hint))
         })
     }
 
     fn render_docs(&self, cx: &mut Context<Self>) -> Div {
         let section = language::text(cx, "docs.documents.section");
-        let Some(docs) = &self.docs else {
+        let docs = match &self.docs {
+            Some(Ok(docs)) => Some(docs),
+            // Another machine's documents it can't list: why, plainly.
+            Some(Err(why)) => {
+                return labelled(
+                    section,
+                    div()
+                        .px_1()
+                        .text_sm()
+                        .text_color(ui::muted())
+                        .child(why.clone()),
+                );
+            }
+            None => None,
+        };
+        let Some(docs) = docs else {
             return labelled(
                 section,
                 h_flex()
@@ -345,6 +363,14 @@ impl DocsView {
                     .child(language::text(cx, "docs.documents.reading")),
             );
         };
+        // Some folder under docs/ couldn't be read in full: said, not hidden.
+        let incomplete = self.incomplete.then(|| {
+            let note = match self.machine() {
+                Some(_) => self.on_machine("docs.documents.incomplete_on", cx),
+                None => language::text(cx, "docs.documents.incomplete"),
+            };
+            div().px_1().text_xs().text_color(ui::faint()).child(note)
+        });
         if docs.is_empty() {
             return labelled(
                 section,
@@ -359,7 +385,8 @@ impl DocsView {
                         language::text(cx, Ask::Project.title()),
                         language::text(cx, "docs.documents.empty_suffix"),
                     ))),
-            );
+            )
+            .children(incomplete);
         }
         let attention = docs
             .iter()
@@ -390,13 +417,15 @@ impl DocsView {
             .enumerate()
             .map(|(ix, doc)| self.render_doc(ix, doc, cx).into_any_element())
             .collect();
-        group(section, v_flex().gap_1().children(rows), cx).child(
-            div()
-                .px_1()
-                .text_xs()
-                .text_color(ui::faint())
-                .child(summary),
-        )
+        group(section, v_flex().gap_1().children(rows), cx)
+            .child(
+                div()
+                    .px_1()
+                    .text_xs()
+                    .text_color(ui::faint())
+                    .child(summary),
+            )
+            .children(incomplete)
     }
 
     fn render_doc(&self, ix: usize, doc: &Doc, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -455,11 +484,20 @@ impl DocsView {
 
 impl Render for DocsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let folder = self
-            .root
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| self.root.display().to_string());
+        let path = self.folder.path().to_string_lossy();
+        let name = match self.machine() {
+            Some(_) => gentle_core::remote_path::file_name(&path).map(str::to_string),
+            None => self
+                .folder
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned()),
+        };
+        let name = name.unwrap_or_else(|| path.into_owned());
+        // The machine it acts on, when it isn't this computer.
+        let folder = match self.machine() {
+            Some(machine) => format!("{} · {name}", machine.name()),
+            None => name,
+        };
         let loading = self.docs.is_none();
         let (backdrop, panel) = ui::workspace_screen(Some(760.));
         backdrop.occlude().child(ui::pop_in(

@@ -734,7 +734,9 @@ impl SessionView {
     }
 
     /// Follow the other machine's session instead of starting a backend:
-    /// its snapshot comes once its machine is connected.
+    /// its snapshot comes once its machine is connected. The prompt it was
+    /// started with stays pending until that first snapshot is applied
+    /// (`apply_snapshot`), also through a follow that fails and is retried.
     fn follow_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(at) = self.remote.clone() else {
             return;
