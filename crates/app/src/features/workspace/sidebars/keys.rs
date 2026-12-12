@@ -164,7 +164,7 @@ impl Workspace {
         let searching = self.searching(cx);
         (0..self.spaces.len())
             .filter(|space| searching || self.sidebar_space_listed(*space))
-            .flat_map(|space| self.visible_tabs(space, cx))
+            .flat_map(|space| self.accordion_tabs(space, cx))
             .collect()
     }
 
@@ -500,7 +500,7 @@ impl Workspace {
 
 /// How far a list showing `list` must scroll to show all of `row`; `None`
 /// when it already does.
-fn reveal_by(row: Bounds<Pixels>, list: Bounds<Pixels>) -> Option<Pixels> {
+pub(super) fn reveal_by(row: Bounds<Pixels>, list: Bounds<Pixels>) -> Option<Pixels> {
     if row.top() < list.top() {
         Some(list.top() - row.top())
     } else if row.bottom() > list.bottom() {

@@ -180,6 +180,18 @@ fn local_pids() -> bool {
 }
 
 impl SessionsView {
+    /// Whether this is another machine's tab, whose sessions are files on
+    /// that machine: renaming or deleting one would look for it on this
+    /// computer. It says so, naming the machine.
+    fn refuse_remote_manage(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.machine.is_none() {
+            return false;
+        }
+        self.error = Some(self.machine_text("sessions.error.remote_manage", cx));
+        cx.notify();
+        true
+    }
+
     fn open_files(&self) -> Vec<PathBuf> {
         self.open_tabs.iter().map(|tab| tab.file.clone()).collect()
     }
@@ -204,6 +216,9 @@ impl SessionsView {
         cx: &mut Context<Self>,
     ) {
         self.finish_rename(false, window, cx);
+        if self.refuse_remote_manage(cx) {
+            return;
+        }
         let name = match target {
             Target::File(session) => session.name.clone(),
             Target::Shell(entry) => entry.name.clone(),
@@ -359,6 +374,9 @@ impl SessionsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.refuse_remote_manage(cx) {
+            return;
+        }
         self.error = None;
         let target = target.clone();
         let agent = pi_rpc::resolve_homes().agent;
@@ -446,7 +464,7 @@ impl SessionsView {
     fn deleted(&mut self, path: &Path, id: &str) {
         match self.source {
             Source::Shell => self.entries.retain(|entry| entry.id != id),
-            Source::Undecided | Source::Files => {
+            Source::Undecided | Source::Files | Source::Unserved => {
                 self.sessions.retain(|session| session.path != path)
             }
         }
