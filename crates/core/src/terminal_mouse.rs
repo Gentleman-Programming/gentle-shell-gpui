@@ -11,14 +11,20 @@ impl ReportedButtons {
         }
     }
 
-    pub fn release(&mut self, button: u8) -> bool {
-        if button >= 3 {
-            return false;
-        }
-        let mask = 1 << button;
-        let reported = self.0 & mask != 0;
+    /// The reported buttons a release of `button` lets go of: `button`
+    /// when its press was reported, or else every one still held. GPUI
+    /// delivers one release per press but may name another button (macOS
+    /// turns Ctrl+click into a right click), and a held button must not
+    /// stay stuck.
+    pub fn release(&mut self, button: u8) -> Vec<u8> {
+        let own = if button < 3 {
+            self.0 & (1 << button)
+        } else {
+            0
+        };
+        let mask = if own != 0 { own } else { self.0 };
         self.0 &= !mask;
-        reported
+        (0..3).filter(|bit| mask & (1 << bit) != 0).collect()
     }
 
     pub fn motion_code(&self, button: Option<u8>) -> u8 {
@@ -27,11 +33,6 @@ impl ReportedButtons {
             _ => 35,
         }
     }
-}
-
-/// Whether a press belongs to the application rather than local selection.
-pub fn report_press(enabled: bool, shift: bool) -> bool {
-    enabled && !shift
 }
 
 /// Decide whether a changed cell is eligible for motion reporting.
@@ -106,21 +107,36 @@ mod tests {
         let mut buttons = ReportedButtons::default();
         buttons.press(0);
         buttons.press(2);
-        assert!(buttons.release(0));
-        assert!(buttons.release(2));
-        assert!(!buttons.release(0));
+        assert_eq!(buttons.release(0), [0]);
+        assert_eq!(buttons.release(2), [2]);
+        assert!(buttons.release(0).is_empty());
         assert_eq!(buttons.motion_code(Some(2)), 35);
         buttons.press(0);
         assert_eq!(buttons.motion_code(Some(0)), 32);
         assert_eq!(buttons.motion_code(Some(2)), 35);
-        assert!(buttons.release(0));
+        assert_eq!(buttons.release(0), [0]);
     }
 
     #[test]
-    fn selection_and_motion_decisions() {
-        assert!(!report_press(false, false));
-        assert!(!report_press(true, true));
-        assert!(report_press(true, false));
+    fn a_release_under_another_name_lets_go_of_what_is_held() {
+        // Left held, Ctrl added: its release arrives as the right button.
+        let mut buttons = ReportedButtons::default();
+        buttons.press(0);
+        assert_eq!(buttons.release(2), [0]);
+        assert!(buttons.release(0).is_empty());
+        // Ctrl+click reported as right, Ctrl let go: released as left.
+        buttons.press(2);
+        assert_eq!(buttons.release(0), [2]);
+        assert_eq!(buttons.motion_code(Some(2)), 35);
+        // A release that names a held button lets go of that one only.
+        buttons.press(0);
+        buttons.press(2);
+        assert_eq!(buttons.release(0), [0]);
+        assert_eq!(buttons.release(2), [2]);
+    }
+
+    #[test]
+    fn motion_decisions() {
         assert!(!report_motion(false, false, false, true));
         assert!(!report_motion(true, false, false, true));
         assert!(report_motion(true, false, true, true));

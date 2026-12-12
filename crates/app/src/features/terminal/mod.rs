@@ -112,6 +112,9 @@ struct Geometry {
     origin: Point<Pixels>,
     cell: Size<Pixels>,
     dims: TermDims,
+    /// The terminal's modes when it was painted, so a mouse move reads
+    /// whether its program wants motion without taking the terminal's lock.
+    mode: TermMode,
 }
 
 impl Geometry {
@@ -409,6 +412,7 @@ impl TerminalView {
             origin: Point::default(),
             cell: metrics.size,
             dims,
+            mode: TermMode::default(),
         };
         let posix_shell = !cfg!(windows) || !matches!(launch, Launch::Pty(_, None, _));
         let (cwd, relay, pty, shell_idle, error, shell) = match launch {
@@ -1073,7 +1077,9 @@ impl TerminalView {
 
     /// Report `button` at `position` to the shell's program when it asked
     /// for mouse reporting, through [`Self::write`]'s path so a relay pane
-    /// reports too. Whether the bytes were actually sent.
+    /// reports too. Whether the bytes were actually sent: a press or motion
+    /// on the scrollback isn't the program's (it has no row there), while a
+    /// release still reaches it, at its screen's top row.
     fn report_mouse(
         &self,
         mode: TermMode,
@@ -1086,6 +1092,12 @@ impl TerminalView {
             return false;
         }
         let (row, col, _) = self.geometry.borrow().cell_at(position);
+        let offset = self.term.lock().grid().display_offset();
+        let row = match row.checked_sub(offset) {
+            Some(row) => row,
+            None if release => 0,
+            None => return false,
+        };
         let code = button | (u8::from(modifiers.alt) * 8) | (u8::from(modifiers.control) * 16);
         gentle_core::terminal_mouse::encode(
             mode.contains(TermMode::SGR_MOUSE),
@@ -1110,10 +1122,8 @@ impl TerminalView {
         // falls through to the pane's own focus and selection.
         let mut reported = false;
         if let Some(button) = Self::mouse_button(event.button)
-            && gentle_core::terminal_mouse::report_press(
-                mode.intersects(TermMode::MOUSE_MODE),
-                event.modifiers.shift,
-            )
+            && mode.intersects(TermMode::MOUSE_MODE)
+            && !event.modifiers.shift
         {
             reported = self.report_mouse(mode, event.position, event.modifiers, button, false);
             if reported {
@@ -1153,7 +1163,9 @@ impl TerminalView {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let mode = *self.term.lock().mode();
+        // The mode as last painted: moves come at the display's rate, and
+        // the terminal's lock would make each wait for the shell's output.
+        let mode = self.geometry.borrow().mode;
         if !self.selecting && !event.modifiers.shift && mode.intersects(TermMode::MOUSE_MODE) {
             let button = event.pressed_button.and_then(Self::mouse_button);
             let motion_code = self.reported_buttons.motion_code(button);
@@ -1180,12 +1192,14 @@ impl TerminalView {
     }
 
     fn on_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(button) = Self::mouse_button(event.button)
-            && self.reported_buttons.release(button)
-        {
+        let released = Self::mouse_button(event.button)
+            .map(|button| self.reported_buttons.release(button))
+            .unwrap_or_default();
+        if !released.is_empty() {
             let mode = *self.term.lock().mode();
-            self.report_mouse(mode, event.position, event.modifiers, button, true);
-            cx.stop_propagation();
+            for button in released {
+                self.report_mouse(mode, event.position, event.modifiers, button, true);
+            }
             return;
         }
         if event.button != MouseButton::Left {
@@ -1799,6 +1813,7 @@ impl Render for TerminalView {
                 geometry.cell = cell;
                 let resized = geometry.dims.columns != columns || geometry.dims.lines != lines;
                 let mut term = term.lock();
+                geometry.mode = *term.mode();
                 if resized {
                     geometry.dims = TermDims { columns, lines };
                     term.resize(geometry.dims);
@@ -2177,10 +2192,11 @@ mod tests {
     /// for, so failing with what it wrote instead once the deadline passes.
     fn writes(peer: &pi_rpc::remote::Connection, expected: &[u8]) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut so_far = Vec::new();
         loop {
-            let written = written(peer);
-            if written.len() >= expected.len() || std::time::Instant::now() > deadline {
-                assert_eq!(written, expected.to_vec());
+            so_far.extend(written(peer));
+            if so_far.len() >= expected.len() || std::time::Instant::now() > deadline {
+                assert_eq!(so_far, expected.to_vec());
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -2371,6 +2387,149 @@ mod tests {
             Modifiers::none(),
         );
         assert!(has_selection(&view, &cx), "the press was swallowed");
+    }
+
+    /// The pane's program turns on `mode` and the pane waits until it did.
+    fn program_enables(
+        view: &gpui_kit::Entity<super::TerminalView>,
+        cx: &mut gpui_kit::VisualTestContext,
+        peer: &pi_rpc::remote::Connection,
+        mode: &[u8],
+    ) {
+        shell_writes(peer, mode, cx);
+        pane_holds(
+            view,
+            cx,
+            "the program never turned mouse reporting on",
+            mouse_reporting,
+        );
+    }
+
+    /// A program that asked for button motion (1002) hears a drag once per
+    /// cell it enters, not for every pixel, and the release where it ends.
+    #[gpui::test]
+    fn a_drag_is_reported_once_per_cell_it_enters(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, peer) = relay_pane(cx);
+        program_enables(&view, &mut cx, &peer, b"\x1b[?1002;1006h");
+        let start = cell_center(&view, &cx, 1, 2);
+        let end = cell_center(&view, &cx, 1, 4);
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(
+            start + point(px(1.), px(1.)),
+            Some(MouseButton::Left),
+            Modifiers::none(),
+        );
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+        writes(&peer, b"\x1b[<0;3;2M\x1b[<32;5;2M\x1b[<0;5;2m");
+    }
+
+    /// A program that asked only for clicks (1000) hears no motion, even
+    /// while a button it received is held.
+    #[gpui::test]
+    fn a_click_only_program_hears_no_motion(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, peer) = relay_pane(cx);
+        program_enables(&view, &mut cx, &peer, b"\x1b[?1000;1006h");
+        let start = cell_center(&view, &cx, 1, 2);
+        let end = cell_center(&view, &cx, 1, 4);
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+        writes(&peer, b"\x1b[<0;3;2M\x1b[<0;5;2m");
+    }
+
+    /// With the screen scrolled back (a legacy-mouse program on the main
+    /// screen, whose wheel scrolls locally), a click on the scrollback
+    /// isn't the program's: it selects locally. A click on a live row
+    /// reaches the program at that row of its screen, not of the view.
+    #[gpui::test]
+    fn a_click_on_scrollback_selects_and_live_rows_report_their_screen_row(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, mut cx, peer) = relay_pane(cx);
+        shell_writes(&peer, "line\r\n".repeat(200).as_bytes(), &cx);
+        program_enables(&view, &mut cx, &peer, b"\x1b[?1000h");
+        cx.simulate_event(gpui_kit::ScrollEvent {
+            position: cell_center(&view, &cx, 1, 2),
+            delta: gpui_kit::ScrollDelta::Lines(point(0., 3.)),
+            ..Default::default()
+        });
+        let offset = view.read_with(&cx, |view, _| view.term.lock().grid().display_offset());
+        assert_eq!(offset, 3, "the wheel did not scroll the screen back");
+
+        let history = cell_center(&view, &cx, 1, 2);
+        cx.simulate_mouse_down(history, MouseButton::Left, Modifiers::none());
+        assert!(
+            has_selection(&view, &cx),
+            "the click on the scrollback did not select"
+        );
+        cx.simulate_mouse_up(history, MouseButton::Left, Modifiers::none());
+
+        // View row 5 is the program's row 2: legacy `ESC [ M`, then
+        // button, column and row, each plus 32 and one-based.
+        let live = cell_center(&view, &cx, 5, 2);
+        cx.simulate_mouse_down(live, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(live, MouseButton::Left, Modifiers::none());
+        writes(&peer, b"\x1b[M ##\x1b[M###");
+    }
+
+    /// A press the program received is released even when the screen
+    /// scrolled back under it meanwhile: at the top row of its screen, the
+    /// edge nearest the history the pointer is over, so it never stays held.
+    #[gpui::test]
+    fn a_release_over_scrollback_reaches_the_program_at_its_top_row(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, peer) = relay_pane(cx);
+        shell_writes(&peer, "line\r\n".repeat(200).as_bytes(), &cx);
+        program_enables(&view, &mut cx, &peer, b"\x1b[?1000h");
+        let live = cell_center(&view, &cx, 2, 2);
+        cx.simulate_mouse_down(live, MouseButton::Left, Modifiers::none());
+        cx.simulate_event(gpui_kit::ScrollEvent {
+            position: live,
+            delta: gpui_kit::ScrollDelta::Lines(point(0., 3.)),
+            ..Default::default()
+        });
+        cx.simulate_mouse_up(live, MouseButton::Left, Modifiers::none());
+        writes(&peer, b"\x1b[M ##\x1b[M##!");
+    }
+
+    /// macOS turns Ctrl+click into a right click: a left press the program
+    /// received whose release arrives as the right button's (Ctrl pressed
+    /// meanwhile) still releases the left one, or it would stay held.
+    #[gpui::test]
+    fn a_release_under_another_buttons_name_releases_the_held_one(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, peer) = relay_pane(cx);
+        program_enables(&view, &mut cx, &peer, b"\x1b[?1000;1006h");
+        let at = cell_center(&view, &cx, 1, 2);
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+        writes(&peer, b"\x1b[<0;3;2M\x1b[<0;3;2m");
+    }
+
+    /// The pointer moving over a pane whose program asked for no mouse
+    /// reporting doesn't wait for the terminal, which the shell's output
+    /// may hold busy: the move must not take its lock.
+    #[gpui::test]
+    fn a_move_without_mouse_reporting_does_not_wait_for_the_terminal(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, mut cx, _peer) = relay_pane(cx);
+        cx.simulate_mouse_move(cell_center(&view, &cx, 1, 2), None, Modifiers::none());
+        let term = view.read_with(&cx, |view, _| view.term.clone());
+        let (held, holding) = std::sync::mpsc::channel();
+        let busy = std::thread::spawn(move || {
+            let _term = term.lock();
+            held.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        });
+        holding.recv().unwrap();
+        let start = std::time::Instant::now();
+        cx.simulate_mouse_move(cell_center(&view, &cx, 1, 4), None, Modifiers::none());
+        let waited = start.elapsed();
+        busy.join().unwrap();
+        assert!(
+            waited < std::time::Duration::from_millis(500),
+            "the move waited {waited:?} for the terminal"
+        );
     }
 
     /// A shell of this computer that moved while writing nothing is read
@@ -2649,6 +2808,7 @@ mod tests {
                 columns: 80,
                 lines: 24,
             },
+            mode: alacritty_terminal::term::TermMode::default(),
         };
         assert!(matches!(
             geometry.cell_at(point(px(10.), px(10.))),
