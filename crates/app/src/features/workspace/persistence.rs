@@ -329,6 +329,7 @@ impl Workspace {
                     last_active: space.last_active,
                     badge: space.badge,
                     sidebar_expanded: space.sidebar_expanded,
+                    opened: space.opened,
                 }
             })
             .collect();
