@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::shared::language;
+use gentle_core::workspaces::WorkspaceOrder;
 
 impl Workspace {
     /// The shown workspace; `None` before the first one is created (no saved
@@ -176,34 +177,47 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Next / previous workspace in sidebar order, wrapping around; with
-    /// zero or one workspace nothing changes.
+    /// Next / previous workspace in the order the keyboard walks (the
+    /// drawn order, or the drawn sections' own skipping the folded ones
+    /// while grouped), wrapping around; with zero or one workspace
+    /// nothing changes.
     pub(super) fn step_workspace(
         &mut self,
         forward: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let all = vec![true; self.spaces.len()];
-        if let Some(index) = gentle_core::workspaces::step(&all, self.current, forward) {
+        let drawn = self.keyboard_workspace_order(cx);
+        let Some(at) = drawn.iter().position(|&index| index == self.current) else {
+            return;
+        };
+        let all = vec![true; drawn.len()];
+        if let Some(next) = gentle_core::workspaces::step(&all, at, forward)
+            && let Some(&index) = drawn.get(next)
+        {
             self.switch_workspace(index, window, cx);
         }
     }
 
-    /// Workspace `n` (1-based) in sidebar order; 9 is the last one. Nothing
-    /// happens when there is no such workspace.
+    /// Workspace `n` (1-based) in the order the keyboard walks (the
+    /// drawn order, or the drawn sections' own skipping the folded ones
+    /// while grouped); 9 is the last one. Nothing happens when there is
+    /// no such workspace.
     pub(super) fn go_to_workspace(
         &mut self,
         n: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let drawn = self.keyboard_workspace_order(cx);
         let index = if n == 9 {
-            self.spaces.len().saturating_sub(1)
+            drawn.len().saturating_sub(1)
         } else {
             n.saturating_sub(1)
         };
-        self.switch_workspace(index, window, cx);
+        if let Some(&workspace) = drawn.get(index) {
+            self.switch_workspace(workspace, window, cx);
+        }
     }
 
     pub(super) fn create_workspace(
@@ -482,7 +496,9 @@ impl Workspace {
     /// The shown workspace is tracked by identity and every
     /// workspace-indexed state is remapped (dropped when it has no new
     /// index). Open menus and the badge picker close, since they hold
-    /// workspace indexes.
+    /// workspace indexes. While the list is sorted, the drop first makes
+    /// the shown order the manual one and moves in it, so the drag works
+    /// and the list doesn't jump; the setting goes back to Manual with it.
     pub(super) fn move_workspace(
         &mut self,
         from: usize,
@@ -494,7 +510,20 @@ impl Workspace {
             return;
         }
         self.close_popups(window, cx);
-        let order = gentle_core::workspaces::reorder_workspaces(self.spaces.len(), from, to);
+        let sorted = workspace_order::choice(cx) != WorkspaceOrder::Manual;
+        let order = if sorted {
+            let drawn = self.drawn_workspace_order(cx);
+            let at = |index: usize| drawn.iter().position(|&drawn| drawn == index);
+            match (at(from), at(to)) {
+                (Some(from), Some(to)) => {
+                    gentle_core::workspaces::drag_while_sorted(&drawn, from, to)
+                }
+                // A workspace not drawn (it always is): the plain move.
+                _ => gentle_core::workspaces::reorder_workspaces(self.spaces.len(), from, to),
+            }
+        } else {
+            gentle_core::workspaces::reorder_workspaces(self.spaces.len(), from, to)
+        };
         let remap = gentle_core::workspaces::workspace_index_remap(&order);
 
         let mut old: Vec<Option<Space>> = self.spaces.drain(..).map(Some).collect();
@@ -522,6 +551,9 @@ impl Workspace {
             .and_then(|sel| remap.get(sel.space).copied());
         self.tab_selection =
             super::tab_panel::remap_selection_space(self.tab_selection.take(), selection_space);
+        if sorted {
+            workspace_order::set_choice(WorkspaceOrder::Manual, cx);
+        }
         self.schedule_save(cx);
         cx.notify();
     }
@@ -975,6 +1007,162 @@ mod tests {
             ws.on_next_agent(&NextAgent, window, cx);
             ws.on_prev_agent(&PrevAgent, window, cx);
             assert_eq!((ws.current, ws.spaces[0].active), (0, 4));
+        });
+    }
+
+    /// The Workspace order setting orders what is drawn: the sidebar's
+    /// rows, the switcher's rows, Next / Previous workspace and workspace
+    /// N — never the saved list, so the active workspace stays wherever it
+    /// lands and drag targets keep their meaning.
+    #[gpui::test]
+    fn workspaces_follow_the_drawn_order_not_the_saved_one(cx: &mut TestAppContext) {
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        use crate::features::workspace::workspace_order;
+        // Created B before A: Recently opened draws A first.
+        let mut b = Space::new("B".into(), std::env::temp_dir());
+        b.opened = 100;
+        let mut a = Space::new("A".into(), std::env::temp_dir());
+        a.opened = 200;
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Opened)));
+        with_workspace(cx, vec![b, a], 0, |ws, window, cx| {
+            assert_eq!(ws.drawn_workspace_order(cx), vec![1, 0]);
+            // The sidebar and the switcher's rows list A first.
+            let spaces: Vec<usize> = ws.sidebar_spaces(cx).iter().map(|s| s.index).collect();
+            assert_eq!(spaces, [1, 0]);
+            let rows: Vec<usize> = ws.workspace_rows(cx).iter().map(|r| r.index).collect();
+            assert_eq!(rows, [1, 0]);
+            // The shown workspace (B) stays highlighted wherever it lands.
+            assert!(ws.sidebar_spaces(cx)[1].current);
+            // Next / previous wrap through the drawn order.
+            ws.on_next_workspace(&NextWorkspace, window, cx);
+            assert_eq!(ws.current, 1, "B's next is A, drawn first");
+            ws.on_next_workspace(&NextWorkspace, window, cx);
+            assert_eq!(ws.current, 0, "and back to B");
+            ws.on_prev_workspace(&PrevWorkspace, window, cx);
+            assert_eq!(ws.current, 1, "B's previous is A");
+            // Workspace N is the Nth drawn; 9 the last one.
+            ws.go_to_workspace(1, window, cx);
+            assert_eq!(ws.current, 1);
+            ws.go_to_workspace(2, window, cx);
+            assert_eq!(ws.current, 0);
+            ws.go_to_workspace(9, window, cx);
+            assert_eq!(ws.current, 0, "the last drawn one");
+            ws.go_to_workspace(5, window, cx);
+            assert_eq!(ws.current, 0, "there is no fifth workspace");
+            // The saved list never moved.
+            let names: Vec<&str> = ws.spaces.iter().map(|s| s.name.as_str()).collect();
+            assert_eq!(names, ["B", "A"]);
+        });
+    }
+
+    /// While the list is grouped, Next / Previous workspace and
+    /// workspace N follow the drawn sections and skip the folded ones;
+    /// with Group by: None the drawn order holds exactly as before,
+    /// folded list or not.
+    #[gpui::test]
+    fn grouped_stepping_follows_the_sections_and_skips_folded_ones(cx: &mut TestAppContext) {
+        use gentle_core::workspace_groups::{GroupStatus, WorkspaceGroupBy};
+
+        use crate::features::workspace::workspace_group;
+        // The saved order (idle, needs, working) is not the sections'
+        // order: Needs you, then Working — Idle folded away.
+        cx.update(|cx| {
+            cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status));
+            cx.set_global(workspace_group::Folded(vec![GroupStatus::Idle]));
+        });
+        with_workspace(
+            cx,
+            spaces(&["idle", "needs", "working"]),
+            2,
+            |ws, window, cx| {
+                // A waiting pane in "needs", a running one in "working".
+                for (at, needs_you, running) in [(1, true, false), (2, false, true)] {
+                    ws.switch_workspace(at, window, cx);
+                    ws.open_tab(
+                        PaneKind::Terminal,
+                        std::env::temp_dir(),
+                        None,
+                        None,
+                        window,
+                        cx,
+                    );
+                    let panes: Vec<_> = ws.spaces[at].tabs.iter().flat_map(Tab::leaves).collect();
+                    let pane = ws.panes.get_mut(&panes[0]).unwrap();
+                    pane.needs_you = needs_you;
+                    pane.running = running;
+                }
+                ws.switch_workspace(2, window, cx);
+                // Next and previous wrap through the sections, skipping the
+                // folded idle workspace.
+                ws.on_next_workspace(&NextWorkspace, window, cx);
+                assert_eq!(ws.current, 1, "the folded idle workspace is skipped");
+                ws.on_next_workspace(&NextWorkspace, window, cx);
+                assert_eq!(ws.current, 2, "wraps to the working one");
+                ws.on_prev_workspace(&PrevWorkspace, window, cx);
+                assert_eq!(ws.current, 1);
+                // Workspace N counts the sections' rows: the first is the
+                // needs-you one, 9 the last.
+                ws.go_to_workspace(1, window, cx);
+                assert_eq!(ws.current, 1);
+                ws.go_to_workspace(2, window, cx);
+                assert_eq!(ws.current, 2);
+                ws.go_to_workspace(9, window, cx);
+                assert_eq!(ws.current, 2, "the last row, the working one");
+                ws.go_to_workspace(3, window, cx);
+                assert_eq!(ws.current, 2, "there is no third row");
+                // Group by: None: the drawn order holds, as before, whatever
+                // the folded list says.
+                cx.set_global(workspace_group::Choice(WorkspaceGroupBy::None));
+                ws.on_next_workspace(&NextWorkspace, window, cx);
+                assert_eq!(ws.current, 0, "the idle workspace is back in the walk");
+                ws.go_to_workspace(1, window, cx);
+                assert_eq!(ws.current, 0);
+                ws.go_to_workspace(3, window, cx);
+                assert_eq!(ws.current, 2, "the third workspace is back too");
+            },
+        );
+    }
+
+    /// Dragging a workspace while the list is sorted first makes the shown
+    /// order the manual one, then moves in it, and switches the setting back
+    /// to Manual — saved in `settings.json` (isolated: the save writes the
+    /// data dir).
+    #[gpui::test]
+    fn a_drag_while_sorted_becomes_manual_and_saves_it(cx: &mut TestAppContext) {
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        use crate::features::workspace::workspace_order;
+        if crate::features::workspace::isolate_test_homes(
+            "features::workspace::spaces::tests::a_drag_while_sorted_becomes_manual_and_saves_it",
+        ) {
+            return;
+        }
+        // Created B (100), then A (200), then C (50): Recently opened draws
+        // A, B, C.
+        let mut b = Space::new("B".into(), std::env::temp_dir());
+        b.opened = 100;
+        let mut a = Space::new("A".into(), std::env::temp_dir());
+        a.opened = 200;
+        let mut c = Space::new("C".into(), std::env::temp_dir());
+        c.opened = 50;
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Opened)));
+        with_workspace(cx, vec![b, a, c], 0, |ws, window, cx| {
+            assert_eq!(ws.drawn_workspace_order(cx), vec![1, 0, 2]);
+            // Drag B (saved index 0) onto C (saved index 2): the shown order
+            // A, B, C becomes the manual one and the move applies in it,
+            // giving A, C, B.
+            ws.move_workspace(0, 2, window, cx);
+            let names: Vec<&str> = ws.spaces.iter().map(|s| s.name.as_str()).collect();
+            assert_eq!(names, ["A", "C", "B"]);
+            // The shown workspace moved with its workspace.
+            assert_eq!(ws.current, 2);
+            // The setting switched to Manual, in force and on disk.
+            assert_eq!(workspace_order::choice(cx), WorkspaceOrder::Manual);
+            assert_eq!(ws.drawn_workspace_order(cx), vec![0, 1, 2]);
+            let path = crate::shared::themes::store_path().expect("the isolated data dir");
+            let saved = crate::shared::themes::read_key(&path, "workspaceOrder");
+            assert_eq!(saved, Some(serde_json::json!("manual")));
         });
     }
 }

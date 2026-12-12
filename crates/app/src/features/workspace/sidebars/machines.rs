@@ -45,6 +45,14 @@ type Listed = (
     Option<String>,
 );
 
+/// What a grouped section tags a remote row with: where it runs, as the
+/// Machines section shows the machine itself (its own icon and name).
+pub(super) struct RemoteTag {
+    /// The machine is a headless server, not a desktop app.
+    pub server: bool,
+    pub name: SharedString,
+}
+
 impl Workspace {
     fn relay_terminal<'a>(&self, pane: PaneId, cx: &'a App) -> Option<(&'a str, &'a TerminalView)> {
         let terminal = self.panes.get(&pane)?.terminal_view()?.read(cx);
@@ -68,8 +76,10 @@ impl Workspace {
     }
 
     /// The Machines section, while another machine is saved; while
-    /// searching, only the machines and sessions that match.
-    pub(super) fn machines_section(&self, cx: &mut Context<Self>) -> Option<Div> {
+    /// searching, only the machines and sessions that match. While the
+    /// sidebar groups by status, its sessions list in the groups instead:
+    /// only the machine rows (with their terminals) stay here.
+    pub(super) fn machines_section(&self, grouped: bool, cx: &mut Context<Self>) -> Option<Div> {
         let state = remote::get(cx)?;
         let query = self.tab_search.read(cx).value().trim().to_lowercase();
         let found = |text: &str| query.is_empty() || text.to_lowercase().contains(&query);
@@ -93,12 +103,23 @@ impl Workspace {
             .filter(|machine| machines::in_machines(&machine.saved))
             .filter_map(|machine| {
                 let named = found(&machine.saved.name);
-                let sessions: Vec<_> = machine
-                    .sessions
-                    .iter()
-                    .filter(|info| named || found(&info.title))
-                    .map(|info| (info.id.clone(), info.title.clone(), machine.status(info)))
-                    .collect();
+                // The Workspace order setting orders a machine's sessions
+                // too (Last activity: the one that began working newest
+                // first); the search filter keeps their relative order.
+                // While grouped they list in the status sections instead.
+                let sessions: Vec<_> = if grouped {
+                    Vec::new()
+                } else {
+                    self.machine_session_order(machine, cx)
+                        .into_iter()
+                        .filter_map(|at| {
+                            let info = &machine.sessions[at];
+                            (named || found(&info.title)).then(|| {
+                                (info.id.clone(), info.title.clone(), machine.status(info))
+                            })
+                        })
+                        .collect()
+                };
                 let fingerprint = machine.saved.fingerprint.as_str();
                 let open = open_terminals
                     .get(fingerprint)
@@ -120,7 +141,12 @@ impl Workspace {
                         })
                     })
                     .collect();
-                let total = machine.sessions.len() + open.len() + detached.len();
+                let total = if grouped {
+                    // What the section lists here: the machine's terminals.
+                    open.len() + detached.len()
+                } else {
+                    machine.sessions.len() + open.len() + detached.len()
+                };
                 let has_terminals = !open.is_empty() || !detached.is_empty();
                 let matching_detached: Vec<_> = detached
                     .into_iter()
@@ -200,7 +226,11 @@ impl Workspace {
                 .border_l_1()
                 .border_color(ui::border().opacity(0.6))
                 .gap_px();
-            if sessions.is_empty() && !has_terminals && connection == MachineState::Connected {
+            if !grouped
+                && sessions.is_empty()
+                && !has_terminals
+                && connection == MachineState::Connected
+            {
                 guide = guide.child(
                     Self::quiet_row(
                         language::text(cx, "workspace.sidebar.no_sessions"),
@@ -216,8 +246,14 @@ impl Workspace {
                     session: id,
                     title,
                 };
-                guide =
-                    guide.child(self.remote_session_row(format!("{ix}-{n}"), at, status, None, cx));
+                guide = guide.child(self.remote_session_row(
+                    format!("{ix}-{n}"),
+                    at,
+                    status,
+                    None,
+                    None,
+                    cx,
+                ));
             }
             for (pane, title) in open {
                 guide = guide.child(
@@ -362,7 +398,7 @@ impl Workspace {
 
     /// The ids of this machine's sessions its server lists as stopped,
     /// failing.
-    pub(super) fn failed_here(&self, cx: &App) -> Vec<String> {
+    pub(in crate::features::workspace) fn failed_here(&self, cx: &App) -> Vec<String> {
         remote::get(cx)
             .and_then(|state| {
                 state
@@ -440,6 +476,7 @@ impl Workspace {
             d.at.clone(),
             d.status.clone(),
             Some(d.cwd.as_deref().unwrap_or_default()),
+            None,
             cx,
         )
     }
@@ -798,13 +835,16 @@ impl Workspace {
     /// follows it, with what its agent does (working, waiting for you,
     /// stopped). A click shows that tab, or opens one; its × ends the
     /// session on that machine. One of this machine's, detached (`folder`:
-    /// where it runs), shows it has no tab.
-    fn remote_session_row(
+    /// where it runs), shows it has no tab. While the sidebar groups by
+    /// status, `tag` names the machine it runs on: its own icon and
+    /// name after the title, and where it runs in the tooltip.
+    pub(super) fn remote_session_row(
         &self,
         key: String,
         at: SessionRef,
         status: Option<SessionStatus>,
         folder: Option<&str>,
+        tag: Option<RemoteTag>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let pane = self.remote_session_pane(&at.machine, &at.session, cx);
@@ -816,9 +856,16 @@ impl Workspace {
             .as_ref()
             .map(|status| format!(" · {}", status.detail))
             .unwrap_or_default();
-        let named = match folder.filter(|folder| !folder.is_empty()) {
-            Some(folder) => format!("{}{what}\n{folder}", at.title),
-            None => format!("{}{what}", at.title),
+        let where_it_runs = |cx: &App, tag: &RemoteTag| {
+            language::text(cx, "workspace.sidebar.group.on_machine").replace("{machine}", &tag.name)
+        };
+        let named = match (tag.as_ref(), folder.filter(|folder| !folder.is_empty())) {
+            (Some(tag), Some(folder)) => {
+                format!("{} · {}{what}\n{folder}", where_it_runs(cx, tag), at.title)
+            }
+            (Some(tag), None) => format!("{} · {}{what}", where_it_runs(cx, tag), at.title),
+            (None, Some(folder)) => format!("{}{what}\n{folder}", at.title),
+            (None, None) => format!("{}{what}", at.title),
         };
         let tip: SharedString = language::text(
             cx,
@@ -887,6 +934,27 @@ impl Workspace {
                     .text_color(if open { ui::fg() } else { ui::muted() })
                     .child(title),
             )
+            // Where it runs, while grouped: the machine's own icon and
+            // its name, muted, as the Machines section shows the machine.
+            .when_some(tag, |d, tag| {
+                d.child(
+                    Icon::new(if tag.server {
+                        IconName::Server
+                    } else {
+                        IconName::Monitor
+                    })
+                    .xsmall()
+                    .text_color(ui::muted()),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(rems(ui::SIDEBAR_TEXT_SIZE / 16.))
+                        .text_color(ui::muted())
+                        .child(tag.name),
+                )
+            })
             .children(indicator)
             .child(
                 div()
@@ -3477,7 +3545,7 @@ mod tests {
 
         workspace.update(&mut cx, |ws, cx| {
             // Only this machine: no Machines section.
-            assert!(ws.machines_section(cx).is_none());
+            assert!(ws.machines_section(false, cx).is_none());
             let detached: Vec<_> = ws
                 .detached_sessions(cx)
                 .into_iter()
@@ -5064,5 +5132,79 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         back_on_a_local_tab(cx, false);
+    }
+
+    /// A machine's sessions follow the Workspace order setting: Last
+    /// activity draws the session that began working newest first,
+    /// sessions without a `since` after them; Manual and Recently opened
+    /// keep the server's order (a remote session has no opening stamp).
+    /// The rows freeze while the pointer is over the sidebar, and a
+    /// setting change applies at once.
+    #[gpui_kit::test]
+    fn a_machines_sessions_follow_the_workspace_order(cx: &mut TestAppContext) {
+        use crate::features::workspace::workspace_order;
+        use gentle_core::remote_machines::TailnetAddress;
+        use gentle_core::workspaces::WorkspaceOrder;
+        use gpui_kit::VisualTestContext;
+
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-session-order-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let space = Space::new("app".into(), scratch.0.clone());
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        cx.update(|_, cx| {
+            remote::load(Some(store), Some(dir), false, cx);
+            let saved = SavedMachine::over_tailnet(
+                &TailnetAddress::parse("tailscale://127.0.0.1").unwrap(),
+            );
+            let working = |id: &str, since: u64| SessionInfo {
+                since: Some(since),
+                ..SessionInfo::named(id, id)
+            };
+            let (connection, _) = recorded();
+            remote::serve_machine(
+                saved,
+                connection,
+                &pi_rpc::remote::plain::hello(),
+                vec![
+                    SessionInfo::named("idle", "Idle"),
+                    working("newest", 900),
+                    working("older", 50),
+                ],
+                cx,
+            );
+            cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity));
+        });
+        let order = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |ws, cx| {
+                let machine = &remote::get(cx).unwrap().machines()[0];
+                ws.machine_session_order(machine, cx)
+            })
+        };
+        // Last activity: the session working since 900 first, then the one
+        // since 50, then the idle one.
+        assert_eq!(order(&mut cx), vec![1, 2, 0]);
+        // Manual and Recently opened keep the server's order.
+        for manual in [WorkspaceOrder::Manual, WorkspaceOrder::Opened] {
+            cx.update(|_, cx| cx.set_global(workspace_order::Choice(manual)));
+            assert_eq!(order(&mut cx), vec![0, 1, 2]);
+        }
+        // The rows freeze while the pointer is over the sidebar: a change
+        // behind the freeze's back doesn't move them until it leaves...
+        cx.update(|_, cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(true, cx));
+        cx.update(|_, cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Manual)));
+        assert_eq!(order(&mut cx), vec![1, 2, 0], "frozen under the pointer");
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(false, cx));
+        assert_eq!(order(&mut cx), vec![0, 1, 2], "leaving applies it again");
+        // ...and a setting change applies at once, even under the pointer.
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(true, cx));
+        cx.update(|_, cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_changed(cx));
+        assert_eq!(order(&mut cx), vec![1, 2, 0]);
     }
 }
