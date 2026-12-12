@@ -122,6 +122,8 @@ fn press_enter(view: &Entity<SessionView>, cx: &mut VisualTestContext) {
 /// A narrow chat and a separate, full-width modal layer, as in the workspace.
 struct AgentsHost {
     session: Entity<SessionView>,
+    /// The chat column's width, in pixels.
+    width: f32,
 }
 
 impl Render for AgentsHost {
@@ -133,7 +135,7 @@ impl Render for AgentsHost {
             .child(
                 div()
                     .debug_selector(|| "agents-test-chat".into())
-                    .w(px(320.))
+                    .w(px(self.width))
                     .h_full()
                     .child(self.session.clone()),
             )
@@ -142,6 +144,14 @@ impl Render for AgentsHost {
 }
 
 fn agents_host(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTestContext) {
+    agents_host_sized(320., cx)
+}
+
+/// [`agents_host`] with a chat column `width` pixels wide.
+fn agents_host_sized(
+    width: f32,
+    cx: &mut TestAppContext,
+) -> (Entity<SessionView>, &mut VisualTestContext) {
     cx.update(|cx| {
         gpui_kit::init(cx);
         cx.set_reduce_motion(true);
@@ -155,7 +165,7 @@ fn agents_host(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTest
             view.usage.context_stats_received = true;
             view
         });
-        AgentsHost { session }
+        AgentsHost { session, width }
     });
     let session = host.read_with(cx, |host, _| host.session.clone());
     (session, cx)
@@ -2361,7 +2371,9 @@ fn the_empty_plan_chip_yields_in_a_tiny_pane(cx: &mut TestAppContext) {
 /// staying silent: here the last request failed.
 #[gpui::test]
 fn the_empty_plan_card_opens_and_shows_the_failure(cx: &mut TestAppContext) {
-    let (view, cx) = agents_host(cx);
+    // Wide enough for the empty chip: the 320 px host is a tiny pane, where
+    // it yields to the model picker.
+    let (view, cx) = agents_host_sized(700., cx);
     seed(&view, &["get_subscription_usage"], cx);
     view.update(cx, |view, cx| {
         view.models.current = a_model();
