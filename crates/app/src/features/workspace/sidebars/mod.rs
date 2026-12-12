@@ -422,15 +422,15 @@ impl Workspace {
         let actions = TabMenu {
             space,
             id,
-            can_rename: tab.kind == PaneKind::Agent && tab.pane.is_some() && space == self.current,
+            can_rename: tab.kind == PaneKind::Agent,
             pinned: tab.pinned,
             can_up: index > 0 && tabs[index - 1].pinned == tab.pinned,
             can_down: index + 1 < tabs.len() && tabs[index + 1].pinned == tab.pinned,
             compact: false,
             on_server: self.tab_runs_on_server(&tabs[index], cx),
         };
-        // The menu works on any tab, built or not, in any workspace: it only
-        // reorders, pins or closes. Dragging reorders within the shown one.
+        // The menu works on any tab, built or not, in any workspace; Rename
+        // shows and builds it first. Dragging reorders within the shown one.
         let row = row.on_mouse_down(
             MouseButton::Right,
             cx.listener(move |this, event: &MouseDownEvent, window, cx| {

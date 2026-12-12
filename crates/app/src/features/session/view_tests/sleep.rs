@@ -19,7 +19,7 @@ use crate::features::remote::{self, SavedMachine};
 use crate::features::session::{ReadRequest, ReadSupport};
 
 /// The session the tab follows, and the machine whose server it is.
-const SESSION: &str = "s1";
+pub(super) const SESSION: &str = "s1";
 
 /// The attachment number the played host tags the tab's Desktop requests
 /// with.
@@ -32,7 +32,7 @@ const DEADLINE: Duration = Duration::from_secs(10);
 
 /// A session as a server that hibernates lists it: asleep or awake, and idle
 /// either way.
-fn listed(hibernated: bool) -> SessionInfo {
+pub(super) fn listed(hibernated: bool) -> SessionInfo {
     SessionInfo {
         hibernated,
         activity: Some(wire::Activity::Idle),
@@ -53,11 +53,11 @@ fn pair() -> (Connection, Connection) {
 }
 
 /// What the tab sent on its session, in order.
-struct Played {
-    session: Arc<RemoteSession>,
+pub(super) struct Played {
+    pub(super) session: Arc<RemoteSession>,
     items: async_channel::Receiver<Incoming>,
     host: async_channel::Receiver<Value>,
-    sent: Vec<Value>,
+    pub(super) sent: Vec<Value>,
     _host: Connection,
     /// The machine's own connection's other end, kept open.
     _machine: Connection,
@@ -65,7 +65,7 @@ struct Played {
 
 /// The app paired with a machine whose server lists `sessions`, and a tab
 /// following [`SESSION`] there, attached through a played connection.
-fn tab(
+pub(super) fn tab(
     sessions: Vec<SessionInfo>,
     cx: &mut TestAppContext,
 ) -> (Entity<SessionView>, Played, &mut VisualTestContext) {
@@ -125,7 +125,7 @@ fn tab(
 impl Played {
     /// Hand the tab what its host sent and collect what it sends, until
     /// nothing moves.
-    fn settle(&mut self, view: &Entity<SessionView>, cx: &mut VisualTestContext) {
+    pub(super) fn settle(&mut self, view: &Entity<SessionView>, cx: &mut VisualTestContext) {
         self.settle_answering(view, cx, false);
     }
 
@@ -199,7 +199,7 @@ impl Played {
     }
 
     /// What the tab sent of `kind`.
-    fn sent_of(&self, kind: &str) -> Vec<Value> {
+    pub(super) fn sent_of(&self, kind: &str) -> Vec<Value> {
         self.sent
             .iter()
             .filter(|message| message["type"] == kind)

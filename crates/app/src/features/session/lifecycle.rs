@@ -396,6 +396,8 @@ impl SessionView {
         self.activity.phase = None;
         self.todo.apply(Vec::new());
         self.session_name = None;
+        // A name the old backend never answered goes to this one.
+        self.pending_name.resend();
         self.title = None;
         self.capture = None;
         self.usage.compacting = false;

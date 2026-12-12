@@ -185,6 +185,49 @@ impl Workspace {
         self.with_reordered_tabs(space, |tabs| move_by(tabs, id, direction), cx);
     }
 
+    /// Rename from the tab menu, on any agent tab: one of another workspace
+    /// shows that workspace first, and one not built yet is built, so the
+    /// field has a live session to rename.
+    fn rename_tab_from_menu(
+        &mut self,
+        space: usize,
+        id: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self
+            .spaces
+            .get(space)
+            .and_then(|s| s.tabs.iter().position(|tab| tab.id == id))
+        else {
+            return;
+        };
+        let built = self.spaces[space].tabs[index].is_built();
+        if space == self.current && built {
+            self.start_tab_rename(index, window, cx);
+            return;
+        }
+        if space == self.current {
+            self.activate(index, window, cx);
+        } else {
+            // Make it the target's active tab first, so it is the one built.
+            self.spaces[space].active = index;
+            self.switch_workspace(space, window, cx);
+        }
+        // After whatever focus opening it settles on, so the field keeps it.
+        cx.defer_in(window, move |this, window, cx| {
+            if this.current != space {
+                return;
+            }
+            if let Some(index) = this
+                .space()
+                .and_then(|s| s.tabs.iter().position(|tab| tab.id == id))
+            {
+                this.start_tab_rename(index, window, cx);
+            }
+        });
+    }
+
     /// One of the sidebar footer's two new-tab tiles: a `surface` button the
     /// height of a field with its icon and label, lifting to `fg` on hover;
     /// the tooltip names the tab and its shortcut.
@@ -262,17 +305,13 @@ impl Workspace {
             .item(
                 PopupMenuItem::new(language::text(cx, "workspace.menu.rename"))
                     .icon(Icon::new(IconName::Pencil))
-                    // Renaming needs a live session, which an unbuilt tab
-                    // doesn't have (and building it just to rename isn't worth it).
+                    // Only an agent's conversation has a name; a tab not
+                    // built or shown yet is built and shown first, and the
+                    // name waits for its agent.
                     .disabled(!can_rename)
                     .on_click(move |_, window, cx| {
                         let _ = rename.update(cx, |this, cx| {
-                            if let Some(i) = this
-                                .space()
-                                .and_then(|s| s.tabs.iter().position(|t| t.id == id))
-                            {
-                                this.start_tab_rename(i, window, cx);
-                            }
+                            this.rename_tab_from_menu(space, id, window, cx);
                         });
                     }),
             );
@@ -699,8 +738,8 @@ pub(super) struct TabMenu {
     /// The workspace the tab belongs to (not always the shown one).
     pub space: usize,
     pub id: usize,
-    /// Rename needs a live agent session: the tab is built, an agent, and in
-    /// the shown workspace.
+    /// An agent tab, in any workspace, built or not: renaming shows and
+    /// builds it first, since the name lives in its session.
     pub can_rename: bool,
     pub pinned: bool,
     pub can_up: bool,
@@ -2024,6 +2063,50 @@ pub(super) mod tests {
                 ws.panes[&pane].item.focus.is_focused(window),
                 "covered: back to the pane"
             );
+        });
+    }
+
+    /// Rename from the tab menu of an agent tab: what is typed and confirmed
+    /// with Enter is its title at once, even while its agent isn't up yet
+    /// (the name waits for it), and the agent tabs keep Rename.
+    #[gpui::test]
+    fn renaming_an_agent_tab_from_its_menu_shows_the_typed_name(cx: &mut TestAppContext) {
+        use super::super::view::tests::workspace_window;
+        use crate::features::session::SessionView;
+
+        let (workspace, mut cx) = workspace_window(cx);
+        let tab = cx.update(|window, cx| {
+            // Shown agents start nothing real.
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+            workspace.update(cx, |ws, cx| {
+                ws.spaces[0].sidebar_expanded = true;
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+                for _ in 0..2 {
+                    let cwd = std::env::temp_dir();
+                    let session =
+                        cx.new(|cx| SessionView::new(cwd.clone(), None, window, cx, false));
+                    let pane = ws.agent_pane(session, cwd, None, window, cx);
+                    ws.push_pane_tab(pane, window, cx);
+                }
+                ws.spaces[0].tabs[1].id
+            })
+        });
+        draw(&mut cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.rename_tab_from_menu(0, tab, window, cx))
+        });
+        draw(&mut cx);
+        cx.simulate_input("Plan del sprint");
+        cx.simulate_keystrokes("enter");
+        draw(&mut cx);
+        workspace.read_with(&cx, |ws, cx| {
+            assert!(ws.renaming.is_none(), "Enter closes the field");
+            let rows = ws.sidebar_tabs(0, cx);
+            let renamed = rows.iter().find(|row| row.id == tab).unwrap();
+            assert_eq!(renamed.title.as_ref(), "Plan del sprint");
+            assert!(rows.iter().all(|row| row.kind == PaneKind::Agent));
         });
     }
 }

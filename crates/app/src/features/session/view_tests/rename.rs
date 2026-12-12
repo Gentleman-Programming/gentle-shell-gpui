@@ -1,0 +1,119 @@
+//! Renaming a tab's conversation (the tab menu's Rename, `/name`): the new
+//! name shows at once, waits for an agent that isn't up yet, and nothing the
+//! agent says of its old name takes it back before it has taken the new one.
+//! The agent's side is played by the test, as in `sleep`.
+
+use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+use serde_json::{Value, json};
+
+use super::super::SessionView;
+use super::super::state::BackendStatus;
+use super::sleep::{self, Played, SESSION};
+use pi_rpc::remote::relay as wire;
+
+/// What the tab shows of its conversation's name.
+fn named(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> Option<String> {
+    view.read_with(cx, |view, _| view.named_title())
+}
+
+/// The names the tab sent with `set_session_name`, in order.
+fn renames(played: &Played) -> Vec<String> {
+    played
+        .sent_of("request")
+        .iter()
+        .filter(|request| request["command"]["type"] == "set_session_name")
+        .filter_map(|request| request["command"]["name"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// Answer the last `command` request the tab sent with `record`'s outcome.
+fn answer(
+    played: &mut Played,
+    view: &Entity<SessionView>,
+    cx: &mut VisualTestContext,
+    command: &str,
+    record: Value,
+) {
+    let id = played
+        .sent_of("request")
+        .iter()
+        .rev()
+        .find(|request| request["command"]["type"] == command)
+        .and_then(|request| request["id"].as_str().map(str::to_string))
+        .unwrap_or_else(|| panic!("no {command} request to answer"));
+    played
+        .session
+        .deliver(&wire::response(SESSION, &id, record));
+    played.settle(view, cx);
+}
+
+/// `set_session_name` succeeds without data, as Pi answers it.
+fn renamed() -> Value {
+    json!({"type": "response", "command": "set_session_name", "success": true})
+}
+
+#[gpui_kit::test]
+fn a_rename_shows_at_once_and_stays_once_the_agent_takes_it(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+    view.update(cx, |view, cx| view.rename("  Plan del sprint ".into(), cx));
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan del sprint"));
+    played.settle(&view, cx);
+    assert_eq!(renames(&played), ["Plan del sprint"]);
+    // A state read answered meanwhile still has the old name.
+    view.update(cx, |view, _| {
+        view.apply_state(&json!({"sessionName": "Old name"}))
+    });
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan del sprint"));
+    answer(&mut played, &view, cx, "set_session_name", renamed());
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan del sprint"));
+    assert_eq!(renames(&played).len(), 1, "sent once");
+}
+
+#[gpui_kit::test]
+fn a_refused_rename_goes_back_to_the_name_it_had(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+    let before = named(&view, cx);
+    view.update(cx, |view, cx| view.rename("Plan".into(), cx));
+    played.settle(&view, cx);
+    answer(
+        &mut played,
+        &view,
+        cx,
+        "set_session_name",
+        json!({"type": "response", "command": "set_session_name", "success": false,
+               "error": "no"}),
+    );
+    assert_eq!(named(&view, cx), before);
+}
+
+#[gpui_kit::test]
+fn a_rename_before_the_agent_is_up_waits_and_is_sent_once_it_is(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+    // The agent isn't up yet: nothing to send the name to.
+    let up = view.update(cx, |view, _| {
+        std::mem::replace(&mut view.backend.status, BackendStatus::Starting)
+    });
+    view.update(cx, |view, cx| view.rename("Plan".into(), cx));
+    played.settle(&view, cx);
+    assert!(renames(&played).is_empty());
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan"));
+    // Up: its first state still has the old name, which doesn't win.
+    view.update(cx, |view, cx| {
+        view.backend.status = up;
+        view.refresh_state(cx);
+    });
+    played.settle(&view, cx);
+    answer(
+        &mut played,
+        &view,
+        cx,
+        "get_state",
+        json!({"type": "response", "command": "get_state", "success": true,
+               "data": {"sessionName": "Old name"}}),
+    );
+    assert_eq!(renames(&played), ["Plan"]);
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan"));
+    answer(&mut played, &view, cx, "set_session_name", renamed());
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan"));
+    assert_eq!(renames(&played).len(), 1, "sent once");
+}
