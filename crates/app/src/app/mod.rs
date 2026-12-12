@@ -643,6 +643,7 @@ crate::app::shortcuts::define_shortcuts! {
     ("Agents", "Dismiss, or press twice to stop the response", "escape", session::Abort, Some("GentleSession && !pane_mode")),
     ("Agents", "Stop response", command("cmd-.", "ctrl-."), session::Stop, Some(session::CONTEXT)),
     ("Agents", "Toggle Agents panel", command("cmd-shift-a", "ctrl-shift-a"), session::ToggleAgents, Some(session::CONTEXT)),
+    ("Agents", "Search prompt history", "ctrl-shift-r", session::OpenHistory, Some(session::CONTEXT)),
     // ⌘N in an agent: a new session in a new agent tab, as ⌘T, never in
     // place of the conversation it shows.
     ("Agents", "New session (new tab)", command("cmd-n", "ctrl-n"), NewTab, Some(session::CONTEXT)),

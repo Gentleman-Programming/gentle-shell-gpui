@@ -960,6 +960,7 @@ impl SessionView {
                 d.max_w(max)
             })
             .gap_1p5()
+            .children(self.render_history_panel(window, cx))
             .children(self.render_history_picker(cx))
             .children(self.render_slash_menu(cx))
             .children(self.render_dialog(cx))

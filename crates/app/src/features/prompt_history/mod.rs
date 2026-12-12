@@ -1,0 +1,134 @@
+//! The persistent prompt history: the store the Gentle Shell TUI's
+//! prompt-history extension reads and writes. The app remembers a prompt
+//! when it is sent and lists the store in the composer's history panel;
+//! whether anything is remembered follows the preference the TUI's
+//! Customize honors. The pure rules are `gentle_core::prompt_history`; this
+//! feature owns the files, off the UI thread.
+
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use gentle_core::prompt_history::policy::{Policy, Resolution};
+use gentle_core::prompt_history::selector::Scope;
+
+use gpui_kit::*;
+pub use load::{Deleted, Loaded};
+
+mod init;
+mod load;
+mod policy;
+mod roots;
+mod store;
+
+/// Remember a prompt just sent from `cwd`, when capture is on. The files
+/// are touched off the UI thread and a failure is dropped: nothing of a
+/// capture may disturb the conversation.
+pub fn capture(cwd: PathBuf, text: String, cx: &App) {
+    cx.background_executor()
+        .spawn(async move {
+            store::capture(&cwd, &text);
+        })
+        .detach();
+}
+
+/// The capture preference as it stands, read from its file on every call:
+/// the settings screen shows what the next prompt will do, and a change
+/// made in the TUI shows on the next draw.
+pub fn setting() -> Resolution {
+    policy::resolve(&roots::resolve().config)
+}
+
+/// The preference's file, to name it when it cannot be used.
+pub fn preference_file() -> PathBuf {
+    roots::resolve()
+        .config
+        .join(gentle_core::prompt_history::policy::FILE)
+}
+
+/// Turn capture on or off and save it, as the TUI's Customize does. A
+/// malformed or unreadable preference is left as it is, and the error
+/// names the file to fix or remove.
+pub fn set_enabled(enabled: bool) -> io::Result<()> {
+    let choice = if enabled { Policy::On } else { Policy::Off };
+    policy::write(&roots::resolve().config, choice)
+}
+
+/// The prompts a scope lists, drained from the store; it reads files, so
+/// the caller keeps it off the UI thread.
+pub fn drain(scope: Scope, cwd: &Path) -> Loaded {
+    load::drain(scope, cwd)
+}
+
+/// Delete a prompt from the scope: every copy leaves the store and a
+/// tombstone keeps it out. Reads and rewrites files: keep it off the UI
+/// thread.
+pub fn delete(scope: Scope, cwd: &Path, text: &str) -> Deleted {
+    load::delete(scope, cwd, text)
+}
+
+/// Compact the store of `cwd` in the background, as the extension does when
+/// a session of that folder ends; only while capture is on. The task ends
+/// once the files are written.
+pub fn collect_garbage(cwd: PathBuf, cx: &App) -> Task<()> {
+    if !setting().enabled {
+        return Task::ready(());
+    }
+    cx.background_executor().spawn(async move {
+        load::compact(&cwd);
+    })
+}
+
+/// Milliseconds since the epoch, as the extension's `Date.now()`.
+pub(super) fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
+}
+
+/// Numbers the temporary files, so that two writes in the same millisecond
+/// never share one.
+static TEMPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The name of the temporary file a write to `target` goes through: never
+/// another write's.
+fn temp_name(target: &Path) -> std::ffi::OsString {
+    let mut temp = target.as_os_str().to_owned();
+    temp.push(format!(
+        ".tmp-{}-{}-{}",
+        std::process::id(),
+        now_ms(),
+        TEMPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+    ));
+    temp
+}
+
+/// Replace a file's content whole, for this user alone: the new content
+/// goes to a temporary file next to it and takes its place by a rename,
+/// so a reader sees the old content or the new one, never a half.
+pub(super) fn replace_private(target: &Path, text: &str) -> io::Result<()> {
+    let temp = temp_name(target);
+    let result = write_new_private(Path::new(&temp), text.as_bytes())
+        .and_then(|()| std::fs::rename(&temp, target));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
+/// Write a new file whole, for this user alone: through a temporary file
+/// next to it, so a reader sees the old content or the new one.
+pub(super) fn write_new_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        store::create_private_dir(parent)?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(bytes)
+}

@@ -772,11 +772,21 @@ impl Workspace {
                 for session in this.sessions() {
                     signalled |= session.read(cx).shutdown_backend();
                 }
+                // A session of each open folder ends here too: compact the
+                // stores while the app still runs.
+                let mut compactions = Vec::new();
+                for session in this.sessions() {
+                    let cwd = session.read(cx).cwd().to_path_buf();
+                    compactions.push(crate::features::prompt_history::collect_garbage(cwd, cx));
+                }
                 let settle =
                     signalled.then(|| cx.background_executor().timer(Duration::from_millis(100)));
                 async move {
                     if let Some(settle) = settle {
                         settle.await;
+                    }
+                    for compaction in compactions {
+                        compaction.await;
                     }
                 }
             }),

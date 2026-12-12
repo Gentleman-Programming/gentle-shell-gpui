@@ -413,6 +413,73 @@ pub fn managed_install_root() -> Option<PathBuf> {
     chosen_managed_install().map(|install| install.root)
 }
 
+/// Where the backend the app starts runs, as the extensions it loads see
+/// their own process: the home folder of the user it runs as, its
+/// environment, and the self-contained install its launcher starts it
+/// from when it is one. That launcher hands the install down as
+/// `GENTLE_SHELL_PREFIX` (`bin/gentle-shell.mjs`), so an extension asking
+/// its process whether it is bundled is answered yes there; gentle-ai's
+/// managed install is given an environment without the variable, so there
+/// the answer is no.
+#[derive(Debug, Clone)]
+pub struct Backend {
+    /// The home folder of the user the backend runs as.
+    pub home: PathBuf,
+    /// The self-contained install the launcher starts the backend from.
+    pub prefix: Option<PathBuf>,
+    /// The managed install, which is given an environment of its own.
+    managed: Option<ManagedInstall>,
+}
+
+impl Backend {
+    /// A variable of the environment the backend runs with: what a
+    /// managed install is given, else what this process has and passes on.
+    pub fn env(&self, name: &str) -> Option<String> {
+        let own = self.managed.as_ref().and_then(|install| {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            install
+                .env(path.as_os_str())
+                .into_iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value)
+        });
+        own.or_else(|| std::env::var_os(name))
+            .and_then(|value| value.into_string().ok())
+    }
+}
+
+/// The backend the app starts, as its extensions see it.
+pub fn backend() -> Backend {
+    match chosen_managed_install() {
+        Some(managed) => Backend {
+            home: managed.home(),
+            prefix: None,
+            managed: Some(managed),
+        },
+        None => Backend {
+            home: crate::home::home_dir(),
+            prefix: chosen_prefix(),
+            managed: None,
+        },
+    }
+}
+
+/// `<prefix>`, the install a self-contained install's launcher at
+/// `<prefix>/bin/gentle-shell[.cmd]` starts the backend from; `None` for
+/// any other launcher, and for gentle-ai's managed install, which is not
+/// one for an extension.
+fn chosen_prefix() -> Option<PathBuf> {
+    let launcher = chosen_launcher()?;
+    let install = bundled_install(&launcher)?;
+    if install.managed {
+        return None;
+    }
+    launcher
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+}
+
 /// Gentle Shell installed in its own folder, when present: the self-contained
 /// install its installer and `gentle-shell upgrade` (since 4.7) set up, with
 /// its own Node and Pi, or gentle-ai's managed install. It wins over a global
@@ -833,6 +900,10 @@ impl ManagedInstall {
         }
     }
 
+    fn home(&self) -> PathBuf {
+        self.root.join("home")
+    }
+
     fn agent(&self) -> PathBuf {
         self.agent.clone()
     }
@@ -861,7 +932,7 @@ impl ManagedInstall {
     /// inherited.
     fn env(&self, path: &OsStr) -> Vec<(String, OsString)> {
         let root = &self.root;
-        let (home, agent, config) = (root.join("home"), self.agent(), self.config());
+        let (home, agent, config) = (self.home(), self.agent(), self.config());
         match self.kind {
             ManagedKind::Windows => {
                 let own = [

@@ -34,6 +34,7 @@ mod composer;
 mod dialogs;
 mod editor_keys;
 mod effort;
+mod history_panel;
 mod history_picker;
 mod links;
 mod live;
@@ -53,6 +54,7 @@ mod transcript_list;
 
 pub(super) use activity::parse_rate_limit;
 pub(super) use cards::{custom_markdown, markdown_custom};
+pub(super) use history_panel::HistoryPanel;
 use live::{ConfirmedSkill, Span, TICK, label_stamp, ticker_needed, track};
 pub(super) use live::{Live, RateLimit};
 pub(super) use path_menu::PathMenu;
@@ -2853,6 +2855,7 @@ impl Render for SessionView {
             .on_action(cx.listener(Self::abort))
             .on_action(cx.listener(Self::on_stop))
             .on_action(cx.listener(Self::toggle_agents))
+            .on_action(cx.listener(Self::open_history))
             .capture_action(cx.listener(Self::copy_selection))
             .capture_key_down(cx.listener(Self::on_dialog_key))
             .capture_key_up(cx.listener(Self::on_key_up))

@@ -5412,7 +5412,7 @@ fn native_pi_screens_are_visible_and_open_from_the_slash_menu(cx: &mut TestAppCo
         ("/bug", "bug", Screen::Bug),
         ("/gentle:music", "gentle:music", Screen::Music),
         ("/gentle:customize", "gentle:customize", Screen::Settings),
-        ("/history", "history", Screen::PromptHistory),
+        ("/history", "history", Screen::PromptHistoryStore),
         ("/gentle:persona", "gentle:persona", Screen::Persona),
         ("/gentle:status", "gentle:status", Screen::Status),
         ("/gentle:mode", "gentle:mode", Screen::Permission),
@@ -5454,7 +5454,7 @@ fn native_pi_screens_are_visible_and_open_from_the_slash_menu(cx: &mut TestAppCo
             Screen::Bug,
             Screen::Music,
             Screen::Settings,
-            Screen::PromptHistory,
+            Screen::PromptHistoryStore,
             Screen::Persona,
             Screen::Status,
             Screen::Permission,
@@ -5577,6 +5577,35 @@ fn history_picker_waits_while_a_paste_or_an_image_waits(cx: &mut TestAppContext)
         view.read_with(cx, |view, _| view.prompt_history.clone()),
         history
     );
+}
+
+/// Ctrl+Shift+R in the composer opens the prompt history panel, the screen
+/// `/history` opens: with a pasted draft it says why it stays closed, as
+/// the command does, and sends nothing.
+#[gpui::test]
+fn ctrl_shift_r_opens_the_prompt_history_panel(cx: &mut TestAppContext) {
+    let (view, cx) = rooted_tab(cx);
+    cx.update(|_, cx| crate::app::bind_app_shortcuts(cx));
+    let paste = gpui_kit::ClipboardItem::new_string("fn main() {}\n".repeat(8));
+    view.update_in(cx, |view, window, cx| {
+        view.focus_composer(window, cx);
+        view.paste_clipboard(&paste, window, cx);
+    });
+    cx.run_until_parked();
+    let before = view.read_with(cx, |view, _| view.transcript.items.len());
+
+    cx.simulate_keystrokes("ctrl-shift-r");
+    cx.run_until_parked();
+
+    view.read_with(cx, |view, _| {
+        assert!(matches!(
+            view.transcript.items.get(before),
+            Some(gentle_core::transcript::Item::Notice { text, .. })
+                if text == "Send or remove the pasted text and images before recalling a prompt."
+        ));
+        assert!(view.history_panel.is_none());
+    });
+    assert_eq!(sent_prompts(&view, cx), 0);
 }
 
 /// A native command typed next to an attached image is not opened natively:
