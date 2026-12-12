@@ -22,6 +22,26 @@ pub fn window() -> DisplayServer {
     )
 }
 
+/// Have WebKitGTK hand the in-app browser's frames over in shared memory when
+/// the window is on X11 and NVIDIA's kernel driver is loaded: there its
+/// DMA-BUF renderer can't allocate GBM buffers and every page stays black
+/// (`gentle_core::display_server::webkit_needs_shared_memory`). WebKit keeps
+/// drawing on the GPU; only the hand-over to the window is a copy. A renderer
+/// the user chose with WebKit's own variables wins. WebKit reads the
+/// variable from the process environment, which the app's terminals and
+/// agents inherit too, so it is set first thing in `main`, while no other
+/// thread exists.
+#[cfg(target_os = "linux")]
+pub fn prepare_webkit() {
+    use gentle_core::display_server::{WEBKIT_SHARED_MEMORY_ENV, webkit_needs_shared_memory};
+    let nvidia = std::path::Path::new("/sys/module/nvidia").exists();
+    if webkit_needs_shared_memory(window(), nvidia, |name| std::env::var_os(name).is_some()) {
+        // SAFETY: called first thing in `main`, before any other thread
+        // exists, so nothing reads the environment while it changes.
+        unsafe { std::env::set_var(WEBKIT_SHARED_MEMORY_ENV, "1") };
+    }
+}
+
 /// The windowing GPUI starts in when it isn't the one it would pick itself:
 /// X11 under a Wayland session. Programs GPUI launches for the app (a URL's
 /// browser, `xdg-open`) get this environment, so they too start on XWayland
