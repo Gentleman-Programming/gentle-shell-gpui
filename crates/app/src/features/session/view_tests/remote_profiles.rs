@@ -165,17 +165,38 @@ fn studio_with(applies: bool, message: &Value) -> Vec<Value> {
 /// [`studio_with`]; `refuses` answers `get_config` `unsupported_method`,
 /// as a Shell mid-restart may for a moment.
 fn studio_answering(applies: bool, refuses: bool, message: &Value) -> Vec<Value> {
+    studio_full(applies, refuses, &json!([glm()]), &json!([]), message)
+}
+
+/// The session's model there: GLM 5.3.
+fn glm() -> Value {
+    json!({"provider": "zai", "id": "glm-5.3", "name": "GLM 5.3", "reasoning": true})
+}
+
+/// [`studio_answering`], whose agent offers `models` (signed-in providers
+/// only), runs on GLM 5.3, and applies a profile with `notes`.
+fn studio_full(
+    applies: bool,
+    refuses: bool,
+    models: &Value,
+    notes: &Value,
+    message: &Value,
+) -> Vec<Value> {
     let id = message["id"].as_str().unwrap_or_default();
     match message["type"].as_str() {
-        Some("attach") => vec![relay::snapshot("7", json!([]), json!({}), vec![])],
+        Some("attach") => vec![relay::snapshot(
+            "7",
+            json!([]),
+            json!({"model": glm()}),
+            vec![],
+        )],
         Some("request") => {
             let data = match message["command"]["type"].as_str() {
                 Some("get_commands") => json!({"commands": [
                     {"name": "gentle:desktop", "description": "Handle a versioned Gentle Desktop RPC request", "source": "extension"},
                 ]}),
-                Some("get_available_models") => json!({"models": [
-                    {"provider": "zai", "id": "glm-5.3", "name": "GLM 5.3", "reasoning": true},
-                ]}),
+                Some("get_available_models") => json!({"models": models}),
+                Some("get_state") => json!({"model": glm()}),
                 _ => json!({}),
             };
             vec![relay::response(
@@ -224,9 +245,13 @@ fn studio_answering(applies: bool, refuses: bool, message: &Value) -> Vec<Value>
                     "layers": [{"source": "global", "status": "ok"}],
                     "writeTargets": [{"target": "global", "status": "ok", "writeRevision": "w1"}],
                 })),
-                (Some("get_config"), _) => {
-                    Err(json!({"code": "config_unavailable", "message": "not here"}))
-                }
+                (Some("get_config"), Some(store)) => Ok(missing_store(store)),
+                (Some("apply_profile"), _) => Ok(json!({
+                    "profile": document["params"]["profile"],
+                    "mode": document["params"]["mode"],
+                    "status": "applied",
+                    "notes": notes,
+                })),
                 _ => return vec![handled(id)],
             };
             let line = match answer {
@@ -242,6 +267,32 @@ fn studio_answering(applies: bool, refuses: bool, message: &Value) -> Vec<Value>
         }
         _ => Vec::new(),
     }
+}
+
+/// `store` read as missing there (no pin for `pins`), as a Shell with
+/// nothing in it answers: rereads after Make default land quietly.
+fn missing_store(store: &str) -> Value {
+    let scope = match store {
+        "models" | "subagents" => "global+project",
+        "pins" => "local+repo",
+        _ => "global",
+    };
+    let mut data = json!({"store": store, "scope": scope, "status": "missing",
+        "revision": "r0", "layers": []});
+    match store {
+        "models" | "subagents" | "managed_assets" => data["readOnly"] = json!(true),
+        "pins" => {
+            data["readOnly"] = json!(false);
+            data["value"] = json!({});
+            data["writeTargets"] = json!([]);
+        }
+        _ => {
+            data["readOnly"] = json!(false);
+            data["writeTargets"] =
+                json!([{"target": "global", "status": "missing", "writeRevision": "w0"}]);
+        }
+    }
+    data
 }
 
 /// The host's answer to a Desktop prompt it accepted.
@@ -328,6 +379,196 @@ fn a_remote_tab_reads_its_machines_profiles_over_the_relay(cx: &mut TestAppConte
             .sent
             .iter()
             .any(|message| message["command"]["type"] == "set_model")
+    );
+}
+
+/// How the screen is pressed in [`pressing`].
+type Press = fn(&mut ProfilesView, &mut gpui_kit::Context<ProfilesView>);
+
+/// `press` on Profiles over `studio`'s session, whose agent offers
+/// `models` and whose Shell (with `apply_profile` when `applies`) applies
+/// with `notes`, until the screen says how it went; then `check` it.
+fn pressing(
+    applies: bool,
+    models: Value,
+    notes: Value,
+    press: Press,
+    cx: &mut TestAppContext,
+    check: impl FnOnce(&ProfilesView),
+) {
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let studio = move |message: &Value| studio_full(applies, false, &models, &notes, message);
+    played.play(&view, cx, &studio, connected(&view));
+    let screen = profiles(&view, cx);
+    played.play(&view, cx, &studio, listing(&screen));
+    screen.update(cx, press);
+    played.play(&view, cx, &studio, |_, cx| {
+        screen.read_with(cx, |screen, _| {
+            screen.status_tone().is_some_and(|tone| tone != "info")
+        })
+    });
+    screen.read_with(cx, |screen, _| check(screen));
+}
+
+/// Use in this session through `studio`'s `apply_profile`.
+fn use_in_session_offering(
+    models: Value,
+    notes: Value,
+    cx: &mut TestAppContext,
+    check: impl FnOnce(&ProfilesView),
+) {
+    pressing(
+        true,
+        models,
+        notes,
+        ProfilesView::press_use_in_session,
+        cx,
+        check,
+    );
+}
+
+/// `studio`'s agent offering GLM and openai's model.
+fn signed_in_to_openai() -> Value {
+    json!([
+        glm(),
+        {"provider": "openai", "id": "gpt-6.1-sol", "name": "GPT 6.1 Sol", "reasoning": true},
+    ])
+}
+
+/// Gentle Shell's note when Pi refused openai's model for want of
+/// credentials.
+fn no_openai_authentication() -> Value {
+    json!({"level": "warning",
+        "text": "no authentication is configured for openai; this session keeps its current model."})
+}
+
+/// "openai" applies, but `studio` has no sign-in for openai (its agent
+/// offers no openai model), so the session stays on GLM 5.3: the screen
+/// warns, naming the machine and the provider, and offers Sign in.
+#[gpui::test]
+fn an_apply_whose_provider_has_no_sign_in_there_warns_and_offers_sign_in(cx: &mut TestAppContext) {
+    use_in_session_offering(json!([glm()]), json!([]), cx, |screen| {
+        assert_eq!(
+            screen.status(),
+            Some(
+                "Profile \u{201c}openai\u{201d} applies to this session, but its model \
+                 stays GLM 5.3: studio has no sign-in for openai."
+            )
+        );
+        assert_eq!(screen.status_tone(), Some("warn"));
+        assert!(screen.offers_sign_in());
+    });
+}
+
+/// The warning replaces only the Shell's no-authentication note: its
+/// other notes follow it, in order.
+#[gpui::test]
+fn the_warning_keeps_the_shells_other_notes(cx: &mut TestAppContext) {
+    let notes = json!([
+        {"level": "info", "text": "Subagent routes follow \"openai\"."},
+        no_openai_authentication(),
+    ]);
+    use_in_session_offering(json!([glm()]), notes, cx, |screen| {
+        assert_eq!(
+            screen.status(),
+            Some(
+                "Profile \u{201c}openai\u{201d} applies to this session, but its model \
+                 stays GLM 5.3: studio has no sign-in for openai. Subagent routes follow \
+                 \"openai\"."
+            )
+        );
+        assert_eq!(screen.status_tone(), Some("warn"));
+        assert!(screen.offers_sign_in());
+    });
+}
+
+/// Make default whose Shell says the session couldn't switch for want of
+/// a sign-in: the warning says the profile is the default, not that it
+/// applies to this session.
+#[gpui::test]
+fn make_default_without_a_sign_in_there_warns_as_the_default(cx: &mut TestAppContext) {
+    let notes = json!([no_openai_authentication()]);
+    pressing(
+        true,
+        json!([glm()]),
+        notes,
+        ProfilesView::press_make_default,
+        cx,
+        |screen| {
+            assert_eq!(
+                screen.status(),
+                Some(
+                    "Profile \u{201c}openai\u{201d} is the default, but this session's model \
+                     stays GLM 5.3: studio has no sign-in for openai."
+                )
+            );
+            assert_eq!(screen.status_tone(), Some("warn"));
+            assert!(screen.offers_sign_in());
+        },
+    );
+}
+
+/// "openai" applies and `studio` is signed in to openai: the Shell's
+/// notes stay the success they were, with no Sign in.
+#[gpui::test]
+fn an_apply_that_switches_the_model_stays_a_success(cx: &mut TestAppContext) {
+    let notes = json!([{"level": "info", "text": "This session now runs on openai/gpt-6.1-sol."}]);
+    use_in_session_offering(signed_in_to_openai(), notes, cx, |screen| {
+        assert_eq!(
+            screen.status(),
+            Some("This session now runs on openai/gpt-6.1-sol.")
+        );
+        assert_eq!(screen.status_tone(), Some("good"));
+        assert!(!screen.offers_sign_in());
+    });
+}
+
+/// The switch a Shell without `apply_profile` gets (`set_model` from the
+/// screen): its message stays, and only when openai offers none of the
+/// session's models does it add why it can't switch, with Sign in.
+#[gpui::test]
+fn the_set_model_switch_adds_why_it_cant_switch_without_a_sign_in(cx: &mut TestAppContext) {
+    let switching = "Using \"openai\" in this session. Switching this session to \
+                     openai/gpt-6.1-sol.";
+    pressing(
+        false,
+        json!([glm()]),
+        json!([]),
+        ProfilesView::press_use_in_session,
+        cx,
+        |screen| {
+            let expected = format!(
+                "{switching} This session can't switch to openai/gpt-6.1-sol: studio has \
+                 no sign-in for openai."
+            );
+            assert_eq!(screen.status(), Some(expected.as_str()));
+            assert_eq!(screen.status_tone(), Some("warn"));
+            assert!(screen.offers_sign_in());
+        },
+    );
+}
+
+/// The same switch where openai is signed in: the message it always was.
+#[gpui::test]
+fn the_set_model_switch_stays_a_success_when_signed_in(cx: &mut TestAppContext) {
+    pressing(
+        false,
+        signed_in_to_openai(),
+        json!([]),
+        ProfilesView::press_use_in_session,
+        cx,
+        |screen| {
+            assert_eq!(
+                screen.status(),
+                Some(
+                    "Using \"openai\" in this session. Switching this session to \
+                     openai/gpt-6.1-sol."
+                )
+            );
+            assert_eq!(screen.status_tone(), Some("good"));
+            assert!(!screen.offers_sign_in());
+        },
     );
 }
 

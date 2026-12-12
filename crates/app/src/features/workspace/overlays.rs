@@ -14,7 +14,7 @@ impl Workspace {
     /// Show `overlay` and take the keyboard from the pane beneath it, so Esc
     /// (and typing) reach the screen and the workspace's CloseOverlay, never
     /// an agent's Abort or a terminal. `close_overlay` gives it back.
-    fn show_overlay(
+    pub(super) fn show_overlay(
         &mut self,
         overlay: Overlay,
         subscription: Subscription,
@@ -231,11 +231,7 @@ impl Workspace {
                 self.run_install(crate::platform::gsd::install, window, cx)
             }
             #[cfg(target_os = "linux")]
-            PaletteAction::DesktopEntry { install } => self.run_install(
-                move || crate::platform::desktop_entry::run(install),
-                window,
-                cx,
-            ),
+            PaletteAction::DesktopEntry { install } => self.run_desktop_entry(install, window, cx),
             PaletteAction::OpenExplorer => self.open_explorer(window, cx),
             PaletteAction::NewTab => self.on_new_tab(&NewTab, window, cx),
             PaletteAction::NewTerminalTab => self.on_new_terminal_tab(&NewTerminalTab, window, cx),
@@ -351,7 +347,7 @@ impl Workspace {
                 self.on_open_remote_session(&crate::features::remote::OpenSession(at), window, cx)
             }
             PaletteAction::NewRemoteSession(fingerprint) => {
-                self.open_remote_explorer(fingerprint, window, cx)
+                self.open_remote_explorer(fingerprint, None, window, cx)
             }
             PaletteAction::OpenFile(path) => self.open_file(path, window, cx),
             PaletteAction::SwitchBranch(branch) => self.confirm_switch_branch(branch, window, cx),
@@ -363,24 +359,36 @@ impl Workspace {
     }
 
     /// The folder explorer (⌘O / Ctrl+O), from the focused pane's folder; on
-    /// the machine selected in the sidebar's Machines instead, when it is.
+    /// the machine selected in the sidebar's Machines instead, when it is
+    /// another than the one the focused pane works on; on that machine,
+    /// for its tab, when the focused pane works on another machine
+    /// ([`Self::browse_focused_machine`]).
     pub(super) fn open_explorer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((Overlay::Explorer(_), _)) = &self.overlay {
             self.close_overlay(window, cx);
             return;
         }
-        if let Some(fingerprint) = self.selected_machine.clone() {
+        let focused = self.focused_machine(cx);
+        if let Some(fingerprint) = self
+            .selected_machine
+            .clone()
+            .filter(|selected| focused.as_ref() != Some(selected))
+        {
             if crate::features::remote::get(cx).is_some_and(|state| {
                 state
                     .machines()
                     .iter()
                     .any(|m| m.saved.fingerprint == fingerprint)
             }) {
-                self.open_remote_explorer(fingerprint, window, cx);
+                self.open_remote_explorer(fingerprint, None, window, cx);
                 return;
             }
             // Removed since: back to this computer.
             self.selected_machine = None;
+        }
+        if let Some(fingerprint) = focused {
+            self.browse_focused_machine(fingerprint, window, cx);
+            return;
         }
         let dir = self.active_cwd(cx);
         let recent = self.recent_folders();
@@ -405,20 +413,49 @@ impl Workspace {
                         this.open_tab(PaneKind::Terminal, folder.clone(), None, None, window, cx);
                     }
                     ExplorerEvent::OpenFile(path) => this.open_file(path.clone(), window, cx),
-                    ExplorerEvent::Close => {}
+                    // Only another machine's explorer offers it; only a
+                    // picking one picks.
+                    ExplorerEvent::ShowInTab(_) | ExplorerEvent::Pick(_) | ExplorerEvent::Close => {
+                    }
                 }
             },
         );
         self.show_overlay(Overlay::Explorer(view), subscription, window, cx);
     }
 
+    /// The folder explorer on the machine whose key is `fingerprint`, which
+    /// the focused pane works on (⌘O, the Files header): from the folder its
+    /// tab's Files (else Git) show there, and a folder picked in it shows in
+    /// them instead, for that tab, until it closes or another is picked;
+    /// when neither reads that machine, the explorer only opens sessions.
+    pub(super) fn browse_focused_machine(
+        &mut self,
+        fingerprint: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let shown = self
+            .focused_remote_files(cx)
+            .or_else(|| self.focused_remote_git(cx)?.ok())
+            .filter(|folder| {
+                folder
+                    .machine()
+                    .is_some_and(|machine| machine.fingerprint() == fingerprint)
+            });
+        let tab = self.tab().map(|tab| tab.id);
+        self.open_remote_explorer(fingerprint, tab.zip(shown), window, cx);
+    }
+
     /// The folder explorer on the machine whose key is `fingerprint`: its
     /// folders, read through its connection; opening one starts a session
-    /// there, which opens as a tab once it has started. Why not, when the
-    /// machine can't.
+    /// there, which opens as a tab once it has started. With `for_tab`, a
+    /// tab's id and the folder there it shows: from that folder, and the
+    /// folder picked to show in the tab is shown there instead. Why not,
+    /// when the machine can't.
     pub(super) fn open_remote_explorer(
         &mut self,
         fingerprint: String,
+        for_tab: Option<(usize, crate::features::git::Folder)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -438,19 +475,33 @@ impl Workspace {
                 Some(language::text(cx, "workspace.machines.not_connected").replace("{}", &name))
             }
             Some((name, true)) => {
-                let view = cx.new(|cx| ExplorerView::remote(fingerprint.clone(), name, window, cx));
+                let start = for_tab
+                    .as_ref()
+                    .map(|(_, folder)| crate::features::explorer::remote_path(folder));
+                let view =
+                    cx.new(|cx| ExplorerView::remote(fingerprint.clone(), name, start, window, cx));
                 let subscription = cx.subscribe_in(
                     &view,
                     window,
                     move |this, _, event: &ExplorerEvent, window, cx| {
                         this.close_overlay(window, cx);
-                        if let ExplorerEvent::OpenAgent(folder) = event {
-                            let folder = crate::features::explorer::remote_path(folder);
-                            if let Err(why) =
-                                crate::features::remote::open_session(&fingerprint, &folder, cx)
-                            {
-                                window.push_notification(Notification::warning(why), cx);
+                        match event {
+                            ExplorerEvent::OpenAgent(folder) => {
+                                let folder = crate::features::explorer::remote_path(folder);
+                                if let Err(why) =
+                                    crate::features::remote::open_session(&fingerprint, &folder, cx)
+                                {
+                                    window.push_notification(Notification::warning(why), cx);
+                                }
                             }
+                            ExplorerEvent::ShowInTab(picked) => {
+                                if let Some((tab, shown)) = &for_tab {
+                                    let picked = crate::features::explorer::remote_path(picked);
+                                    this.tab_remote_roots.insert(*tab, shown.at(picked));
+                                    cx.notify();
+                                }
+                            }
+                            _ => {}
                         }
                     },
                 );
@@ -529,7 +580,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_remote_explorer(action.0.clone(), window, cx);
+        self.open_remote_explorer(action.0.clone(), None, window, cx);
     }
 
     /// Show the workspace rooted at `folder`, creating it empty when there's
@@ -563,6 +614,40 @@ impl Workspace {
             let _ = cx.update(|window, cx| {
                 let note = match result {
                     Ok(message) => Notification::success(message),
+                    Err(message) => Notification::error(message),
+                };
+                window.push_notification(note, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Install or remove the launcher entry. A failed launcher-cache refresh
+    /// leaves the change in place, so it is a warning that stays on screen.
+    #[cfg(target_os = "linux")]
+    fn run_desktop_entry(&mut self, install: bool, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |_, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::platform::desktop_entry::run(install) })
+                .await;
+            let _ = cx.update(|window, cx| {
+                let note = match result {
+                    Ok(outcome) => {
+                        let text = crate::shared::language::text(cx, outcome.key);
+                        match outcome.refresh_error {
+                            None => Notification::success(text),
+                            Some(error) => Notification::warning(
+                                crate::shared::language::text(
+                                    cx,
+                                    "palette.desktop_entry.refresh_failed",
+                                )
+                                .replacen("{}", &text, 1)
+                                .replacen("{}", &error, 1),
+                            )
+                            .autohide(false),
+                        }
+                    }
                     Err(message) => Notification::error(message),
                 };
                 window.push_notification(note, cx);
@@ -1022,6 +1107,8 @@ impl Workspace {
             match event {
                 ProfilesEvent::Close => this.close_overlay(window, cx),
                 ProfilesEvent::Changed => {}
+                // The tab's machine's Sign in, or this computer's.
+                ProfilesEvent::SignIn => this.open_providers(window, cx),
                 ProfilesEvent::RunCommand(text) => {
                     if let Some(tab) = tab {
                         let text = text.clone();
@@ -1488,12 +1575,19 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::TestAppContext;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    use gpui_kit::{
+        AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+        KeyBinding, ParentElement as _, Render, Styled as _, TestAppContext, VisualTestContext,
+        Window, WindowOptions, div, px,
+    };
 
     use gentle_core::commands::Screen;
 
     use super::super::tab_panel::tests::with_workspace;
-    use super::{Overlay, PaletteAction, PaneKind, SavedPane, Space};
+    use super::{CloseOverlay, Overlay, PaletteAction, PaneKind, SavedPane, Space, Workspace};
 
     /// S24: `/resume` picked in the palette (or routed from an agent's
     /// composer, which emits the same screen) opens the Sessions screen over
@@ -1534,6 +1628,135 @@ mod tests {
 
             ws.open_explorer(window, cx);
             assert!(!ws.focus.is_focused(window) && !pane.is_focused(window));
+            ws.close_overlay(window, cx);
+
+            ws.open_profiles(window, cx);
+            assert!(ws.focus.is_focused(window), "Profiles took the keyboard");
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A screen over the workspace and a field that took the keyboard from it
+    /// and that the next frame no longer renders, as Profiles' model search
+    /// does when its picker closes (and its name field when it is saved): the
+    /// node that held the keyboard is gone from the tree.
+    struct FieldProbe {
+        workspace: Entity<Workspace>,
+        field: FocusHandle,
+        shown: Rc<Cell<bool>>,
+    }
+
+    impl Render for FieldProbe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .relative()
+                .size_full()
+                .child(self.workspace.clone())
+                .children(self.shown.get().then(|| {
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w(px(8.))
+                        .h(px(8.))
+                        .track_focus(&self.field)
+                }))
+        }
+    }
+
+    fn draw(cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    /// A screen's field that took the keyboard can close without rendering
+    /// anything focusable in its place, and then nothing in the window has
+    /// focus: the screen takes the keyboard back, so Esc still reaches
+    /// CloseOverlay instead of doing nothing.
+    #[gpui::test]
+    fn a_screen_takes_the_keyboard_back_when_its_field_closes(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir().join(format!("gs-overlay-field-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let space = Space::new("A".into(), root.clone());
+        let slot: Rc<RefCell<Option<Entity<Workspace>>>> = Rc::default();
+        let found = slot.clone();
+        with_workspace(cx, vec![space], 0, move |_, _, cx| {
+            *found.borrow_mut() = Some(cx.entity())
+        });
+        let workspace = slot.borrow_mut().take().unwrap();
+        cx.update(|cx| {
+            crate::shared::themes::init(cx);
+            crate::shared::backdrop::init(cx);
+            crate::features::browser::init(cx);
+            crate::features::app_update::init(cx);
+            crate::features::hydration::init(cx);
+            cx.bind_keys([KeyBinding::new(
+                "escape",
+                CloseOverlay,
+                Some("GentleWorkspace"),
+            )]);
+        });
+        let shown = Rc::new(Cell::new(true));
+        let (window, screen) = cx
+            .update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                    let workspace = workspace.clone();
+                    let shown = shown.clone();
+                    cx.new(move |cx| FieldProbe {
+                        workspace,
+                        field: cx.focus_handle(),
+                        shown,
+                    })
+                })
+            })
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window, cx);
+        let field = cx.update(|_, cx| screen.read(cx).field.clone());
+        // The workspace's own listener, as the app registers it in
+        // `Workspace::new`.
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let watching = Workspace::watch_lost_focus(window, cx);
+                ws._lifecycle.push(watching);
+            })
+        });
+        draw(&mut cx);
+
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.open_profiles(window, cx)));
+        draw(&mut cx);
+        cx.update(|window, cx| {
+            let ws = workspace.read(cx);
+            assert!(ws.overlay.is_some(), "Profiles is open");
+            assert!(ws.focus.is_focused(window), "Profiles took the keyboard");
+        });
+
+        // Its field takes the keyboard, then the field closes: nothing
+        // focusable renders in its place.
+        cx.update(|window, cx| field.focus(window, cx));
+        draw(&mut cx);
+        cx.update(|window, _| assert!(field.is_focused(window)));
+        shown.set(false);
+        // The frame that drops the field hands the keyboard back, and the one
+        // after it draws the screen focused, so Esc has somewhere to go.
+        draw(&mut cx);
+        draw(&mut cx);
+        cx.update(|window, cx| {
+            assert!(
+                workspace.read(cx).focus.is_focused(window),
+                "the screen took the keyboard back"
+            );
+        });
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert!(
+                workspace.read(cx).overlay.is_none(),
+                "Esc closed the screen"
+            );
         });
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -1747,6 +1970,24 @@ mod tests {
                 "no connection was taken"
             );
             assert!(cx.debug_bounds("providers-machine-terminal").is_some());
+        }
+
+        /// Profiles' Sign in (an apply kept the session's model for want of
+        /// a sign-in there) opens the Sign in screen of the tab's machine.
+        #[gpui_kit::test]
+        fn profiles_sign_in_opens_the_tabs_machine(cx: &mut TestAppContext) {
+            let hello = json!({"type":"hello", "version":1, "exec":true});
+            let (workspace, mut cx, _dir, fingerprint) = studio(cx, "profiles", hello);
+            cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.open_profiles(window, cx)));
+            let profiles = workspace.read_with(&cx, |ws, _| match &ws.overlay {
+                Some((Overlay::Profiles(view), _)) => view.clone(),
+                _ => panic!("Profiles isn't shown"),
+            });
+            profiles.update(&mut cx, |view, cx| view.press_sign_in(cx));
+            cx.run_until_parked();
+            sign_in(&workspace, &mut cx).read_with(&cx, |view, _| {
+                assert_eq!(view.machine(), Some(fingerprint.as_str()));
+            });
         }
 
         /// A local tab's Sign in stays this computer's.

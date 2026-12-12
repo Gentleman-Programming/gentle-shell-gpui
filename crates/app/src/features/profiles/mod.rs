@@ -173,12 +173,19 @@ pub enum ProfilesEvent {
     RunCommand(String),
     /// `profiles.json`, routing, pins or Pi settings were written.
     Changed,
+    /// Open the Sign in screen for the tab's machine (this computer's for
+    /// a local tab): an apply kept the session's model for want of a
+    /// sign-in there.
+    SignIn,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tone {
     Info,
     Good,
+    /// Done, but not all of it: the profile applied while the session's
+    /// model stayed.
+    Warn,
     Bad,
 }
 
@@ -269,6 +276,9 @@ pub struct ProfilesView {
     stored_controlled: bool,
     draft_controlled: bool,
     status: Option<(String, Tone)>,
+    /// The status line offers Sign in: the session's model stayed for want
+    /// of a sign-in on its machine. Cleared with every new status.
+    sign_in: bool,
     busy: bool,
     name_mode: Option<NameMode>,
     name_input: Entity<InputState>,
@@ -316,6 +326,21 @@ impl ProfilesView {
     /// The status line, when there is one.
     pub(crate) fn status(&self) -> Option<&str> {
         self.status.as_ref().map(|(text, _)| text.as_str())
+    }
+
+    /// The status line's tone: `info`, `good`, `warn` or `bad`.
+    pub(crate) fn status_tone(&self) -> Option<&'static str> {
+        self.status.as_ref().map(|(_, tone)| match tone {
+            Tone::Info => "info",
+            Tone::Good => "good",
+            Tone::Warn => "warn",
+            Tone::Bad => "bad",
+        })
+    }
+
+    /// Whether the status line offers Sign in.
+    pub(crate) fn offers_sign_in(&self) -> bool {
+        self.sign_in
     }
 
     /// Press Use in this session.
@@ -432,6 +457,7 @@ impl ProfilesView {
             stored_controlled: false,
             draft_controlled: false,
             status: None,
+            sign_in: false,
             busy: false,
             name_mode: None,
             name_input,
@@ -1123,6 +1149,7 @@ impl ProfilesView {
 
     fn say(&mut self, message: impl Into<String>, tone: Tone) {
         self.status = Some((message.into(), tone));
+        self.sign_in = false;
     }
 
     fn pin_winner(&self) -> Option<String> {

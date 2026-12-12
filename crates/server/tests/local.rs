@@ -399,6 +399,29 @@ fn closing_a_terminal_ends_its_background_jobs() {
     );
 }
 
+/// `terminal_list` reports the folder each shell works in now: after a
+/// `cd`, the new one, not the one it opened in (Linux and macOS read it
+/// from the shell's process).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn terminal_list_reports_where_each_shell_is_now() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let (state, client, terminal) = shell_terminal("term-cwd", "/bin/sh");
+    let moved = state.0.join("moved here");
+    std::fs::create_dir(&moved).unwrap();
+    let input = STANDARD.encode("cd 'moved here' && printf 'cd-%s\\n' done\n");
+    client
+        .send(&json!({"type":"terminal_input","id":"i","terminal":terminal,"data":input}))
+        .unwrap();
+    terminal_output_until(&client, &terminal, b"cd-done\r\n");
+    assert_eq!(
+        request(&client, json!({"type":"terminal_list", "id":"list"})),
+        json!({"type":"terminals", "id":"list",
+            "terminals":[{"terminal":terminal, "cwd":moved.canonicalize().unwrap()}]})
+    );
+}
+
 /// Stopping the server ends its terminals' background jobs too, whichever
 /// shell runs them.
 #[cfg(unix)]
@@ -613,4 +636,45 @@ fn closing_a_terminal_leaves_other_sessions_alone() {
             "{shell}: a process in another session was signalled"
         );
     }
+}
+
+/// A server that `stdio` run over SSH starts on demand keeps none of that SSH
+/// session's environment, so its sessions don't believe they run over SSH
+/// (issue #1042).
+#[cfg(unix)]
+#[test]
+fn a_server_started_by_stdio_over_ssh_keeps_no_ssh_environment() {
+    let state = State::new("ssh-env");
+    std::fs::create_dir(&state.0).unwrap();
+    let bridge = state
+        .command("stdio")
+        .env("SSH_CLIENT", "203.0.113.7 51234 22")
+        .env("SSH_CONNECTION", "203.0.113.7 51234 198.51.100.2 22")
+        .env("SSH_TTY", "/dev/pts/9")
+        .env("SHELL", "/bin/sh")
+        .env("HOME", &state.0)
+        .env_remove("ENV")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let client = Connection::plain(Stream::Child(bridge), "test".into()).unwrap();
+    plain::greet(&client, DEADLINE).unwrap().unwrap();
+    let opened = request(
+        &client,
+        json!({"type":"terminal_open","id":"o","cwd":state.0,"rows":24,"cols":80}),
+    );
+    let terminal = opened["terminal"]
+        .as_str()
+        .expect("terminal id")
+        .to_string();
+    let output = until_exit(
+        &client,
+        &terminal,
+        "printf 'ENV[%s|%s|%s]\\n' \"$SSH_CLIENT\" \"$SSH_CONNECTION\" \"$SSH_TTY\"; exit\n",
+    );
+    assert!(
+        output.contains("ENV[||]"),
+        "the server's shell sees SSH_*: {output:?}"
+    );
 }

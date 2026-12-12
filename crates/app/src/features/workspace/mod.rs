@@ -63,6 +63,7 @@ mod overlays;
 mod panes;
 mod persistence;
 mod quit;
+pub(crate) mod remote_close;
 mod render;
 mod responsive;
 mod right_sidebar;
@@ -612,6 +613,9 @@ pub struct Workspace {
     files_sidebar_width: f32,
     /// The workspace whose badge picker is open, and where it opened.
     badge_picker: Option<(badge::BadgeTarget, Point<Pixels>)>,
+    /// The sidebar's bots: which show their assignments, what is being
+    /// typed or started, and their sheets.
+    bots: crate::features::bots::Bots,
     /// A right-click context menu owned by the workspace so its open state
     /// can suppress tooltips and hide native web views under it.
     open_menu: Option<OpenMenu>,
@@ -668,6 +672,11 @@ pub struct Workspace {
     /// The machine selected in the sidebar's Machines (its key): ⌘O browses
     /// its folders instead of this computer's.
     selected_machine: Option<String>,
+    /// A folder of another machine picked in its explorer (⌘O or the Files
+    /// header) for a tab working there, by tab id: that tab's Files and Git
+    /// show it instead of its own folder there while its focus is on that
+    /// machine, until it closes or another folder is picked.
+    tab_remote_roots: HashMap<usize, crate::features::git::Folder>,
     /// The which-key panel for a sequence GPUI holds pending (`gg`); the
     /// leader and pane mode draw their own.
     which_key: Option<which_key::WhichKey>,
@@ -713,6 +722,18 @@ pub struct Workspace {
 impl EventEmitter<WorkspaceEvent> for Workspace {}
 
 impl Workspace {
+    /// A screen's field that took the keyboard can vanish when it closes
+    /// (Profiles' model search when its picker closes, its name field):
+    /// nothing in the window has focus then, so the screen's own handle takes
+    /// the keyboard back and Esc still reaches CloseOverlay.
+    fn watch_lost_focus(window: &mut Window, cx: &mut Context<Self>) -> Subscription {
+        cx.on_focus_lost(window, |this, window, cx| {
+            if this.overlay.is_some() {
+                this.focus.focus(window, cx);
+            }
+        })
+    }
+
     /// Restores the saved workspaces. `folder` (the command-line argument)
     /// selects the workspace rooted there, creating it when new; `prompt`
     /// opens in a new agent tab.
@@ -824,6 +845,7 @@ impl Workspace {
             }),
         );
         lifecycle.push(leader::watch_leader_keys(cx.weak_entity(), cx));
+        lifecycle.push(Self::watch_lost_focus(window, cx));
         // The which-key panel follows the window's pending key sequence.
         lifecycle.push(cx.observe_pending_input(window, |this, window, cx| {
             let hint = which_key::pending_hint(window, cx);
@@ -864,6 +886,7 @@ impl Workspace {
                 presentation.files_width,
             ),
             badge_picker: None,
+            bots: Default::default(),
             open_menu: None,
             workspace_rename: None,
             tab_selection: None,
@@ -885,6 +908,7 @@ impl Workspace {
             pane_mode_focus: cx.focus_handle(),
             leader: None,
             selected_machine: None,
+            tab_remote_roots: HashMap::new(),
             which_key: None,
             tab_list: sidebars::TabList::new(cx),
             closed: Vec::new(),
@@ -1085,6 +1109,7 @@ impl Workspace {
     /// they don't otherwise. Files there without git there: Files list and
     /// only Git says why it shows nothing.
     pub(super) fn sync_sidebar_cwd(&mut self, cx: &mut App) {
+        self.follow_focused_shell(cx);
         let Some(sidebar) = self.sidebar.clone() else {
             return;
         };
@@ -1123,6 +1148,23 @@ impl Workspace {
         }
         self.sidebar_cwd = Some(cwd.clone());
         sidebar.update(cx, |tree, cx| tree.follow_cwd(cwd, cx));
+    }
+
+    /// A focused shell of another machine: ask that machine where its
+    /// shells are now once one wrote (a `cd`), at most once a second
+    /// ([`crate::features::remote::follow_shell_folders`]); the answer
+    /// redraws, and the docked panels follow. A shell of this computer needs
+    /// nothing here: it reads its folder when it writes or gains focus, and
+    /// its pane syncs the docked panels then ([`Self::pane_cwd`]).
+    fn follow_focused_shell(&self, cx: &mut App) {
+        let machine = self
+            .focused_pane()
+            .and_then(|id| self.panes.get(&id))
+            .and_then(Pane::terminal_view)
+            .and_then(|view| view.read(cx).relay_machine().map(str::to_owned));
+        if let Some(machine) = machine {
+            crate::features::remote::follow_shell_folders(&machine, cx);
+        }
     }
 
     /// The shown workspace's root folder; the launch folder (where the

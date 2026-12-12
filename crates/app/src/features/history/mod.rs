@@ -305,6 +305,12 @@ impl HistoryView {
         }
     }
 
+    /// The loaded commits' subjects, newest first.
+    #[cfg(test)]
+    pub(crate) fn subjects(&self) -> Vec<String> {
+        self.commits.iter().map(|c| c.subject.clone()).collect()
+    }
+
     fn read(&self) -> Option<&History> {
         self.history.as_ref().and_then(|h| h.as_ref())
     }
@@ -331,6 +337,15 @@ impl HistoryView {
             });
         });
         cx.notify();
+    }
+
+    /// Read the history again, as the refresh button does, when it shows
+    /// the repository at `toplevel` (here or on another machine): a Git
+    /// action run elsewhere in the app may have moved it.
+    pub(crate) fn reload_if_shows(&mut self, toplevel: &Folder, cx: &mut Context<Self>) {
+        if self.toplevel == *toplevel {
+            self.reload(cx);
+        }
     }
 
     /// Read the last year's commits for the activity strip (and the GitHub

@@ -13,7 +13,9 @@ impl Workspace {
     /// Where the focused pane's Git runs when its agent follows another
     /// machine's session: there (`Ok`, its session's folder), when that
     /// machine's server runs it, else why not (`Err`, today's
-    /// conversation-only reason); `None` for an agent of this computer.
+    /// conversation-only reason); `None` for an agent of this computer. A
+    /// folder of that machine picked for the tab replaces its own there
+    /// ([`Self::tab_remote_root`]).
     pub(super) fn focused_remote_git(
         &self,
         cx: &App,
@@ -25,7 +27,7 @@ impl Workspace {
         if let Some(folder) = pane.machine_folder(cx) {
             let machine = folder.machine()?;
             return match crate::features::remote::offers_exec(machine, cx)? {
-                true => Some(Ok(folder)),
+                true => Some(Ok(self.tab_remote_root(folder))),
                 false => Some(Err(crate::features::remote::conversation_only(
                     machine.name(),
                 ))),
@@ -34,8 +36,55 @@ impl Workspace {
         let at = pane.session.as_ref()?.read(cx).remote_session()?;
         Some(
             crate::features::remote::session_folder(at, cx)
+                .map(|folder| self.tab_remote_root(folder))
                 .ok_or_else(|| crate::features::remote::conversation_only(&at.machine_name)),
         )
+    }
+
+    /// `folder`, the shown tab's own on another machine, or the folder of
+    /// that machine picked for the tab in its explorer instead, when one was
+    /// ([`Self::browse_focused_machine`]).
+    fn tab_remote_root(
+        &self,
+        folder: crate::features::git::Folder,
+    ) -> crate::features::git::Folder {
+        self.tab()
+            .and_then(|tab| self.tab_remote_roots.get(&tab.id))
+            .filter(|picked| match (picked.machine(), folder.machine()) {
+                (Some(picked), Some(own)) => picked.is(own),
+                _ => false,
+            })
+            .cloned()
+            .unwrap_or(folder)
+    }
+
+    /// The other machine the focused pane works on (its key), while it is
+    /// in the list: its agent's session's, its shell's, or the one its diff
+    /// or file is of; `None` for a pane of this computer.
+    pub(super) fn focused_machine(&self, cx: &App) -> Option<String> {
+        let pane = self.panes.get(&self.focused_pane()?)?;
+        let relay = pane.terminal_view().and_then(|view| {
+            let (machine, _) = view.read(cx).relay_terminal()?;
+            Some(machine.to_string())
+        });
+        let fingerprint = match relay {
+            Some(fingerprint) => fingerprint,
+            None => match pane.machine_folder(cx) {
+                Some(folder) => folder.machine()?.fingerprint().to_string(),
+                None => pane
+                    .session
+                    .as_ref()?
+                    .read(cx)
+                    .remote_session()?
+                    .machine
+                    .clone(),
+            },
+        };
+        crate::features::remote::get(cx)?
+            .machines()
+            .iter()
+            .any(|machine| machine.saved.fingerprint == fingerprint)
+            .then_some(fingerprint)
     }
 
     /// The folder on another machine the focused pane's Files list: its
@@ -43,7 +92,8 @@ impl Workspace {
     /// pane, its tab's session's folder there (as the tab shows them: a
     /// diff's repository root doesn't re-root them), else the folder it was
     /// opened from, while that machine is in the list and its server reads
-    /// files; `None` otherwise.
+    /// files; `None` otherwise. A folder of that machine picked for the tab
+    /// replaces those ([`Self::tab_remote_root`]).
     pub(super) fn focused_remote_files(&self, cx: &App) -> Option<crate::features::git::Folder> {
         let pane = self.panes.get(&self.focused_pane()?)?;
         if let Some(folder) = pane.machine_folder(cx) {
@@ -58,10 +108,10 @@ impl Workspace {
                     crate::features::remote::files_folder(at, cx)
                 })
                 .filter(|tabs| tabs.machine().is_some_and(|there| there.is(machine)));
-            return Some(tabs.unwrap_or(folder));
+            return Some(self.tab_remote_root(tabs.unwrap_or(folder)));
         }
         let at = pane.session.as_ref()?.read(cx).remote_session()?;
-        crate::features::remote::files_folder(at, cx)
+        crate::features::remote::files_folder(at, cx).map(|folder| self.tab_remote_root(folder))
     }
 
     /// Where the focused pane's Memory reads Engram on another machine: its
@@ -155,6 +205,12 @@ impl Workspace {
         tab.focused()
             .and_then(|id| session(&id))
             .or_else(|| tab.leaves().iter().find_map(session))
+    }
+
+    /// The shown tab's agent is at work: the theme's scene holds still.
+    pub fn scene_working(&self, cx: &App) -> bool {
+        self.shown_session()
+            .is_some_and(|session| session.read(cx).scene_working())
     }
 
     /// What the theme's scene reads of the shown tab's conversation

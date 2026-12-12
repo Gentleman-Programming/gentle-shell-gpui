@@ -146,8 +146,11 @@ pub enum FileTreeEvent {
     OpenAgent(PathBuf),
     /// Show the Git pane of this repository.
     OpenHistory(PathBuf),
+    /// Changes or Branches ran a Git action in the work tree at this
+    /// folder: a history showing it reads it again.
+    GitRan(Folder),
     /// The header's folder name: the owner should let the user pick another
-    /// root folder.
+    /// root folder (another of that machine's while Files list one there).
     ChooseFolder,
     /// The search field: the owner should open its file finder.
     SearchFiles,
@@ -355,6 +358,12 @@ impl FileTreeView {
                     RefsEvent::Changed => cx.notify(),
                 },
             ),
+            cx.subscribe(&changes, |_, _, ran: &super::GitRan, cx| {
+                cx.emit(FileTreeEvent::GitRan(ran.0.clone()))
+            }),
+            cx.subscribe(&refs, |_, _, ran: &super::GitRan, cx| {
+                cx.emit(FileTreeEvent::GitRan(ran.0.clone()))
+            }),
         ];
         let mut this = Self {
             root,
@@ -697,6 +706,12 @@ impl FileTreeView {
             crate::features::history::GitSection::Branches => Tab::Branches,
         };
         self.set_tab(tab, window, cx);
+    }
+
+    /// Its Changes and Branches.
+    #[cfg(test)]
+    pub(crate) fn git_views(&self) -> (Entity<ChangesView>, Entity<RefsView>) {
+        (self.changes.clone(), self.refs.clone())
     }
 
     /// Why Files and Git show nothing, while they don't.
@@ -2271,14 +2286,13 @@ impl Render for FileTreeView {
         let files = self.tab == Tab::Files;
         let local_files = files && files_unavailable.is_none();
         let tree = cx.entity().downgrade();
-        // Another machine's folder: this computer's picker would pick one
-        // here, so the header says why instead.
-        let machine = self.there.as_ref().and_then(Folder::machine);
-        let change_folder = match machine {
-            Some(machine) => crate::features::remote::read_only(machine.name(), cx),
+        // Another machine's folder: the owner browses that machine's.
+        let change_folder = match self.there.as_ref().and_then(Folder::machine) {
+            Some(machine) => {
+                language::text(cx, "files.tree.change_folder_remote").replace("{}", machine.name())
+            }
             None => language::text(cx, "files.tree.change_folder"),
         };
-        let picks = machine.is_none();
         let header = h_flex()
             .h(rems(40. / 16.))
             .pl_3()
@@ -2296,10 +2310,8 @@ impl Render for FileTreeView {
                     .px_1()
                     .gap_1()
                     .rounded_md()
-                    .when(picks, |d| {
-                        d.cursor_pointer()
-                            .hover(|s| s.bg(ui::surface_hover().opacity(0.6)))
-                    })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(ui::surface_hover().opacity(0.6)))
                     .child(Icon::new(IconName::Folder).small().text_color(ui::muted()))
                     .child(
                         div()
@@ -2313,11 +2325,7 @@ impl Render for FileTreeView {
                     .tooltip(move |window, cx| {
                         Tooltip::new(change_folder.clone()).build(window, cx)
                     })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if !this.read_only(window, cx) {
-                            cx.emit(FileTreeEvent::ChooseFolder);
-                        }
-                    })),
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(FileTreeEvent::ChooseFolder))),
             )
             .when(local_files && self.there.is_none(), |d| {
                 d.child(
@@ -3124,7 +3132,11 @@ mod remote_tests {
                 "{name}: one toast"
             );
         }
-        // The header's folder picks none of this computer's: it says why.
+        assert_eq!(contents(&here), before);
+        assert!(!there.exists());
+        assert!(events.borrow().is_empty(), "{:?}", events.borrow());
+        // The header's folder asks the owner for another folder, which
+        // browses that machine's (the workspace), with nothing to say.
         let shown = cx.shown_system_notifications().len();
         cx.update(|window, cx| {
             let _ = window.draw(cx);
@@ -3135,15 +3147,13 @@ mod remote_tests {
             .center();
         cx.simulate_click(at, gpui_kit::Modifiers::none());
         cx.run_until_parked();
-        let said = cx.shown_system_notifications();
-        assert_eq!(said.len(), shown + 1, "the header says why");
-        assert_eq!(
-            said.last().map(|n| n.title.to_string()),
-            Some(reason.clone())
+        assert_eq!(cx.shown_system_notifications().len(), shown);
+        assert!(
+            matches!(events.borrow().as_slice(), [FileTreeEvent::ChooseFolder]),
+            "{:?}",
+            events.borrow()
         );
-        assert_eq!(contents(&here), before);
-        assert!(!there.exists());
-        assert!(events.borrow().is_empty(), "{:?}", events.borrow());
+        events.borrow_mut().clear();
 
         // Back on this computer: its tree as it was, listed here.
         let asked_there = heard.lock().unwrap().len();

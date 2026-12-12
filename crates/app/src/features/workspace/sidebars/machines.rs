@@ -130,7 +130,13 @@ impl Workspace {
                 (named
                     || !sessions.is_empty()
                     || !matching_open.is_empty()
-                    || !matching_detached.is_empty())
+                    || !matching_detached.is_empty()
+                    || machine
+                        .bots
+                        .listed
+                        .iter()
+                        .flatten()
+                        .any(|bot| found(&bot.spec.name)))
                 .then(|| {
                     (
                         machine.saved.clone(),
@@ -270,7 +276,9 @@ impl Workspace {
                         .debug_selector(|| "machine-terminals-error".into()),
                 );
             }
-            section = section.child(guide);
+            let bot_query = if found(&saved.name) { "" } else { &query };
+            section =
+                section.child(guide.children(self.bots_sidebar(&saved.fingerprint, bot_query, cx)));
         }
         Some(section)
     }
@@ -447,12 +455,10 @@ impl Workspace {
         let here = machine == gentle_core::remote_machines::THIS_MACHINE;
         self.panes.iter().find_map(|(id, pane)| {
             let view = pane.session.as_ref()?.read(cx);
-            let found = if here {
-                view.served() == Some(session)
-            } else {
-                view.remote_session()
-                    .is_some_and(|at| at.machine == machine && at.session == session)
-            };
+            let found = (here && view.served() == Some(session))
+                || view
+                    .remote_session()
+                    .is_some_and(|at| at.machine == machine && at.session == session);
             found.then_some(*id)
         })
     }
@@ -643,6 +649,7 @@ impl Workspace {
                                                     let _ = agent.update(cx, |this, cx| {
                                                         this.open_remote_explorer(
                                                             agent_machine.clone(),
+                                                            None,
                                                             window,
                                                             cx,
                                                         )
@@ -829,6 +836,7 @@ impl Workspace {
             Some(Tone::Working) => super::expanded_agent_status(true, false, cx.reduce_motion()),
             Some(Tone::Waiting) => super::expanded_agent_status(false, true, cx.reduce_motion()),
             Some(Tone::Error) => Some(super::failed_agent_status()),
+            Some(Tone::Asleep) => Some(super::asleep_agent_status()),
             Some(Tone::Quiet) | None => None,
         };
         let title = at.title.clone();
@@ -923,7 +931,7 @@ impl Drop for Scratch {
 }
 
 #[cfg(test)]
-mod launcher_tests {
+pub(super) mod launcher_tests {
     use super::super::super::{Overlay, Space, TabLayout, render::tests::drawn_workspace};
     use super::{PaneKind, SavedMachine, Scratch, TerminalInfo, remote};
     use gentle_core::remote_machines::{SshAddress, TailnetAddress};
@@ -1108,6 +1116,16 @@ mod launcher_tests {
         redraw_until(&mut cx, |cx| {
             workspace.read_with(cx, |ws, _| ws.pane_title(pane) == "Shell replay")
         });
+        // The focused shell wrote: its machine is asked where its shells are now.
+        assert_eq!(
+            next_record(&mut cx, &list),
+            json!({"type":"terminal_list", "id":"list"})
+        );
+        list.send(&json!({"type":"terminals", "id":"list", "terminals":[
+            {"terminal":"shell", "cwd":"/home/me"}
+        ]}))
+        .unwrap();
+        let list = queue(&mut cx);
 
         // Drop just the shell socket: the Desktop pane and relay shell stay alive.
         drop(shell_peer);
@@ -1866,6 +1884,264 @@ mod launcher_tests {
         assert!(reason.is_some_and(|reason| reason.contains("studio")));
     }
 
+    /// A shell of another machine, focused, that `cd`s there: once it
+    /// writes (a `cd` prints its prompt), that machine is asked for its
+    /// shells' folders again and the docked Git and Memory follow the one
+    /// it reports. Never while it writes nothing or a listing is unanswered,
+    /// and at most once a second (the last ask kept for when the second is
+    /// up).
+    #[gpui_kit::test]
+    fn a_relay_terminal_after_cd_moves_git_and_memory_there(cx: &mut TestAppContext) {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use serde_json::json;
+
+        cx.executor().allow_parking();
+        let dir = Scratch(std::env::temp_dir().join(format!(
+            "gentle-relay-cd-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let (workspace, mut cx) =
+            drawn_workspace(cx, Space::new("app".into(), dir.0.clone()), 1280., 1.);
+        let saved = SavedMachine {
+            name: "studio".into(),
+            host: "127.0.0.1".into(),
+            port: 1,
+            fingerprint: "SHA256:studio-cd".into(),
+        };
+        let hello = json!({"type":"hello", "version":1,
+            "terminalSessions":true, "exec":true, "engram":true, "files":true});
+        let (follower, _peer) = relay_pair();
+        let (desktop, shell) = relay_pair();
+        cx.update(|window, cx| {
+            remote::load(Some(dir.0.join("s")), Some(dir.0.join("r")), false, cx);
+            remote::serve_machine(saved.clone(), follower, &hello, vec![], cx);
+            cx.set_global(remote::TestTerminalConnections::default());
+            remote::set_terminal_list(
+                &saved.fingerprint,
+                vec![TerminalInfo {
+                    terminal: "shell".into(),
+                    cwd: "/srv/box".into(),
+                }],
+                cx,
+            );
+            workspace.update(cx, |ws, cx| {
+                ws.ensure_sidebar_memory(window, cx);
+                let memory = ws.sidebar_memory.as_ref().unwrap().0.clone();
+                memory.update(cx, |memory, _| memory.without_engram());
+                let terminal = remote::RelayTerminal::for_test(desktop, "shell");
+                let fingerprint = saved.fingerprint.clone();
+                ws.show_relay_terminal(fingerprint, "studio".into(), terminal, None, window, cx);
+            });
+        });
+        let pane = workspace.read_with(&cx, |ws, _| ws.focused_pane().unwrap());
+        let queued = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| cx.global::<remote::TestTerminalConnections>().0.len())
+        };
+        let draw = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        let relay = queue_terminal(&mut cx, &hello);
+        draw(&mut cx);
+        draw(&mut cx);
+        assert_eq!(queued(&mut cx), 1, "asked while the shell wrote nothing");
+
+        let write = |text: &str| {
+            let data = STANDARD.encode(text);
+            shell
+                .send(&json!({"type":"terminal_output", "terminal":"shell", "data":data}))
+                .unwrap();
+        };
+        write("cd app\r\n$ ");
+        let incoming = relay.incoming();
+        let mut asked = None;
+        redraw_until(&mut cx, |_| {
+            asked = incoming.try_recv().ok();
+            asked.is_some()
+        });
+        assert_eq!(asked, Some(json!({"type":"terminal_list", "id":"list"})));
+        // Written once its output is read: its title is set with it.
+        let wrote = |title: &str, cx: &mut VisualTestContext| {
+            write(&format!("x\x1b]0;{title}\x07"));
+            redraw_until(cx, |cx| {
+                workspace.read_with(cx, |ws, _| ws.pane_title(pane) == title)
+            });
+            for _ in 0..5 {
+                draw(cx);
+            }
+        };
+
+        // Unanswered, it is never asked again, past the second too.
+        let second = queue_terminal(&mut cx, &hello);
+        cx.executor().advance_clock(Duration::from_secs(2));
+        wrote("busy", &mut cx);
+        assert_eq!(
+            queued(&mut cx),
+            1,
+            "asked again while a listing was unanswered"
+        );
+        relay
+            .send(&json!({"type":"terminals", "id":"list",
+                "terminals":[{"terminal":"shell", "cwd":"/srv/box/app"}]}))
+            .unwrap();
+        let at = |path: &str, cx: &mut VisualTestContext| {
+            let path = std::path::Path::new(path).to_path_buf();
+            cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    ws.sync_docked(window, cx);
+                    let git = ws.focused_remote_git(cx).and_then(Result::ok);
+                    let memory = ws.sidebar_memory.as_ref().unwrap().0.read(cx);
+                    git.is_some_and(|git| git.is_remote() && git.path() == path)
+                        && memory.folder().is_remote()
+                        && memory.folder().path() == path
+                })
+            })
+        };
+        redraw_until(&mut cx, |cx| at("/srv/box/app", cx));
+        // Answered, what it wrote meanwhile is asked for.
+        assert_eq!(
+            next_record(&mut cx, &second),
+            json!({"type":"terminal_list", "id":"list"})
+        );
+        second
+            .send(&json!({"type":"terminals", "id":"list",
+                "terminals":[{"terminal":"shell", "cwd":"/srv/box/lib"}]}))
+            .unwrap();
+        redraw_until(&mut cx, |cx| at("/srv/box/lib", cx));
+
+        // Within the second, a new `cd` waits for it, then is asked for.
+        let relay = queue_terminal(&mut cx, &hello);
+        write("cd src\r\n$ ");
+        wrote("src", &mut cx);
+        assert_eq!(queued(&mut cx), 1, "asked again within the second");
+        cx.executor().advance_clock(Duration::from_secs(1));
+        assert_eq!(
+            next_record(&mut cx, &relay),
+            json!({"type":"terminal_list", "id":"list"})
+        );
+        relay
+            .send(&json!({"type":"terminals", "id":"list",
+                "terminals":[{"terminal":"shell", "cwd":"/srv/box/app/src"}]}))
+            .unwrap();
+        redraw_until(&mut cx, |cx| at("/srv/box/app/src", cx));
+    }
+
+    /// A focused shell of another machine that keeps writing in the same
+    /// folder (`tail -f`, a build) has that machine asked less and less
+    /// often: each listing that gives the same folders doubles the wait
+    /// (1 s, 2 s, 4 s…, on the app's clock); one that gives another folder,
+    /// or the shell gaining focus, brings it back to a second.
+    #[gpui_kit::test]
+    fn a_relay_shell_that_keeps_writing_is_asked_less_often(cx: &mut TestAppContext) {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use serde_json::json;
+
+        cx.executor().allow_parking();
+        let dir = Scratch(std::env::temp_dir().join(format!(
+            "gentle-relay-backoff-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let (workspace, mut cx) =
+            drawn_workspace(cx, Space::new("app".into(), dir.0.clone()), 1280., 1.);
+        let saved = SavedMachine {
+            name: "studio".into(),
+            host: "127.0.0.1".into(),
+            port: 1,
+            fingerprint: "SHA256:studio-backoff".into(),
+        };
+        let hello = json!({"type":"hello", "version":1, "terminalSessions":true, "exec":true});
+        let (follower, _peer) = relay_pair();
+        let (desktop, shell) = relay_pair();
+        cx.update(|window, cx| {
+            remote::load(Some(dir.0.join("s")), Some(dir.0.join("r")), false, cx);
+            remote::serve_machine(saved.clone(), follower, &hello, vec![], cx);
+            cx.set_global(remote::TestTerminalConnections::default());
+            remote::set_terminal_list(
+                &saved.fingerprint,
+                vec![TerminalInfo {
+                    terminal: "shell".into(),
+                    cwd: "/srv/box".into(),
+                }],
+                cx,
+            );
+            workspace.update(cx, |ws, cx| {
+                let terminal = remote::RelayTerminal::for_test(desktop, "shell");
+                let fingerprint = saved.fingerprint.clone();
+                ws.show_relay_terminal(fingerprint, "studio".into(), terminal, None, window, cx);
+            });
+        });
+        let pane = workspace.read_with(&cx, |ws, _| ws.focused_pane().unwrap());
+        let draw = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        let queued = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| cx.global::<remote::TestTerminalConnections>().0.len())
+        };
+        // Written once its output is read (its title is set with it).
+        let wrote = |title: &str, cx: &mut VisualTestContext| {
+            let data = STANDARD.encode(format!("x\x1b]0;{title}\x07"));
+            shell
+                .send(&json!({"type":"terminal_output", "terminal":"shell", "data":data}))
+                .unwrap();
+            redraw_until(cx, |cx| {
+                workspace.read_with(cx, |ws, _| ws.pane_title(pane) == title)
+            });
+            draw(cx);
+        };
+        // The listing asked on `relay`, answered with the shell in `cwd`.
+        let answer = |relay: &Connection, cwd: &str, cx: &mut VisualTestContext| {
+            assert_eq!(
+                next_record(cx, relay),
+                json!({"type":"terminal_list", "id":"list"})
+            );
+            relay
+                .send(&json!({"type":"terminals", "id":"list",
+                    "terminals":[{"terminal":"shell", "cwd":cwd}]}))
+                .unwrap();
+            redraw_until(cx, |_| relay.incoming().is_closed());
+            draw(cx);
+        };
+        // Written right after the last answer: nothing is asked until
+        // `wait` seconds are up, then it is (0: at once).
+        let asked_after = |wait: u64, title: &str, cx: &mut VisualTestContext| {
+            let relay = queue_terminal(cx, &hello);
+            wrote(title, cx);
+            if wait > 0 {
+                cx.executor().advance_clock(Duration::from_secs(wait - 1));
+                draw(cx);
+                assert_eq!(queued(cx), 1, "{title}: asked before {wait} s");
+                cx.executor().advance_clock(Duration::from_secs(1));
+            }
+            relay
+        };
+
+        let relay = asked_after(0, "first", &mut cx);
+        answer(&relay, "/srv/box", &mut cx);
+        let relay = asked_after(2, "same once", &mut cx);
+        answer(&relay, "/srv/box", &mut cx);
+        let relay = asked_after(4, "same twice", &mut cx);
+        answer(&relay, "/srv/box/app", &mut cx);
+        let relay = asked_after(1, "moved", &mut cx);
+        answer(&relay, "/srv/box/app", &mut cx);
+
+        // Two seconds now, unless the shell gains focus: then one.
+        let relay = queue_terminal(&mut cx, &hello);
+        wrote("focused", &mut cx);
+        cx.update(|window, _| window.activate_window());
+        draw(&mut cx);
+        draw(&mut cx);
+        assert_eq!(queued(&mut cx), 1, "asked on focus without a wait");
+        cx.executor().advance_clock(Duration::from_secs(1));
+        answer(&relay, "/srv/box/app", &mut cx);
+    }
+
     /// In a tab with panes of this computer and of other machines, the
     /// focused pane decides where a new terminal opens: with a terminal of
     /// this computer focused, here; with another machine's terminal
@@ -2249,7 +2525,72 @@ mod launcher_tests {
         assert_eq!(count(&mut cx), before + 1);
     }
 
-    fn relay_pair() -> (Connection, Connection) {
+    #[gpui_kit::test]
+    fn a_tab_with_a_remote_session_listed_asleep_marks_it_asleep(cx: &mut TestAppContext) {
+        use pi_rpc::remote::relay::{Activity, SessionInfo};
+        use remote::{OpenSession, SessionRef};
+
+        let (workspace, mut cx) = drawn_workspace(
+            cx,
+            Space::new("app".into(), std::env::temp_dir()),
+            1280.,
+            1.,
+        );
+        let studio = SavedMachine {
+            name: "studio".into(),
+            host: "127.0.0.1".into(),
+            port: 1,
+            fingerprint: "ssh://me@studio".into(),
+        };
+        let (desktop, _relay) = relay_pair();
+        cx.update(|window, cx| {
+            remote::load(None, None, false, cx);
+            let mut session = SessionInfo::named("s1", "agent");
+            session.activity = Some(Activity::Idle);
+            session.hibernated = true;
+            remote::serve_machine(
+                studio.clone(),
+                desktop,
+                &serde_json::json!({}),
+                vec![session],
+                cx,
+            );
+            workspace.update(cx, |ws, cx| {
+                ws.on_open_remote_session(
+                    &OpenSession(SessionRef {
+                        machine: studio.fingerprint,
+                        machine_name: studio.name,
+                        session: "s1".into(),
+                        title: "agent".into(),
+                    }),
+                    window,
+                    cx,
+                );
+                assert!(
+                    ws.tab_asleep(ws.tab().unwrap(), cx),
+                    "the remote session has no strip asleep mark"
+                );
+
+                // The remote pane lists under Machines when focused. In a split
+                // with a local pane focused, the whole tab also lists under its workspace.
+                let root = ws.root();
+                ws.tile(Some((PaneKind::Terminal, root)), window, cx);
+                let tab = ws.tab().unwrap();
+                let entry = ws
+                    .sidebar_tabs(ws.current, cx)
+                    .into_iter()
+                    .find(|row| row.id == tab.id)
+                    .unwrap();
+                assert!(
+                    entry.asleep,
+                    "the remote session has no sidebar asleep mark"
+                );
+                assert!(!entry.failed);
+            });
+        });
+    }
+
+    pub(in crate::features::workspace::sidebars) fn relay_pair() -> (Connection, Connection) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let desktop = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (relay, _) = listener.accept().unwrap();
@@ -2259,7 +2600,10 @@ mod launcher_tests {
         )
     }
 
-    fn next_record(cx: &mut VisualTestContext, relay: &Connection) -> serde_json::Value {
+    pub(in crate::features::workspace::sidebars) fn next_record(
+        cx: &mut VisualTestContext,
+        relay: &Connection,
+    ) -> serde_json::Value {
         let deadline = Instant::now() + Duration::from_secs(5);
         let incoming = relay.incoming();
         loop {
@@ -2272,7 +2616,7 @@ mod launcher_tests {
         }
     }
 
-    fn redraw_until(
+    pub(in crate::features::workspace::sidebars) fn redraw_until(
         cx: &mut VisualTestContext,
         mut ready: impl FnMut(&mut VisualTestContext) -> bool,
     ) {
@@ -2391,9 +2735,13 @@ mod launcher_tests {
 #[cfg(all(test, unix))]
 mod tests {
     use gpui_kit::TestAppContext;
+    use gpui_kit::component::WindowExt as _;
     use pi_rpc::remote::relay::SessionInfo;
 
     // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
+    use gentle_core::remote_tab_close::RemoteTabClose;
+
+    use super::super::super::remote_close;
     use super::super::super::render::tests::drawn_workspace;
     use super::super::super::{Space, Tab, TabState};
     use super::{Placement, SavedMachine, SessionRef, remote};
@@ -2453,6 +2801,16 @@ mod tests {
             }
         });
         (connection, received)
+    }
+
+    /// Nothing that lets go of a session (`close` or `detach`) was sent.
+    fn lets_go_nothing(received: &std::sync::mpsc::Receiver<serde_json::Value>) {
+        while let Ok(message) = received.try_recv() {
+            assert!(
+                !matches!(message["type"].as_str(), Some("close" | "detach")),
+                "the tab let go of its session: {message}"
+            );
+        }
     }
 
     /// The next `close` or `detach` sent, whichever comes first: how a tab
@@ -2610,6 +2968,10 @@ mod tests {
                 ws.close_tab(index, window, cx);
             })
         });
+        assert!(
+            !cx.update(|window, cx| window.has_active_dialog(cx)),
+            "a server that offers undo is never asked about"
+        );
         assert_eq!(
             let_go(&received),
             serde_json::json!({"type": "close", "session": "far", "undo": 300})
@@ -2626,9 +2988,9 @@ mod tests {
     }
 
     /// A server from before the undo window stops an agent on any `close`:
-    /// closing its tab only detaches, as it did then, and the session stays.
+    /// closing its tab asks first, and "End it" sends the plain close.
     #[gpui_kit::test]
-    fn closing_a_tab_of_a_server_without_undo_only_detaches(cx: &mut TestAppContext) {
+    fn closing_a_tab_of_a_server_without_undo_asks_and_ends_it_plainly(cx: &mut TestAppContext) {
         let scratch = Scratch(std::env::temp_dir().join(format!(
             "gentle-no-undo-{}-{:?}",
             std::process::id(),
@@ -2661,9 +3023,14 @@ mod tests {
                 ws.close_tab(index, window, cx);
             })
         });
+        assert!(
+            cx.update(|window, cx| window.has_active_dialog(cx)),
+            "a server without undo asks before closing"
+        );
+        answer_close(&workspace, &mut cx, RemoteTabClose::End, false);
         assert_eq!(
             let_go(&received),
-            serde_json::json!({"type": "detach", "session": "far"})
+            serde_json::json!({"type": "close", "session": "far"})
         );
         let listed = cx.update(|_, cx| {
             remote::get(cx)
@@ -2706,6 +3073,294 @@ mod tests {
         let hello = serde_json::json!({"type": "hello", "version": 1, "closeUndo": true});
         cx.update(|_, cx| remote::serve_machine(saved, connection, &hello, sessions, cx));
         (workspace, cx, at, received)
+    }
+
+    /// Answer the question with `answer` for the workspace's first tab.
+    fn answer_close(
+        workspace: &gpui::Entity<super::super::super::Workspace>,
+        cx: &mut gpui_kit::VisualTestContext,
+        answer: RemoteTabClose,
+        remember: bool,
+    ) {
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let id = ws.spaces[0].tabs[0].id;
+                ws.answer_remote_tab_close(0, id, answer, remember, window, cx);
+            })
+        });
+    }
+
+    /// "End it": a paired machine that doesn't offer undo gets a plain
+    /// close, the same one a detached row's × sends.
+    #[gpui_kit::test]
+    fn ending_a_paired_machines_tab_sends_its_close_without_undo(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-paired-end-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let hello = serde_json::json!({"type": "hello", "version": 1});
+        let (workspace, mut cx, at, received) = paired_session(cx, &scratch, &hello);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.on_open_remote_session(&remote::OpenSession(at), window, cx);
+                let index = ws.spaces[0].active;
+                ws.close_tab(index, window, cx);
+            })
+        });
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        answer_close(&workspace, &mut cx, RemoteTabClose::End, false);
+        assert_eq!(
+            let_go(&received),
+            serde_json::json!({"type": "close", "session": "far"})
+        );
+        assert_eq!(
+            cx.update(|_, cx| workspace.read(cx).spaces[0].tabs.len()),
+            0,
+            "the tab closes once the agent is told"
+        );
+    }
+
+    /// "End it": a paired machine that offers the undo window gets the same
+    /// undoable close a server tab does.
+    #[gpui_kit::test]
+    fn ending_a_paired_machines_tab_sends_its_close_with_undo_when_offered(
+        cx: &mut TestAppContext,
+    ) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-paired-undo-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let hello = serde_json::json!({"type": "hello", "version": 1, "closeUndo": true});
+        let (workspace, mut cx, at, received) = paired_session(cx, &scratch, &hello);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.on_open_remote_session(&remote::OpenSession(at), window, cx);
+                let index = ws.spaces[0].active;
+                ws.close_tab(index, window, cx);
+            })
+        });
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        answer_close(&workspace, &mut cx, RemoteTabClose::End, false);
+        assert_eq!(
+            let_go(&received),
+            serde_json::json!({"type": "close", "session": "far", "undo": 300})
+        );
+    }
+
+    /// "Leave it running": nothing is sent to the machine, and the tab
+    /// closes leaving its session detached.
+    #[gpui_kit::test]
+    fn leaving_a_paired_machines_tab_sends_no_close(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-paired-leave-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let hello = serde_json::json!({"type": "hello", "version": 1});
+        let (workspace, mut cx, at, received) = paired_session(cx, &scratch, &hello);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.on_open_remote_session(&remote::OpenSession(at), window, cx);
+                let index = ws.spaces[0].active;
+                ws.close_tab(index, window, cx);
+            })
+        });
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        answer_close(&workspace, &mut cx, RemoteTabClose::Leave, false);
+        assert_eq!(
+            let_go(&received),
+            serde_json::json!({"type": "detach", "session": "far"})
+        );
+        assert_eq!(
+            cx.update(|_, cx| workspace.read(cx).spaces[0].tabs.len()),
+            0,
+            "the tab still closes"
+        );
+    }
+
+    /// A remembered answer skips the question and does what it says, for
+    /// both ending and leaving.
+    #[gpui_kit::test]
+    fn a_remembered_answer_skips_the_question(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-paired-remember-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let hello = serde_json::json!({"type": "hello", "version": 1});
+        let (workspace, mut cx, at, received) = paired_session(cx, &scratch, &hello);
+        cx.update(|_, cx| {
+            cx.set_global(remote_close::Choice(RemoteTabClose::End));
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.on_open_remote_session(&remote::OpenSession(at.clone()), window, cx);
+                let index = ws.spaces[0].active;
+                ws.close_tab(index, window, cx);
+            })
+        });
+        assert!(
+            !cx.update(|window, cx| window.has_active_dialog(cx)),
+            "a remembered answer asks nothing"
+        );
+        assert_eq!(
+            let_go(&received),
+            serde_json::json!({"type": "close", "session": "far"})
+        );
+        // Its detach follows the close; consume it before the next tab.
+        assert_eq!(
+            let_go(&received),
+            serde_json::json!({"type": "detach", "session": "far"})
+        );
+
+        cx.update(|_, cx| {
+            cx.set_global(remote_close::Choice(RemoteTabClose::Leave));
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.on_open_remote_session(&remote::OpenSession(at), window, cx);
+                let index = ws.spaces[0].active;
+                ws.close_tab(index, window, cx);
+            })
+        });
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+        assert_eq!(
+            let_go(&received),
+            serde_json::json!({"type": "detach", "session": "far"})
+        );
+    }
+
+    /// Cancel (also Escape) keeps the tab and sends nothing.
+    #[gpui_kit::test]
+    fn cancelling_the_question_keeps_the_tab(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-paired-cancel-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let hello = serde_json::json!({"type": "hello", "version": 1});
+        let (workspace, mut cx, at, received) = paired_session(cx, &scratch, &hello);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.on_open_remote_session(&remote::OpenSession(at), window, cx);
+                let index = ws.spaces[0].active;
+                ws.close_tab(index, window, cx);
+            })
+        });
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        cx.update(|window, cx| window.close_dialog(cx));
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+        assert_eq!(
+            cx.update(|_, cx| workspace.read(cx).spaces[0].tabs.len()),
+            1,
+            "the tab stays"
+        );
+        lets_go_nothing(&received);
+    }
+
+    /// A tab of this app's own server keeps its undoable close and is never
+    /// asked about.
+    #[gpui_kit::test]
+    fn closing_a_served_tabs_tab_never_asks(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-served-no-ask-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let root = scratch.0.join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut space = Space::new("app".into(), root.clone());
+        space.tabs.push(served_tab(1, "closed", &root));
+        cx.update(|cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ))
+        });
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        cx.update(|_, cx| remote::load(Some(store), Some(dir), false, cx));
+        let (connection, received) = recorded();
+        let sessions = vec![listed("closed", &root)];
+        cx.update(|_, cx| remote::serve_this_machine(connection, sessions, cx));
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.ensure_tab_built(0, 0, window, cx);
+                ws.close_tab(0, window, cx);
+            })
+        });
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+        assert_eq!(
+            let_go(&received),
+            serde_json::json!({"type": "close", "session": "closed", "undo": 300})
+        );
+    }
+
+    /// A paired machine (reached neither over SSH nor the tailnet), which
+    /// answers `hello` as its pairing host does, and its session `far` in a
+    /// workspace rooted in `root`.
+    fn paired_session(
+        cx: &mut TestAppContext,
+        scratch: &Scratch,
+        hello: &serde_json::Value,
+    ) -> (
+        gpui::Entity<super::super::super::Workspace>,
+        gpui_kit::VisualTestContext,
+        SessionRef,
+        std::sync::mpsc::Receiver<serde_json::Value>,
+    ) {
+        let root = scratch.0.join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        let (workspace, mut cx) = drawn_workspace(cx, Space::new("app".into(), root), 1280., 1.);
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        cx.update(|_, cx| remote::load(Some(store), Some(dir), false, cx));
+        let saved = SavedMachine {
+            name: "mac".into(),
+            host: "127.0.0.1".into(),
+            port: 1,
+            fingerprint: "SHA256:mac".into(),
+        };
+        let at = SessionRef {
+            machine: saved.fingerprint.clone(),
+            machine_name: saved.name.clone(),
+            session: "far".into(),
+            title: "far".into(),
+        };
+        let (connection, received) = recorded();
+        let sessions = vec![SessionInfo::named("far", "far")];
+        cx.update(|_, cx| remote::serve_machine(saved, connection, hello, sessions, cx));
+        (workspace, cx, at, received)
+    }
+
+    /// A paired machine's tab asks before closing: nothing is sent today, so
+    /// the person chooses to end the agent there or leave it running.
+    #[gpui_kit::test]
+    fn closing_a_paired_machines_tab_asks_before_ending_or_leaving_it(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-paired-ask-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let hello = serde_json::json!({"type": "hello", "version": 1});
+        let (workspace, mut cx, at, received) = paired_session(cx, &scratch, &hello);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.on_open_remote_session(&remote::OpenSession(at), window, cx);
+                let index = ws.spaces[0].active;
+                ws.close_tab(index, window, cx);
+            })
+        });
+        assert!(
+            cx.update(|window, cx| window.has_active_dialog(cx)),
+            "the tab asks before closing"
+        );
+        lets_go_nothing(&received);
+        assert_eq!(
+            cx.update(|_, cx| workspace.read(cx).spaces[0].tabs.len()),
+            1,
+            "the tab waits for the answer"
+        );
     }
 
     /// Removing a workspace leaves the agents its servers run running,
@@ -2941,6 +3596,8 @@ mod tests {
         assert!(
             asked.contains(&serde_json::json!([
                 "git",
+                "-c",
+                "core.fsmonitor=false",
                 "diff",
                 "--no-color",
                 "--no-ext-diff",
@@ -3204,6 +3861,233 @@ mod tests {
             tree.update(cx, |tree, cx| tree.select_sidebar_tool(true, window, cx))
         });
         assert!(drawn(&mut cx, "file-tree-unavailable"), "Git says why");
+    }
+
+    /// With a pane of another machine focused, the Files header and ⌘O open
+    /// that machine's explorer, from the folder the tab shows there; a
+    /// folder picked in it shows in that tab's Files and Git (Changes,
+    /// Branches, history), on that machine. A tab of this computer opens
+    /// this computer's explorer; back on the remote tab, the folder picked
+    /// holds, and a new tab of the same session shows its own folder again.
+    #[gpui_kit::test]
+    fn browsing_a_remote_tab_shows_the_folder_picked_in_its_files_and_git(cx: &mut TestAppContext) {
+        use crate::features::git;
+        use pi_rpc::remote::relay::FolderEntry;
+        use std::path::{Path, PathBuf};
+        use std::sync::{Arc, Mutex};
+
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-remote-browse-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let here = scratch.0.join("there");
+        std::fs::create_dir_all(here.join("sub")).unwrap();
+        std::fs::write(here.join("main.rs"), "x").unwrap();
+        std::fs::write(here.join("sub/picked.rs"), "x").unwrap();
+        let there = PathBuf::from(format!("/gs-browse-{}/app", std::process::id()));
+        let picked = there.join("sub");
+        let hello = serde_json::json!({"type": "hello", "version": 1,
+            "exec": true, "files": true});
+        let (workspace, mut cx, tree, at) =
+            remote_files_tab(cx, &scratch, hello.clone(), (&there, &here, &there));
+        let remote_tab = workspace.read_with(&cx, |ws, _| ws.tab().unwrap().id);
+
+        // The machine answers `browse`: `sub` in the tab's folder, nothing
+        // further down; every folder asked is heard.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let ours = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (theirs, _) = listener.accept().unwrap();
+        let ours =
+            pi_rpc::remote::Connection::plain(pi_rpc::remote::Stream::Tcp(ours), "far".into())
+                .unwrap();
+        let theirs =
+            pi_rpc::remote::Connection::plain(pi_rpc::remote::Stream::Tcp(theirs), "app".into())
+                .unwrap();
+        let browsed: Arc<Mutex<Vec<String>>> = Arc::default();
+        {
+            let (browsed, there) = (browsed.clone(), there.clone());
+            std::thread::spawn(move || {
+                let incoming = theirs.incoming();
+                while let Ok(message) = incoming.recv_blocking() {
+                    if message["type"] != "browse" {
+                        continue;
+                    }
+                    let path = message["path"].as_str().unwrap_or_default().to_string();
+                    let entries = match Path::new(&path) == there {
+                        true => vec![FolderEntry {
+                            name: "sub".into(),
+                            dir: true,
+                            repo: false,
+                        }],
+                        false => Vec::new(),
+                    };
+                    browsed.lock().unwrap().push(path.clone());
+                    let id = message["id"].as_str().unwrap_or_default();
+                    let _ = theirs.send(&pi_rpc::remote::relay::folder(id, &path, &entries));
+                }
+            });
+        }
+        cx.update(|_, cx| {
+            remote::reconnect(&at.machine, Some(ours), &hello, cx);
+            remote::run_over(&at.machine, git::tests::connection_at(&there, &here).0, cx);
+        });
+        let until = |cx: &mut gpui_kit::VisualTestContext,
+                     what: &str,
+                     ready: &dyn Fn(&mut gpui_kit::VisualTestContext) -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !ready(cx) {
+                assert!(std::time::Instant::now() < deadline, "{what}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let click = |cx: &mut gpui_kit::VisualTestContext, selector: &'static str| {
+            assert!(drawn(cx, selector), "{selector}");
+            let at = cx.debug_bounds(selector).unwrap().center();
+            cx.simulate_click(at, gpui_kit::Modifiers::none());
+            cx.run_until_parked();
+        };
+        let explorer = |cx: &mut gpui_kit::VisualTestContext| {
+            workspace.read_with(cx, |ws, _| {
+                matches!(
+                    ws.overlay,
+                    Some((super::super::super::Overlay::Explorer(_), _))
+                )
+            })
+        };
+        let close = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.close_overlay(window, cx)));
+            cx.run_until_parked();
+        };
+        // ⌘O's handler, whatever pane holds the keyboard.
+        let cmd_o = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    ws.on_open_explorer(&super::super::super::OpenExplorer, window, cx)
+                })
+            });
+            cx.run_until_parked();
+        };
+        let there_text = there.to_string_lossy().into_owned();
+        // The header asks the app for a folder, as `app::integration` wires it.
+        let _choose = cx.update(|window, cx| {
+            let target = workspace.downgrade();
+            window.subscribe(
+                &tree,
+                cx,
+                move |_, event: &crate::features::files::FileTreeEvent, window, cx| {
+                    if let crate::features::files::FileTreeEvent::ChooseFolder = event {
+                        let _ = target.update(cx, |ws, cx| ws.choose_root(window, cx));
+                    }
+                },
+            )
+        });
+
+        // The Files header: that machine's explorer, from the tab's folder.
+        click(&mut cx, "file-tree-change-folder");
+        assert!(explorer(&mut cx), "the header opens an explorer");
+        assert!(drawn(&mut cx, "explorer-machine"), "of that machine");
+        assert!(drawn(&mut cx, "explorer-show-in-tab"), "for this tab");
+        until(&mut cx, "the header's explorer browses there", &|_| {
+            browsed.lock().unwrap().first() == Some(&there_text)
+        });
+        close(&mut cx);
+
+        // ⌘O: the same; a folder picked there shows in the tab.
+        cmd_o(&mut cx);
+        assert!(explorer(&mut cx), "⌘O opens an explorer");
+        assert!(drawn(&mut cx, "explorer-machine"), "of that machine");
+        until(&mut cx, "⌘O's explorer lists the tab's folder", &|cx| {
+            browsed.lock().unwrap().len() == 2 && drawn(cx, "explorer-row-0")
+        });
+        assert_eq!(
+            browsed.lock().unwrap()[1],
+            there_text,
+            "from the tab's folder"
+        );
+        cx.simulate_keystrokes("enter");
+        let picked_text = picked.to_string_lossy().into_owned();
+        until(&mut cx, "the explorer goes into sub", &|cx| {
+            browsed.lock().unwrap().last() == Some(&picked_text) && !drawn(cx, "explorer-row-0")
+        });
+        click(&mut cx, "explorer-show-in-tab");
+        assert!(!explorer(&mut cx), "picking closes the explorer");
+        until(&mut cx, "Files list the folder picked", &|cx| {
+            drawn(cx, "file-tree-row-picked.rs")
+        });
+        let shown = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|_, cx| {
+                let tree = tree.read(cx);
+                let files = tree.files_there().cloned();
+                let machine = files
+                    .as_ref()
+                    .and_then(|folder| folder.machine().map(|m| m.fingerprint().to_string()));
+                (files.map(|folder| folder.to_path_buf()), machine)
+            })
+        };
+        assert_eq!(
+            shown(&mut cx),
+            (Some(picked.clone()), Some(at.machine.clone())),
+            "Files: the folder picked, on that machine"
+        );
+        cx.update(|_, cx| {
+            let tree = tree.read(cx);
+            assert_eq!(
+                tree.remote_git(),
+                tree.files_there(),
+                "Changes and Branches too"
+            );
+            assert_eq!(tree.unavailable(), None);
+            let history = workspace.read(cx).history_folder(cx);
+            assert_eq!(history.path(), picked.as_path(), "and the history");
+            assert!(history.is_remote());
+        });
+
+        // A tab of this computer: this computer's explorer and Files.
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.open_tab(PaneKind::Terminal, here.clone(), None, None, window, cx)
+            })
+        });
+        cmd_o(&mut cx);
+        assert!(explorer(&mut cx), "⌘O opens an explorer");
+        assert!(!drawn(&mut cx, "explorer-machine"), "this computer's");
+        assert!(!drawn(&mut cx, "explorer-show-in-tab"));
+        close(&mut cx);
+        assert_eq!(shown(&mut cx), (None, None), "Files list this computer");
+
+        // Back on the remote tab: the folder picked holds.
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let index = ws
+                    .space()
+                    .unwrap()
+                    .tabs
+                    .iter()
+                    .position(|t| t.id == remote_tab);
+                ws.activate(index.unwrap(), window, cx)
+            })
+        });
+        until(&mut cx, "back on the folder picked", &|cx| {
+            drawn(cx, "file-tree-row-picked.rs")
+        });
+        assert_eq!(shown(&mut cx).0, Some(picked.clone()));
+
+        // Closed, the session opened again: its own folder. Leaving it
+        // running keeps it listed there, as this test needs to reopen it.
+        cx.update(|_, cx| {
+            cx.set_global(remote_close::Choice(RemoteTabClose::Leave));
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.close_tab_by_id(remote_tab, window, cx);
+                ws.on_open_remote_session(&remote::OpenSession(at.clone()), window, cx)
+            })
+        });
+        until(&mut cx, "a new tab lists its own folder", &|cx| {
+            drawn(cx, "file-tree-row-main.rs")
+        });
+        assert_eq!(shown(&mut cx).0, Some(there.clone()));
     }
 
     /// A diff of the repository a remote tab's session works in, focused,

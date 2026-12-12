@@ -118,6 +118,7 @@ pub struct RefsView {
 }
 
 impl EventEmitter<RefsEvent> for RefsView {}
+impl EventEmitter<super::GitRan> for RefsView {}
 
 impl RefsView {
     pub fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -378,6 +379,7 @@ impl RefsView {
         self.busy = true;
         self.error = None;
         cx.notify();
+        let ran = toplevel.clone();
         cx.spawn(async move |this, cx| {
             let (result, repo) = cx
                 .background_executor()
@@ -398,6 +400,7 @@ impl RefsView {
                     Err(error) => this.error = Some(error),
                 }
                 this.apply(repo, cx);
+                cx.emit(super::GitRan(ran));
                 cx.notify();
             });
         })
@@ -602,6 +605,12 @@ impl RefsView {
                     true
                 })
         });
+    }
+
+    /// Switch to `branch`, as its row's click does.
+    #[cfg(test)]
+    pub(crate) fn switch_to(&mut self, branch: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.checkout(branch.to_string(), window, cx);
     }
 
     fn confirm_drop(
