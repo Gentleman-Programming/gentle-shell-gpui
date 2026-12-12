@@ -28,6 +28,9 @@ pub(in crate::features::session) struct Live {
     pub(in crate::features::session) skills: HashMap<usize, ConfirmedSkill>,
     /// Keyboard highlight of the front dialog, by dialog id.
     pub(super) dialog_cursor: Option<(String, usize)>,
+    /// The dialog whose card the person folded into its one line, by id: the
+    /// next question arrives open.
+    pub(in crate::features::session) dialog_minimized: Option<String>,
     pub(super) model_picker: bool,
     pub(in crate::features::session) history_picker: bool,
     pub(in crate::features::session) history_cursor: usize,

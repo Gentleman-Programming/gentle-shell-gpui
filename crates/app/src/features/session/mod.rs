@@ -52,7 +52,7 @@ pub(crate) use state::desktop::reads::{
     ReadFailure, ReadOutcome, ReadRequest, ReadSupport, ReadTicket,
 };
 
-actions!(session, [Abort, Stop, ToggleAgents]);
+actions!(session, [Abort, Stop, ToggleAgents, ToggleQuestion]);
 
 pub const CONTEXT: &str = "GentleSession";
 
@@ -931,9 +931,14 @@ impl SessionView {
 
     /// Where the keyboard goes when this session's pane is focused: a
     /// waiting dialog's field, the session itself for a select or a confirm
-    /// (whose keys it reads), else the composer. Focusing it leaves what
-    /// was typed in the dialog's field as it is.
+    /// (whose keys it reads) or a dialog folded into its line, else the
+    /// composer. Focusing it leaves what was typed in the dialog's field as
+    /// it is.
     pub fn keyboard_target(&self, cx: &App) -> FocusHandle {
+        if self.dialog_minimized() {
+            // Its field is hidden: typing there would go unseen.
+            return self.focus_handle.clone();
+        }
         match self.extension.dialogs.front().map(|d| &d.method) {
             Some(UiMethod::Input { .. } | UiMethod::Editor { .. }) => {
                 self.dialog_input.read(cx).focus_handle(cx)
@@ -941,6 +946,43 @@ impl SessionView {
             Some(_) => self.focus_handle.clone(),
             None => self.composer.read(cx).focus_handle(cx),
         }
+    }
+
+    /// Whether the front dialog's card is folded into its one line.
+    fn dialog_minimized(&self) -> bool {
+        match (&self.live.dialog_minimized, self.extension.dialogs.front()) {
+            (Some(id), Some(dialog)) => *id == dialog.id,
+            _ => false,
+        }
+    }
+
+    /// Fold the front dialog's card into its one line (`minimized`) or bring
+    /// it back as it was left: restoring never resets a field, it only hands
+    /// its keyboard back ([`Self::keyboard_target`]).
+    fn set_dialog_minimized(
+        &mut self,
+        minimized: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self
+            .extension
+            .dialogs
+            .front()
+            .map(|dialog| dialog.id.clone())
+        else {
+            return;
+        };
+        if minimized {
+            self.live.dialog_minimized = Some(id);
+            // The chat is what the person reads while the question waits.
+            window.focus(&self.focus_handle, cx);
+        } else {
+            self.live.dialog_minimized = None;
+            let target = self.keyboard_target(cx);
+            window.focus(&target, cx);
+        }
+        cx.notify();
     }
 
     /// Receive `request` as if the backend had sent it.
@@ -1239,8 +1281,20 @@ impl SessionView {
         }
     }
 
+    /// ⌘⇧M (Ctrl+Shift+M elsewhere): fold the waiting question's card into one
+    /// line, or bring it back. With no dialog it goes to whoever else binds
+    /// it.
+    fn toggle_question(&mut self, _: &ToggleQuestion, window: &mut Window, cx: &mut Context<Self>) {
+        if self.extension.dialogs.is_empty() {
+            cx.propagate();
+            return;
+        }
+        let minimized = !self.dialog_minimized();
+        self.set_dialog_minimized(minimized, window, cx);
+    }
+
     /// Esc: close what's open (the session information card, the effort
-    /// picker, the Agents panel, then a dialog, then an
+    /// picker, the Agents panel, then a dialog that isn't minimized, then an
     /// expanded generative UI surface that doesn't have the keyboard; the
     /// `/` menu and the model picker close earlier, from the composer), and
     /// with nothing open stop the running turn or `!command` on a double
@@ -1267,7 +1321,9 @@ impl SessionView {
         } else if self.agents_panel.open {
             self.close_agents(cx);
             true
-        } else if !self.extension.dialogs.is_empty() {
+        } else if !self.extension.dialogs.is_empty() && !self.dialog_minimized() {
+            // A question the person folded away stays waiting: Esc is not
+            // theirs to cancel behind their back, and goes on as usual.
             self.answer_dialog(UiAnswer::Cancelled, window, cx);
             true
         } else if !self.slash_menu_open(cx) && self.genui.collapse_on_escape(window, cx) {
