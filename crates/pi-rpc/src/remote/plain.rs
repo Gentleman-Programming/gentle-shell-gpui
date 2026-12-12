@@ -4,7 +4,9 @@
 //! `"closeUndo": true` ([`closes_with_undo`]), `"exec": true` (it runs
 //! `exec` for the machine's owner, [`runs_exec`]), `"engram": true` (it
 //! reads its Engram for the same clients, [`runs_engram`]), `"files": true`
-//! (it lists and reads its files for them, read-only, [`runs_files`]),
+//! (it lists and reads its files for them, [`runs_files`]),
+//! `"fileWrites": true` (it creates, renames, copies and deletes them for
+//! the same clients, [`runs_file_writes`]),
 //! `"login": true` (it runs its sign-in helper for them, [`runs_login`]),
 //! `"terminalSessions": true`
 //! (it opens terminals for the same clients, on Linux and macOS,
@@ -79,6 +81,15 @@ pub fn runs_engram(hello: &Value) -> bool {
 /// so answers `fs_list` and `fs_read` "unknown message type".
 pub fn runs_files(hello: &Value) -> bool {
     hello["files"] == true
+}
+
+/// Whether the server whose `hello` this is creates, renames, copies and
+/// deletes its machine's files for the machine's owner
+/// (`"fileWrites": true`): one that doesn't say so answers `fs_create`,
+/// `fs_rename`, `fs_copy` and `fs_delete` "unknown message type", and a
+/// remote tab's Files stays read-only.
+pub fn runs_file_writes(hello: &Value) -> bool {
+    hello["fileWrites"] == true
 }
 
 /// Whether the server whose `hello` this is signs in to model providers
@@ -183,6 +194,17 @@ mod tests {
         assert!(!runs_files(&hello));
         hello["files"] = json!(true);
         assert!(runs_files(&hello));
+    }
+
+    #[test]
+    fn only_a_server_that_says_so_changes_files() {
+        let mut hello = hello();
+        hello["files"] = json!(true);
+        assert!(!runs_file_writes(&hello), "a server from before fileWrites");
+        hello["fileWrites"] = json!("yes");
+        assert!(!runs_file_writes(&hello));
+        hello["fileWrites"] = json!(true);
+        assert!(runs_file_writes(&hello));
     }
 
     #[test]

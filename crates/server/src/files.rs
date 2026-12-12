@@ -1,15 +1,17 @@
-//! `fs_list` and `fs_read`: a remote tab's Files reads this machine's
-//! folders and files for its owner, and only reads them. A folder lists as
-//! the app's tree lists its own (`pi_rpc::remote::relay::listing`), and a
-//! file reads its first bytes up to the limit asked; nothing here writes,
-//! creates, renames or deletes. Blocking I/O: the caller runs each on a
-//! thread of its own.
+//! `fs_list`, `fs_read` and the file changes (`fs_create`, `fs_rename`,
+//! `fs_copy`, `fs_delete`): a remote tab's Files reads and changes this
+//! machine's folders and files for its owner. A folder lists as the app's
+//! tree lists its own (`pi_rpc::remote::relay::listing`), a file reads its
+//! first bytes up to the limit asked, and a change is made as the app's
+//! tree makes its own (`pi_rpc::remote::relay::changes`), never replacing
+//! an existing entry. Blocking I/O: the caller runs each on a thread of
+//! its own.
 
 use std::io::Read;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
-use pi_rpc::remote::relay::{FOLDER_LIMIT, FsEntry, FsFile, listing};
+use pi_rpc::remote::relay::{FOLDER_LIMIT, FsChange, FsEntry, FsFile, FsRefusal, changes, listing};
 
 /// The folder `path`'s entries, ignored ones only with `show_ignored`,
 /// marked: one past [`FOLDER_LIMIT`] at most, so its answer
@@ -65,6 +67,62 @@ pub fn read(path: &str, limit: u64) -> Result<FsFile, String> {
     })
 }
 
+/// Make `change` here; why not when it couldn't be made. A delete moves to
+/// this machine's trash unless `permanent`; when there is no trash (or it
+/// fails) nothing changes and the refusal says `no_trash`.
+pub fn change(change: &FsChange) -> Result<(), FsRefusal> {
+    let refused = |path: &str, error: std::io::Error| FsRefusal {
+        message: format!("{path}: {error}"),
+        no_trash: false,
+    };
+    match change {
+        FsChange::Create { path, is_dir } => {
+            changes::create(Path::new(path), *is_dir).map_err(|e| refused(path, e))
+        }
+        FsChange::Rename { from, to } => match changes::rename(Path::new(from), Path::new(to)) {
+            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+                changes::move_entry(Path::new(from), Path::new(to)).map_err(|e| refused(from, e))
+            }
+            other => other.map_err(|e| refused(from, e)),
+        },
+        FsChange::Copy { from, to } => {
+            if std::fs::symlink_metadata(to).is_ok() {
+                return Err(refused(
+                    to,
+                    std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "an entry with that name already exists",
+                    ),
+                ));
+            }
+            changes::copy_all(Path::new(from), Path::new(to)).map_err(|e| refused(from, e))
+        }
+        FsChange::Delete {
+            path,
+            permanent: false,
+        } => {
+            // Checked first: a missing entry isn't a machine without a trash.
+            std::fs::symlink_metadata(path).map_err(|e| refused(path, e))?;
+            changes::move_to_trash(Path::new(path)).map_err(|error| FsRefusal {
+                message: format!("{path}: could not move it to the trash: {error}"),
+                no_trash: true,
+            })
+        }
+        FsChange::Delete {
+            path,
+            permanent: true,
+        } => {
+            let meta = std::fs::symlink_metadata(path).map_err(|e| refused(path, e))?;
+            if meta.is_dir() {
+                std::fs::remove_dir_all(path)
+            } else {
+                std::fs::remove_file(path)
+            }
+            .map_err(|e| refused(path, e))
+        }
+    }
+}
+
 /// Why `path`, whose metadata `meta` is, isn't read: it isn't a regular
 /// file.
 fn regular(path: &str, meta: &std::fs::Metadata) -> Result<(), String> {
@@ -96,7 +154,103 @@ fn first_bytes(reader: impl Read, said: u64, limit: u64) -> std::io::Result<(Vec
 
 #[cfg(test)]
 mod tests {
-    use super::first_bytes;
+    use super::{change, first_bytes};
+    use pi_rpc::remote::relay::FsChange;
+    use std::fs;
+
+    /// A scratch folder of its own, removed when dropped.
+    struct Scratch(std::path::PathBuf);
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("gentle-server-files-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn at(&self, name: &str) -> String {
+            self.0.join(name).to_string_lossy().into_owned()
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Each change is made as asked; none replaces an existing entry, and a
+    /// refused one leaves both entries as they were.
+    #[test]
+    fn changes_are_made_and_never_replace_an_entry() {
+        let dir = Scratch::new("changes");
+        change(&FsChange::Create {
+            path: dir.at("src/new.rs"),
+            is_dir: false,
+        })
+        .unwrap();
+        assert!(fs::metadata(dir.at("src/new.rs")).unwrap().is_file());
+        assert!(
+            change(&FsChange::Create {
+                path: dir.at("src/new.rs"),
+                is_dir: false,
+            })
+            .is_err()
+        );
+        fs::write(dir.at("a.txt"), "a").unwrap();
+        fs::write(dir.at("b.txt"), "b").unwrap();
+        let refused = change(&FsChange::Rename {
+            from: dir.at("a.txt"),
+            to: dir.at("b.txt"),
+        })
+        .unwrap_err();
+        assert!(!refused.no_trash);
+        assert_eq!(fs::read_to_string(dir.at("a.txt")).unwrap(), "a");
+        assert_eq!(fs::read_to_string(dir.at("b.txt")).unwrap(), "b");
+        assert!(
+            change(&FsChange::Copy {
+                from: dir.at("a.txt"),
+                to: dir.at("b.txt"),
+            })
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(dir.at("b.txt")).unwrap(), "b");
+        change(&FsChange::Rename {
+            from: dir.at("a.txt"),
+            to: dir.at("src/c.txt"),
+        })
+        .unwrap();
+        assert_eq!(fs::read_to_string(dir.at("src/c.txt")).unwrap(), "a");
+        change(&FsChange::Copy {
+            from: dir.at("src"),
+            to: dir.at("src copy"),
+        })
+        .unwrap();
+        assert_eq!(fs::read_to_string(dir.at("src copy/c.txt")).unwrap(), "a");
+        change(&FsChange::Delete {
+            path: dir.at("src copy"),
+            permanent: true,
+        })
+        .unwrap();
+        assert!(fs::symlink_metadata(dir.at("src copy")).is_err());
+        for gone in [
+            FsChange::Delete {
+                path: dir.at("missing"),
+                permanent: true,
+            },
+            FsChange::Delete {
+                path: dir.at("missing"),
+                permanent: false,
+            },
+            FsChange::Rename {
+                from: dir.at("missing"),
+                to: dir.at("other"),
+            },
+        ] {
+            let refused = change(&gone).unwrap_err();
+            assert!(!refused.no_trash, "{gone:?}: {}", refused.message);
+            assert!(refused.message.contains("missing"), "{}", refused.message);
+        }
+    }
 
     /// A file whose metadata says it is empty but reads data (`/proc` on
     /// Linux) says how much it read, and that it was cut when the limit cut

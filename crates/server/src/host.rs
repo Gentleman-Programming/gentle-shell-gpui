@@ -163,6 +163,7 @@ const NO_SESSION: &str = "there is no such session";
 const NOT_OWNER_EXEC: &str = "only this machine's owner may run commands on it";
 const NOT_OWNER_ENGRAM: &str = "only this machine's owner may read its memory";
 const NOT_OWNER_FILES: &str = "only this machine's owner may read its files";
+const NOT_OWNER_FILE_CHANGES: &str = "only this machine's owner may change its files";
 const NOT_OWNER_LOGIN: &str = "only this machine's owner may sign in to its providers";
 
 /// How long an agent has to say which conversation file it writes.
@@ -385,6 +386,9 @@ pub fn hello(terminals: bool) -> Value {
     hello["exec"] = json!(true);
     hello["engram"] = json!(true);
     hello["files"] = json!(true);
+    // It creates, renames, copies and deletes them for the same clients
+    // (plain::runs_file_writes).
+    hello["fileWrites"] = json!(true);
     // It signs in to providers here for the same clients (plain::runs_login).
     hello["login"] = json!(true);
     if terminals {
@@ -2530,6 +2534,21 @@ impl Server {
                 .map(|()| None)
                 .map_err(|error| format!("could not read it: {error}"))
             }
+            // Changing this machine's files is its owner's too, as reading
+            // them is; made on a thread of its own.
+            DeviceMessage::FsChange { id, change } => {
+                if !via().is_some_and(Via::runs_programs) {
+                    return Err(NOT_OWNER_FILE_CHANGES.into());
+                }
+                self.answer_apart(number, "fs-change", move |_| {
+                    match crate::files::change(&change) {
+                        Ok(()) => wire::fs_done(&id),
+                        Err(refused) => wire::fs_refused(&id, &refused.message, refused.no_trash),
+                    }
+                })
+                .map(|()| None)
+                .map_err(|error| format!("could not change it: {error}"))
+            }
             // Signing in to a provider here writes this machine's
             // credentials: the owner's, as running a program here is.
             DeviceMessage::LoginOpen { id } => {
@@ -4584,6 +4603,99 @@ mod tests {
             drop(owner);
             task.join().unwrap();
         }
+    }
+
+    /// Changing this machine's files is for whoever may run a program here:
+    /// someone let in only by `--tailnet-allow-identified` is refused every
+    /// change and nothing changes; the owner's are made. Every client's
+    /// `hello` says the server makes them.
+    #[cfg(unix)]
+    #[test]
+    fn file_changes_are_for_whoever_may_run_a_program_here() {
+        use pi_rpc::remote::relay::FsChange;
+        let server = test_server("files-change-via", None);
+        let dir = std::env::temp_dir().join(format!("gs-host-fs-change-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("kept.txt"), "kept").unwrap();
+        let at = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        let listed = || {
+            let mut names: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+
+        let (client, hello, task) = join(&server, Via::Tailnet { owner: false });
+        assert_eq!(hello["fileWrites"], true, "{hello}");
+        let refused = [
+            FsChange::Create {
+                path: at("new.txt"),
+                is_dir: false,
+            },
+            FsChange::Rename {
+                from: at("kept.txt"),
+                to: at("moved.txt"),
+            },
+            FsChange::Copy {
+                from: at("kept.txt"),
+                to: at("copy.txt"),
+            },
+            FsChange::Delete {
+                path: at("kept.txt"),
+                permanent: true,
+            },
+        ];
+        for (n, change) in refused.iter().enumerate() {
+            let id = format!("c{n}");
+            client.send(&wire::fs_change(&id, change)).unwrap();
+            assert_eq!(
+                plain::first_message(&client, HELLO_DEADLINE).unwrap(),
+                json!({"type":"error", "id": id,
+                    "message":"only this machine's owner may change its files"})
+            );
+        }
+        assert_eq!(listed(), vec!["kept.txt".to_string()]);
+        drop(client);
+        task.join().unwrap();
+
+        let (owner, _, task) = join(&server, Via::Local);
+        let made = [
+            FsChange::Create {
+                path: at("new.txt"),
+                is_dir: false,
+            },
+            FsChange::Rename {
+                from: at("new.txt"),
+                to: at("named.txt"),
+            },
+            FsChange::Copy {
+                from: at("kept.txt"),
+                to: at("copy.txt"),
+            },
+            FsChange::Delete {
+                path: at("copy.txt"),
+                permanent: true,
+            },
+        ];
+        for (n, change) in made.iter().enumerate() {
+            let id = format!("m{n}");
+            owner.send(&wire::fs_change(&id, change)).unwrap();
+            assert_eq!(
+                plain::first_message(&owner, HELLO_DEADLINE).unwrap(),
+                json!({"type":"fs_done", "id": id}),
+                "{change:?}"
+            );
+        }
+        assert_eq!(
+            listed(),
+            vec!["kept.txt".to_string(), "named.txt".to_string()]
+        );
+        drop(owner);
+        task.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Signing in to providers on this machine is for whoever may run a
