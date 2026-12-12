@@ -18,23 +18,26 @@ use std::time::Instant;
 use alacritty_terminal::event::{Event as TermEvent, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Line, Point as GridPoint, Side};
+use alacritty_terminal::index::{Column, Direction, Line, Point as GridPoint, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::search::{Match, RegexIter, RegexSearch};
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
 use alacritty_terminal::tty;
 use alacritty_terminal::vte::ansi::{CursorShape, Processor, StdSyncHandler};
 use gentle_core::box_drawing::{self, Corner, Piece};
 use gentle_core::double_interrupt::{self, DoubleInterrupt, Outcome};
+use gentle_core::find::Cursor;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
-use gpui_kit::component::{WindowExt as _, notification::Notification};
+use gpui_kit::component::{WindowExt as _, notification::Notification, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::features::remote::{self, RelayTerminal, TerminalRecord};
 use crate::platform::shell_idle::ShellIdle;
+use crate::shared::find_bar::{FindBar, FindEvent, FindInView};
 use crate::shared::language;
 use crate::shared::ui;
 
@@ -160,6 +163,43 @@ enum Launch {
 /// its pane so ([`TerminalEvent::ShellWrote`]).
 const SHELL_WROTE_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// The find bar of a terminal and where it found its query.
+struct Find {
+    bar: Entity<FindBar>,
+    open: bool,
+    /// The query compiled for the grid, shared with the paint that
+    /// highlights its matches on screen; `None` while closed or empty.
+    regex: Rc<RefCell<Option<RegexSearch>>>,
+    /// The current match, its lines counted from the top of the scrollback
+    /// (see [`shift_lines`]): output written since doesn't move it.
+    current: Option<Match>,
+    _events: Subscription,
+}
+
+/// The query as a case-insensitive literal pattern for the grid; `None` for
+/// an empty query (it finds nothing).
+fn find_regex(query: &str) -> Option<RegexSearch> {
+    if query.is_empty() {
+        return None;
+    }
+    RegexSearch::new(&format!("(?i){}", regex::escape(query))).ok()
+}
+
+/// Every match in the grid, its scrollback included, top to bottom.
+fn find_all(term: &Term<Listener>, regex: &mut RegexSearch) -> Vec<Match> {
+    let start = GridPoint::new(term.topmost_line(), Column(0));
+    let end = GridPoint::new(term.bottommost_line(), term.last_column());
+    RegexIter::new(start, end, Direction::Right, term, regex).collect()
+}
+
+/// `found` with its lines moved by `lines`: by the scrollback's size between
+/// the grid's lines (the screen's top is line 0, so they change with every
+/// line of output) and lines counted from the top of the scrollback.
+fn shift_lines(found: &Match, lines: i32) -> Match {
+    let shift = |point: &GridPoint| GridPoint::new(Line(point.line.0 + lines), point.column);
+    shift(found.start())..=shift(found.end())
+}
+
 struct RemoteShell {
     machine: String,
     id: String,
@@ -204,6 +244,8 @@ pub struct TerminalView {
     double_interrupt: DoubleInterrupt,
     /// Counts the close hints shown, so each one runs its own fade.
     close_hints: u64,
+    /// Created the first time find opens; it keeps its query once closed.
+    find: Option<Find>,
     /// The shell's output repaints at most ~30 times a second.
     stream_pace: ui::StreamPace,
     /// The shell reads sh syntax, so a dropped path is escaped for it:
@@ -488,6 +530,7 @@ impl TerminalView {
             shell_idle,
             double_interrupt: DoubleInterrupt::default(),
             close_hints: 0,
+            find: None,
             stream_pace: Default::default(),
             posix_shell,
         }
@@ -948,6 +991,107 @@ impl TerminalView {
         self.input(bytes, cx);
     }
 
+    /// Find (⌘F; Ctrl+Shift+F off macOS, where the shell keeps Ctrl+F): open
+    /// the bar with its query selected, or focus it again while open. A
+    /// previous query is found again, in the output written since.
+    fn find_in_view(&mut self, _: &FindInView, window: &mut Window, cx: &mut Context<Self>) {
+        self.drop_first_interrupt(cx);
+        let find = match &mut self.find {
+            Some(find) => find,
+            None => {
+                let bar = cx.new(|cx| FindBar::new(window, cx));
+                let events = cx.subscribe_in(&bar, window, |this, _, event, window, cx| {
+                    this.on_find_event(event, window, cx)
+                });
+                self.find.insert(Find {
+                    bar,
+                    open: false,
+                    regex: Rc::default(),
+                    current: None,
+                    _events: events,
+                })
+            }
+        };
+        let bar = find.bar.clone();
+        if !find.open {
+            find.open = true;
+            let query = bar.read(cx).query(cx);
+            self.find_query(&query, cx);
+        }
+        bar.update(cx, |bar, cx| bar.focus(window, cx));
+        cx.notify();
+    }
+
+    fn on_find_event(&mut self, event: &FindEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            FindEvent::Query(query) => self.find_query(query, cx),
+            FindEvent::Next => self.find_step(true, cx),
+            FindEvent::Previous => self.find_step(false, cx),
+            FindEvent::Close => {
+                if let Some(find) = &mut self.find {
+                    find.open = false;
+                    find.regex.borrow_mut().take();
+                    find.current = None;
+                }
+                window.focus(&self.focus_handle, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Find `query` and go to its first match.
+    fn find_query(&mut self, query: &str, cx: &mut Context<Self>) {
+        let Some(find) = &mut self.find else {
+            return;
+        };
+        *find.regex.borrow_mut() = find_regex(query);
+        find.current = None;
+        self.find_step(true, cx);
+    }
+
+    /// Find again, since the output keeps changing, and move from the current
+    /// match to the next one (`forward`) or the previous one, wrapping; with
+    /// no current match, to the first. The screen scrolls to show it.
+    fn find_step(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(find) = &mut self.find else {
+            return;
+        };
+        let mut term = self.term.lock();
+        let history = term.history_size() as i32;
+        let matches = match find.regex.borrow_mut().as_mut() {
+            Some(regex) => find_all(&term, regex),
+            None => Vec::new(),
+        };
+        let count = matches.len();
+        let cursor = match find.current.as_ref().map(|m| shift_lines(m, -history)) {
+            None => Cursor::new(count),
+            Some(current) => {
+                // Where the current match is among the matches found now; it
+                // may be gone, or have new ones around it.
+                let at = matches.partition_point(|m| m.start() < current.start());
+                let on = matches
+                    .get(at)
+                    .is_some_and(|m| m.start() == current.start());
+                match (forward, on) {
+                    (true, true) => Cursor { current: at, count }.next(),
+                    (true, false) => Cursor {
+                        current: at.checked_rem(count).unwrap_or(0),
+                        count,
+                    },
+                    (false, _) => Cursor { current: at, count }.previous(),
+                }
+            }
+        };
+        let current = cursor.index().map(|index| matches[index].clone());
+        if let Some(current) = &current {
+            term.scroll_to_point(*current.start());
+        }
+        drop(term);
+        find.current = current.map(|m| shift_lines(&m, history));
+        find.bar.update(cx, |bar, cx| bar.set_count(cursor, cx));
+        cx.notify();
+    }
+
     /// Any key but Ctrl+C drops a first Ctrl+C waiting for its second.
     fn drop_first_interrupt(&mut self, cx: &mut Context<Self>) {
         if self.double_interrupt.reset() {
@@ -1261,6 +1405,21 @@ struct Batch {
     ascii: bool,
 }
 
+/// What find highlights in a frame: every match of `regex` on screen, and
+/// `current` (in the grid's lines) stronger.
+struct FindPaint<'a> {
+    regex: &'a mut RegexSearch,
+    current: Option<Match>,
+}
+
+/// A find match's background: petal, the current match stronger than the
+/// rest (and than a selection).
+fn find_color(current: bool) -> Hsla {
+    let mut color = ui::petal();
+    color.a = if current { 0.6 } else { 0.22 };
+    color
+}
+
 struct CursorPaint {
     bounds: Bounds<Pixels>,
     shape: CursorShape,
@@ -1382,8 +1541,23 @@ fn build_frame(
     origin: Point<Pixels>,
     metrics: CellMetrics,
     focused: bool,
+    find: Option<FindPaint<'_>>,
 ) -> Frame {
     let cell = metrics.size;
+    // Found again on screen every frame, so the highlights follow the output.
+    let (found, current_found) = match find {
+        Some(FindPaint { regex, current }) => {
+            let top = -(term.grid().display_offset() as i32);
+            let start = GridPoint::new(Line(top), Column(0));
+            let bottom = Line(top + term.screen_lines() as i32 - 1);
+            let end = GridPoint::new(bottom, term.last_column());
+            let found: Vec<Match> =
+                RegexIter::new(start, end, Direction::Right, term, regex).collect();
+            (found, current)
+        }
+        None => (Vec::new(), None),
+    };
+    let mut next_found = 0;
     let content = term.renderable_content();
     let offset = content.display_offset as i32;
     let mut palette = colors::FrameColors::new(content.colors);
@@ -1443,6 +1617,12 @@ fn build_frame(
             let new_bg = fg;
             fg = bg.unwrap_or(cursor_text);
             bg = Some(new_bg);
+        }
+        while found.get(next_found).is_some_and(|m| *m.end() < point) {
+            next_found += 1;
+        }
+        if let Some(m) = found.get(next_found).filter(|m| m.contains(&point)) {
+            bg = Some(find_color(current_found.as_ref() == Some(m)));
         }
         if selection.is_some_and(|s| s.contains(point)) {
             bg = Some(selection_bg);
@@ -1689,6 +1869,9 @@ impl Render for TerminalView {
         let geometry = self.geometry.clone();
         let focus_handle = self.focus_handle.clone();
         let entity = cx.entity();
+        let open_find = self.find.as_ref().filter(|find| find.open);
+        let find_bar = open_find.map(|find| find.bar.clone());
+        let find = open_find.map(|find| (find.regex.clone(), find.current.clone()));
 
         let grid = canvas(
             move |bounds, _window, _cx| {
@@ -1710,7 +1893,19 @@ impl Render for TerminalView {
                     let size = geometry.window_size();
                     let _ = connection.resize(size.num_lines, size.num_cols);
                 }
-                build_frame(&term, bounds.origin, metrics, focused)
+                let mut regex = find.as_ref().map(|(regex, _)| regex.borrow_mut());
+                let history = term.history_size() as i32;
+                let find = regex
+                    .as_mut()
+                    .and_then(|regex| regex.as_mut())
+                    .map(|regex| {
+                        let current = find.as_ref().and_then(|(_, current)| current.as_ref());
+                        FindPaint {
+                            regex,
+                            current: current.map(|m| shift_lines(m, -history)),
+                        }
+                    });
+                build_frame(&term, bounds.origin, metrics, focused, find)
             },
             move |bounds, frame, window, cx| {
                 window.handle_input(&focus_handle, ElementInputHandler::new(bounds, entity), cx);
@@ -1736,6 +1931,7 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::send_keystroke))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::find_in_view))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.drop_paths(paths.paths(), window, cx);
             }))
@@ -1802,7 +1998,7 @@ impl Render for TerminalView {
                         )),
                 )
             });
-        if self.relay.is_some() && !self.exited {
+        let terminal = if self.relay.is_some() && !self.exited {
             terminal
                 .context_menu(move |menu, _, cx| {
                     let entity = menu_entity.clone();
@@ -1817,6 +2013,23 @@ impl Render for TerminalView {
                 .into_any_element()
         } else {
             terminal.into_any_element()
+        };
+        // Find is a row above the grid, outside the terminal's key context
+        // (its keys are the field's, not the shell's). The grid measures what
+        // is left and resizes the shell to it, as for any other size change.
+        match find_bar {
+            Some(bar) => v_flex()
+                .size_full()
+                .child(
+                    div()
+                        .flex_none()
+                        .px(rems(PADDING / 16.))
+                        .pt(rems(PADDING / 16.))
+                        .child(bar),
+                )
+                .child(div().flex_1().min_h_0().w_full().child(terminal))
+                .into_any_element(),
+            None => terminal,
         }
     }
 }
@@ -2181,7 +2394,7 @@ mod tests {
     #[test]
     fn frame_batches_keep_glyphs_on_the_grid() {
         let term = term_with("\x1b[4mab\x1b[0m  cd 日x\r\n\x1b[41m  \x1b[0m".as_bytes());
-        let frame = build_frame(&term, point(px(0.), px(0.)), cell(true), true);
+        let frame = build_frame(&term, point(px(0.), px(0.)), cell(true), true, None);
         let batches: Vec<_> = frame
             .batches
             .iter()
@@ -2204,7 +2417,7 @@ mod tests {
     #[test]
     fn proportional_font_paints_each_glyph_on_its_cell() {
         let term = term_with("\x1b[4mab\x1b[0m  cd 日x\r\n\x1b[41m  \x1b[0m".as_bytes());
-        let frame = build_frame(&term, point(px(0.), px(0.)), cell(false), true);
+        let frame = build_frame(&term, point(px(0.), px(0.)), cell(false), true, None);
         let batches: Vec<_> = frame
             .batches
             .iter()
@@ -2236,7 +2449,7 @@ mod tests {
     #[test]
     fn box_drawing_is_painted_by_the_terminal_and_text_stays_on_the_grid() {
         let term = term_with("╭─╮\r\n│a│\r\n\x1b[4m─\x1b[0m═".as_bytes());
-        let frame = build_frame(&term, point(px(0.), px(0.)), cell(true), true);
+        let frame = build_frame(&term, point(px(0.), px(0.)), cell(true), true, None);
         let boxes: Vec<_> = frame.boxes.iter().map(|b| (b.0, b.1, b.2)).collect();
         assert_eq!(
             boxes,
@@ -2255,6 +2468,173 @@ mod tests {
             .map(|b| (b.row, b.col, b.text.as_str()))
             .collect();
         assert_eq!(batches, vec![(1, 1, "a"), (2, 0, "─"), (2, 1, "═")]);
+    }
+
+    /// Find matches literal text in any case, in the scrollback too; an
+    /// empty query finds nothing.
+    #[test]
+    fn find_matches_literal_text_in_any_case_in_the_scrollback_too() {
+        use alacritty_terminal::index::Line;
+
+        // Seven lines on a four-line screen: the first three are scrollback.
+        let term = term_with(b"a.b one\r\nAXB\r\nA.B\r\n1\r\n2\r\n3\r\n4");
+        let mut regex = super::find_regex("a.b").unwrap();
+        let found = super::find_all(&term, &mut regex);
+        let starts: Vec<_> = found.iter().map(|m| *m.start()).collect();
+        assert_eq!(starts.len(), 2, "{starts:?}");
+        assert_eq!(starts[0].line, Line(-3));
+        assert_eq!(starts[1].line, Line(-1));
+        assert!(super::find_regex("").is_none());
+    }
+
+    /// Every match on screen is painted in petal, the current one stronger;
+    /// without find nothing is.
+    #[test]
+    fn find_paints_every_match_on_screen_and_the_current_one_stronger() {
+        let term = term_with(b"foo bar FOO\r\nbaz foo");
+        let mut regex = super::find_regex("foo").unwrap();
+        let found = super::find_all(&term, &mut regex);
+        assert_eq!(found.len(), 3);
+        let find = super::FindPaint {
+            regex: &mut regex,
+            current: Some(found[1].clone()),
+        };
+        let frame = build_frame(&term, point(px(0.), px(0.)), cell(true), true, Some(find));
+        let quads: Vec<_> = frame
+            .backgrounds
+            .iter()
+            .map(|(bounds, color)| (bounds.origin, bounds.size.width, *color))
+            .collect();
+        let (other, current) = (super::find_color(false), super::find_color(true));
+        assert!(current.a > other.a);
+        assert_eq!(
+            quads,
+            vec![
+                (point(px(0.), px(0.)), px(24.), other),
+                (point(px(64.), px(0.)), px(24.), current),
+                (point(px(32.), px(16.)), px(24.), other),
+            ]
+        );
+        let plain = build_frame(&term, point(px(0.), px(0.)), cell(true), true, None);
+        assert!(plain.backgrounds.is_empty());
+    }
+
+    /// The current match's first line counted from the top of the
+    /// scrollback, and whether the screen shows it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn current_match(
+        view: &gpui_kit::Entity<super::TerminalView>,
+        cx: &gpui_kit::VisualTestContext,
+    ) -> Option<(i32, bool)> {
+        use alacritty_terminal::grid::Dimensions as _;
+
+        view.read_with(cx, |view, _| {
+            let current = view.find.as_ref()?.current.clone()?;
+            let term = view.term.lock();
+            let offset = term.grid().display_offset() as i32;
+            let line = current.start().line.0 - term.history_size() as i32;
+            let shown = line >= -offset && line < term.screen_lines() as i32 - offset;
+            Some((current.start().line.0, shown))
+        })
+    }
+
+    /// The find chord opens the bar over a focused terminal without reaching
+    /// the shell; typing finds in the output and its scrollback and shows
+    /// the first match; Enter and Shift+Enter move with wrap, over output
+    /// written since; Escape closes it, clears the highlights and gives the
+    /// terminal its focus back; the chord again finds the previous query.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn find_searches_the_output_and_scrollback_and_shows_each_match(cx: &mut gpui::TestAppContext) {
+        use alacritty_terminal::index::{Column, Line, Point};
+        use alacritty_terminal::selection::{Selection, SelectionType};
+        use gpui_kit::Focusable as _;
+
+        let dir = std::env::temp_dir();
+        let (view, mut cx, _, _subscription) = told_view(cx, |window, cx| {
+            super::TerminalView::with_shell(dir, silent_shell, window, cx)
+        });
+        cx.update(|window, cx| {
+            crate::app::bind_app_shortcuts(cx);
+            super::bind_keys(cx);
+            crate::shared::find_bar::bind_keys(cx);
+            window.activate_window();
+            view.focus_handle(cx).focus(window, cx);
+            let _ = window.draw(cx);
+        });
+        let write = |bytes: &[u8], cx: &gpui_kit::VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                Processor::<StdSyncHandler>::new().advance(&mut *view.term.lock(), bytes)
+            })
+        };
+        let mut output = b"needle one\r\n".to_vec();
+        for line in 1..=300 {
+            output.extend(format!("filler {line}\r\n").bytes());
+        }
+        output.extend(b"NEEDLE two");
+        write(&output, &cx);
+        // Any key sent to the shell drops the selection.
+        view.read_with(&cx, |view, _| {
+            let start = Point::new(Line(0), Column(0));
+            view.term.lock().selection =
+                Some(Selection::new(SelectionType::Simple, start, Side::Left));
+        });
+        let chord = if cfg!(target_os = "macos") {
+            "cmd-f"
+        } else {
+            "ctrl-shift-f"
+        };
+        let terminal_focused = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|window, cx| view.focus_handle(cx).is_focused(window))
+        };
+        let open = |cx: &gpui_kit::VisualTestContext| {
+            view.read_with(cx, |view, _| view.find.as_ref().is_some_and(|f| f.open))
+        };
+
+        cx.simulate_keystrokes(chord);
+        assert!(open(&cx), "the chord didn't open find");
+        assert!(!terminal_focused(&mut cx), "the bar didn't take focus");
+        assert!(
+            view.read_with(&cx, |view, _| view.term.lock().selection.is_some()),
+            "the chord reached the shell"
+        );
+
+        cx.simulate_input("needle");
+        cx.run_until_parked();
+        assert_eq!(current_match(&view, &cx), Some((0, true)));
+        cx.simulate_keystrokes("enter");
+        assert_eq!(current_match(&view, &cx), Some((301, true)));
+        cx.simulate_keystrokes("enter");
+        assert_eq!(
+            current_match(&view, &cx),
+            Some((0, true)),
+            "next didn't wrap"
+        );
+        cx.simulate_keystrokes("shift-enter");
+        assert_eq!(
+            current_match(&view, &cx),
+            Some((301, true)),
+            "previous didn't wrap"
+        );
+        write(b"\r\nneedle three", &cx);
+        cx.simulate_keystrokes("enter");
+        assert_eq!(
+            current_match(&view, &cx),
+            Some((302, true)),
+            "next missed the output written since"
+        );
+
+        cx.simulate_keystrokes("escape");
+        assert!(!open(&cx), "escape didn't close find");
+        assert_eq!(current_match(&view, &cx), None, "highlights stayed");
+        assert!(
+            terminal_focused(&mut cx),
+            "the terminal didn't get focus back"
+        );
+
+        cx.simulate_keystrokes(chord);
+        assert!(open(&cx));
+        assert_eq!(current_match(&view, &cx), Some((0, true)));
     }
 
     #[test]

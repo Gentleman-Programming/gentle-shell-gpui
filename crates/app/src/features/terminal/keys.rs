@@ -383,6 +383,27 @@ mod tests {
         }
     }
 
+    /// The find chord in a focused terminal is find's (⌘F on macOS,
+    /// Ctrl+Shift+F elsewhere), so it never reaches the shell; plain Ctrl+F
+    /// stays the shell's (readline's forward-char, 0x06).
+    #[gpui::test]
+    fn the_find_chord_is_finds_and_ctrl_f_stays_the_shells(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(crate::app::bind_app_shortcuts);
+        cx.update(super::bind_keys);
+        let find = if cfg!(target_os = "macos") {
+            "cmd-f"
+        } else {
+            "ctrl-shift-f"
+        };
+        assert_eq!(
+            routed_action(cx, find, &["Root", "Terminal"]),
+            "find_bar::FindInView"
+        );
+        assert_eq!(route(cx, "ctrl-f", &["Root", "Terminal"]), None);
+        assert_eq!(bytes(&Keystroke::parse("ctrl-f").unwrap()), [0x06]);
+    }
+
     /// AltGr+2 (`@`) and AltGr+E (`€`) are text when the platform flags
     /// them; a Ctrl+Alt chord it does not flag, or Ctrl+W, stays a chord.
     #[test]

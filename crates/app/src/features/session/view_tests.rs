@@ -7767,6 +7767,211 @@ fn an_extension_notify_toasts_and_lights_the_bell_only_when_it_failed(cx: &mut T
     );
 }
 
+// ── Find in the conversation (S1–S3) ───────────────────────────────────────
+
+/// A tab with the app's find and Esc bindings, a long conversation to find
+/// in and the composer focused.
+fn find_tab(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTestContext) {
+    use gentle_core::transcript::{Block, Item, NoticeLevel};
+    let (view, cx) = tab(cx);
+    cx.update(|_, cx| {
+        crate::shared::find_bar::bind_keys(cx);
+        cx.bind_keys([
+            gpui_kit::KeyBinding::new(
+                "cmd-f",
+                crate::shared::find_bar::FindInView,
+                Some(super::CONTEXT),
+            ),
+            gpui_kit::KeyBinding::new("escape", super::Abort, Some(super::CONTEXT)),
+        ]);
+    });
+    view.update(cx, |view, cx| {
+        let items = &mut view.transcript.items;
+        items.push(Item::User {
+            text: "Where is the needle?".into(),
+            images: Vec::new(),
+        });
+        items.push(Item::Assistant {
+            blocks: vec![Block::Text("One needle here, another NEEDLE there.".into())],
+            streaming: false,
+            error: None,
+        });
+        for n in 0..60 {
+            items.push(Item::Notice {
+                level: NoticeLevel::Info,
+                text: format!("filler {n}"),
+            });
+        }
+        items.push(Item::Assistant {
+            blocks: vec![Block::Text("The last needle.".into())],
+            streaming: false,
+            error: None,
+        });
+        view.sync_view(cx);
+        cx.notify();
+    });
+    type_in_composer(&view, cx, "");
+    (view, cx)
+}
+
+fn find_query(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> String {
+    view.read_with(cx, |view, cx| {
+        view.find
+            .as_ref()
+            .expect("find opened")
+            .bar
+            .read(cx)
+            .query(cx)
+    })
+}
+
+fn find_cursor(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> (Option<usize>, usize) {
+    view.read_with(cx, |view, _| {
+        let cursor = view.find.as_ref().expect("find opened").cursor;
+        (cursor.index(), cursor.count)
+    })
+}
+
+/// Whether item `item`'s row is on screen.
+fn item_shown(view: &Entity<SessionView>, cx: &mut VisualTestContext, item: usize) -> bool {
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        let state = view.list.state();
+        let viewport = state.viewport_bounds();
+        state
+            .bounds_for_item(item + 1)
+            .is_some_and(|row| row.top() < viewport.bottom() && row.bottom() > viewport.top())
+    })
+}
+
+/// The item the current match is in.
+fn find_item(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> usize {
+    view.read_with(cx, |view, _| {
+        let find = view.find.as_ref().expect("find opened");
+        find.matches[find.cursor.index().expect("a current match")].item
+    })
+}
+
+/// While a surface takes the conversation's place the bar isn't drawn, so
+/// ⌘F doesn't open it (an open one would take the keyboard unseen).
+#[gpui::test]
+fn find_does_not_open_while_a_surface_covers_the_conversation(cx: &mut TestAppContext) {
+    let (view, cx) = find_tab(cx);
+    view.update(cx, |view, cx| view.genui.show_todo(cx));
+    cx.run_until_parked();
+
+    cx.simulate_keystrokes("cmd-f");
+    cx.simulate_keystrokes("a b c");
+    cx.run_until_parked();
+    assert!(!drawn(cx, "find-bar"));
+    assert!(
+        view.read_with(cx, |view, _| view
+            .find
+            .as_ref()
+            .is_none_or(|find| !find.open)),
+        "find stays closed"
+    );
+}
+
+/// ⌘F opens the bar with the keyboard; the query is found in the whole
+/// conversation, Enter and Shift+Enter go round its matches and the list
+/// scrolls to each.
+#[gpui::test]
+fn find_counts_the_whole_conversation_and_goes_round_its_matches(cx: &mut TestAppContext) {
+    let (view, cx) = find_tab(cx);
+    assert!(!drawn(cx, "find-bar"));
+    assert!(!item_shown(&view, cx, 0), "the list shows the end");
+
+    cx.simulate_keystrokes("cmd-f");
+    assert!(drawn(cx, "find-bar"));
+    cx.simulate_keystrokes("n e e d l e");
+    cx.run_until_parked();
+    assert_eq!(find_query(&view, cx), "needle", "the bar has the keyboard");
+    assert_eq!(composer_text(&view, cx), "");
+    assert!(drawn(cx, "find-count"));
+    assert_eq!(find_cursor(&view, cx), (Some(0), 4));
+
+    cx.simulate_keystrokes("shift-enter");
+    assert_eq!(
+        find_cursor(&view, cx),
+        (Some(3), 4),
+        "back from the first wraps"
+    );
+    assert_eq!(find_item(&view, cx), 62);
+    assert!(item_shown(&view, cx, 62));
+
+    cx.simulate_keystrokes("enter");
+    assert_eq!(
+        find_cursor(&view, cx),
+        (Some(0), 4),
+        "on from the last wraps"
+    );
+    assert_eq!(find_item(&view, cx), 0);
+    assert!(
+        item_shown(&view, cx, 0),
+        "the list scrolled to the first match"
+    );
+    assert!(!item_shown(&view, cx, 62));
+    cx.simulate_keystrokes("enter");
+    assert_eq!(find_cursor(&view, cx), (Some(1), 4));
+    assert_eq!(find_item(&view, cx), 1);
+    assert!(item_shown(&view, cx, 1));
+
+    // ⌘F while it is open gives the bar the keyboard back.
+    type_in_composer(&view, cx, "draft");
+    cx.simulate_keystrokes("cmd-f");
+    cx.simulate_keystrokes("x");
+    cx.run_until_parked();
+    assert_eq!(find_query(&view, cx), "x", "the query was selected");
+    assert_eq!(composer_text(&view, cx), "draft");
+    assert_eq!(find_cursor(&view, cx), (None, 0), "no results");
+}
+
+/// Esc in the bar closes it, not the turn; reopening selects the last query.
+#[gpui::test]
+fn escape_in_the_find_bar_closes_it_and_not_the_turn(cx: &mut TestAppContext) {
+    let (view, cx) = find_tab(cx);
+    view.update(cx, |view, cx| {
+        view.transcript.running = true;
+        view.sync_view(cx);
+    });
+    cx.simulate_keystrokes("cmd-f");
+    cx.simulate_keystrokes("n e e d l e");
+    assert_eq!(find_cursor(&view, cx), (Some(0), 4));
+
+    press_escape(cx);
+    assert!(!drawn(cx, "find-bar"), "Esc closed the bar");
+    view.read_with(cx, |view, _| {
+        assert!(
+            view.live.escape_stop.armed().is_none(),
+            "nor armed the stop"
+        );
+        assert_eq!(view.live.stopping, None);
+        let find = view.find.as_ref().expect("find opened");
+        assert!(!find.open);
+        assert!(find.matches.is_empty());
+    });
+    assert!(!drawn(cx, "escape-stop-hint"));
+    let composer_focused = cx.update(|window, cx| {
+        use gpui_kit::Focusable as _;
+        view.read(cx).composer.focus_handle(cx).is_focused(window)
+    });
+    assert!(composer_focused, "the keyboard went back to the composer");
+
+    // Reopened: the last query is found again and selected.
+    cx.simulate_keystrokes("cmd-f");
+    assert!(drawn(cx, "find-bar"));
+    assert_eq!(find_cursor(&view, cx), (Some(0), 4));
+    cx.simulate_keystrokes("t h e r e");
+    cx.run_until_parked();
+    assert_eq!(find_query(&view, cx), "there");
+    assert_eq!(find_cursor(&view, cx), (Some(0), 1));
+
+    // The close button closes it too.
+    click(cx, "find-close");
+    assert!(!drawn(cx, "find-bar"));
+}
+
 /// A plain click in the transcript (not a drag, not a link or button, no
 /// text selection) hands focus back to the composer, so typing after
 /// clicking the conversation keeps going where the person writes. Selecting
