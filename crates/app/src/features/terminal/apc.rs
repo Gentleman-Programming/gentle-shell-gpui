@@ -14,9 +14,7 @@
 //! could hide the start of an APC or one of its keys.
 
 use std::borrow::Cow;
-use std::cell::UnsafeCell;
 use std::io::{self, Read};
-use std::rc::Rc;
 
 use rio_vt::corcovado::{Poll, PollOpt, Ready, Token};
 use rio_vt::teletypewriter::{ChildEvent, EventedPty, ProcessReadWrite, Pty, WinsizeBuilder};
@@ -285,68 +283,52 @@ impl ApcFilter {
 /// filter. The engine owns that loop and reads the PTY on its own thread,
 /// so the PTY is wrapped instead of the loop; everything but the reading
 /// is passed on to the PTY as it was.
-///
-/// The handles are reference-counted because the loop asks for the reader
-/// and the rest of the PTY separately, and the PTY sits in an unsafe cell
-/// because the loop holds `&mut` references the wrapper's methods return.
-/// The loop calls one method at a time on one thread, so nothing overlaps.
-/// The handles are created, moved into the engine thread and dropped there
-/// as one unit, never shared between threads, which is what makes the `Send`
-/// below sound.
 pub(super) struct FilteredPty {
-    pty: Rc<UnsafeCell<Pty>>,
-    reader: ApcReader,
+    pty: Pty,
+    filter: ApcFilter,
 }
-
-// SAFETY: see the type's documentation: the two handles to the PTY are
-// moved together to the thread that owns them until they are dropped.
-unsafe impl Send for FilteredPty {}
 
 impl FilteredPty {
     pub(super) fn new(pty: Pty) -> Self {
-        let pty = Rc::new(UnsafeCell::new(pty));
         Self {
-            reader: ApcReader {
-                pty: pty.clone(),
-                filter: ApcFilter::new(),
-            },
             pty,
+            filter: ApcFilter::new(),
         }
     }
+}
 
-    // SAFETY: the engine's loop calls the PTY's methods one at a time.
-    fn pty(&self) -> &Pty {
-        unsafe { &*self.pty.get() }
-    }
-
-    // SAFETY: as `pty`, and this takes the wrapper exclusively.
-    fn pty_mut(&mut self) -> &mut Pty {
-        unsafe { &mut *self.pty.get() }
+impl io::Read for FilteredPty {
+    /// Reads the PTY into `buf` and gives what the filter keeps of it. A
+    /// read that the filter empties is followed by another, so `Ok(0)` and
+    /// errors (a closed PTY, or nothing to read yet) are always the PTY's
+    /// own.
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        read_filtered(self.pty.reader(), &mut self.filter, buf)
     }
 }
 
 impl ProcessReadWrite for FilteredPty {
-    type Reader = ApcReader;
+    type Reader = Self;
     type Writer = <Pty as ProcessReadWrite>::Writer;
 
     fn reader(&mut self) -> &mut Self::Reader {
-        &mut self.reader
+        self
     }
 
     fn read_token(&self) -> Token {
-        self.pty().read_token()
+        self.pty.read_token()
     }
 
     fn writer(&mut self) -> &mut Self::Writer {
-        self.pty_mut().writer()
+        self.pty.writer()
     }
 
     fn write_token(&self) -> Token {
-        self.pty().write_token()
+        self.pty.write_token()
     }
 
     fn set_winsize(&mut self, size: WinsizeBuilder) -> Result<(), io::Error> {
-        self.pty_mut().set_winsize(size)
+        self.pty.set_winsize(size)
     }
 
     fn register(
@@ -356,48 +338,30 @@ impl ProcessReadWrite for FilteredPty {
         interest: Ready,
         poll_opts: PollOpt,
     ) -> io::Result<()> {
-        self.pty_mut().register(poll, token, interest, poll_opts)
+        self.pty.register(poll, token, interest, poll_opts)
     }
 
     fn reregister(&mut self, poll: &Poll, interest: Ready, poll_opts: PollOpt) -> io::Result<()> {
-        self.pty_mut().reregister(poll, interest, poll_opts)
+        self.pty.reregister(poll, interest, poll_opts)
     }
 
     fn deregister(&mut self, poll: &Poll) -> io::Result<()> {
-        self.pty_mut().deregister(poll)
+        self.pty.deregister(poll)
     }
 }
 
 impl EventedPty for FilteredPty {
     /// Ends the shell the way the PTY's own shutdown does.
     fn shutdown(&mut self) -> io::Result<()> {
-        self.pty_mut().shutdown()
+        self.pty.shutdown()
     }
 
     fn child_event_token(&self) -> Token {
-        self.pty().child_event_token()
+        self.pty.child_event_token()
     }
 
     fn next_child_event(&mut self) -> Option<ChildEvent> {
-        self.pty_mut().next_child_event()
-    }
-}
-
-/// What the engine's I/O loop reads a local PTY through.
-pub(super) struct ApcReader {
-    pty: Rc<UnsafeCell<Pty>>,
-    filter: ApcFilter,
-}
-
-impl io::Read for ApcReader {
-    /// Reads the PTY into `buf` and gives what the filter keeps of it. A
-    /// read that the filter empties is followed by another, so `Ok(0)` and
-    /// errors (a closed PTY, or nothing to read yet) are always the PTY's
-    /// own.
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        // SAFETY: the loop reads through this alone, one call at a time.
-        let pty = unsafe { &mut *self.pty.get() };
-        read_filtered(pty.reader(), &mut self.filter, buf)
+        self.pty.next_child_event()
     }
 }
 
@@ -696,5 +660,11 @@ mod tests {
             Err(err) if err.kind() == io::ErrorKind::WouldBlock
         ));
         assert_eq!(filter.state, State::Dropping);
+    }
+
+    #[test]
+    fn filtered_pty_is_send_without_unsafe() {
+        fn assert_send<T: Send>() {}
+        assert_send::<FilteredPty>();
     }
 }
