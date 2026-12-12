@@ -95,6 +95,22 @@ impl Workspace {
         machine.filter(|_| agent)
     }
 
+    /// The split tab of one machine whose panes nest under `machine`'s
+    /// session `session`: the one whose first agent follows it, so a tab
+    /// with two of that machine's agents nests once.
+    fn split_session_tab(&self, machine: &str, session: &str, cx: &App) -> Option<(usize, usize)> {
+        let pane = self.remote_session_pane(machine, session, cx)?;
+        let (space, index) = self.pane_location(pane)?;
+        let tab = &self.spaces[space].tabs[index];
+        let first_agent = tab
+            .leaves()
+            .into_iter()
+            .find(|id| self.pane_agent(*id, cx).is_some());
+        (self.split_tab_machine(&tab.state, cx).as_deref() == Some(machine)
+            && first_agent == Some(pane))
+        .then_some((space, index))
+    }
+
     /// The panes of the split tab following `machine`'s session `session`,
     /// nested under its row as Workspaces nests a split tab's.
     fn split_session_rows(
@@ -103,19 +119,15 @@ impl Workspace {
         session: &str,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let Some((space, index)) = self
-            .remote_session_pane(machine, session, cx)
-            .and_then(|pane| self.pane_location(pane))
-        else {
+        let Some((space, index)) = self.split_session_tab(machine, session, cx) else {
             return Vec::new();
         };
         let tab = &self.spaces[space].tabs[index];
         let TabState::Built { focused, .. } = &tab.state else {
             return Vec::new();
         };
-        if self.split_tab_machine(&tab.state, cx).as_deref() != Some(machine) {
-            return Vec::new();
-        }
+        // `split_sidebar_rows` reads only where the tab is, its id, its
+        // focused pane and whether it is shown; the rest is inert here.
         let entry = TabEntry {
             space,
             index,
@@ -167,12 +179,10 @@ impl Workspace {
         let query = self.tab_search.read(cx).value().trim().to_lowercase();
         let found = |text: &str| query.is_empty() || text.to_lowercase().contains(&query);
         let mut open_terminals: HashMap<_, Vec<_>> = HashMap::new();
-        // A split tab of one machine nests its shells under its session.
         for pane in self
             .spaces
             .iter()
             .flat_map(|space| &space.tabs)
-            .filter(|tab| self.split_tab_machine(&tab.state, cx).is_none())
             .flat_map(Tab::leaves)
         {
             if let Some((owner, terminal)) = self.relay_terminal(pane, cx) {
@@ -198,8 +208,17 @@ impl Workspace {
                 let open = open_terminals
                     .get(fingerprint)
                     .map_or(&[][..], Vec::as_slice);
+                // The panes of a split tab of this machine nest under its
+                // session's row while that row lists; its shells don't list
+                // again on their own.
+                let nested: Vec<PaneId> = sessions
+                    .iter()
+                    .filter_map(|(id, _, _)| self.split_session_tab(fingerprint, id, cx))
+                    .flat_map(|(space, index)| self.spaces[space].tabs[index].leaves())
+                    .collect();
                 let matching_open: Vec<_> = open
                     .iter()
+                    .filter(|(pane, _)| !nested.contains(pane))
                     .filter_map(|(pane, _)| {
                         let title = self.pane_title(*pane);
                         (named || found(&title)).then_some((*pane, title))
@@ -2357,6 +2376,15 @@ pub(super) mod launcher_tests {
             studio_with_terminals(&mut cx, &dir, vec![SessionInfo::named("s1", "app")]);
         let (desktop, _shell) = relay_pair();
         let (agent, shell, tab) = cx.update(|window, cx| {
+            // The relay lists the split tab's shell among its own.
+            remote::set_terminal_list(
+                &studio.fingerprint,
+                vec![TerminalInfo {
+                    terminal: "shell".into(),
+                    cwd: "/home/me".into(),
+                }],
+                cx,
+            );
             workspace.update(cx, |ws, cx| {
                 ws.set_tab_layout(TabLayout::Vertical, cx);
                 let at = SessionRef {
@@ -2393,6 +2421,10 @@ pub(super) mod launcher_tests {
             assert!(
                 cx.debug_bounds("open-relay-terminal").is_none(),
                 "the split tab's shell also listed on its own"
+            );
+            assert!(
+                cx.debug_bounds("detached-relay-terminal").is_none(),
+                "the split tab's shell also listed detached"
             );
         }
 
