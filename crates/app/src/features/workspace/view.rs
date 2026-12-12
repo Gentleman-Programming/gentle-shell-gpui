@@ -1841,6 +1841,60 @@ exec /bin/cat >/dev/null
         });
     }
 
+    /// A shell that exits by itself closes its pane without taking the
+    /// keyboard from where the person types.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_shell_exiting_elsewhere_leaves_the_keyboard(cx: &mut TestAppContext) {
+        use crate::features::terminal::TerminalView;
+        if isolated(
+            "features::workspace::view::tests::a_shell_exiting_elsewhere_leaves_the_keyboard",
+        ) {
+            return;
+        }
+        cx.executor().allow_parking();
+        let (ws, mut cx) = workspace_window(cx);
+        cx.update(|window, cx| {
+            let mut factories = PaneFactories::get(cx);
+            factories.terminal = Some(Rc::new(|cwd, window, cx| {
+                // A shell that exits by itself a moment later.
+                let shell = || {
+                    (
+                        "/bin/sh".to_string(),
+                        vec!["-c".to_string(), "sleep 0.5".into()],
+                    )
+                };
+                let view = cx.new(|cx| TerminalView::with_shell(cwd, shell, window, cx));
+                PaneItem {
+                    kind: PaneKind::Terminal,
+                    focus: view.focus_handle(cx),
+                    view: view.into(),
+                    title: Rc::new(|_| "Terminal".into()),
+                    unsaved: None,
+                }
+            }));
+            cx.set_global(factories);
+            ws.update(cx, |ws, cx| {
+                let root = ws.root();
+                ws.open_tab(PaneKind::Terminal, root, None, None, window, cx);
+                assert!(ws.focused_pane().is_some(), "the terminal tab opened");
+                ws.open_docs(window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        let origin = cx.update(|window, cx| window.focused(cx).unwrap());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !cx.update(|_, cx| ws.read(cx).spaces[0].tabs.is_empty()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the shell did not exit"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            cx.run_until_parked();
+        }
+        cx.update(|window, _| assert!(origin.is_focused(window), "the keyboard stays"));
+    }
+
     #[cfg(unix)]
     #[gpui::test]
     fn floating_terminal_gsd_lookup_in_local_shells(cx: &mut TestAppContext) {

@@ -7872,6 +7872,147 @@ fn a_plain_transcript_click_returns_the_keyboard_to_a_waiting_question(cx: &mut 
     });
 }
 
+fn show_dialog(view: &Entity<SessionView>, cx: &mut VisualTestContext, id: &str, method: UiMethod) {
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            vec![pi_rpc::Incoming::Ui(UiRequest {
+                id: id.into(),
+                timeout: None,
+                method,
+            })],
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+}
+
+fn resolve_remotely(view: &Entity<SessionView>, cx: &mut VisualTestContext, id: &str) {
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            vec![pi_rpc::Incoming::Event(
+                json!({"type": pi_rpc::remote::RESOLVED, "id": id}),
+            )],
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+}
+
+fn focus(cx: &mut VisualTestContext, handle: &gpui_kit::FocusHandle) {
+    cx.update(|window, cx| window.focus(handle, cx));
+    cx.run_until_parked();
+}
+
+fn input_dialog() -> UiMethod {
+    UiMethod::Input {
+        title: "Name it".into(),
+        placeholder: Some("a name".into()),
+    }
+}
+
+fn select_dialog() -> UiMethod {
+    UiMethod::Select {
+        title: "Pick one".into(),
+        options: vec!["First".into(), "Second".into()],
+    }
+}
+
+/// A question from a session that doesn't hold the keyboard waits there: the
+/// keyboard stays where the person types until they go to that session.
+#[gpui::test]
+fn a_question_elsewhere_leaves_the_keyboard_where_you_type(cx: &mut TestAppContext) {
+    let (view, cx) = rooted_tab(cx);
+    let elsewhere = cx.update(|_, cx| cx.focus_handle());
+    focus(cx, &elsewhere);
+    show_dialog(&view, cx, "name", input_dialog());
+    show_dialog(&view, cx, "pick", select_dialog());
+    cx.update(|window, _| assert!(elsewhere.is_focused(window), "arrival keeps the keyboard"));
+
+    // Going there gives the question the keyboard (#888).
+    let target = cx.update(|_, cx| view.read(cx).keyboard_target(cx));
+    focus(cx, &target);
+    cx.update(|window, cx| {
+        use gpui_kit::Focusable as _;
+        assert!(
+            view.read(cx)
+                .dialog_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+    });
+
+    // Resolved elsewhere while this session holds the keyboard: the next
+    // question takes it.
+    resolve_remotely(&view, cx, "name");
+    cx.update(|window, cx| {
+        assert!(
+            view.read(cx).focus_handle.is_focused(window),
+            "the select has it"
+        )
+    });
+
+    // Resolved elsewhere while the person types somewhere else: it stays there.
+    focus(cx, &elsewhere);
+    resolve_remotely(&view, cx, "pick");
+    cx.update(|window, _| assert!(elsewhere.is_focused(window), "resolution keeps it"));
+}
+
+/// A question in the session the person is typing in still takes the
+/// keyboard, and a remote resolution with nothing queued returns it to the
+/// composer.
+#[gpui::test]
+fn a_question_in_the_session_you_type_in_takes_the_keyboard(cx: &mut TestAppContext) {
+    use gpui_kit::Focusable as _;
+    let (view, cx) = rooted_tab(cx);
+    let composer = cx.update(|_, cx| view.read(cx).composer().read(cx).focus_handle(cx));
+    focus(cx, &composer);
+    show_dialog(&view, cx, "name", input_dialog());
+    cx.update(|window, cx| {
+        assert!(
+            view.read(cx)
+                .dialog_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+    });
+    resolve_remotely(&view, cx, "name");
+    cx.update(|window, _| assert!(composer.is_focused(window), "back to the composer"));
+}
+
+/// Answering a question in the session that holds the keyboard hands it to
+/// the next question, then back to the composer.
+#[gpui::test]
+fn answering_a_question_hands_the_keyboard_on(cx: &mut TestAppContext) {
+    use gpui_kit::Focusable as _;
+    let (view, cx) = rooted_tab(cx);
+    let composer = cx.update(|_, cx| view.read(cx).composer().read(cx).focus_handle(cx));
+    focus(cx, &composer);
+    show_dialog(&view, cx, "pick", select_dialog());
+    show_dialog(&view, cx, "name", input_dialog());
+    view.update_in(cx, |view, window, cx| {
+        view.answer_dialog(pi_rpc::UiAnswer::Value("First".into()), window, cx)
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(
+            view.read(cx)
+                .dialog_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+    });
+    view.update_in(cx, |view, window, cx| {
+        view.answer_dialog(pi_rpc::UiAnswer::Value("x".into()), window, cx)
+    });
+    cx.run_until_parked();
+    cx.update(|window, _| assert!(composer.is_focused(window), "back to the composer"));
+}
+
 /// Z.AI's balance error (code 1113) is explained once: not under each
 /// attempt that is retried, only under the failure that stays.
 #[gpui::test]

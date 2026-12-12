@@ -139,9 +139,10 @@ impl SessionView {
             Some(pi_rpc::remote::RESOLVED) => {
                 let id = event["id"].as_str().unwrap_or_default();
                 if let Some(index) = self.extension.dialogs.iter().position(|d| d.id == id) {
+                    let holds = self.holds_keyboard(window, cx);
                     self.extension.dialogs.remove(index);
                     if index == 0 {
-                        self.prepare_dialog(window, cx);
+                        self.prepare_dialog(holds, window, cx);
                     }
                 }
             }
@@ -263,6 +264,7 @@ impl SessionView {
                 .detach();
             }
             let first = self.extension.dialogs.is_empty();
+            let holds = self.holds_keyboard(window, cx);
             crate::features::alerts::fire(
                 gentle_core::notifications::Alert::NeedsYou,
                 window.is_window_active(),
@@ -273,7 +275,7 @@ impl SessionView {
                 method: request.method,
             });
             if first {
-                self.prepare_dialog(window, cx);
+                self.prepare_dialog(holds, window, cx);
             }
             return;
         }
@@ -624,25 +626,40 @@ impl SessionView {
         self.apply_permission(seeded, cx);
     }
 
-    /// Point keyboard focus at the front dialog: its text field, or the
-    /// session itself so typing does not leak into the composer.
-    fn prepare_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Whether the keyboard is in this session: its composer, its dialog or
+    /// the session itself.
+    fn holds_keyboard(&self, window: &Window, cx: &App) -> bool {
+        self.focus_handle.contains_focused(window, cx)
+    }
+
+    /// Fill the front dialog's text field and, with `take_keyboard`, point
+    /// keyboard focus at it: its text field, or the session itself so typing
+    /// does not leak into the composer. A dialog that arrives or goes away in
+    /// a session the person isn't typing in leaves the keyboard where it is;
+    /// going there later focuses it through [`Self::keyboard_target`].
+    fn prepare_dialog(&mut self, take_keyboard: bool, window: &mut Window, cx: &mut Context<Self>) {
         let (text, placeholder) = match self.extension.dialogs.front().map(|d| &d.method) {
             Some(UiMethod::Input { placeholder, .. }) => (None, placeholder.clone()),
             Some(UiMethod::Editor { prefill, .. }) => (prefill.clone(), None),
             Some(_) => {
-                window.focus(&self.focus_handle, cx);
+                if take_keyboard {
+                    window.focus(&self.focus_handle, cx);
+                }
                 return;
             }
             None => {
-                self.focus_composer(window, cx);
+                if take_keyboard {
+                    self.focus_composer(window, cx);
+                }
                 return;
             }
         };
         self.dialog_input.update(cx, |state, cx| {
             state.set_value(text.unwrap_or_default(), window, cx);
             state.set_placeholder(placeholder.unwrap_or_default(), window, cx);
-            state.focus(window, cx);
+            if take_keyboard {
+                state.focus(window, cx);
+            }
         });
     }
 
@@ -672,8 +689,9 @@ impl SessionView {
             self.transcript
                 .notice(NoticeLevel::Error, format!("{error:#}"));
         }
+        // Answering is the person's own action here: the keyboard moves on.
         if index == 0 {
-            self.prepare_dialog(window, cx);
+            self.prepare_dialog(true, window, cx);
         }
         self.sync_chrome(cx);
         cx.notify();
