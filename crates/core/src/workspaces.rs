@@ -454,48 +454,69 @@ pub fn drag_while_sorted(drawn: &[usize], from: usize, to: usize) -> Vec<usize> 
     order
 }
 
-/// The workspace order the sidebar draws, frozen while the pointer is
-/// over it: a row never jumps out from under a click, so an agent
-/// finishing a reply in a background workspace doesn't reorder the list
-/// under the pointer. The fresh order applies again when the pointer
-/// leaves, and at once when the order setting changes.
-#[derive(Clone, Debug, Default)]
-pub struct WorkspaceOrderView {
-    pointer_over: bool,
-    frozen: Option<Vec<usize>>,
+/// How many rows a drawn value covers, to tell a frozen one that no
+/// longer fits the fresh one (a workspace or session came or went)
+/// from a change it must survive (an agent's state moving a row
+/// between places). [`FrozenView`] freezes only what covers the same
+/// rows.
+pub trait FrozenRows {
+    fn frozen_rows(&self) -> usize;
 }
 
-impl WorkspaceOrderView {
-    /// The order to draw now, from the fresh order the stamps give: the
-    /// frozen one while the pointer is over the list, else the fresh one.
-    /// A frozen order that no longer matches the fresh length (a workspace
-    /// came or went) never applies.
-    pub fn drawn<'a>(&'a self, fresh: &'a [usize]) -> &'a [usize] {
+impl FrozenRows for Vec<usize> {
+    fn frozen_rows(&self) -> usize {
+        self.len()
+    }
+}
+
+/// A view of rows frozen while the pointer is over the list: an agent's
+/// state changing in the background never moves a row out from under a
+/// click. The fresh value applies when the pointer leaves, and at once
+/// when a setting changes. A frozen value that no longer covers the
+/// same rows (a workspace or session came or went) never applies —
+/// [`FrozenRows`] decides when it still fits. The workspace order
+/// freezes as a `Vec<usize>` ([`workspace_display_order`]'s result),
+/// the grouped sections as a `Vec<GroupedSection>`
+/// ([`crate::workspace_groups::status_sections`]'s).
+#[derive(Clone, Debug, Default)]
+pub struct FrozenView<T> {
+    pointer_over: bool,
+    frozen: Option<T>,
+}
+
+impl<T: FrozenRows + Clone + PartialEq> FrozenView<T> {
+    /// The value to draw now, from the fresh one the stamps give: the
+    /// frozen one while the pointer is over the list, else the fresh
+    /// one. A frozen value that no longer covers the same rows (a
+    /// workspace or session came or went) never applies.
+    pub fn drawn<'a>(&'a self, fresh: &'a T) -> &'a T {
         match &self.frozen {
-            Some(frozen) if self.pointer_over && frozen.len() == fresh.len() => frozen,
+            Some(frozen) if self.pointer_over && frozen.frozen_rows() == fresh.frozen_rows() => {
+                frozen
+            }
             _ => fresh,
         }
     }
 
     /// The pointer entered or left the list: entering freezes the rows as
-    /// they are drawn, leaving applies the fresh order again. Whether what
+    /// they are drawn, leaving applies the fresh value again. Whether what
     /// is drawn changed.
-    pub fn pointer(&mut self, over: bool, fresh: &[usize]) -> bool {
-        let before = self.drawn(fresh).to_vec();
+    pub fn pointer(&mut self, over: bool, fresh: &T) -> bool {
+        let before = self.drawn(fresh).clone();
         self.pointer_over = over;
-        self.frozen = over.then(|| fresh.to_vec());
-        before != self.drawn(fresh)
+        self.frozen = over.then(|| fresh.clone());
+        self.drawn(fresh) != &before
     }
 
-    /// The order setting changed, or the list itself moved: the fresh order
+    /// The setting changed, or the list itself moved: the fresh value
     /// applies at once, even under the pointer, and stays frozen there.
     /// Whether what is drawn changed.
-    pub fn changed(&mut self, fresh: &[usize]) -> bool {
-        let before = self.drawn(fresh).to_vec();
+    pub fn changed(&mut self, fresh: &T) -> bool {
+        let before = self.drawn(fresh).clone();
         if self.pointer_over {
-            self.frozen = Some(fresh.to_vec());
+            self.frozen = Some(fresh.clone());
         }
-        before != self.drawn(fresh)
+        self.drawn(fresh) != &before
     }
 }
 
@@ -1231,42 +1252,42 @@ mod workspace_order_tests {
     /// row never jumps out from under a click.
     #[test]
     fn the_drawn_order_freezes_while_the_pointer_is_over_the_list() {
-        let mut view = WorkspaceOrderView::default();
+        let mut view = FrozenView::default();
         // No pointer yet: the fresh order draws.
-        assert_eq!(view.drawn(&[0, 1]), &[0, 1]);
+        assert_eq!(view.drawn(&vec![0, 1]), &[0, 1]);
         // Entering freezes the order as drawn; nothing moves yet.
-        assert!(!view.pointer(true, &[0, 1]));
+        assert!(!view.pointer(true, &vec![0, 1]));
         // A later change doesn't move the rows under the pointer.
-        assert_eq!(view.drawn(&[1, 0]), &[0, 1]);
+        assert_eq!(view.drawn(&vec![1, 0]), &[0, 1]);
         // Leaving applies the fresh order again.
-        assert!(view.pointer(false, &[1, 0]));
-        assert_eq!(view.drawn(&[1, 0]), &[1, 0]);
-        assert!(!view.pointer(false, &[1, 0]));
+        assert!(view.pointer(false, &vec![1, 0]));
+        assert_eq!(view.drawn(&vec![1, 0]), &[1, 0]);
+        assert!(!view.pointer(false, &vec![1, 0]));
     }
 
     /// A change of the order setting applies at once, even under the
     /// pointer, and stays frozen there.
     #[test]
     fn a_setting_change_applies_at_once_under_the_pointer() {
-        let mut view = WorkspaceOrderView::default();
-        view.pointer(true, &[0, 1]);
-        assert_eq!(view.drawn(&[1, 0]), &[0, 1]);
-        assert!(view.changed(&[1, 0]));
-        assert_eq!(view.drawn(&[0, 1]), &[1, 0]);
+        let mut view = FrozenView::default();
+        view.pointer(true, &vec![0, 1]);
+        assert_eq!(view.drawn(&vec![1, 0]), &[0, 1]);
+        assert!(view.changed(&vec![1, 0]));
+        assert_eq!(view.drawn(&vec![0, 1]), &[1, 0]);
         // Without the pointer a change draws the fresh order anyway.
-        let mut loose = WorkspaceOrderView::default();
-        assert!(!loose.changed(&[1, 0]));
-        assert_eq!(loose.drawn(&[0, 1]), &[0, 1]);
+        let mut loose = FrozenView::default();
+        assert!(!loose.changed(&vec![1, 0]));
+        assert_eq!(loose.drawn(&vec![0, 1]), &[0, 1]);
     }
 
     /// A frozen order that no longer fits the list (a workspace came or
     /// went) never applies.
     #[test]
     fn a_frozen_order_that_no_longer_fits_does_not_draw() {
-        let mut view = WorkspaceOrderView::default();
-        view.pointer(true, &[0, 1]);
-        assert_eq!(view.drawn(&[0]), &[0]);
-        assert_eq!(view.drawn(&[0, 1, 2]), &[0, 1, 2]);
+        let mut view = FrozenView::default();
+        view.pointer(true, &vec![0, 1]);
+        assert_eq!(view.drawn(&vec![0]), &[0]);
+        assert_eq!(view.drawn(&vec![0, 1, 2]), &[0, 1, 2]);
     }
 }
 

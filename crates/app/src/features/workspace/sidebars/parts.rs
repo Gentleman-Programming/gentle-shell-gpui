@@ -102,7 +102,7 @@ impl Workspace {
         tabs
     }
 
-    pub(super) fn searching(&self, cx: &App) -> bool {
+    pub(in crate::features::workspace) fn searching(&self, cx: &App) -> bool {
         !self.tab_search.read(cx).value().trim().is_empty()
     }
 

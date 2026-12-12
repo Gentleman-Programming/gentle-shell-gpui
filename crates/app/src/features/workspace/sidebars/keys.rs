@@ -159,10 +159,11 @@ impl Workspace {
         self.tab_list.focus.focus(window, cx);
     }
 
-    /// The tabs on screen, in the order the Accordion draws them.
+    /// The tabs on screen, in the order the Accordion draws them: the
+    /// drawn sections' own while grouped, skipping the folded ones.
     fn listed_tabs(&self, cx: &App) -> Vec<TabEntry> {
         let searching = self.searching(cx);
-        self.drawn_workspace_order(cx)
+        self.keyboard_workspace_order(cx)
             .into_iter()
             .filter(|space| searching || self.sidebar_space_listed(*space))
             .flat_map(|space| self.accordion_tabs(space, cx))
@@ -1002,6 +1003,58 @@ mod tests {
         assert_eq!(highlighted(&ws, cx), Some(21));
         press(cx, "g g");
         assert_eq!(highlighted(&ws, cx), Some(11));
+    }
+
+    /// While the list is grouped, the keyboard walks the tabs in the
+    /// drawn sections' order and skips a folded section's workspaces;
+    /// with Group by: None the walk follows the drawn order, as
+    /// before.
+    #[::gpui::test]
+    fn the_keyboard_walks_the_sections_and_skips_folded_ones(cx: &mut TestAppContext) {
+        use gentle_core::workspace_groups::{GroupStatus, WorkspaceGroupBy};
+
+        use crate::features::workspace::workspace_group;
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        // B (workspace 1) needs you, A (workspace 0) works: grouped, the
+        // sections draw B's tabs first.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.switch_workspace(1, window, cx);
+                ws.activate(0, window, cx);
+                if let Some(pane) = ws.focused_pane() {
+                    ws.panes.get_mut(&pane).unwrap().needs_you = true;
+                }
+                ws.switch_workspace(0, window, cx);
+                ws.activate(0, window, cx);
+                if let Some(pane) = ws.focused_pane() {
+                    ws.panes.get_mut(&pane).unwrap().running = true;
+                }
+            })
+        });
+        draw(cx);
+        let listed = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| {
+            ws.read_with(cx, |ws, cx| {
+                ws.listed_tabs(cx)
+                    .iter()
+                    .map(|tab| tab.id)
+                    .collect::<Vec<_>>()
+            })
+        };
+        // Group by: None: the walk follows the drawn order, A then B.
+        assert_eq!(listed(&ws, cx), vec![11, 12, 21, 22]);
+        cx.update(|_, cx| {
+            cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status));
+        });
+        draw(cx);
+        // Needs you (B) is drawn before Working (A).
+        assert_eq!(listed(&ws, cx), vec![21, 22, 11, 12]);
+        // Folding Working skips A's workspaces.
+        cx.update(|_, cx| {
+            cx.set_global(workspace_group::Folded(vec![GroupStatus::Working]));
+        });
+        draw(cx);
+        assert_eq!(listed(&ws, cx), vec![21, 22]);
     }
 
     /// The shown workspace, folded, opens only while browsing; a folded one

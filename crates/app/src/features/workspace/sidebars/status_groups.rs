@@ -4,7 +4,7 @@
 //! section and the folded state is saved. Rows keep their own
 //! components: a workspace its row with its tabs, only placed in its
 //! section. Sections with no row stay hidden, and while the pointer is
-//! over the sidebar nothing moves ([`GroupedView`]).
+//! over the sidebar nothing moves ([`FrozenView`]).
 
 use super::machines::Detached;
 use super::*;
@@ -25,8 +25,7 @@ impl Workspace {
     ) -> (Vec<Div>, usize) {
         let searching = self.searching(cx);
         let query = self.tab_search.read(cx).value().trim().to_lowercase();
-        let order = self.fresh_workspace_order(cx);
-        let spaces = self.sidebar_spaces_in(&order, cx);
+        let spaces = self.sidebar_spaces_in(&self.fresh_workspace_order(cx), cx);
         let sections = self.drawn_group_sections(cx);
         let folded = workspace_group::folded(cx);
         let mut matches = 0;
@@ -44,15 +43,16 @@ impl Workspace {
             }
             let mut items: Vec<AnyElement> = Vec::new();
             for &item in &section.items {
-                let GroupedItem::Space(at) = item else {
+                // A row carries its workspace's index in the saved list,
+                // so a frozen section keeps its workspaces while the
+                // fresh order changes behind the pointer.
+                let GroupedItem::Space(index) = item else {
                     // The other machines' sessions list in the Machines
                     // section, not here (yet).
                     continue;
                 };
-                let Some(mut space) = spaces.get(at).cloned() else {
-                    continue;
-                };
-                let Some(&index) = order.get(at) else {
+                let Some(mut space) = spaces.iter().find(|space| space.index == index).cloned()
+                else {
                     continue;
                 };
                 let named = space.name.to_lowercase().contains(&query);
@@ -196,6 +196,128 @@ mod tests {
         })
     }
 
+    /// While the pointer is over the sidebar the sections freeze, and a
+    /// frozen section keeps the workspaces it froze with: a background
+    /// reply changes only the fresh order, so the workspace a frozen
+    /// row shows never changes under the pointer. Leaving applies the
+    /// fresh sections again.
+    #[gpui_kit::test]
+    fn a_frozen_section_keeps_its_workspaces_through_an_activity_change(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-status-groups-frozen-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let root = scratch.0.clone();
+        // Last activity draws them needs (30), new (20), old (10): the
+        // saved order is not the drawn one.
+        let spaces = vec![
+            Space::new("needs".into(), root.clone()),
+            Space::new("old".into(), root.clone()),
+            Space::new("new".into(), root.clone()),
+        ];
+        type Captured = gpui::Entity<Workspace>;
+        let captured: Rc<RefCell<Option<Captured>>> = Rc::default();
+        let out = captured.clone();
+        with_workspace(cx, spaces, 0, move |_, _, cx| {
+            *out.borrow_mut() = Some(cx.entity());
+        });
+        let workspace = captured.borrow_mut().take().unwrap();
+        // A waiting pane in "needs"; the other two are idle.
+        cx.update(|cx| {
+            let window = cx.windows()[0];
+            window
+                .update(cx, |_, window, cx| {
+                    workspace.update(cx, |ws, cx| {
+                        ws.open_tab(PaneKind::Terminal, root.clone(), None, None, window, cx);
+                        let panes: Vec<_> =
+                            ws.spaces[0].tabs.iter().flat_map(Tab::leaves).collect();
+                        let pane = ws.panes.get_mut(&panes[0]).unwrap();
+                        pane.needs_you = true;
+                        ws.spaces[0].last_active = 30;
+                        ws.spaces[1].last_active = 10;
+                        ws.spaces[2].last_active = 20;
+                    });
+                })
+                .unwrap();
+        });
+        cx.update(|cx| cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status)));
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        // The pointer over the sidebar freezes what is drawn: Needs you
+        // holds "needs", Idle "new" then "old".
+        cx.update(|cx| {
+            let window = cx.windows()[0];
+            window
+                .update(cx, |_, _, cx| {
+                    workspace.update(cx, |ws, cx| ws.workspace_order_hover(true, cx))
+                })
+                .unwrap();
+        });
+        // A background reply in "old" changes only the fresh order: it
+        // becomes old, needs, new. Each frozen section still shows the
+        // workspaces it froze with.
+        cx.update(|cx| {
+            let window = cx.windows()[0];
+            window
+                .update(cx, |_, _, cx| {
+                    workspace.update(cx, |ws, _| ws.spaces[1].last_active = 40);
+                })
+                .unwrap();
+        });
+        assert_eq!(
+            drawn_names(&workspace, cx),
+            vec![
+                vec!["needs".to_string()],
+                vec!["new".to_string(), "old".to_string()],
+            ],
+            "the frozen sections keep the workspaces they froze with"
+        );
+        // Leaving applies the fresh sections again: "old" moved to the
+        // front of the idle stamp order.
+        cx.update(|cx| {
+            let window = cx.windows()[0];
+            window
+                .update(cx, |_, _, cx| {
+                    workspace.update(cx, |ws, cx| ws.workspace_order_hover(false, cx))
+                })
+                .unwrap();
+        });
+        assert_eq!(
+            drawn_names(&workspace, cx),
+            vec![
+                vec!["needs".to_string()],
+                vec!["old".to_string(), "new".to_string()],
+            ],
+            "leaving applies the fresh order"
+        );
+    }
+
+    /// The sections the sidebar draws, as the names of the workspaces
+    /// each row shows.
+    fn drawn_names(workspace: &gpui::Entity<Workspace>, cx: &TestAppContext) -> Vec<Vec<String>> {
+        cx.read(|cx| {
+            let ws = workspace.read(cx);
+            let entries = ws.sidebar_spaces(cx);
+            ws.drawn_group_sections(cx)
+                .iter()
+                .map(|section| {
+                    section
+                        .items
+                        .iter()
+                        .filter_map(|item| match item {
+                            GroupedItem::Space(index) => entries
+                                .iter()
+                                .find(|space| space.index == *index)
+                                .map(|space| space.name.to_string()),
+                            GroupedItem::Session { .. } => None,
+                        })
+                        .collect()
+                })
+                .collect()
+        })
+    }
+
     /// The sections group this computer's workspaces by what their
     /// agents do: one waiting for you or failed needs you, one working
     /// works, the rest is idle; the empty sections stay hidden, and
@@ -264,16 +386,17 @@ mod tests {
             ]
         );
         // Last activity orders the section's rows by the same stamp: the
-        // workspace last opened first.
+        // workspace last opened first. A row carries its workspace's
+        // saved index, whatever its drawn position.
         cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
         assert_eq!(
             drawn(&workspace, cx),
             vec![
-                (GroupStatus::NeedsYou, vec![GroupedItem::Space(1)]),
-                (GroupStatus::Working, vec![GroupedItem::Space(0)]),
+                (GroupStatus::NeedsYou, vec![GroupedItem::Space(0)]),
+                (GroupStatus::Working, vec![GroupedItem::Space(1)]),
                 (
                     GroupStatus::Idle,
-                    vec![GroupedItem::Space(2), GroupedItem::Space(3)]
+                    vec![GroupedItem::Space(3), GroupedItem::Space(2)]
                 ),
             ]
         );
@@ -305,11 +428,11 @@ mod tests {
         assert_eq!(
             drawn(&workspace, cx),
             vec![
-                (GroupStatus::NeedsYou, vec![GroupedItem::Space(1)]),
-                (GroupStatus::Working, vec![GroupedItem::Space(0)]),
+                (GroupStatus::NeedsYou, vec![GroupedItem::Space(0)]),
+                (GroupStatus::Working, vec![GroupedItem::Space(1)]),
                 (
                     GroupStatus::Idle,
-                    vec![GroupedItem::Space(2), GroupedItem::Space(3)]
+                    vec![GroupedItem::Space(3), GroupedItem::Space(2)]
                 ),
             ],
             "frozen under the pointer: the running workspace still works"
@@ -327,11 +450,11 @@ mod tests {
             vec![
                 (
                     GroupStatus::NeedsYou,
-                    vec![GroupedItem::Space(0), GroupedItem::Space(1)]
+                    vec![GroupedItem::Space(1), GroupedItem::Space(0)]
                 ),
                 (
                     GroupStatus::Idle,
-                    vec![GroupedItem::Space(2), GroupedItem::Space(3)]
+                    vec![GroupedItem::Space(3), GroupedItem::Space(2)]
                 ),
             ],
             "leaving applies the fresh sections again"
