@@ -185,6 +185,49 @@ impl Workspace {
         self.with_reordered_tabs(space, |tabs| move_by(tabs, id, direction), cx);
     }
 
+    /// Rename from the tab menu, on any agent tab: one of another workspace
+    /// shows that workspace first, and one not built yet is built, so the
+    /// field has a live session to rename.
+    fn rename_tab_from_menu(
+        &mut self,
+        space: usize,
+        id: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self
+            .spaces
+            .get(space)
+            .and_then(|s| s.tabs.iter().position(|tab| tab.id == id))
+        else {
+            return;
+        };
+        let built = self.spaces[space].tabs[index].is_built();
+        if space == self.current && built {
+            self.start_tab_rename(index, window, cx);
+            return;
+        }
+        if space == self.current {
+            self.activate(index, window, cx);
+        } else {
+            // Make it the target's active tab first, so it is the one built.
+            self.spaces[space].active = index;
+            self.switch_workspace(space, window, cx);
+        }
+        // After whatever focus opening it settles on, so the field keeps it.
+        cx.defer_in(window, move |this, window, cx| {
+            if this.current != space {
+                return;
+            }
+            if let Some(index) = this
+                .space()
+                .and_then(|s| s.tabs.iter().position(|tab| tab.id == id))
+            {
+                this.start_tab_rename(index, window, cx);
+            }
+        });
+    }
+
     /// One of the sidebar footer's two new-tab tiles: a `surface` button the
     /// height of a field with its icon and label, lifting to `fg` on hover;
     /// the tooltip names the tab and its shortcut.
@@ -267,12 +310,7 @@ impl Workspace {
                     .disabled(!can_rename)
                     .on_click(move |_, window, cx| {
                         let _ = rename.update(cx, |this, cx| {
-                            if let Some(i) = this
-                                .space()
-                                .and_then(|s| s.tabs.iter().position(|t| t.id == id))
-                            {
-                                this.start_tab_rename(i, window, cx);
-                            }
+                            this.rename_tab_from_menu(space, id, window, cx);
                         });
                     }),
             );
@@ -699,8 +737,8 @@ pub(super) struct TabMenu {
     /// The workspace the tab belongs to (not always the shown one).
     pub space: usize,
     pub id: usize,
-    /// Rename needs a live agent session: the tab is built, an agent, and in
-    /// the shown workspace.
+    /// An agent tab, in any workspace, built or not: renaming shows and
+    /// builds it first, since the name lives in its session.
     pub can_rename: bool,
     pub pinned: bool,
     pub can_up: bool,
