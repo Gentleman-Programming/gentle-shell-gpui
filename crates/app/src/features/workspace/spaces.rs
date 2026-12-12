@@ -88,6 +88,17 @@ impl Workspace {
         );
     }
 
+    /// The user removed `folder` from the recent folders: it isn't offered
+    /// again until it is opened or closed as a workspace.
+    pub(super) fn forget_folder(&mut self, folder: &Path, cx: &mut Context<Self>) {
+        gentle_core::workspaces::forget_folder(
+            &mut self.recent_folders,
+            &workspaces::root_key(folder.to_path_buf()),
+        );
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
     /// The recent folders that still exist, most recent first. One gone from
     /// disk stays remembered (an unplugged drive may come back).
     pub(super) fn recent_folders(&self) -> Vec<PathBuf> {
@@ -811,6 +822,29 @@ mod tests {
             std::fs::remove_dir(&b).unwrap();
             assert_eq!(ws.recent_folders(), [a.clone(), c.clone()]);
             assert_eq!(ws.snapshot(cx).recent_folders, remembered);
+        });
+    }
+
+    /// Issue #1075: a recent folder the user removes is gone from the list
+    /// and from what is saved, until it is opened as a workspace again.
+    #[gpui::test]
+    fn a_removed_recent_folder_is_forgotten(cx: &mut TestAppContext) {
+        let (fa, fb) = (Folder::new("forget-a"), Folder::new("forget-b"));
+        let (a, b) = (fa.0.clone(), fb.0.clone());
+        let spaces = vec![
+            Space::new("A".into(), a.clone()),
+            Space::new("B".into(), b.clone()),
+        ];
+        with_workspace(cx, spaces, 0, move |ws, window, cx| {
+            ws.switch_workspace(1, window, cx);
+            ws.delete_workspace(0, window, cx);
+            assert_eq!(
+                ws.recent_folders_without_workspace(),
+                std::slice::from_ref(&a)
+            );
+            ws.forget_folder(&a, cx);
+            assert!(ws.recent_folders_without_workspace().is_empty());
+            assert!(!ws.snapshot(cx).recent_folders.contains(&a));
         });
     }
 

@@ -1,16 +1,29 @@
 //! Matching: the rows and group headers shown for the current query and
 //! category, from each source.
 
-use gpui_kit::App;
+use std::path::PathBuf;
+
 use gpui_kit::assets::IconName;
+use gpui_kit::{App, Context};
 
 use crate::shared::language;
 use crate::shared::ui;
 use gentle_core::fuzzy::{Needle, fuzzy_score, rank_files};
 
-use super::{Branch, Category, Line, PaletteAction, PaletteView, Row, TabRow, WorkspaceRow};
+use super::{
+    Branch, Category, Line, PaletteAction, PaletteEvent, PaletteView, Row, TabRow, WorkspaceRow,
+};
 
 impl PaletteView {
+    /// Drop `folder` from the recent folders listed here and tell the
+    /// workspace to forget it; the palette stays open.
+    pub(super) fn forget_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        self.recent.retain(|known| *known != folder);
+        self.refresh_rows(cx);
+        cx.emit(PaletteEvent::Run(PaletteAction::ForgetFolder(folder)));
+        cx.notify();
+    }
+
     /// Re-match the rows against the current query and category.
     pub(super) fn refresh_rows(&mut self, cx: &App) {
         let query = self.query.read(cx).value();
@@ -441,7 +454,9 @@ mod tests {
 
     use std::path::PathBuf;
 
-    use super::super::{Category, PaletteAction, PaletteInput, PaletteView, WorkspaceRow};
+    use super::super::{
+        Category, PaletteAction, PaletteEvent, PaletteInput, PaletteView, WorkspaceRow,
+    };
     use crate::features::workspaces::TabLayout;
 
     fn workspaces(cx: &mut TestAppContext) -> (Entity<PaletteView>, &mut VisualTestContext) {
@@ -532,6 +547,40 @@ mod tests {
             [&("beta".to_string(), PaletteAction::OpenFolder(beta))]
         );
         assert_eq!(rows.last().map(|(title, _)| title.as_str()), Some("beta"));
+    }
+
+    /// Issue #1075: removing a recent folder takes its row out at once and
+    /// keeps the switcher open on the others.
+    #[gpui::test]
+    fn a_recent_folder_can_be_removed_from_the_switcher(cx: &mut TestAppContext) {
+        let notes = PathBuf::from("/x/notes-app");
+        let beta = PathBuf::from("/y/beta");
+        let (view, cx) = open(
+            cx,
+            Category::Workspaces,
+            Vec::new(),
+            vec![notes.clone(), beta.clone()],
+        );
+        let ran = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = ran.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event: &PaletteEvent, _| {
+                if let PaletteEvent::Run(action) = event {
+                    seen.borrow_mut().push(action.clone());
+                }
+            })
+            .detach();
+        });
+        view.update(cx, |this, cx| this.forget_folder(notes.clone(), cx));
+        let recent: Vec<_> = titled(&view, cx)
+            .into_iter()
+            .filter(|(_, action)| matches!(action, PaletteAction::OpenFolder(_)))
+            .collect();
+        assert_eq!(
+            recent,
+            [("beta".to_string(), PaletteAction::OpenFolder(beta))]
+        );
+        assert_eq!(*ran.borrow(), [PaletteAction::ForgetFolder(notes)]);
     }
 
     /// All keeps to the open workspaces: recent folders are a Workspaces row.
