@@ -194,10 +194,13 @@ pub fn distro_crumbs(dir: &str, backend: &Backend) -> Option<Vec<Crumb>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Crumb, Entry, distro_crumbs, drives_from, is_drive_root, local_crumbs, typed_parent,
-        typed_path, typed_remote_path, visible,
+        Crumb, Entry, distro_crumbs, drives_from, local_crumbs, typed_parent, typed_path,
+        typed_remote_path, visible,
     };
     use crate::backend::Backend;
+    #[cfg(windows)]
+    use super::is_drive_root;
+    #[cfg(windows)]
     use std::path::Path;
 
     #[test]
