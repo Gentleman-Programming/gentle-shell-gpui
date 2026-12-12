@@ -34,11 +34,13 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement,
     IUIAutomationLegacyIAccessiblePattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
-    UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID, UIA_ComboBoxControlTypeId,
-    UIA_CustomControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
-    UIA_GroupControlTypeId, UIA_HyperlinkControlTypeId, UIA_LegacyIAccessiblePatternId,
-    UIA_MenuItemControlTypeId, UIA_PATTERN_ID, UIA_PaneControlTypeId, UIA_SplitButtonControlTypeId,
-    UIA_ValuePatternId, UIA_WindowControlTypeId,
+    UIA_ButtonControlTypeId as UIA_BUTTON, UIA_CONTROLTYPE_ID,
+    UIA_ComboBoxControlTypeId as UIA_COMBO_BOX, UIA_CustomControlTypeId as UIA_CUSTOM,
+    UIA_DocumentControlTypeId as UIA_DOCUMENT, UIA_EditControlTypeId as UIA_EDIT,
+    UIA_GroupControlTypeId as UIA_GROUP, UIA_HyperlinkControlTypeId as UIA_HYPERLINK,
+    UIA_LegacyIAccessiblePatternId, UIA_MenuItemControlTypeId as UIA_MENU_ITEM, UIA_PATTERN_ID,
+    UIA_PaneControlTypeId as UIA_PANE, UIA_SplitButtonControlTypeId as UIA_SPLIT_BUTTON,
+    UIA_ValuePatternId, UIA_WindowControlTypeId as UIA_WINDOW,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -218,7 +220,7 @@ fn refine_at(
                 let concrete = matches!(
                     read.role,
                     Role::Button | Role::MenuItem | Role::Link | Role::TextField
-                ) && control_type != UIA_DocumentControlTypeId
+                ) && control_type != UIA_DOCUMENT
                     && element.CurrentIsControlElement().ok()?.as_bool();
                 Some((read, concrete))
             },
@@ -258,18 +260,13 @@ pub fn focused_in(w: &Window) -> Option<Focus> {
 
 fn role(control_type: i32) -> Role {
     match UIA_CONTROLTYPE_ID(control_type) {
-        UIA_ButtonControlTypeId | UIA_SplitButtonControlTypeId => Role::Button,
-        UIA_MenuItemControlTypeId => Role::MenuItem,
-        UIA_HyperlinkControlTypeId => Role::Link,
-        UIA_EditControlTypeId | UIA_DocumentControlTypeId | UIA_ComboBoxControlTypeId => {
-            Role::TextField
-        }
+        UIA_BUTTON | UIA_SPLIT_BUTTON => Role::Button,
+        UIA_MENU_ITEM => Role::MenuItem,
+        UIA_HYPERLINK => Role::Link,
+        UIA_EDIT | UIA_DOCUMENT | UIA_COMBO_BOX => Role::TextField,
         // Hit, these leave the control under the point unknown (custom-drawn,
         // or a web view whose tree isn't built yet).
-        UIA_WindowControlTypeId
-        | UIA_PaneControlTypeId
-        | UIA_GroupControlTypeId
-        | UIA_CustomControlTypeId => Role::Container,
+        UIA_WINDOW | UIA_PANE | UIA_GROUP | UIA_CUSTOM => Role::Container,
         _ => Role::Other,
     }
 }
@@ -940,7 +937,8 @@ fn send(inputs: &[INPUT]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Role, role};
+    use windows::Win32::UI::Accessibility::*;
 
     #[test]
     fn ui_automation_control_types_map_to_risk_roles() {
