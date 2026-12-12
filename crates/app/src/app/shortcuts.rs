@@ -220,6 +220,16 @@ mod tests {
                 "Ctrl+Alt+Page Down"
             }
         );
+        // S4: Open Review, beside Focus Changes.
+        let review = rows.iter().find(|row| row.label == "Open Review").unwrap();
+        assert_eq!(
+            review.display(here),
+            if cfg!(target_os = "macos") {
+                "Cmd+Shift+R"
+            } else {
+                "Ctrl+Shift+R"
+            }
+        );
         assert!(rows.iter().any(|row| row.group == "File explorer"));
         assert!(rows.iter().any(|row| row.group == "Canvas"));
     }
