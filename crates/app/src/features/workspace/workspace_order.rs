@@ -10,12 +10,12 @@
 //! session that began working newest first; Manual and Recently opened:
 //! the server's order). While the pointer is over the sidebar the drawn
 //! order is frozen, so no row moves under a click
-//! ([`WorkspaceOrderView`]).
+//! ([`FrozenView`]).
 
 use gentle_core::remote_machines;
 use gentle_core::workspace_groups::WorkspaceGroupBy;
 use gentle_core::workspaces::{
-    TabOrder, WorkspaceOrder, WorkspaceOrderView, WorkspaceStamps, remote_session_display_order,
+    FrozenView, TabOrder, WorkspaceOrder, WorkspaceStamps, remote_session_display_order,
     workspace_display_order,
 };
 
@@ -107,7 +107,7 @@ impl Workspace {
             machines
                 .iter()
                 .map(|(fingerprint, fresh)| {
-                    let mut view = WorkspaceOrderView::default();
+                    let mut view = FrozenView::default();
                     view.pointer(true, fresh);
                     (fingerprint.clone(), view)
                 })

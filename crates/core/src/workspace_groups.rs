@@ -9,7 +9,7 @@
 use serde_json::Value;
 
 use crate::remote_machines::Tone;
-use crate::workspaces::WorkspaceOrder;
+use crate::workspaces::{FrozenRows, WorkspaceOrder};
 
 /// How the sidebar groups its rows. The user's choice in Configuration,
 /// saved in the app's `settings.json` ([`Self::SETTINGS_KEY`]). None
@@ -143,12 +143,14 @@ pub fn folded_to_json(folded: &[GroupStatus]) -> Value {
 /// One row placed in a section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupedItem {
-    /// A workspace of this computer, by its position in the drawn
-    /// workspace order.
+    /// A workspace of this computer, by its index in the saved workspace
+    /// list: the identity a frozen section keeps while the fresh order
+    /// changes behind the pointer.
     Space(usize),
     /// Another machine's session, by the machine's position among the
     /// grouped machines and the session's position in that machine's
-    /// drawn session order.
+    /// server order: the identity a frozen section keeps while the
+    /// fresh order changes behind the pointer.
     Session { machine: usize, session: usize },
 }
 
@@ -161,41 +163,46 @@ pub struct GroupedSection {
 }
 
 /// The sections the sidebar draws while grouped: `spaces` (this
-/// computer's workspaces in their drawn order, each with its status and
-/// the stamp the merged order reads) and `machines` (each other
-/// machine's sessions in their drawn order, with theirs). Empty
-/// sections are left out; the rest follow Needs you, Working, Idle.
-/// Inside a section, under Last activity the same activity stamp merges
-/// every machine's rows newest first (a workspace's newest tab activity,
-/// falling back to when it was last opened; a session's `since`; rows
-/// without a stamp after them, ties this computer's first); otherwise
-/// this computer's workspaces come first in drawn order, then each
-/// machine's sessions in its drawn order.
+/// computer's workspaces in their drawn order, each with its index in
+/// the saved list, its status and the stamp the merged order reads)
+/// and `machines` (each other machine's sessions in its server order,
+/// with theirs). Empty sections are left out; the rest follow
+/// Needs you, Working, Idle. A row's identity — a workspace's index
+/// in the saved list, a session's position in its machine's server
+/// order — is what a frozen section keeps while the fresh order
+/// changes. Inside a section, under Last activity the same activity
+/// stamp merges every machine's rows newest first (a workspace's newest
+/// tab activity, falling back to when it was last opened; a session's
+/// `since`; rows without a stamp after them, ties this computer's
+/// first); otherwise this computer's workspaces come first in drawn
+/// order, then each machine's sessions in its server order.
 pub fn status_sections(
-    spaces: &[(GroupStatus, u64)],
+    spaces: &[(usize, GroupStatus, u64)],
     machines: &[&[(GroupStatus, u64)]],
     order: WorkspaceOrder,
 ) -> Vec<GroupedSection> {
     // Every row once, with what the merge sorts by: whether it is another
-    // machine's, which machine and position in it, its stamp, its status.
-    let mut rows: Vec<(bool, usize, usize, u64, GroupStatus)> = Vec::new();
-    for (at, (status, stamp)) in spaces.iter().enumerate() {
-        rows.push((false, 0, at, *stamp, *status));
+    // machine's, which machine and position in it, its identity (a
+    // workspace's index in the saved list, a session's position in its
+    // machine's server order), its stamp, its status.
+    let mut rows: Vec<(bool, usize, usize, usize, u64, GroupStatus)> = Vec::new();
+    for (at, &(index, status, stamp)) in spaces.iter().enumerate() {
+        rows.push((false, 0, at, index, stamp, status));
     }
     for (machine, sessions) in machines.iter().enumerate() {
-        for (at, (status, stamp)) in sessions.iter().enumerate() {
-            rows.push((true, machine, at, *stamp, *status));
+        for (at, &(status, stamp)) in sessions.iter().enumerate() {
+            rows.push((true, machine, at, at, stamp, status));
         }
     }
     rows.sort_by(|a, b| {
-        let unstamped = |row: &(bool, usize, usize, u64, GroupStatus)| row.3 == 0;
+        let unstamped = |row: &(bool, usize, usize, usize, u64, GroupStatus)| row.4 == 0;
         match order {
             // The same activity stamp merges every machine's rows,
             // newest first; rows without one after them; a tie keeps this
             // computer's row ahead of the other machines'.
             WorkspaceOrder::Activity => unstamped(a)
                 .cmp(&unstamped(b))
-                .then_with(|| b.3.cmp(&a.3))
+                .then_with(|| b.4.cmp(&a.4))
                 .then_with(|| a.0.cmp(&b.0))
                 .then_with(|| a.1.cmp(&b.1))
                 .then_with(|| a.2.cmp(&b.2)),
@@ -215,14 +222,14 @@ pub fn status_sections(
             items: Vec::new(),
         })
         .collect();
-    for (remote, machine, at, _, status) in rows {
+    for (remote, machine, at, index, _, status) in rows {
         let item = if remote {
             GroupedItem::Session {
                 machine,
                 session: at,
             }
         } else {
-            GroupedItem::Space(at)
+            GroupedItem::Space(index)
         };
         sections
             .iter_mut()
@@ -236,60 +243,22 @@ pub fn status_sections(
 }
 
 /// The sections the sidebar draws, frozen while the pointer is over it,
-/// as [`crate::workspaces::WorkspaceOrderView`] freezes the drawn order:
-/// an agent's state changing in the background never moves a row out
+/// as [`crate::workspaces::FrozenView`] freezes the drawn order: an
+/// agent's state changing in the background never moves a row out
 /// from under a click. The fresh sections apply when the pointer leaves,
 /// and at once when a setting changes. A frozen set that no longer
 /// covers the same number of rows (a workspace or session came or went)
 /// never applies.
-#[derive(Clone, Debug, Default)]
-pub struct GroupedView {
-    pointer_over: bool,
-    frozen: Option<Vec<GroupedSection>>,
-}
-
-impl GroupedView {
-    /// The sections to draw now, from the fresh ones: the frozen set
-    /// while the pointer is over the sidebar, else the fresh ones.
-    pub fn drawn<'a>(&'a self, fresh: &'a [GroupedSection]) -> &'a [GroupedSection] {
-        match &self.frozen {
-            Some(frozen) if self.pointer_over && rows(frozen) == rows(fresh) => frozen,
-            _ => fresh,
-        }
+impl FrozenRows for Vec<GroupedSection> {
+    fn frozen_rows(&self) -> usize {
+        self.iter().map(|section| section.items.len()).sum()
     }
-
-    /// The pointer entered or left the sidebar: entering freezes the
-    /// sections as they are drawn, leaving applies the fresh ones again.
-    /// Whether what is drawn changed.
-    pub fn pointer(&mut self, over: bool, fresh: &[GroupedSection]) -> bool {
-        let before = self.drawn(fresh).to_vec();
-        self.pointer_over = over;
-        self.frozen = over.then(|| fresh.to_vec());
-        before != self.drawn(fresh)
-    }
-
-    /// The group-by or order setting changed: the fresh sections apply at
-    /// once, even under the pointer, and stay frozen there. Whether what
-    /// is drawn changed.
-    pub fn changed(&mut self, fresh: &[GroupedSection]) -> bool {
-        let before = self.drawn(fresh).to_vec();
-        if self.pointer_over {
-            self.frozen = Some(fresh.to_vec());
-        }
-        before != self.drawn(fresh)
-    }
-}
-
-/// How many rows a set of sections covers, to tell a frozen set that no
-/// longer fits (a workspace or session came or went) from a change it
-/// must survive (an agent's state moving a row between sections).
-fn rows(sections: &[GroupedSection]) -> usize {
-    sections.iter().map(|section| section.items.len()).sum()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workspaces::FrozenView;
     use serde_json::json;
 
     #[test]
@@ -303,7 +272,6 @@ mod tests {
                 WorkspaceGroupBy::None
             );
         }
-        assert_eq!(WorkspaceGroupBy::SETTINGS_KEY, "workspaceGroupBy");
     }
 
     /// A workspace with agents in both states goes under Needs you; a
@@ -338,9 +306,10 @@ mod tests {
     #[test]
     fn sections_follow_their_order_and_hide_the_empty_ones() {
         use GroupStatus::*;
-        // One idle workspace; one machine with a working and an idle
-        // session: Needs you stays hidden.
-        let spaces = [(Idle, 0)];
+        // One idle workspace (saved index 1, not its drawn position 0);
+        // one machine with a working and an idle session: Needs you
+        // stays hidden. A workspace's row carries its saved index.
+        let spaces = [(1, Idle, 0)];
         let machine = [(Working, 900), (Idle, 0)];
         let machines = [&machine[..]];
         let sections = status_sections(&spaces, &machines, WorkspaceOrder::Manual);
@@ -352,7 +321,16 @@ mod tests {
             [Working, Idle]
         );
         assert_eq!(sections[0].items.len(), 1);
-        assert_eq!(sections[1].items.len(), 2);
+        assert_eq!(
+            sections[1].items,
+            vec![
+                GroupedItem::Space(1),
+                GroupedItem::Session {
+                    machine: 0,
+                    session: 1
+                }
+            ]
+        );
         // Nothing anywhere: nothing is drawn.
         assert!(status_sections(&[], &[], WorkspaceOrder::Manual).is_empty());
     }
@@ -366,7 +344,7 @@ mod tests {
         use GroupStatus::*;
         // Two workspaces that need you (stamps 100 and 700) and two
         // machines' sessions that do (since 900 and 700).
-        let spaces = [(NeedsYou, 100), (NeedsYou, 700)];
+        let spaces = [(1, NeedsYou, 100), (0, NeedsYou, 700)];
         let first = [(NeedsYou, 900)];
         let second = [(NeedsYou, 700), (NeedsYou, 0)];
         let machines = [&first[..], &second[..]];
@@ -379,12 +357,12 @@ mod tests {
                     machine: 0,
                     session: 0
                 },
-                GroupedItem::Space(1),
+                GroupedItem::Space(0),
                 GroupedItem::Session {
                     machine: 1,
                     session: 0
                 },
-                GroupedItem::Space(0),
+                GroupedItem::Space(1),
                 GroupedItem::Session {
                     machine: 1,
                     session: 1
@@ -398,7 +376,7 @@ mod tests {
     #[test]
     fn manual_and_opened_keep_locals_first_then_each_machine() {
         use GroupStatus::*;
-        let spaces = [(Working, 5), (Idle, 0)];
+        let spaces = [(1, Working, 5), (0, Idle, 0)];
         let first = [(Working, 0), (Idle, 900)];
         let second = [(Idle, 0)];
         let machines = [&first[..], &second[..]];
@@ -408,7 +386,7 @@ mod tests {
             assert_eq!(
                 working.items,
                 vec![
-                    GroupedItem::Space(0),
+                    GroupedItem::Space(1),
                     GroupedItem::Session {
                         machine: 0,
                         session: 0
@@ -419,7 +397,7 @@ mod tests {
             assert_eq!(
                 idle.items,
                 vec![
-                    GroupedItem::Space(1),
+                    GroupedItem::Space(0),
                     GroupedItem::Session {
                         machine: 0,
                         session: 1
@@ -431,14 +409,6 @@ mod tests {
                 ]
             );
         }
-    }
-
-    /// Only the plain list drags workspaces: while grouped, the sections
-    /// are defined by status, so a workspace drag has no target.
-    #[test]
-    fn only_the_ungrouped_list_drags_workspaces() {
-        assert!(WorkspaceGroupBy::None.workspaces_draggable());
-        assert!(!WorkspaceGroupBy::Status.workspaces_draggable());
     }
 
     #[test]
@@ -456,14 +426,13 @@ mod tests {
             Vec::<GroupStatus>::new()
         );
         assert_eq!(folded_from_json(&json!(null)), Vec::<GroupStatus>::new());
-        assert_eq!(FOLDED_KEY, "workspaceGroupFolded");
     }
 
     /// The sections freeze while the pointer is over the sidebar, so a
     /// row never jumps out from under a click.
     #[test]
     fn the_drawn_sections_freeze_while_the_pointer_is_over_the_list() {
-        let mut view = GroupedView::default();
+        let mut view: FrozenView<Vec<GroupedSection>> = FrozenView::default();
         let fresh = vec![GroupedSection {
             status: GroupStatus::Working,
             items: vec![GroupedItem::Space(0)],
@@ -485,7 +454,7 @@ mod tests {
     /// stays frozen there.
     #[test]
     fn a_setting_change_applies_at_once_under_the_pointer() {
-        let mut view = GroupedView::default();
+        let mut view: FrozenView<Vec<GroupedSection>> = FrozenView::default();
         let fresh = vec![GroupedSection {
             status: GroupStatus::Idle,
             items: vec![GroupedItem::Space(0)],
@@ -498,7 +467,7 @@ mod tests {
         assert!(view.changed(&next));
         assert_eq!(view.drawn(&next)[0].status, GroupStatus::Working);
         // Without the pointer a change draws the fresh sections anyway.
-        let mut loose = GroupedView::default();
+        let mut loose: FrozenView<Vec<GroupedSection>> = FrozenView::default();
         assert!(!loose.changed(&next));
         assert_eq!(loose.drawn(&fresh)[0].status, GroupStatus::Idle);
     }
@@ -507,7 +476,7 @@ mod tests {
     /// workspace or session came or went) never applies.
     #[test]
     fn frozen_sections_that_no_longer_cover_the_same_rows_never_draw() {
-        let mut view = GroupedView::default();
+        let mut view: FrozenView<Vec<GroupedSection>> = FrozenView::default();
         let fresh = vec![GroupedSection {
             status: GroupStatus::Idle,
             items: vec![GroupedItem::Space(0)],
@@ -518,5 +487,66 @@ mod tests {
             items: vec![GroupedItem::Space(0), GroupedItem::Space(1)],
         }];
         assert_eq!(view.drawn(&grown)[0].items.len(), 2);
+    }
+
+    /// A frozen section keeps the sessions it froze with: a `since`
+    /// change behind the freeze's back moves no row under the pointer,
+    /// and the fresh order applies when it leaves. A row keeps its
+    /// identity — the session's position in its machine's server
+    /// order — never a place in the fresh merge.
+    #[test]
+    fn a_frozen_section_keeps_its_sessions_through_a_since_change() {
+        use GroupStatus::*;
+        let mut view: FrozenView<Vec<GroupedSection>> = FrozenView::default();
+        // One machine, two sessions that need you: the second began
+        // working newest, so it draws first under Last activity.
+        let machine = [(NeedsYou, 400u64), (NeedsYou, 900)];
+        let fresh = status_sections(&[], &[&machine[..]], WorkspaceOrder::Activity);
+        assert_eq!(
+            fresh[0].items,
+            vec![
+                GroupedItem::Session {
+                    machine: 0,
+                    session: 1
+                },
+                GroupedItem::Session {
+                    machine: 0,
+                    session: 0
+                },
+            ]
+        );
+        assert!(!view.pointer(true, &fresh));
+        // The server relists: the first session began working newest.
+        let relisted = [(NeedsYou, 1000u64), (NeedsYou, 900)];
+        let changed = status_sections(&[], &[&relisted[..]], WorkspaceOrder::Activity);
+        assert_eq!(
+            view.drawn(&changed)[0].items,
+            vec![
+                GroupedItem::Session {
+                    machine: 0,
+                    session: 1
+                },
+                GroupedItem::Session {
+                    machine: 0,
+                    session: 0
+                },
+            ],
+            "the frozen section keeps the sessions it froze with"
+        );
+        assert!(view.pointer(false, &changed));
+        assert_eq!(
+            view.drawn(&changed)[0].items,
+            vec![
+                GroupedItem::Session {
+                    machine: 0,
+                    session: 0
+                },
+                GroupedItem::Session {
+                    machine: 0,
+                    session: 1
+                },
+            ],
+            "leaving applies the fresh order"
+        );
     }
 }

@@ -714,13 +714,14 @@ pub struct Workspace {
     last_stamp: u64,
     /// The order the workspaces are drawn in, frozen while the pointer is
     /// over the sidebar ([`workspace_order`]).
-    workspace_order_view: gentle_core::workspaces::WorkspaceOrderView,
+    workspace_order_view: gentle_core::workspaces::FrozenView<Vec<usize>>,
     /// The order each other machine's sessions are drawn in, frozen the
     /// same way, by machine fingerprint ([`workspace_order`]).
-    machine_order_views: HashMap<String, gentle_core::workspaces::WorkspaceOrderView>,
+    machine_order_views: HashMap<String, gentle_core::workspaces::FrozenView<Vec<usize>>>,
     /// The grouped sections the sidebar draws while Group by is Status,
     /// frozen the same way ([`workspace_group`]).
-    grouped_view: gentle_core::workspace_groups::GroupedView,
+    grouped_view:
+        gentle_core::workspaces::FrozenView<Vec<gentle_core::workspace_groups::GroupedSection>>,
 }
 
 impl EventEmitter<WorkspaceEvent> for Workspace {}

@@ -3,16 +3,17 @@
 //! sections across every machine — Needs you, Working, Idle — mixing
 //! this computer's workspaces and the other machines' sessions, each
 //! remote row tagged with where it runs. Inside a section the rows follow
-//! the workspace order: under Last activity the same activity stamp
-//! merges them newest first, otherwise this computer's workspaces come
-//! first, then each machine's sessions in its order. A section header
-//! folds its section; the folded sections are saved in the app's
-//! `settings.json` too (`workspaceGroupFolded`). While the pointer is
-//! over the sidebar the sections freeze ([`GroupedView`]), as the drawn
+//! the workspace order ([`gentle_core::workspaces::WorkspaceOrder`],
+//! #848): under Last activity the same activity stamp merges every
+//! machine's rows newest first, otherwise this computer's workspaces
+//! come first, then each machine's sessions in its server order. A
+//! section header folds its section; the folded sections are saved in the
+//! app's `settings.json` too (`workspaceGroupFolded`). While the pointer
+//! is over the sidebar the sections freeze ([`FrozenView`]), as the drawn
 //! order does.
 
 use gentle_core::remote_machines;
-use gentle_core::workspace_groups::{self, GroupStatus, WorkspaceGroupBy};
+use gentle_core::workspace_groups::{self, GroupStatus, GroupedItem, WorkspaceGroupBy};
 
 use super::*;
 use crate::features::remote;
@@ -102,18 +103,24 @@ pub(super) struct GroupedMachine {
 
 impl Workspace {
     /// The sections the sidebar draws while grouped, fresh (before the
-    /// sidebar's freeze): every workspace in its drawn order and the other
-    /// machines' sessions in theirs, with the status the sidebar reads,
-    /// merged by the workspace order.
+    /// sidebar's freeze): this computer's workspaces in their drawn
+    /// order, each carrying its index in the saved list (the identity a
+    /// frozen section keeps), and the other machines' sessions in
+    /// their server order (a session's position in it is its identity),
+    /// with the status the sidebar reads, merged by the workspace
+    /// order. The failing sessions are looked up once for the whole
+    /// set, not once per workspace.
     pub(super) fn fresh_group_sections(&self, cx: &App) -> Vec<workspace_groups::GroupedSection> {
+        let failed = self.failed_here(cx);
         let stamps = self.workspace_stamps();
-        let spaces: Vec<(GroupStatus, u64)> = self
+        let spaces: Vec<(usize, GroupStatus, u64)> = self
             .fresh_workspace_order(cx)
             .into_iter()
             .map(|index| {
                 let space = &self.spaces[index];
                 (
-                    self.space_group_status(space, cx),
+                    index,
+                    self.space_group_status(space, &failed, cx),
                     stamps[index].activity_key(),
                 )
             })
@@ -144,6 +151,29 @@ impl Workspace {
             super::workspace_order::choice(cx),
         )
     }
+
+    /// The order the keyboard walks workspaces in: the drawn workspace
+    /// order — or, while grouped, the drawn sections' own, skipping the
+    /// folded ones (a folded section's rows are not on screen to walk);
+    /// a search opens every section, so none is skipped then. With
+    /// Group by: None this is exactly the drawn order, as before.
+    pub(super) fn keyboard_workspace_order(&self, cx: &App) -> Vec<usize> {
+        if choice(cx) != WorkspaceGroupBy::Status {
+            return self.drawn_workspace_order(cx);
+        }
+        let folded = folded(cx);
+        let searching = self.searching(cx);
+        self.drawn_group_sections(cx)
+            .iter()
+            .filter(|section| searching || !folded.contains(&section.status))
+            .flat_map(|section| section.items.iter().copied())
+            .filter_map(|item| match item {
+                GroupedItem::Space(index) => Some(index),
+                GroupedItem::Session { .. } => None,
+            })
+            .collect()
+    }
+
     /// The sections to draw: the fresh ones, frozen while the pointer is
     /// over the sidebar, so a row never jumps out from under a click
     /// when an agent's state changes elsewhere.
@@ -155,20 +185,25 @@ impl Workspace {
 
     /// What section `space` belongs to: an agent waiting for an answer
     /// or approval, or failed, needs you; one working works; the rest is
-    /// idle.
-    pub(super) fn space_group_status(&self, space: &Space, cx: &App) -> GroupStatus {
+    /// idle. `failed` is this machine's failing sessions, looked up once
+    /// per section set.
+    pub(super) fn space_group_status(
+        &self,
+        space: &Space,
+        failed: &[String],
+        cx: &App,
+    ) -> GroupStatus {
         let activity = self.space_activity(space);
         GroupStatus::of_workspace(
             activity.working as u64,
             activity.needs_you as u64,
-            self.space_failed(space, cx),
+            self.space_failed(space, failed, cx),
         )
     }
 
     /// Whether the server lists one of `space`'s agents as stopped,
     /// failing.
-    fn space_failed(&self, space: &Space, cx: &App) -> bool {
-        let failed = self.failed_here(cx);
+    fn space_failed(&self, space: &Space, failed: &[String], cx: &App) -> bool {
         if failed.is_empty() {
             return false;
         }
@@ -183,8 +218,9 @@ impl Workspace {
 
     /// The other machines the sections mix in, each with its sessions in
     /// its server's order (the merged order sorts them by their stamps)
-    /// and their statuses. The sessions' positions are what the drawn
-    /// sections keep, stable whatever the order setting is.
+    /// and their statuses. A session's position in that order is the
+    /// identity a frozen section keeps while the fresh order changes
+    /// behind the pointer, whatever the order setting is.
     pub(super) fn grouped_machines(&self, cx: &App) -> Vec<GroupedMachine> {
         let Some(state) = remote::get(cx) else {
             return Vec::new();

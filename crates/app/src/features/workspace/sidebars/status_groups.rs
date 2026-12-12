@@ -6,7 +6,7 @@
 //! is saved. Rows keep their own components: a workspace its row with
 //! its tabs, a session the Machines section's row, only placed in its
 //! section and tagged. Sections with no row stay hidden, and while the
-//! pointer is over the sidebar nothing moves ([`GroupedView`]).
+//! pointer is over the sidebar nothing moves ([`FrozenView`]).
 
 use super::machines::{Detached, RemoteTag};
 use super::*;
@@ -27,8 +27,7 @@ impl Workspace {
     ) -> (Vec<Div>, usize) {
         let searching = self.searching(cx);
         let query = self.tab_search.read(cx).value().trim().to_lowercase();
-        let order = self.fresh_workspace_order(cx);
-        let spaces = self.sidebar_spaces_in(&order, cx);
+        let spaces = self.sidebar_spaces_in(&self.fresh_workspace_order(cx), cx);
         let sections = self.drawn_group_sections(cx);
         let machines = self.grouped_machines(cx);
         let folded = workspace_group::folded(cx);
@@ -48,11 +47,13 @@ impl Workspace {
             let mut items: Vec<AnyElement> = Vec::new();
             for &item in &section.items {
                 match item {
-                    GroupedItem::Space(at) => {
-                        let Some(mut space) = spaces.get(at).cloned() else {
-                            continue;
-                        };
-                        let Some(&index) = order.get(at) else {
+                    // A row carries its workspace's index in the saved
+                    // list, so a frozen section keeps its workspaces
+                    // while the fresh order changes behind the pointer.
+                    GroupedItem::Space(index) => {
+                        let Some(mut space) =
+                            spaces.iter().find(|space| space.index == index).cloned()
+                        else {
                             continue;
                         };
                         let named = space.name.to_lowercase().contains(&query);
@@ -87,6 +88,9 @@ impl Workspace {
                             );
                         }
                     }
+                    // A row carries its session's position in its
+                    // machine's server order, the same identity a frozen
+                    // section keeps while the fresh order changes.
                     GroupedItem::Session { machine, session } => {
                         let Some(machine) = machines.get(machine) else {
                             continue;
@@ -193,6 +197,345 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::super::super::Space;
+    use super::super::super::Tab;
+    use super::super::super::Workspace;
+    use super::super::super::tab_panel::tests::with_workspace;
+    use super::{GroupStatus, GroupedItem};
+    use crate::features::workspace::{workspace_group, workspace_order};
+    use crate::shared::pane::PaneKind;
+    use gentle_core::workspace_groups::WorkspaceGroupBy;
+    use gentle_core::workspaces::WorkspaceOrder;
+    use gpui_kit::TestAppContext;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// A folder for the workspace, removed after.
+    struct Scratch(std::path::PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The sections the sidebar draws, as (status, rows) pairs.
+    fn drawn(
+        workspace: &gpui::Entity<Workspace>,
+        cx: &TestAppContext,
+    ) -> Vec<(GroupStatus, Vec<GroupedItem>)> {
+        cx.read(|cx| {
+            workspace
+                .read(cx)
+                .drawn_group_sections(cx)
+                .into_iter()
+                .map(|section| (section.status, section.items))
+                .collect()
+        })
+    }
+
+    /// While the pointer is over the sidebar the sections freeze, and a
+    /// frozen section keeps the workspaces it froze with: a background
+    /// reply changes only the fresh order, so the workspace a frozen
+    /// row shows never changes under the pointer. Leaving applies the
+    /// fresh sections again.
+    #[gpui_kit::test]
+    fn a_frozen_section_keeps_its_workspaces_through_an_activity_change(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-status-groups-frozen-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let root = scratch.0.clone();
+        // Last activity draws them needs (30), new (20), old (10): the
+        // saved order is not the drawn one.
+        let spaces = vec![
+            Space::new("needs".into(), root.clone()),
+            Space::new("old".into(), root.clone()),
+            Space::new("new".into(), root.clone()),
+        ];
+        type Captured = gpui::Entity<Workspace>;
+        let captured: Rc<RefCell<Option<Captured>>> = Rc::default();
+        let out = captured.clone();
+        with_workspace(cx, spaces, 0, move |_, _, cx| {
+            *out.borrow_mut() = Some(cx.entity());
+        });
+        let workspace = captured.borrow_mut().take().unwrap();
+        // A waiting pane in "needs"; the other two are idle.
+        cx.update(|cx| {
+            let window = cx.windows()[0];
+            window
+                .update(cx, |_, window, cx| {
+                    workspace.update(cx, |ws, cx| {
+                        ws.open_tab(PaneKind::Terminal, root.clone(), None, None, window, cx);
+                        let panes: Vec<_> =
+                            ws.spaces[0].tabs.iter().flat_map(Tab::leaves).collect();
+                        let pane = ws.panes.get_mut(&panes[0]).unwrap();
+                        pane.needs_you = true;
+                        ws.spaces[0].last_active = 30;
+                        ws.spaces[1].last_active = 10;
+                        ws.spaces[2].last_active = 20;
+                    });
+                })
+                .unwrap();
+        });
+        cx.update(|cx| cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status)));
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        // The pointer over the sidebar freezes what is drawn: Needs you
+        // holds "needs", Idle "new" then "old".
+        cx.update(|cx| {
+            let window = cx.windows()[0];
+            window
+                .update(cx, |_, _, cx| {
+                    workspace.update(cx, |ws, cx| ws.workspace_order_hover(true, cx))
+                })
+                .unwrap();
+        });
+        // A background reply in "old" changes only the fresh order: it
+        // becomes old, needs, new. Each frozen section still shows the
+        // workspaces it froze with.
+        cx.update(|cx| {
+            let window = cx.windows()[0];
+            window
+                .update(cx, |_, _, cx| {
+                    workspace.update(cx, |ws, _| ws.spaces[1].last_active = 40);
+                })
+                .unwrap();
+        });
+        assert_eq!(
+            drawn_names(&workspace, cx),
+            vec![
+                vec!["needs".to_string()],
+                vec!["new".to_string(), "old".to_string()],
+            ],
+            "the frozen sections keep the workspaces they froze with"
+        );
+        // Leaving applies the fresh sections again: "old" moved to the
+        // front of the idle stamp order.
+        cx.update(|cx| {
+            let window = cx.windows()[0];
+            window
+                .update(cx, |_, _, cx| {
+                    workspace.update(cx, |ws, cx| ws.workspace_order_hover(false, cx))
+                })
+                .unwrap();
+        });
+        assert_eq!(
+            drawn_names(&workspace, cx),
+            vec![
+                vec!["needs".to_string()],
+                vec!["old".to_string(), "new".to_string()],
+            ],
+            "leaving applies the fresh order"
+        );
+    }
+
+    /// The sections the sidebar draws, as the names of the workspaces
+    /// each row shows.
+    fn drawn_names(workspace: &gpui::Entity<Workspace>, cx: &TestAppContext) -> Vec<Vec<String>> {
+        cx.read(|cx| {
+            let ws = workspace.read(cx);
+            let entries = ws.sidebar_spaces(cx);
+            ws.drawn_group_sections(cx)
+                .iter()
+                .map(|section| {
+                    section
+                        .items
+                        .iter()
+                        .filter_map(|item| match item {
+                            GroupedItem::Space(index) => entries
+                                .iter()
+                                .find(|space| space.index == *index)
+                                .map(|space| space.name.to_string()),
+                            GroupedItem::Session { .. } => None,
+                        })
+                        .collect()
+                })
+                .collect()
+        })
+    }
+
+    /// The sections group this computer's workspaces by what their
+    /// agents do: one waiting for you or failed needs you, one working
+    /// works, the rest is idle; the empty sections stay hidden, and
+    /// inside a section the rows follow the workspace order, frozen
+    /// while the pointer is over the sidebar.
+    #[gpui_kit::test]
+    fn the_sections_group_this_computers_workspaces(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-status-groups-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let root = scratch.0.clone();
+        let spaces = vec![
+            Space::new("needs".into(), root.clone()),
+            Space::new("working".into(), root.clone()),
+            Space::new("idle".into(), root.clone()),
+            Space::new("idle-newer".into(), root.clone()),
+        ];
+        type Captured = gpui::Entity<Workspace>;
+        let captured: Rc<RefCell<Option<Captured>>> = Rc::default();
+        let out = captured.clone();
+        with_workspace(cx, spaces, 0, move |_, _, cx| {
+            *out.borrow_mut() = Some(cx.entity());
+        });
+        let workspace = captured.borrow_mut().take().unwrap();
+        // A pane in each of the first two workspaces: one waiting for
+        // you, one working; the last two have none, so they are idle, the
+        // one opened last first under Last activity.
+        cx.update(|cx| {
+            let window = cx.windows()[0];
+            window
+                .update(cx, |_, window, cx| {
+                    workspace.update(cx, |ws, cx| {
+                        for at in 0..2 {
+                            ws.switch_workspace(at, window, cx);
+                            ws.open_tab(PaneKind::Terminal, root.clone(), None, None, window, cx);
+                            let panes: Vec<_> =
+                                ws.spaces[at].tabs.iter().flat_map(Tab::leaves).collect();
+                            let pane = ws.panes.get_mut(&panes[0]).unwrap();
+                            pane.running = at == 1;
+                            pane.needs_you = at == 0;
+                        }
+                        ws.spaces[0].last_active = 30;
+                        ws.spaces[1].last_active = 40;
+                        ws.spaces[2].last_active = 10;
+                        ws.spaces[3].last_active = 20;
+                    });
+                })
+                .unwrap();
+        });
+        cx.update(|cx| cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status)));
+        // Manual (the default order): Needs you holds the waiting
+        // workspace, Working the running one, Idle the other two in the
+        // drawn order.
+        assert_eq!(
+            drawn(&workspace, cx),
+            vec![
+                (GroupStatus::NeedsYou, vec![GroupedItem::Space(0)]),
+                (GroupStatus::Working, vec![GroupedItem::Space(1)]),
+                (
+                    GroupStatus::Idle,
+                    vec![GroupedItem::Space(2), GroupedItem::Space(3)]
+                ),
+            ]
+        );
+        // Last activity orders the section's rows by the same stamp: the
+        // workspace last opened first. A row carries its workspace's
+        // saved index, whatever its drawn position.
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        assert_eq!(
+            drawn(&workspace, cx),
+            vec![
+                (GroupStatus::NeedsYou, vec![GroupedItem::Space(0)]),
+                (GroupStatus::Working, vec![GroupedItem::Space(1)]),
+                (
+                    GroupStatus::Idle,
+                    vec![GroupedItem::Space(3), GroupedItem::Space(2)]
+                ),
+            ]
+        );
+        // While the pointer is over the sidebar the sections freeze: an
+        // agent's state changing behind the freeze's back doesn't move
+        // the rows until it leaves.
+        cx.update(|cx| {
+            let window = cx.windows()[0];
+            window
+                .update(cx, |_, _, cx| {
+                    workspace.update(cx, |ws, cx| ws.workspace_order_hover(true, cx))
+                })
+                .unwrap();
+        });
+        cx.update(|cx| {
+            let window = cx.windows()[0];
+            window
+                .update(cx, |_, _, cx| {
+                    workspace.update(cx, |ws, _| {
+                        let panes: Vec<_> =
+                            ws.spaces[1].tabs.iter().flat_map(Tab::leaves).collect();
+                        let pane = ws.panes.get_mut(&panes[0]).unwrap();
+                        pane.running = false;
+                        pane.needs_you = true;
+                    });
+                })
+                .unwrap();
+        });
+        assert_eq!(
+            drawn(&workspace, cx),
+            vec![
+                (GroupStatus::NeedsYou, vec![GroupedItem::Space(0)]),
+                (GroupStatus::Working, vec![GroupedItem::Space(1)]),
+                (
+                    GroupStatus::Idle,
+                    vec![GroupedItem::Space(3), GroupedItem::Space(2)]
+                ),
+            ],
+            "frozen under the pointer: the running workspace still works"
+        );
+        cx.update(|cx| {
+            let window = cx.windows()[0];
+            window
+                .update(cx, |_, _, cx| {
+                    workspace.update(cx, |ws, cx| ws.workspace_order_hover(false, cx))
+                })
+                .unwrap();
+        });
+        assert_eq!(
+            drawn(&workspace, cx),
+            vec![
+                (
+                    GroupStatus::NeedsYou,
+                    vec![GroupedItem::Space(1), GroupedItem::Space(0)]
+                ),
+                (
+                    GroupStatus::Idle,
+                    vec![GroupedItem::Space(3), GroupedItem::Space(2)]
+                ),
+            ],
+            "leaving applies the fresh sections again"
+        );
+        // A setting change applies at once, even under the pointer.
+        cx.update(|cx| {
+            let window = cx.windows()[0];
+            window
+                .update(cx, |_, _, cx| {
+                    workspace.update(cx, |ws, cx| ws.workspace_order_hover(true, cx))
+                })
+                .unwrap();
+        });
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Manual)));
+        cx.update(|cx| {
+            let window = cx.windows()[0];
+            window
+                .update(cx, |_, _, cx| {
+                    workspace.update(cx, |ws, cx| ws.workspace_order_changed(cx))
+                })
+                .unwrap();
+        });
+        assert_eq!(
+            drawn(&workspace, cx),
+            vec![
+                (
+                    GroupStatus::NeedsYou,
+                    vec![GroupedItem::Space(0), GroupedItem::Space(1)]
+                ),
+                (
+                    GroupStatus::Idle,
+                    vec![GroupedItem::Space(2), GroupedItem::Space(3)]
+                ),
+            ]
+        );
+    }
+}
+
+/// The other machines' sessions in the sections: these tests talk to a
+/// machine over a socket pair, which the test build only offers on Unix
+/// (as the Machines section's own tests).
+#[cfg(all(test, unix))]
+mod remote_tests {
+    use super::super::super::Space;
     use super::super::super::Workspace;
     use super::super::super::render::tests::drawn_workspace;
     use super::{GroupStatus, GroupedItem};
@@ -227,6 +570,43 @@ mod tests {
         });
         pi_rpc::remote::Connection::plain(pi_rpc::remote::Stream::Unix(ours), "here".into())
             .unwrap()
+    }
+
+    /// A connection pair over TCP the machine can read from: the app's
+    /// end, and the peer the test plays the machine's server on.
+    fn server_pair() -> (pi_rpc::remote::Connection, pi_rpc::remote::Connection) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let ours = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (theirs, _) = listener.accept().unwrap();
+        (
+            pi_rpc::remote::Connection::plain(pi_rpc::remote::Stream::Tcp(ours), "here".into())
+                .unwrap(),
+            pi_rpc::remote::Connection::plain(pi_rpc::remote::Stream::Tcp(theirs), "server".into())
+                .unwrap(),
+        )
+    }
+
+    /// Draw until `ready` holds: the machine answers over a real socket,
+    /// so its reader needs the loop to run.
+    fn redraw_until(
+        cx: &mut VisualTestContext,
+        mut ready: impl FnMut(&mut VisualTestContext) -> bool,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            if ready(cx) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the machine never answered"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     /// The sections the sidebar draws, as (status, rows) pairs.
@@ -402,6 +782,121 @@ mod tests {
                     session: 1
                 },
             ]
+        );
+    }
+
+    /// While the pointer is over the sidebar the sections freeze, and a
+    /// frozen section keeps the sessions it froze with: a `since` change
+    /// behind the freeze's back changes only the fresh order, so the
+    /// session a frozen row shows never changes under the pointer. A row
+    /// carries its session's position in its machine's server order,
+    /// never a place in the fresh merge. Leaving applies the fresh
+    /// order again.
+    #[gpui_kit::test]
+    fn a_frozen_section_keeps_its_sessions_through_a_since_change(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-status-groups-frozen-remote-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let space = Space::new("app".into(), scratch.0.clone());
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        let saved =
+            SavedMachine::over_tailnet(&TailnetAddress::parse("tailscale://127.0.0.1").unwrap());
+        let fingerprint = saved.fingerprint.clone();
+        let session = |id: &str, since: Option<u64>| SessionInfo {
+            activity: Some(Wire::Working),
+            since,
+            ..SessionInfo::named(id, id)
+        };
+        let hello = pi_rpc::remote::plain::hello();
+        cx.update(|_, cx| {
+            remote::load(Some(store), Some(dir), false, cx);
+            // The server lists the newer working session first.
+            remote::serve_machine(
+                saved,
+                open_connection(),
+                &hello,
+                vec![
+                    session("working-newer", Some(900)),
+                    session("working-older", Some(400)),
+                ],
+                cx,
+            );
+            cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status));
+            cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity));
+        });
+        // Last activity draws the newer session first; the rows keep
+        // their places in the server's order as their identity.
+        assert_eq!(
+            working(&workspace, &mut cx),
+            vec![
+                GroupedItem::Session {
+                    machine: 0,
+                    session: 0
+                },
+                GroupedItem::Session {
+                    machine: 0,
+                    session: 1
+                },
+            ]
+        );
+        // The pointer over the sidebar freezes what is drawn.
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(true, cx));
+        // The server relists over a live connection: the older session
+        // began working newest now, so the fresh order flips.
+        let (machine_end, server) = server_pair();
+        cx.update(|_, cx| remote::reconnect(&fingerprint, Some(machine_end), &hello, cx));
+        server
+            .send(&serde_json::json!({"type":"sessions","sessions":[
+                {"id":"working-newer","title":"working-newer","state":"working","since":900},
+                {"id":"working-older","title":"working-older","state":"working","since":1000}
+            ]}))
+            .unwrap();
+        redraw_until(&mut cx, |cx| {
+            workspace.read_with(cx, |_, cx| {
+                remote::get(cx).unwrap().machines().iter().any(|machine| {
+                    machine.saved.fingerprint == fingerprint
+                        && machine.sessions.iter().any(|listed| {
+                            listed.id == "working-older" && listed.since == Some(1000)
+                        })
+                })
+            })
+        });
+        // The frozen section still shows the sessions it froze with, in
+        // the order it froze them in.
+        assert_eq!(
+            working(&workspace, &mut cx),
+            vec![
+                GroupedItem::Session {
+                    machine: 0,
+                    session: 0
+                },
+                GroupedItem::Session {
+                    machine: 0,
+                    session: 1
+                },
+            ],
+            "the frozen section keeps the sessions it froze with"
+        );
+        // Leaving applies the fresh order: the older session first now.
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(false, cx));
+        assert_eq!(
+            working(&workspace, &mut cx),
+            vec![
+                GroupedItem::Session {
+                    machine: 0,
+                    session: 1
+                },
+                GroupedItem::Session {
+                    machine: 0,
+                    session: 0
+                },
+            ],
+            "leaving applies the fresh order"
         );
     }
 }

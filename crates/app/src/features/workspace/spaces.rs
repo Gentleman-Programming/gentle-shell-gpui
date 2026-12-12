@@ -177,15 +177,17 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Next / previous workspace in the drawn order, wrapping around; with
-    /// zero or one workspace nothing changes.
+    /// Next / previous workspace in the order the keyboard walks (the
+    /// drawn order, or the drawn sections' own skipping the folded ones
+    /// while grouped), wrapping around; with zero or one workspace
+    /// nothing changes.
     pub(super) fn step_workspace(
         &mut self,
         forward: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let drawn = self.drawn_workspace_order(cx);
+        let drawn = self.keyboard_workspace_order(cx);
         let Some(at) = drawn.iter().position(|&index| index == self.current) else {
             return;
         };
@@ -197,15 +199,17 @@ impl Workspace {
         }
     }
 
-    /// Workspace `n` (1-based) in the drawn order; 9 is the last one.
-    /// Nothing happens when there is no such workspace.
+    /// Workspace `n` (1-based) in the order the keyboard walks (the
+    /// drawn order, or the drawn sections' own skipping the folded ones
+    /// while grouped); 9 is the last one. Nothing happens when there is
+    /// no such workspace.
     pub(super) fn go_to_workspace(
         &mut self,
         n: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let drawn = self.drawn_workspace_order(cx);
+        let drawn = self.keyboard_workspace_order(cx);
         let index = if n == 9 {
             drawn.len().saturating_sub(1)
         } else {
@@ -1050,6 +1054,74 @@ mod tests {
             let names: Vec<&str> = ws.spaces.iter().map(|s| s.name.as_str()).collect();
             assert_eq!(names, ["B", "A"]);
         });
+    }
+
+    /// While the list is grouped, Next / Previous workspace and
+    /// workspace N follow the drawn sections and skip the folded ones;
+    /// with Group by: None the drawn order holds exactly as before,
+    /// folded list or not.
+    #[gpui::test]
+    fn grouped_stepping_follows_the_sections_and_skips_folded_ones(cx: &mut TestAppContext) {
+        use gentle_core::workspace_groups::{GroupStatus, WorkspaceGroupBy};
+
+        use crate::features::workspace::workspace_group;
+        // The saved order (idle, needs, working) is not the sections'
+        // order: Needs you, then Working — Idle folded away.
+        cx.update(|cx| {
+            cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status));
+            cx.set_global(workspace_group::Folded(vec![GroupStatus::Idle]));
+        });
+        with_workspace(
+            cx,
+            spaces(&["idle", "needs", "working"]),
+            2,
+            |ws, window, cx| {
+                // A waiting pane in "needs", a running one in "working".
+                for (at, needs_you, running) in [(1, true, false), (2, false, true)] {
+                    ws.switch_workspace(at, window, cx);
+                    ws.open_tab(
+                        PaneKind::Terminal,
+                        std::env::temp_dir(),
+                        None,
+                        None,
+                        window,
+                        cx,
+                    );
+                    let panes: Vec<_> = ws.spaces[at].tabs.iter().flat_map(Tab::leaves).collect();
+                    let pane = ws.panes.get_mut(&panes[0]).unwrap();
+                    pane.needs_you = needs_you;
+                    pane.running = running;
+                }
+                ws.switch_workspace(2, window, cx);
+                // Next and previous wrap through the sections, skipping the
+                // folded idle workspace.
+                ws.on_next_workspace(&NextWorkspace, window, cx);
+                assert_eq!(ws.current, 1, "the folded idle workspace is skipped");
+                ws.on_next_workspace(&NextWorkspace, window, cx);
+                assert_eq!(ws.current, 2, "wraps to the working one");
+                ws.on_prev_workspace(&PrevWorkspace, window, cx);
+                assert_eq!(ws.current, 1);
+                // Workspace N counts the sections' rows: the first is the
+                // needs-you one, 9 the last.
+                ws.go_to_workspace(1, window, cx);
+                assert_eq!(ws.current, 1);
+                ws.go_to_workspace(2, window, cx);
+                assert_eq!(ws.current, 2);
+                ws.go_to_workspace(9, window, cx);
+                assert_eq!(ws.current, 2, "the last row, the working one");
+                ws.go_to_workspace(3, window, cx);
+                assert_eq!(ws.current, 2, "there is no third row");
+                // Group by: None: the drawn order holds, as before, whatever
+                // the folded list says.
+                cx.set_global(workspace_group::Choice(WorkspaceGroupBy::None));
+                ws.on_next_workspace(&NextWorkspace, window, cx);
+                assert_eq!(ws.current, 0, "the idle workspace is back in the walk");
+                ws.go_to_workspace(1, window, cx);
+                assert_eq!(ws.current, 0);
+                ws.go_to_workspace(3, window, cx);
+                assert_eq!(ws.current, 2, "the third workspace is back too");
+            },
+        );
     }
 
     /// Dragging a workspace while the list is sorted first makes the shown
