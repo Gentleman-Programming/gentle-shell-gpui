@@ -1427,6 +1427,7 @@ pub(super) mod tests {
                         last_stamp: 0,
                         overlay: None,
                         floating_terminal: None,
+                        typer: None,
                         web_shown: Default::default(),
                         sidebar: None,
                         sidebar_cwd: None,

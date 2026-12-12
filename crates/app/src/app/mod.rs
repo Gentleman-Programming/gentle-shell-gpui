@@ -450,6 +450,7 @@ pub(crate) fn bind_keys_from(user: keymap::Keymap, cx: &mut App) -> Vec<String> 
     workspace::sidebars::bind_keys(cx);
     crate::features::canvas::bind_keys(cx);
     crate::features::terminal::bind_keys(cx);
+    crate::features::typer::bind_keys(cx);
     // Defaults with no context: a user entry in a context never beats these.
     let globals: Vec<String> = cx
         .key_bindings()
@@ -588,6 +589,7 @@ crate::app::shortcuts::define_shortcuts! {
     // (`gentle_core::command_key`). Other keys are the same with either.
     ("Workspaces & tabs", "New agent tab", command("cmd-t", "ctrl-t"), NewTab, None),
     ("Workspaces & tabs", "Toggle floating terminal", "ctrl-`", workspace::ToggleFloatingTerminal, None),
+    ("Workspaces & tabs", "Toggle typing practice", command("cmd-shift-y", "ctrl-shift-y"), workspace::ToggleTyper, None),
     ("Workspaces & tabs", "New terminal tab", command("cmd-shift-t", "ctrl-shift-t"), NewTerminalTab, None),
     ("Workspaces & tabs", "New canvas tab", command("cmd-shift-e", "ctrl-alt-shift-e"), NewCanvasTab, None),
     ("Workspaces & tabs", "Close pane", command("cmd-w", "ctrl-w"), ClosePane, None),
@@ -753,6 +755,28 @@ mod tests {
                     .into_iter().find(|row| row.action == action).expect("configurable floating terminal");
                 assert_eq!(row.keys.iter().map(|k| k.keys.as_str()).collect::<Vec<_>>(), [keys]);
             }
+        });
+    }
+
+    #[gpui::test]
+    fn typer_toggle_is_a_configurable_shortcut(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            assert!(bind_keys_from(keymap::parse("{}"), cx).is_empty());
+            let live = super::live_keymap(cx);
+            let row = keymap::rows(&live.actions, &live.defaults, &live.user)
+                .into_iter()
+                .find(|row| row.action == "gentle::ToggleTyper")
+                .expect("configurable typer");
+            let keys = if cfg!(target_os = "macos") {
+                "cmd-shift-y"
+            } else {
+                "ctrl-shift-y"
+            };
+            assert_eq!(
+                row.keys.iter().map(|k| k.keys.as_str()).collect::<Vec<_>>(),
+                [keys]
+            );
         });
     }
 

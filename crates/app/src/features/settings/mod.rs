@@ -280,16 +280,16 @@ impl SettingsView {
             _workspace_sub: cx.observe(&workspace, |this, workspace, cx| {
                 this.sync_workspace(workspace, cx);
             }),
-            // Settings stays mounted below the floating shell. Its window-wide
-            // picker/capture shortcuts must not consume input from that shell.
+            // Settings stays mounted below the floating shell and the typer. Its
+            // window-wide picker/capture shortcuts must not consume their input.
             _capture_keys: {
                 let owner = workspace.downgrade();
                 let settings = cx.weak_entity();
                 cx.intercept_keystrokes(move |event, window, cx| {
-                    if owner
-                        .upgrade()
-                        .is_none_or(|ws| ws.read(cx).floating_terminal_visible())
-                    {
+                    if owner.upgrade().is_none_or(|ws| {
+                        let ws = ws.read(cx);
+                        ws.floating_terminal_visible() || ws.typer_visible()
+                    }) {
                         return;
                     }
                     if settings

@@ -33,7 +33,7 @@ impl Workspace {
         }
     }
 
-    fn hide_floating_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn hide_floating_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(float) = &self.floating_terminal else {
             return;
         };
@@ -42,15 +42,20 @@ impl Workspace {
         };
         // A later dialog or launch may already own the keyboard.
         if float.view.focus_handle(cx).is_focused(window) {
-            if window.is_action_available_in(&OpenPalette, &origin) {
-                origin.focus(window, cx);
-            } else if self.overlay.is_some() {
-                self.focus.focus(window, cx);
-            } else {
-                self.focus_active(window, cx);
-            }
+            self.return_focus(&origin, window, cx);
         }
         self.dismiss_floating_terminal(cx);
+    }
+
+    /// A floating panel hides: the keyboard goes back to `origin`, or to what is on screen when it is gone.
+    pub(super) fn return_focus(&self, origin: &FocusHandle, window: &mut Window, cx: &mut App) {
+        if window.is_action_available_in(&OpenPalette, origin) {
+            origin.focus(window, cx);
+        } else if self.overlay.is_some() {
+            self.focus.focus(window, cx);
+        } else {
+            self.focus_active(window, cx);
+        }
     }
 
     pub(super) fn on_toggle_floating_terminal(
@@ -66,6 +71,8 @@ impl Workspace {
         if window.has_active_dialog(cx) || window.has_active_sheet(cx) {
             return;
         }
+        // One floating panel at a time.
+        self.hide_typer(window, cx);
         self.close_popups(window, cx);
         self.cancel_leader(window, cx);
         self.sync_pane_mode(true, window, cx);

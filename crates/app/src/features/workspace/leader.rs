@@ -159,6 +159,7 @@ impl Workspace {
             || self.pane_mode
             || self.overlay.is_some()
             || self.floating_terminal_visible()
+            || self.typer_visible()
             || window.has_pending_keystrokes()
         {
             return false;

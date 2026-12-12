@@ -55,6 +55,7 @@ mod browser_pane;
 mod closed;
 mod commands;
 mod floating_terminal;
+mod floating_typer;
 pub(crate) mod last_tab;
 mod layout;
 mod leader;
@@ -97,6 +98,7 @@ actions!(
         NewTab,
         NewTerminalTab,
         ToggleFloatingTerminal,
+        ToggleTyper,
         NewCanvasTab,
         CloseTab,
         NextTab,
@@ -577,6 +579,7 @@ pub struct Workspace {
     next_id: usize,
     overlay: Option<(Overlay, Subscription)>,
     floating_terminal: Option<floating_terminal::FloatingTerminal>,
+    typer: Option<floating_typer::FloatingTyper>,
     /// Agent panes last told their web views may show (see
     /// `sync_web_views`).
     web_shown: std::collections::HashSet<PaneId>,
@@ -852,6 +855,7 @@ impl Workspace {
             last_stamp: 0,
             overlay: None,
             floating_terminal: None,
+            typer: None,
             web_shown: Default::default(),
             sidebar: None,
             sidebar_cwd: None,

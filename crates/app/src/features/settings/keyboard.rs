@@ -709,4 +709,61 @@ mod capture_tests {
         });
         assert!(cx.debug_bounds("floating-terminal").is_none());
     }
+
+    #[gpui::test]
+    fn typer_keys_do_not_change_a_pending_shortcut(cx: &mut TestAppContext) {
+        use crate::features::workspace::{isolated_with_shell, settings_capture_window};
+        if isolated_with_shell(
+            "features::settings::keyboard::capture_tests::typer_keys_do_not_change_a_pending_shortcut",
+            true,
+        ) {
+            return;
+        }
+        let (settings, mut cx) = settings_capture_window(cx);
+        cx.update(|window, cx| {
+            settings.update(cx, |this, cx| {
+                this.show_hotkeys(cx);
+                let live = crate::app::live_keymap(cx);
+                let row = core_keymap::rows(&live.actions, &live.defaults, &live.user)
+                    .into_iter()
+                    .find(|row| row.action == "gentle::ToggleTyper")
+                    .unwrap();
+                this.start_capture(&row, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        let button = cx.debug_bounds("title-typer").unwrap().center();
+        let captured = |cx: &VisualTestContext| {
+            settings.read_with(cx, |s, _| s.keymap.capture.as_ref().map(|c| c.keys.clone()))
+        };
+        cx.simulate_keystrokes("f7");
+        assert_eq!(captured(&cx).flatten().as_deref(), Some("f7"));
+        cx.simulate_click(button, Modifiers::none());
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(cx.debug_bounds("floating-typer").is_some());
+        cx.simulate_keystrokes("a tab f8 enter");
+        assert_eq!(
+            captured(&cx).flatten().as_deref(),
+            Some("f7"),
+            "a typer key changed the pending shortcut"
+        );
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(cx.debug_bounds("floating-typer").is_none());
+        assert_eq!(
+            captured(&cx).flatten().as_deref(),
+            Some("f7"),
+            "the typer's Esc reached the capture"
+        );
+        cx.simulate_keystrokes("f8");
+        assert_eq!(
+            captured(&cx).flatten().as_deref(),
+            Some("f8"),
+            "Settings resumed its capture"
+        );
+    }
 }
