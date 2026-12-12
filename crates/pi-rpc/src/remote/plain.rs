@@ -1,8 +1,9 @@
 //! The opening of a plain connection to a headless server, however it was
 //! reached (its local socket, SSH, the tailnet): each end sends `hello` in
 //! [`PROTOCOL_VERSION`] first; the server's adds its version,
-//! `"closeUndo": true` ([`closes_with_undo`]), `"exec": true` (it runs
-//! `exec` for the machine's owner, [`runs_exec`]), `"engram": true` (it
+//! `"closeUndo": true` ([`closes_with_undo`]), `"labels": true` (it keeps
+//! the name a person gave a session's tab, [`takes_labels`]), `"exec":
+//! true` (it runs `exec` for the machine's owner, [`runs_exec`]), `"engram": true` (it
 //! reads its Engram for the same clients, [`runs_engram`]), `"files": true`
 //! (it lists and reads its files for them, read-only, [`runs_files`]),
 //! `"login": true` (it runs its sign-in helper for them, [`runs_login`]),
@@ -58,6 +59,13 @@ pub fn check_hello(message: &Value) -> Result<()> {
 /// say so stops the agent at once, whatever the `close` asks.
 pub fn closes_with_undo(hello: &Value) -> bool {
     hello["closeUndo"] == true
+}
+
+/// Whether the server whose `hello` this is keeps the name a person gave a
+/// session's tab (`"labels": true`, the `label` message): one that doesn't
+/// say so answers it "unknown message type".
+pub fn takes_labels(hello: &Value) -> bool {
+    hello["labels"] == true
 }
 
 /// Whether the server whose `hello` this is runs `exec`
@@ -173,6 +181,16 @@ mod tests {
         assert!(!runs_exec(&hello));
         hello["exec"] = json!(true);
         assert!(runs_exec(&hello));
+    }
+
+    #[test]
+    fn only_a_server_that_says_so_takes_labels() {
+        let mut hello = hello();
+        assert!(!takes_labels(&hello), "a server from before labels");
+        hello["labels"] = json!("yes");
+        assert!(!takes_labels(&hello));
+        hello["labels"] = json!(true);
+        assert!(takes_labels(&hello));
     }
 
     #[test]

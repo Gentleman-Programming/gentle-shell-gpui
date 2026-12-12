@@ -68,7 +68,8 @@ impl Workspace {
     }
 
     /// Close the tab's name field; with `commit`, a changed non-empty name
-    /// becomes the session's name (RPC `set_session_name`).
+    /// becomes the tab's label and the session's name (RPC
+    /// `set_session_name`).
     pub(super) fn finish_tab_rename(
         &mut self,
         commit: bool,
@@ -94,7 +95,7 @@ impl Workspace {
             && name != pane.title
             && let Some(session) = pane.session.clone()
         {
-            session.update(cx, |s, cx| s.rename(name, cx));
+            session.update(cx, |s, cx| s.name_by_person(name, cx));
         }
     }
 

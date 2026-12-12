@@ -243,7 +243,7 @@ fn opening_a_session_shows_its_snapshot_then_its_events(cx: &mut TestAppContext)
     let scratch = Scratch::new("tabs-open");
     let (machine, _other, server, cx) = paired(&scratch, vec![session(SESSION, "agent")], cx);
     let tab = remote_tab(&scratch, &machine, cx);
-    assert_eq!(tab.read_with(cx, |tab, _| tab.title()), "agent · studio");
+    assert_eq!(tab.read_with(cx, |tab, cx| tab.title(cx)), "agent · studio");
 
     until(cx, "the snapshot", |cx| {
         named(&tab, cx).as_deref() == Some("hello")
@@ -368,6 +368,36 @@ fn a_lost_connection_shows_reconnecting_and_reattaches_with_a_fresh_snapshot(
         vec![json!({"type": "attach", "session": SESSION})]
     );
     assert_eq!(named(&tab, cx).as_deref(), Some("hello"));
+}
+
+/// Named after their folder, a remote tab says the folder its session runs
+/// in on its machine, then the label a person gave it once its server lists
+/// one; what its conversation is called never wins.
+#[gpui_kit::test]
+fn named_after_its_folder_a_remote_tab_shows_its_label_else_its_folder(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("tabs-folder-names");
+    let listed = SessionInfo {
+        cwd: Some("/work/issue-871".into()),
+        ..session(SESSION, "Fix the build")
+    };
+    let (machine, _other, server, cx) = paired(&scratch, vec![listed.clone()], cx);
+    cx.update(|_, cx| {
+        cx.set_global(crate::features::workspace::agent_names::Choice(
+            gentle_core::workspaces::AgentNames::Folder,
+        ))
+    });
+    let tab = remote_tab(&scratch, &machine, cx);
+    until(cx, "the folder", |cx| {
+        tab.read_with(cx, |tab, cx| tab.title(cx)) == "issue-871 · studio"
+    });
+
+    server.send(wire::sessions(&[SessionInfo {
+        label: Some("reviewer".into()),
+        ..listed
+    }]));
+    until(cx, "the label", |cx| {
+        tab.read_with(cx, |tab, cx| tab.title(cx)) == "reviewer · studio"
+    });
 }
 
 #[gpui_kit::test]

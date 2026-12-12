@@ -197,14 +197,21 @@ pub(super) fn pane_kind_name(kind: PaneKind, cx: &App) -> String {
     language::text(cx, key)
 }
 
-/// What a tab not built yet shows: the name it had, its file, or its kind
-/// and folder.
+/// What a tab not built yet shows: the name it had (for an agent named
+/// after its folder, the label a person gave it or the folder), its file, or
+/// its kind and folder.
 pub(super) fn saved_title(pane: &SavedPane, cx: &App) -> SharedString {
     let name = |path: &Path| {
         path.file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string())
     };
+    let names = crate::features::workspace::agent_names::choice(cx);
+    if pane.kind == PaneKind::Agent && names == gentle_core::workspaces::AgentNames::Folder {
+        return names
+            .title(pane.label.as_deref(), None, &name(&pane.cwd))
+            .into();
+    }
     if let Some(title) = &pane.title {
         return title.clone().into();
     }

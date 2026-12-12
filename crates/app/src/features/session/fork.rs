@@ -44,7 +44,7 @@ impl ForkView {
     ) -> Self {
         let agent = session.read(cx);
         let (conversation, original, title) =
-            (agent.conversation(), agent.session_file(), agent.title());
+            (agent.conversation(), agent.session_file(), agent.title(cx));
         let filter = cx.new(|cx| {
             InputState::new(window, cx).placeholder(language::text(cx, "session.fork.search"))
         });

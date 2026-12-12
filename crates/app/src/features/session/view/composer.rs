@@ -163,7 +163,7 @@ impl SessionView {
                 names,
             };
             let mut rows = vec![
-                (texts.conversation.clone(), self.title()),
+                (texts.conversation.clone(), self.title(cx)),
                 (texts.project.clone(), self.cwd().display().to_string()),
                 (
                     texts.backend.clone(),

@@ -434,6 +434,7 @@ mod tests {
         let saved = |kind, cwd, path| SavedTab {
             stamps: Default::default(),
             layout: PaneTree::Leaf(SavedPane {
+                label: None,
                 kind,
                 cwd,
                 path,
@@ -668,6 +669,7 @@ mod tests {
             ws.panes
                 .insert(3, inert_pane(&root, PaneKind::Terminal, cx));
             let saved = SavedPane {
+                label: None,
                 kind: PaneKind::Terminal,
                 cwd: root.clone(),
                 path: None,
@@ -793,6 +795,7 @@ mod tests {
 
     fn saved(kind: PaneKind, cwd: &std::path::Path) -> SavedPane {
         SavedPane {
+            label: None,
             kind,
             cwd: cwd.to_path_buf(),
             path: None,

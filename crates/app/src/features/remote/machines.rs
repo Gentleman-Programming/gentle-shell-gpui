@@ -103,6 +103,9 @@ pub struct Machine {
     /// Its server said in its `hello` that a `close` with `undo` keeps the
     /// agent running that long; one that didn't stops it at once.
     close_undo: bool,
+    /// Its server said in its `hello` that it keeps the name a person gave
+    /// a session's tab (`label`); one that didn't isn't sent it.
+    labels: bool,
     terminal_sessions: bool,
     /// Present only on a connection whose hello offers this owner setting.
     pub(crate) idle_timeout: Option<IdleTimeout>,
@@ -672,6 +675,7 @@ impl Machine {
             sessions: Vec::new(),
             closed: Vec::new(),
             close_undo: false,
+            labels: false,
             terminal_sessions: false,
             idle_timeout: None,
             bots: BotInventory::default(),
@@ -1961,6 +1965,7 @@ fn attached(
     let source = Arc::downgrade(&connection);
     machine.connection = Some(connection);
     machine.close_undo = close_undo;
+    machine.labels = plain::takes_labels(hello);
     machine.terminal_sessions = terminal_capability(&machine.saved, hello);
     // The relay advertises this only to the server's owner. Transport
     // (local, SSH or tailnet) alone does not grant that role.
@@ -2461,6 +2466,22 @@ pub fn open_session(fingerprint: &str, folder: &str, cx: &mut App) -> Result<(),
     Ok(())
 }
 
+/// Tell the server of machine `fingerprint` the name a person gave its
+/// session `session`'s tab (`None`: none), so its rows elsewhere say it; a
+/// server that didn't say in its `hello` that it keeps one, or a machine not
+/// connected now, isn't told.
+pub fn label_session(fingerprint: &str, session: &str, label: Option<&str>, cx: &mut App) {
+    let Some(machine) = machine(fingerprint, cx) else {
+        return;
+    };
+    let (true, Some(connection)) = (machine.labels, machine.connection.as_ref()) else {
+        return;
+    };
+    if let Err(err) = connection.send(&pi_rpc::remote::relay::label(session, label)) {
+        eprintln!("gentle-shell-gpui: could not name session {session}: {err:#}");
+    }
+}
+
 /// Whether the machine whose key is `fingerprint` last listed session
 /// `session` asleep: no agent of its own runs, and a message would start one.
 /// False for a server that doesn't say (one from before hibernation) and for
@@ -2696,6 +2717,7 @@ fn unreached(saved: Saved, state: State) -> Machine {
         sessions: Vec::new(),
         closed: Vec::new(),
         close_undo: false,
+        labels: false,
         terminal_sessions: false,
         idle_timeout: None,
         bots: BotInventory::default(),
@@ -2890,6 +2912,36 @@ fn listed_folder(
     ))
 }
 
+/// What another machine's session is called where it is listed: its title,
+/// or, with agents named after their folder, the label a person gave its
+/// tab, else its folder's name.
+pub fn shown_title(info: &SessionInfo, cx: &App) -> String {
+    let folder = info
+        .cwd
+        .as_deref()
+        .map_or_else(|| info.title.clone(), remote_machines::folder_name);
+    crate::features::workspace::agent_names::choice(cx).title(
+        info.label.as_deref(),
+        Some(info.title.clone()),
+        &folder,
+    )
+}
+
+/// `at`'s name ([`shown_title`]) as its machine last listed it.
+pub fn listed_title(at: &SessionRef, cx: &App) -> Option<String> {
+    let machine = cx
+        .try_global::<Remote>()?
+        .machines
+        .list
+        .iter()
+        .find(|machine| machine.saved.fingerprint == at.machine)?;
+    let info = machine
+        .sessions
+        .iter()
+        .find(|session| session.id == at.session)?;
+    Some(shown_title(info, cx))
+}
+
 /// Whether this machine's server, as it last listed its sessions, still
 /// runs `served`: listed, and its agent not stopped on a failure.
 pub fn serves(served: Option<&str>, cx: &App) -> bool {
@@ -2939,6 +2991,7 @@ pub(crate) fn serve_machine(
     let mut machine = unreached(saved, State::Connected);
     machine.connection = Some(Arc::new(connection));
     machine.close_undo = plain::closes_with_undo(hello);
+    machine.labels = plain::takes_labels(hello);
     machine.terminal_sessions = terminal_capability(&machine.saved, hello);
     machine.os = plain::server_os(hello).map(str::to_string);
     machine.exec = plain::runs_exec(hello);

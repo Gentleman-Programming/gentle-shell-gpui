@@ -180,7 +180,7 @@ sequenceDiagram
   SSH->>Bridge: runs it as that account
   Bridge->>Server: connects to server.sock (starts the server if none answers)
   App->>Server: {"type":"hello","version":1}
-  Server-->>App: {"type":"hello","version":1,"server":"0.1.30","closeUndo":true,"exec":true,"engram":true,"files":true,"login":true,"terminalSessions":true}
+  Server-->>App: {"type":"hello","version":1,"server":"0.1.30","closeUndo":true,"labels":true,"exec":true,"engram":true,"files":true,"login":true,"terminalSessions":true}
   App->>Server: {"type":"list"}
   Server-->>App: {"type":"sessions","sessions":[…]}
 ```
@@ -265,7 +265,7 @@ flowchart LR
 
 ## Sessions
 
-A session is one agent: a `gentle-shell --mode rpc` the server started. A tab on this computer *follows* it: closing the tab ends its agent after a 5-minute undo window (⇧⌘T brings it back); **Leave running in background** only detaches. A paired machine's tab asks what to do the first time: **Leave it running** only detaches there, **End it** sends the same close (with `undo` when its pairing host answered `"closeUndo": true`, plain otherwise), and **Cancel** keeps the tab. Tick **Remember this answer for other machines** to skip the question next time; Configuration → Remote → **Closing a tab whose agent runs on another machine** puts it back to asking. A server whose `hello` does not offer `"closeUndo"` asks the same question, because its close can't be undone; a session this computer's server runs, or a server that offers the undo window, keeps its undoable close with no question. A machine's `hello` reports what its server does (`"closeUndo": true`, `"exec": true`, `"engram": true`, `"files": true`, `"login": true`…), as SSH and tailnet clients hear it.
+A session is one agent: a `gentle-shell --mode rpc` the server started. A tab on this computer *follows* it: closing the tab ends its agent after a 5-minute undo window (⇧⌘T brings it back); **Leave running in background** only detaches. A paired machine's tab asks what to do the first time: **Leave it running** only detaches there, **End it** sends the same close (with `undo` when its pairing host answered `"closeUndo": true`, plain otherwise), and **Cancel** keeps the tab. Tick **Remember this answer for other machines** to skip the question next time; Configuration → Remote → **Closing a tab whose agent runs on another machine** puts it back to asking. A server whose `hello` does not offer `"closeUndo"` asks the same question, because its close can't be undone; a session this computer's server runs, or a server that offers the undo window, keeps its undoable close with no question. A machine's `hello` reports what its server does (`"closeUndo": true`, `"labels": true`, `"exec": true`, `"engram": true`, `"files": true`, `"login": true`…), as SSH and tailnet clients hear it.
 
 ```mermaid
 sequenceDiagram
@@ -294,8 +294,9 @@ sequenceDiagram
 
 - **Open.** The server starts an agent in the folder.
 - **Close.** The server stops the agent; with `undo` (seconds, at most 600), it first keeps it running that long, listed `closed` (no client shows it) and no longer saved for a restart, and an `attach` meanwhile undoes the close. While another client is attached to it, a close with `undo` only detaches the closing client (answered `detached`): the agent runs on for the other.
+- **Label.** `{"type":"label","session":"19a…-7","label":"reviewer"}` gives the session the name a person gave its tab (renaming it, `/name`), trimmed, up to 256 bytes; `null` or blank text removes it. Only a server whose `hello` says `"labels": true` takes it (one from before answers "unknown message type"). The server lists it as the entry's optional `label`, apart from the `title` the agent's own name gives it, which it never changes; an entry without one has no `label` key, and a client that doesn't know the field ignores it. A client that names agents after their folder shows the label instead of the folder.
 - **Ids.** A session id is 64 random bits in hex and survives restarts. It is never reused, so a tab still following a session that is gone gets "there is no such session" and never picks up another session.
-- **Restarts.** A server saves its sessions (folder, title, conversation file) and starts them again when it starts: same id, the conversation resumed, marked "restored" until the agent runs again. What was running at the restart, and its open questions, are lost; tabs following the session reattach to it.
+- **Restarts.** A server saves its sessions (folder, title, conversation file, label: `sessions.json` in its state folder, each entry's `"label"` text or `null`; an entry saved before labels reads as having none) and starts them again when it starts: same id, the conversation resumed, marked "restored" until the agent runs again. What was running at the restart, and its open questions, are lost; tabs following the session reattach to it.
 - **Answers.** A question (confirm, select, input) goes to every client; the first fitting answer wins, from any client, and everyone sees it resolved.
 - **Activity.** A server's list says what each agent does: `working`, `waiting` (a question is open), `idle`, or `error` (it exited failing; the session stays listed with why until it is closed), and since when. The sidebar shows a spinner, an amber dot or a red dot; while the machine is unreachable its sessions read "last seen <time>", never as still working.
 - **Back-pressure.** A client more than 256 records behind is dropped; the others never wait for it.

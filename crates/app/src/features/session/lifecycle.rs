@@ -645,6 +645,10 @@ impl SessionView {
                     };
                     let followed = this.update(cx, |this, cx| {
                         this.served = Some(id.clone());
+                        // A new session there doesn't know the tab's label.
+                        if this.label().is_some() {
+                            this.send_label(cx);
+                        }
                         crate::features::remote::follow(
                             &crate::features::remote::SessionRef {
                                 machine: gentle_core::remote_machines::THIS_MACHINE.into(),
