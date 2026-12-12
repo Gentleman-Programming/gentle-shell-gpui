@@ -1374,11 +1374,29 @@ impl TerminalView {
         }
     }
 
+    /// `host`, a path on this computer, as this pane's shell reads it.
+    fn shell_side_path(&self, host: &Path) -> String {
+        match (self.local_shell, self.cwd.as_deref()) {
+            // This computer's shell reads the path as it is.
+            (true, _) => host.to_string_lossy().into_owned(),
+            // A backend's shell, as the backend reads it.
+            (false, Some(cwd)) => crate::features::backend::there(cwd, host),
+            // Another machine's shell has no folder here, so no backend
+            // applies: the path as it is.
+            (false, None) => host.to_string_lossy().into_owned(),
+        }
+    }
+
     /// Files or folders dropped on the pane, from Finder or the file tree:
     /// their paths typed at the prompt, escaped for the shell, the way a
     /// paste would type them. The pane takes the focus, so typing goes on.
     fn drop_paths(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
-        let Some(text) = gentle_core::terminal_drop::dropped_paths(paths, self.posix_shell) else {
+        let translated: Vec<PathBuf> = paths
+            .iter()
+            .map(|path| PathBuf::from(self.shell_side_path(path)))
+            .collect();
+        let Some(text) = gentle_core::terminal_drop::dropped_paths(&translated, self.posix_shell)
+        else {
             return;
         };
         self.drop_first_interrupt(cx);
@@ -1401,9 +1419,10 @@ impl TerminalView {
     }
 
     /// Saves each image where the shell can open it and types the paths, as
-    /// a text paste; the pane then shows each path as a token.
+    /// a text paste; the pane then shows each path as a token. Skipped on
+    /// remote panes whose shell runs on another machine.
     fn paste_images(&mut self, images: Vec<Vec<u8>>, cx: &mut Context<Self>) {
-        if self.exited {
+        if self.exited || self.is_remote() {
             return;
         }
         cx.spawn(async move |this, cx| {
@@ -1421,26 +1440,29 @@ impl TerminalView {
     /// keeps each picture for the card while the pointer rests on its path.
     /// The PNGs are the pane's from here on: they go with it.
     fn images_saved(&mut self, saved: Vec<SavedImage>, cx: &mut Context<Self>) {
-        let paths: Vec<String> = saved.iter().map(|image| image.path.clone()).collect();
-        for path in &paths {
-            self.temp_images.keep(path);
-        }
-        self.pasted
-            .borrow_mut()
-            .extend(saved.into_iter().filter_map(|image| {
-                Some(PastedImage {
-                    path: image.path,
+        let mut typed_paths = Vec::with_capacity(saved.len());
+        let mut pasted = self.pasted.borrow_mut();
+        for image in saved {
+            // Host path stays tracked so Drop removes the local temp PNG.
+            self.temp_images.keep(&image.path);
+            let typed = self.shell_side_path(Path::new(&image.path));
+            typed_paths.push(typed.clone());
+            if let Some(rendered) = render_image(image.width, image.height, &image.pixels) {
+                pasted.push(PastedImage {
+                    path: typed,
                     image: DecodedImage {
-                        image: render_image(image.width, image.height, &image.pixels)?,
+                        image: rendered,
                         width: image.width,
                         height: image.height,
                     },
-                })
-            }));
-        if !paths.is_empty() {
+                });
+            }
+        }
+        drop(pasted);
+        if !typed_paths.is_empty() {
             // A backend's shell is a POSIX one, wherever it runs.
             let windows = self.local_shell && cfg!(windows);
-            self.paste_text(&pasted_paths_text(&paths, windows), cx);
+            self.paste_text(&pasted_paths_text(&typed_paths, windows), cx);
         }
     }
 
@@ -1458,15 +1480,7 @@ impl TerminalView {
     fn drop_file(&mut self, drag: &FileDrag, window: &mut Window, cx: &mut Context<Self>) {
         self.drop_first_interrupt(cx);
         window.focus(&self.focus_handle, cx);
-        let path = match (self.local_shell, self.cwd.as_deref()) {
-            // This computer's shell reads the path as it is.
-            (true, _) => drag.path.to_string_lossy().into_owned(),
-            // A backend's shell, as the backend reads it.
-            (false, Some(cwd)) => crate::features::backend::there(cwd, &drag.path),
-            // Another machine's shell has no folder here, so no backend
-            // applies: the path as it is.
-            (false, None) => drag.path.to_string_lossy().into_owned(),
-        };
+        let path = self.shell_side_path(&drag.path);
         // A backend's shell is a POSIX one, wherever it runs.
         let windows = self.local_shell && cfg!(windows);
         let text = gentle_core::paths::shell_path(&path, windows);
@@ -3037,6 +3051,188 @@ mod tests {
         assert!(
             screen.contains(typed),
             "not typed at the prompt: {screen:?}"
+        );
+    }
+
+    /// Pasting an image into a remote (relay) pane does nothing: it writes
+    /// no local temp file and sends no local path over the relay.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn pasting_an_image_on_a_remote_pane_is_skipped(cx: &mut gpui::TestAppContext) {
+        use std::io::Read as _;
+        use std::net::{TcpListener, TcpStream};
+        use std::time::{Duration, Instant};
+
+        use gpui_kit::{ClipboardEntry, ClipboardItem, Focusable as _, Image, ImageFormat};
+        use pi_rpc::remote::{Connection, Stream};
+
+        cx.executor().allow_parking();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let desktop = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let connection = Connection::plain(Stream::Tcp(desktop), "relay".into()).unwrap();
+        let (view, mut cx, _, _subscription) = told_view(cx, |window, cx| {
+            let terminal = crate::features::remote::RelayTerminal::for_test(connection, "shell");
+            super::TerminalView::new_remote("box".into(), "box".into(), terminal, window, cx)
+        });
+        cx.update(|window, cx| {
+            window.activate_window();
+            view.focus_handle(cx).focus(window, cx);
+            cx.write_to_clipboard(ClipboardItem {
+                entries: vec![ClipboardEntry::Image(Image::from_bytes(
+                    ImageFormat::Png,
+                    png_bytes(2),
+                ))],
+            });
+            window.dispatch_action(Box::new(super::keys::Paste), cx);
+        });
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let mut received = Vec::new();
+        let mut buf = [0u8; 256];
+        while Instant::now() < deadline {
+            cx.run_until_parked();
+            while let Ok(n) = peer.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                received.extend_from_slice(&buf[..n]);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (temp_count, pasted_count) = view.read_with(&cx, |view, _| {
+            (view.temp_images.0.len(), view.pasted.borrow().len())
+        });
+        assert_eq!(temp_count, 0, "remote paste must not create temp PNGs");
+        assert_eq!(
+            pasted_count, 0,
+            "remote paste must not record pasted images"
+        );
+        let sent = String::from_utf8_lossy(&received);
+        assert!(
+            !sent.contains("terminal_input") && !sent.contains("gentle-shell-image"),
+            "remote paste must not send local paths over the relay: {sent:?}"
+        );
+    }
+
+    /// Finder drops (`ExternalPaths`) on a WSL backend pane translate host
+    /// paths through `backend::there` before escaping them for the shell.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_finder_drop_on_a_wsl_backend_pane_translates_the_path(cx: &mut gpui::TestAppContext) {
+        use std::time::{Duration, Instant};
+
+        use gpui_kit::{ExternalPaths, FileDropEvent};
+        use rio_vt::crosswords::pos::{Column, Line, Pos};
+
+        let (view, mut cx, _, _subscription) = told_view(cx, |window, cx| {
+            let argv = vec!["/bin/sh".into(), "-c".into(), "exec cat".into()];
+            let launch = super::Launch::Pty(std::env::temp_dir(), Some(argv), super::login_shell);
+            super::TerminalView::build(launch, window, cx)
+        });
+        view.update(&mut cx, |view, _| {
+            view.cwd = Some(std::path::PathBuf::from(r"\\wsl.localhost\Ubuntu\home\me"));
+        });
+        cx.run_until_parked();
+        let pane = cx
+            .debug_bounds("terminal-input")
+            .expect("the pane is drawn");
+        let host_file = std::path::PathBuf::from(r"C:\Users\me\My Report.pdf");
+        cx.simulate_event(FileDropEvent::Entered {
+            position: pane.center(),
+            paths: ExternalPaths(vec![host_file].into()),
+        });
+        cx.simulate_event(FileDropEvent::Submit {
+            position: pane.center(),
+        });
+
+        let typed = r"/mnt/c/Users/me/My\ Report.pdf";
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let screen = loop {
+            cx.run_until_parked();
+            let screen = cx.update(|_, cx| {
+                let term = view.read(cx).term.clone();
+                let term = term.lock();
+                let end = Pos::new(
+                    Line(term.screen_lines() as i32 - 1),
+                    Column(term.columns() - 1),
+                );
+                term.bounds_to_string(Pos::new(Line(0), Column(0)), end)
+            });
+            if screen.contains(typed) || Instant::now() > deadline {
+                break screen;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(
+            screen.contains(typed),
+            "WSL backend path not translated: {screen:?}"
+        );
+    }
+
+    /// A pasted image saved for a WSL backend pane translates its path for
+    /// the shell and hover card while keeping the host path for cleanup.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_pasted_image_on_a_wsl_backend_pane_translates_its_path_and_keeps_host_cleanup(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::time::{Duration, Instant};
+
+        use rio_vt::crosswords::pos::{Column, Line, Pos};
+
+        let (view, mut cx, _, _subscription) = told_view(cx, |window, cx| {
+            let argv = vec!["/bin/sh".into(), "-c".into(), "exec cat".into()];
+            let launch = super::Launch::Pty(std::env::temp_dir(), Some(argv), super::login_shell);
+            super::TerminalView::build(launch, window, cx)
+        });
+        let host_path = r"C:\Temp\gentle-shell-image-1.png";
+        let wsl_path = "/mnt/c/Temp/gentle-shell-image-1.png";
+        view.update(&mut cx, |view, cx| {
+            view.cwd = Some(std::path::PathBuf::from(r"\\wsl.localhost\Ubuntu\home\me"));
+            view.images_saved(
+                vec![super::SavedImage {
+                    path: host_path.into(),
+                    width: 1,
+                    height: 1,
+                    pixels: vec![255, 0, 0, 255],
+                }],
+                cx,
+            );
+        });
+        let (tracked, hovered) = view.read_with(&cx, |view, _| {
+            (
+                view.temp_images.0.clone(),
+                view.pasted
+                    .borrow()
+                    .iter()
+                    .map(|img| img.path.clone())
+                    .collect::<Vec<_>>(),
+            )
+        });
+        assert_eq!(tracked, vec![std::path::PathBuf::from(host_path)]);
+        assert_eq!(hovered, vec![wsl_path.to_string()]);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let screen = loop {
+            cx.run_until_parked();
+            let screen = cx.update(|_, cx| {
+                let term = view.read(cx).term.clone();
+                let term = term.lock();
+                let end = Pos::new(
+                    Line(term.screen_lines() as i32 - 1),
+                    Column(term.columns() - 1),
+                );
+                term.bounds_to_string(Pos::new(Line(0), Column(0)), end)
+            });
+            if screen.contains(wsl_path) || Instant::now() > deadline {
+                break screen;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(
+            screen.contains(wsl_path),
+            "WSL pasted image path not typed: {screen:?}"
         );
     }
 
