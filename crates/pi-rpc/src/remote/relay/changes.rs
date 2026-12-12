@@ -1,12 +1,14 @@
 //! Creating, renaming, moving, copying and trashing files and folders, as
-//! the app's Files tree does: the app's own tree changes this computer with
-//! these, and a server changes its machine with them for a remote tab's
-//! tree, so both follow the same rules. None replaces an existing entry.
+//! the app's Files tree does, and saving a file, as its file pane does:
+//! the app changes this computer with these, and a server changes its
+//! machine with them for a remote tab's Files, so both follow the same
+//! rules. Only a save replaces an existing entry, the file it saves.
 //! Blocking I/O: call off the UI thread.
 
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufWriter, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// A new empty file or folder, with the folders on the way; never replaces
 /// an existing entry.
@@ -95,6 +97,56 @@ pub fn move_to_trash(path: &Path) -> Result<(), String> {
         ::trash::macos::DeleteMethod::NsFileManager,
     );
     context.delete(path).map_err(|e| e.to_string())
+}
+
+/// Replace the file at `path` with what `write` produces. The bytes go to a
+/// sibling temp file that takes the file's permissions and is renamed over
+/// it, so a failed write leaves the file as it was. A symlink is followed:
+/// the link stays and its target is replaced.
+pub fn atomic_write(
+    path: &Path,
+    write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+) -> io::Result<()> {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let target = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let permissions = match fs::metadata(&target) {
+        Ok(meta) if meta.permissions().readonly() => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the file is read-only",
+            ));
+        }
+        Ok(meta) => Some(meta.permissions()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+    let name = target
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a file path"))?;
+    let temp = target.with_file_name(format!(
+        ".{}.{}-{}.saving",
+        name.to_string_lossy(),
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| {
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        let mut out = BufWriter::new(file);
+        write(&mut out)?;
+        let file = out.into_inner().map_err(io::IntoInnerError::into_error)?;
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions)?;
+        }
+        file.sync_all()?;
+        fs::rename(&temp, &target)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
 }
 
 fn remove_all(path: &Path) -> io::Result<()> {

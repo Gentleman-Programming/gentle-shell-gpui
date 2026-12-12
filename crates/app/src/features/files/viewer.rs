@@ -8,11 +8,11 @@
 use crate::shared::button::ActionButton;
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
-use std::io::{self, BufWriter, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -30,6 +30,7 @@ use gpui_kit::component::text::{FrontmatterPlugin, MarkdownExtensions, TextView,
 use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use pi_rpc::remote::relay::changes;
 
 use super::{content_language, file_icon, human_size, mermaid};
 use crate::features::git::{self, Folder};
@@ -2244,61 +2245,11 @@ fn replace_buffer(editor: &Entity<EditorState>, text: String, window: &mut Windo
 
 /// Save `text` to `path` and return the file's new stamp.
 fn save_rope(path: &Path, text: &Rope) -> io::Result<Option<Stamp>> {
-    atomic_write(path, |out| {
+    changes::atomic_write(path, |out| {
         text.chunks()
             .try_for_each(|chunk| out.write_all(chunk.as_bytes()))
     })?;
     Ok(stamp_of(path))
-}
-
-/// Replace the file at `path` with what `write` produces. The bytes go to a
-/// sibling temp file that takes the file's permissions and is renamed over
-/// it, so a failed write leaves the file as it was. A symlink is followed:
-/// the link stays and its target is replaced.
-fn atomic_write(
-    path: &Path,
-    write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
-) -> io::Result<()> {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let target = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let permissions = match fs::metadata(&target) {
-        Ok(meta) if meta.permissions().readonly() => {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "the file is read-only",
-            ));
-        }
-        Ok(meta) => Some(meta.permissions()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-        Err(err) => return Err(err),
-    };
-    let name = target
-        .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a file path"))?;
-    let temp = target.with_file_name(format!(
-        ".{}.{}-{}.saving",
-        name.to_string_lossy(),
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let result = (|| {
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
-        let mut out = BufWriter::new(file);
-        write(&mut out)?;
-        let file = out.into_inner().map_err(io::IntoInnerError::into_error)?;
-        if let Some(permissions) = permissions {
-            file.set_permissions(permissions)?;
-        }
-        file.sync_all()?;
-        fs::rename(&temp, &target)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
 }
 
 /// A diff of `size` bytes loads, or the notice that takes its place.
@@ -2548,9 +2499,9 @@ mod tests {
     use gpui_kit::{ImageSource, Resource, SharedUri};
 
     use super::{
-        EmbeddedImages, Outside, Rope, atomic_write, data_image, has_scheme, is_markdown,
-        local_target, looks_binary, offline_image, outside_write, parse_patch, percent_decode,
-        read_text, rope_lines, save_rope, scroll_share, status_key, untracked_patch,
+        EmbeddedImages, Outside, Rope, changes, data_image, has_scheme, is_markdown, local_target,
+        looks_binary, offline_image, outside_write, parse_patch, percent_decode, read_text,
+        rope_lines, save_rope, scroll_share, status_key, untracked_patch,
     };
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -2684,7 +2635,7 @@ Binary files a/logo.png and b/logo.png differ
         let dir = temp_dir("failed");
         let path = dir.join("main.rs");
         fs::write(&path, "fn main() {}\n").unwrap();
-        let result = atomic_write(&path, |out| {
+        let result = changes::atomic_write(&path, |out| {
             out.write_all(b"fn ma")?;
             Err(io::Error::other("disk full"))
         });
