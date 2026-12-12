@@ -49,6 +49,7 @@ pub mod music;
 pub mod notifications;
 pub mod panel_borders;
 pub mod paths;
+pub mod phone_serve;
 pub mod polygon;
 pub mod preview;
 pub mod profiles;

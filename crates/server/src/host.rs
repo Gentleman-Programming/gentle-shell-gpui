@@ -1510,6 +1510,9 @@ impl Server {
         hello["host"] = role["host"].clone();
         hello["hostMoved"] = role["hostMoved"].clone();
         hello["instance"] = json!(self.instance);
+        if cfg!(windows) && via == Via::Local {
+            hello["firstHostRecovery"] = json!(true);
+        }
         if via.is_owner() {
             hello["botDefinitions"] = json!(true);
             hello["botAssignments"] = json!(true);
@@ -2449,6 +2452,59 @@ impl Server {
             DeviceMessage::MakeHost { machines } => {
                 owner("make this machine the host")?;
                 self.change_role(|role| role.make_host(machines))
+            }
+            DeviceMessage::FirstHostApply { id, key, machines } => {
+                only_here("recover a first-host promotion")?;
+                if !cfg!(windows) {
+                    return Err("first-host recovery is available on Windows only".into());
+                }
+                let (outcome, snapshot, changed) = {
+                    let mut role = self.role.lock().unwrap();
+                    let before = wire::machine_list(role.list());
+                    let outcome = role.apply_first_host(&key, machines);
+                    let snapshot = role.list().clone();
+                    let after = wire::machine_list(&snapshot);
+                    (outcome, snapshot, (before != after).then_some(after))
+                };
+                if let Some(list) = changed {
+                    self.tell(&list, |via| via != Via::Paired);
+                    self.apply_web(None, None);
+                }
+                let outcome = match outcome {
+                    Ok(crate::role::FirstHostOutcome::Applied) => wire::FirstHostOutcome::Applied,
+                    Ok(crate::role::FirstHostOutcome::Cancelled) => {
+                        wire::FirstHostOutcome::Cancelled
+                    }
+                    Err(_) => wire::FirstHostOutcome::Unknown,
+                };
+                Ok(Some(if outcome == wire::FirstHostOutcome::Applied {
+                    wire::first_host_applied_with_role(&id, &key, &snapshot)
+                } else {
+                    wire::first_host_result(&id, &key, outcome)
+                }))
+            }
+            DeviceMessage::FirstHostResolve { id, key } => {
+                only_here("recover a first-host promotion")?;
+                if !cfg!(windows) {
+                    return Err("first-host recovery is available on Windows only".into());
+                }
+                let (outcome, snapshot) = {
+                    let mut role = self.role.lock().unwrap();
+                    let outcome = role.resolve_or_cancel(&key);
+                    (outcome, role.list().clone())
+                };
+                let outcome = match outcome {
+                    Ok(crate::role::FirstHostOutcome::Applied) => wire::FirstHostOutcome::Applied,
+                    Ok(crate::role::FirstHostOutcome::Cancelled) => {
+                        wire::FirstHostOutcome::Cancelled
+                    }
+                    Err(_) => wire::FirstHostOutcome::Unknown,
+                };
+                Ok(Some(if outcome == wire::FirstHostOutcome::Applied {
+                    wire::first_host_applied_with_role(&id, &key, &snapshot)
+                } else {
+                    wire::first_host_result(&id, &key, outcome)
+                }))
             }
             DeviceMessage::Machines => {
                 unpaired("read the machine list")?;
@@ -4236,6 +4292,32 @@ mod tests {
         let task = std::thread::spawn(move || server.admit(accepted, via, None));
         let hello = plain::greet(&client, HELLO_DEADLINE).unwrap().unwrap();
         (client, hello, task)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_host_recovery_is_not_offered_or_authorized_to_remote_peers() {
+        let server = test_server("first-host-via", None);
+        for via in [
+            Via::Paired,
+            Via::Tailnet { owner: false },
+            Via::Tailnet { owner: true },
+        ] {
+            let (client, hello, task) = join(&server, via);
+            assert!(!plain::supports_first_host_recovery(&hello));
+            for message in [
+                wire::first_host_apply("a", "key", &[]),
+                wire::first_host_resolve("r", "key"),
+            ] {
+                client.send(&message).unwrap();
+                assert_eq!(
+                    plain::first_message(&client, HELLO_DEADLINE).unwrap(),
+                    json!({"type":"error", "id":message["id"], "message":"only a client on this machine may recover a first-host promotion"})
+                );
+            }
+            drop(client);
+            task.join().unwrap();
+        }
     }
 
     #[cfg(unix)]

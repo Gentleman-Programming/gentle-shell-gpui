@@ -535,6 +535,141 @@ fn until_exit(client: &Connection, terminal: &str, input: &str) -> String {
     String::from_utf8_lossy(&output).into_owned()
 }
 
+#[cfg(windows)]
+#[test]
+fn first_host_recovery_fences_late_requests_and_survives_restart() {
+    let state = State::new("first-host-wire");
+    let (client, hello) = relay_client(&state);
+    let (reconnected, reconnect_hello) = relay_client(&state);
+    assert_eq!(hello["firstHostRecovery"], true);
+    assert_eq!(reconnect_hello["firstHostRecovery"], true);
+    let cancel = json!({"type":"first_host_resolve", "id":"r", "key":"late"});
+    assert_eq!(
+        request(&reconnected, cancel),
+        json!({"type":"first_host_result", "id":"r", "key":"late", "outcome":"cancelled"})
+    );
+    let apply = json!({"type":"first_host_apply", "id":"a", "key":"late", "machines":[]});
+    assert_eq!(
+        request(&client, apply),
+        json!({"type":"first_host_result", "id":"a", "key":"late", "outcome":"cancelled"})
+    );
+    assert_eq!(
+        request(&client, json!({"type":"machines"})),
+        json!({"type":"machines", "host":false, "hostMoved":null, "machines":[]})
+    );
+    let original = json!({"name":"original", "host":"", "port":0, "fingerprint":"original-key"});
+    let replacement =
+        json!({"name":"replacement", "host":"", "port":0, "fingerprint":"replacement-key"});
+    client
+        .send(&json!({"type":"first_host_apply", "id":"b", "key":"applied", "machines":[original]}))
+        .unwrap();
+    loop {
+        let reply = receive(&client);
+        if reply["type"] == "first_host_result" {
+            assert_eq!(
+                reply,
+                json!({"type":"first_host_result", "id":"b", "key":"applied", "outcome":"applied", "role":{"type":"machines", "host":true, "hostMoved":null, "machines":[original]}})
+            );
+            break;
+        }
+    }
+    reconnected
+        .send(&json!({"type":"first_host_resolve", "id":"r1", "key":"applied"}))
+        .unwrap();
+    loop {
+        let reply = receive(&reconnected);
+        if reply["type"] == "first_host_result" {
+            assert_eq!(
+                reply,
+                json!({"type":"first_host_result", "id":"r1", "key":"applied", "outcome":"applied", "role":{"type":"machines", "host":true, "hostMoved":null, "machines":[original]}})
+            );
+            break;
+        }
+    }
+    assert_eq!(
+        request(
+            &client,
+            json!({"type":"first_host_apply", "id":"again", "key":"applied", "machines":[replacement]})
+        ),
+        json!({"type":"first_host_result", "id":"again", "key":"applied", "outcome":"applied", "role":{"type":"machines", "host":true, "hostMoved":null, "machines":[original]}})
+    );
+    assert_eq!(
+        request(
+            &client,
+            json!({"type":"first_host_apply", "id":"other", "key":"other", "machines":[replacement]})
+        ),
+        json!({"type":"first_host_result", "id":"other", "key":"other", "outcome":"unknown"})
+    );
+    assert_eq!(
+        request(&client, json!({"type":"machines"})),
+        json!({"type":"machines", "host":true, "hostMoved":null, "machines":[original]})
+    );
+    drop(reconnected);
+    drop(client);
+    assert_eq!(state.output("stop").trim(), "stopped");
+    let (client, _) = relay_client(&state);
+    assert_eq!(
+        request(
+            &client,
+            json!({"type":"first_host_resolve", "id":"r2", "key":"applied"})
+        ),
+        json!({"type":"first_host_result", "id":"r2", "key":"applied", "outcome":"applied", "role":{"type":"machines", "host":true, "hostMoved":null, "machines":[original]}})
+    );
+    assert_eq!(
+        request(&client, json!({"type":"step_down", "host":"ssh://other"})),
+        json!({"type":"machines", "host":false, "hostMoved":"ssh://other", "machines":[]})
+    );
+    client
+        .send(&json!({"type":"first_host_resolve", "id":"r3", "key":"applied"}))
+        .unwrap();
+    loop {
+        let reply = receive(&client);
+        if reply["type"] == "first_host_result" {
+            assert_eq!(
+                reply,
+                json!({"type":"first_host_result", "id":"r3", "key":"applied", "outcome":"applied", "role":{"type":"machines", "host":false, "hostMoved":"ssh://other", "machines":[]}})
+            );
+            break;
+        }
+        assert_eq!(reply["type"], "hosting");
+    }
+    assert_eq!(
+        request(
+            &client,
+            json!({"type":"first_host_apply", "id":"a3", "key":"applied", "machines":[]})
+        ),
+        json!({"type":"first_host_result", "id":"a3", "key":"applied", "outcome":"applied", "role":{"type":"machines", "host":false, "hostMoved":"ssh://other", "machines":[]}})
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn first_host_unreadable_receipts_return_unknown_on_both_operations() {
+    let state = State::new("first-host-unknown");
+    std::fs::create_dir(&state.0).unwrap();
+    std::fs::write(state.0.join("machines.json"), "invalid json").unwrap();
+    let (client, _) = relay_client(&state);
+    for (id, message) in [
+        (
+            "r",
+            json!({"type":"first_host_resolve", "id":"r", "key":"uncertain"}),
+        ),
+        (
+            "a",
+            json!({"type":"first_host_apply", "id":"a", "key":"uncertain", "machines":[]}),
+        ),
+    ] {
+        assert_eq!(
+            request(&client, message),
+            json!({"type":"first_host_result", "id":id, "key":"uncertain", "outcome":"unknown"})
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(state.0.join("machines.json")).unwrap(),
+        "invalid json"
+    );
+}
+
 #[test]
 fn a_local_server_starts_answers_and_stops() {
     let state = State::new("local");
@@ -559,6 +694,112 @@ fn a_local_server_starts_answers_and_stops() {
     assert!(state.output("status").contains("0 session(s)"));
     assert_eq!(state.output("stop").trim(), "stopped");
     assert!(state.output("status").starts_with("not running"));
+}
+
+#[test]
+fn phone_access_serves_on_ipv4_loopback_and_stops_when_disabled() {
+    use pi_rpc::remote::relay;
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+    use std::net::{TcpListener, TcpStream};
+
+    let state = State::new("phone-access");
+    let port = TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut start = state.command("start");
+    start.arg(format!("--web={port}")).arg("--web-local");
+    let output = finish(start).expect("start returned");
+    assert!(output.status.success(), "{output:?}");
+    let (client, _) = relay_client(&state);
+    client.send(&relay::web(Some(false))).unwrap();
+    loop {
+        if let Some(web) = relay::WebStatus::parse(&receive(&client)) {
+            assert!(!web.on);
+            break;
+        }
+    }
+    client.send(&relay::make_host(&[])).unwrap();
+    client.send(&relay::web(Some(true))).unwrap();
+    let prefix = loop {
+        if let Some(web) = relay::WebStatus::parse(&receive(&client))
+            && web.on
+            && !web.prefix.is_empty()
+        {
+            assert_eq!(web.error, None);
+            break web.prefix;
+        }
+    };
+    let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    socket.set_read_timeout(Some(DEADLINE)).unwrap();
+    write!(
+        socket,
+        "GET /{prefix}/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = String::new();
+    socket.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    for path in ["/wrong/", "/"] {
+        let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        socket.set_read_timeout(Some(DEADLINE)).unwrap();
+        write!(
+            socket,
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 404"), "{path}: {response}");
+    }
+    assert!(
+        TcpStream::connect(("127.0.0.2", port)).is_err(),
+        "listener must not bind all IPv4 addresses"
+    );
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.set_read_timeout(Some(DEADLINE)).unwrap();
+    write!(
+        stream,
+        "GET /{prefix}/api/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+    )
+    .unwrap();
+    let mut stream = BufReader::new(stream);
+    let mut line = String::new();
+    assert!(stream.read_line(&mut line).unwrap() > 0);
+    assert!(line.starts_with("HTTP/1.1 200"), "{line}");
+    let mut is_event_stream = false;
+    loop {
+        line.clear();
+        assert!(stream.read_line(&mut line).unwrap() > 0);
+        if line == "\r\n" {
+            break;
+        }
+        is_event_stream |= line.trim_end() == "Content-Type: text/event-stream";
+    }
+    assert!(is_event_stream);
+    client.send(&relay::web(Some(false))).unwrap();
+    loop {
+        if let Some(web) = relay::WebStatus::parse(&receive(&client))
+            && !web.on
+        {
+            break;
+        }
+    }
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+    let deadline = std::time::Instant::now() + DEADLINE;
+    let mut pending = [0; 1024];
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "event stream stayed open after disable"
+        );
+        stream.get_ref().set_read_timeout(Some(remaining)).unwrap();
+        if stream.read(&mut pending).expect("event stream must close") == 0 {
+            break;
+        }
+    }
 }
 
 /// Windows: another account can reach the loopback port, but without the

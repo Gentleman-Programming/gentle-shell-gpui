@@ -6019,6 +6019,7 @@ dependencies = [
  "base64 0.22.1",
  "dunce",
  "ignore",
+ "libc",
  "pollster 1.0.1",
  "ring",
  "rustls",
