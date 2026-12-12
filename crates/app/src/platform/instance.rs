@@ -15,7 +15,7 @@ use std::ffi::OsString;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gentle_core::workspace_commands::{Command as WorkspaceCommand, Reply as WorkspaceReply};
 use serde::{Deserialize, Serialize};
@@ -68,10 +68,12 @@ pub enum Incoming {
         op: serde_json::Value,
         reply: std::sync::mpsc::Sender<serde_json::Value>,
     },
-    /// A `gentle-screen` desktop-control request and where its answer goes.
+    /// A `gentle-screen` desktop-control request, where its answer goes, and
+    /// when its requester stops waiting for it.
     Screen {
         request: serde_json::Value,
         reply: std::sync::mpsc::Sender<serde_json::Value>,
+        deadline: Instant,
     },
 }
 
@@ -216,6 +218,14 @@ fn browser_at(
 pub fn screen(request: &serde_json::Value, timeout: Duration) -> Result<serde_json::Value, String> {
     let path = running_record().ok_or("no data folder to find the Gentle Shell app in")?;
     screen_at(&path, request, timeout)
+}
+
+/// The pid of the running app `gentle-screen` asks: the one Gentle Shell
+/// input never reaches.
+pub fn screen_app_pid() -> Option<u32> {
+    read_record(&running_record()?)
+        .ok()
+        .map(|record| record.pid)
 }
 
 fn screen_at(
@@ -453,13 +463,19 @@ fn answer_screen(
     tx: &async_channel::Sender<Incoming>,
 ) {
     let (reply, answer) = std::sync::mpsc::channel();
+    let deadline = Instant::now() + SCREEN_WAIT;
     let answer = if tx
-        .send_blocking(Incoming::Screen { request, reply })
+        .send_blocking(Incoming::Screen {
+            request,
+            reply,
+            deadline,
+        })
         .is_err()
     {
         gentle_core::screen::error("closed", "the app is closing")
     } else {
-        answer.recv_timeout(SCREEN_WAIT).unwrap_or_else(|_| {
+        let left = deadline.saturating_duration_since(Instant::now());
+        answer.recv_timeout(left).unwrap_or_else(|_| {
             gentle_core::screen::error("declined", "the user didn't answer in time")
         })
     };

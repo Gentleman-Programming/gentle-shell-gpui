@@ -36,9 +36,9 @@ instead of claiming the validation passed. The project's own test suites \
 --window <id>` shows it to you, `click <id> <x> <y>` (pixels of that screenshot), `type <id> \"text\"`, \
 `key <id> cmd+s`, `scroll <id> 300`, then a screenshot again to check; `quit <pid>` when done. Run \
 `gentle-screen` alone for every command.
-- All mouse and keyboard input needs a 30-minute desktop-control grant, even for an app you launched. \
-Gentle Shell asks again after Stop, expiry or restart, confirms detected risks, and never drives \
-password managers, system settings or itself. When asked to operate the user's apps, use the same \
+- Input reaches apps you launched (and their children) as before. Any other app needs a 30-minute \
+desktop-control grant: Gentle Shell asks again after Stop, expiry or restart, confirms detected risks, \
+and never drives password managers, system settings or itself. When asked to operate the user's apps, use the same \
 tool. What is no window (the taskbar, the desktop, an icon) takes `click --screen <x> <y>` or \
 `scroll --screen <dy>`, in pixels of the whole-screen screenshot. Touch the user's apps only when the task needs them. If the answer is `declined`, don't retry \
 without asking; `blocked`, that app is never reachable; `covered`, take a screenshot and try again; \

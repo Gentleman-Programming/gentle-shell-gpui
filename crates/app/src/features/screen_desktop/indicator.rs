@@ -14,7 +14,8 @@ impl Render for Indicator {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.set_rem_size(cx.theme().font_size);
         let label = panic::label(cx);
-        let shortcut = if panic::is_set(cx) {
+        // Key caps only for a shortcut that is watched and works everywhere.
+        let shortcut = if panic::promised(cx) {
             h_flex()
                 .gap_1()
                 .flex_wrap()
@@ -36,8 +37,11 @@ impl Render for Indicator {
                         .debug_selector(move || format!("control-key-{cap}"))
                 }))
         } else {
-            // An unbound action is not a key cap.
-            div().text_xs().text_color(ui::muted()).child(label)
+            // An unbound or unwatched shortcut is not a key cap.
+            div()
+                .text_xs()
+                .text_color(ui::muted())
+                .child(panic::not_promised(cx))
         };
         let banner = ui::island(cx)
             .debug_selector(|| "control-banner".into())
@@ -191,11 +195,37 @@ mod tests {
         cx.update(|cx| assert_eq!(cx.windows(), vec![host.into()]));
     }
 
+    /// A shortcut nothing watches (Wayland, a hot key another app holds) is
+    /// never drawn as keys to press: the strip says it doesn't work.
+    #[gpui_kit::test]
+    fn an_unwatched_shortcut_is_not_shown_as_keys(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::app::bind_keys_from(gentle_core::keymap::parse("{}"), cx);
+        });
+        let (_, cx) = cx.add_window_view(|_, _| super::Indicator);
+        cx.run_until_parked();
+        let keys = if cfg!(target_os = "macos") {
+            "control-key-⌃⌥⎋"
+        } else {
+            "control-key-Esc"
+        };
+        assert!(cx.debug_bounds(keys).is_none());
+        assert!(cx.debug_bounds("control-stop-keys").is_some());
+        cx.update(|_, cx| {
+            assert_eq!(
+                super::panic::not_promised(cx),
+                crate::shared::language::text(cx, "screen_desktop.stop.unsupported")
+            );
+        });
+    }
+
     #[gpui_kit::test]
     fn desktop_hint_follows_keyboard_settings(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
             crate::app::bind_keys_from(gentle_core::keymap::parse("{}"), cx);
+            super::panic::promise_for_test(true, cx);
         });
         let (view, cx) = cx.add_window_view(|_, _| super::Indicator);
         cx.run_until_parked();
@@ -215,6 +245,8 @@ mod tests {
                 ),
                 cx,
             );
+            // A grant on re-arms with the new keys.
+            super::panic::promise_for_test(true, cx);
         });
         view.update(cx, |_, cx| cx.notify());
         cx.run_until_parked();
@@ -266,6 +298,7 @@ mod tests {
         cx.update(|cx| {
             gpui_kit::init(cx);
             crate::app::bind_keys_from(gentle_core::keymap::parse("{}"), cx);
+            super::panic::promise_for_test(true, cx);
         });
         let (view, cx) = cx.add_window_view(|_, _| super::Indicator);
         for (width, height, language) in

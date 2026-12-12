@@ -5,8 +5,9 @@
 //! runs them through the OS (`features/screen`); this module only reads and
 //! words them.
 //!
-//! Mouse and keyboard input require a live grant ([`crate::screen_desktop`]).
-//! Launch tracking only identifies processes and their descendants.
+//! Input reaches apps `gentle-screen launch` started (and their child
+//! processes) as always: see [`is_launched`]. Any other app needs the user's
+//! live desktop-control grant ([`crate::screen_desktop`]).
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -44,11 +45,13 @@ pub enum Op {
         #[serde(default)]
         pid: Option<u32>,
     },
-    /// Click at `x`, `y` in the window (its screenshot's pixels).
+    /// Click at `x`, `y` in the window (its screenshot's pixels), or at a
+    /// point of the whole screen with `screen` (desktop control only).
     Click {
-        /// `None`: a point of the whole screen (desktop control only).
         #[serde(default)]
         window: Option<u64>,
+        #[serde(default)]
+        screen: bool,
         x: f64,
         y: f64,
         #[serde(default)]
@@ -60,11 +63,13 @@ pub enum Op {
     Type { window: u64, text: String },
     /// Press keys: `enter`, `cmd+s`, `ctrl+shift+tab`; several, spaced.
     Key { window: u64, keys: String },
-    /// Scroll by `dy` (positive is down) at `x`, `y`, or the window's middle.
+    /// Scroll by `dy` (positive is down) at `x`, `y`, or the window's middle;
+    /// with `screen`, of the whole screen (desktop control only).
     Scroll {
-        /// `None`: a point of the whole screen (desktop control only).
         #[serde(default)]
         window: Option<u64>,
+        #[serde(default)]
+        screen: bool,
         #[serde(default)]
         x: Option<f64>,
         #[serde(default)]
@@ -122,8 +127,9 @@ pub fn error(kind: &str, message: impl Into<String>) -> Value {
     json!({ "error": { "kind": kind, "message": message.into() } })
 }
 
-/// Whether `pid` is tracked by `launch` or descends from a tracked process.
-/// This is metadata for window discovery, never permission to send input.
+/// Whether input may reach a window of `pid` without a desktop-control
+/// grant: it is a process `launch` started, or one of their children
+/// (`parent` names a process's parent).
 pub fn is_launched(pid: u32, launched: &[u32], parent: impl Fn(u32) -> Option<u32>) -> bool {
     let mut current = Some(pid);
     // A process tree is shallow; the bound only guards a cycle.
@@ -294,9 +300,9 @@ gentle-screen: launch desktop apps, look at their windows and use them
   gentle-screen --json '<op>'
 
 x and y are pixels of that window's screenshot (with --screen, of the whole
-screen's). Every click, scroll, key and text entry needs an active desktop-control
-grant in Gentle Shell, even after `launch`. Listing windows and taking screenshots
-do not require a grant. Answers {\"ok\": …} or {\"error\": {\"kind\", \"message\"}} (exit 1).";
+screen's). Input reaches apps `launch` started; any other app (and every
+--screen point) needs an active desktop-control grant in Gentle Shell. Listing
+windows and taking screenshots do not require a grant. Answers {\"ok\": …} or {\"error\": {\"kind\", \"message\"}} (exit 1).";
 
 /// The op in `gentle-screen`'s arguments.
 pub fn parse_args(args: &[String]) -> Result<Op, String> {
@@ -327,7 +333,16 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
     let flag = |name: &str| flags.iter().find(|(f, _)| *f == name).and_then(|(_, v)| *v);
     let has = |name: &str| flags.iter().any(|(f, _)| *f == name);
     if let Some(json) = flag("--json") {
-        return serde_json::from_str(json).map_err(|e| format!("--json: {e}"));
+        let op: Op = serde_json::from_str(json).map_err(|e| format!("--json: {e}"))?;
+        // A missing window is never taken for the whole screen.
+        return match op {
+            Op::Click { window, screen, .. } | Op::Scroll { window, screen, .. }
+                if window.is_some() == screen =>
+            {
+                Err("--json: click and scroll need a window or \"screen\": true, not both".into())
+            }
+            op => Ok(op),
+        };
     }
     let usage = || USAGE.to_string();
     let word = |n: usize| words.get(n).copied().ok_or_else(usage);
@@ -375,13 +390,15 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
         }),
         "click" => {
             // `--screen`: a point of the whole screen, with no window word.
-            let (window, at) = if has("--screen") {
+            let screen = has("--screen");
+            let (window, at) = if screen {
                 (None, 1)
             } else {
                 (Some(window()?), 2)
             };
             Ok(Op::Click {
                 window,
+                screen,
                 x: number(word(at)?, "x")?,
                 y: number(word(at + 1)?, "y")?,
                 button: if has("--right") {
@@ -421,13 +438,15 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
                     Ok::<_, String>((number(x.trim(), "x")?, number(y.trim(), "y")?))
                 })
                 .transpose()?;
-            let (window, first) = if has("--screen") {
+            let screen = has("--screen");
+            let (window, first) = if screen {
                 (None, 1)
             } else {
                 (Some(window()?), 2)
             };
             Ok(Op::Scroll {
                 window,
+                screen,
                 dy: number(word(first)?, "dy")?,
                 x: at.map(|a| a.0),
                 y: at.map(|a| a.1),
@@ -469,6 +488,7 @@ mod tests {
             parse_args(&args("click 42 10 20.5 --double")).unwrap(),
             Op::Click {
                 window: Some(42),
+                screen: false,
                 x: 10.,
                 y: 20.5,
                 button: Button::Left,
@@ -487,6 +507,7 @@ mod tests {
             parse_args(&args("scroll 42 300 --at 5,6")).unwrap(),
             Op::Scroll {
                 window: Some(42),
+                screen: false,
                 x: Some(5.),
                 y: Some(6.),
                 dy: 300.
@@ -506,6 +527,7 @@ mod tests {
             serde_json::from_str::<Op>(json).unwrap(),
             Op::Click {
                 window: Some(7),
+                screen: false,
                 x: 1.,
                 y: 2.,
                 button: Button::Left,
@@ -529,7 +551,7 @@ mod tests {
     }
 
     #[test]
-    fn launch_tracking_includes_descendants_but_not_unrelated_apps() {
+    fn input_reaches_launched_apps_and_their_children_only() {
         // 100 launched 200, which started 300; 500 is the user's.
         let parent = |pid: u32| match pid {
             300 => Some(200),
@@ -684,6 +706,7 @@ mod screen_point_tests {
             parse_args(&args("click --screen 1722 1416")).unwrap(),
             Op::Click {
                 window: None,
+                screen: true,
                 x: 1722.,
                 y: 1416.,
                 button: Button::Left,
@@ -694,15 +717,61 @@ mod screen_point_tests {
             parse_args(&args("scroll --screen 300 --at 10,20")).unwrap(),
             Op::Scroll {
                 window: None,
+                screen: true,
                 x: Some(10.),
                 y: Some(20.),
                 dy: 300.
             }
         );
-        // The tool's JSON simply leaves the window out.
-        let op: Op = serde_json::from_value(serde_json::json!({"op":"click","x":5,"y":6})).unwrap();
+        // The tool's JSON says so with `screen: true`.
+        let op = parse_args(&[
+            "--json".into(),
+            r#"{"op":"click","screen":true,"x":5,"y":6}"#.into(),
+        ])
+        .unwrap();
         assert_eq!(op.input_window(), None);
-        assert!(matches!(op, Op::Click { window: None, .. }));
+        assert!(matches!(
+            op,
+            Op::Click {
+                window: None,
+                screen: true,
+                ..
+            }
+        ));
+    }
+
+    /// A missing window is never read as "the whole screen": click and
+    /// scroll name a window or say `screen: true`, never both or neither.
+    #[test]
+    fn a_point_of_the_screen_must_be_asked_for_explicitly() {
+        let json = |text: &str| parse_args(&["--json".into(), text.into()]);
+        for op in [
+            r#"{"op":"click","x":5,"y":6}"#,
+            r#"{"op":"click","screen":false,"x":5,"y":6}"#,
+            r#"{"op":"scroll","dy":3}"#,
+            r#"{"op":"click","window":7,"screen":true,"x":5,"y":6}"#,
+            r#"{"op":"scroll","window":7,"screen":true,"dy":3}"#,
+        ] {
+            assert_eq!(
+                json(op).unwrap_err(),
+                "--json: click and scroll need a window or \"screen\": true, not both",
+                "{op}"
+            );
+        }
+        assert_eq!(
+            json(r#"{"op":"scroll","screen":true,"dy":3}"#)
+                .unwrap()
+                .input_window(),
+            None
+        );
+        assert_eq!(
+            json(r#"{"op":"click","window":7,"x":5,"y":6}"#)
+                .unwrap()
+                .input_window(),
+            Some(7)
+        );
+        // Without `--screen` the words still need a window.
+        assert!(parse_args(&args("click 10 20")).is_err());
     }
 
     #[test]

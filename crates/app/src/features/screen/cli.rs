@@ -104,8 +104,9 @@ fn describe(w: &Window, launched: &Launched) -> Value {
     })
 }
 
-/// Mouse and keyboard input always requires a grant. A launch record
-/// can outlive the app or the grant and is never a substitute for one.
+/// Click, type, key or scroll. Input to an app `launch` started (or one of
+/// its children) goes as it always has; any other app needs the user's
+/// desktop-control grant.
 fn drive(op: Op) -> Result<Value, Value> {
     let Some(id) = op.input_window() else {
         return drive_screen(&op);
@@ -115,10 +116,19 @@ fn drive(op: Op) -> Result<Value, Value> {
         .iter()
         .find(|w| w.id == id)
         .ok_or_else(|| error("not_found", "no such window (see `gentle-screen windows`)"))?;
-    let epoch = authorize(w, &op)?;
+    if Launched::load().contains(w.pid) {
+        return drive_launched(w, op);
+    }
+    let epoch = authorize(w, None)?;
     if !holds(epoch) {
         return Err(stopped());
     }
+    native::input_ready().map_err(|e| error("permission", e))?;
+    native::focus(w).map_err(|e| error("failed", e))?;
+    // Input goes where the window is now, the same place just checked.
+    let now = in_front(w, &op, epoch)?;
+    let now = confirmed(&now, &op, epoch)?;
+    let w = &now;
     // Before each piece of text and each key chord: the grant still holds
     // and the target's app is still in front (a window that came forward
     // meanwhile, such as Gentle Shell asking the user, gets nothing).
@@ -131,11 +141,6 @@ fn drive(op: Op) -> Result<Value, Value> {
             Ok(())
         }
     };
-    native::input_ready().map_err(|e| error("permission", e))?;
-    native::focus(w).map_err(|e| error("failed", e))?;
-    // Input goes where the window is now, the same place just checked.
-    let now = in_front(w, &op, epoch)?;
-    let w = &now;
     let done = match op {
         Op::Click {
             x,
@@ -169,6 +174,57 @@ fn drive(op: Op) -> Result<Value, Value> {
     // Let the app react before the agent looks again.
     std::thread::sleep(Duration::from_millis(200));
     Ok(ok(json!({ "done": true })))
+}
+
+/// Input to a window of an app `launch` started: no grant, blocklist or
+/// risk check, exactly as before desktop control existed.
+fn drive_launched(w: &Window, op: Op) -> Result<Value, Value> {
+    native::input_ready().map_err(|e| error("permission", e))?;
+    native::focus(w).map_err(|e| error("failed", e))?;
+    let done = match op {
+        Op::Click {
+            x,
+            y,
+            button,
+            count,
+            ..
+        } => {
+            inside(w, x, y)?;
+            native::click(w, x, y, button, count)
+        }
+        Op::Type { text, .. } => native::type_text(w, &text),
+        Op::Key { keys, .. } => parse_keys(&keys)
+            .map_err(|e| e.to_string())
+            .and_then(|chords| chords.iter().try_for_each(|c| native::key(w, c))),
+        Op::Scroll { x, y, dy, .. } => {
+            let (x, y) = (x.unwrap_or(w.width / 2.), y.unwrap_or(w.height / 2.));
+            inside(w, x, y)?;
+            native::scroll(w, x, y, dy)
+        }
+        _ => Ok(()),
+    };
+    done.map_err(|e| error("failed", e))?;
+    // Let the app react before the agent looks again.
+    std::thread::sleep(Duration::from_millis(200));
+    Ok(ok(json!({ "done": true })))
+}
+
+/// With `w` in front, read the risk of `op` (the readers ask the system for
+/// the focused element or the one under a screen point, so the target must
+/// be in front first) and have the user confirm it. Asking brings Gentle
+/// Shell forward, so the target is focused and checked again. Gives the
+/// window as listed now.
+fn confirmed(w: &Window, op: &Op, epoch: u64) -> Result<Window, Value> {
+    let (under, focus) = read_target(w, op);
+    // Judged on the whole labels; only the reason's start travels.
+    let Some(risk) = op_risk(op, under.as_deref(), focus.as_ref()).map(capped) else {
+        return Ok(w.clone());
+    };
+    if authorize(w, Some(risk))? != epoch {
+        return Err(stopped());
+    }
+    native::focus(w).map_err(|e| error("failed", e))?;
+    in_front(w, op, epoch)
 }
 
 /// Send nothing unless the input would reach `w`'s app: after focusing
@@ -224,30 +280,17 @@ fn drive_screen(op: &Op) -> Result<Value, Value> {
     };
     inside(&screen, x, y)?;
     let owner = native::window_at(x, y).map_err(|e| error("failed", e))?;
-    let epoch = authorize(&owner, op)?;
+    let epoch = authorize(&owner, None)?;
     native::input_ready().map_err(|e| error("permission", e))?;
-    // Asking the user brought Gentle Shell forward: give the point back.
-    if !holds(epoch) {
-        return Err(stopped());
-    }
-    let _ = native::focus(&owner);
-    // Only into the app approved: a window that came over the point meanwhile
-    // gets nothing.
-    let mut there = false;
-    for attempt in 0..5 {
-        if !holds(epoch) {
+    point_in_front(&owner, x, y, epoch)?;
+    // The risk is read with the owner in front; confirming it brings
+    // Gentle Shell forward, so give the point back again.
+    let (under, _) = read_target(&owner, op);
+    if let Some(risk) = op_risk(op, under.as_deref(), None).map(capped) {
+        if authorize(&owner, Some(risk))? != epoch {
             return Err(stopped());
         }
-        there = native::window_at(x, y).is_ok_and(|now| now.pid == owner.pid);
-        if there {
-            break;
-        }
-        if attempt < 4 {
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    }
-    if !there {
-        return Err(input_error(COVERED.into()));
+        point_in_front(&owner, x, y, epoch)?;
     }
     let done = match *op {
         Op::Click { button, count, .. } => native::click(&screen, x, y, button, count),
@@ -258,6 +301,28 @@ fn drive_screen(op: &Op) -> Result<Value, Value> {
     // Let the app react before the agent looks again.
     std::thread::sleep(Duration::from_millis(200));
     Ok(ok(json!({ "done": true })))
+}
+
+/// Focus `owner` and wait (up to half a second) until the window at the
+/// screen point `x`, `y` is its app's: a window that came over the point
+/// gets nothing.
+fn point_in_front(owner: &Window, x: f64, y: f64, epoch: u64) -> Result<(), Value> {
+    if !holds(epoch) {
+        return Err(stopped());
+    }
+    let _ = native::focus(owner);
+    for attempt in 0..5 {
+        if !holds(epoch) {
+            return Err(stopped());
+        }
+        if native::window_at(x, y).is_ok_and(|now| now.pid == owner.pid) {
+            return Ok(());
+        }
+        if attempt < 4 {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    Err(input_error(COVERED.into()))
 }
 
 const STOPPED: &str = "desktop control ended";
@@ -300,19 +365,21 @@ fn identity(w: &Window) -> AppIdentity {
     }
 }
 
-/// Check the blocklist before reading the target, then ask the running app.
-fn authorize(w: &Window, op: &Op) -> Result<u64, Value> {
+/// Why input may never reach `app`: the blocklist, with the running Gentle
+/// Shell known by its instance record's pid.
+fn blocked(app: &AppIdentity) -> Option<Value> {
+    let own = crate::platform::instance::screen_app_pid().unwrap_or(u32::MAX);
+    gentle_core::screen_blocklist::blocked_reason(app, own)
+        .map(|reason| error("blocked", format!("gentle-screen never drives {reason}")))
+}
+
+/// Check the blocklist, then ask the running app for the grant's epoch,
+/// with the user's confirmation of `risk` when there is one.
+fn authorize(w: &Window, risk: Option<gentle_core::screen_risk::Risk>) -> Result<u64, Value> {
     let app = identity(w);
-    if let Some(reason) = gentle_core::screen_blocklist::blocked_reason(&app, u32::MAX) {
-        return Err(error(
-            "blocked",
-            format!("gentle-screen never drives {reason}"),
-        ));
+    if let Some(refused) = blocked(&app) {
+        return Err(refused);
     }
-    // The grant is required even if the reader finds no risk signal.
-    let (under, focus) = read_target(w, op);
-    // Judged on the whole labels; only the reason's start travels.
-    let risk = op_risk(op, under.as_deref(), focus.as_ref()).map(capped);
     let request = json!({ "op": "authorize", "app": app, "risk": risk });
     let wait = crate::platform::instance::SCREEN_WAIT + Duration::from_secs(5);
     granted(ask_app(&request, wait), &w.app)
@@ -472,13 +539,8 @@ fn launch(
         if let Some(w) = found {
             if !launched.contains(w.pid) {
                 // Matched by name only: never adopt an app input may not reach.
-                if let Some(reason) =
-                    gentle_core::screen_blocklist::blocked_reason(&identity(&w), u32::MAX)
-                {
-                    return Err(error(
-                        "blocked",
-                        format!("gentle-screen never drives {reason}"),
-                    ));
+                if let Some(refused) = blocked(&identity(&w)) {
+                    return Err(refused);
                 }
                 launched.pids.push(w.pid);
                 launched.save();
@@ -521,7 +583,8 @@ fn kill(pid: u32) {
         .status();
 }
 
-/// Launch tracking for discovery and quit, never permission to send input.
+/// The apps `launch` started: input reaches them (and their children)
+/// without a grant, and `quit` stops only them.
 struct Launched {
     pids: Vec<u32>,
 }
@@ -564,7 +627,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn no_grant_or_no_app_refuses_input_even_for_launched_apps() {
+    fn no_grant_or_no_app_refuses_input_to_the_users_apps() {
         for answer in [
             error("not_granted", "desktop control is off"),
             error("not_granted", "the Gentle Shell app isn't running"),

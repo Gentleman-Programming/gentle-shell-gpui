@@ -1,8 +1,8 @@
 // Gentle Shell GPUI: the `screen` tool. Agents launch desktop apps, look at
 // their windows and use them, through `gentle-screen` (the app's command);
-// screenshots reach the agent without a grant. All mouse and keyboard input
-// needs the user's desktop-control grant. Written by the app; edits here
-// are overwritten.
+// screenshots reach the agent without a grant. Input reaches apps this tool
+// launched; any other app needs the user's desktop-control grant. Written by
+// the app; edits here are overwritten.
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
@@ -61,8 +61,8 @@ export default function gentleScreen(pi: ExtensionAPI) {
 			"launch {command: [program, ...args], app?, cwd?, wait?} starts it and answers its first window (app names the app when the command hands off, e.g. ['open', '-a', 'Calculator'] with app 'Calculator'). " +
 			"windows {app?, pid?} lists windows (frontmost first). screenshot {window | app | pid} shows you a window (or the whole screen with none). " +
 			"click {window, x, y, button?, count?}, type {window, text}, key {window, keys: 'enter', 'cmd+s', 'ctrl+shift+tab'}, scroll {window, dy, x?, y?}: x and y are pixels of that window's screenshot. " +
-			"click and scroll without a window act at a point of the whole-screen screenshot (the taskbar, the desktop, an icon), for the user's apps. " +
-			"quit {pid} stops an app you launched. Every click, scroll, key and type operation requires desktop control, even in apps you launched. Gentle Shell asks the user for a 30-minute grant before the first input and again after Stop, expiry or restart. It asks them to confirm detected risky input (pressing Send, Pay or Delete, Return in a message box), and never reaches password managers, system settings or Gentle Shell itself. Don't touch the user's apps unless the task needs them. When nothing was sent, the error kind says why: not_allowed (desktop control is off and the user didn't turn it on), declined (the user said no; don't retry it without asking them), blocked (never reachable), covered (another window is in front; take a screenshot and try again), stopped (the user ended control; ask before going on). Take a screenshot after each step to check it.",
+			"click and scroll with screen: true instead of a window act at a point of the whole-screen screenshot (the taskbar, the desktop, an icon), for the user's apps. " +
+			"quit {pid} stops an app you launched. Input reaches apps you launched (and their children) as before. Any other app needs desktop control: Gentle Shell asks the user for a 30-minute grant before the first input and again after Stop, expiry or restart. It asks them to confirm detected risky input (pressing Send, Pay or Delete, Return in a message box), and never reaches password managers, system settings or Gentle Shell itself. Don't touch the user's apps unless the task needs them. When nothing was sent, the error kind says why: not_allowed (desktop control is off and the user didn't turn it on), declined (the user said no; don't retry it without asking them), blocked (never reachable), covered (another window is in front; take a screenshot and try again), stopped (the user ended control; ask before going on). Take a screenshot after each step to check it.",
 		parameters: Type.Object({
 			op: StringEnum(OPS, { description: "What to do" }),
 			command: Type.Optional(Type.Array(Type.String(), { description: "launch: the program and its arguments" })),
@@ -71,6 +71,7 @@ export default function gentleScreen(pi: ExtensionAPI) {
 			wait: Type.Optional(Type.Number({ description: "launch: seconds to wait for a window (20)" })),
 			pid: Type.Optional(Type.Number()),
 			window: Type.Optional(Type.Number({ description: "A window id from windows or launch" })),
+			screen: Type.Optional(Type.Boolean({ description: "click, scroll: true for a point of the whole screen, without a window" })),
 			x: Type.Optional(Type.Number()),
 			y: Type.Optional(Type.Number()),
 			button: Type.Optional(StringEnum(["left", "right", "middle"])),

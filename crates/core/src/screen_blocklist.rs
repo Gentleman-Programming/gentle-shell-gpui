@@ -3,6 +3,9 @@
 //! and the known password managers. Ported from Gentle Dot's blocklist
 //! (macOS and Windows), with a Linux list of its own.
 //!
+//! This app is matched only by its running instance's pid, never by name or
+//! id, so another build (an isolated development copy) stays reachable.
+//!
 //! An app is matched by its id (macOS bundle id, Windows executable stem,
 //! Linux executable name) or, without one, by its name. An id also blocks
 //! its dotted children (`com.apple.Passwords` blocks
@@ -32,11 +35,6 @@ pub const UNIDENTIFIED: &str = "an app that can't be identified";
 pub const OWN_LABEL: &str = "Gentle Shell";
 
 const MACOS: &[Entry] = &[
-    Entry {
-        label: OWN_LABEL,
-        ids: &["io.github.ismaelosuna7824.gentle-shell-gpui"],
-        names: &["Gentle Shell", "gentle-shell-gpui"],
-    },
     Entry {
         label: "System Settings",
         ids: &["com.apple.systempreferences"],
@@ -105,11 +103,6 @@ const MACOS: &[Entry] = &[
 ];
 
 const WINDOWS: &[Entry] = &[
-    Entry {
-        label: OWN_LABEL,
-        ids: &["gentle-shell-gpui"],
-        names: &["Gentle Shell"],
-    },
     Entry {
         label: "Settings",
         ids: &["systemsettings"],
@@ -185,11 +178,6 @@ const WINDOWS: &[Entry] = &[
 /// Linux: settings managers of the common desktops, polkit authentication
 /// agents, pinentry and keyring prompts, screen lockers, and password managers.
 const LINUX: &[Entry] = &[
-    Entry {
-        label: OWN_LABEL,
-        ids: &["gentle-shell-gpui", "dev.gentle-shell.gpui"],
-        names: &["Gentle Shell"],
-    },
     Entry {
         label: "Settings",
         ids: &[
@@ -331,8 +319,8 @@ fn id_matches(id: &str, blocked: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('.'))
 }
 
-/// Why input may not reach `app`, or `None` when it may. `own_pid` catches
-/// this app even when it runs as an unbundled development build.
+/// Why input may not reach `app`, or `None` when it may. `own_pid` is the
+/// running Gentle Shell's (its instance record's), the only way it is caught.
 pub fn blocked_reason(app: &AppIdentity, own_pid: u32) -> Option<&'static str> {
     blocked_reason_on(PLATFORM, app, own_pid)
 }
@@ -391,24 +379,28 @@ mod tests {
         }
     }
 
+    /// Another Gentle Shell (an isolated development copy, a second build)
+    /// is an ordinary app: only the running instance's own pid is blocked.
     #[test]
-    fn this_app_is_blocked_by_its_id() {
-        assert_eq!(
-            reason(
+    fn another_gentle_shell_is_not_blocked_by_its_name_or_id() {
+        for (platform, id) in [
+            (
                 Platform::MacOs,
-                Some("io.github.ismaelosuna7824.gentle-shell-gpui"),
-                "x"
+                "io.github.ismaelosuna7824.gentle-shell-gpui",
             ),
-            Some(OWN_LABEL)
-        );
-        assert_eq!(
-            reason(Platform::Windows, Some("gentle-shell-gpui"), "x"),
-            Some(OWN_LABEL)
-        );
-        assert_eq!(
-            reason(Platform::Linux, Some("gentle-shell-gpui"), "x"),
-            Some(OWN_LABEL)
-        );
+            (Platform::MacOs, "gentle-shell-gpui"),
+            (Platform::Windows, "gentle-shell-gpui"),
+            (
+                Platform::Windows,
+                r"C:\dev\target\release\gentle-shell-gpui.exe",
+            ),
+            (Platform::Linux, "gentle-shell-gpui"),
+            (Platform::Linux, "dev.gentle-shell.gpui"),
+        ] {
+            assert_eq!(reason(platform, Some(id), "Gentle Shell"), None, "{id}");
+            assert_eq!(reason(platform, None, "gentle-shell-gpui"), None);
+            assert_eq!(reason(platform, None, "Gentle Shell"), None);
+        }
     }
 
     #[test]
@@ -518,15 +510,6 @@ mod tests {
             name: "x".into(),
         };
         assert_eq!(blocked_reason(&me, OWN_PID), Some(OWN_LABEL));
-        let own_id = if cfg!(target_os = "macos") {
-            "io.github.ismaelosuna7824.gentle-shell-gpui"
-        } else {
-            "gentle-shell-gpui"
-        };
-        assert_eq!(
-            blocked_reason(&app(Some(own_id), "x"), OWN_PID),
-            Some(OWN_LABEL)
-        );
         let host = if cfg!(target_os = "macos") {
             ("com.apple.keychainaccess", "Keychain Access")
         } else if cfg!(windows) {

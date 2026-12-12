@@ -1,12 +1,16 @@
-//! Every mouse and keyboard operation requires the user's in-memory grant,
-//! including input to processes started by `gentle-screen launch`.
+//! Mouse and keyboard input to the user's apps (any app `gentle-screen
+//! launch` didn't start) requires the user's in-memory grant.
 //!
 //! The grant lasts [`SESSION_MS`] and ends at once with Stop, the panic
 //! shortcut or its timeout; every end bumps the epoch, so input asked for
 //! under an earlier grant is refused. Yolo mode (skip risky-action
-//! confirmations for [`YOLO_MS`]) has its own switch and ends with the
-//! grant, so a new grant always starts with confirmations on. Ported from
-//! Gentle Dot's computer-control session.
+//! confirmations, at most [`YOLO_MS`] and never past the grant) has its own
+//! switch and ends with the grant, so a new grant always starts with
+//! confirmations on. A "no" pauses grant requests for [`DECLINE_PAUSE_MS`].
+//! Times are a [`Clock`]'s session time. Ported from Gentle Dot's
+//! computer-control session.
+
+use std::cell::Cell;
 
 use crate::screen_blocklist::{AppIdentity, blocked_reason};
 
@@ -14,6 +18,47 @@ pub mod chord;
 
 pub const SESSION_MS: u64 = 30 * 60 * 1000;
 pub const YOLO_MS: u64 = 60 * 60 * 1000;
+/// How long after the user declines a grant the agent's next requests are
+/// refused without asking again.
+pub const DECLINE_PAUSE_MS: u64 = 60 * 1000;
+
+/// Why a grant request is refused during [`DECLINE_PAUSE_MS`].
+pub const DECLINED_RECENTLY: &str =
+    "the user just said no to desktop control; ask them in the conversation before trying again";
+
+/// The time grants are measured in: milliseconds that advance by whichever
+/// clock advanced more since the last reading, the monotonic one or the
+/// wall clock. The monotonic clock of macOS and Linux stops while the
+/// computer sleeps and the wall clock can be changed, so neither alone can
+/// end a grant on time. A wall clock that goes back ends everything live.
+#[derive(Debug)]
+pub struct Clock {
+    /// The last readings (monotonic, wall) and the session time then.
+    last: Cell<(u64, u64, u64)>,
+}
+
+impl Clock {
+    pub fn new(mono_ms: u64, wall_ms: u64) -> Self {
+        Self {
+            last: Cell::new((mono_ms, wall_ms, 0)),
+        }
+    }
+
+    /// The session time at these readings; it never runs backwards.
+    pub fn now(&self, mono_ms: u64, wall_ms: u64) -> u64 {
+        let (mono, wall, time) = self.last.get();
+        let ran = mono_ms.saturating_sub(mono);
+        let step = if wall_ms < wall {
+            // Past the end of any grant, yolo or pause still on.
+            ran.max(SESSION_MS.max(YOLO_MS).max(DECLINE_PAUSE_MS))
+        } else {
+            ran.max(wall_ms - wall)
+        };
+        let now = time.saturating_add(step);
+        self.last.set((mono_ms.max(mono), wall_ms, now));
+        now
+    }
+}
 
 /// Why a grant ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +73,7 @@ pub struct Session {
     ends_at: Option<u64>,
     epoch: u64,
     yolo_ends_at: Option<u64>,
+    declined_at: Option<u64>,
 }
 
 impl Default for Session {
@@ -41,6 +87,7 @@ impl Default for Session {
             ends_at: None,
             epoch: RandomState::new().hash_one(()),
             yolo_ends_at: None,
+            declined_at: None,
         }
     }
 }
@@ -87,9 +134,24 @@ impl Session {
         true
     }
 
-    /// Turns yolo mode on for [`YOLO_MS`], or off.
+    /// Turns yolo mode on for [`YOLO_MS`] but never past the grant's end
+    /// (without a grant it stays off), or off.
     pub fn set_yolo(&mut self, on: bool, now_ms: u64) {
-        self.yolo_ends_at = on.then_some(now_ms + YOLO_MS);
+        self.yolo_ends_at = on
+            .then_some(now_ms + YOLO_MS)
+            .zip(self.ends_at(now_ms))
+            .map(|(yolo, grant)| yolo.min(grant));
+    }
+
+    /// The user declined a grant at `now_ms`: refuse requests without
+    /// asking for [`DECLINE_PAUSE_MS`].
+    pub fn decline(&mut self, now_ms: u64) {
+        self.declined_at = Some(now_ms);
+    }
+
+    fn declined_recently(&self, now_ms: u64) -> bool {
+        self.declined_at
+            .is_some_and(|at| now_ms < at.saturating_add(DECLINE_PAUSE_MS))
     }
 
     /// Ends the grant (with [`End::Timeout`]) and yolo mode once `now_ms`
@@ -115,8 +177,8 @@ pub enum Access {
     Blocked(&'static str),
 }
 
-/// Launch history is not authority: only the blocklist and the live grant
-/// determine whether input may reach this app.
+/// For an app `launch` didn't start, only the blocklist and the live grant
+/// determine whether input may reach it (launched apps never ask).
 pub fn access(session: &Session, now_ms: u64, app: &AppIdentity, own_pid: u32) -> Access {
     // First: a blocked app is never reached, launched or not.
     if let Some(reason) = blocked_reason(app, own_pid) {
@@ -195,6 +257,10 @@ pub fn answer(session: &Session, now_ms: u64, own_pid: u32, request: &Request) -
             Access::Blocked(label) => Answer::Refuse {
                 kind: "blocked",
                 message: format!("desktop control never drives {label}"),
+            },
+            Access::NotGranted if session.declined_recently(now_ms) => Answer::Refuse {
+                kind: "declined",
+                message: DECLINED_RECENTLY.into(),
             },
             Access::NotGranted => Answer::AskGrant,
         },
@@ -318,18 +384,66 @@ mod tests {
         assert_eq!(session.epoch(), initial.wrapping_add(1));
     }
 
+    /// Yolo never outlives the grant it skips confirmations for: it ends
+    /// when the grant does, and there is none without a grant.
     #[test]
-    fn yolo_lasts_an_hour_then_turns_itself_off() {
+    fn yolo_ends_with_the_grant_at_the_latest() {
         let mut session = Session::default();
         session.set_yolo(true, NOW);
-        assert!(session.yolo(NOW + YOLO_MS - 1));
-        assert_eq!(session.yolo_ends_at(NOW), Some(NOW + YOLO_MS));
-        assert!(!session.yolo(NOW + YOLO_MS));
-        assert!(session.expire(NOW + YOLO_MS));
-        assert!(!session.expire(NOW + YOLO_MS + 1));
+        assert!(!session.yolo(NOW), "no grant, no yolo");
+        session.grant(NOW);
+        session.set_yolo(true, NOW + 60_000);
+        assert_eq!(session.yolo_ends_at(NOW + 60_000), Some(NOW + SESSION_MS));
+        assert!(session.yolo(NOW + SESSION_MS - 1));
+        assert!(!session.yolo(NOW + SESSION_MS));
+        assert!(session.expire(NOW + SESSION_MS));
+        assert!(!session.expire(NOW + SESSION_MS + 1));
+        session.grant(NOW);
         session.set_yolo(true, NOW);
         session.set_yolo(false, NOW + 5);
         assert!(!session.yolo(NOW + 5));
+    }
+
+    /// After the user says no, the agent's next requests are refused
+    /// without asking (and without pulling the window forward) for a minute.
+    #[test]
+    fn a_decline_pauses_grant_requests_for_a_minute() {
+        let mut session = Session::default();
+        let request = Request::Authorize {
+            app: app(7, "firefox"),
+            risk: None,
+        };
+        session.decline(NOW);
+        for at in [NOW, NOW + DECLINE_PAUSE_MS - 1] {
+            assert_eq!(
+                answer(&session, at, OWN, &request),
+                Answer::Refuse {
+                    kind: "declined",
+                    message: DECLINED_RECENTLY.into()
+                }
+            );
+        }
+        assert_eq!(
+            answer(&session, NOW + DECLINE_PAUSE_MS, OWN, &request),
+            Answer::AskGrant
+        );
+        // A blocked app is still named as blocked.
+        session.decline(NOW);
+        assert!(matches!(
+            answer(
+                &session,
+                NOW,
+                OWN,
+                &Request::Authorize {
+                    app: app(7, "keepassxc"),
+                    risk: None
+                }
+            ),
+            Answer::Refuse {
+                kind: "blocked",
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -508,6 +622,52 @@ mod tests {
             "a stopped grant's input never resumes under the next one"
         );
         assert!(session.holds(initial.wrapping_add(1), NOW));
+    }
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    const MONO: u64 = 5_000;
+    const WALL: u64 = 1_700_000_000_000;
+
+    #[test]
+    fn session_time_follows_the_monotonic_clock_while_both_agree() {
+        let clock = Clock::new(MONO, WALL);
+        assert_eq!(clock.now(MONO, WALL), 0);
+        assert_eq!(clock.now(MONO + 1_000, WALL + 1_000), 1_000);
+        assert_eq!(clock.now(MONO + 1_500, WALL + 1_400), 1_500);
+    }
+
+    /// macOS and Linux monotonic clocks stop while the computer sleeps;
+    /// the wall clock doesn't, so a grant given before closing the lid is
+    /// over the next morning.
+    #[test]
+    fn time_asleep_counts_against_the_grant() {
+        let clock = Clock::new(MONO, WALL);
+        let mut session = Session::default();
+        session.grant(clock.now(MONO, WALL));
+        let night = 8 * 60 * 60 * 1000;
+        let now = clock.now(MONO + 1_000, WALL + night);
+        assert!(!session.is_active(now));
+        assert!(session.expire(now));
+    }
+
+    #[test]
+    fn a_wall_clock_set_back_ends_the_grant_and_yolo() {
+        let clock = Clock::new(MONO, WALL);
+        let mut session = Session::default();
+        session.grant(clock.now(MONO, WALL));
+        session.set_yolo(true, clock.now(MONO, WALL));
+        let now = clock.now(MONO + 1_000, WALL - 24 * 60 * 60 * 1000);
+        assert!(!session.is_active(now));
+        assert!(!session.yolo(now));
+        // Session time never runs backwards, and a new grant works as usual.
+        let later = clock.now(MONO + 2_000, WALL - 24 * 60 * 60 * 1000 + 1_000);
+        assert!(later > now);
+        session.grant(later);
+        assert!(session.is_active(clock.now(MONO + 3_000, WALL - 24 * 60 * 60 * 1000 + 2_000)));
     }
 }
 

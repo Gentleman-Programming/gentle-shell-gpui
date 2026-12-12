@@ -291,11 +291,17 @@ pub fn run(
                         continue;
                     }
                     // Desktop control asks the user in this window when it needs to.
-                    instance::Incoming::Screen { request, reply } => {
+                    instance::Incoming::Screen {
+                        request,
+                        reply,
+                        deadline,
+                    } => {
+                        let wait = deadline.saturating_duration_since(std::time::Instant::now());
                         let answered = handle.update(cx, |_, window, cx| {
                             crate::features::screen_desktop::request(
                                 request,
                                 reply.clone(),
+                                wait,
                                 window,
                                 cx,
                             )
