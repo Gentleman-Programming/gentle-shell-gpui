@@ -27,7 +27,7 @@ use serde_json::Value;
 use super::Connection;
 use super::relay::{
     self as wire, EngramAnswer, EngramRead, Exec, ExecOutput, FsChange, FsFile, FsListing,
-    FsRefusal,
+    FsRefusal, FsStamp, FsWriteRefusal,
 };
 
 /// How long past an exec's own time its answer may take to arrive: its
@@ -157,6 +157,34 @@ impl Execs {
             .unwrap_or_else(|| Err(refused("the server's answer was malformed".into())))
     }
 
+    /// Save `data` as the file `path` of the machine `connection` reaches,
+    /// while it is still as `expect` says (as it was read), and wait,
+    /// blocking, up to [`CHANGE_WAIT`] for its size and last write now. An
+    /// `Err` says why it wasn't saved, and when it was written since it was
+    /// read, how it is now ([`FsWriteRefusal::conflict`]).
+    pub fn write_file(
+        &self,
+        connection: &Connection,
+        path: &str,
+        data: &[u8],
+        expect: FsStamp,
+    ) -> Result<FsStamp, FsWriteRefusal> {
+        let refused = |message: String| FsWriteRefusal {
+            message,
+            conflict: None,
+        };
+        let answer = self
+            .ask(
+                connection,
+                "fs",
+                |id| wire::fs_write(id, path, data, expect),
+                CHANGE_WAIT,
+            )
+            .map_err(refused)?;
+        wire::parse_fs_write_answer(&answer)
+            .unwrap_or_else(|| Err(refused("the server's answer was malformed".into())))
+    }
+
     /// Send what `message` makes of a new id starting with `kind`, and
     /// wait at most `wait` for the message that answers it.
     fn ask(
@@ -191,8 +219,8 @@ impl Execs {
 
     /// Give `message` to the run or read waiting for it, when it answers
     /// one. Whether it was one: `exec_result`, `exec_error`,
-    /// `engram_result`, `fs_list_result`, `fs_read_result` and `fs_done`
-    /// always are
+    /// `engram_result`, `fs_list_result`, `fs_read_result`, `fs_done` and
+    /// `fs_write_result` always are
     /// (one nobody waits for any more is dropped), an `error` only when it
     /// names one in flight.
     pub fn deliver(&self, message: &Value) -> bool {
@@ -201,7 +229,7 @@ impl Execs {
             Some(id),
             Some(
                 "exec_result" | "exec_error" | "engram_result" | "fs_list_result"
-                | "fs_read_result" | "fs_done" | "error",
+                | "fs_read_result" | "fs_done" | "fs_write_result" | "error",
             ),
         ) = (message["id"].as_str(), kind)
         else {
@@ -467,6 +495,51 @@ mod tests {
         assert_eq!(
             execs.read_file(&client, "/w/a", 10),
             Err("/w/a is a folder, not a file".to_string())
+        );
+        drop(host.join().unwrap());
+        drop(client);
+        assert!(reader.join().unwrap().is_empty());
+    }
+
+    /// A save waits for its own answer: the file's stamp after, or the one
+    /// it has now when it was written since it was read.
+    #[test]
+    fn saves_wait_for_their_own_answers() {
+        let (client, server) = pair();
+        let execs = Arc::new(Execs::default());
+        let reader = read(&client, &execs);
+        let read_as = FsStamp {
+            len: 3,
+            modified: Some(10),
+        };
+        let now = FsStamp {
+            len: 4,
+            modified: Some(20),
+        };
+        let host = std::thread::spawn(move || {
+            let incoming = server.incoming();
+            let asked = incoming.recv_blocking().unwrap();
+            let id = asked["id"].as_str().unwrap().to_string();
+            assert_eq!(asked, wire::fs_write(&id, "/w/f", b"new!", read_as));
+            server.send(&wire::fs_write_result(&id, now)).unwrap();
+            let asked = incoming.recv_blocking().unwrap();
+            let id = asked["id"].as_str().unwrap().to_string();
+            let conflict = FsWriteRefusal {
+                message: "written since".into(),
+                conflict: Some(now),
+            };
+            server
+                .send(&wire::fs_write_refused(&id, &conflict))
+                .unwrap();
+            server
+        });
+        assert_eq!(execs.write_file(&client, "/w/f", b"new!", read_as), Ok(now));
+        assert_eq!(
+            execs.write_file(&client, "/w/f", b"mine", read_as),
+            Err(FsWriteRefusal {
+                message: "written since".into(),
+                conflict: Some(now)
+            })
         );
         drop(host.join().unwrap());
         drop(client);

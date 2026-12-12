@@ -11,7 +11,9 @@ use std::io::Read;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
-use pi_rpc::remote::relay::{FOLDER_LIMIT, FsChange, FsEntry, FsFile, FsRefusal, changes, listing};
+use pi_rpc::remote::relay::{
+    FOLDER_LIMIT, FsChange, FsEntry, FsFile, FsRefusal, FsStamp, FsWriteRefusal, changes, listing,
+};
 
 /// The folder `path`'s entries, ignored ones only with `show_ignored`,
 /// marked: one past [`FOLDER_LIMIT`] at most, so its answer
@@ -57,13 +59,52 @@ pub fn read(path: &str, limit: u64) -> Result<FsFile, String> {
     let (data, len, truncated) = first_bytes(file, meta.len(), limit).map_err(failed)?;
     Ok(FsFile {
         len,
-        modified: meta
-            .modified()
-            .ok()
-            .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
-            .map(|since| since.as_millis() as u64),
+        modified: modified(&meta),
         truncated,
         data,
+    })
+}
+
+/// When the file whose metadata `meta` is was last written, in Unix ms,
+/// when the system says.
+fn modified(meta: &std::fs::Metadata) -> Option<u64> {
+    meta.modified()
+        .ok()
+        .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
+        .map(|since| since.as_millis() as u64)
+}
+
+/// Save `data` as the regular file `path` (a symlink's target), only while
+/// it still has the size and last write `expect` says, atomically, as the
+/// app's file pane saves; its size and last write after. A file written
+/// since is left as it is, and the refusal says how it is now. Checked
+/// just before the write: one that lands between the check and the save
+/// isn't noticed.
+pub fn write(path: &str, data: &[u8], expect: FsStamp) -> Result<FsStamp, FsWriteRefusal> {
+    let failed = |error: std::io::Error| FsWriteRefusal {
+        message: format!("{path}: {error}"),
+        conflict: None,
+    };
+    let meta = std::fs::metadata(path).map_err(failed)?;
+    regular(path, &meta).map_err(|message| FsWriteRefusal {
+        message,
+        conflict: None,
+    })?;
+    let now = FsStamp {
+        len: meta.len(),
+        modified: modified(&meta),
+    };
+    if now != expect {
+        return Err(FsWriteRefusal {
+            message: format!("{path} was written since it was read"),
+            conflict: Some(now),
+        });
+    }
+    changes::atomic_write(Path::new(path), |out| out.write_all(data)).map_err(failed)?;
+    let meta = std::fs::metadata(path).map_err(failed)?;
+    Ok(FsStamp {
+        len: meta.len(),
+        modified: modified(&meta),
     })
 }
 
@@ -173,8 +214,8 @@ fn first_bytes(reader: impl Read, said: u64, limit: u64) -> std::io::Result<(Vec
 
 #[cfg(test)]
 mod tests {
-    use super::{change, first_bytes};
-    use pi_rpc::remote::relay::FsChange;
+    use super::{change, first_bytes, read, write};
+    use pi_rpc::remote::relay::{FsChange, FsStamp};
     use std::fs;
 
     /// A scratch folder of its own, removed when dropped.
@@ -195,6 +236,40 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// A save writes the file while it is as it was read, and says how it
+    /// is after; a file written since is left as it is and the refusal says
+    /// how it is now; a missing file or a folder isn't saved.
+    #[test]
+    fn a_save_writes_only_what_was_read() {
+        let dir = Scratch::new("write");
+        fs::write(dir.at("f.txt"), "old").unwrap();
+        let stamp = |path: &str| {
+            let file = read(path, 0).unwrap();
+            FsStamp {
+                len: file.len,
+                modified: file.modified,
+            }
+        };
+        let read_as = stamp(&dir.at("f.txt"));
+        let after = write(&dir.at("f.txt"), b"brand new", read_as).unwrap();
+        assert_eq!(fs::read_to_string(dir.at("f.txt")).unwrap(), "brand new");
+        assert_eq!(after, stamp(&dir.at("f.txt")));
+        assert_eq!(after.len, 9);
+
+        // Written meanwhile (by the agent): the read stamp no longer fits.
+        fs::write(dir.at("f.txt"), "the agent's").unwrap();
+        let refused = write(&dir.at("f.txt"), b"mine", after).unwrap_err();
+        assert_eq!(refused.conflict, Some(stamp(&dir.at("f.txt"))));
+        assert_eq!(fs::read_to_string(dir.at("f.txt")).unwrap(), "the agent's");
+
+        fs::create_dir(dir.at("folder")).unwrap();
+        for path in [dir.at("missing.txt"), dir.at("folder")] {
+            let refused = write(&path, b"x", after).unwrap_err();
+            assert_eq!(refused.conflict, None, "{}", refused.message);
+        }
+        assert!(fs::symlink_metadata(dir.at("missing.txt")).is_err());
     }
 
     /// Each change is made as asked; none replaces an existing entry, and a
