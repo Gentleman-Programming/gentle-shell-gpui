@@ -177,8 +177,9 @@ pub fn todo_records(tasks: &[TodoTask]) -> Value {
 fn read(source: Source, live: &Live, workspace: &Path) -> Result<Value, String> {
     match source {
         Source::GitStatus => {
-            let snapshot =
-                git::snapshot(&git::Folder::here(workspace)).ok_or("not a git repository")?;
+            // A live card polls: the read running now will do.
+            let snapshot = git::snapshot(&git::Folder::here(workspace), git::Want::Recent)
+                .ok_or("not a git repository")?;
             Ok(Value::Array(
                 snapshot
                     .files
