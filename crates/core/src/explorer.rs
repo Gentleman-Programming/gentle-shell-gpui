@@ -142,10 +142,12 @@ pub fn local_drives() -> Vec<Entry> {
 }
 
 /// The drives `exists` reports as present, one entry per letter in order.
+/// A drive is Windows syntax whatever the machine running this is, so the
+/// root always ends in the Windows separator.
 fn drives_from(exists: impl Fn(&str) -> bool) -> Vec<Entry> {
     ('A'..='Z')
         .filter_map(|letter| {
-            let root = format!("{letter}:{}", std::path::MAIN_SEPARATOR);
+            let root = format!("{letter}:\\");
             exists(&root).then_some(Entry {
                 name: root,
                 is_dir: true,
