@@ -2338,6 +2338,8 @@
   "workspace.machines.add": "Añadir una máquina",
   "workspace.machines.new_session": "Nueva sesión en esta máquina",
   "workspace.machines.terminal_home": "Un shell en la carpeta de inicio de esta máquina",
+  "workspace.machines.terminal_unix_only": "Los terminales necesitan un server Linux o macOS; {} usa Windows",
+  "workspace.machines.terminal_update_server": "Actualiza el gentle-shell-server de {} para abrir terminales ahí",
   "workspace.machines.terminal_unavailable": "Esta conexión no admite sesiones de terminal",
   "workspace.machines.terminal_silent": "La máquina no respondió a tiempo a la solicitud de terminal.",
   "workspace.machines.terminal_list_failed": "No se pudieron listar sus terminales: {}",
