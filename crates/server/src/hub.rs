@@ -1260,7 +1260,10 @@ fn host_name() -> String {
     named(
         status.as_ref().ok().and_then(|status| status.machine()),
         || {
-            let mut command = std::process::Command::new("hostname");
+            let mut command = pi_rpc::command("hostname");
+            // Keep the server's inherited working directory, not the GUI's neutral one.
+            #[cfg(windows)]
+            command.current_dir(std::env::current_dir().ok()?);
             command.stdin(std::process::Stdio::null());
             pi_rpc::output_within(&mut command, Duration::from_secs(5))
                 .filter(|(ok, _)| *ok)
