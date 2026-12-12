@@ -170,8 +170,12 @@ pub fn run(
         // fixes them, so it runs again whenever the language changes.
         cx.observe_global::<language::InterfaceLanguage>(set_menus)
             .detach();
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
+        // The main window's handle, once it is open: a diff's own window
+        // never keeps the app alive after it.
+        let main_window: Rc<std::cell::Cell<Option<AnyWindowHandle>>> = Rc::default();
+        let main = main_window.clone();
+        cx.on_window_closed(move |cx, _| {
+            if quits(main.get().as_ref(), &cx.windows()) {
                 cx.quit();
             }
         })
@@ -230,6 +234,7 @@ pub fn run(
             })
         })
         .expect("failed to open the Gentle Shell window");
+        main_window.set(Some(handle));
         let workspace = built.expect("open_window ran its build closure");
         // ⌘Q / Ctrl+Q and the menu's Quit ask first too. A key's action
         // arrives while the window is busy dispatching it: ask after.
@@ -306,6 +311,12 @@ pub fn run(
 }
 
 /// The interface size one step from the current one, in every window.
+/// Whether the app quits after a window closed: no window is left, or the
+/// main one (`None` until it opens) is gone, which leaves only diff windows.
+fn quits<T: PartialEq>(main: Option<&T>, open: &[T]) -> bool {
+    open.is_empty() || main.is_some_and(|main| !open.contains(main))
+}
+
 fn step_interface_size(step: fn(u16) -> u16, cx: &mut App) {
     let now = cx.global::<themes::Themes>().interface_size;
     themes::set_interface_size(step(now), cx);
@@ -1718,5 +1729,23 @@ mod tests {
         });
         assert_eq!(resolve(cx, "ctrl-k", &in_agent), [OpenPalette.name()]);
         assert!(resolve(cx, "super-k", &in_agent).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod quit_tests {
+    use super::quits;
+
+    #[test]
+    fn the_app_quits_with_its_main_window_not_with_a_diff_window() {
+        // A diff's window closing leaves the main one: stay.
+        assert!(!quits(Some(&1), &[1]));
+        assert!(!quits(Some(&1), &[1, 2]));
+        // The main window closing with a diff window open: quit.
+        assert!(quits(Some(&1), &[2]));
+        // Nothing left, or the main window not open yet and nothing else.
+        assert!(quits(Some(&1), &[]));
+        assert!(quits::<i32>(None, &[]));
+        assert!(!quits(None, &[2]));
     }
 }
