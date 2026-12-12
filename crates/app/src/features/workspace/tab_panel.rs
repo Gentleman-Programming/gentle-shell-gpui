@@ -1453,6 +1453,7 @@ pub(super) mod tests {
                         sidebar_compact: false,
                         tabs_sidebar_hidden: false,
                         badge_picker: None,
+                        bots: Default::default(),
                         open_menu: None,
                         workspace_rename: None,
                         tab_selection: None,
