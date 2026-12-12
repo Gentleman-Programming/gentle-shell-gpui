@@ -8,8 +8,8 @@
 //! so `gentle-device` (the agents' command) can reach it. Blocking; callers
 //! run it off the main thread.
 
-use std::path::PathBuf;
-use std::process::{Child, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use gentle_core::devices::{Device, Platform};
@@ -153,25 +153,12 @@ impl HubProcess {
         if let Some(developer) = super::sdk::xcode_developer_dir() {
             command.env("DEVELOPER_DIR", developer);
         }
-        // serve-emu adds `-camera-back/-front imagefile:<png>` to every
-        // emulator boot, and emulators before 36 exit with code 1 on that
-        // mode. It leaves the flags out when it can't write the placeholder
-        // pictures, so an older emulator gets a camera folder that is a
-        // file: creating it fails and the device boots without a camera.
-        // If that file can't be written the hub starts as before: iOS and
-        // newer emulators keep working, older ones still exit.
-        let blocker = dir.join("camera-unsupported");
-        let probe = super::sdk::emulator_has_image_camera();
-        let blocker_written = probe == Some(false)
-            && std::fs::write(
-                &blocker,
-                "This Android Emulator has no imagefile camera; see hub.rs.\n",
-            )
-            .is_ok();
-        let camera_off = gentle_core::devices::hub_camera_off(probe, blocker_written);
-        if camera_off {
-            command.env("SERVE_EMU_CAMERA_DIR", &blocker);
-        }
+        // serve-emu's camera workaround lives in `apply_camera_probe`.
+        let camera_off = apply_camera_probe(
+            &mut command,
+            super::sdk::emulator_has_image_camera(),
+            &dir.join("camera-unsupported"),
+        );
         let child = command
             .spawn()
             .map_err(|e| format!("The device hub didn't start: {e}"))?;
@@ -214,6 +201,28 @@ impl HubProcess {
     pub fn camera_off(&self) -> bool {
         self.camera_off
     }
+}
+
+/// serve-emu adds `-camera-back/-front imagefile:<png>` to every emulator
+/// boot, and emulators before 36 exit with code 1 on that mode. It leaves
+/// the flags out when it can't write the placeholder pictures, so an older
+/// emulator gets a camera folder that is a file: creating it fails and the
+/// device boots without a camera. If that file can't be written the hub
+/// starts as before: iOS and newer emulators keep working, older ones still
+/// exit. For an emulator known to lack the mode (`Some(false)`) this writes
+/// the blocker file, points `SERVE_EMU_CAMERA_DIR` at it when the write
+/// worked, and answers whether Android devices boot without the camera.
+fn apply_camera_probe(command: &mut Command, probe: Option<bool>, blocker: &Path) -> bool {
+    let written = probe == Some(false)
+        && std::fs::write(
+            blocker,
+            "This Android Emulator has no imagefile camera; see hub.rs.\n",
+        )
+        .is_ok();
+    if written {
+        command.env("SERVE_EMU_CAMERA_DIR", blocker);
+    }
+    written
 }
 
 /// Stop agent-device's daemon and everything under it (the iOS runner's
@@ -332,4 +341,88 @@ pub fn viewer_script(device: &Device) -> String {
         "window.__EXPO_DEVICE_HUB_SINGLE_DEVICE__ = {};",
         serde_json::Value::String(device.id.clone())
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_camera_probe;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    /// A scratch directory of its own, removed whenever the test ends.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "gentle-hub-camera-test-{}-{name}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn env_value(command: &Command, key: &str) -> Option<String> {
+        command
+            .get_envs()
+            .find(|(name, _)| *name == key)
+            .and_then(|(_, value)| value.map(|value| value.to_string_lossy().into_owned()))
+    }
+
+    #[test]
+    fn an_old_emulator_with_a_writable_blocker_boots_without_the_camera() {
+        let scratch = Scratch::new("writable");
+        std::fs::create_dir_all(scratch.path()).unwrap();
+        let blocker = scratch.path().join("camera-unsupported");
+        let mut command = Command::new("node");
+        assert!(apply_camera_probe(&mut command, Some(false), &blocker));
+        assert_eq!(
+            env_value(&command, "SERVE_EMU_CAMERA_DIR"),
+            Some(blocker.to_string_lossy().into_owned())
+        );
+        assert!(blocker.is_file());
+    }
+
+    #[test]
+    fn a_blocker_that_cannot_be_written_leaves_the_hub_as_before() {
+        let scratch = Scratch::new("unwritable");
+        let blocker = scratch.path().join("missing").join("camera-unsupported");
+        let mut command = Command::new("node");
+        assert!(!apply_camera_probe(&mut command, Some(false), &blocker));
+        assert_eq!(env_value(&command, "SERVE_EMU_CAMERA_DIR"), None);
+        assert!(!blocker.exists());
+    }
+
+    #[test]
+    fn an_emulator_with_the_camera_keeps_the_hub_as_before() {
+        let scratch = Scratch::new("new-emulator");
+        std::fs::create_dir_all(scratch.path()).unwrap();
+        let blocker = scratch.path().join("camera-unsupported");
+        let mut command = Command::new("node");
+        assert!(!apply_camera_probe(&mut command, Some(true), &blocker));
+        assert_eq!(env_value(&command, "SERVE_EMU_CAMERA_DIR"), None);
+        assert!(!blocker.exists());
+    }
+
+    #[test]
+    fn an_unknown_emulator_keeps_the_hub_as_before() {
+        let scratch = Scratch::new("unknown");
+        std::fs::create_dir_all(scratch.path()).unwrap();
+        let blocker = scratch.path().join("camera-unsupported");
+        let mut command = Command::new("node");
+        assert!(!apply_camera_probe(&mut command, None, &blocker));
+        assert_eq!(env_value(&command, "SERVE_EMU_CAMERA_DIR"), None);
+        assert!(!blocker.exists());
+    }
 }

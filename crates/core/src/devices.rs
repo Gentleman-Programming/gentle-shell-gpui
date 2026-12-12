@@ -102,14 +102,6 @@ pub fn emulator_major_version(text: &str) -> Option<u32> {
     rest.trim().split('.').next()?.parse().ok()
 }
 
-/// Whether the device hub boots Android emulators without the `imagefile`
-/// camera: only when the emulator is known to lack it (`Some(false)`) and the
-/// blocker file serve-emu trips over was written. A failed probe (`None`) or
-/// an emulator that has the mode (`Some(true)`) keeps the hub's default.
-pub fn hub_camera_off(probe: Option<bool>, blocker_written: bool) -> bool {
-    probe == Some(false) && blocker_written
-}
-
 /// AVD names use underscores where the emulator model uses spaces
 /// (`Pixel_7` vs `Pixel 7`); compare them that way when deciding whether an
 /// AVD is already listed as running.
@@ -710,16 +702,6 @@ mod tests {
             None
         );
         assert_eq!(emulator_major_version("emulator -version failed"), None);
-    }
-
-    #[test]
-    fn hub_turns_the_camera_off_only_for_a_known_old_emulator_with_the_blocker() {
-        assert!(hub_camera_off(Some(false), true));
-        assert!(!hub_camera_off(Some(false), false));
-        assert!(!hub_camera_off(None, true));
-        assert!(!hub_camera_off(None, false));
-        assert!(!hub_camera_off(Some(true), true));
-        assert!(!hub_camera_off(Some(true), false));
     }
 
     #[test]
