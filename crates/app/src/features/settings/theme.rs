@@ -15,6 +15,7 @@ use gentle_core::backdrop_layout::MAX_PARALLAX;
 use gentle_core::input_style::InputStyle;
 use gentle_core::interface_size;
 use gentle_core::panel_borders::PanelBorders;
+use gentle_core::theme_appearance::ThemeMode;
 use gentle_core::theme_decorations::ThemeDecorations;
 use gentle_core::typing_kisses::TypingKisses;
 use gpui_kit::assets::IconName;
@@ -82,6 +83,22 @@ impl ThemeFilter {
             Self::Light => "settings.appearance.themes.filter_light",
             Self::Animated => "settings.appearance.themes.filter_animated",
         }
+    }
+}
+
+/// What each theme mode is called, as the catalog key of its label.
+fn theme_mode_key(mode: ThemeMode) -> &'static str {
+    match mode {
+        ThemeMode::Manual => "settings.appearance.themes.mode_manual",
+        ThemeMode::Auto => "settings.appearance.themes.mode_auto",
+    }
+}
+
+/// One line next to the theme mode, as the catalog key of its summary.
+fn theme_mode_summary_key(mode: ThemeMode) -> &'static str {
+    match mode {
+        ThemeMode::Manual => "settings.appearance.themes.mode_summary_manual",
+        ThemeMode::Auto => "settings.appearance.themes.mode_summary_auto",
     }
 }
 
@@ -746,6 +763,7 @@ impl SettingsView {
     pub(super) fn theme_library_section(&self, cx: &mut Context<Self>) -> Div {
         let state = cx.global::<themes::Themes>();
         let active = state.active_theme().clone();
+        let appearance = state.appearance.clone();
         let groups = [
             (themes::Source::Gentle, "Gentle Shell".to_string()),
             (
@@ -798,6 +816,62 @@ impl SettingsView {
                 // Full card width: measures it for the page's miniatures.
                 .child(self.measure_previews(cx)),
         )
+        .child({
+            let mode = appearance.mode;
+            let labels: Vec<String> = ThemeMode::ALL
+                .iter()
+                .map(|mode| language::text(cx, theme_mode_key(*mode)))
+                .collect();
+            setting(
+                language::text(cx, "settings.appearance.themes.mode"),
+                Some(language::text(cx, theme_mode_summary_key(mode)).into()),
+                ui::segmented(
+                    "theme-mode",
+                    &labels,
+                    ThemeMode::ALL.iter().position(|m| *m == mode),
+                    cx.listener(|_, index: &usize, _, cx| {
+                        themes::set_mode(ThemeMode::ALL[*index], cx);
+                        cx.notify();
+                    }),
+                ),
+            )
+        })
+        .when(appearance.mode == ThemeMode::Auto, |card| {
+            let slot = |id: &'static str, label: String, name: String| {
+                v_flex()
+                    .debug_selector(move || id.into())
+                    .flex_1()
+                    .min_w(rems(140. / 16.))
+                    .gap_0p5()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(ui::well())
+                    .child(ui::section_label(label))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ui::fg())
+                            .child(name),
+                    )
+            };
+            card.child(
+                h_flex()
+                    .gap_2()
+                    .mb_2()
+                    .flex_wrap()
+                    .child(slot(
+                        "settings-theme-light",
+                        language::text(cx, "settings.appearance.themes.light_theme"),
+                        appearance.light.clone(),
+                    ))
+                    .child(slot(
+                        "settings-theme-dark",
+                        language::text(cx, "settings.appearance.themes.dark_theme"),
+                        appearance.dark.clone(),
+                    )),
+            )
+        })
         .child(
             h_flex()
                 .gap_2()
