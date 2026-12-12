@@ -1096,7 +1096,7 @@ mod tests {
     fn automatic_compaction_counts_as_no_list(cx: &mut TestAppContext) {
         let (ws, mut cx) = fixture(cx);
         let cx = &mut cx;
-        for scale in [0.8, 1., 1.5] {
+        for scale in [0.5, 0.8, 1., 1.5] {
             // The window takes its rem from the theme on every render.
             cx.update(|_, cx| {
                 gpui_kit::component::Theme::global_mut(cx).font_size = px(16. * scale)
