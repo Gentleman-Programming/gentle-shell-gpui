@@ -858,6 +858,26 @@ impl Render for Workspace {
                                 .flex_none()
                                 .h_full()
                                 .relative()
+                                // While the pointer is over the sidebar the
+                                // drawn workspace order freezes, so no row
+                                // moves out from under a click; it applies
+                                // again when the pointer leaves. A drag
+                                // starting reports hover(false): the freeze
+                                // holds through it, and its end — over the
+                                // panel or outside — decides whether the
+                                // fresh order applies.
+                                .on_hover(cx.listener(|this, &over: &bool, _, cx| {
+                                    this.workspace_order_hover(over, cx);
+                                }))
+                                .capture_any_mouse_up(cx.listener(|this, _, _, cx| {
+                                    this.workspace_order_drag_ended(true, cx);
+                                }))
+                                .on_mouse_up_out(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.workspace_order_drag_ended(false, cx);
+                                    }),
+                                )
                                 .on_mouse_down(
                                     MouseButton::Right,
                                     cx.listener(|this, event: &MouseDownEvent, window, cx| {
