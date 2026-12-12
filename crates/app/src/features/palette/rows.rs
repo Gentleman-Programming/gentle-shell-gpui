@@ -96,16 +96,22 @@ impl PaletteView {
 
     fn workspace_rows(&self, all: bool, cx: &App) -> Vec<Row> {
         let query = self.needle.text.as_str();
-        let mut scored: Vec<(usize, &WorkspaceRow)> = self
+        let mut scored: Vec<(usize, usize, &WorkspaceRow)> = self
             .workspaces
             .iter()
-            .filter_map(|w| Some((fuzzy_score(&self.needle.lower, &w.name)?, w)))
+            .enumerate()
+            .filter_map(|(position, w)| {
+                Some((fuzzy_score(&self.needle.lower, &w.name)?, position, w))
+            })
             .collect();
-        scored.sort_by_key(|(score, w)| (*score, w.index));
+        // Ties (an empty query scores everything the same) keep the order
+        // the rows were given: the drawn order the workspace list feeds the
+        // switcher, not the saved index.
+        scored.sort_by_key(|(score, position, _)| (*score, *position));
         let mut rows: Vec<Row> = scored
             .into_iter()
             .take(if all { 6 } else { usize::MAX })
-            .map(|(_, w)| {
+            .map(|(_, _, w)| {
                 let mut meta = format!(
                     "{} {}",
                     w.tabs,
@@ -561,6 +567,114 @@ mod tests {
                 .map(|row| (row.title.clone(), row.action.clone()))
                 .collect()
         })
+    }
+
+    /// The workspace rows keep the order they were given — the drawn order
+    /// the workspace list feeds the switcher — for an empty query and for
+    /// matches that score equally, instead of falling back to the saved
+    /// index.
+    #[gpui::test]
+    fn workspace_rows_keep_the_order_they_were_given(cx: &mut TestAppContext) {
+        let row = |index: usize, name: &str| WorkspaceRow {
+            index,
+            name: name.into(),
+            tabs: 1,
+            current: index == 1,
+            activity: Default::default(),
+        };
+        // Drawn order: the workspace saved at index 2 first, then 0, then 1.
+        let (view, cx) = open(
+            cx,
+            Category::Workspaces,
+            vec![row(2, "oak"), row(0, "tar"), row(1, "beta")],
+            Vec::new(),
+        );
+        let switch = |cx: &VisualTestContext| {
+            titled(&view, cx)
+                .into_iter()
+                .filter(|(_, action)| matches!(action, PaletteAction::SwitchWorkspace(_)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            switch(cx),
+            [
+                ("oak".into(), PaletteAction::SwitchWorkspace(2)),
+                ("tar".into(), PaletteAction::SwitchWorkspace(0)),
+                ("beta".into(), PaletteAction::SwitchWorkspace(1)),
+            ]
+        );
+        // "a" sits at the same place in "oak" and "tar": the tie keeps
+        // the drawn order between them; "beta"'s is later, so it stays last.
+        search(&view, "a", cx);
+        assert_eq!(
+            switch(cx),
+            [
+                ("oak".into(), PaletteAction::SwitchWorkspace(2)),
+                ("tar".into(), PaletteAction::SwitchWorkspace(0)),
+                ("beta".into(), PaletteAction::SwitchWorkspace(1)),
+            ]
+        );
+    }
+
+    /// With the switcher open, a background reorder (an agent finishing
+    /// elsewhere) must not move the highlight to another workspace: the
+    /// rows keep the order the switcher opened with, only their details
+    /// updating; workspaces that came append at the end, ones that are
+    /// gone drop.
+    #[gpui::test]
+    fn an_open_switcher_keeps_its_highlight_through_a_reorder(cx: &mut TestAppContext) {
+        let row = |index: usize, name: &str, tabs: usize| WorkspaceRow {
+            index,
+            name: name.into(),
+            tabs,
+            current: index == 0,
+            activity: Default::default(),
+        };
+        let (view, cx) = open(
+            cx,
+            Category::Workspaces,
+            vec![row(0, "alpha", 1), row(1, "beta", 1), row(2, "gamma", 1)],
+            Vec::new(),
+        );
+        cx.simulate_keystrokes("down down");
+        view.update(cx, |this, _| assert_eq!(this.selected, 2));
+        // An agent in gamma finishes behind the switcher: the fresh order
+        // puts gamma first, and its tab count changed.
+        view.update(cx, |this, cx| {
+            this.set_workspaces(
+                vec![row(2, "gamma", 3), row(0, "alpha", 1), row(1, "beta", 1)],
+                cx,
+            );
+            let workspaces: Vec<(usize, String)> = this
+                .rows
+                .iter()
+                .filter_map(|row| row.workspace.map(|index| (index, row.meta.clone())))
+                .collect();
+            assert_eq!(
+                workspaces,
+                [
+                    (0, "1 tab \u{b7} current".into()),
+                    (1, "1 tab".into()),
+                    (2, "3 tabs".into()),
+                ],
+                "the rows keep the order the switcher opened with, their details updating"
+            );
+            // The highlight stayed on gamma; Enter opens the workspace the
+            // arrows picked, wherever the fresh order would put it.
+            assert_eq!(this.rows[this.selected].workspace, Some(2));
+            assert_eq!(
+                this.rows[this.selected].action,
+                PaletteAction::SwitchWorkspace(2)
+            );
+            // Gamma closed and delta opened behind the switcher: alpha and
+            // beta keep their places, delta appends at the end.
+            this.set_workspaces(
+                vec![row(1, "beta", 1), row(0, "alpha", 1), row(3, "delta", 1)],
+                cx,
+            );
+            let switched: Vec<usize> = this.rows.iter().filter_map(|row| row.workspace).collect();
+            assert_eq!(switched, [0, 1, 3]);
+        });
     }
 
     /// The details of the rows that run `action`.

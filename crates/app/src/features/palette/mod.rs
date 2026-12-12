@@ -448,9 +448,28 @@ impl PaletteView {
     }
 
     /// The workspaces changed while the switcher is open (an agent started,
-    /// finished or asked something): re-list them in place.
+    /// finished or asked something): re-list them in place, keeping the
+    /// rows in the order the switcher shows them — a background reorder
+    /// must not move the highlight to another workspace — with their
+    /// details updated; workspaces that came append at the end, ones that
+    /// are gone drop.
     pub fn set_workspaces(&mut self, workspaces: Vec<WorkspaceRow>, cx: &mut Context<Self>) {
-        self.workspaces = workspaces;
+        let mut merged: Vec<WorkspaceRow> = self
+            .workspaces
+            .iter()
+            .filter_map(|shown| {
+                workspaces
+                    .iter()
+                    .find(|row| row.index == shown.index)
+                    .cloned()
+            })
+            .collect();
+        let came: Vec<WorkspaceRow> = workspaces
+            .into_iter()
+            .filter(|row| !merged.iter().any(|shown| shown.index == row.index))
+            .collect();
+        merged.extend(came);
+        self.workspaces = merged;
         self.refresh_rows(cx);
         cx.notify();
     }

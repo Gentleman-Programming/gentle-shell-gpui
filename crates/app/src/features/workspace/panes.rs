@@ -312,7 +312,7 @@ impl Workspace {
                 if changed {
                     // An open switcher lists every workspace's activity.
                     if let Some((Overlay::Palette(view), _)) = &self.overlay {
-                        let (view, rows) = (view.clone(), self.workspace_rows());
+                        let (view, rows) = (view.clone(), self.workspace_rows(cx));
                         view.update(cx, |view, cx| view.set_workspaces(rows, cx));
                     }
                     cx.notify();

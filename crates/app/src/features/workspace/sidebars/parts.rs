@@ -102,7 +102,7 @@ impl Workspace {
         tabs
     }
 
-    pub(super) fn searching(&self, cx: &App) -> bool {
+    pub(in crate::features::workspace) fn searching(&self, cx: &App) -> bool {
         !self.tab_search.read(cx).value().trim().is_empty()
     }
 
@@ -356,12 +356,16 @@ impl Workspace {
     /// A workspace as a 26 px row: `chevron` (open or closed) when it
     /// folds, its badge, name, activity dot and tab count. A right-click
     /// opens its menu. The chevron only folds the group; the name selects
-    /// the workspace with one click. Dragging a row reorders workspaces.
+    /// the workspace with one click. While `drag`, dragging the row
+    /// reorders workspaces — the plain list only: the grouped sections
+    /// pass `false`, their places following the agents' status. Tabs and
+    /// panes still drop on it.
     pub(super) fn space_row(
         &self,
         space: &SpaceEntry,
         chevron: Option<bool>,
         id: &'static str,
+        drag: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let tip = space.tooltip(cx);
@@ -498,13 +502,15 @@ impl Workspace {
                     )
                     .child(Icon::new(IconName::Plus).xsmall().text_color(ui::muted())),
             )
-            .on_drag(
-                WorkspaceDrag {
-                    index,
-                    name: name.clone(),
-                },
-                |drag, _, _, cx| cx.new(|_| DragChip(drag.name.clone())),
-            )
+            .when(drag, |d| {
+                d.on_drag(
+                    WorkspaceDrag {
+                        index,
+                        name: name.clone(),
+                    },
+                    |drag, _, _, cx| cx.new(|_| DragChip(drag.name.clone())),
+                )
+            })
             .drag_over::<TabDrag>(|style, _, _, _| style.bg(ui::petal().opacity(0.18)))
             .on_drop(cx.listener(move |this, drag: &TabDrag, window, cx| {
                 this.move_tab_to_workspace(drag.tab, index, window, cx);
@@ -513,9 +519,11 @@ impl Workspace {
             .on_drop(cx.listener(move |this, drag: &PaneDrag, window, cx| {
                 this.drop_pane_on_workspace(drag.pane, index, window, cx);
             }))
-            .drag_over::<WorkspaceDrag>(|style, _, _, _| style.bg(ui::petal().opacity(0.18)))
-            .on_drop(cx.listener(move |this, drag: &WorkspaceDrag, window, cx| {
-                this.move_workspace(drag.index, index, window, cx);
-            }))
+            .when(drag, |d| {
+                d.drag_over::<WorkspaceDrag>(|style, _, _, _| style.bg(ui::petal().opacity(0.18)))
+                    .on_drop(cx.listener(move |this, drag: &WorkspaceDrag, window, cx| {
+                        this.move_workspace(drag.index, index, window, cx);
+                    }))
+            })
     }
 }
