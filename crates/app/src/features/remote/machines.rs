@@ -337,15 +337,16 @@ impl Machines {
         Ok(())
     }
 
-    pub(crate) fn host_offer_for(&self, machine: &Machine) -> HostOffer {
-        let can_be_first_host = machine.saved.is_this_machine()
-            && machine.os.as_deref() == Some("windows")
-            && self.windows_first_host_check().is_ok();
-        remote_machines::host_offer_with_first_host(
+    pub(crate) fn host_offer_for(&self, machine: &Machine) -> (HostOffer, Option<&'static str>) {
+        let local_windows =
+            machine.saved.is_this_machine() && machine.os.as_deref() == Some("windows");
+        let first_host = local_windows.then(|| self.windows_first_host_check());
+        let offer = remote_machines::host_offer_with_first_host(
             &machine.saved,
             machine.os.as_deref(),
-            can_be_first_host,
-        )
+            first_host == Some(Ok(())),
+        );
+        (offer, first_host.and_then(Result::err))
     }
 
     /// The connection to the host, while it is up.

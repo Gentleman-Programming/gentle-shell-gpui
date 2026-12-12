@@ -1247,8 +1247,10 @@ impl SettingsView {
                     .map(|info| (info.id.clone(), info.title.clone(), machine.status(info)))
                     .collect();
                 let open_error = machine.open_error.clone();
+                let (offer, blocked_reason) = state.host_offer_for(machine);
                 let host = HostPart {
-                    offer: state.host_offer_for(machine),
+                    offer,
+                    blocked_reason,
                     is_host: state.host() == Some(machine.saved.fingerprint.as_str()),
                 };
                 (
@@ -1445,31 +1447,7 @@ impl SettingsView {
         };
         let label = language::text(cx, label);
         let connected = matches!(connection, remote::MachineState::Connected);
-        let make_host = (host.offer == HostOffer::Offered && !host.is_host).then(|| {
-            let fingerprint = fingerprint.clone();
-            Button::new(("remote-make-host", ix))
-                .ghost()
-                .xsmall()
-                .icon(Icon::new(IconName::Crown))
-                .label(language::text(cx, "settings.remote.machines.make_host"))
-                .tooltip(language::text(cx, "settings.remote.machines.make_host_tip"))
-                .disabled(!connected)
-                .on_click(move |_, window, cx| {
-                    if let Err(why) = remote::make_host(&fingerprint, cx) {
-                        window.push_notification(Notification::warning(why), cx);
-                    }
-                })
-        });
-        let windows = (host.offer == HostOffer::Windows).then(|| {
-            div()
-                .text_xs()
-                .text_color(ui::muted())
-                .child(if host.is_host {
-                    language::text(cx, "settings.remote.machines.windows_host_active")
-                } else {
-                    language::text(cx, "settings.remote.machines.host_windows")
-                })
-        });
+        let (make_host, windows) = host.row_elements(ix, &fingerprint, connected, cx);
         let name: AnyElement = if renaming {
             v_flex()
                 .gap_1()
@@ -1673,8 +1651,60 @@ fn idle_timeout_row(fingerprint: &str, timeout: &remote::IdleTimeout, cx: &App) 
 #[derive(Clone, Copy)]
 struct HostPart {
     offer: HostOffer,
+    blocked_reason: Option<&'static str>,
     is_host: bool,
 }
+
+impl HostPart {
+    fn row_elements(
+        self,
+        ix: usize,
+        fingerprint: &str,
+        connected: bool,
+        cx: &App,
+    ) -> (Option<gpui_kit::AnyElement>, Option<Div>) {
+        let make_host = (self.offer == HostOffer::Offered && !self.is_host)
+            .then(|| {
+                let fingerprint = fingerprint.to_owned();
+                Button::new(("remote-make-host", ix))
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::new(IconName::Crown))
+                    .label(language::text(cx, "settings.remote.machines.make_host"))
+                    .tooltip(language::text(cx, "settings.remote.machines.make_host_tip"))
+                    .disabled(!connected)
+                    .on_click(move |_, window, cx| {
+                        if let Err(why) = remote::make_host(&fingerprint, cx) {
+                            window.push_notification(Notification::warning(why), cx);
+                        }
+                    })
+            })
+            .map(|button| {
+                div()
+                    .debug_selector(|| "remote-make-host".to_owned())
+                    .child(button)
+                    .into_any_element()
+            });
+        let windows = (self.offer == HostOffer::Windows).then(|| {
+            let text = if self.is_host {
+                language::text(cx, "settings.remote.machines.windows_host_active")
+            } else if let Some(reason) = self.blocked_reason {
+                language::text(cx, reason)
+            } else {
+                language::text(cx, "settings.remote.machines.host_windows")
+            };
+            div()
+                .debug_selector(|| format!("remote-host-guidance:{text}"))
+                .text_xs()
+                .text_color(ui::muted())
+                .child(text)
+        });
+        (make_host, windows)
+    }
+}
+
+#[cfg(test)]
+mod host_offer_tests;
 
 /// One of a machine's sessions: its title, what it does, and Open, which
 /// never yields; it opens as a tab of the shown workspace.

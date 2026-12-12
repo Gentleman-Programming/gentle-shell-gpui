@@ -426,7 +426,10 @@ impl Remote {
     pub(crate) fn host_offer_for(
         &self,
         machine: &Machine,
-    ) -> gentle_core::remote_machines::HostOffer {
+    ) -> (
+        gentle_core::remote_machines::HostOffer,
+        Option<&'static str>,
+    ) {
         self.machines.host_offer_for(machine)
     }
 
