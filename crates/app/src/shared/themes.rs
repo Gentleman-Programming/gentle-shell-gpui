@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, RwLock};
 
 use gentle_core::{fonts, interface_size};
@@ -995,16 +996,61 @@ pub fn solid() -> bool {
     active.solid
 }
 
-/// The system backdrop the app's windows ask for: Windows' acrylic blur
-/// only while something shows through the window
-/// ([`gentle_core::glass::opaque`]), since it makes dragging the window
-/// lag; the blur everywhere else.
+/// Whether the system blurs the desktop behind the window, the person's
+/// choice in Configuration › Appearance › Visual effects, saved as
+/// `desktopBlur` (`true` or `false`) in the app's settings file. Missing
+/// means on. Kept outside the app's globals because windows are created
+/// with [`window_background`] before they have a context.
+const DESKTOP_BLUR_KEY: &str = "desktopBlur";
+
+static DESKTOP_BLUR: AtomicBool = AtomicBool::new(true);
+
+/// The saved [`DESKTOP_BLUR_KEY`]: on unless it is `false`.
+fn read_desktop_blur(path: &Path) -> bool {
+    read_key(path, DESKTOP_BLUR_KEY)
+        .and_then(|value| value.as_bool())
+        .unwrap_or(true)
+}
+
+/// Whether the desktop behind the window is blurred.
+pub fn desktop_blur() -> bool {
+    DESKTOP_BLUR.load(Ordering::Relaxed)
+}
+
+/// Choose and save whether the desktop behind the window is blurred, and
+/// give every open window its new backdrop.
+pub fn set_desktop_blur(on: bool, cx: &mut App) {
+    DESKTOP_BLUR.store(on, Ordering::Relaxed);
+    let background = window_background();
+    cx.defer(move |cx| {
+        for window in cx.windows() {
+            let _ = window.update(cx, |_, window, _| {
+                window.set_background_appearance(background)
+            });
+        }
+    });
+    cx.refresh_windows();
+    if let Some(path) = store_path() {
+        cx.background_executor()
+            .spawn(async move {
+                let _ = write_key(&path, DESKTOP_BLUR_KEY, on.into());
+            })
+            .detach();
+    }
+}
+
+/// The system backdrop the app's windows ask for
+/// ([`gentle_core::glass::window_backdrop`]): on Windows none while nothing
+/// shows through the window ([`gentle_core::glass::opaque`]), since
+/// Windows' acrylic blur makes dragging the window lag; otherwise the
+/// desktop, blurred unless the person turned [`desktop_blur`] off.
 pub fn window_background() -> gpui_kit::WindowBackgroundAppearance {
+    use gentle_core::glass::{WindowBackdrop, window_backdrop};
     let opaque = ACTIVE.read().unwrap_or_else(|e| e.into_inner()).opaque;
-    if cfg!(target_os = "windows") && opaque {
-        gpui_kit::WindowBackgroundAppearance::Opaque
-    } else {
-        gpui_kit::WindowBackgroundAppearance::Blurred
+    match window_backdrop(opaque, cfg!(target_os = "windows"), desktop_blur()) {
+        WindowBackdrop::Opaque => gpui_kit::WindowBackgroundAppearance::Opaque,
+        WindowBackdrop::Clear => gpui_kit::WindowBackgroundAppearance::Transparent,
+        WindowBackdrop::Blurred => gpui_kit::WindowBackgroundAppearance::Blurred,
     }
 }
 
@@ -1113,6 +1159,10 @@ pub fn init(cx: &mut App) {
     let store = store_path();
     let persisted = store.as_deref().and_then(read_persisted);
     let glass = store.as_deref().map_or(Glass::DEFAULT, read_glass);
+    DESKTOP_BLUR.store(
+        store.as_deref().is_none_or(read_desktop_blur),
+        Ordering::Relaxed,
+    );
     let interface_size = store
         .as_deref()
         .and_then(read_interface_size)
