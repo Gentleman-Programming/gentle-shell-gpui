@@ -32,8 +32,8 @@ use gpui_kit::*;
 
 use gentle_core::backend::Backend;
 use gentle_core::explorer::{
-    Entry, distro_crumbs, is_drive_root, local_crumbs, local_drives, typed_parent, typed_path,
-    typed_remote_path, visible,
+    Entry, distro_crumbs, is_drive_root, local_crumbs, local_drives, starts_with_drive,
+    typed_parent, typed_path, typed_remote_path, visible,
 };
 
 use crate::shared::ui;
@@ -649,15 +649,19 @@ impl ExplorerView {
     /// The path's segments as clickable crumbs: in the distro its name
     /// then the Linux path's folders; locally "This PC" — one click away
     /// from the drives — then the path's own crumbs.
-    fn crumb_list(&self) -> Vec<(String, PathBuf)> {
+    fn crumb_list(&self, cx: &App) -> Vec<(String, PathBuf)> {
         if cfg!(windows)
             && self.remote.is_none()
+            && starts_with_drive(&self.dir)
             && self
                 .backend
                 .distro_path(&self.dir.to_string_lossy())
                 .is_none()
         {
-            let mut crumbs = vec![("This PC".to_string(), PathBuf::new())];
+            let mut crumbs = vec![(
+                crate::shared::language::text(cx, "explorer.this_pc"),
+                PathBuf::new(),
+            )];
             crumbs.extend(
                 local_crumbs(&self.dir)
                     .into_iter()
@@ -683,9 +687,9 @@ impl ExplorerView {
     /// folder always shows whole (truncated only when it alone is wider
     /// than the row); the earlier segments give way from the first.
     fn render_crumbs(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut crumbs = self.crumb_list();
+        let mut crumbs = self.crumb_list(cx);
         let full = SharedString::from(if self.at_this_pc() {
-            "This PC".to_string()
+            crate::shared::language::text(cx, "explorer.this_pc")
         } else {
             self.display_path(&self.dir).display().to_string()
         });

@@ -168,6 +168,16 @@ pub fn is_drive_root(dir: &Path) -> bool {
     )
 }
 
+/// Whether `dir` starts with a drive (`C:\`, `E:\doc`), the folders This
+/// PC lists. A relative path, a WSL path and a share's root (`\\server\share`)
+/// start with none: they are no folders of a drive.
+pub fn starts_with_drive(dir: &Path) -> bool {
+    matches!(
+        dir.components().next(),
+        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), std::path::Prefix::Disk(_))
+    )
+}
+
 /// `dir`'s segments as `backend`'s WSL distro reads them, when `dir` is in
 /// its share: the distro's name for its root (`/`), then each folder of the
 /// Linux path, the way an editor attached to WSL shows it. `None` for any
@@ -195,14 +205,14 @@ pub fn distro_crumbs(dir: &str, backend: &Backend) -> Option<Vec<Crumb>> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    use super::is_drive_root;
+    use super::starts_with_drive;
     use super::{
         Crumb, Entry, distro_crumbs, drives_from, local_crumbs, typed_parent, typed_path,
         typed_remote_path, visible,
     };
     use crate::backend::Backend;
-    #[cfg(windows)]
-    use super::is_drive_root;
-    #[cfg(windows)]
     use std::path::Path;
 
     #[test]
@@ -288,6 +298,20 @@ mod tests {
             vec![entry(r"C:\", true), entry(r"E:\", true)]
         );
         assert!(drives_from(|_| false).is_empty());
+    }
+
+    /// Only a drive's own prefix (`C:\`, `E:\doc`) is this computer's
+    /// storage: a relative path is no folder of a drive, and a share's
+    /// root (`\\server\share`) is a network path, not a drive.
+    #[test]
+    fn only_a_drive_prefix_starts_with_a_drive() {
+        for dir in ["src", r"\\server\share", "/home/me", "~/"] {
+            assert!(!starts_with_drive(Path::new(dir)), "{dir}");
+        }
+        #[cfg(windows)]
+        for dir in [r"C:\", r"E:\doc", r"e:\"] {
+            assert!(starts_with_drive(Path::new(dir)), "{dir}");
+        }
     }
 
     /// Only a drive's own root (`C:\`) has This PC above it: not `C:`, not
