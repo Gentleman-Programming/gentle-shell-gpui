@@ -490,11 +490,12 @@ fn clipboard_paste(item: &ClipboardItem) -> ClipboardPaste {
     }
 }
 
-/// Whether the paste key goes to the program inside as its own Ctrl+V: on
-/// macOS, while a full-screen program runs (the alternate screen) and it
+/// Whether an image-only paste goes to the program inside as its own Ctrl+V:
+/// on macOS, while a full-screen program runs (the alternate screen) and it
 /// didn’t ask to take pastes itself, so the ⌘V pi and Gentle Shell expect
-/// reaches them. A program that asked (bracketed paste), and a plain
-/// prompt, get the pane’s own paste.
+/// reaches them. Text pastes always go through `paste_text`; a program that
+/// asked for bracketed paste, and a plain prompt, get the pane’s own image
+/// paste.
 fn paste_sends_ctrl_v(full_screen: bool, bracketed_paste: bool) -> bool {
     cfg!(target_os = "macos") && full_screen && !bracketed_paste
 }
@@ -1346,27 +1347,29 @@ impl TerminalView {
 
     /// Paste (⌘V; Ctrl+Shift+V or Shift+Insert off macOS, Ctrl+V too on
     /// Windows): the clipboard's text to the shell, bracketed when the
-    /// program asked for it; an image and no text is saved for the shell and
-    /// typed as its path; resting the pointer on the path shows the picture.
-    /// On macOS, while a full-screen program that didn’t ask for pastes runs
-    /// (the alternate screen, without bracketed paste), ⌘V is that program’s
-    /// own Ctrl+V instead.
+    /// program asked for it; an image and no text is handed over as Ctrl+V on
+    /// macOS while a full-screen program that didn’t ask for pastes runs (the
+    /// alternate screen, without bracketed paste), or else saved for the shell
+    /// and typed as its path so resting the pointer on the path shows the
+    /// picture.
     fn paste(&mut self, _: &keys::Paste, _: &mut Window, cx: &mut Context<Self>) {
         self.drop_first_interrupt(cx);
-        let mode = self.modes();
-        if paste_sends_ctrl_v(
-            mode.contains(Mode::ALT_SCREEN),
-            mode.contains(Mode::BRACKETED_PASTE),
-        ) {
-            self.shell_key(keys::CTRL_V, cx);
-            return;
-        }
         let Some(item) = cx.read_from_clipboard() else {
             return;
         };
         match clipboard_paste(&item) {
             ClipboardPaste::Text(text) => self.paste_text(&text, cx),
-            ClipboardPaste::Images(images) => self.paste_images(images, cx),
+            ClipboardPaste::Images(images) => {
+                let mode = self.modes();
+                if paste_sends_ctrl_v(
+                    mode.contains(Mode::ALT_SCREEN),
+                    mode.contains(Mode::BRACKETED_PASTE),
+                ) {
+                    self.shell_key(keys::CTRL_V, cx);
+                } else {
+                    self.paste_images(images, cx);
+                }
+            }
             ClipboardPaste::Nothing => {}
         }
     }
@@ -4746,9 +4749,16 @@ bind '"\C-v": "handed\n"'
             );
             std::thread::sleep(Duration::from_millis(10));
         }
-        // ⌘V is the pane's Paste action; the key test pins that binding, so the
-        // action is dispatched here.
-        cx.update(|window, cx| window.dispatch_action(Box::new(super::keys::Paste), cx));
+        // ⌘V is the pane's Paste action; with an image (and no text) on the
+        // clipboard, a full-screen program without bracketed paste gets Ctrl+V.
+        cx.update(|window, cx| {
+            cx.write_to_clipboard(ClipboardItem {
+                entries: vec![gpui_kit::ClipboardEntry::Image(
+                    gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, vec![1, 2, 3]),
+                )],
+            });
+            window.dispatch_action(Box::new(super::keys::Paste), cx);
+        });
         wait_for("cmd-v-handed", "ok");
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -4807,6 +4817,60 @@ bind '"\C-v": "handed\n"'
             "cmd-v-pasted",
             &format!("{}[200~pasted words", char::from(27)),
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Plain text on the clipboard still pastes as text in a full-screen
+    /// program without bracketed paste (e.g. nano, less, htop) instead of
+    /// sending Ctrl+V.
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn cmd_v_pastes_text_into_a_full_screen_program_without_bracketed_paste(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::features::workspace::isolated_with_shell;
+        if isolated_with_shell(
+            "features::terminal::pane_tests::cmd_v_pastes_text_into_a_full_screen_program_without_bracketed_paste",
+            true,
+        ) {
+            return;
+        }
+        cx.executor().allow_parking();
+        let dir = folder();
+        let (host, cx) = host(cx, dir.clone());
+        std::fs::write(
+            std::env::temp_dir().join("cmd-v-text.sh"),
+            "printf '\\033[?1049h'\nprintf ready > \"$TMPDIR/cmd-v-text-ready\"\nIFS= read -r line\nprintf '%s' \"$line\" > \"$TMPDIR/cmd-v-text-pasted\"\n",
+        )
+        .unwrap();
+        let at = bounds(cx, "terminal-input").center();
+        cx.simulate_click(at, Modifiers::none());
+        cx.run_until_parked();
+        cx.simulate_input("source $TMPDIR/cmd-v-text.sh");
+        cx.simulate_keystrokes("enter");
+        wait_for("cmd-v-text-ready", "ready");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            if host.read_with(cx, |host, cx| {
+                host.terminal
+                    .read(cx)
+                    .modes()
+                    .contains(super::Mode::ALT_SCREEN)
+            }) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the program never took the alternate screen"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        cx.update(|window, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string("plain words\n".to_string()));
+            window.dispatch_action(Box::new(super::keys::Paste), cx);
+        });
+        wait_for("cmd-v-text-pasted", "plain words");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
