@@ -43,6 +43,8 @@ pub mod todo_style;
 mod view;
 pub use view::todo_styles::{TodoBrief, tab_ring};
 #[cfg(test)]
+mod vault_tests;
+#[cfg(test)]
 mod view_tests;
 
 pub use agents::{AgentsPanel, AgentsTab};
@@ -270,6 +272,9 @@ pub struct SessionView {
     image_cache: attachments::ImageCache,
     extension: state::ExtensionUi,
     dialog_input: Entity<TextareaState>,
+    /// The masked field of the vault passphrase prompt: never copied,
+    /// emptied as soon as the prompt is answered, cancelled or gone.
+    vault_passphrase: Entity<InputState>,
     activity: state::TurnActivity,
     agents_panel: AgentsPanel,
     agents_dock: agents::AgentsDockState,
@@ -405,6 +410,7 @@ impl SessionView {
                 .placeholder(language::text(cx, "session.tab.placeholder"))
         });
         let dialog_input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8));
+        let vault_passphrase = cx.new(|cx| InputState::new(window, cx).masked(true));
         let model_search = cx.new(|cx| {
             InputState::new(window, cx).placeholder(language::text(cx, "session.tab.search_models"))
         });
@@ -444,6 +450,15 @@ impl SessionView {
                 },
             ),
             cx.subscribe_in(
+                &vault_passphrase,
+                window,
+                |this, _, event: &InputEvent, window, cx| {
+                    if let InputEvent::PressEnter { .. } = event {
+                        this.submit_vault_passphrase(window, cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
                 &dialog_input,
                 window,
                 |this, _, event: &InputEvent, window, cx| {
@@ -453,6 +468,8 @@ impl SessionView {
                     } = event
                     {
                         let submits = match this.extension.dialogs.front().map(|d| &d.method) {
+                            // The passphrase prompt submits from its own field.
+                            Some(method) if method.is_vault_passphrase() => false,
                             Some(UiMethod::Input { .. }) => true,
                             Some(UiMethod::Editor { .. }) => *secondary,
                             _ => false,
@@ -572,6 +589,7 @@ impl SessionView {
             image_cache: attachments::ImageCache::default(),
             extension: state::ExtensionUi::default(),
             dialog_input,
+            vault_passphrase,
             activity: state::TurnActivity::default(),
             agents_panel: AgentsPanel::default(),
             agents_dock: agents::AgentsDockState::default(),

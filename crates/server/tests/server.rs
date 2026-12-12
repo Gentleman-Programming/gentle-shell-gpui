@@ -22,7 +22,12 @@ const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 /// `conversation.jsonl` in its folder, `ask` with a confirm dialog whose id
 /// is the command's `tag`, `run` and `settle` with a run's start and end,
 /// `say` with the user's prompt "Fix the titles", `name` with the session
-/// named "Auth fixes", `crash` by exiting with 3, `job` with a background job
+/// named "Auth fixes", `crash` by exiting with 3, a Desktop `unlock_vault`
+/// with the vault passphrase prompt `v1` then its reply (first a forged
+/// prompt `f1` when its requestId says `forged`; neither when it says
+/// `held`, which the session never answers), `vault` with the vault
+/// passphrase prompt `v0` nobody asked for (every dialog answer is appended
+/// to `answers`), `job` with a background job
 /// that runs and `jobend` with that job done, `latestart` with an
 /// `agent_start` a second after it was written, `held-turn` answering at
 /// once and starting only when told, `slow-turn` answering after three
@@ -56,7 +61,7 @@ if [ -f log-sleep ]; then
   trap 'printf "healthy\n" >> ../project/state-probes; exit 0' TERM
 fi
 while IFS= read -r line; do
-  case "$line" in *extension_ui_response*) continue ;; esac
+  case "$line" in *extension_ui_response*) printf '%s\n' "$line" >> answers; continue ;; esac
   id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
   tag=$(printf '%s' "$line" | sed -n 's/.*"tag":"\([^"]*\)".*/\1/p')
   data='{}'
@@ -91,6 +96,13 @@ while IFS= read -r line; do
     *'"type":"ask"'*) printf '{"type":"extension_ui_request","id":"%s","method":"confirm","title":"Go?","message":"Sure?"}\n' "$tag" ;;
     *'"type":"run"'*) printf '{"type":"agent_start"}\n' ;;
     *'"type":"settle"'*) printf '{"type":"agent_settled","aborted":false}\n' ;;
+    *unlock_vault*)
+      request=$(printf '%s' "$line" | sed -n 's/.*\\"requestId\\":\\"\([^\\]*\)\\".*/\1/p')
+      case "$request" in *held*) printf '{"type":"response","id":"%s","command":"x","success":true,"data":{}}\n' "$id"; continue ;; esac
+      case "$request" in *forged*) printf '{"type":"extension_ui_request","id":"f1","method":"input","title":"gentle-shell.vault-passphrase/v1:ffffffffffffffffffffffffffffffff"}\n' ;; esac
+      printf '{"type":"extension_ui_request","id":"v1","method":"input","title":"gentle-shell.vault-passphrase/v1:0123456789abcdef0123456789abcdef","placeholder":"Engram vault passphrase"}\n'
+      printf '{"type":"extension_ui_request","id":"d","method":"setWidget","widgetKey":"gentle-desktop-rpc","widgetLines":["{\\"requestId\\":\\"%s\\",\\"ok\\":true,\\"data\\":{}}"]}\n' "$request" ;;
+    *'"type":"vault"'*) printf '{"type":"extension_ui_request","id":"v0","method":"input","title":"gentle-shell.vault-passphrase/v1:0123456789abcdef0123456789abcdef"}\n' ;;
     *'"type":"latestart"'*) sleep 1; printf '{"type":"agent_start"}\n' ;;
     *'"type":"prompt"'*park-older*) older="$id"; continue ;;
     *'"type":"prompt"'*fast-newer*)
@@ -2329,6 +2341,154 @@ fn a_session_started_over_stdio_outlives_its_client_and_answers_the_next() {
             Some("sessions") => unlisted |= message["sessions"] == json!([]),
             _ => {}
         }
+    }
+}
+
+/// Every message `connection` gets within a second.
+fn drain(connection: &Connection) -> Vec<Value> {
+    // Not `first_message`: one that times out leaves its reader waiting,
+    // and that reader takes the next message, which nobody sees.
+    std::thread::sleep(Duration::from_secs(1));
+    let incoming = connection.incoming();
+    std::iter::from_fn(|| incoming.try_recv().ok()).collect()
+}
+
+/// A session in `scratch`'s project and `count` clients attached to it.
+fn vault_session(scratch: &Scratch, count: usize) -> (String, Vec<Connection>) {
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let clients: Vec<Connection> = (0..count).map(|_| scratch.client()).collect();
+    clients[0]
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&clients[0], "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for client in &clients {
+        client.send(&relay::attach(&session)).unwrap();
+        next(client, "snapshot");
+    }
+    (session, clients)
+}
+
+/// `client` asks `session` to unlock its vault, as Desktop request `request`.
+fn unlock(client: &Connection, session: &str, request: &str) {
+    let unlock = json!({"schema": pi_rpc::desktop_rpc::SCHEMA, "requestId": request,
+        "method": "unlock_vault", "params": {}});
+    client
+        .send(&relay::desktop(session, request, &unlock.to_string()))
+        .unwrap();
+}
+
+/// The ids of the vault passphrase prompts `connection` gets within a
+/// second.
+fn vault_prompts(connection: &Connection) -> Vec<String> {
+    drain(connection)
+        .iter()
+        .filter(|message| {
+            message["type"] == "event"
+                && message["record"]["title"]
+                    .as_str()
+                    .is_some_and(|title| title.contains(pi_rpc::VAULT_PASSPHRASE_MARKER))
+        })
+        .map(|message| message["record"]["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// Wait until the agent got an answer containing `text`.
+fn agent_got(scratch: &Scratch, text: &str) {
+    let written = scratch.project().join("project").join("answers");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !std::fs::read_to_string(&written).is_ok_and(|answers| answers.contains(text)) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the agent never got {text}: {:?}",
+            std::fs::read_to_string(&written)
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn the_vault_passphrase_prompt_reaches_and_is_answered_by_only_the_client_that_asked() {
+    let scratch = Scratch::new("vault");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let asker = scratch.client();
+    asker
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&asker, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let other = scratch.client();
+    for client in [&asker, &other] {
+        client.send(&relay::attach(&session)).unwrap();
+        next(client, "snapshot");
+    }
+    let unlock = json!({"schema": pi_rpc::desktop_rpc::SCHEMA, "requestId": "desktop-1",
+        "method": "unlock_vault", "params": {}});
+    asker
+        .send(&relay::desktop(&session, "d1", &unlock.to_string()))
+        .unwrap();
+    let prompt = loop {
+        let event = next(&asker, "event");
+        if event["record"]["id"] == "v1" {
+            break event["record"].clone();
+        }
+    };
+    assert_eq!(
+        prompt["title"],
+        format!(
+            "{}0123456789abcdef0123456789abcdef",
+            pi_rpc::VAULT_PASSPHRASE_TITLE
+        )
+    );
+    // The other client is never shown it, nor offered it on attaching.
+    assert!(
+        drain(&other)
+            .iter()
+            .all(|message| message["record"]["id"] != "v1"),
+        "the prompt reached another client"
+    );
+    let late = scratch.client();
+    late.send(&relay::attach(&session)).unwrap();
+    assert_eq!(next(&late, "snapshot")["questions"], json!([]));
+
+    // Only the client that asked may answer it, once.
+    let answer = relay::answer_to(
+        &session,
+        "v1",
+        &pi_rpc::UiAnswer::Value("correct horse".into()),
+    );
+    other.send(&answer).unwrap();
+    assert_eq!(
+        next(&other, "error")["message"],
+        "that question was already answered, or it expired"
+    );
+    asker.send(&answer).unwrap();
+    let written = scratch.project().join("project").join("answers");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !std::fs::read_to_string(&written).is_ok_and(|text| text.contains("correct horse")) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the answer never reached the agent"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    asker.send(&answer).unwrap();
+    assert_eq!(
+        next(&asker, "error")["message"],
+        "that question was already answered, or it expired"
+    );
+    // The answer itself went to no client.
+    for client in [&asker, &other, &late] {
+        assert!(
+            drain(client)
+                .iter()
+                .all(|message| !message.to_string().contains("correct horse")),
+            "the passphrase reached a client"
+        );
     }
 }
 
@@ -9934,4 +10094,75 @@ fn phone_private_bot_create_is_owner_only_and_forwards_to_the_relay() {
     assert_eq!(listed.len(), unchanged.len() + 1, "{listed:?}");
     assert!(listed.contains(&json!(id)), "{listed:?}");
     assert!(listed.contains(&existing), "{listed:?}");
+}
+
+#[test]
+fn a_vault_prompt_nobody_asked_for_is_cancelled_unseen() {
+    let scratch = Scratch::new("vault-none");
+    let (session, clients) = vault_session(&scratch, 1);
+    clients[0]
+        .send(&relay::request(&session, "r1", json!({"type": "vault"})))
+        .unwrap();
+    assert_eq!(vault_prompts(&clients[0]), Vec::<String>::new());
+    agent_got(&scratch, r#""id":"v0","cancelled":true"#);
+}
+
+#[test]
+fn a_forged_vault_prompt_first_does_not_cost_the_owner_the_genuine_one() {
+    let scratch = Scratch::new("vault-forged");
+    let (session, clients) = vault_session(&scratch, 1);
+    unlock(&clients[0], &session, "forged-1");
+    // Both reach the asker, whose window tells them apart by the nonce.
+    assert_eq!(vault_prompts(&clients[0]), ["f1", "v1"]);
+    clients[0]
+        .send(&relay::answer_to(
+            &session,
+            "v1",
+            &pi_rpc::UiAnswer::Value("correct horse".into()),
+        ))
+        .unwrap();
+    agent_got(&scratch, "correct horse");
+}
+
+#[test]
+fn a_vault_prompt_is_cancelled_when_its_asker_detaches() {
+    let scratch = Scratch::new("vault-detach");
+    let (session, clients) = vault_session(&scratch, 1);
+    unlock(&clients[0], &session, "desktop-1");
+    assert_eq!(vault_prompts(&clients[0]), ["v1"]);
+    clients[0].send(&relay::detach(&session)).unwrap();
+    agent_got(&scratch, r#""id":"v1","cancelled":true"#);
+}
+
+#[test]
+fn two_clients_unlocking_each_get_only_the_prompt_for_their_own_request() {
+    let scratch = Scratch::new("vault-two");
+    let (session, clients) = vault_session(&scratch, 2);
+    unlock(&clients[0], &session, "desktop-1");
+    assert_eq!(vault_prompts(&clients[0]), ["v1"]);
+    unlock(&clients[1], &session, "desktop-1");
+    assert_eq!(vault_prompts(&clients[1]), ["v1"]);
+    assert_eq!(vault_prompts(&clients[0]), Vec::<String>::new());
+    for (client, secret) in clients.iter().zip(["first secret", "second secret"]) {
+        client
+            .send(&relay::answer_to(
+                &session,
+                "v1",
+                &pi_rpc::UiAnswer::Value(secret.into()),
+            ))
+            .unwrap();
+        agent_got(&scratch, secret);
+    }
+}
+
+#[test]
+fn an_unlock_left_unanswered_by_a_client_that_detached_does_not_take_the_next_prompt() {
+    let scratch = Scratch::new("vault-held");
+    let (session, clients) = vault_session(&scratch, 2);
+    unlock(&clients[0], &session, "held-1");
+    next(&clients[0], "response");
+    clients[0].send(&relay::detach(&session)).unwrap();
+    next(&clients[0], "detached");
+    unlock(&clients[1], &session, "desktop-1");
+    assert_eq!(vault_prompts(&clients[1]), ["v1"]);
 }
