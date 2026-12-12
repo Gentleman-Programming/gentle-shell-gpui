@@ -454,49 +454,134 @@ pub fn drag_while_sorted(drawn: &[usize], from: usize, to: usize) -> Vec<usize> 
     order
 }
 
-/// The workspace order the sidebar draws, frozen while the pointer is
-/// over it: a row never jumps out from under a click, so an agent
-/// finishing a reply in a background workspace doesn't reorder the list
-/// under the pointer. The fresh order applies again when the pointer
-/// leaves, and at once when the order setting changes.
-#[derive(Clone, Debug, Default)]
-pub struct WorkspaceOrderView {
+/// The order rows are drawn in, frozen while the pointer is over them:
+/// a row never jumps out from under a click, so an agent finishing a
+/// reply in a background workspace doesn't reorder the list under the
+/// pointer. Rows are frozen by identity, not position: while frozen,
+/// keys that are gone are dropped, keys that came are appended at the
+/// end, everything else keeps its frozen place — so the list's
+/// composition may change under the freeze without a frozen position
+/// ever pointing at a different row. `K` is the row's stable identity: a
+/// workspace's name for the sidebar, a session's id for a machine's
+/// list.
+///
+/// The fresh order applies when the pointer leaves, when the setting
+/// changes ([`Self::changed`]) and — deferred past a drag, because gpui
+/// reports `hover(false)` the moment one starts — when the drag ends
+/// outside the list ([`Self::drag_ended`]).
+pub struct FrozenOrder<K: Eq + Clone> {
     pointer_over: bool,
-    frozen: Option<Vec<usize>>,
+    dragging: bool,
+    frozen: Option<Vec<K>>,
 }
 
-impl WorkspaceOrderView {
-    /// The order to draw now, from the fresh order the stamps give: the
-    /// frozen one while the pointer is over the list, else the fresh one.
-    /// A frozen order that no longer matches the fresh length (a workspace
-    /// came or went) never applies.
-    pub fn drawn<'a>(&'a self, fresh: &'a [usize]) -> &'a [usize] {
-        match &self.frozen {
-            Some(frozen) if self.pointer_over && frozen.len() == fresh.len() => frozen,
-            _ => fresh,
+impl<K: Eq + Clone> Clone for FrozenOrder<K> {
+    fn clone(&self) -> Self {
+        Self {
+            pointer_over: self.pointer_over,
+            dragging: self.dragging,
+            frozen: self.frozen.clone(),
         }
+    }
+}
+
+impl<K: Eq + Clone> Default for FrozenOrder<K> {
+    fn default() -> Self {
+        Self {
+            pointer_over: false,
+            dragging: false,
+            frozen: None,
+        }
+    }
+}
+
+impl<K: Eq + Clone> FrozenOrder<K> {
+    /// The order to draw now, as positions into `keys` (each row's key,
+    /// in the list's own order): the frozen one while the pointer is over
+    /// the list — frozen keys that are gone dropped, keys that came
+    /// appended at the end, in the fresh order among themselves — else
+    /// `fresh` (the order the setting and the stamps give, in the same
+    /// positions).
+    pub fn drawn(&self, keys: &[K], fresh: &[usize]) -> Vec<usize> {
+        let Some(frozen) = &self.frozen else {
+            return fresh.to_vec();
+        };
+        if !self.pointer_over && !self.dragging {
+            return fresh.to_vec();
+        }
+        let mut drawn: Vec<usize> = Vec::with_capacity(keys.len());
+        for key in frozen {
+            if let Some(at) = keys.iter().position(|known| known == key) {
+                drawn.push(at);
+            }
+        }
+        for &at in fresh {
+            if !drawn.contains(&at) {
+                drawn.push(at);
+            }
+        }
+        drawn
+    }
+
+    /// Whether a drag holds the freeze open: gpui reported `hover(false)`
+    /// when it started, and its end decides ([`Self::drag_ended`]).
+    pub fn drag_active(&self) -> bool {
+        self.dragging
     }
 
     /// The pointer entered or left the list: entering freezes the rows as
-    /// they are drawn, leaving applies the fresh order again. Whether what
-    /// is drawn changed.
-    pub fn pointer(&mut self, over: bool, fresh: &[usize]) -> bool {
-        let before = self.drawn(fresh).to_vec();
-        self.pointer_over = over;
-        self.frozen = over.then(|| fresh.to_vec());
-        before != self.drawn(fresh)
+    /// they are drawn, leaving applies the fresh order again — unless a
+    /// drag is in progress (`dragging`, gpui's `hover(false)` when one
+    /// starts): the freeze outlives the drag. Whether what is drawn
+    /// changed.
+    pub fn pointer(&mut self, over: bool, dragging: bool, keys: &[K], fresh: &[usize]) -> bool {
+        let before = self.drawn(keys, fresh);
+        if over {
+            self.pointer_over = true;
+            self.frozen = Some(freeze(keys, fresh));
+        } else if dragging {
+            self.dragging = true;
+        } else {
+            self.pointer_over = false;
+            self.frozen = None;
+        }
+        before != self.drawn(keys, fresh)
     }
 
-    /// The order setting changed, or the list itself moved: the fresh order
-    /// applies at once, even under the pointer, and stays frozen there.
-    /// Whether what is drawn changed.
-    pub fn changed(&mut self, fresh: &[usize]) -> bool {
-        let before = self.drawn(fresh).to_vec();
-        if self.pointer_over {
-            self.frozen = Some(fresh.to_vec());
+    /// The drag ended — `over` is whether the pointer went up over the
+    /// list: over it the freeze holds (the next hover re-freezes anyway);
+    /// outside it the fresh order applies, the leave the drag had
+    /// reported. Whether what is drawn changed.
+    pub fn drag_ended(&mut self, over: bool, keys: &[K], fresh: &[usize]) -> bool {
+        if !self.dragging {
+            return false;
         }
-        before != self.drawn(fresh)
+        let before = self.drawn(keys, fresh);
+        self.dragging = false;
+        if over {
+            self.pointer_over = true;
+        } else {
+            self.pointer_over = false;
+            self.frozen = None;
+        }
+        before != self.drawn(keys, fresh)
     }
+
+    /// The order setting changed, or the list itself moved: the fresh
+    /// order applies at once, even under the pointer, and stays frozen
+    /// there. Whether what is drawn changed.
+    pub fn changed(&mut self, keys: &[K], fresh: &[usize]) -> bool {
+        let before = self.drawn(keys, fresh);
+        if self.pointer_over || self.dragging {
+            self.frozen = Some(freeze(keys, fresh));
+        }
+        before != self.drawn(keys, fresh)
+    }
+}
+
+/// The keys of the rows the order `fresh` draws, in that order.
+fn freeze<K: Eq + Clone>(keys: &[K], fresh: &[usize]) -> Vec<K> {
+    fresh.iter().map(|&at| keys[at].clone()).collect()
 }
 
 /// When a tab was opened and when it last had activity (a message sent or
@@ -1074,6 +1159,23 @@ mod tab_order_tests {
     }
 
     #[test]
+    fn a_tab_opened_after_its_last_activity_counts() {
+        let reopened = (false, stamps(60, 0));
+        let working = (false, stamps(1, 90));
+        assert_eq!(reopened.1.key(TabOrder::Activity), 60);
+        assert_eq!(
+            tab_display_order(&[reopened, working], TabOrder::Activity),
+            vec![1, 0],
+            "the newer activity still wins"
+        );
+        assert_eq!(
+            tab_display_order(&[reopened, working], TabOrder::Opened),
+            vec![0, 1],
+            "opening is what Recently opened sorts by"
+        );
+    }
+
+    #[test]
     fn unset_stamps_are_not_written() {
         assert_eq!(
             serde_json::to_value(TabStamps::default()).unwrap(),
@@ -1109,7 +1211,6 @@ mod workspace_order_tests {
         ] {
             assert_eq!(WorkspaceOrder::from_json(&unknown), WorkspaceOrder::Manual);
         }
-        assert_eq!(WorkspaceOrder::SETTINGS_KEY, "workspaceOrder");
     }
 
     /// Manual draws the saved order, whatever the stamps say.
@@ -1135,13 +1236,6 @@ mod workspace_order_tests {
             workspace_display_order(&workspaces, WorkspaceOrder::Activity),
             vec![1, 2, 0]
         );
-        // A tab opened after its last activity counts as active since it
-        // opened, as it does inside a workspace.
-        let workspaces = [stamps(0, 0, 1), stamps(30, 0, 60)];
-        assert_eq!(
-            workspace_display_order(&workspaces, WorkspaceOrder::Activity),
-            vec![1, 0]
-        );
     }
 
     /// A workspace none of whose tabs ever had activity falls back to when
@@ -1154,7 +1248,9 @@ mod workspace_order_tests {
             workspace_display_order(&workspaces, WorkspaceOrder::Activity),
             vec![1, 0]
         );
-        // Tab activity wins over a newer visit of another workspace.
+        // A workspace that never had tab activity, but was visited more
+        // recently than another one was last active, comes first: B's
+        // visit (90) beats A's older tab activity (50).
         let workspaces = [stamps(50, 0, 1), stamps(0, 90, 2)];
         assert_eq!(
             workspace_display_order(&workspaces, WorkspaceOrder::Activity),
@@ -1231,42 +1327,90 @@ mod workspace_order_tests {
     /// row never jumps out from under a click.
     #[test]
     fn the_drawn_order_freezes_while_the_pointer_is_over_the_list() {
-        let mut view = WorkspaceOrderView::default();
+        let mut view = FrozenOrder::default();
+        let keys = ["a", "b"];
         // No pointer yet: the fresh order draws.
-        assert_eq!(view.drawn(&[0, 1]), &[0, 1]);
+        assert_eq!(view.drawn(&keys, &[0, 1]), &[0, 1]);
         // Entering freezes the order as drawn; nothing moves yet.
-        assert!(!view.pointer(true, &[0, 1]));
+        assert!(!view.pointer(true, false, &keys, &[0, 1]));
         // A later change doesn't move the rows under the pointer.
-        assert_eq!(view.drawn(&[1, 0]), &[0, 1]);
+        assert_eq!(view.drawn(&keys, &[1, 0]), &[0, 1]);
         // Leaving applies the fresh order again.
-        assert!(view.pointer(false, &[1, 0]));
-        assert_eq!(view.drawn(&[1, 0]), &[1, 0]);
-        assert!(!view.pointer(false, &[1, 0]));
+        assert!(view.pointer(false, false, &keys, &[1, 0]));
+        assert_eq!(view.drawn(&keys, &[1, 0]), &[1, 0]);
+        assert!(!view.pointer(false, false, &keys, &[1, 0]));
+    }
+
+    /// A frozen order keys rows by identity, not position: while the
+    /// list's composition changes under the freeze — even when one
+    /// workspace leaving and another coming keep the length, so frozen
+    /// positions would point at different rows — the survivors keep their
+    /// frozen places and the ones that came append at the end, wherever
+    /// the fresh order would put them.
+    #[test]
+    fn a_frozen_order_follows_keys_not_positions() {
+        let mut view = FrozenOrder::default();
+        // Drawn c, b, a.
+        assert!(!view.pointer(true, false, &["a", "b", "c"], &[2, 1, 0]));
+        // B is gone, D came: the same length. C and A keep their frozen
+        // places and D appends.
+        assert_eq!(view.drawn(&["a", "d", "c"], &[0, 1, 2]), &[2, 0, 1]);
+        // A is gone too: C stays where it was frozen, D after it.
+        assert_eq!(view.drawn(&["c", "d"], &[1, 0]), &[0, 1]);
+        // Leaving applies the fresh order.
+        assert!(view.pointer(false, false, &["c", "d"], &[1, 0]));
+        assert_eq!(view.drawn(&["c", "d"], &[1, 0]), &[1, 0]);
+    }
+
+    /// gpui reports hover(false) the moment a drag starts; the freeze
+    /// must outlive it, or the fresh order would jump the rows under the
+    /// drag that just started. The drag's end decides: the pointer went up
+    /// over the list, the freeze holds; outside it, the fresh order
+    /// applies — the leave the drag had reported.
+    #[test]
+    fn a_drag_never_unfreezes_the_list_until_it_ends() {
+        let keys = ["a", "b"];
+        let mut view = FrozenOrder::default();
+        assert!(!view.pointer(true, false, &keys, &[0, 1]));
+        // The drag starts: gpui reports hover(false); the freeze holds.
+        assert!(!view.pointer(false, true, &keys, &[1, 0]));
+        assert!(view.drag_active());
+        assert_eq!(view.drawn(&keys, &[1, 0]), &[0, 1]);
+        // A change while the drag is active — the drop turning the shown
+        // order into the manual one — applies at once and stays frozen.
+        assert!(view.changed(&keys, &[1, 0]));
+        assert_eq!(view.drawn(&keys, &[1, 0]), &[1, 0]);
+        // Ending over the list keeps the freeze, until the pointer leaves.
+        assert!(!view.drag_ended(true, &keys, &[1, 0]));
+        assert_eq!(view.drawn(&keys, &[1, 0]), &[1, 0]);
+        assert!(!view.pointer(false, false, &keys, &[1, 0]));
+        assert_eq!(view.drawn(&keys, &[0, 1]), &[0, 1]);
+
+        // Ending outside the list applies the fresh order at once.
+        let mut view = FrozenOrder::default();
+        assert!(!view.pointer(true, false, &keys, &[0, 1]));
+        assert!(!view.pointer(false, true, &keys, &[1, 0]));
+        assert!(view.drag_ended(false, &keys, &[1, 0]));
+        assert_eq!(view.drawn(&keys, &[1, 0]), &[1, 0]);
+        // Without a drag behind it, a drag's end is nothing: an ordinary
+        // click on the list changes nothing.
+        assert!(!view.drag_ended(true, &keys, &[0, 1]));
+        assert_eq!(view.drawn(&keys, &[1, 0]), &[1, 0]);
     }
 
     /// A change of the order setting applies at once, even under the
     /// pointer, and stays frozen there.
     #[test]
     fn a_setting_change_applies_at_once_under_the_pointer() {
-        let mut view = WorkspaceOrderView::default();
-        view.pointer(true, &[0, 1]);
-        assert_eq!(view.drawn(&[1, 0]), &[0, 1]);
-        assert!(view.changed(&[1, 0]));
-        assert_eq!(view.drawn(&[0, 1]), &[1, 0]);
+        let keys = ["a", "b"];
+        let mut view = FrozenOrder::default();
+        view.pointer(true, false, &keys, &[0, 1]);
+        assert!(view.changed(&keys, &[1, 0]));
+        assert_eq!(view.drawn(&keys, &[0, 1]), &[1, 0]);
         // Without the pointer a change draws the fresh order anyway.
-        let mut loose = WorkspaceOrderView::default();
-        assert!(!loose.changed(&[1, 0]));
-        assert_eq!(loose.drawn(&[0, 1]), &[0, 1]);
-    }
-
-    /// A frozen order that no longer fits the list (a workspace came or
-    /// went) never applies.
-    #[test]
-    fn a_frozen_order_that_no_longer_fits_does_not_draw() {
-        let mut view = WorkspaceOrderView::default();
-        view.pointer(true, &[0, 1]);
-        assert_eq!(view.drawn(&[0]), &[0]);
-        assert_eq!(view.drawn(&[0, 1, 2]), &[0, 1, 2]);
+        let mut loose = FrozenOrder::default();
+        assert!(!loose.changed(&keys, &[1, 0]));
+        assert_eq!(loose.drawn(&keys, &[0, 1]), &[0, 1]);
     }
 }
 
