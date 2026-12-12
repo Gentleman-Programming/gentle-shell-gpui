@@ -182,6 +182,7 @@ impl SessionView {
             });
 
         let card = div()
+            .debug_selector(|| "todo-island".into())
             .absolute()
             .top(rems(TODO_TOP / 16.))
             .left(rems(left / 16.))
