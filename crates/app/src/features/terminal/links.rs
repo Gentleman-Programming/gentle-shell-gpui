@@ -73,6 +73,10 @@ fn plain_url(token: &str) -> bool {
         && valid_http(token)
 }
 
+/// The destination a modifier-click at `point` opens, `None` when the cell
+/// isn't a link. A plain-text URL is a whole whitespace-delimited token; a
+/// logical line wrapped over more than 64 grid rows (minified logs) is too
+/// long to rebuild safely, so nothing anywhere inside it opens.
 pub(super) fn link_at(term: &Term<Listener>, point: Point) -> Option<String> {
     let grid = term.grid();
     let cell = &grid[point];
@@ -171,7 +175,10 @@ mod tests {
         let mut term = Term::new(
             Config::default(),
             &TermDims { columns, lines: 8 },
-            Listener(tx),
+            Listener {
+                events: tx,
+                relay: false,
+            },
         );
         let mut parser: Processor<StdSyncHandler> = Processor::new();
         parser.advance(&mut term, input.as_bytes());
@@ -305,17 +312,5 @@ mod tests {
         }
         assert_eq!(at(&term, 0, 1), None);
         assert_eq!(at(&term, 0, 2), None);
-    }
-
-    #[test]
-    fn gesture_requires_modifier_and_no_motion() {
-        use super::super::LinkGesture;
-        use gpui_kit::{point, px};
-        let origin = point(px(1.), px(2.));
-        let mut gesture = LinkGesture::new(origin);
-        assert!(gesture.release(origin, true));
-        assert!(!gesture.release(origin, false));
-        gesture.moved(point(px(2.), px(2.)));
-        assert!(!gesture.release(origin, true));
     }
 }

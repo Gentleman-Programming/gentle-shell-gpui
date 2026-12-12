@@ -34,6 +34,7 @@ use gpui_kit::component::{WindowExt as _, notification::Notification};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::features::browser::external;
 use crate::features::remote::{self, RelayTerminal, TerminalRecord};
 use crate::platform::shell_idle::ShellIdle;
 use crate::shared::language;
@@ -107,28 +108,30 @@ impl Dimensions for TermDims {
     }
 }
 
-/// Where the grid was last painted; shared with the paint closure so mouse
-/// events can map pixels to cells.
+/// The press of a click on a link, waiting for its release: the grid cell
+/// it started in, and whether the pointer has left that cell since. Only
+/// crossing into another cell counts as a drag; a jitter of a few pixels
+/// inside the cell is still the click that opens the link.
 struct LinkGesture {
-    origin: Point<Pixels>,
+    cell: (usize, usize),
     moved: bool,
 }
 
 impl LinkGesture {
-    fn new(origin: Point<Pixels>) -> Self {
-        Self {
-            origin,
-            moved: false,
-        }
+    fn new(cell: (usize, usize)) -> Self {
+        Self { cell, moved: false }
     }
-    fn moved(&mut self, position: Point<Pixels>) {
-        self.moved |= self.origin != position;
+    /// The grid cell under the pointer, `None` once it left the grid.
+    fn moved(&mut self, cell: Option<(usize, usize)>) {
+        self.moved |= cell != Some(self.cell);
     }
-    fn release(&self, position: Point<Pixels>, modifier: bool) -> bool {
-        modifier && !self.moved && self.origin == position
+    fn release(&self, modifier: bool) -> bool {
+        modifier && !self.moved
     }
 }
 
+/// Where the grid was last painted; shared with the paint closure so mouse
+/// events can map pixels to cells.
 struct Geometry {
     origin: Point<Pixels>,
     cell: Size<Pixels>,
@@ -1084,6 +1087,15 @@ impl TerminalView {
         (GridPoint::new(Line(row as i32 - offset), Column(col)), side)
     }
 
+    /// The viewport grid cell under `position`, `None` outside the grid.
+    fn grid_cell(&self, position: Point<Pixels>) -> Option<(usize, usize)> {
+        let geometry = self.geometry.borrow();
+        geometry.contains(position).then(|| {
+            let (row, col, _) = geometry.cell_at(position);
+            (row, col)
+        })
+    }
+
     fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -1092,19 +1104,15 @@ impl TerminalView {
     ) {
         window.focus(&self.focus_handle, cx);
         let (point, side) = self.grid_point(event.position);
-        let modifier = if cfg!(target_os = "macos") {
-            event.modifiers.platform
-        } else {
-            event.modifiers.control
-        };
-        self.link_press = if modifier
+        let cell = self.grid_cell(event.position);
+        self.link_press = if event.modifiers.secondary(cx)
             && !event.modifiers.shift
             && !event.modifiers.alt
             && event.click_count == 1
-            && self.geometry.borrow().contains(event.position)
+            && cell.is_some()
         {
             links::link_at(&self.term.lock(), point)
-                .map(|url| (LinkGesture::new(event.position), point, side, url))
+                .map(|url| (LinkGesture::new(cell.unwrap()), point, side, url))
         } else {
             None
         };
@@ -1130,8 +1138,9 @@ impl TerminalView {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let cell = self.grid_cell(event.position);
         if let Some((gesture, point, side, _)) = self.link_press.as_mut() {
-            gesture.moved(event.position);
+            gesture.moved(cell);
             if gesture.moved && event.pressed_button == Some(MouseButton::Left) && !self.selecting {
                 self.term.lock().selection =
                     Some(Selection::new(SelectionType::Simple, *point, *side));
@@ -1150,19 +1159,13 @@ impl TerminalView {
 
     fn on_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         if let Some((gesture, point, _, url)) = self.link_press.take() {
-            let modifier = if cfg!(target_os = "macos") {
-                event.modifiers.platform
-            } else {
-                event.modifiers.control
-            };
             if gesture.release(
-                event.position,
-                modifier && !event.modifiers.shift && !event.modifiers.alt,
+                event.modifiers.secondary(cx) && !event.modifiers.shift && !event.modifiers.alt,
             ) && self.geometry.borrow().contains(event.position)
                 && self.grid_point(event.position).0 == point
                 && links::link_at(&self.term.lock(), point).as_deref() == Some(url.as_str())
             {
-                cx.open_url(&url);
+                external::open(&url, cx);
             }
             if !self.selecting {
                 return;
@@ -1915,7 +1918,7 @@ mod tests {
     use alacritty_terminal::index::Side;
     use alacritty_terminal::term::{Config, Term};
     use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
-    use gpui_kit::{point, px, size};
+    use gpui_kit::{Modifiers, MouseButton, point, px, size};
 
     /// A window showing the terminal `build` makes, and the number of
     /// [`super::TerminalEvent::ShellWrote`] it told so far.
@@ -1965,6 +1968,132 @@ mod tests {
             "/bin/sh".to_string(),
             vec!["-c".to_string(), "exec sleep 30".to_string()],
         )
+    }
+
+    /// A pane whose emulator was fed `screen` (the silent shell keeps the
+    /// PTY out of the way), drawn once so the grid is measured: `origin` and
+    /// `cell` map cells of its first row to click positions.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn link_pane(
+        cx: &mut gpui::TestAppContext,
+        screen: &str,
+    ) -> (
+        gpui_kit::Entity<super::TerminalView>,
+        gpui_kit::VisualTestContext,
+        gpui_kit::Point<gpui_kit::Pixels>,
+        gpui_kit::Size<gpui_kit::Pixels>,
+    ) {
+        let (view, mut cx, _, _) = told_view(cx, |window, cx| {
+            super::TerminalView::with_shell(std::env::temp_dir(), silent_shell, window, cx)
+        });
+        cx.run_until_parked();
+        cx.debug_bounds("terminal-input")
+            .expect("the pane is drawn");
+        // Feed the screen once the grid is sized to the drawn bounds.
+        cx.update(|_, cx| {
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser: Processor<StdSyncHandler> = Processor::new();
+            parser.advance(&mut *term, screen.as_bytes());
+        });
+        let (origin, cell) = view.read_with(&cx, |view, _| {
+            let geometry = view.geometry.borrow();
+            (geometry.origin, geometry.cell)
+        });
+        (view, cx, origin, cell)
+    }
+
+    /// Where a click on `col` of the pane's first row lands.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn cell_center(
+        origin: gpui_kit::Point<gpui_kit::Pixels>,
+        cell: gpui_kit::Size<gpui_kit::Pixels>,
+        col: f32,
+    ) -> gpui_kit::Point<gpui_kit::Pixels> {
+        origin + point(cell.width * col + cell.width / 2., cell.height / 2.)
+    }
+
+    /// The pane's platform's link modifier: ⌘ on macOS, Ctrl elsewhere.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn link_modifier(cx: &mut gpui_kit::VisualTestContext) -> Modifiers {
+        cx.update(|_, cx| Modifiers::secondary_key(cx))
+    }
+
+    /// A modifier-click on a plain-text URL opens exactly the URL, not the
+    /// words around it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_modifier_click_opens_only_the_exact_url(cx: &mut gpui::TestAppContext) {
+        let (_, mut cx, origin, cell) = link_pane(cx, "see https://example.test/x end");
+        let at = cell_center(origin, cell, 6.);
+        let modifier = link_modifier(&mut cx);
+        cx.simulate_click(at, modifier);
+        assert_eq!(cx.opened_url().as_deref(), Some("https://example.test/x"));
+    }
+
+    /// A plain click on a link opens nothing (the plain click's URL slot
+    /// stays empty).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_plain_click_on_a_link_opens_nothing(cx: &mut gpui::TestAppContext) {
+        let (_, mut cx, origin, cell) = link_pane(cx, "see https://example.test/x end");
+        let at = cell_center(origin, cell, 6.);
+        cx.simulate_click(at, Modifiers::none());
+        assert_eq!(cx.opened_url(), None, "a plain click opens nothing");
+    }
+
+    /// A drag that starts on a link selects text instead of opening it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_drag_from_a_link_selects_instead_of_opening(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, origin, cell) = link_pane(cx, "see https://example.test/x end");
+        let at = cell_center(origin, cell, 6.);
+        let to = at + point(cell.width * 3., px(0.));
+        let modifier = link_modifier(&mut cx);
+        cx.simulate_mouse_down(at, MouseButton::Left, modifier);
+        cx.simulate_mouse_move(to, MouseButton::Left, modifier);
+        cx.simulate_mouse_up(to, MouseButton::Left, modifier);
+        assert_eq!(cx.opened_url(), None, "a drag opens nothing");
+        let selected = cx.update(|_, cx| view.read(cx).term.lock().selection_to_string());
+        assert!(
+            selected.is_some_and(|text| !text.is_empty()),
+            "the drag selects the link's text"
+        );
+    }
+
+    /// A jitter of a pixel inside the same cell is still the click that
+    /// opens the link, never a drag that selects.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_jitter_within_the_cell_still_opens_the_link(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, origin, cell) = link_pane(cx, "see https://example.test/x end");
+        let at = cell_center(origin, cell, 6.);
+        let jitter = at + point(px(1.), px(0.));
+        let modifier = link_modifier(&mut cx);
+        cx.simulate_mouse_down(at, MouseButton::Left, modifier);
+        cx.simulate_mouse_move(jitter, MouseButton::Left, modifier);
+        cx.simulate_mouse_up(jitter, MouseButton::Left, modifier);
+        assert_eq!(cx.opened_url().as_deref(), Some("https://example.test/x"));
+        let selection = cx.update(|_, cx| view.read(cx).term.lock().selection.is_none());
+        assert!(
+            selection,
+            "a jitter within the cell doesn't start a selection"
+        );
+    }
+
+    /// An OSC 8 link whose destination is not a web page opens nothing,
+    /// whatever its label looks like.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn an_osc_8_link_to_a_file_opens_nothing(cx: &mut gpui::TestAppContext) {
+        let (_, mut cx, origin, cell) = link_pane(
+            cx,
+            "\x1b]8;;file:///etc/hosts\x1b\\https://label.test/x\x1b]8;;\x1b\\",
+        );
+        let at = cell_center(origin, cell, 2.);
+        let modifier = link_modifier(&mut cx);
+        cx.simulate_click(at, modifier);
+        assert_eq!(cx.opened_url(), None);
     }
 
     /// A shell of this computer that writes is told at once; what it
