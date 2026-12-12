@@ -1,0 +1,686 @@
+//! `gentle-screen`'s desktop-control mode: the grant the user gives in the
+//! app so an agent's input may reach any app, not only the ones
+//! `gentle-screen launch` started (see [`crate::screen::may_drive`]).
+//!
+//! The grant lasts [`SESSION_MS`] and ends at once with Stop, the panic
+//! shortcut or its timeout; every end bumps the epoch, so input asked for
+//! under an earlier grant is refused. Yolo mode (skip risky-action
+//! confirmations for [`YOLO_MS`]) has its own switch and ends with the
+//! grant, so a new grant always starts with confirmations on. Ported from
+//! Gentle Dot's computer-control session.
+
+use crate::screen_blocklist::{AppIdentity, blocked_reason};
+
+pub const SESSION_MS: u64 = 30 * 60 * 1000;
+pub const YOLO_MS: u64 = 60 * 60 * 1000;
+
+/// Why a grant ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    Stopped,
+    Panic,
+    Timeout,
+}
+
+#[derive(Debug, Default)]
+pub struct Session {
+    ends_at: Option<u64>,
+    epoch: u64,
+    yolo_ends_at: Option<u64>,
+}
+
+impl Session {
+    pub fn is_active(&self, now_ms: u64) -> bool {
+        self.ends_at.is_some_and(|end| now_ms < end)
+    }
+
+    /// When the grant ends, while it is active.
+    pub fn ends_at(&self, now_ms: u64) -> Option<u64> {
+        self.ends_at.filter(|_| self.is_active(now_ms))
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn yolo(&self, now_ms: u64) -> bool {
+        self.yolo_ends_at.is_some_and(|end| now_ms < end)
+    }
+
+    /// When yolo mode ends, while it is on.
+    pub fn yolo_ends_at(&self, now_ms: u64) -> Option<u64> {
+        self.yolo_ends_at.filter(|_| self.yolo(now_ms))
+    }
+
+    /// Starts (or renews) a grant of [`SESSION_MS`].
+    pub fn grant(&mut self, now_ms: u64) {
+        // A lapse nobody observed yet still ends the old grant first, so its
+        // epoch can't carry over into the new one.
+        self.expire(now_ms);
+        self.ends_at = Some(now_ms + SESSION_MS);
+    }
+
+    /// Ends the grant; false when there was none to end.
+    pub fn end(&mut self, _why: End) -> bool {
+        // Yolo belongs to the grant: a new grant starts with confirmations on.
+        self.yolo_ends_at = None;
+        if self.ends_at.take().is_none() {
+            return false;
+        }
+        self.epoch += 1;
+        true
+    }
+
+    /// Turns yolo mode on for [`YOLO_MS`], or off.
+    pub fn set_yolo(&mut self, on: bool, now_ms: u64) {
+        self.yolo_ends_at = on.then_some(now_ms + YOLO_MS);
+    }
+
+    /// Ends the grant (with [`End::Timeout`]) and yolo mode once `now_ms`
+    /// reaches their end; true when either changed.
+    pub fn expire(&mut self, now_ms: u64) -> bool {
+        let yolo_over = self.yolo_ends_at.is_some_and(|end| now_ms >= end);
+        if yolo_over {
+            self.yolo_ends_at = None;
+        }
+        let grant_over = self.ends_at.is_some_and(|end| now_ms >= end) && self.end(End::Timeout);
+        yolo_over || grant_over
+    }
+}
+
+/// How input may reach a window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// An app `gentle-screen launch` started: the rule that holds without a grant.
+    Launched,
+    /// The user's app, under an active desktop-control grant of this epoch.
+    Desktop { epoch: u64 },
+    /// The user's app, with no active grant.
+    NotGranted,
+    /// The user's app is one input may never reach (see [`crate::screen_blocklist`]).
+    Blocked(&'static str),
+}
+
+/// How input may reach `app`'s window at `now_ms`: the one decision that
+/// combines the launched-apps rule, the grant and the blocklist.
+pub fn access(
+    session: &Session,
+    now_ms: u64,
+    app: &AppIdentity,
+    own_pid: u32,
+    launched: &[u32],
+    parent: impl Fn(u32) -> Option<u32>,
+) -> Access {
+    // First: a blocked app is never reached, launched or not.
+    if let Some(reason) = blocked_reason(app, own_pid) {
+        Access::Blocked(reason)
+    } else if crate::screen::may_drive(app.pid, launched, parent) {
+        Access::Launched
+    } else if !session.is_active(now_ms) {
+        Access::NotGranted
+    } else {
+        Access::Desktop {
+            epoch: session.epoch,
+        }
+    }
+}
+
+impl Session {
+    /// Whether input allowed under `epoch` may still go on at `now_ms`:
+    /// the grant it came from is the active one. Checked before each piece
+    /// of input, so Stop and panic cut an op that is under way.
+    pub fn holds(&self, epoch: u64, now_ms: u64) -> bool {
+        self.epoch == epoch && self.is_active(now_ms)
+    }
+}
+
+/// What `gentle-screen` asks the app before input reaches one of the
+/// user's apps (the CLI itself lets launched apps through).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Request {
+    /// May input reach `app`, and does it need the user's confirmation?
+    Authorize {
+        app: AppIdentity,
+        #[serde(default)]
+        risk: Option<crate::screen_risk::Risk>,
+    },
+    /// May input allowed under `epoch` go on?
+    Holds { epoch: u64 },
+}
+
+/// The app's answer to a [`Request`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answer {
+    Allow {
+        epoch: u64,
+    },
+    /// No grant yet: ask the user for one, then answer again.
+    AskGrant,
+    /// Allowed once the user confirms `risk` (and the grant still holds).
+    Confirm {
+        epoch: u64,
+        risk: crate::screen_risk::Risk,
+    },
+    Refuse {
+        kind: &'static str,
+        message: String,
+    },
+}
+
+/// How the app answers `request` at `now_ms`; `own_pid` is the app's.
+pub fn answer(session: &Session, now_ms: u64, own_pid: u32, request: &Request) -> Answer {
+    match request {
+        Request::Holds { epoch } if session.holds(*epoch, now_ms) => {
+            Answer::Allow { epoch: *epoch }
+        }
+        Request::Holds { .. } => Answer::Refuse {
+            kind: "stopped",
+            message:
+                "desktop control ended (Stop, panic or timeout); ask the user to grant it again"
+                    .into(),
+        },
+        // The CLI lets launched apps through itself, so none are named here.
+        Request::Authorize { app, risk } => {
+            match access(session, now_ms, app, own_pid, &[], |_| None) {
+                Access::Desktop { epoch } => match risk {
+                    Some(risk) if !session.yolo(now_ms) => Answer::Confirm {
+                        epoch,
+                        risk: risk.clone(),
+                    },
+                    _ => Answer::Allow { epoch },
+                },
+                Access::Blocked(label) => Answer::Refuse {
+                    kind: "blocked",
+                    message: format!("desktop control never drives {label}"),
+                },
+                // `access` already refused a blocked app, without asking.
+                Access::NotGranted | Access::Launched => Answer::AskGrant,
+            }
+        }
+    }
+}
+
+/// `answer` as the JSON line `gentle-screen` reads. A `Confirm` the user
+/// hasn't answered yet is refused: nothing runs without the confirmation.
+pub fn reply(answer: &Answer) -> serde_json::Value {
+    match answer {
+        Answer::Allow { epoch } => crate::screen::ok(serde_json::json!({ "epoch": epoch })),
+        Answer::Confirm { .. } => {
+            crate::screen::error("declined", "the user didn't confirm this input")
+        }
+        Answer::AskGrant => crate::screen::error(
+            "not_granted",
+            "desktop control is off and the user didn't turn it on",
+        ),
+        Answer::Refuse { kind, message } => crate::screen::error(kind, message.clone()),
+    }
+}
+
+/// How many characters desktop-control typing sends between grant checks.
+pub const TYPE_PIECE: usize = 16;
+
+/// `text` in the pieces desktop-control typing sends, checking the grant
+/// before each: at most [`TYPE_PIECE`] characters, and each newline ends
+/// one (Return may send, so Stop must land before the next line).
+pub fn type_pieces(text: &str) -> Vec<&str> {
+    let mut pieces = Vec::new();
+    let (mut start, mut count) = (0, 0);
+    for (at, c) in text.char_indices() {
+        count += 1;
+        let end = at + c.len_utf8();
+        if c == '\n' || count == TYPE_PIECE {
+            pieces.push(&text[start..end]);
+            (start, count) = (end, 0);
+        }
+    }
+    if start < text.len() {
+        pieces.push(&text[start..]);
+    }
+    pieces
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: u64 = 1_700_000_000_000;
+
+    #[test]
+    fn a_new_session_is_idle() {
+        let session = Session::default();
+        assert!(!session.is_active(NOW));
+        assert_eq!(session.ends_at(NOW), None);
+        assert_eq!(session.epoch(), 0);
+        assert!(!session.yolo(NOW));
+    }
+
+    #[test]
+    fn a_grant_lasts_thirty_minutes() {
+        let mut session = Session::default();
+        session.grant(NOW);
+        assert!(session.is_active(NOW + SESSION_MS - 1));
+        assert_eq!(session.ends_at(NOW + 5), Some(NOW + SESSION_MS));
+        assert!(!session.is_active(NOW + SESSION_MS));
+        assert_eq!(session.ends_at(NOW + SESSION_MS), None);
+    }
+
+    #[test]
+    fn renewing_a_grant_restarts_its_thirty_minutes() {
+        let mut session = Session::default();
+        session.grant(NOW);
+        session.grant(NOW + 1_000);
+        assert_eq!(session.ends_at(NOW + 1_000), Some(NOW + 1_000 + SESSION_MS));
+        assert_eq!(session.epoch(), 0);
+    }
+
+    #[test]
+    fn renewing_after_an_unobserved_lapse_still_bumps_the_epoch() {
+        let mut session = Session::default();
+        session.grant(NOW);
+        // The grant lapsed, but nothing called `expire` before the renewal.
+        session.grant(NOW + SESSION_MS + 10);
+        assert_eq!(session.epoch(), 1);
+        assert!(session.is_active(NOW + SESSION_MS + 10));
+    }
+
+    #[test]
+    fn stop_and_panic_end_the_grant_at_once_and_bump_the_epoch() {
+        for why in [End::Stopped, End::Panic] {
+            let mut session = Session::default();
+            session.grant(NOW);
+            assert!(session.end(why));
+            assert!(!session.is_active(NOW));
+            assert_eq!(session.epoch(), 1);
+        }
+    }
+
+    #[test]
+    fn ending_an_idle_session_changes_nothing() {
+        let mut session = Session::default();
+        assert!(!session.end(End::Stopped));
+        assert_eq!(session.epoch(), 0);
+    }
+
+    #[test]
+    fn the_grant_times_out_once() {
+        let mut session = Session::default();
+        session.grant(NOW);
+        assert!(!session.expire(NOW + SESSION_MS - 1));
+        assert!(session.expire(NOW + SESSION_MS));
+        assert_eq!(session.epoch(), 1);
+        assert!(!session.expire(NOW + SESSION_MS + 1));
+        assert_eq!(session.epoch(), 1);
+    }
+
+    #[test]
+    fn yolo_lasts_an_hour_then_turns_itself_off() {
+        let mut session = Session::default();
+        session.set_yolo(true, NOW);
+        assert!(session.yolo(NOW + YOLO_MS - 1));
+        assert_eq!(session.yolo_ends_at(NOW), Some(NOW + YOLO_MS));
+        assert!(!session.yolo(NOW + YOLO_MS));
+        assert!(session.expire(NOW + YOLO_MS));
+        assert!(!session.expire(NOW + YOLO_MS + 1));
+        session.set_yolo(true, NOW);
+        session.set_yolo(false, NOW + 5);
+        assert!(!session.yolo(NOW + 5));
+    }
+
+    #[test]
+    fn every_end_of_the_grant_turns_yolo_off() {
+        for why in [End::Stopped, End::Panic] {
+            let mut session = Session::default();
+            session.grant(NOW);
+            session.set_yolo(true, NOW);
+            session.end(why);
+            assert!(!session.yolo(NOW), "{why:?}");
+            // The next grant starts with confirmations on.
+            session.grant(NOW + 1);
+            assert!(!session.yolo(NOW + 1), "{why:?}");
+        }
+        let mut session = Session::default();
+        session.grant(NOW);
+        session.set_yolo(true, NOW);
+        assert!(session.expire(NOW + SESSION_MS));
+        assert!(!session.yolo(NOW + SESSION_MS));
+        // Panic with no grant still turns yolo off.
+        session.set_yolo(true, NOW);
+        assert!(!session.end(End::Panic));
+        assert!(!session.yolo(NOW));
+    }
+
+    fn no_parent(_: u32) -> Option<u32> {
+        None
+    }
+
+    const OWN: u32 = 4242;
+
+    fn app(pid: u32, id: &str) -> AppIdentity {
+        AppIdentity {
+            pid,
+            id: Some(id.into()),
+            name: id.into(),
+        }
+    }
+
+    #[test]
+    fn a_blocked_app_is_blocked_even_when_launched() {
+        // `launch --app keepassxc` could adopt the user's running password
+        // manager; being "launched" never opens a blocked app.
+        let session = Session::default();
+        let keepass = app(42, "keepassxc");
+        assert_eq!(
+            access(&session, NOW, &keepass, OWN, &[42], no_parent),
+            Access::Blocked("KeePassXC")
+        );
+    }
+
+    #[test]
+    fn launched_apps_keep_their_access_without_a_grant() {
+        let session = Session::default();
+        assert_eq!(
+            access(&session, NOW, &app(42, "calc"), OWN, &[42], no_parent),
+            Access::Launched
+        );
+        // A child of a launched app, as `may_drive` already allows.
+        let child = |p| (p == 43).then_some(42);
+        assert_eq!(
+            access(&session, NOW, &app(43, "calc"), OWN, &[42], child),
+            Access::Launched
+        );
+    }
+
+    #[test]
+    fn the_users_apps_need_a_grant() {
+        let session = Session::default();
+        assert_eq!(
+            access(&session, NOW, &app(7, "firefox"), OWN, &[42], no_parent),
+            Access::NotGranted
+        );
+    }
+
+    #[test]
+    fn the_users_apps_are_reachable_under_a_grant_with_its_epoch() {
+        let mut session = Session::default();
+        session.grant(NOW);
+        session.end(End::Stopped);
+        session.grant(NOW);
+        assert_eq!(
+            access(&session, NOW, &app(7, "firefox"), OWN, &[42], no_parent),
+            Access::Desktop { epoch: 1 }
+        );
+    }
+
+    #[test]
+    fn a_grant_never_reaches_a_blocked_app() {
+        let mut session = Session::default();
+        session.grant(NOW);
+        let blocked = access(&session, NOW, &app(7, "keepassxc"), OWN, &[], no_parent);
+        assert_eq!(blocked, Access::Blocked("KeePassXC"));
+        let me = access(&session, NOW, &app(OWN, "anything"), OWN, &[], no_parent);
+        assert!(matches!(me, Access::Blocked(_)));
+        let unknown = AppIdentity {
+            pid: 0,
+            id: None,
+            name: String::new(),
+        };
+        assert_eq!(
+            access(&session, NOW, &unknown, OWN, &[], no_parent),
+            Access::Blocked(crate::screen_blocklist::UNIDENTIFIED)
+        );
+    }
+
+    #[test]
+    fn an_expired_or_stopped_grant_needs_a_new_one() {
+        let mut session = Session::default();
+        session.grant(NOW);
+        let firefox = app(7, "firefox");
+        assert_eq!(
+            access(&session, NOW + SESSION_MS, &firefox, OWN, &[], no_parent),
+            Access::NotGranted
+        );
+        session.end(End::Panic);
+        assert_eq!(
+            access(&session, NOW, &firefox, OWN, &[], no_parent),
+            Access::NotGranted
+        );
+    }
+
+    #[test]
+    fn input_holds_only_under_the_grant_it_came_from() {
+        let mut session = Session::default();
+        assert!(!session.holds(0, NOW));
+        session.grant(NOW);
+        assert!(session.holds(0, NOW));
+        assert!(!session.holds(0, NOW + SESSION_MS));
+        session.end(End::Stopped);
+        assert!(!session.holds(0, NOW));
+        session.grant(NOW);
+        assert!(
+            !session.holds(0, NOW),
+            "a stopped grant's input never resumes under the next one"
+        );
+        assert!(session.holds(1, NOW));
+    }
+}
+
+#[cfg(test)]
+mod protocol_tests {
+    use super::*;
+    use crate::screen_risk::{Risk, Role};
+    use serde_json::json;
+
+    const NOW: u64 = 1_700_000_000_000;
+    const OWN: u32 = 4242;
+
+    fn authorize(id: &str, risk: Option<Risk>) -> Request {
+        Request::Authorize {
+            app: AppIdentity {
+                pid: 7,
+                id: Some(id.into()),
+                name: id.into(),
+            },
+            risk,
+        }
+    }
+
+    fn send() -> Risk {
+        Risk::Press {
+            role: Role::Button,
+            label: "Send".into(),
+        }
+    }
+
+    fn refused(answer: Answer) -> &'static str {
+        match answer {
+            Answer::Refuse { kind, .. } => kind,
+            other => panic!("not refused: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn requests_read_from_the_cli_json() {
+        let line = json!({"op": "authorize", "app": {"pid": 7, "id": "firefox", "name": "Firefox"},
+            "risk": {"kind": "press", "role": "button", "label": "Send"}});
+        let request: Request = serde_json::from_value(line).unwrap();
+        assert_eq!(
+            request,
+            Request::Authorize {
+                app: AppIdentity {
+                    pid: 7,
+                    id: Some("firefox".into()),
+                    name: "Firefox".into()
+                },
+                risk: Some(send()),
+            }
+        );
+        let holds: Request = serde_json::from_value(json!({"op": "holds", "epoch": 3})).unwrap();
+        assert_eq!(holds, Request::Holds { epoch: 3 });
+        let unreadable: Request = serde_json::from_value(
+            json!({"op": "authorize", "app": {"pid": 7}, "risk": {"kind": "unreadable"}}),
+        )
+        .unwrap();
+        assert!(matches!(
+            unreadable,
+            Request::Authorize {
+                risk: Some(Risk::Unreadable),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn without_a_grant_the_app_asks_the_user_first() {
+        let session = Session::default();
+        assert_eq!(
+            answer(&session, NOW, OWN, &authorize("firefox", None)),
+            Answer::AskGrant
+        );
+        // Unanswered, it is no grant.
+        assert_eq!(reply(&Answer::AskGrant)["error"]["kind"], "not_granted");
+    }
+
+    #[test]
+    fn a_blocked_app_is_refused_without_asking() {
+        let session = Session::default();
+        assert_eq!(
+            refused(answer(&session, NOW, OWN, &authorize("keepassxc", None))),
+            "blocked"
+        );
+    }
+
+    #[test]
+    fn a_blocked_app_is_refused_and_named() {
+        let mut session = Session::default();
+        session.grant(NOW);
+        let a = answer(&session, NOW, OWN, &authorize("keepassxc", None));
+        assert!(
+            matches!(&a, Answer::Refuse { kind: "blocked", message } if message.contains("KeePassXC")),
+            "{a:?}"
+        );
+    }
+
+    #[test]
+    fn granted_input_is_allowed_with_its_epoch() {
+        let mut session = Session::default();
+        session.grant(NOW);
+        assert_eq!(
+            answer(&session, NOW, OWN, &authorize("firefox", None)),
+            Answer::Allow { epoch: 0 }
+        );
+    }
+
+    #[test]
+    fn risky_input_needs_a_confirmation_unless_yolo_is_on() {
+        let mut session = Session::default();
+        session.grant(NOW);
+        assert_eq!(
+            answer(&session, NOW, OWN, &authorize("firefox", Some(send()))),
+            Answer::Confirm {
+                epoch: 0,
+                risk: send()
+            }
+        );
+        session.set_yolo(true, NOW);
+        assert_eq!(
+            answer(&session, NOW, OWN, &authorize("firefox", Some(send()))),
+            Answer::Allow { epoch: 0 }
+        );
+        // Yolo never opens a blocked app or skips the grant.
+        assert_eq!(
+            refused(answer(
+                &session,
+                NOW,
+                OWN,
+                &authorize("keepassxc", Some(send()))
+            )),
+            "blocked"
+        );
+        session.end(End::Stopped);
+        assert_eq!(
+            answer(&session, NOW, OWN, &authorize("firefox", None)),
+            Answer::AskGrant
+        );
+    }
+
+    #[test]
+    fn input_under_way_holds_only_under_its_grant() {
+        let mut session = Session::default();
+        session.grant(NOW);
+        assert_eq!(
+            answer(&session, NOW, OWN, &Request::Holds { epoch: 0 }),
+            Answer::Allow { epoch: 0 }
+        );
+        session.end(End::Panic);
+        assert_eq!(
+            refused(answer(&session, NOW, OWN, &Request::Holds { epoch: 0 })),
+            "stopped"
+        );
+    }
+
+    #[test]
+    fn replies_are_the_screen_json_shape() {
+        assert_eq!(
+            reply(&Answer::Allow { epoch: 2 }),
+            json!({"ok": {"epoch": 2}})
+        );
+        let unconfirmed = reply(&Answer::Confirm {
+            epoch: 2,
+            risk: send(),
+        });
+        assert_eq!(unconfirmed["error"]["kind"], "declined");
+        assert_eq!(
+            reply(&Answer::Refuse {
+                kind: "blocked",
+                message: "no".into()
+            }),
+            json!({"error": {"kind": "blocked", "message": "no"}})
+        );
+    }
+}
+
+#[cfg(test)]
+mod type_tests {
+    use super::*;
+
+    #[test]
+    fn typing_is_cut_into_short_pieces_ending_at_each_newline() {
+        assert_eq!(type_pieces("hi"), ["hi"]);
+        assert_eq!(type_pieces("one\ntwo\n"), ["one\n", "two\n"]);
+        let long = "a".repeat(TYPE_PIECE * 2 + 3);
+        let pieces = type_pieces(&long);
+        assert_eq!(
+            pieces.iter().map(|p| p.chars().count()).collect::<Vec<_>>(),
+            [TYPE_PIECE, TYPE_PIECE, 3]
+        );
+        assert_eq!(pieces.concat(), long);
+    }
+
+    #[test]
+    fn pieces_never_split_a_character_and_keep_every_one() {
+        let text = "ñandú 🦀 ".repeat(5);
+        assert_eq!(type_pieces(&text).concat(), text);
+        assert!(type_pieces("").is_empty());
+    }
+}
+
+/// Whole minutes left until `ends_at` at `now_ms`, as the pill shows them:
+/// rounded up, so the last seconds read 1 and an end already past reads 0.
+pub fn minutes_left(ends_at: u64, now_ms: u64) -> u64 {
+    ends_at.saturating_sub(now_ms).div_ceil(60_000)
+}
+
+#[cfg(test)]
+mod minutes_tests {
+    use super::*;
+
+    #[test]
+    fn minutes_left_round_up_and_stop_at_zero() {
+        assert_eq!(minutes_left(SESSION_MS, 0), 30);
+        assert_eq!(minutes_left(SESSION_MS, 1), 30);
+        assert_eq!(minutes_left(60_000, 59_999), 1);
+        assert_eq!(minutes_left(60_000, 60_000), 0);
+        assert_eq!(minutes_left(60_000, 90_000), 0);
+    }
+}
