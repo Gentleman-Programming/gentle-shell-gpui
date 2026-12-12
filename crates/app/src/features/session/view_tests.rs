@@ -7852,6 +7852,27 @@ fn find_item(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> usize {
     })
 }
 
+/// While a surface takes the conversation's place the bar isn't drawn, so
+/// ⌘F doesn't open it (an open one would take the keyboard unseen).
+#[gpui::test]
+fn find_does_not_open_while_a_surface_covers_the_conversation(cx: &mut TestAppContext) {
+    let (view, cx) = find_tab(cx);
+    view.update(cx, |view, cx| view.genui.show_todo(cx));
+    cx.run_until_parked();
+
+    cx.simulate_keystrokes("cmd-f");
+    cx.simulate_keystrokes("a b c");
+    cx.run_until_parked();
+    assert!(!drawn(cx, "find-bar"));
+    assert!(
+        view.read_with(cx, |view, _| view
+            .find
+            .as_ref()
+            .is_none_or(|find| !find.open)),
+        "find stays closed"
+    );
+}
+
 /// ⌘F opens the bar with the keyboard; the query is found in the whole
 /// conversation, Enter and Shift+Enter go round its matches and the list
 /// scrolls to each.

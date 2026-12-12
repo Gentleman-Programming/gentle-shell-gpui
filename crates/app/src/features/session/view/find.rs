@@ -99,6 +99,10 @@ impl SessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A surface in the conversation's place hides the bar (see render).
+        if self.genui.expanded().is_some() {
+            return;
+        }
         if self.find.is_none() {
             let bar = cx.new(|cx| FindBar::new(window, cx));
             let events = cx.subscribe_in(&bar, window, |this, _, event, window, cx| {
