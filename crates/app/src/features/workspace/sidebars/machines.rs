@@ -94,8 +94,9 @@ impl Workspace {
             .filter_map(|machine| {
                 let named = found(&machine.saved.name);
                 // The Workspace order setting orders a machine's sessions
-                // too (Last activity: the one that began working newest
-                // first); the search filter keeps their relative order.
+                // too (Last activity: the one that last changed state
+                // newest first, the idle ones after them); the search
+                // filter keeps their relative order.
                 let sessions: Vec<_> = self
                     .machine_session_order(machine, cx)
                     .into_iter()
@@ -2809,6 +2810,18 @@ mod tests {
         (connection, received)
     }
 
+    /// A machine's connection whose other end the test writes to, as the
+    /// machine's server: what a `sessions` message arrives on.
+    fn server_side() -> (pi_rpc::remote::Connection, pi_rpc::remote::Connection) {
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        (
+            pi_rpc::remote::Connection::plain(pi_rpc::remote::Stream::Unix(ours), "here".into())
+                .unwrap(),
+            pi_rpc::remote::Connection::plain(pi_rpc::remote::Stream::Unix(theirs), "app".into())
+                .unwrap(),
+        )
+    }
+
     /// Nothing that lets go of a session (`close` or `detach`) was sent.
     fn lets_go_nothing(received: &std::sync::mpsc::Receiver<serde_json::Value>) {
         while let Ok(message) = received.try_recv() {
@@ -5073,17 +5086,25 @@ mod tests {
     }
 
     /// A machine's sessions follow the Workspace order setting: Last
-    /// activity draws the session that began working newest first,
-    /// sessions without a `since` after them; Manual and Recently opened
-    /// keep the server's order (a remote session has no opening stamp).
-    /// The rows freeze while the pointer is over the sidebar, and a
-    /// setting change applies at once.
+    /// activity draws the session that last changed state newest first —
+    /// the server resets `since` on every state change, so an idle session
+    /// carries one too (when it went idle), and the idle ones come after
+    /// the active ones in the server's order — while Manual and Recently
+    /// opened keep the server's order (a remote session has no opening
+    /// stamp). The rows freeze by session id while the pointer is over the
+    /// sidebar — a re-served list keeps each surviving session's row and
+    /// appends the ones that came — and a setting change applies at once.
     #[gpui_kit::test]
     fn a_machines_sessions_follow_the_workspace_order(cx: &mut TestAppContext) {
         use crate::features::workspace::workspace_order;
         use gentle_core::remote_machines::TailnetAddress;
         use gentle_core::workspaces::WorkspaceOrder;
         use gpui_kit::VisualTestContext;
+        use pi_rpc::remote::relay::Activity;
+
+        // The re-served list arrives on the machine connection's own
+        // reader thread.
+        cx.executor().allow_parking();
 
         let scratch = Scratch(std::env::temp_dir().join(format!(
             "gentle-session-order-{}-{:?}",
@@ -5094,24 +5115,27 @@ mod tests {
         let space = Space::new("app".into(), scratch.0.clone());
         let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
         let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        let saved =
+            SavedMachine::over_tailnet(&TailnetAddress::parse("tailscale://127.0.0.1").unwrap());
+        let fingerprint = saved.fingerprint.clone();
+        // A session last changed state `since` (the server always sends
+        // it), as its activity says.
+        let doing = |id: &str, state: Activity, since: u64| SessionInfo {
+            activity: Some(state),
+            since: Some(since),
+            ..SessionInfo::named(id, id)
+        };
         cx.update(|_, cx| {
             remote::load(Some(store), Some(dir), false, cx);
-            let saved = SavedMachine::over_tailnet(
-                &TailnetAddress::parse("tailscale://127.0.0.1").unwrap(),
-            );
-            let working = |id: &str, since: u64| SessionInfo {
-                since: Some(since),
-                ..SessionInfo::named(id, id)
-            };
             let (connection, _) = recorded();
             remote::serve_machine(
                 saved,
                 connection,
                 &pi_rpc::remote::plain::hello(),
                 vec![
-                    SessionInfo::named("idle", "Idle"),
-                    working("newest", 900),
-                    working("older", 50),
+                    doing("newest", Activity::Working, 900),
+                    doing("idle", Activity::Idle, 30),
+                    doing("older", Activity::Waiting, 50),
                 ],
                 cx,
             );
@@ -5123,26 +5147,75 @@ mod tests {
                 ws.machine_session_order(machine, cx)
             })
         };
-        // Last activity: the session working since 900 first, then the one
-        // since 50, then the idle one.
-        assert_eq!(order(&mut cx), vec![1, 2, 0]);
+        // Last activity: the active sessions newest first — working since
+        // 900, then waiting since 50 — the idle one after them, whatever
+        // its `since` says.
+        assert_eq!(order(&mut cx), vec![0, 2, 1]);
         // Manual and Recently opened keep the server's order.
         for manual in [WorkspaceOrder::Manual, WorkspaceOrder::Opened] {
             cx.update(|_, cx| cx.set_global(workspace_order::Choice(manual)));
             assert_eq!(order(&mut cx), vec![0, 1, 2]);
         }
-        // The rows freeze while the pointer is over the sidebar: a change
-        // behind the freeze's back doesn't move them until it leaves...
         cx.update(|_, cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        // The rows freeze while the pointer is over the sidebar. The
+        // server re-serves the list — a new `sessions` message: one
+        // session closed, one new, and a `since` change — and the frozen
+        // rows keep their sessions: the survivors stay, the new one
+        // appends.
         workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(true, cx));
-        cx.update(|_, cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Manual)));
-        assert_eq!(order(&mut cx), vec![1, 2, 0], "frozen under the pointer");
+        let (ours, server) = server_side();
+        cx.update(|_, cx| {
+            remote::reconnect(
+                &fingerprint,
+                Some(ours),
+                &pi_rpc::remote::plain::hello(),
+                cx,
+            )
+        });
+        server
+            .send(&pi_rpc::remote::relay::sessions(&[
+                doing("newest", Activity::Idle, 1200),
+                doing("idle", Activity::Idle, 30),
+                doing("fresh", Activity::Working, 100),
+            ]))
+            .unwrap();
+        // The message is read on the connection's own thread.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while cx.update(|_, cx| {
+            remote::get(cx)
+                .unwrap()
+                .machines()
+                .iter()
+                .find(|machine| machine.saved.fingerprint == fingerprint)
+                .unwrap()
+                .sessions_listed()
+        }) < 2
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the new sessions message never arrived"
+            );
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            order(&mut cx),
+            vec![0, 1, 2],
+            "frozen: the survivors keep their rows, the new one appends"
+        );
+        // Leaving applies the fresh order: the `since` change took effect
+        // — the one working since 100 leads, the idle ones follow it,
+        // newest going idle at 1200 no longer first.
         workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(false, cx));
-        assert_eq!(order(&mut cx), vec![0, 1, 2], "leaving applies it again");
+        assert_eq!(
+            order(&mut cx),
+            vec![2, 0, 1],
+            "leaving applies the fresh order"
+        );
         // ...and a setting change applies at once, even under the pointer.
         workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(true, cx));
-        cx.update(|_, cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        cx.update(|_, cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Manual)));
         workspace.update(&mut cx, |ws, cx| ws.workspace_order_changed(cx));
-        assert_eq!(order(&mut cx), vec![1, 2, 0]);
+        assert_eq!(order(&mut cx), vec![0, 1, 2]);
     }
 }

@@ -711,12 +711,13 @@ pub struct Workspace {
     tab_stamps: HashMap<usize, workspaces::TabStamps>,
     /// The latest stamp given, so the next is always later.
     last_stamp: u64,
-    /// The order the workspaces are drawn in, frozen while the pointer is
-    /// over the sidebar ([`workspace_order`]).
-    workspace_order_view: gentle_core::workspaces::WorkspaceOrderView,
-    /// The order each other machine's sessions are drawn in, frozen the
-    /// same way, by machine fingerprint ([`workspace_order`]).
-    machine_order_views: HashMap<String, gentle_core::workspaces::WorkspaceOrderView>,
+    /// The order the workspaces are drawn in, frozen by name while the
+    /// pointer is over the sidebar ([`workspace_order`]).
+    workspace_order_view: gentle_core::workspaces::FrozenOrder<String>,
+    /// The order each other machine's sessions are drawn in, frozen by
+    /// session id the same way, by machine fingerprint
+    /// ([`workspace_order`]).
+    machine_order_views: HashMap<String, gentle_core::workspaces::FrozenOrder<String>>,
 }
 
 impl EventEmitter<WorkspaceEvent> for Workspace {}

@@ -291,7 +291,7 @@
   "settings.general.workspaces.choice_workspace_order_activity": "Last activity",
   "settings.general.workspaces.choice_workspace_order_opened": "Recently opened",
   "settings.general.workspaces.hint_workspace_order_manual": "The workspaces list in the order you drag them to; it stays as you leave it.",
-  "settings.general.workspaces.hint_workspace_order_activity": "The workspace whose agent most recently took a prompt or finished a reply comes first; the rest follow, newest first. Rows don't move while the pointer is over the sidebar.",
+  "settings.general.workspaces.hint_workspace_order_activity": "The workspace whose agent most recently took a prompt or finished a reply comes first; opening a tab in one counts too. The rest follow, newest first. Rows don't move while the pointer is over the sidebar.",
   "settings.general.workspaces.hint_workspace_order_opened": "The workspace created most recently comes first; going back to one doesn't move it. Rows don't move while the pointer is over the sidebar.",
   "settings.general.workspaces.tab_order": "Tab order inside a workspace",
   "settings.general.workspaces.choice_order_activity": "Last activity",
