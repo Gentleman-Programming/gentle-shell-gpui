@@ -119,6 +119,14 @@ impl Sections {
         )
     }
 
+    /// The feed's todo list, but only when it carries tasks. An empty
+    /// section says nothing about the list: it must not hide the tasks the
+    /// agent wrote, nor erase the ones already shown.
+    pub(in crate::features::session) fn todo_with_tasks(&self) -> Option<Vec<TodoTask>> {
+        let tasks = self.todo()?;
+        (!tasks.is_empty()).then_some(tasks)
+    }
+
     /// The context use: `None` until the feed reported it, `Some(None)` when
     /// the feed has no number (no model yet).
     pub(in crate::features::session) fn context(&self) -> Option<Option<&SessionContext>> {
