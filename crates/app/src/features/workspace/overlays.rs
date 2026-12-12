@@ -917,6 +917,11 @@ impl Workspace {
         true
     }
 
+    /// Whether the overlay is a Review that fills the window.
+    pub(super) fn review_maximized(&self, cx: &App) -> bool {
+        matches!(&self.overlay, Some((Overlay::Review(view), _)) if view.read(cx).maximized())
+    }
+
     /// The review screen of the repository `cwd` is in, as a modal over the
     /// window (Esc closes it).
     pub(super) fn open_review(
@@ -925,17 +930,39 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let view = cx.new(|cx| ReviewView::new(cwd, window, cx));
+        self.open_review_at(cwd, None, window, cx);
+    }
+
+    /// [`Self::open_review`] with `select`'s diff shown first when given.
+    pub(super) fn open_review_at(
+        &mut self,
+        cwd: PathBuf,
+        select: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = cx.new(|cx| ReviewView::new(cwd, select, window, cx));
         let subscription = cx.subscribe_in(
             &view,
             window,
-            |this, _, event: &ReviewEvent, window, cx| match event {
+            |this, review, event: &ReviewEvent, window, cx| match event {
                 ReviewEvent::Close => this.close_overlay(window, cx),
                 // Opened like the Files sidebar opens it, once the review
                 // is out of the way.
-                ReviewEvent::OpenFile(path) => {
+                ReviewEvent::OpenFile(path, line) => {
+                    let cwd = review.read(cx).opened().clone();
                     this.close_overlay(window, cx);
-                    this.open_file(path.clone(), window, cx);
+                    match line {
+                        // The diff's ✎: closing the editor reopens the review.
+                        Some(line) => {
+                            let back = diff_return::ReturnTo::Review {
+                                cwd,
+                                path: path.clone(),
+                            };
+                            this.open_editor_from_diff(path.clone(), *line, back, window, cx);
+                        }
+                        None => this.open_file_at(path.clone(), None, window, cx),
+                    }
                 }
             },
         );
@@ -1610,6 +1637,69 @@ mod tests {
             assert!(ws.overlay.is_none());
             ws.run_palette_action(PaletteAction::Screen(Screen::Resume), window, cx);
             assert!(matches!(ws.overlay, Some((Overlay::Sessions(_), _))));
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// S4: the Open Review action opens the Review overlay for the folder
+    /// `/gentle:changes` (and the composer's ±) would, and a second press
+    /// keeps the one that is open.
+    #[gpui::test]
+    fn the_open_review_action_opens_the_review_like_gentle_changes(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir().join(format!("gs-open-review-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let space = Space::new("A".into(), root.clone());
+        with_workspace(cx, vec![space], 0, |ws, window, cx| {
+            let opened = |ws: &super::Workspace, cx: &gpui::App| match &ws.overlay {
+                Some((Overlay::Review(view), _)) => Some(view.read(cx).opened().clone()),
+                _ => None,
+            };
+            assert!(ws.overlay.is_none());
+            ws.on_open_review(&super::super::OpenReview, window, cx);
+            let by_action = opened(ws, cx);
+            assert!(by_action.is_some(), "the action opens the Review overlay");
+            ws.close_overlay(window, cx);
+            assert!(ws.overlay.is_none());
+            ws.run_palette_action(PaletteAction::Screen(Screen::Changes), window, cx);
+            assert_eq!(opened(ws, cx), by_action);
+            // Pressed again over its own review: it stays, not rebuilt.
+            let Some((Overlay::Review(before), _)) = &ws.overlay else {
+                panic!("no review")
+            };
+            let before = before.entity_id();
+            ws.on_open_review(&super::super::OpenReview, window, cx);
+            let Some((Overlay::Review(after), _)) = &ws.overlay else {
+                panic!("no review")
+            };
+            assert_eq!(after.entity_id(), before);
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// S1/S3/S4: a maximized Review reports it to the window (which then
+    /// covers the rails), Esc's close still dismisses it, and no other
+    /// overlay is ever reported as maximized.
+    #[gpui::test]
+    fn only_a_maximized_review_fills_the_window(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir().join(format!("gs-review-max-ws-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let space = Space::new("A".into(), root.clone());
+        let folder = root.clone();
+        with_workspace(cx, vec![space], 0, move |ws, window, cx| {
+            ws.open_docs(window, cx);
+            assert!(!ws.review_maximized(cx), "Docs keeps its frame");
+            ws.open_sessions(window, cx);
+            assert!(!ws.review_maximized(cx), "Sessions keeps its frame");
+            ws.open_review(folder.clone(), window, cx);
+            let Some((Overlay::Review(view), _)) = &ws.overlay else {
+                panic!("no review")
+            };
+            // Not through the button: that would write the real settings.
+            view.update(cx, |review, _| review.set_maximized_for_test(true));
+            assert!(ws.review_maximized(cx));
+            ws.close_overlay(window, cx);
+            assert!(ws.overlay.is_none(), "closing works maximized");
+            assert!(!ws.review_maximized(cx));
         });
         std::fs::remove_dir_all(&root).unwrap();
     }

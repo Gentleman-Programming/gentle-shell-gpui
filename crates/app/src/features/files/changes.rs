@@ -7,12 +7,13 @@
 
 use crate::shared::button::ActionButton;
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::rc::Rc;
 use std::time::Duration;
 
+use gentle_core::changes_filter;
 use gentle_core::git::commit::{CommitButton, Submit};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::ButtonVariant;
@@ -62,6 +63,8 @@ actions!(
         ToggleSelected,
         StageSelected,
         UnstageSelected,
+        FocusFilter,
+        LeaveFilter,
     ]
 );
 
@@ -70,7 +73,23 @@ actions!(
 pub fn bind_keys(cx: &mut App) {
     let ctx = Some("GentleChanges && !Input");
     let vim_ctx = Some("GentleChanges && vim && !Input");
+    // ⌘F / Ctrl+F or `/` focus the filter, only while the list holds the
+    // focus: the editor, terminal and diff keep their own find.
     cx.bind_keys([
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-f"
+            } else {
+                "ctrl-f"
+            },
+            FocusFilter,
+            ctx,
+        ),
+        KeyBinding::new("/", FocusFilter, ctx),
+        // Esc in the field is its own binding: a binding is matched before
+        // key handler, so without one the overlay's Esc (CloseOverlay on
+        // the workspace) would win over the field's.
+        KeyBinding::new("escape", LeaveFilter, Some("ChangesFilter")),
         KeyBinding::new("up", SelectPrev, ctx),
         KeyBinding::new("down", SelectNext, ctx),
         KeyBinding::new("enter", OpenSelected, ctx),
@@ -118,7 +137,10 @@ impl Repo {
 enum Line {
     Header {
         group: ChangeGroup,
+        /// Files listed under it (those matching, while filtering).
         count: usize,
+        /// The group's files before the filter, while one is active.
+        total: Option<usize>,
         folded: bool,
     },
     Dir {
@@ -134,6 +156,8 @@ enum Line {
         badge: char,
         /// Under a folder row in the by-folder view.
         nested: bool,
+        /// Byte offsets in the path of the characters the filter matched.
+        matched: Vec<usize>,
     },
     /// The quiet line under an empty Staged group.
     Hint,
@@ -166,6 +190,10 @@ pub struct ChangesView {
     scroll: UniformListScrollHandle,
     summary: Entity<InputState>,
     description: Entity<TextareaState>,
+    /// "Filter files": narrows the list to the paths matching what is typed.
+    filter: Entity<InputState>,
+    /// The filter's text as of the last edit, for [`Self::relayout`].
+    filter_query: String,
     stash_message: Entity<InputState>,
     amend: bool,
     generating: bool,
@@ -210,11 +238,22 @@ impl ChangesView {
             InputState::new(window, cx)
                 .placeholder(language::text(cx, "files.changes.message_placeholder"))
         });
+        let filter = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(language::text(cx, "files.changes.filter_placeholder"))
+        });
         let focus = cx.focus_handle();
         // The commit button follows the summary.
         let subscriptions = vec![
             cx.subscribe(&summary, |_, _, event: &InputEvent, cx| {
                 if let InputEvent::Change = event {
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&filter, |this, filter, event: &InputEvent, cx| {
+                if let InputEvent::Change = event {
+                    this.filter_query = filter.read(cx).value().to_string();
+                    this.relayout();
                     cx.notify();
                 }
             }),
@@ -241,6 +280,8 @@ impl ChangesView {
             scroll: UniformListScrollHandle::new(),
             summary,
             description,
+            filter,
+            filter_query: String::new(),
             stash_message,
             amend: false,
             generating: false,
@@ -291,6 +332,9 @@ impl ChangesView {
         let message = language::text(cx, "files.changes.message_placeholder");
         self.stash_message
             .update(cx, |state, cx| state.set_placeholder(message, window, cx));
+        let filter = language::text(cx, "files.changes.filter_placeholder");
+        self.filter
+            .update(cx, |state, cx| state.set_placeholder(filter, window, cx));
         cx.notify();
     }
 
@@ -433,17 +477,60 @@ impl ChangesView {
         }
     }
 
+    /// Highlight `path` (relative to the work tree, or absolute) in the list,
+    /// in the first group that lists it; nothing changes when it isn't listed.
+    pub fn select_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let Some(top) = self.toplevel() else { return };
+        let rel = path.strip_prefix(top.path()).unwrap_or(path);
+        let Some(tree) = self.tree() else { return };
+        let found = self.lines.iter().find_map(|line| match line {
+            Line::Entry { group, entry, .. } => {
+                let e = tree.entries.get(*entry)?;
+                (Path::new(&e.path) == rel).then(|| (*group, e.path.clone()))
+            }
+            _ => None,
+        });
+        if found.is_some() {
+            self.selected = found;
+            cx.notify();
+        }
+    }
+
     /// Rebuild the flat row model: per group (Staged, Unstaged, Untracked) a
     /// header with its count, then, unless the group is folded, its entries
     /// (under folder rows of its own in the by-folder view).
     fn relayout(&mut self) {
         let mut lines = Vec::new();
         if let Some(tree) = self.tree() {
-            for (group, entries) in git::change_groups(&tree.entries) {
-                let folded = self.folded.contains(&group);
+            // What the filter keeps: entry → (rank, matched characters).
+            let hits: Option<HashMap<usize, (usize, Vec<usize>)>> = self.filtering().then(|| {
+                let paths: Vec<&str> = tree.entries.iter().map(|e| e.path.as_str()).collect();
+                changes_filter::filter_paths(&paths, &self.filter_query)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(rank, hit)| (hit.index, (rank, hit.positions)))
+                    .collect()
+            });
+            for (group, mut entries) in git::change_groups(&tree.entries) {
+                // Groups open too for what the filter found in them.
+                let folded = hits.is_none() && self.folded.contains(&group);
+                let total = entries.len();
+                if let Some(hits) = &hits {
+                    entries.retain(|(entry, _)| hits.contains_key(entry));
+                    // Flat, the best match first; by folder, the folders
+                    // keep their order and the rank only orders each one.
+                    entries.sort_by_key(|(entry, _)| hits[entry].0);
+                }
+                let matched = |entry: usize| {
+                    hits.as_ref()
+                        .and_then(|hits| hits.get(&entry))
+                        .map(|(_, positions)| positions.clone())
+                        .unwrap_or_default()
+                };
                 lines.push(Line::Header {
                     group,
                     count: entries.len(),
+                    total: hits.is_some().then_some(total),
                     folded,
                 });
                 if folded {
@@ -451,7 +538,9 @@ impl ChangesView {
                 }
                 // An empty Staged keeps its place and says how to fill it.
                 if entries.is_empty() {
-                    lines.push(Line::Hint);
+                    if hits.is_none() {
+                        lines.push(Line::Hint);
+                    }
                     continue;
                 }
                 if !self.tree_mode {
@@ -460,6 +549,7 @@ impl ChangesView {
                         entry,
                         badge,
                         nested: false,
+                        matched: matched(entry),
                     }));
                     continue;
                 }
@@ -472,7 +562,9 @@ impl ChangesView {
                 for (dir, files) in folders {
                     let nested = !dir.is_empty();
                     if nested {
-                        let collapsed = self.collapsed.contains(&(group, dir.to_string()));
+                        // The folders open for what the filter found in them.
+                        let collapsed =
+                            hits.is_none() && self.collapsed.contains(&(group, dir.to_string()));
                         lines.push(Line::Dir {
                             group,
                             dir: dir.to_string(),
@@ -488,9 +580,14 @@ impl ChangesView {
                         entry,
                         badge,
                         nested,
+                        matched: matched(entry),
                     }));
                 }
             }
+        }
+        // A filter that keeps nothing leaves no rows, not bare headers.
+        if self.filtering() && !lines.iter().any(|line| matches!(line, Line::Entry { .. })) {
+            lines.clear();
         }
         // The selection lives only on a visible row: when its file moved
         // to another group (staged, unstaged, or a `git add` elsewhere) it
@@ -835,6 +932,62 @@ impl ChangesView {
         });
     }
 
+    // ── Filter ──────────────────────────────────────────────────────────────
+
+    /// Whether a filter is narrowing the list.
+    fn filtering(&self) -> bool {
+        !self.filter_query.trim().is_empty()
+    }
+
+    /// The group bulk actions (stage all, unstage all, stash) only show while
+    /// the list is whole: a filter only narrows what is shown.
+    fn shows_bulk_actions(&self) -> bool {
+        !self.filtering()
+    }
+
+    /// The filter keeps no file at all.
+    fn shows_no_match(&self) -> bool {
+        self.filtering() && self.lines.is_empty()
+    }
+
+    /// Type `text` in the filter.
+    fn set_filter(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter
+            .update(cx, |state, cx| state.set_value(text, window, cx));
+        self.filter_query = text.to_string();
+        self.relayout();
+        cx.notify();
+    }
+
+    /// ⌘F or `/` in the list: into the filter field.
+    fn focus_filter(&mut self, _: &FocusFilter, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter.update(cx, |state, cx| state.focus(window, cx));
+    }
+
+    /// Esc in the field: clear the filter, back to the list.
+    fn on_leave_filter(&mut self, _: &LeaveFilter, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_filter(window, cx);
+    }
+
+    fn leave_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_filter("", window, cx);
+        self.focus.focus(window, cx);
+    }
+
+    /// ↓ in the field: the first result, in the list.
+    fn filter_down(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window, cx);
+        self.select_first(&SelectFirst, window, cx);
+    }
+
+    /// ↵ in the field: the first result's diff.
+    fn filter_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = gentle_core::list_nav::first(&self.selectable_rows()) {
+            self.select_index(ix, cx);
+            self.open_selected(&OpenSelected, window, cx);
+        }
+    }
+
     // ── Commit box ──────────────────────────────────────────────────────────
 
     fn summary_text(&self, cx: &App) -> String {
@@ -1057,14 +1210,16 @@ impl ChangesView {
                         cx.notify();
                     })),
             )
-            .child(
-                ActionButton::new("changes-stash")
-                    .ghost()
-                    .xsmall()
-                    .icon(Icon::new(IconName::Archive))
-                    .tooltip(language::text(cx, "files.changes.stash_title"))
-                    .on_click(cx.listener(|this, _, window, cx| this.open_stash(window, cx))),
-            )
+            .when(self.shows_bulk_actions(), |d| {
+                d.child(
+                    ActionButton::new("changes-stash")
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(IconName::Archive))
+                        .tooltip(language::text(cx, "files.changes.stash_title"))
+                        .on_click(cx.listener(|this, _, window, cx| this.open_stash(window, cx))),
+                )
+            })
     }
 
     /// A group's header, like the Branches tab's: the chevron, name and
@@ -1076,6 +1231,7 @@ impl ChangesView {
         &self,
         group: ChangeGroup,
         count: usize,
+        total: Option<usize>,
         folded: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1134,9 +1290,12 @@ impl ChangesView {
                     .font_family(ui::mono())
                     .text_size(ui::code_rems(10.5))
                     .text_color(ui::faint())
-                    .child(count.to_string()),
+                    .child(match total {
+                        Some(total) => format!("{count} / {total}"),
+                        None => count.to_string(),
+                    }),
             )
-            .when(!empty, |d| {
+            .when(!empty && self.shows_bulk_actions(), |d| {
                 d.child(
                     div()
                         .id(SharedString::from(format!("{id}-wrap")))
@@ -1196,8 +1355,9 @@ impl ChangesView {
             Line::Header {
                 group,
                 count,
+                total,
                 folded,
-            } => self.render_section_header(*group, *count, *folded, cx),
+            } => self.render_section_header(*group, *count, *total, *folded, cx),
             Line::Dir {
                 group,
                 dir,
@@ -1211,10 +1371,11 @@ impl ChangesView {
                 entry,
                 badge,
                 nested,
+                matched,
             } => match self.tree().and_then(|tree| tree.entries.get(*entry)) {
                 Some(status) => {
                     let indent = if *nested { 18. } else { 0. };
-                    self.render_entry(status, *group, *badge, indent, cx)
+                    self.render_entry(status, *group, *badge, indent, matched, cx)
                 }
                 None => div().h(rems(ROW_HEIGHT / 16.)).into_any_element(),
             },
@@ -1300,6 +1461,7 @@ impl ChangesView {
         group: ChangeGroup,
         badge: char,
         indent: f32,
+        matched: &[usize],
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let selected = self
@@ -1319,6 +1481,18 @@ impl ChangesView {
             None => ("", entry.path.as_str()),
         };
         let (icon, tint) = file_icon(name);
+        // The matched characters' offsets in the name and in the folder
+        // shown (the path is `dir/name`).
+        let name_at = entry.path.len() - name.len();
+        let name_marks: Vec<usize> = matched
+            .iter()
+            .filter_map(|at| at.checked_sub(name_at))
+            .collect();
+        let dir_marks: Vec<usize> = matched
+            .iter()
+            .copied()
+            .filter(|at| *at < dir.len())
+            .collect();
         let deleted = badge == 'D';
         let lines = match group {
             ChangeGroup::Staged => entry.staged_lines,
@@ -1436,7 +1610,7 @@ impl ChangesView {
                             .truncate()
                             .text_color(if deleted { ui::muted() } else { ui::fg() })
                             .when(deleted, |d| d.line_through())
-                            .child(name.to_string()),
+                            .child(marked(name, &name_marks)),
                     )
                     .when(!dir.is_empty(), |d| {
                         d.child(
@@ -1448,7 +1622,7 @@ impl ChangesView {
                                 .text_ellipsis_start()
                                 .text_size(rems(11.5 / 16.))
                                 .text_color(ui::faint())
-                                .child(dir.to_string()),
+                                .child(marked(dir, &dir_marks)),
                         )
                     }),
             )
@@ -1600,6 +1774,13 @@ impl ChangesView {
             )
             .into_any_element();
         }
+        if self.shows_no_match() {
+            return empty_state(
+                IconName::Search,
+                language::text(cx, "files.changes.filter_no_match"),
+            )
+            .into_any_element();
+        }
         div()
             .relative()
             .flex_1()
@@ -1648,6 +1829,56 @@ impl ChangesView {
                 .text_color(ui::danger())
                 .child(error),
         )
+    }
+
+    /// "Filter files", between the commit button and the groups: a search
+    /// well like the tab search's. ↓ goes to the first result, ↵ opens it,
+    /// Esc clears the filter and returns to the list.
+    fn render_filter(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let focused = self.filter.read(cx).focus_handle(cx).is_focused(window);
+        h_flex()
+            .flex_none()
+            .mx_2()
+            .mb_1p5()
+            .h(rems(28. / 16.))
+            .pl_2()
+            .pr_1()
+            .gap_1p5()
+            .rounded_lg()
+            .bg(ui::well())
+            .border_1()
+            .border_color(if focused {
+                ui::accent().opacity(0.5)
+            } else {
+                gpui_kit::transparent_black()
+            })
+            .key_context("ChangesFilter")
+            .capture_key_down(cx.listener(Self::on_filter_key))
+            .child(Icon::new(IconName::Search).xsmall().text_color(ui::faint()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(rems(13. / 16.))
+                    .child(Input::new(&self.filter).appearance(false).small()),
+            )
+    }
+
+    fn on_filter_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.filter.read(cx).focus_handle(cx).is_focused(window) {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "down" => self.filter_down(window, cx),
+            "enter" => self.filter_open(window, cx),
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    /// The filter shows while there are changes to search.
+    fn shows_filter(&self) -> bool {
+        matches!(self.repo, Some(Some(_))) && self.change_count() > 0
     }
 
     /// The commit box, on top: one field, like the app's search wells (the
@@ -1869,10 +2100,15 @@ impl Render for ChangesView {
             .on_action(cx.listener(Self::toggle_selected))
             .on_action(cx.listener(Self::stage_selected))
             .on_action(cx.listener(Self::unstage_selected))
+            .on_action(cx.listener(Self::focus_filter))
+            .on_action(cx.listener(Self::on_leave_filter))
             .when(self.shows_commit(), |d| {
                 d.child(self.render_commit(window, cx))
             })
             .children(self.render_error())
+            .when(self.shows_filter(), |d| {
+                d.child(self.render_filter(window, cx))
+            })
             .children(self.render_location(cx))
             .child(self.render_list(cx))
     }
@@ -1896,6 +2132,24 @@ fn status_letter(badge: char) -> Div {
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(color)
         .child(badge.to_string())
+}
+
+/// `text` with the characters starting at `marks` (byte offsets) in the
+/// accent, bold: what the filter matched.
+fn marked(text: &str, marks: &[usize]) -> gpui_kit::StyledText {
+    let style = gpui_kit::HighlightStyle {
+        color: Some(ui::accent()),
+        font_weight: Some(FontWeight::BOLD),
+        ..Default::default()
+    };
+    let runs: Vec<_> = marks
+        .iter()
+        .filter_map(|&at| {
+            let len = text.get(at..)?.chars().next()?.len_utf8();
+            Some((at..at + len, style))
+        })
+        .collect();
+    gpui_kit::StyledText::new(text.to_string()).with_highlights(runs)
 }
 
 fn empty_state(icon: IconName, text: String) -> Div {
@@ -2003,10 +2257,12 @@ fn parse_commit_message(reply: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ChangeGroup, ChangesView, Folder, Line, Repo, parse_commit_message, read_group_by_folder,
-        write_group_by_folder,
+        ChangeGroup, ChangesView, FocusFilter, Folder, Line, Repo, SelectFirst, bind_keys,
+        parse_commit_message, read_group_by_folder, write_group_by_folder,
     };
     use gentle_core::git::status::parse_status_v2;
+    use gpui_kit::Focusable as _;
+    use std::path::PathBuf;
 
     /// The list's rows: each header with whether it is folded, each entry
     /// with its path.
@@ -2351,6 +2607,43 @@ mod tests {
     }
 
     #[gpui::test]
+    fn select_path_highlights_a_listed_file_and_ignores_others(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = std::env::temp_dir();
+        let (view, cx) =
+            cx.add_window_view(|window, cx| ChangesView::new(root.clone(), window, cx));
+        let raw = "1 .M N... 100644 100644 100644 aaaa bbbb a.rs\0\
+                   1 .M N... 100644 100644 100644 aaaa bbbb src/c.txt\0";
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.apply(
+                    Some(Repo {
+                        toplevel: Folder::here(&root),
+                        tree: parse_status_v2(raw),
+                        repository: None,
+                        stashes: 0,
+                    }),
+                    cx,
+                );
+                let c = Some((ChangeGroup::Unstaged, "src/c.txt".to_string()));
+                view.select_path(&root.join("src/c.txt"), cx);
+                assert_eq!(view.selected, c);
+                view.select_path(std::path::Path::new("a.rs"), cx);
+                assert_eq!(
+                    view.selected,
+                    Some((ChangeGroup::Unstaged, "a.rs".to_string()))
+                );
+                view.select_path(std::path::Path::new("gone.rs"), cx);
+                assert_eq!(
+                    view.selected,
+                    Some((ChangeGroup::Unstaged, "a.rs".to_string())),
+                    "an unlisted file leaves the selection alone"
+                );
+            });
+        });
+    }
+
+    #[gpui::test]
     fn keyboard_selection_follows_the_visible_rows(cx: &mut gpui_kit::TestAppContext) {
         cx.update(gpui_kit::init);
         let root = std::env::temp_dir();
@@ -2410,6 +2703,351 @@ mod tests {
                 assert_eq!(view.selected, None);
             });
         });
+    }
+
+    /// Three staged-or-not groups over several folders, as `git status`
+    /// writes them: Staged (`src/app/mod.rs`), Unstaged (`src/app/main.rs`,
+    /// `src/lib.rs`, `docs/readme.md`), Untracked (`src/app/extra.rs`,
+    /// `notes/todo.txt`).
+    const MANY: &str = "1 M. N... 100644 100644 100644 aaaa bbbb src/app/mod.rs\0\
+                        1 .M N... 100644 100644 100644 aaaa bbbb src/app/main.rs\0\
+                        1 .M N... 100644 100644 100644 aaaa bbbb src/lib.rs\0\
+                        1 .M N... 100644 100644 100644 aaaa bbbb docs/readme.md\0\
+                        ? src/app/extra.rs\0\
+                        ? notes/todo.txt\0";
+
+    /// A view showing [`MANY`] by folder.
+    fn many(
+        cx: &mut gpui_kit::TestAppContext,
+    ) -> (gpui::Entity<ChangesView>, &mut gpui_kit::VisualTestContext) {
+        cx.update(gpui_kit::init);
+        let root = std::env::temp_dir();
+        let (view, cx) =
+            cx.add_window_view(|window, cx| ChangesView::new(root.clone(), window, cx));
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.tree_mode = true;
+                view.apply(
+                    Some(Repo {
+                        toplevel: Folder::here(&root),
+                        tree: parse_status_v2(MANY),
+                        repository: None,
+                        stashes: 0,
+                    }),
+                    cx,
+                );
+            });
+        });
+        (view, cx)
+    }
+
+    /// Each group's header as `Group shown/total`.
+    fn counts(view: &ChangesView) -> Vec<String> {
+        view.lines
+            .iter()
+            .filter_map(|line| match line {
+                Line::Header {
+                    group,
+                    count,
+                    total,
+                    ..
+                } => Some(format!("{group:?} {count}/{total:?}")),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[gpui::test]
+    fn the_filter_keeps_each_groups_matching_files_in_expanded_folders(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, cx) = many(cx);
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                // A folded folder opens for the matches inside it.
+                view.collapsed
+                    .insert((ChangeGroup::Unstaged, "src/app".to_string()));
+                view.relayout();
+                view.set_filter("app", window, cx);
+                assert_eq!(
+                    rows(view),
+                    [
+                        "Staged folded=false",
+                        "Staged dir src/app",
+                        "Staged src/app/mod.rs",
+                        "Unstaged folded=false",
+                        "Unstaged dir src/app",
+                        "Unstaged src/app/main.rs",
+                        "Untracked folded=false",
+                        "Untracked dir src/app",
+                        "Untracked src/app/extra.rs",
+                    ]
+                );
+                assert_eq!(
+                    counts(view),
+                    [
+                        "Staged 1/Some(1)",
+                        "Unstaged 1/Some(3)",
+                        "Untracked 1/Some(2)"
+                    ]
+                );
+                // Narrower: "<shown> / <total>" follows, an emptied group
+                // keeps its header.
+                view.set_filter("readme", window, cx);
+                assert_eq!(
+                    counts(view),
+                    [
+                        "Staged 0/Some(1)",
+                        "Unstaged 1/Some(3)",
+                        "Untracked 0/Some(2)"
+                    ]
+                );
+                assert_eq!(
+                    rows(view),
+                    [
+                        "Staged folded=false",
+                        "Unstaged folded=false",
+                        "Unstaged dir docs",
+                        "Unstaged docs/readme.md",
+                        "Untracked folded=false",
+                    ]
+                );
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn matched_characters_are_marked_on_their_rows(cx: &mut gpui_kit::TestAppContext) {
+        let (view, cx) = many(cx);
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.set_filter("MAIN", window, cx);
+                let marked: Vec<(String, Vec<usize>)> = view
+                    .lines
+                    .iter()
+                    .filter_map(|line| match line {
+                        Line::Entry { entry, matched, .. } => Some((
+                            view.tree().unwrap().entries[*entry].path.clone(),
+                            matched.clone(),
+                        )),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    marked,
+                    [("src/app/main.rs".to_string(), vec![8, 9, 10, 11])]
+                );
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn an_empty_filter_shows_exactly_the_list_it_replaced(cx: &mut gpui_kit::TestAppContext) {
+        let (view, cx) = many(cx);
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                let before = rows(view);
+                assert_eq!(
+                    counts(view),
+                    ["Staged 1/None", "Unstaged 3/None", "Untracked 2/None"]
+                );
+                assert!(view.shows_bulk_actions());
+                view.set_filter("app", window, cx);
+                assert_ne!(rows(view), before);
+                view.set_filter("", window, cx);
+                assert_eq!(rows(view), before);
+                view.set_filter("   ", window, cx);
+                assert_eq!(rows(view), before);
+                assert!(!view.filtering());
+                assert!(view.shows_bulk_actions());
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn a_filter_that_matches_nothing_says_so(cx: &mut gpui_kit::TestAppContext) {
+        let (view, cx) = many(cx);
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                assert!(!view.shows_no_match());
+                view.set_filter("zzzz", window, cx);
+                assert!(view.shows_no_match());
+                assert!(rows(view).is_empty());
+                view.set_filter("", window, cx);
+                assert!(!view.shows_no_match());
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn filtering_hides_group_bulk_actions_but_not_what_gets_committed(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, cx) = many(cx);
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                let before = (view.counts(), view.commit_button(cx));
+                view.set_filter("readme", window, cx);
+                assert!(!view.shows_bulk_actions());
+                // The commit button still counts every staged file.
+                assert_eq!((view.counts(), view.commit_button(cx)), before);
+                assert_eq!(view.change_count(), 6);
+                // A per-file action still finds its row.
+                view.select_first(&SelectFirst, window, cx);
+                assert_eq!(
+                    view.selected_entry().map(|(g, e)| (g, e.path)),
+                    Some((ChangeGroup::Unstaged, "docs/readme.md".to_string()))
+                );
+                view.set_filter("", window, cx);
+                assert!(view.shows_bulk_actions());
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn escape_clears_the_filter_and_returns_to_the_list(cx: &mut gpui_kit::TestAppContext) {
+        let (view, cx) = many(cx);
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                let before = rows(view);
+                view.focus_filter(&FocusFilter, window, cx);
+                assert!(view.filter.read(cx).focus_handle(cx).is_focused(window));
+                view.set_filter("app", window, cx);
+                view.leave_filter(window, cx);
+                assert_eq!(view.filter.read(cx).value().as_ref(), "");
+                assert_eq!(rows(view), before);
+                assert!(view.focus.is_focused(window));
+                assert!(!view.filter.read(cx).focus_handle(cx).is_focused(window));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn down_goes_to_the_first_result_and_enter_opens_its_diff(cx: &mut gpui_kit::TestAppContext) {
+        let (view, cx) = many(cx);
+        let opened: std::rc::Rc<std::cell::RefCell<Vec<PathBuf>>> = Default::default();
+        let seen = opened.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event: &super::ChangesEvent, _| {
+                if let super::ChangesEvent::OpenDiff(path) = event {
+                    seen.borrow_mut().push(path.clone());
+                }
+            })
+            .detach();
+        });
+        let top = std::env::temp_dir();
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.set_filter("lib", window, cx);
+                view.focus_filter(&FocusFilter, window, cx);
+                view.filter_down(window, cx);
+                assert!(view.focus.is_focused(window));
+                assert_eq!(
+                    view.selected,
+                    Some((ChangeGroup::Unstaged, "src/lib.rs".to_string()))
+                );
+                assert!(opened.borrow().is_empty());
+                // ↵ in the field opens the first result too.
+                view.selected = None;
+                view.filter_open(window, cx);
+            });
+        });
+        assert_eq!(*opened.borrow(), [top.join("src/lib.rs")]);
+    }
+
+    #[gpui::test]
+    fn the_filter_keys_follow_the_list_focus(cx: &mut gpui_kit::TestAppContext) {
+        let (view, cx) = many(cx);
+        cx.update(|_, cx| bind_keys(cx));
+        for key in ["/", "cmd-f", "ctrl-f"] {
+            cx.update(|window, cx| {
+                view.update(cx, |view, cx| view.leave_filter(window, cx));
+            });
+            cx.simulate_keystrokes(key);
+            let focused = cx.update(|window, cx| {
+                view.read(cx)
+                    .filter
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            });
+            // ⌘F on macOS, Ctrl+F elsewhere; the other chord is not ours.
+            let ours = key == "/"
+                || key
+                    == if cfg!(target_os = "macos") {
+                        "cmd-f"
+                    } else {
+                        "ctrl-f"
+                    };
+            assert_eq!(focused, ours, "{key}");
+        }
+    }
+
+    #[gpui::test]
+    fn the_fields_own_keys_drive_the_filter(cx: &mut gpui_kit::TestAppContext) {
+        let (view, cx) = many(cx);
+        cx.update(|_, cx| bind_keys(cx));
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.set_filter("lib", window, cx);
+                view.focus_filter(&FocusFilter, window, cx);
+            });
+        });
+        cx.simulate_keystrokes("down");
+        cx.update(|window, cx| {
+            let view = view.read(cx);
+            assert!(view.focus.is_focused(window));
+            assert_eq!(
+                view.selected,
+                Some((ChangeGroup::Unstaged, "src/lib.rs".to_string()))
+            );
+        });
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| view.focus_filter(&FocusFilter, window, cx))
+        });
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, cx| {
+            let view = view.read(cx);
+            assert!(!view.filtering());
+            assert_eq!(view.filter.read(cx).value().as_ref(), "");
+            assert!(view.focus.is_focused(window));
+        });
+    }
+
+    gpui::actions!(test_overlay, [CloseLikeTheOverlay]);
+
+    /// The workspace binds Esc to CloseOverlay in a shallower context; Esc in
+    /// the field must still only clear the filter, and with the list focused
+    /// it reaches the overlay.
+    #[gpui::test]
+    fn escape_in_the_field_does_not_reach_the_overlay_binding(cx: &mut gpui_kit::TestAppContext) {
+        let (view, cx) = many(cx);
+        let closed = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = closed.clone();
+        cx.update(|_, cx| {
+            bind_keys(cx);
+            cx.bind_keys([gpui::KeyBinding::new(
+                "escape",
+                CloseLikeTheOverlay,
+                Some("GentleChanges"),
+            )]);
+            cx.on_action(move |_: &CloseLikeTheOverlay, _| seen.set(seen.get() + 1));
+        });
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.set_filter("lib", window, cx);
+                view.focus_filter(&FocusFilter, window, cx);
+            });
+        });
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, cx| {
+            let view = view.read(cx);
+            assert!(!view.filtering());
+            assert!(view.focus.is_focused(window));
+        });
+        assert_eq!(closed.get(), 0, "Esc in the field closed the overlay");
+        cx.simulate_keystrokes("escape");
+        assert_eq!(closed.get(), 1, "Esc on the list reaches the overlay");
     }
 
     #[test]

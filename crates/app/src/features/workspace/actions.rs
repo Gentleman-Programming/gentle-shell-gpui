@@ -257,6 +257,17 @@ impl Workspace {
         }
     }
 
+    /// ⌘⇧R / Ctrl+Shift+R: the Review overlay, as the composer's ± button and
+    /// `/gentle:changes` open it.
+    pub(super) fn on_open_review(
+        &mut self,
+        _: &OpenReview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_screen(gentle_core::commands::Screen::Changes, None, window, cx);
+    }
+
     pub(super) fn on_focus_files(
         &mut self,
         _: &FocusFiles,

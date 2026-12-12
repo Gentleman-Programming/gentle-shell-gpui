@@ -54,6 +54,7 @@ mod badge;
 mod browser_pane;
 mod closed;
 mod commands;
+mod diff_return;
 mod floating_terminal;
 pub(crate) mod last_tab;
 mod layout;
@@ -116,6 +117,7 @@ actions!(
         BrowseTabs,
         OpenProviders,
         OpenSessions,
+        OpenReview,
         OpenPalette,
         OpenWorkspaces,
         OpenSettings,
@@ -580,6 +582,8 @@ pub struct Workspace {
     /// Agent panes last told their web views may show (see
     /// `sync_web_views`).
     web_shown: std::collections::HashSet<PaneId>,
+    /// Editors a diff's ✎ opened, and what closing each brings back.
+    returns: HashMap<PaneId, diff_return::EditorOrigin>,
     sidebar: Option<Entity<FileTreeView>>,
     /// The focused tab's folder [`Self::sidebar`]'s Changes and Branches
     /// last followed (see `sync_sidebar_cwd`).
@@ -853,6 +857,7 @@ impl Workspace {
             overlay: None,
             floating_terminal: None,
             web_shown: Default::default(),
+            returns: Default::default(),
             sidebar: None,
             sidebar_cwd: None,
             sidebar_memory_active: presentation.dock == LayoutTool::Engram,
@@ -1219,13 +1224,79 @@ impl Workspace {
 
     /// Show `path`'s changes against HEAD, placed like [`Self::open_file`].
     pub fn open_diff(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(factory), Some(_)) = (PaneFactories::get(cx).diff, self.focused_pane()) else {
+        let Some(id) = self.diff_pane(path.clone(), window, cx) else {
             self.open_file(path, window, cx);
             return;
         };
-        let item = factory(path.clone(), window, cx);
-        let id = self.file_pane(item, path, cx);
         self.place_preview(id, window, cx);
+    }
+
+    /// A pane showing `path`'s changes, not yet placed. Its ✎ opens the file
+    /// where its change is, and closing that editor comes back to the diff.
+    fn diff_pane(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PaneId> {
+        let (Some(factory), Some(_)) = (PaneFactories::get(cx).diff, self.focused_pane()) else {
+            return None;
+        };
+        let item = factory(path.clone(), window, cx);
+        if let Ok(view) = item
+            .view
+            .clone()
+            .downcast::<crate::features::files::FileView>()
+        {
+            cx.subscribe_in(
+                &view,
+                window,
+                |this, _, event: &crate::features::files::FileViewEvent, window, cx| {
+                    let crate::features::files::FileViewEvent::OpenAt { path, line } = event;
+                    let back = diff_return::ReturnTo::Diff(path.clone());
+                    this.open_editor_from_diff(path.clone(), *line, back, window, cx);
+                },
+            )
+            .detach();
+        }
+        Some(self.file_pane(item, path, cx))
+    }
+
+    /// [`Self::open_file_at`] for a diff's ✎: when that opens a new editor
+    /// (not one already open for the file), closing it brings `back`.
+    fn open_editor_from_diff(
+        &mut self,
+        path: PathBuf,
+        line: u32,
+        back: diff_return::ReturnTo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let views_of = |this: &Self| {
+            this.panes
+                .values()
+                .filter(|pane| pane.path.as_ref() == Some(&path))
+                .map(|pane| pane.item.view.entity_id())
+                .collect::<Vec<_>>()
+        };
+        let before = views_of(self);
+        self.open_file_at(path.clone(), Some(line), window, cx);
+        let Some(id) = self.focused_pane() else {
+            return;
+        };
+        let Some(pane) = self.panes.get(&id) else {
+            return;
+        };
+        let view = pane.item.view.entity_id();
+        if pane.path.as_ref() == Some(&path) && !before.contains(&view) {
+            self.returns.insert(
+                id,
+                diff_return::EditorOrigin {
+                    target: back,
+                    view: view.as_u64(),
+                },
+            );
+        }
     }
 
     /// Expanded keeps Git history inside Git; Minimal opens the original preview.

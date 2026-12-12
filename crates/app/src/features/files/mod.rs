@@ -6,9 +6,11 @@ mod changes;
 mod listing;
 mod mermaid;
 mod ops;
+mod overview;
 mod refs;
 mod tree;
 mod viewer;
+mod window;
 
 pub use changes::{ChangesEvent, ChangesView};
 pub(crate) use listing::list_dir;
@@ -20,7 +22,7 @@ pub use mermaid::{
 };
 pub(crate) use tree::shortcut_catalog as tree_shortcuts;
 pub use tree::{FileTreeEvent, FileTreeView, REVEAL};
-pub use viewer::{EmbeddedImages, FileView, offline_image};
+pub use viewer::{DiffChoices, EmbeddedImages, FileView, FileViewEvent, offline_image};
 
 use std::path::{Path, PathBuf};
 

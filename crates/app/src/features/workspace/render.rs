@@ -265,6 +265,9 @@ impl Render for Workspace {
             || self.overlay.as_ref().is_some_and(|(overlay, _)| {
                 !matches!(overlay, Overlay::Onboarding(_) | Overlay::Welcome(_))
             });
+        let review_maximized = self.review_maximized(cx);
+        let (overlay_left, overlay_right) =
+            overlay_side_insets(review_maximized, left_rail, right_rail);
         let scale = f32::from(window.rem_size()) / 16.;
         let window_px_at_100 = f32::from(window.viewport_size().width) / scale;
         let now = std::time::Instant::now();
@@ -474,6 +477,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_focus_composer))
             .on_action(cx.listener(Self::on_focus_files))
             .on_action(cx.listener(Self::on_focus_changes))
+            .on_action(cx.listener(Self::on_open_review))
             .on_action(cx.listener(Self::on_split_right))
             .on_action(cx.listener(Self::on_tile_pane))
             .on_action(
@@ -1046,16 +1050,8 @@ impl Render for Workspace {
                 div()
                     .absolute()
                     .top(rems(TITLE_BAR_HEIGHT / 16.))
-                    .left(rems(if left_rail {
-                        (right_sidebar::ACTIVITY_BAR_WIDTH + 6.) / 16.
-                    } else {
-                        0.
-                    }))
-                    .right(rems(if right_rail {
-                        (right_sidebar::ACTIVITY_BAR_WIDTH + 6.) / 16.
-                    } else {
-                        0.
-                    }))
+                    .left(rems(overlay_left / 16.))
+                    .right(rems(overlay_right / 16.))
                     .bottom_0()
                     .child(view)
                     .into_any_element()
@@ -1082,7 +1078,7 @@ impl Render for Workspace {
             }))
             // Keep the same rail bounds as the row, above the continuous
             // scrim. No duplicated rail is mounted in the row in this state.
-            .when(workspace_modal && left_rail, |root| {
+            .when(workspace_modal && left_rail && !review_maximized, |root| {
                 root.child(
                     div()
                         .absolute()
@@ -1093,7 +1089,7 @@ impl Render for Workspace {
                         .child(self.render_activity_bar(ToolPlacement::Left, cx)),
                 )
             })
-            .when(workspace_modal && right_rail, |root| {
+            .when(workspace_modal && right_rail && !review_maximized, |root| {
                 root.child(
                     div()
                         .absolute()
@@ -1149,9 +1145,22 @@ impl Workspace {
     }
 }
 
+/// The overlay's left and right inset, in px at 100 %: past each activity
+/// rail, except a maximized Review, which covers them to touch both edges.
+fn overlay_side_insets(review_maximized: bool, left_rail: bool, right_rail: bool) -> (f32, f32) {
+    let past = |rail: bool| {
+        if rail && !review_maximized {
+            right_sidebar::ACTIVITY_BAR_WIDTH + 6.
+        } else {
+            0.
+        }
+    };
+    (past(left_rail), past(right_rail))
+}
+
 #[cfg(test)]
 pub(super) mod tests {
-    use super::drag_saved_width;
+    use super::{drag_saved_width, overlay_side_insets};
     use gentle_core::workspaces::{SidebarGesture, shown_sidebar_width};
     use std::{
         cell::{Cell, RefCell},
@@ -1456,6 +1465,7 @@ pub(super) mod tests {
     /// holding the keyboard as a real empty workspace does.
     fn probed_vertical_workspace(
         cx: &mut TestAppContext,
+        width: f32,
     ) -> (Entity<Workspace>, Rc<Cell<usize>>, VisualTestContext) {
         let slot: Rc<RefCell<Option<Entity<Workspace>>>> = Rc::default();
         let found = slot.clone();
@@ -1480,7 +1490,7 @@ pub(super) mod tests {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                 point(px(0.), px(0.)),
-                size(px(1000.), px(600.)),
+                size(px(width), px(600.)),
             ))),
             ..Default::default()
         };
@@ -1518,7 +1528,7 @@ pub(super) mod tests {
     /// on Workspaces, as Ctrl+Alt+K and the sidebar + do.
     #[gpui_kit::test]
     fn title_new_workspace_press_does_not_reach_the_title_bar_drag(cx: &mut TestAppContext) {
-        let (workspace, downs, mut cx) = probed_vertical_workspace(cx);
+        let (workspace, downs, mut cx) = probed_vertical_workspace(cx, 1000.);
         let at = cx
             .debug_bounds("title-new-workspace")
             .expect("the title-bar + with vertical tabs")
@@ -1552,7 +1562,8 @@ pub(super) mod tests {
     /// shortcut and the sidebar + next to WORKSPACES.
     #[gpui_kit::test]
     fn shortcut_and_sidebar_plus_still_open_the_workspaces_palette(cx: &mut TestAppContext) {
-        let (workspace, _downs, mut cx) = probed_vertical_workspace(cx);
+        // Leave room for the expanded navigation beside the work area and docks.
+        let (workspace, _downs, mut cx) = probed_vertical_workspace(cx, 1600.);
         let assert_workspaces = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
             workspace.read_with(cx, |ws, cx| {
                 let Some((Overlay::Palette(view), _)) = &ws.overlay else {
@@ -1568,6 +1579,13 @@ pub(super) mod tests {
         // Close it, then the sidebar + next to WORKSPACES.
         cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.close_overlay(window, cx)));
         cx.run_until_parked();
+        workspace.read_with(&cx, |ws, _| {
+            assert!(
+                ws.tabs_sidebar_visible(),
+                "vertical navigator should be visible"
+            );
+            assert!(!ws.sidebar_compact(), "navigator should be expanded");
+        });
         cx.update(|window, cx| {
             let _ = window.draw(cx);
         });
@@ -1578,5 +1596,14 @@ pub(super) mod tests {
         cx.simulate_click(at, Modifiers::none());
         cx.run_until_parked();
         assert_workspaces(&workspace, &mut cx);
+    }
+
+    /// S1/S3: only a maximized Review leaves the rails' inset.
+    #[test]
+    fn a_maximized_review_covers_the_rails_and_others_keep_them() {
+        let rail = crate::features::workspace::right_sidebar::ACTIVITY_BAR_WIDTH + 6.;
+        assert_eq!(overlay_side_insets(false, true, true), (rail, rail));
+        assert_eq!(overlay_side_insets(false, false, true), (0., rail));
+        assert_eq!(overlay_side_insets(true, true, true), (0., 0.));
     }
 }
