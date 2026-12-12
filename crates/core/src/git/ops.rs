@@ -57,6 +57,92 @@ impl ResetMode {
     }
 }
 
+/// Whether deleting a local branch needs `-D`: commits not yet in `HEAD`,
+/// and whether `git branch -d` would still refuse because of unpushed
+/// commits against its upstream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BranchDeleteCheck {
+    /// Commits reachable from the branch that are not in `HEAD`; `None` when
+    /// `HEAD` has no commits yet or the branch cannot be read.
+    pub unmerged: Option<u64>,
+    /// True when the branch tracks an upstream missing some of its commits.
+    pub unpushed_to_upstream: bool,
+}
+
+/// Title, body, confirm button label and `-D` flag for the delete-branch
+/// confirmation dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchDeletePrompt {
+    pub title: String,
+    pub description: String,
+    pub ok: String,
+    pub force: bool,
+}
+
+impl BranchDeleteCheck {
+    /// Whether `git branch -D` is needed so deletion does not get blocked by
+    /// unmerged commits, an unborn `HEAD`, or an unpushed upstream.
+    pub fn force(self) -> bool {
+        self.unmerged.is_none_or(|n| n > 0) || self.unpushed_to_upstream
+    }
+
+    /// Build the localized confirmation dialog copy and force flag for deleting
+    /// `branch` against `target` (`HEAD` or its checked-out branch).
+    pub fn prompt(
+        self,
+        branch: &str,
+        target: &str,
+        text: &dyn Fn(&'static str) -> String,
+    ) -> BranchDeletePrompt {
+        let force = self.force();
+        let (title, description, ok) = match self.unmerged {
+            Some(0) => (
+                format!(
+                    "{} \u{201c}{branch}\u{201d}?",
+                    text("history.confirm.delete_branch_title_prefix")
+                ),
+                format!(
+                    "{} {target}. {}",
+                    text("history.confirm.delete_branch_merged_prefix"),
+                    text("history.confirm.delete_branch_remote_note")
+                ),
+                text("history.confirm.delete_branch_ok"),
+            ),
+            Some(n) => (
+                format!(
+                    "{} \u{201c}{branch}\u{201d}?",
+                    text("history.confirm.delete_branch_unmerged_title_prefix")
+                ),
+                format!(
+                    "{} {n} {} {target}. {}",
+                    text("history.confirm.delete_branch_unmerged_prefix"),
+                    text(if n == 1 {
+                        "history.confirm.delete_branch_unmerged_one"
+                    } else {
+                        "history.confirm.delete_branch_unmerged_other"
+                    }),
+                    text("history.confirm.delete_branch_unmerged_remote_note")
+                ),
+                text("history.confirm.delete_branch_force_ok"),
+            ),
+            None => (
+                format!(
+                    "{} \u{201c}{branch}\u{201d}?",
+                    text("history.confirm.delete_branch_title_prefix")
+                ),
+                text("history.confirm.delete_branch_why"),
+                text("history.confirm.delete_branch_force_ok"),
+            ),
+        };
+        BranchDeletePrompt {
+            title,
+            description,
+            ok,
+            force,
+        }
+    }
+}
+
 /// A command git stopped in the middle of, waiting on the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InProgress {
@@ -250,5 +336,105 @@ mod tests {
         assert_eq!(files[3].status, 'D');
         // Truncated output stops instead of inventing a file.
         assert!(parse_commit_files("M\0", "").is_empty());
+    }
+
+    #[test]
+    fn branch_delete_check_force_rules() {
+        assert!(
+            !BranchDeleteCheck {
+                unmerged: Some(0),
+                unpushed_to_upstream: false,
+            }
+            .force()
+        );
+        assert!(
+            BranchDeleteCheck {
+                unmerged: Some(0),
+                unpushed_to_upstream: true,
+            }
+            .force()
+        );
+        assert!(
+            BranchDeleteCheck {
+                unmerged: Some(2),
+                unpushed_to_upstream: false,
+            }
+            .force()
+        );
+        assert!(
+            BranchDeleteCheck {
+                unmerged: None,
+                unpushed_to_upstream: false,
+            }
+            .force()
+        );
+    }
+
+    #[test]
+    fn branch_delete_prompt_uses_real_catalogs_across_all_cases() {
+        let catalog = crate::locale::Catalog::builtin();
+        let cases = [
+            (
+                BranchDeleteCheck {
+                    unmerged: Some(0),
+                    unpushed_to_upstream: false,
+                },
+                false,
+                "Delete",
+                "Eliminar",
+            ),
+            (
+                BranchDeleteCheck {
+                    unmerged: Some(0),
+                    unpushed_to_upstream: true,
+                },
+                true,
+                "Delete",
+                "Eliminar",
+            ),
+            (
+                BranchDeleteCheck {
+                    unmerged: Some(1),
+                    unpushed_to_upstream: false,
+                },
+                true,
+                "Force delete",
+                "Forzar eliminación",
+            ),
+            (
+                BranchDeleteCheck {
+                    unmerged: Some(3),
+                    unpushed_to_upstream: false,
+                },
+                true,
+                "Force delete",
+                "Forzar eliminación",
+            ),
+            (
+                BranchDeleteCheck {
+                    unmerged: None,
+                    unpushed_to_upstream: false,
+                },
+                true,
+                "Force delete",
+                "Forzar eliminación",
+            ),
+        ];
+
+        for (check, expected_force, en_ok, es_ok) in cases {
+            let en = check.prompt("feat/x", "main", &|k| catalog.text("en", k).to_string());
+            assert_eq!(en.force, expected_force);
+            assert_eq!(en.ok, en_ok);
+            assert!(en.title.contains("feat/x"));
+            assert!(!en.title.contains("history.confirm."));
+            assert!(!en.description.contains("history.confirm."));
+
+            let es = check.prompt("feat/x", "main", &|k| catalog.text("es", k).to_string());
+            assert_eq!(es.force, expected_force);
+            assert_eq!(es.ok, es_ok);
+            assert!(es.title.contains("feat/x"));
+            assert!(!es.title.contains("history.confirm."));
+            assert!(!es.description.contains("history.confirm."));
+        }
     }
 }

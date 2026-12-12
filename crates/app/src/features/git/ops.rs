@@ -1,10 +1,11 @@
-//! The Git pane's actions on the repository: fetch, pull, branches and tags
-//! at a commit, checkout, cherry-pick, revert, reset, rewording HEAD,
-//! remotes, Git LFS, and finishing or abandoning a command git stopped in.
-//! Each returns git's own message on failure.
+//! The Git pane's actions on the repository: fetch, pull, deleting branches,
+//! branches and tags at a commit, checkout, cherry-pick, revert, reset,
+//! rewording HEAD, remotes, Git LFS, and finishing or abandoning a command git
+//! stopped in. Each returns git's own message on failure.
 
 use gentle_core::git::ops::{
-    CommitFile, InProgress, PullMode, ResetMode, diff_tree_args, parse_commit_files,
+    BranchDeleteCheck, CommitFile, InProgress, PullMode, ResetMode, diff_tree_args,
+    parse_commit_files,
 };
 
 use super::{Folder, git, run};
@@ -69,6 +70,39 @@ fn valid_name(toplevel: &Folder, name: &str, branch: bool) -> Result<String, Str
 /// Switch to a local branch.
 pub fn switch(toplevel: &Folder, branch: &str) -> Result<(), String> {
     run(toplevel, &["switch", branch]).map(drop)
+}
+
+/// Check how many commits local `branch` has outside `HEAD` and whether its
+/// upstream is missing any of its commits (`git branch -d` checks upstream
+/// before `HEAD`).
+pub fn branch_delete_check(toplevel: &Folder, branch: &str) -> BranchDeleteCheck {
+    let head_range = format!("HEAD..refs/heads/{branch}");
+    let unmerged = git(toplevel, &["rev-list", "--count", &head_range, "--"])
+        .and_then(|raw| raw.trim().parse().ok());
+    let full_ref = format!("refs/heads/{branch}");
+    let upstream = git(
+        toplevel,
+        &["for-each-ref", "--format=%(upstream)", "--", &full_ref],
+    )
+    .map(|raw| raw.trim().to_string())
+    .filter(|s| !s.is_empty());
+    let unpushed_to_upstream = upstream.is_some_and(|up| {
+        let range = format!("{up}..{full_ref}");
+        git(toplevel, &["rev-list", "--count", &range, "--"])
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .is_some_and(|n| n > 0)
+    });
+    BranchDeleteCheck {
+        unmerged,
+        unpushed_to_upstream,
+    }
+}
+
+/// Delete local `branch`: `-d` when `force` is false (refuses unmerged
+/// branches), `-D` when `force` is true.
+pub fn delete_branch(toplevel: &Folder, branch: &str, force: bool) -> Result<(), String> {
+    let flag = if force { "-D" } else { "-d" };
+    run(toplevel, &["branch", flag, "--", branch]).map(drop)
 }
 
 /// Check out a commit on a detached HEAD.
@@ -270,5 +304,110 @@ mod tests {
         assert_eq!(commit_files(&dir, &base, None)[0].status, 'A');
 
         let _ = std::fs::remove_dir_all(dir.path());
+    }
+
+    #[test]
+    fn delete_branch_against_a_temp_repo() {
+        let Some(dir) = repo() else { return };
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.path().to_path_buf());
+
+        let base = commit(&dir, "a.txt", "base\n", "base");
+
+        // 1. Merged branch with no upstream: safe delete (`-d`) succeeds.
+        create_branch(&dir, "merged", &base, true).unwrap();
+        commit(&dir, "merged.txt", "merged\n", "merged commit");
+        switch(&dir, "main").unwrap();
+        run(&dir, &["merge", "--no-edit", "merged"]).unwrap();
+        let check = branch_delete_check(&dir, "merged");
+        assert_eq!(
+            check,
+            BranchDeleteCheck {
+                unmerged: Some(0),
+                unpushed_to_upstream: false,
+            }
+        );
+        assert!(!check.force());
+        delete_branch(&dir, "merged", check.force()).unwrap();
+        assert!(
+            !super::super::refs_snapshot(&dir)
+                .unwrap()
+                .branches
+                .iter()
+                .any(|b| b.name == "merged")
+        );
+
+        // 2. Tracked branch merged into `main` with an unpushed commit against
+        //    its upstream: `git branch -d` refuses, `check.force()` is true and
+        //    deletes it cleanly.
+        let remote = std::env::temp_dir().join(format!(
+            "gentle-git-ops-remote-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&remote).unwrap();
+        let _cleanup_remote = Cleanup(remote.clone());
+        run(&Folder::here(&remote), &["init", "--bare", "-q"]).unwrap();
+        add_remote(&dir, "origin", &remote.to_string_lossy()).unwrap();
+
+        create_branch(&dir, "tracked", &base, true).unwrap();
+        commit(&dir, "t1.txt", "t1\n", "tracked initial");
+        run(&dir, &["push", "-u", "-q", "origin", "tracked"]).unwrap();
+        commit(&dir, "t2.txt", "t2\n", "unpushed local commit");
+        switch(&dir, "main").unwrap();
+        run(&dir, &["merge", "--no-edit", "--no-ff", "tracked"]).unwrap();
+
+        let check = branch_delete_check(&dir, "tracked");
+        assert_eq!(
+            check,
+            BranchDeleteCheck {
+                unmerged: Some(0),
+                unpushed_to_upstream: true,
+            }
+        );
+        assert!(check.force());
+        assert!(delete_branch(&dir, "tracked", false).is_err());
+        delete_branch(&dir, "tracked", check.force()).unwrap();
+        assert!(
+            !super::super::refs_snapshot(&dir)
+                .unwrap()
+                .branches
+                .iter()
+                .any(|b| b.name == "tracked")
+        );
+
+        // 3. Unmerged branch: `-d` refuses, `check.force()` deletes it.
+        create_branch(&dir, "unmerged", &base, true).unwrap();
+        commit(&dir, "u.txt", "u\n", "unmerged commit");
+        switch(&dir, "main").unwrap();
+        let check = branch_delete_check(&dir, "unmerged");
+        assert_eq!(
+            check,
+            BranchDeleteCheck {
+                unmerged: Some(1),
+                unpushed_to_upstream: false,
+            }
+        );
+        assert!(check.force());
+        assert!(delete_branch(&dir, "unmerged", false).is_err());
+        delete_branch(&dir, "unmerged", check.force()).unwrap();
+        assert!(
+            !super::super::refs_snapshot(&dir)
+                .unwrap()
+                .branches
+                .iter()
+                .any(|b| b.name == "unmerged")
+        );
+
+        // 4. Deleting the current branch fails even with `force = true`.
+        assert!(delete_branch(&dir, "main", true).is_err());
     }
 }
