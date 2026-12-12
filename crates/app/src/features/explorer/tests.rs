@@ -223,6 +223,132 @@ fn going_up_selects_the_folder_left_and_clears_the_filter(cx: &mut TestAppContex
     });
 }
 
+/// A local folder's crumbs top with "This PC", one click away from the
+/// drives.
+#[cfg(windows)]
+#[gpui_kit::test]
+fn a_local_folders_crumbs_top_with_this_pc(cx: &mut TestAppContext) {
+    let root = temp("crumbs-top");
+    project(&root.0);
+    let (view, cx) = open(cx, root.0.clone());
+    view.read_with(cx, |this, cx| {
+        let crumbs = this.crumb_list(cx);
+        assert_eq!(
+            crumbs
+                .first()
+                .map(|crumb| (crumb.0.clone(), crumb.1.clone())),
+            Some(("This PC".to_string(), PathBuf::new()))
+        );
+        assert!(
+            gentle_core::explorer::is_drive_root(&crumbs[1].1),
+            "second crumb is the drive, not {crumbs:?}"
+        );
+        assert_eq!(
+            crumbs.last().map(|crumb| crumb.1.clone()),
+            Some(root.0.clone())
+        );
+    });
+}
+
+/// Every drive's root tops with This PC too: the folder it opens on is the
+/// drives themselves.
+#[cfg(windows)]
+#[gpui_kit::test]
+fn a_drive_roots_crumbs_top_with_this_pc(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, PathBuf::from(r"C:\"));
+    view.read_with(cx, |this, cx| {
+        assert_eq!(
+            this.crumb_list(cx),
+            vec![
+                ("This PC".to_string(), PathBuf::new()),
+                (r"C:\".to_string(), PathBuf::from(r"C:\")),
+            ]
+        );
+    });
+}
+
+/// A share's root (`\\server\share`) is no drive of this computer, so no
+/// This PC tops its crumbs: the share is the first crumb, and going up from
+/// it stays there.
+#[cfg(windows)]
+#[gpui_kit::test]
+fn a_share_root_does_not_top_with_this_pc(cx: &mut TestAppContext) {
+    let share = PathBuf::from(r"\\server\share");
+    let (view, cx) = open(cx, share.clone());
+    assert_eq!(dir(&view, cx), share, "the folder shown is the share");
+    view.read_with(cx, |this, cx| {
+        let crumbs = this.crumb_list(cx);
+        assert_eq!(crumbs.first().map(|crumb| crumb.1.clone()), Some(share));
+        assert!(
+            !crumbs.iter().any(|crumb| crumb.1.as_os_str().is_empty()),
+            "a This PC crumb was added: {crumbs:?}"
+        );
+    });
+
+    view.update_in(cx, |this, window, cx| this.go_up(window, cx));
+    cx.run_until_parked();
+    assert_eq!(dir(&view, cx), PathBuf::from(r"\\server\share"));
+}
+
+/// The crumb above the drives reads in the interface language: "This PC" in
+/// English, "Este equipo" in Spanish.
+#[cfg(windows)]
+#[gpui_kit::test]
+fn the_this_pc_crumb_reads_in_the_interface_language(cx: &mut TestAppContext) {
+    let root = temp("this-pc-language");
+    project(&root.0);
+    let (view, cx) = open(cx, root.0.clone());
+    let crumb = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |this, cx| {
+            this.crumb_list(cx).first().map(|crumb| crumb.0.clone())
+        })
+    };
+
+    assert_eq!(crumb(cx), Some("This PC".to_string()), "English by default");
+    cx.update(|_, cx| crate::shared::language::use_for_test("es", cx));
+    assert_eq!(crumb(cx), Some("Este equipo".to_string()), "in Spanish");
+    cx.update(|_, cx| crate::shared::language::use_for_test("en", cx));
+    assert_eq!(crumb(cx), Some("This PC".to_string()), "back in English");
+}
+
+/// A drive's root has no parent folder of its own: going up shows This PC,
+/// this computer's drives, and entering one goes back to its root.
+#[cfg(windows)]
+#[gpui_kit::test]
+fn going_up_from_a_drives_root_lists_this_computers_drives(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, PathBuf::from(r"C:\"));
+    assert_eq!(dir(&view, cx), PathBuf::from(r"C:\"));
+
+    view.update_in(cx, |this, window, cx| this.go_up(window, cx));
+    cx.run_until_parked();
+    assert_eq!(dir(&view, cx), PathBuf::new());
+    let entries = view.read_with(cx, |this, _| this.entries.clone());
+    assert!(entries.iter().any(|e| e.name == r"C:\"), "{entries:?}");
+    assert!(entries.iter().all(|e| e.is_dir), "{entries:?}");
+
+    let index = view.read_with(cx, |this, _| {
+        this.shown
+            .iter()
+            .position(|e| e.name == r"C:\")
+            .expect("the drive is listed")
+    });
+    view.update_in(cx, |this, window, cx| this.enter(index, window, cx));
+    cx.run_until_parked();
+    assert_eq!(dir(&view, cx), PathBuf::from(r"C:\"));
+}
+
+/// Elsewhere the root has no folder above it either, and nothing else
+/// lists: going up stays there.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn going_up_from_the_root_stays_at_the_root(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, PathBuf::from("/"));
+
+    view.update_in(cx, |this, window, cx| this.go_up(window, cx));
+    cx.run_until_parked();
+    assert_eq!(dir(&view, cx), PathBuf::from("/"));
+}
+
 #[gpui_kit::test]
 fn an_unreadable_folder_says_why(cx: &mut TestAppContext) {
     let root = temp("missing");
@@ -419,11 +545,11 @@ fn a_deep_path_shows_the_whole_current_folder_dropping_the_first_crumbs(cx: &mut
     }
     deep.push("the-current-folder");
     std::fs::create_dir_all(&deep).unwrap();
-    // One crumb less than components on Windows: the drive prefix and the
-    // root merge into a single `C:\` crumb.
-    let last = gentle_core::explorer::local_crumbs(&deep).len() - 1;
-    let current: &'static str = Box::leak(format!("explorer-crumb-{last}").into_boxed_str());
     let (view, cx) = open(cx, deep);
+    // The current crumb's index as drawn: "This PC" tops the crumbs on
+    // Windows, where the drive prefix and root merge into one `C:\` crumb.
+    let last: usize = view.read_with(cx, |this, cx| this.crumb_list(cx).len() - 1);
+    let current: &'static str = Box::leak(format!("explorer-crumb-{last}").into_boxed_str());
 
     for (rem, width) in [(12.8, 1920.), (16., 1920.), (24., 1920.), (24., 800.)] {
         zoom(&view, rem, width, cx);

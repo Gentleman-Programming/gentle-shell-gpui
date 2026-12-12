@@ -2348,6 +2348,7 @@
   "workspace.machines.session_open": "{}\nÁbrela como pestaña; su agente sigue ejecutándose allí",
   "workspace.machines.session_end": "Terminar \"{title}\" en {machine}: su agente se detiene",
   "explorer.filter_placeholder": "Filtrar o pegar una ruta…",
+  "explorer.this_pc": "Este equipo",
   "explorer.open_tip": "Abrir Gentle Shell en esta carpeta",
   "explorer.open_tip_remote": "Iniciar un agente en esta carpeta en {}",
   "explorer.show_in_tab": "Mostrar en esta pestaña",

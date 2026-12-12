@@ -32,7 +32,8 @@ use gpui_kit::*;
 
 use gentle_core::backend::Backend;
 use gentle_core::explorer::{
-    Entry, distro_crumbs, local_crumbs, typed_parent, typed_path, typed_remote_path, visible,
+    Entry, distro_crumbs, is_drive_root, local_crumbs, local_drives, starts_with_drive,
+    typed_parent, typed_path, typed_remote_path, visible,
 };
 
 use crate::shared::ui;
@@ -357,7 +358,7 @@ impl ExplorerView {
             Ok((entries, repos)) => (entries, repos, None),
             Err(error) => (Vec::new(), HashSet::new(), Some(error.to_string())),
         };
-        if self.start.as_os_str().is_empty() {
+        if self.start.as_os_str().is_empty() && !dir.as_os_str().is_empty() {
             self.start = dir.clone();
         }
         self.dir = dir;
@@ -518,6 +519,11 @@ impl ExplorerView {
 
     fn go_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(parent) = self.dir.parent().map(Path::to_path_buf) else {
+            // A drive's root has none: the folder above it is This PC, which
+            // lists the drives.
+            if self.remote.is_none() && is_drive_root(&self.dir) {
+                self.load(PathBuf::new(), None, window, cx);
+            }
             return;
         };
         let from = self
@@ -525,6 +531,12 @@ impl ExplorerView {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned());
         self.load(parent, from, window, cx);
+    }
+
+    /// Whether it shows This PC, this computer's drives: the folder above
+    /// every drive's root.
+    fn at_this_pc(&self) -> bool {
+        self.remote.is_none() && self.dir.as_os_str().is_empty()
     }
 
     /// `~`: the home of the tree shown, the distro's, the remote machine's
@@ -634,25 +646,53 @@ impl ExplorerView {
         cx.stop_propagation();
     }
 
-    /// The path shown as clickable segments: click one to go there. The
-    /// current folder always shows whole (truncated only when it alone is
-    /// wider than the row); the earlier segments give way from the first.
+    /// The path's segments as clickable crumbs: in the distro its name
+    /// then the Linux path's folders; locally "This PC" — one click away
+    /// from the drives — then the path's own crumbs.
+    fn crumb_list(&self, cx: &App) -> Vec<(String, PathBuf)> {
+        if cfg!(windows)
+            && self.remote.is_none()
+            && starts_with_drive(&self.dir)
+            && self
+                .backend
+                .distro_path(&self.dir.to_string_lossy())
+                .is_none()
+        {
+            let mut crumbs = vec![(
+                crate::shared::language::text(cx, "explorer.this_pc"),
+                PathBuf::new(),
+            )];
+            crumbs.extend(
+                local_crumbs(&self.dir)
+                    .into_iter()
+                    .map(|crumb| (crumb.label, PathBuf::from(crumb.path))),
+            );
+            return crumbs;
+        }
+        match distro_crumbs(&self.dir.to_string_lossy(), &self.backend)
+            .filter(|_| self.remote.is_none())
+        {
+            Some(crumbs) => crumbs
+                .into_iter()
+                .map(|crumb| (crumb.label, PathBuf::from(crumb.path)))
+                .collect(),
+            None => local_crumbs(&self.dir)
+                .into_iter()
+                .map(|crumb| (crumb.label, PathBuf::from(crumb.path)))
+                .collect(),
+        }
+    }
+
+    /// The crumbs drawn in a row: click one to go there. The current
+    /// folder always shows whole (truncated only when it alone is wider
+    /// than the row); the earlier segments give way from the first.
     fn render_crumbs(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        // In the distro: its name, then the Linux path's folders.
-        let mut crumbs: Vec<(String, PathBuf)> =
-            match distro_crumbs(&self.dir.to_string_lossy(), &self.backend)
-                .filter(|_| self.remote.is_none())
-            {
-                Some(crumbs) => crumbs
-                    .into_iter()
-                    .map(|crumb| (crumb.label, PathBuf::from(crumb.path)))
-                    .collect(),
-                None => local_crumbs(&self.dir)
-                    .into_iter()
-                    .map(|crumb| (crumb.label, PathBuf::from(crumb.path)))
-                    .collect(),
-            };
-        let full = SharedString::from(self.display_path(&self.dir).display().to_string());
+        let mut crumbs = self.crumb_list(cx);
+        let full = SharedString::from(if self.at_this_pc() {
+            crate::shared::language::text(cx, "explorer.this_pc")
+        } else {
+            self.display_path(&self.dir).display().to_string()
+        });
         let current = crumbs.pop().map(|(label, path)| {
             self.render_crumb(crumbs.len(), label, path, Some(full), cx)
                 // Never yields to the earlier segments, only to the row.
@@ -937,7 +977,11 @@ pub(crate) fn remote_path(path: &Path) -> String {
 }
 
 /// `dir`'s entries (at most [`MAX_ENTRIES`]) and which folders are git repos.
+/// The empty path is This PC: this computer's drives.
 fn read_dir(dir: &Path) -> std::io::Result<(Vec<Entry>, HashSet<String>)> {
+    if dir.as_os_str().is_empty() {
+        return Ok((local_drives(), HashSet::new()));
+    }
     let mut entries = Vec::new();
     let mut repos = HashSet::new();
     for item in std::fs::read_dir(dir)?.flatten().take(MAX_ENTRIES) {
