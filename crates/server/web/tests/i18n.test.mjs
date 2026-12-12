@@ -1,0 +1,78 @@
+// The phone client in the phone's language: `node --test crates/server/web/tests/*.test.mjs`.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+
+import {
+  useTexts, pickLanguage, savedLanguage, saveLanguage, serverError, toolResult, profilesOf, ago,
+  LANGUAGE_KEY, SYSTEM_LANGUAGE,
+} from '../app.js';
+
+const catalog = (language) => JSON.parse(readFileSync(new URL(`../../../core/locales/${language}.json`, import.meta.url), 'utf8'));
+const english = catalog('en');
+// What the page does for a Spanish phone: Spanish over English.
+const spanish = { ...english, ...catalog('es') };
+
+// A `localStorage` of one phone; `blocked` throws as a private window may.
+function storage({ blocked = false } = {}) {
+  const kept = new Map();
+  const guard = () => { if (blocked) throw new Error('blocked'); };
+  return {
+    kept,
+    getItem: (k) => (guard(), kept.has(k) ? kept.get(k) : null),
+    setItem: (k, v) => (guard(), kept.set(k, String(v))),
+    removeItem: (k) => (guard(), kept.delete(k)),
+  };
+}
+
+test('a choice reads in its language; the phone\'s own picks by primary subtag, English otherwise', () => {
+  const both = ['en', 'es'];
+  assert.equal(pickLanguage('es', ['en-US'], both), 'es');
+  assert.equal(pickLanguage(SYSTEM_LANGUAGE, ['es-MX', 'en'], both), 'es');
+  assert.equal(pickLanguage(SYSTEM_LANGUAGE, ['fr-FR', 'es_AR'], both), 'es');
+  assert.equal(pickLanguage(SYSTEM_LANGUAGE, ['fr-FR'], both), 'en');
+  assert.equal(pickLanguage(SYSTEM_LANGUAGE, undefined, both), 'en');
+  assert.equal(pickLanguage('de', ['es'], both), 'es', 'a choice the catalogs lack follows the phone');
+});
+
+test('the choice is kept on the phone; forgetting it or blocked storage follows the phone', () => {
+  const phone = storage();
+  assert.equal(savedLanguage(phone), SYSTEM_LANGUAGE);
+  assert.equal(saveLanguage('es', phone), true);
+  assert.equal(phone.kept.get(LANGUAGE_KEY), 'es');
+  assert.equal(savedLanguage(phone), 'es');
+  assert.equal(saveLanguage(SYSTEM_LANGUAGE, phone), true);
+  assert.equal(phone.kept.has(LANGUAGE_KEY), false);
+  const locked = storage({ blocked: true });
+  assert.equal(saveLanguage('es', locked), false);
+  assert.equal(savedLanguage(locked), SYSTEM_LANGUAGE);
+  assert.equal(savedLanguage(undefined), SYSTEM_LANGUAGE);
+});
+
+test('counts take the one or many form, with their placeholders, in both languages', () => {
+  const edit = (diff) => toolResult({ name: 'edit', status: 'done', details: { diff } }).text;
+  const wrote = (content) => toolResult({ name: 'write', status: 'done', args: { content } }).text;
+  useTexts(english);
+  assert.equal(edit('+1 a\n-2 b'), 'Added 1 line, removed 1');
+  assert.equal(wrote('a\nb\nc'), 'Wrote 3 lines');
+  useTexts(spanish);
+  assert.equal(edit('+1 a\n+2 b\n-3 c'), 'Agregó 2 líneas, quitó 1');
+  assert.equal(wrote('a'), 'Escribió 1 línea');
+  assert.equal(toolResult({ name: 'bash', status: 'failed', output: '' }).text, 'Falló');
+  assert.equal(profilesOf({ name: 'bee', host: false }).title, 'Perfiles en bee');
+  assert.equal(ago(Date.now() - 120_000), '2 min');
+  useTexts(english);
+});
+
+test('known server-made messages read in the phone\'s language; any other is shown as received', () => {
+  useTexts(spanish);
+  assert.equal(serverError('the request took too long'), 'La solicitud tardó demasiado.');
+  assert.equal(serverError('no such API'), 'El anfitrión no tiene nada ahí. Recarga la página.');
+  assert.equal(serverError('mac is not reachable'), 'mac no está disponible.');
+  assert.equal(serverError('get_config is not offered to the phone'), 'get_config no se ofrece al teléfono.');
+  assert.equal(serverError('the agent exited with code 137'), 'el agente terminó con el código 137');
+  assert.equal(serverError('the provider is overloaded'), 'the provider is overloaded');
+  assert.equal(serverError(undefined), '');
+  useTexts(english);
+  assert.equal(serverError('mac did not send the session'), 'mac didn’t send the session.');
+});

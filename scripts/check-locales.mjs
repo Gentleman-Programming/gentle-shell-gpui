@@ -20,6 +20,7 @@
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import vm from "node:vm";
 
 const LOCALES = "crates/core/locales";
 const DEFAULT = "en";
@@ -470,6 +471,84 @@ export function checkLiterals(root, problems, paths = sourceFiles(root)) {
   return { findings, count: used.size + findings.length };
 }
 
+// ---------------------------------------------------------------------------
+// The phone client (`crates/server/web`)
+// ---------------------------------------------------------------------------
+
+const WEB = "crates/server/web";
+const PHONE = "phone.ui.";
+
+/**
+ * The `phone.ui.*` texts the phone client asks for by a literal name:
+ * `ui('name')`, `word(ctx, 'name')` / `word('name')`, and `uiCount('name', n)`,
+ * which reads `name_one` and `name_many`. A name built at run time is not seen.
+ */
+function phoneKeys(root) {
+  const asked = new Map();
+  const dir = join(root, WEB);
+  if (!existsSync(dir)) return asked;
+  for (const name of readdirSync(dir).sort()) {
+    if (!name.endsWith(".js") || name === "sw.js") continue;
+    const path = `${WEB}/${name}`;
+    const source = readFileSync(join(root, path), "utf8");
+    for (const m of source.matchAll(/\b(?:ui|word)\(\s*(?:\w+\s*,\s*)?'([a-z0-9_]+)'/g)) asked.set(m[1], path);
+    for (const m of source.matchAll(/\buiCount\(\s*'([a-z0-9_]+)'/g)) {
+      asked.set(`${m[1]}_one`, path);
+      asked.set(`${m[1]}_many`, path);
+    }
+  }
+  return asked;
+}
+
+function checkPhoneKeys(root, catalogs, problems) {
+  const english = catalogs[DEFAULT] ?? {};
+  const asked = phoneKeys(root);
+  for (const [name, path] of asked) {
+    if (!(`${PHONE}${name}` in english)) {
+      problems.push(`${path} asks for \`${PHONE}${name}\`, which ${DEFAULT}.json does not have`);
+    }
+  }
+  return asked.size;
+}
+
+/**
+ * The service worker's notification texts (`const TEXTS = { en: {…}, … };` in
+ * `sw.js`), a copy of `phone.ui.*` because a worker can't read the page's
+ * catalog: every catalog language, each text equal to the catalog's. Skipped
+ * when `sw.js` keeps no such table.
+ */
+function checkWorkerTexts(root, catalogs, problems) {
+  const file = `${WEB}/sw.js`;
+  if (!existsSync(join(root, file))) return 0;
+  const table = /^const TEXTS = (\{[\s\S]*?^\});/m.exec(readFileSync(join(root, file), "utf8"));
+  if (!table) return 0;
+  let texts;
+  try {
+    texts = vm.runInNewContext(`(${table[1]})`, {}, { timeout: 1000 });
+  } catch (error) {
+    problems.push(`${file}: TEXTS could not be read: ${error.message}`);
+    return 0;
+  }
+  for (const code of Object.keys(catalogs)) {
+    if (!(code in texts)) problems.push(`${file}: TEXTS has no \`${code}\`, which ${LOCALES}/${code}.json has`);
+  }
+  const names = Object.keys(texts[DEFAULT] ?? {});
+  for (const [code, words] of Object.entries(texts)) {
+    const catalog = catalogs[code];
+    if (!catalog) {
+      problems.push(`${file}: TEXTS holds \`${code}\`, which has no ${LOCALES}/${code}.json`);
+      continue;
+    }
+    for (const name of new Set([...names, ...Object.keys(words)])) {
+      if (!(name in words)) problems.push(`${file}: TEXTS.${code} is missing \`${name}\``);
+      else if (words[name] !== catalog[`${PHONE}${name}`]) {
+        problems.push(`${file}: TEXTS.${code}.${name} is not the text of \`${PHONE}${name}\` in ${code}.json`);
+      }
+    }
+  }
+  return names.length;
+}
+
 /** Run every check against the tree at `root`; returns the problems and a summary. */
 export function run(root) {
   const problems = [];
@@ -478,12 +557,14 @@ export function run(root) {
   const paths = sourceFiles(root);
   const asked = checkAskedKeys(catalogs, literalKeys(root, paths), problems);
   const literals = checkLiterals(root, problems, paths);
-  return { problems, keys, asked, literals, catalogs };
+  const phone = checkPhoneKeys(root, catalogs, problems);
+  const worker = checkWorkerTexts(root, catalogs, problems);
+  return { problems, keys, asked, literals, catalogs, phone, worker };
 }
 
 function main() {
   const root = resolve(process.argv[2] ?? ".");
-  const { problems, keys, asked, literals, catalogs } = run(root);
+  const { problems, keys, asked, literals, catalogs, phone, worker } = run(root);
   if (problems.length > 0) {
     console.error(`The interface check failed (${problems.length}):`);
     for (const problem of problems) console.error(`  ${problem}`);
@@ -497,7 +578,8 @@ function main() {
   const languages = Object.keys(catalogs).sort().join(", ");
   console.log(
     `Catalogs in step: ${keys} keys in ${languages}; ${asked} keys asked for by the code, all present; ` +
-      `${literals.count} allowed literals, none new.`,
+      `${literals.count} allowed literals, none new. Phone client: ${phone} texts asked for, all present; ` +
+      `${worker} notification texts in sw.js, equal to the catalogs.`,
   );
 }
 
