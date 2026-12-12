@@ -45,7 +45,7 @@ const INACTIVE_FRAME: std::time::Duration = std::time::Duration::from_micros(66_
 /// The leader (one-shot) bindings as `(keystrokes, action)`, all built from
 /// `prefix` (the user's leader from `keymap.json`; `ctrl-space` by default).
 /// Bound without a context: the leader must start from whatever has focus.
-fn leader_bindings(prefix: &str) -> Vec<(String, Box<dyn Action>)> {
+pub(crate) fn leader_bindings(prefix: &str) -> Vec<(String, Box<dyn Action>)> {
     fn entry<A: Action>(prefix: &str, key: &str, action: A) -> (String, Box<dyn Action>) {
         (format!("{prefix} {key}"), Box::new(action))
     }
