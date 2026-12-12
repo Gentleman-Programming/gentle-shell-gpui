@@ -676,19 +676,12 @@ fn a_rename_never_creates_or_corrupts_a_file() {
     assert_eq!(read_summary(&open).unwrap().name.as_deref(), Some("Named"));
 }
 
-/// A process that has exited, for a pid nothing runs.
-fn exited_pid() -> u32 {
-    let mut child = if cfg!(windows) {
-        std::process::Command::new("cmd")
-            .args(["/C", "exit"])
-            .spawn()
-    } else {
-        std::process::Command::new("true").spawn()
-    }
-    .unwrap();
-    child.wait().unwrap();
-    child.id()
-}
+/// A pid no process can have on any system, for a Gentle Shell that is
+/// gone: odd, while Windows pids are multiples of 4, and above every Unix
+/// `pid_max` (at most 2^22 on Linux, 99998 on macOS). A pid taken from a
+/// process that just exited can still be listed while it finishes exiting,
+/// or be handed to another process meanwhile (tests spawn in parallel).
+const NO_PROCESS: u32 = i32::MAX as u32 - 2;
 
 /// A session is deleted only once no tab of the window shows it and no
 /// Gentle Shell publishes a live desktop snapshot for it.
@@ -732,7 +725,7 @@ fn a_delete_waits_for_every_tab_and_gentle_shell_running_the_session() {
     assert_eq!(delete_blocker(&session, &[], &agent, true), None);
 
     // A crashed Gentle Shell's snapshot: gone, provably, only on this computer.
-    std::fs::write(feeds.join("abc.json"), snapshot("abc", exited_pid())).unwrap();
+    std::fs::write(feeds.join("abc.json"), snapshot("abc", NO_PROCESS)).unwrap();
     assert_eq!(delete_blocker(&session, &[], &agent, true), None);
     assert_eq!(
         delete_blocker(&session, &[], &agent, false),
