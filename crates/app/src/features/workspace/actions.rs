@@ -760,6 +760,13 @@ impl Workspace {
             Some((Overlay::Welcome(view), _)) if view.read(cx).busy(cx) => {}
             Some(_) => self.close_overlay(window, cx),
             None => {
+                // Esc closes the bots sheets as their own Close and Cancel do,
+                // wherever the keyboard is: their key handler only sees it
+                // while the keyboard is inside them (#1002). A screen is closed
+                // above, so it merely hides them until it goes.
+                if self.close_bot_sheets(window, cx) {
+                    return;
+                }
                 if let Some(session) = self.agents_overlay_session(cx) {
                     session.update(cx, |session, cx| session.close_agents_panel(cx));
                     self.focus_active(window, cx);

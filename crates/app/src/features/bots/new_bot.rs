@@ -1,7 +1,9 @@
 //! The small sheet the ＋ of a machine's bots opens: a name, a folder picked
 //! with the explorer or from those already used there, and what the bot is
 //! for. Every field takes the keyboard on its own: Tab and Shift-Tab move
-//! between them, Esc closes, ⌘↵ (Ctrl+↵) creates.
+//! between them, Esc closes, ⌘↵ (Ctrl+↵) creates. Nothing outside it dismisses
+//! it (#1002): it stays open while its owner looks elsewhere, and the
+//! workspace's Esc ladder closes it wherever the keyboard is.
 
 use gentle_core::list_nav;
 use gpui_kit::assets::IconName;
@@ -192,7 +194,9 @@ impl NewBotSheet {
         cx.notify();
     }
 
-    fn close(&mut self, cx: &mut Context<Self>) {
+    /// Cancel, Esc or the workspace's Esc ladder: the sheet goes, and an
+    /// unconfirmed creation is read again before another try.
+    pub(crate) fn close(&mut self, cx: &mut Context<Self>) {
         // Whether it was created isn't known: read the list again before
         // another try.
         if self.unconfirmed() {
@@ -356,7 +360,6 @@ impl Render for NewBotSheet {
                 cx.stop_propagation();
             }))
             .on_key_down(cx.listener(Self::on_key))
-            .on_mouse_down_out(cx.listener(|_, _, _, cx| cx.emit(NewBotEvent::Close)))
             .child(
                 div()
                     .min_w_0()
