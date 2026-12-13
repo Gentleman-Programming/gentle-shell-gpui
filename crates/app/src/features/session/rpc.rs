@@ -1258,6 +1258,7 @@ impl SessionView {
         self.live.stopping = self.turn_since();
         let serial = self.stop_serial + 1;
         self.stop_serial = serial;
+        self.stop_turn_ended = false;
         self.stop = Some(stop::Stop::new(send_queued));
         cx.notify();
         // Pi's Esc: take the queued messages out first so abort does not
@@ -1309,7 +1310,7 @@ impl SessionView {
     }
 
     /// The agent answered `abort`, or refused it.
-    fn stop_aborted(&mut self, taken: bool, serial: u64, cx: &mut Context<Self>) {
+    pub(super) fn stop_aborted(&mut self, taken: bool, serial: u64, cx: &mut Context<Self>) {
         let Some(current) = self.stop.as_mut() else {
             return;
         };
@@ -1409,7 +1410,12 @@ impl SessionView {
     /// Pi answers the abort only once the turn is idle, so a turn that never
     /// ends never answers it: the line cannot wait for that forever.
     fn stop_timed_out(&mut self, serial: u64, cx: &mut Context<Self>) {
-        if serial != self.stop_serial || self.stop.is_none() {
+        if serial != self.stop_serial {
+            return;
+        }
+        // Nothing left to expire: both the stop record and the stopping
+        // indicator have already cleared.
+        if self.stop.is_none() && self.live.stopping.is_none() {
             return;
         }
         // A stop still waiting for an answer keeps the messages it read:
@@ -1421,11 +1427,13 @@ impl SessionView {
             .unwrap_or_default()
             .to_string();
         self.restore_queue_once(queued, serial, cx);
+        let had_stopping_line = self.live.stopping.is_some();
         self.stop = None;
         self.live.stopping = None;
-        // Show the warning only while a turn still runs, so a turn that
-        // already ended never gets a false notice.
-        if self.turn_since().is_some() {
+        // Show the warning only while the stopped logical turn has not ended,
+        // so a turn that already ended (even if a new turn started after it)
+        // never gets a false notice.
+        if had_stopping_line && !self.stop_turn_ended && self.turn_since().is_some() {
             let note = crate::shared::language::text(cx, "session.activity.stop_timeout");
             self.transcript.notice(NoticeLevel::Warning, note);
         }

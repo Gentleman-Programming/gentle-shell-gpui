@@ -353,6 +353,9 @@ pub struct SessionView {
     /// Counts the stops asked for, so a late answer to an earlier one is
     /// ignored.
     stop_serial: u64,
+    /// Whether the logical turn being stopped has ended (used to suppress a
+    /// false timeout warning if a new turn started before the old timer fired).
+    stop_turn_ended: bool,
     /// The stops whose queued messages already went back to the composer:
     /// a late answer never puts them back twice.
     restored_stops: Vec<u64>,
@@ -629,6 +632,7 @@ impl SessionView {
             live: view::Live::default(),
             stop: None,
             stop_serial: 0,
+            stop_turn_ended: false,
             restored_stops: Vec::new(),
             model_search,
             history_search,

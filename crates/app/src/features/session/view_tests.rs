@@ -5052,6 +5052,104 @@ fn stop_timeout_expires_when_turn_start_changes_after_pending_prompt(cx: &mut Te
         );
     });
 }
+
+/// Even after both `clear_queue` and `abort` answer (clearing `self.stop`),
+/// the timeout still clears `live.stopping` and warns if the turn never ends.
+#[gpui::test]
+fn stop_timeout_clears_stopping_line_after_stop_record_finished(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            vec![pi_rpc::Incoming::Event(json!({"type": "agent_start"}))],
+            window,
+            cx,
+        );
+        view.stop(cx);
+        let serial = view.stop_serial;
+        view.stop_queued(String::new(), serial, cx);
+        view.stop_aborted(true, serial, cx);
+        assert!(view.stop.is_none(), "both answers settled the stop record");
+        assert!(
+            view.live.stopping.is_some(),
+            "stopping line still waits for agent_end"
+        );
+    });
+
+    cx.executor()
+        .advance_clock(super::rpc::STOP_TIMEOUT + std::time::Duration::from_millis(10));
+    cx.run_until_parked();
+
+    let expected_warning =
+        cx.read(|cx| crate::shared::language::text(cx, "session.activity.stop_timeout"));
+    view.read_with(cx, |view, _| {
+        assert!(
+            view.live.stopping.is_none(),
+            "timeout clears the stopping line"
+        );
+        assert!(
+            view.transcript.items.iter().any(|item| matches!(
+                item,
+                gentle_core::transcript::Item::Notice { text, .. } if text == &expected_warning
+            )),
+            "a turn that never ended gets the stop timeout notice"
+        );
+    });
+}
+
+/// If turn A ends while its abort answer is still missing and turn B starts
+/// before A's stop timer expires, the timer still restores queued text and
+/// clears the expired stop, but does not emit a false warning against turn B.
+#[gpui::test]
+fn stop_timeout_suppresses_warning_when_stopped_turn_ended_before_new_turn(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = tab(cx);
+    view.update_in(cx, |view, window, cx| {
+        view.set_composer_text("draft".into(), 5, window, cx);
+        view.handle_batch(
+            vec![pi_rpc::Incoming::Event(json!({"type": "agent_start"}))],
+            window,
+            cx,
+        );
+        view.stop(cx);
+        let serial = view.stop_serial;
+        view.stop_queued("change course".into(), serial, cx);
+        // Turn A ends while `abort` is still unanswered, then Turn B starts.
+        view.handle_batch(
+            vec![pi_rpc::Incoming::Event(json!({"type": "agent_settled"}))],
+            window,
+            cx,
+        );
+        view.handle_batch(
+            vec![pi_rpc::Incoming::Event(json!({"type": "agent_start"}))],
+            window,
+            cx,
+        );
+    });
+
+    cx.executor()
+        .advance_clock(super::rpc::STOP_TIMEOUT + std::time::Duration::from_millis(10));
+    cx.run_until_parked();
+
+    assert_eq!(
+        composer_text(&view, cx),
+        "change course\n\ndraft",
+        "the captured queued text still returns to the composer"
+    );
+    let expected_warning =
+        cx.read(|cx| crate::shared::language::text(cx, "session.activity.stop_timeout"));
+    view.read_with(cx, |view, _| {
+        assert!(view.stop.is_none(), "the expired stop is cleared");
+        assert!(view.live.stopping.is_none(), "the stopping line is cleared");
+        assert!(
+            !view.transcript.items.iter().any(|item| matches!(
+                item,
+                gentle_core::transcript::Item::Notice { text, .. } if text == &expected_warning
+            )),
+            "no false warning is emitted for turn B after turn A already ended"
+        );
+    });
+}
 /// Counts the tab's requests to close its pane; they count while the
 /// subscription lives.
 fn close_requests(
