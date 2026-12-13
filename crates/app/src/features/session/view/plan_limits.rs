@@ -12,8 +12,8 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
 use gentle_core::usage::subscription::{
-    LimitTone, ProviderUsage, UsageWindow, limit_tone, reset_clock_label, same_subscription,
-    scope_usage, window_display_label, windows_by_length,
+    LimitTone, NamedWindow, ProviderUsage, UsageWindow, limit_tone, named_windows_by_length,
+    reset_clock_label, same_subscription, scope_usage, window_display_label, window_row_label,
 };
 use pi_rpc::desktop_rpc::{ProviderUsage as RpcProviderUsage, UsageStatus};
 
@@ -136,6 +136,11 @@ pub(super) fn plan_chip(
         reset: reset_clock_label(window.reset_at, now, offset_secs),
         percent: percent(window.used_percent),
     };
+    let named_row = |named: &NamedWindow| PlanRow {
+        label: window_row_label(&named.name, &named.window),
+        reset: reset_clock_label(named.window.reset_at, now, offset_secs),
+        percent: percent(named.window.used_percent),
+    };
     let status_line = |index: usize| match reported[index].status {
         UsageStatus::Ok => PlanStatus::Updated(updated_ago(usages[index].fetched_at, now)),
         UsageStatus::Pending => PlanStatus::Updating,
@@ -151,7 +156,10 @@ pub(super) fn plan_chip(
                 percent: percent(only.most_used.used_percent),
                 plan: core.plan.clone(),
                 status_line: Some(status_line(only.index)),
-                rows: windows_by_length(&core.limits).iter().map(row).collect(),
+                rows: named_windows_by_length(&core.limits)
+                    .iter()
+                    .map(named_row)
+                    .collect(),
                 fallback_line: None,
                 providers: Vec::new(),
             });
@@ -534,6 +542,42 @@ mod tests {
     /// A session spending only from `provider`.
     fn scope(provider: &str) -> Vec<String> {
         vec![provider.to_string()]
+    }
+
+    #[test]
+    fn nan_period_rows_are_named_by_their_limit() {
+        let providers = vec![provider(
+            "nan",
+            UsageStatus::Ok,
+            None,
+            Some(NOW as f64),
+            vec![
+                limit(
+                    "credits",
+                    vec![window_with("", 0.0, 0.0, UsageResetAt::Null)],
+                ),
+                limit(
+                    "deepseek-v4-pro",
+                    vec![window_with("", 19.0, 0.0, UsageResetAt::Null)],
+                ),
+                limit(
+                    "glm5.3-flash",
+                    vec![window_with("", 7.0, 0.0, UsageResetAt::Null)],
+                ),
+            ],
+        )];
+        let chip = plan_chip(
+            &providers,
+            false,
+            false,
+            &BTreeMap::new(),
+            &scope("nan"),
+            0,
+            NOW,
+        )
+        .expect("chip shown");
+        let labels: Vec<&str> = chip.rows.iter().map(|row| row.label.as_str()).collect();
+        assert_eq!(labels, ["credits", "deepseek-v4-pro", "glm5.3-flash"]);
     }
 
     #[test]
