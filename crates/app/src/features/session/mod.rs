@@ -25,6 +25,7 @@ mod events;
 mod fork;
 pub mod input_style;
 mod lifecycle;
+pub(crate) mod model_cache;
 
 // A UI test can keep a real session view without launching an RPC process.
 #[cfg(test)]
@@ -877,6 +878,28 @@ impl SessionView {
         self.runs_on
             .clone()
             .unwrap_or_else(|| crate::features::backend::for_tab(&self.cwd))
+    }
+
+    /// The model catalog cache key for this session's runtime context; `None`
+    /// for uncertain contexts (such as `Backend::Command`) that conservatively
+    /// miss.
+    pub(super) fn catalog_context_key(
+        &self,
+    ) -> Option<gentle_core::model_catalog_cache::CatalogContextKey> {
+        let remote_machine = self.remote.as_ref().map(|at| at.machine.as_str());
+        model_cache::context_key_for_session(remote_machine, self.credential_backend())
+    }
+
+    /// Invalidate this session's cached model catalog (and advance the cache
+    /// epoch so any in-flight `get_available_models` response is ignored).
+    pub(super) fn invalidate_model_cache(&self, cx: &mut Context<Self>) {
+        if let Some(key) = self.catalog_context_key() {
+            model_cache::invalidate_context(cx, &key);
+        } else if let Some(at) = &self.remote {
+            model_cache::invalidate_machine(cx, &at.machine);
+        } else {
+            model_cache::invalidate_local(cx);
+        }
     }
 
     /// A restored fork origin must run on the same backend as its source.

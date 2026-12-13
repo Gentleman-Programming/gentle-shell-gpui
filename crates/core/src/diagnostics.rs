@@ -117,6 +117,12 @@ pub struct Startup {
     /// backend's answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_ms: Option<u64>,
+    /// Cached model choices showed before `get_available_models` answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models_cached_ms: Option<u64>,
+    /// `get_available_models` answered: the backend's model catalog is authoritative.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models_ms: Option<u64>,
 }
 
 /// One agent tab: its backend and what it runs.
@@ -612,6 +618,12 @@ fn startup_lines(
         if let Some(ms) = startup.file_ms {
             steps.push(format!("session file {ms}"));
         }
+        if let Some(ms) = startup.models_cached_ms {
+            steps.push(format!("cached models {ms}"));
+        }
+        if let Some(ms) = startup.models_ms {
+            steps.push(format!("get_available_models {ms}"));
+        }
         // Whichever showed the conversation first: its session file, or
         // the backend's answer.
         let shown = match (startup.file_ms, startup.messages_ms) {
@@ -885,6 +897,64 @@ mod tests {
         assert!(report.contains("items 4 max"), "{report}");
         assert!(
             report.contains("\nBackend startup (ms; \"at\" counts from launch, steps from the tab's start)\n  not recorded\n"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn report_distinguishes_cached_and_authoritative_model_timings() {
+        let sample = |t: u64, tabs: Vec<(u64, Startup)>| Sample {
+            t,
+            app: AppSample::default(),
+            tabs: tabs
+                .into_iter()
+                .map(|(tab, startup)| TabSample {
+                    tab,
+                    startup: Some(startup),
+                    ..Default::default()
+                })
+                .collect(),
+            others: Vec::new(),
+        };
+        let cached_hit = Startup {
+            at_ms: 100,
+            resolved_ms: Some(10),
+            spawned_ms: Some(20),
+            first_record_ms: Some(300),
+            state_ms: Some(350),
+            messages_ms: Some(360),
+            models_cached_ms: Some(2),
+            models_ms: Some(380),
+            ..Default::default()
+        };
+        let cache_miss = Startup {
+            at_ms: 500,
+            resolved_ms: Some(8),
+            spawned_ms: Some(15),
+            first_record_ms: Some(250),
+            state_ms: Some(290),
+            messages_ms: Some(300),
+            models_cached_ms: None,
+            models_ms: Some(310),
+            ..Default::default()
+        };
+        let recording =
+            serde_json::to_string(&sample(1_000, vec![(1, cached_hit), (2, cache_miss)])).unwrap();
+        let report = report(&recording);
+        assert!(
+            report.contains(
+                "  tab 1 at +100: launch spec 10, spawned 20, first record 300, \
+                 get_state 350, get_messages 360, cached models 2, get_available_models 380 \
+                 (conversation at +460)\n"
+            ),
+            "{report}"
+        );
+        assert!(
+            report.contains(
+                "  tab 2 at +500: launch spec 8, spawned 15, first record 250, \
+                 get_state 290, get_messages 300, get_available_models 310 \
+                 (conversation at +800)\n"
+            ),
             "{report}"
         );
     }

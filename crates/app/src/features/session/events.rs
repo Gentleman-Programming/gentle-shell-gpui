@@ -508,6 +508,15 @@ impl SessionView {
                 self.sync_voice(cx);
             }
             DesktopRoute::Config => {
+                if matches!(
+                    &decoded,
+                    Ok(Some(DesktopRecord::Event(event)))
+                        if event.event == desktop::config::CONFIG_CHANGED
+                            || event.event == desktop::config::PROFILE_APPLIED
+                            || event.event == desktop::config::PROFILE_BINDING_CHANGED
+                ) {
+                    self.invalidate_model_cache(cx);
+                }
                 let applied = self.desktop.config_apply_decoded(decoded);
                 match applied.report.as_ref() {
                     // Events were lost: the channel owns the get_snapshot

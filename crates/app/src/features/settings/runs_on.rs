@@ -259,6 +259,7 @@ impl SettingsView {
         if let Err(err) = backend::save(&choice) {
             eprintln!("gentle-shell-gpui: could not save where agents run: {err}");
         }
+        crate::features::session::model_cache::invalidate_local(cx);
         self.runs_on.choice = choice;
         self.runs_on.found = None;
         self.check_runs_on(cx);
@@ -271,7 +272,10 @@ impl SettingsView {
             cx.background_executor()
                 .spawn(async { backend::sync_homes() })
                 .await;
-            let _ = this.update(cx, |this, cx| this.reload(cx));
+            let _ = this.update(cx, |this, cx| {
+                crate::features::session::model_cache::invalidate_local(cx);
+                this.reload(cx);
+            });
         });
         cx.notify();
     }

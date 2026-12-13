@@ -37,11 +37,17 @@ static SAVED: RwLock<Option<Backend>> = RwLock::new(None);
 /// cache's kept answers and its map of per-key probe locks are only held
 /// briefly, with nothing taken inside them.
 pub fn init(cx: &mut App) {
-    cx.background_executor()
-        .spawn(async {
-            sync_homes();
-        })
-        .detach();
+    cx.spawn(async move |cx| {
+        cx.background_executor()
+            .spawn(async {
+                sync_homes();
+            })
+            .await;
+        cx.update(|cx| {
+            crate::features::session::model_cache::invalidate_local(cx);
+        });
+    })
+    .detach();
 }
 
 /// The backend new agent tabs use; [`Backend::Local`] when none is saved.

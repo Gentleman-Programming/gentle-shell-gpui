@@ -1002,22 +1002,43 @@ impl SessionView {
 
     /// Pi's models with usable credentials (`get_available_models`).
     pub(super) fn refresh_models(&mut self, cx: &mut Context<Self>) {
+        let context_key = self.catalog_context_key();
+        let epoch = super::model_cache::epoch(cx);
         self.request(
             json!({"type": "get_available_models"}),
             cx,
-            |this, result, _| {
-                this.models.loaded = true;
-                this.models.rev += 1;
-                if let Some(data) = this.report(result) {
-                    this.models.available = data["models"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(ModelInfo::parse)
-                        .collect();
-                }
+            move |this, result, cx| {
+                this.apply_available_models(context_key, epoch, result, cx);
             },
         );
+    }
+
+    /// Apply an authoritative `get_available_models` response: clear any
+    /// cached preview, record the authoritative timing and models, and update
+    /// the app-scoped cache if `epoch` still matches.
+    pub(super) fn apply_available_models(
+        &mut self,
+        context_key: Option<gentle_core::model_catalog_cache::CatalogContextKey>,
+        epoch: u64,
+        result: Result<Value>,
+        cx: &mut Context<Self>,
+    ) {
+        self.models.cached_available.clear();
+        self.models.loaded = true;
+        self.models.rev += 1;
+        if let Some(data) = self.report(result) {
+            self.backend.startup.models_answered();
+            let parsed: Vec<ModelInfo> = data["models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(ModelInfo::parse)
+                .collect();
+            self.models.available = parsed.clone();
+            if let Some(key) = context_key {
+                super::model_cache::put(cx, key, epoch, parsed);
+            }
+        }
     }
 
     /// The ↑ history of a resumed conversation: what was typed in it, in

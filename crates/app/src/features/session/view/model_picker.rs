@@ -16,9 +16,42 @@ use crate::shared::ui;
 use gentle_core::transcript::format_tokens;
 
 impl SessionView {
+    /// Whether the picker is showing cached last-known models while waiting
+    /// for the backend's authoritative `get_available_models` response.
+    pub(in crate::features::session) fn showing_cached_models(&self) -> bool {
+        models_loading(self.models.loaded, &self.backend.status)
+            && !self.models.cached_available.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(in crate::features::session) fn model_picker_open(&self) -> bool {
+        self.live.model_picker
+    }
+
+    fn ordered_cached_models(&self) -> Vec<ModelInfo> {
+        let mut models = self.models.cached_available.clone();
+        let current = self
+            .models
+            .current
+            .as_ref()
+            .map(|m| format!("{}/{}", m.provider, m.id));
+        gentle_core::profiles::sort_like_shell(
+            &mut models,
+            |m| (m.provider.clone(), m.id.clone()),
+            current.as_deref(),
+            None,
+        );
+        models
+    }
+
     fn filtered_models(&self, cx: &App) -> Vec<ModelInfo> {
         let query = self.model_search.read(cx).value().trim().to_lowercase();
-        self.ordered_models()
+        let source = if self.showing_cached_models() {
+            self.ordered_cached_models()
+        } else {
+            self.ordered_models()
+        };
+        source
             .into_iter()
             .filter(|m| {
                 query.is_empty()
@@ -105,7 +138,9 @@ impl SessionView {
                 self.live.model_scroll.scroll_to_item(next + headers);
             }
             "enter" => {
-                if let Some(model) = models.get(cursor) {
+                if !self.showing_cached_models()
+                    && let Some(model) = models.get(cursor)
+                {
                     self.pick_model(model.clone(), window, cx);
                 }
             }
@@ -120,6 +155,9 @@ impl SessionView {
     }
 
     fn pick_model(&mut self, model: ModelInfo, window: &mut Window, cx: &mut Context<Self>) {
+        if self.showing_cached_models() {
+            return;
+        }
         self.set_model_picker(false, window, cx);
         if self.models.current.as_ref() != Some(&model) {
             self.set_model(model, cx);
@@ -132,6 +170,7 @@ impl SessionView {
         self.models
             .available
             .iter()
+            .chain(&self.models.cached_available)
             .find(|m| {
                 m.id == default.model
                     && default
@@ -202,9 +241,11 @@ impl SessionView {
         let cursor = self.live.model_cursor.min(models.len().saturating_sub(1));
         let current = self.models.current.clone();
         let search = self.model_search.clone();
-        let has_any = !self.models.available.is_empty();
+        let preview = self.showing_cached_models();
+        let has_any = !self.models.available.is_empty() || preview;
         let loading = models_loading(self.models.loaded, &self.backend.status);
         let (empty_key, show_sign_in) = model_picker_empty_state(loading, has_any);
+        let show_sign_in = show_sign_in && !preview;
         // A tab in a backend signs in there: say where.
         let empty_message = match &self.runs_on {
             Some(choice)
@@ -248,6 +289,18 @@ impl SessionView {
                     .overflow_y_scroll()
                     .track_scroll(&scroll)
                     .px(rems(6. / 16.));
+                if preview {
+                    list = list.child(
+                        h_flex()
+                            .gap_1p5()
+                            .px_3()
+                            .py_1p5()
+                            .text_size(rems(11. / 16.))
+                            .text_color(ui::muted())
+                            .child(ui::spinner(Size::XSmall, ui::muted()))
+                            .child(language::text(cx, "session.picker.cached_models_waiting")),
+                    );
+                }
                 let mut provider = "";
                 for (i, model) in models.iter().enumerate() {
                     if model.provider != provider {
@@ -258,69 +311,77 @@ impl SessionView {
                                 .px_2()
                                 .pt_2()
                                 .pb_1()
-                                .child(
-                                    div()
-                                        .size(rems(6. / 16.))
-                                        .rounded_full()
-                                        .bg(ui::provider_color(provider)),
-                                )
+                                .child(div().size(rems(6. / 16.)).rounded_full().bg(if preview {
+                                    ui::faint()
+                                } else {
+                                    ui::provider_color(provider)
+                                }))
                                 .child(ui::section_label(provider.to_string())),
                         );
                     }
-                    let is_current = current.as_ref() == Some(model);
-                    let pick = model.clone();
-                    let weak = weak.clone();
-                    list = list.child(
-                        h_flex()
-                            .id(("model-row", i))
-                            .relative()
-                            .w_full()
-                            .gap_2()
-                            .px_3()
-                            .py_1p5()
-                            .rounded(rems(ui::ISLAND_ROW / 16.))
-                            .cursor_pointer()
+                    let is_current = !preview && current.as_ref() == Some(model);
+                    let row = h_flex()
+                        .id(("model-row", i))
+                        .relative()
+                        .w_full()
+                        .gap_2()
+                        .px_3()
+                        .py_1p5()
+                        .rounded(rems(ui::ISLAND_ROW / 16.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .text_size(rems(13. / 16.))
+                                .text_color(if preview {
+                                    ui::muted()
+                                } else if is_current {
+                                    ui::accent()
+                                } else {
+                                    ui::fg()
+                                })
+                                .child(model.name.clone()),
+                        )
+                        .when(model.context_window > 0, |this| {
+                            this.child(
+                                ui::chip(
+                                    format_tokens(model.context_window),
+                                    if preview { ui::faint() } else { ui::muted() },
+                                )
+                                .border_0()
+                                .rounded_full(),
+                            )
+                        })
+                        .when(model.reasoning, |this| {
+                            this.child(
+                                ui::chip(
+                                    language::text(cx, "session.picker.reasoning"),
+                                    if preview { ui::faint() } else { ui::petal() },
+                                )
+                                .border_0()
+                                .rounded_full(),
+                            )
+                        })
+                        .when(is_current, |this| {
+                            this.child(Icon::new(IconName::Check).xsmall().text_color(ui::accent()))
+                        });
+                    list = list.child(if preview {
+                        row.cursor_default()
+                    } else {
+                        let pick = model.clone();
+                        let weak = weak.clone();
+                        row.cursor_pointer()
                             .hover(|s| s.bg(ui::surface_hover()))
                             .when(i == cursor, |this| this.bg(ui::surface_hover()))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .text_size(rems(13. / 16.))
-                                    .text_color(if is_current { ui::accent() } else { ui::fg() })
-                                    .child(model.name.clone()),
-                            )
-                            .when(model.context_window > 0, |this| {
-                                this.child(
-                                    ui::chip(format_tokens(model.context_window), ui::muted())
-                                        .border_0()
-                                        .rounded_full(),
-                                )
-                            })
-                            .when(model.reasoning, |this| {
-                                this.child(
-                                    ui::chip(
-                                        language::text(cx, "session.picker.reasoning"),
-                                        ui::petal(),
-                                    )
-                                    .border_0()
-                                    .rounded_full(),
-                                )
-                            })
-                            .when(is_current, |this| {
-                                this.child(
-                                    Icon::new(IconName::Check).xsmall().text_color(ui::accent()),
-                                )
-                            })
                             .on_click(move |_, window, cx| {
                                 let _ = weak.update(cx, |this, cx| {
                                     this.pick_model(pick.clone(), window, cx)
                                 });
-                            }),
-                    );
+                            })
+                    });
                 }
                 if models.is_empty() {
                     list = list.child(
