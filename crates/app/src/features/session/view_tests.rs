@@ -8210,3 +8210,29 @@ fn escape_still_cancels_a_question_left_open(cx: &mut TestAppContext) {
     assert!(!drawn(cx, "extension-dialog"));
     assert!(!drawn(cx, "dialog-strip"));
 }
+
+/// Minimize sits in the card's top-right corner, not beside the middle of
+/// a title that wraps.
+#[gpui::test]
+fn the_minimize_button_sits_in_the_cards_top_right_corner(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    cx.simulate_resize(gpui_kit::size(px(700.), px(700.)));
+    let long = "Idioma: ¿En qué idioma quieres los artefactos técnicos (código, comentarios, commits, docs del repo) en esta sesión?";
+    show_select(&view, cx, long.into(), &["Inglés", "Español"]);
+    let card = cx.debug_bounds("extension-dialog").unwrap();
+    let button = cx.debug_bounds("dialog-minimize").unwrap();
+    let first = cx.debug_bounds("dialog-option-0").unwrap();
+    assert!(
+        button.top() - card.top() <= px(24.),
+        "at the top: {:?} in {:?}",
+        button,
+        card
+    );
+    assert!(
+        card.right() - button.right() <= px(24.),
+        "at the right: {:?} in {:?}",
+        button,
+        card
+    );
+    assert!(button.bottom() < first.top());
+}

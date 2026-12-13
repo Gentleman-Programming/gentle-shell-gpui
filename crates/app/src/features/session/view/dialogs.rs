@@ -157,24 +157,42 @@ impl SessionView {
                 this.child(
                     ui::chip(format!("{current_label} {current}"), ui::accent()).flex_shrink_0(),
                 )
-            })
-            .child(
-                ActionButton::new("dialog-minimize")
-                    .debug_selector(|| "dialog-minimize".into())
-                    .ghost()
-                    .xsmall()
-                    .flex_shrink_0()
-                    .icon(Icon::new(IconName::ChevronDown))
-                    .tooltip(ui::with_action_keys(
-                        &language::text(cx, "session.dialogs.minimize"),
-                        &crate::features::session::ToggleQuestion,
-                        Some(crate::features::session::CONTEXT),
-                        cx,
-                    ))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.set_dialog_minimized(true, window, cx)
-                    })),
+            });
+        // Minimize sits in the card's top-right corner, where a window or
+        // panel keeps it, whatever the title's length: beside the
+        // questionnaire's steps when there are some, else atop the header.
+        let minimize = ActionButton::new("dialog-minimize")
+            .debug_selector(|| "dialog-minimize".into())
+            .ghost()
+            .xsmall()
+            .flex_shrink_0()
+            .icon(Icon::new(IconName::ChevronDown))
+            .tooltip(ui::with_action_keys(
+                &language::text(cx, "session.dialogs.minimize"),
+                &crate::features::session::ToggleQuestion,
+                Some(crate::features::session::CONTEXT),
+                cx,
+            ))
+            .on_click(
+                cx.listener(|this, _, window, cx| this.set_dialog_minimized(true, window, cx)),
             );
+        let (progress, header) = match progress {
+            Some(progress) => (
+                Some(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_2()
+                        .child(progress.flex_1().min_w_0())
+                        .child(minimize),
+                ),
+                header,
+            ),
+            None => (
+                None,
+                header.child(div().self_start().flex_shrink_0().child(minimize)),
+            ),
+        };
 
         let mut hints: Vec<(&str, String, Option<KeyAction>)> = Vec::new();
         let body: AnyElement = match &dialog.method {
