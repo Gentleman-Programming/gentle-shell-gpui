@@ -1529,7 +1529,7 @@ impl FileTreeView {
         if self.read_only(window, cx) {
             return;
         }
-        let Some((path, _)) = self.target_entry() else {
+        let Some((path, is_dir)) = self.target_entry() else {
             return;
         };
         let disk = self.disk();
@@ -1549,7 +1549,6 @@ impl FileTreeView {
                 _ => None,
             }
         });
-        let asked = writer.clone();
         self.run(
             vec![parent],
             move || {
@@ -1559,8 +1558,9 @@ impl FileTreeView {
                         file_name(disk, &path)
                     )
                 };
-                // `Some(why)`: that machine has no trash for it.
-                let Some(runner) = asked else {
+                // `Some((runner, why))`: the machine `runner` reaches has no
+                // trash for it, and it is still there.
+                let Some(runner) = writer else {
                     return changes::move_to_trash(&path)
                         .map(|_| (path.clone(), None))
                         .map_err(failed);
@@ -1571,15 +1571,17 @@ impl FileTreeView {
                 };
                 match runner.change(&trash) {
                     Ok(()) => Ok((path.clone(), None)),
-                    Err(refused) if refused.no_trash => Ok((path.clone(), Some(refused.message))),
+                    Err(refused) if refused.no_trash => {
+                        Ok((path.clone(), Some((runner, refused.message))))
+                    }
                     Err(refused) => Err(failed(refused.message)),
                 }
             },
-            move |this, (path, no_trash), window, cx| match (no_trash, writer) {
-                (Some(why), Some(runner)) => {
-                    this.confirm_delete_for_good(path, runner, why, next, window, cx)
+            move |this, (path, no_trash), window, cx| match no_trash {
+                Some((runner, why)) => {
+                    this.confirm_delete_for_good(path, is_dir, runner, why, next, window, cx)
                 }
-                _ => this.deleted(&path, next, cx),
+                None => this.deleted(&path, next, cx),
             },
             window,
             cx,
@@ -1594,12 +1596,14 @@ impl FileTreeView {
         cx.notify();
     }
 
-    /// `path`, on the machine `runner` reaches, couldn't go to a trash there
-    /// (`why`, as its server said it): ask before deleting it for good, and
-    /// only then do.
+    /// `path` (a folder when `is_dir`), on the machine `runner` reaches,
+    /// couldn't go to a trash there (`why`, as its server said it): ask
+    /// before deleting it for good, and only then do.
+    #[allow(clippy::too_many_arguments)]
     fn confirm_delete_for_good(
         &mut self,
         path: PathBuf,
+        is_dir: bool,
         runner: Runner,
         why: String,
         next: Option<PathBuf>,
@@ -1607,6 +1611,8 @@ impl FileTreeView {
         cx: &mut Context<Self>,
     ) {
         let name = file_name(Disk::There, &path);
+        // `Runner::change` names the machine before its server's reason;
+        // the prompt names it already.
         let why = why
             .strip_prefix(&format!("{}: ", runner.name()))
             .unwrap_or(&why)
@@ -1630,26 +1636,42 @@ impl FileTreeView {
                 .on_ok(move |_, window, cx| {
                     let (path, runner, next) = (path.clone(), runner.clone(), next.clone());
                     let _ = this.update(cx, |this, cx| {
-                        this.delete_for_good(path, runner, next, window, cx)
+                        this.delete_for_good(path, is_dir, runner, next, window, cx)
                     });
                     true
                 })
         });
     }
 
-    /// Delete `path`, on the machine `runner` reaches, for good.
+    /// Delete `path`, on the machine `runner` reaches, for good: only while
+    /// it is still there as the folder (`is_dir`) or file it was when Move
+    /// to Trash was asked, however long the prompt stayed open.
     fn delete_for_good(
         &mut self,
         path: PathBuf,
+        is_dir: bool,
         runner: Runner,
         next: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let could_not_delete = language::text(cx, "files.tree.could_not_delete");
+        let changed = language::text(cx, "files.tree.changed_before_delete");
+        let parent = parent_of(Disk::There, &path);
         self.run(
-            vec![parent_of(Disk::There, &path)],
+            vec![parent.clone()],
             move || {
+                let name = file_name(Disk::There, &path);
+                let failed = |why: String| format!("{could_not_delete} “{name}”: {why}");
+                let unchanged = runner
+                    .list(&parent, true)
+                    .map_err(failed)?
+                    .entries
+                    .iter()
+                    .any(|entry| entry.name == name && entry.is_dir == is_dir);
+                if !unchanged {
+                    return Err(failed(changed));
+                }
                 let delete = FsChange::Delete {
                     path: there(&path),
                     permanent: true,
@@ -1657,13 +1679,7 @@ impl FileTreeView {
                 runner
                     .change(&delete)
                     .map(|_| path.clone())
-                    .map_err(|refused| {
-                        format!(
-                            "{could_not_delete} “{}”: {}",
-                            file_name(Disk::There, &path),
-                            refused.message
-                        )
-                    })
+                    .map_err(|refused| failed(refused.message))
             },
             move |this, path, _, cx| this.deleted(&path, next, cx),
             window,
@@ -1854,6 +1870,14 @@ impl FileTreeView {
         if !commit {
             return;
         }
+        // The field opened while that machine changed its files; it may
+        // have stopped since (an older server, or gone from the list). Its
+        // paths are never changed on this computer instead.
+        let writer = self.writer(cx);
+        if self.there.is_some() && writer.is_none() {
+            self.read_only(window, cx);
+            return;
+        }
         match editing.target {
             EditTarget::Rename(from) => {
                 let words = ops::Words::read(cx);
@@ -1872,7 +1896,6 @@ impl FileTreeView {
                 let to = disk.join(&parent, name);
                 let could_not_rename = language::text(cx, "files.tree.could_not_rename");
                 let already_exists = language::text(cx, "files.ops.already_exists");
-                let writer = self.writer(cx);
                 self.run(
                     vec![parent],
                     move || {
@@ -1931,7 +1954,6 @@ impl FileTreeView {
                 let created = path.clone();
                 let could_not_create = language::text(cx, "files.tree.could_not_create");
                 let disk = self.disk();
-                let writer = self.writer(cx);
                 self.run(
                     vec![dir.clone()],
                     move || {
@@ -3785,6 +3807,8 @@ mod remote_tests {
         tree: Entity<FileTreeView>,
         folder: Folder,
         heard: git::tests::Heard,
+        /// The machine's key, as the list knows it.
+        fingerprint: String,
         cx: &'a mut VisualTestContext,
         _kept: std::net::TcpStream,
     }
@@ -3854,6 +3878,7 @@ mod remote_tests {
             tree,
             folder,
             heard,
+            fingerprint: at.machine,
             cx,
             _kept: kept,
         }
@@ -4085,6 +4110,129 @@ mod remote_tests {
                 serde_json::json!({"type": "fs_delete", "path": path("old.log"), "permanent": false}),
                 serde_json::json!({"type": "fs_delete", "path": path("old.log"), "permanent": true}),
             ]
+        );
+        let _ = std::fs::remove_dir_all(&here);
+    }
+
+    /// The name field opened by `act` (on `notes.md`) on a machine that
+    /// changes its files, committed as `typed` after the machine came back
+    /// with a server that doesn't: says why, and changes nothing, there or
+    /// at the same path on this computer.
+    #[cfg(unix)]
+    fn committed_after_writes_stop(act: Act, typed: &str, tag: &str, cx: &mut TestAppContext) {
+        use pi_rpc::remote::{Connection, Stream};
+        use std::os::unix::net::UnixStream;
+        let here = scratch(&format!("{tag}-there"));
+        std::fs::write(here.join("notes.md"), "there").unwrap();
+        // The machine's folder path is also a folder of this computer's,
+        // with a file of the same name: neither may change.
+        let there = scratch(&format!("{tag}-same-path"));
+        std::fs::write(there.join("notes.md"), "here").unwrap();
+        let hello = serde_json::json!({"type": "hello", "version": 1,
+            "files": true, "fileWrites": true});
+        let OnMachine {
+            tree,
+            folder,
+            heard,
+            fingerprint,
+            cx,
+            ..
+        } = on_machine(hello, &there, &here, tag, cx);
+        let notes = folder.join("notes.md");
+        assert_eq!(rows(&tree, cx), vec![notes.clone()]);
+        act_on(&tree, Some(notes), act, cx);
+        tree.read_with(cx, |tree, _| {
+            assert!(tree.editing.is_some(), "a name field")
+        });
+
+        // Back over another connection, to a server without `fileWrites`.
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let again = Connection::plain(Stream::Unix(ours), "studio".into()).unwrap();
+        let _far = Connection::plain(Stream::Unix(theirs), "app".into()).unwrap();
+        let older = serde_json::json!({"type": "hello", "version": 1, "files": true});
+        cx.update(|_, cx| {
+            crate::features::remote::reconnect(&fingerprint, Some(again), &older, cx)
+        });
+        cx.update(|_, cx| {
+            gpui_kit::component::Theme::global_mut(cx)
+                .notification
+                .delivery = gpui_kit::component::notification::NotificationDelivery::InAppAndSystem;
+            cx.set_app_identity("dev.gentle.shell.test", "Gentle Shell");
+        });
+        let reason = cx.update(|_, cx| crate::features::remote::read_only("studio", cx));
+        let shown = cx.shown_system_notifications().len();
+        let (before_there, before_here) = (contents(&here), contents(&there));
+
+        name(&tree, typed, cx);
+        let said = cx.shown_system_notifications();
+        assert_eq!(said.len(), shown + 1, "one notification");
+        assert_eq!(said.last().map(|n| n.title.to_string()), Some(reason));
+        assert!(changes_asked(&heard).is_empty());
+        assert_eq!(contents(&here), before_there, "nothing changed there");
+        assert_eq!(contents(&there), before_here, "nothing changed here");
+        assert_eq!(
+            std::fs::read_to_string(there.join("notes.md")).unwrap(),
+            "here"
+        );
+        let _ = std::fs::remove_dir_all(&here);
+        let _ = std::fs::remove_dir_all(&there);
+    }
+
+    /// D1: Rename committed after the machine stopped changing its files.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_rename_committed_after_writes_stop_changes_nothing(cx: &mut TestAppContext) {
+        let rename: Act = |t, w, cx| t.rename(&Rename, w, cx);
+        committed_after_writes_stop(rename, "readme.md", "late-rename", cx);
+    }
+
+    /// D1: New File committed after the machine stopped changing its files.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_new_file_committed_after_writes_stop_changes_nothing(cx: &mut TestAppContext) {
+        let new_file: Act = |t, w, cx| t.new_file(&NewFile, w, cx);
+        committed_after_writes_stop(new_file, "made.txt", "late-new", cx);
+    }
+
+    /// R1-001: a delete for good confirmed after the entry was replaced
+    /// by one of another kind leaves it as it is, and says so.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_delete_for_good_leaves_an_entry_replaced_meanwhile(cx: &mut TestAppContext) {
+        let here = scratch("replaced-there");
+        std::fs::write(here.join("old.log"), "x").unwrap();
+        let there = PathBuf::from(format!("/gs-tree-replaced-{}/app", std::process::id()));
+        let hello = serde_json::json!({"type": "hello", "version": 1,
+            "files": true, "fileWrites": true});
+        let OnMachine {
+            tree,
+            folder,
+            heard,
+            cx,
+            ..
+        } = on_machine(hello, &there, &here, "replaced", cx);
+        let old = folder.join("old.log");
+        assert_eq!(rows(&tree, cx), vec![old.clone()]);
+        let trash: Act = |t, w, cx| t.move_to_trash(&MoveToTrash, w, cx);
+        act_on(&tree, Some(old.clone()), trash, cx);
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+
+        // Meanwhile, a folder of the same name takes the file's place.
+        std::fs::remove_file(here.join("old.log")).unwrap();
+        std::fs::create_dir(here.join("old.log")).unwrap();
+        std::fs::write(here.join("old.log/kept.txt"), "x").unwrap();
+        let toasts = cx.update(|window, cx| window.notifications(cx).len());
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(here.join("old.log/kept.txt").is_file(), "left as it is");
+        assert!(
+            !changes_asked(&heard).iter().any(|m| m["permanent"] == true),
+            "{:?}",
+            changes_asked(&heard)
+        );
+        assert_eq!(
+            cx.update(|window, cx| window.notifications(cx).len()),
+            toasts + 1
         );
         let _ = std::fs::remove_dir_all(&here);
     }

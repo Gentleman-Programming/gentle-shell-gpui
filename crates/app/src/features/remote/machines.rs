@@ -135,8 +135,8 @@ pub struct Machine {
     /// machine's owner: its tabs' Memory reads there ([`engram_folder`]).
     engram: bool,
     /// Its server said in its `hello` that it lists and reads its files for
-    /// the machine's owner: its tabs' Files show them there, read-only
-    /// ([`files_folder`]).
+    /// the machine's owner: its tabs' Files show them there
+    /// ([`files_folder`]), changed there only with `file_writes`.
     files: bool,
     /// Its server said in its `hello` that it creates, renames, copies and
     /// deletes its files for the machine's owner: its tabs' Files change

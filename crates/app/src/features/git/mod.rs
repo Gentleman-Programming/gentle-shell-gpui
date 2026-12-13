@@ -469,7 +469,9 @@ pub(crate) mod tests {
     /// A played machine's answer to `fs_create`, `fs_rename`, `fs_copy` or
     /// `fs_delete`, made with the server's own changes in `here`'s folder:
     /// `fs_done`, or `error` with why. It has no trash: a delete that isn't
-    /// `permanent` is refused with `noTrash`, and changes nothing.
+    /// `permanent` is refused with `noTrash`, and changes nothing; a
+    /// permanent one removes a folder with what it holds, anything else
+    /// (a symlink too, as a link) as a file.
     fn change_answer(
         id: &str,
         message: &serde_json::Value,
@@ -486,10 +488,10 @@ pub(crate) mod tests {
             }
             "fs_delete" => {
                 let path = at("path")?;
-                if path.is_dir() {
-                    std::fs::remove_dir_all(&path)
-                } else {
-                    std::fs::remove_file(&path)
+                match std::fs::symlink_metadata(&path) {
+                    Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&path),
+                    Ok(_) => std::fs::remove_file(&path),
+                    Err(error) => Err(error),
                 }
             }
             _ => return None,
