@@ -9,8 +9,10 @@
 //!   `/icon.svg`: the client, built into the server (`crates/server/web`).
 //! - `GET /api/events`: Server-Sent Events, `machines` with every machine
 //!   of the hub (`hub.rs`) on connect and on every change.
-//! - `GET /api/session?machine=<id>&session=<id>`: Server-Sent Events,
-//!   `snapshot` `{messages,state,questions}`, then `record` per Pi record,
+//! - `GET /api/session?machine=<id>&session=<id>[&full=1]`: Server-Sent
+//!   Events, `snapshot` `{messages,state,questions}` (a long one trimmed to
+//!   its latest turns, with `earlier` and maybe `gentleTodo`, unless
+//!   `full=1`: [`first_snapshot`]), then `record` per Pi record,
 //!   `resolved` `{id}`, and `ended` `{reason}` last.
 //! - `POST /api/command` `{machine,session,command}`: the Pi response.
 //! - `POST /api/answer` `{machine,session,id,value|confirmed|cancelled}`:
@@ -1264,9 +1266,7 @@ fn session(mut stream: TcpStream, hub: &Hub, request: &Request, stop: &AtomicBoo
             return;
         }
     };
-    let snapshot = &watching.snapshot;
-    let first = json!({"messages": snapshot["messages"], "state": snapshot["state"],
-        "questions": snapshot["questions"]});
+    let first = first_snapshot(&watching.snapshot, request.query("full"));
     if event(&mut stream, "snapshot", &first).is_err() {
         return;
     }
@@ -1306,6 +1306,86 @@ fn session(mut stream: TcpStream, hub: &Hub, request: &Request, stop: &AtomicBoo
         if sent.is_err() || stop.load(Ordering::SeqCst) {
             return;
         }
+    }
+}
+
+/// The bytes of JSON the messages of the phone's first snapshot hold at
+/// most, unless the latest turn alone takes more: a long conversation then
+/// opens at once instead of after megabytes.
+const SNAPSHOT_BUDGET: usize = 256 * 1024;
+/// The bytes of JSON a plan left out of a trimmed snapshot takes at most to
+/// be carried in it; a larger one is dropped.
+const PLAN_CAP: usize = 16 * 1024;
+/// How a wake-up the agent gets on its own begins: a user message that is
+/// not the person's (`AGENT_WAKE` in `web/app.js`), so no turn starts there.
+const AGENT_WAKE: &str = "[System-generated Gentle Agents notification, not written by the user]";
+
+/// The phone's first snapshot of a session. Whole when `full` is `1` (the
+/// phone's Show earlier messages; any other value is not that ask and gets
+/// the default, as unknown parameters are ignored) or when its messages fit
+/// in [`SNAPSHOT_BUDGET`]. Otherwise the latest whole turns, each from one
+/// of the person's messages on (so a call never loses its result), within
+/// that budget (the latest turn at least), marked `earlier` `{messages}`
+/// with how many were left out, and with `gentleTodo`, the latest plan left
+/// out (within [`PLAN_CAP`]), when none kept is newer: the phone rebuilds
+/// its plan from the messages it gets.
+fn first_snapshot(snapshot: &Value, full: Option<&str>) -> Value {
+    let mut first = json!({"messages": snapshot["messages"], "state": snapshot["state"],
+        "questions": snapshot["questions"]});
+    if full == Some("1") || snapshot["messages"].to_string().len() <= SNAPSHOT_BUDGET {
+        return first;
+    }
+    let messages = snapshot["messages"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    // Walk back a turn at a time; `size` counts the array's brackets and
+    // commas as it will be written.
+    let (mut start, mut size, mut turn_size) = (messages.len(), 1, 0);
+    for (i, message) in messages.iter().enumerate().rev() {
+        turn_size += message.to_string().len() + 1;
+        let persons = message["role"] == "user" && !first_text(message).starts_with(AGENT_WAKE);
+        if !persons && i > 0 {
+            continue;
+        }
+        if start < messages.len() && size + turn_size > SNAPSHOT_BUDGET {
+            break;
+        }
+        (start, size, turn_size) = (i, size + turn_size, 0);
+    }
+    if start == 0 {
+        return first;
+    }
+    first["messages"] = Value::from(&messages[start..]);
+    first["earlier"] = json!({"messages": start});
+    if latest_plan(&messages[start..]).is_none()
+        && let Some(plan) =
+            latest_plan(&messages[..start]).filter(|p| p.to_string().len() <= PLAN_CAP)
+    {
+        first["gentleTodo"] = plan.clone();
+    }
+    first
+}
+
+/// The plan of the latest `todo` result among `messages`: its
+/// `details.gentleTodo`, as the phone reads it (`todoTasks` in `web/app.js`).
+fn latest_plan(messages: &[Value]) -> Option<&Value> {
+    messages.iter().rev().find_map(|m| {
+        let plan = &m["details"]["gentleTodo"];
+        (m["role"] == "toolResult" && m["toolName"] == "todo" && plan["tasks"].is_array())
+            .then_some(plan)
+    })
+}
+
+/// A message's first text, as the phone reads a user message's.
+fn first_text(message: &Value) -> &str {
+    match &message["content"] {
+        Value::String(text) => text,
+        Value::Array(blocks) => blocks
+            .iter()
+            .find(|b| b["type"] == "text")
+            .and_then(|b| b["text"].as_str())
+            .unwrap_or_default(),
+        _ => "",
     }
 }
 
@@ -1613,5 +1693,165 @@ mod tests {
             desktop_allowed("list_jobs", &json!([1])).map_err(|(status, _)| status),
             Err(400)
         );
+    }
+
+    /// One turn: the person's message, a tool call with its result of
+    /// `output` bytes, and the agent's answer.
+    fn turn(n: usize, output: usize) -> Vec<Value> {
+        vec![
+            json!({"role": "user", "content": [{"type": "text", "text": format!("ask {n}")}]}),
+            json!({"role": "assistant", "content": [{"type": "toolCall", "id": format!("t{n}"),
+                "name": "read", "arguments": {"path": "a.rs"}}]}),
+            json!({"role": "toolResult", "toolCallId": format!("t{n}"), "toolName": "read",
+                "content": [{"type": "text", "text": "x".repeat(output)}], "isError": false}),
+            json!({"role": "assistant", "content": [{"type": "text", "text": format!("done {n}")}]}),
+        ]
+    }
+
+    /// 200 turns of 6 KiB outputs: about 1.3 MB of messages.
+    fn long() -> impl Iterator<Item = Value> {
+        (0..200).flat_map(|n| turn(n, 6 * 1024))
+    }
+
+    fn snapshot_of(messages: Vec<Value>) -> Value {
+        json!({"messages": messages, "state": {"isStreaming": false, "model": {"id": "m"}},
+            "questions": [{"id": "q1", "method": "confirm"}]})
+    }
+
+    /// The snapshot as the host sent it, which the phone got before trimming.
+    fn whole(snapshot: &Value) -> Value {
+        json!({"messages": snapshot["messages"], "state": snapshot["state"],
+            "questions": snapshot["questions"]})
+    }
+
+    #[test]
+    fn the_phones_first_snapshot_holds_the_latest_whole_turns_within_its_budget() {
+        let messages: Vec<Value> = long().collect();
+        let first = first_snapshot(&snapshot_of(messages.clone()), None);
+        let kept = first["messages"].as_array().unwrap();
+        let earlier = messages.len() - kept.len();
+        // The latest messages as they came (nothing heavy here), from one of
+        // the person's messages on.
+        assert!(earlier > 0, "older turns are left out");
+        assert_eq!(kept[..], messages[earlier..]);
+        assert_eq!(kept[0]["role"], "user");
+        // Within the budget, and one turn more would not be.
+        let size = |m: &[Value]| Value::from(m.to_vec()).to_string().len();
+        assert!(size(kept) <= SNAPSHOT_BUDGET, "{} bytes", size(kept));
+        assert!(size(&messages[earlier - 4..]) > SNAPSHOT_BUDGET);
+        // Every call kept has its result: never cut between the two.
+        for call in kept.iter().filter(|m| m["role"] == "assistant") {
+            for block in call["content"].as_array().unwrap() {
+                if block["type"] == "toolCall" {
+                    assert!(
+                        kept.iter().any(|m| m["toolCallId"] == block["id"]),
+                        "{block}"
+                    );
+                }
+            }
+        }
+        // The mark that says it is trimmed; state and questions as they came.
+        assert_eq!(first["earlier"], json!({"messages": earlier}));
+        assert_eq!(
+            first["state"],
+            json!({"isStreaming": false, "model": {"id": "m"}})
+        );
+        assert_eq!(
+            first["questions"],
+            json!([{"id": "q1", "method": "confirm"}])
+        );
+    }
+
+    #[test]
+    fn the_cut_is_at_one_of_the_persons_messages_and_the_last_turn_stays_whole() {
+        // A wake-up the agent got on its own is not the person's: no cut there.
+        let wake = json!({"role": "user", "content": [{"type": "text",
+            "text": "[System-generated Gentle Agents notification, not written by the user] done"}]});
+        let big = json!({"role": "assistant", "content": [{"type": "text", "text": "y".repeat(200 * 1024)}]});
+        let mut messages: Vec<Value> = long().collect();
+        messages.push(json!({"role": "user", "content": "last"}));
+        messages.push(big.clone());
+        messages.push(wake.clone());
+        messages.push(big.clone());
+        // The latest turn alone takes more than the budget: still sent whole.
+        let first = first_snapshot(&snapshot_of(messages.clone()), None);
+        assert_eq!(
+            first["messages"],
+            json!([{"role": "user", "content": "last"}, big, wake, big])
+        );
+        assert_eq!(first["earlier"], json!({"messages": 800}));
+    }
+
+    #[test]
+    fn a_conversation_of_one_turn_larger_than_the_budget_is_sent_whole_with_no_mark() {
+        // Nothing could be left out without cutting the latest turn.
+        let snapshot = snapshot_of(turn(0, SNAPSHOT_BUDGET));
+        assert_eq!(first_snapshot(&snapshot, None), whole(&snapshot));
+    }
+
+    #[test]
+    fn a_conversation_within_the_budget_is_sent_whole_with_no_mark() {
+        let mut messages = turn(0, 10);
+        messages.push(
+            json!({"role": "user", "content": [{"type": "text", "text": "look"},
+            {"type": "image", "mimeType": "image/png", "data": "AAAA"}]}),
+        );
+        let snapshot = snapshot_of(messages);
+        assert_eq!(first_snapshot(&snapshot, None), whole(&snapshot));
+    }
+
+    #[test]
+    fn only_full_1_asks_for_the_whole_conversation() {
+        let snapshot = snapshot_of(long().collect());
+        assert_eq!(first_snapshot(&snapshot, Some("1")), whole(&snapshot));
+        // Any other value is not that ask: the trimmed one, as with none.
+        let trimmed = first_snapshot(&snapshot, None);
+        assert!(trimmed["earlier"].is_object(), "{}", trimmed["earlier"]);
+        for other in ["", "0", "true", "01", "1 ", "yes"] {
+            assert_eq!(first_snapshot(&snapshot, Some(other)), trimmed, "{other:?}");
+        }
+    }
+
+    /// A turn whose `todo` call wrote a plan of one task, `title`.
+    fn planned(id: &str, title: &str) -> Vec<Value> {
+        vec![
+            json!({"role": "user", "content": [{"type": "text", "text": "plan it"}]}),
+            json!({"role": "assistant", "content": [{"type": "toolCall", "id": id, "name": "todo",
+                "arguments": {"action": "write"}}]}),
+            json!({"role": "toolResult", "toolCallId": id, "toolName": "todo",
+                "content": [{"type": "text", "text": "Todo list written"}], "isError": false,
+                "details": {"gentleTodo": {"tasks": [{"title": title, "status": "in_progress"}]}}}),
+        ]
+    }
+
+    #[test]
+    fn the_trimmed_snapshot_carries_the_latest_plan_it_left_out_when_none_kept_is_newer() {
+        let first = |messages: Vec<Value>| first_snapshot(&snapshot_of(messages), None);
+        let tasks = |title: &str| json!({"tasks": [{"title": title, "status": "in_progress"}]});
+        // Two plans left out: the later one, as its todo result carried it.
+        let two = planned("p1", "First")
+            .into_iter()
+            .chain(planned("p2", "Second"))
+            .chain(long());
+        assert_eq!(first(two.collect())["gentleTodo"], tasks("Second"));
+        // A newer plan kept: nothing carried, the kept one stands.
+        let newer: Vec<Value> = planned("p1", "Old")
+            .into_iter()
+            .chain(long())
+            .chain(planned("p2", "New"))
+            .collect();
+        let kept = first(newer);
+        assert!(kept["earlier"]["messages"].as_u64().unwrap() > 0);
+        assert!(kept.get("gentleTodo").is_none(), "{}", kept["gentleTodo"]);
+        // No plan anywhere, or nothing left out: no field.
+        assert!(first(long().collect()).get("gentleTodo").is_none());
+        assert!(first(planned("p1", "All in")).get("gentleTodo").is_none());
+        // A latest plan too large for its cap is dropped, not swapped for an older one.
+        let huge: Vec<Value> = planned("p1", "Small")
+            .into_iter()
+            .chain(planned("p2", &"x".repeat(PLAN_CAP)))
+            .chain(long())
+            .collect();
+        assert!(first(huge).get("gentleTodo").is_none());
     }
 }
