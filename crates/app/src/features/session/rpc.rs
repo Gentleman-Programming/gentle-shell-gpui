@@ -1297,7 +1297,7 @@ impl SessionView {
     /// agent emptied its queue when it read the command, so this text is
     /// the only copy of the user's messages: it goes back to the composer,
     /// unsent, exactly as a stop that finished on time does.
-    fn stop_queued(&mut self, queued: String, serial: u64, cx: &mut Context<Self>) {
+    pub(super) fn stop_queued(&mut self, queued: String, serial: u64, cx: &mut Context<Self>) {
         if self.stop.is_none() || serial != self.stop_serial {
             self.restore_queue_once(queued, serial, cx);
             return;
@@ -1409,13 +1409,7 @@ impl SessionView {
     /// Pi answers the abort only once the turn is idle, so a turn that never
     /// ends never answers it: the line cannot wait for that forever.
     fn stop_timed_out(&mut self, serial: u64, cx: &mut Context<Self>) {
-        if serial != self.stop_serial {
-            return;
-        }
-        // The line is drawn only while the turn it stopped still runs: if
-        // that turn ended, there is nothing to give up on.
-        let since = self.turn_since();
-        if since.is_none() || self.live.stopping != since {
+        if serial != self.stop_serial || self.stop.is_none() {
             return;
         }
         // A stop still waiting for an answer keeps the messages it read:
@@ -1429,10 +1423,12 @@ impl SessionView {
         self.restore_queue_once(queued, serial, cx);
         self.stop = None;
         self.live.stopping = None;
-        // The turn did not end: the agent is still working. The line goes,
-        // so the tab is usable again.
-        let note = crate::shared::language::text(cx, "session.activity.stop_timeout");
-        self.transcript.notice(NoticeLevel::Warning, note);
+        // Show the warning only while a turn still runs, so a turn that
+        // already ended never gets a false notice.
+        if self.turn_since().is_some() {
+            let note = crate::shared::language::text(cx, "session.activity.stop_timeout");
+            self.transcript.notice(NoticeLevel::Warning, note);
+        }
         cx.notify();
     }
 

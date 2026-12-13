@@ -26,7 +26,7 @@ function run(op: Json, signal?: AbortSignal): Promise<Json> {
 		typeof op.wait === "number" && Number.isFinite(op.wait)
 			? Math.max(1, Math.min(120, op.wait))
 			: 20;
-	const timeout = op.op === "launch" ? wait * 1000 + 15_000 : 30_000;
+	const timeout = op.op === "launch" ? Math.ceil(wait * 1000 + 15_000) : 30_000;
 	execFile(APP, ["--screen", "--json", JSON.stringify(op)], { signal, maxBuffer: 8 << 20, timeout }, (error, stdout, stderr) => {
 		const text = stdout.trim();
 		if (text) {

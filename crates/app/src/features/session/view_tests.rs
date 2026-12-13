@@ -4997,6 +4997,61 @@ fn the_queued_messages_come_back_when_a_later_stop_replaced_it(cx: &mut TestAppC
     );
     backend.stop(&view, cx);
 }
+
+/// A stop started during a pending prompt still expires on timeout after
+/// `agent_start` replaces the turn's start time: the queued text returns to
+/// the composer, the stopping line clears, and the timeout warning is shown.
+#[gpui::test]
+fn stop_timeout_expires_when_turn_start_changes_after_pending_prompt(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let serial = view.update_in(cx, |view, window, cx| {
+        view.set_composer_text("draft".into(), 5, window, cx);
+        view.live.expect_reply("prompt", Vec::new(), 0, true);
+        view.stop(cx);
+        let serial = view.stop_serial;
+        view.stop_queued("change course".into(), serial, cx);
+        serial
+    });
+    assert_eq!(serial, 1);
+
+    // Ensure `agent_start` records a turn timestamp distinct from `live.stopping`.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            vec![pi_rpc::Incoming::Event(json!({"type": "agent_start"}))],
+            window,
+            cx,
+        );
+        assert_ne!(
+            view.live.stopping,
+            view.turn_since(),
+            "agent_start gave the turn a new start time"
+        );
+    });
+
+    cx.executor()
+        .advance_clock(super::rpc::STOP_TIMEOUT + std::time::Duration::from_millis(10));
+    cx.run_until_parked();
+
+    assert_eq!(
+        composer_text(&view, cx),
+        "change course\n\ndraft",
+        "the captured queued text returns to the composer on timeout"
+    );
+    let expected_warning =
+        cx.read(|cx| crate::shared::language::text(cx, "session.activity.stop_timeout"));
+    view.read_with(cx, |view, _| {
+        assert!(view.stop.is_none(), "the timed-out stop is cleared");
+        assert!(view.live.stopping.is_none(), "the stopping line is cleared");
+        assert!(
+            view.transcript.items.iter().any(|item| matches!(
+                item,
+                gentle_core::transcript::Item::Notice { text, .. } if text == &expected_warning
+            )),
+            "a still-running turn shows the stop timeout notice"
+        );
+    });
+}
 /// Counts the tab's requests to close its pane; they count while the
 /// subscription lives.
 fn close_requests(
