@@ -2782,7 +2782,7 @@ impl Render for SessionView {
             })
             .when_some(
                 (!surface_open)
-                    .then(|| self.render_spotify_island(rem_size, cx))
+                    .then(|| self.render_spotify_island(rem_size, window, cx))
                     .flatten(),
                 |this, island| this.child(island),
             )

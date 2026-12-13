@@ -18,7 +18,7 @@ use gentle_core::transcript::{NoticeLevel, Transcript};
 
 mod agents;
 mod agents_dock;
-mod attachments;
+pub(crate) mod attachments;
 pub(crate) mod builtins;
 pub mod chat_width;
 mod events;

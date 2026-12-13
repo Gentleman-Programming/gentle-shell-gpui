@@ -107,6 +107,9 @@ gpui_kit::assets::icon_assets!(
         Music,
         SkipBack,
         SkipForward,
+        Shuffle,
+        Repeat,
+        Repeat1,
         Volume2,
         Square,
         // The device panel.

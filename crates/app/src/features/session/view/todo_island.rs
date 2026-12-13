@@ -183,10 +183,9 @@ impl SessionView {
 
         // Under the Spotify island when that one shows.
         let top = TODO_TOP
-            + if super::spotify_island::spotify_shown(cx) {
-                TODO_PILL + super::spotify_island::SPOTIFY_GAP
-            } else {
-                0.
+            + match super::spotify_island::spotify_height(cx) {
+                0. => 0.,
+                height => height + super::spotify_island::SPOTIFY_GAP,
             };
         let card = div()
             .absolute()
