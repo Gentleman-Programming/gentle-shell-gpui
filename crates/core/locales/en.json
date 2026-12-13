@@ -2333,6 +2333,7 @@
   "phone.ui.bar_label": "Session options, scrolls sideways",
   "phone.ui.question": "Question",
   "phone.ui.steps": "{n} steps",
+  "phone.ui.earlier": "Show earlier messages",
   "phone.ui.steps_done": "{n} done",
   "phone.ui.steps_running": "{n} running",
   "phone.ui.approved": "Approved",
