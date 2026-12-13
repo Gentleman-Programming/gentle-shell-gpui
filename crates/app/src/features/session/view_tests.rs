@@ -6307,18 +6307,6 @@ impl Backend {
         read
     }
 
-    /// Wait until the backend has exited, leaving the tab's own state
-    /// alone: the tab still shows the backend as ready, as it does while
-    /// the answer of a command in flight is on its way.
-    #[cfg(unix)]
-    fn wait_exit(&self) {
-        while let Ok(incoming) = self.incoming.recv_blocking() {
-            if matches!(incoming, pi_rpc::Incoming::Exited(_)) {
-                break;
-            }
-        }
-    }
-
     /// Stop the process, wait until it has exited and remove its folder.
     fn stop(self, view: &Entity<SessionView>, cx: &mut VisualTestContext) {
         let status = view.update(cx, |view, _| {
