@@ -194,6 +194,17 @@ impl CanvasView {
             .map(|agent| agent.session.clone())
     }
 
+    /// Shows the agent card if it was hidden (a secret dialog over its
+    /// conversation must be seen); the caller gives it the keyboard.
+    pub fn show_agent(&mut self, cx: &mut Context<Self>) {
+        if let Some(agent) = &mut self.agent
+            && !agent.shown
+        {
+            agent.shown = true;
+            cx.notify();
+        }
+    }
+
     /// The conversation to resume when the agent opens (saved with the pane).
     pub fn resume_agent(&mut self, session: PathBuf) {
         self.agent_resume = Some(session);

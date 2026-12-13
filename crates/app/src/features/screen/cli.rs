@@ -10,7 +10,8 @@ use gentle_core::screen::{
 };
 use serde_json::{Value, json};
 
-use super::native;
+use super::{native, parent};
+use crate::platform::instance::SecretDialogs;
 
 /// `gentle-shell-gpui --screen <args>`: the exit code (1 for an error, 2
 /// for bad arguments, 124 for a timeout).
@@ -55,6 +56,12 @@ fn answer(op: Op) -> Result<Value, Value> {
             wait.unwrap_or(20.),
         ),
         Op::Screenshot { window, app, pid } => {
+            // A picture could show what the user is typing or the dialog's
+            // context: none while a secret dialog is open, or can't be ruled
+            // out.
+            if let Some(refused) = secret_refusal(crate::platform::instance::secret_dialogs()) {
+                return Err(refused);
+            }
             if window.is_none() && app.is_none() && pid.is_none() {
                 let png = native::capture_screen().map_err(|e| error("failed", e))?;
                 return save(&png, None);
@@ -81,6 +88,27 @@ fn answer(op: Op) -> Result<Value, Value> {
             Ok(ok(json!({ "quit": pid })))
         }
         input => drive(&launched, input),
+    }
+}
+
+/// Why `screenshot` refuses given what the app said about secret dialogs
+/// (`secret_dialog` either way), or None when it may go on. A dialog open
+/// and an app that gave no clear answer read differently, so a refusal that
+/// never ends can be traced to its app.
+fn secret_refusal(dialogs: SecretDialogs) -> Option<Value> {
+    match dialogs {
+        SecretDialogs::None => None,
+        SecretDialogs::Open => Some(error(
+            "secret_dialog",
+            "a secret dialog is open in the Gentle Shell app; try again once the user answered it",
+        )),
+        SecretDialogs::Unverified => Some(error(
+            "secret_dialog",
+            "couldn't verify that no secret dialog is open: the Gentle Shell app took the \
+             question but gave no clear answer (it may be stalled or older than gentle-secret, \
+             or its record's port is now another program's); screenshots stay refused until \
+             it answers",
+        )),
     }
 }
 
@@ -302,6 +330,29 @@ impl Launched {
     }
 
     fn allows(&self, pid: u32) -> bool {
-        may_drive(pid, &self.pids, native::parent)
+        may_drive(pid, &self.pids, parent)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SecretDialogs, secret_refusal};
+
+    /// R4-004: a screenshot refuses both while a dialog is open and while
+    /// the app can't say, and the refusal tells the two apart.
+    #[test]
+    fn a_screenshot_refusal_says_whether_a_dialog_is_open_or_unverified() {
+        assert_eq!(secret_refusal(SecretDialogs::None), None);
+        let open = secret_refusal(SecretDialogs::Open).unwrap();
+        let unverified = secret_refusal(SecretDialogs::Unverified).unwrap();
+        assert_eq!(open["error"]["kind"], "secret_dialog");
+        assert_eq!(unverified["error"]["kind"], "secret_dialog");
+        let message = |answer: &serde_json::Value| answer["error"]["message"].to_string();
+        assert!(message(&open).contains("a secret dialog is open"), "{open}");
+        assert!(
+            message(&unverified).contains("couldn't verify"),
+            "{unverified}"
+        );
+        assert!(!message(&unverified).contains("is open in"), "{unverified}");
     }
 }

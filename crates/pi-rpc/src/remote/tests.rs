@@ -1522,6 +1522,7 @@ mod remote_session {
             json!([]),
             json!({}),
             vec![],
+            None,
         ));
     }
 
@@ -1600,6 +1601,43 @@ mod remote_session {
             tab.following(),
             "the next machine connection must reattach this tab"
         );
+    }
+
+    /// T8 R3/R4: the agent's pid is the one the latest snapshot names. It
+    /// is forgotten as the tab attaches again (its agent restarted) until
+    /// the next snapshot names the new agent's, and a snapshot that names
+    /// none (an older server, or one to another machine's client) or names
+    /// something else leaves it unknown.
+    #[test]
+    fn the_agent_pid_is_the_one_the_latest_snapshot_names() {
+        let temp = TempDir::new("session-pid");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, _rx) = RemoteSession::new("s");
+        tab.attach(Arc::new(client));
+        assert_eq!(next(&served), relay::attach("s"));
+        assert_eq!(tab.pid(), None, "no snapshot yet");
+        let named = |pid| relay::snapshot("s", json!([]), json!({}), vec![], pid);
+        tab.deliver(&named(Some(4242)));
+        assert_eq!(tab.pid(), Some(4242));
+
+        tab.deliver(&relay::detached("s", "the session's agent restarted"));
+        assert_eq!(next(&served), relay::attach("s"));
+        assert_eq!(tab.pid(), None, "the old agent's pid is forgotten");
+        tab.deliver(&named(Some(4343)));
+        assert_eq!(tab.pid(), Some(4343));
+
+        tab.deliver(&relay::detached("s", "the session's agent restarted"));
+        assert_eq!(next(&served), relay::attach("s"));
+        tab.deliver(&named(None));
+        assert_eq!(tab.pid(), None);
+        let mut odd = named(None);
+        odd["pid"] = json!("4242");
+        tab.deliver(&odd);
+        assert_eq!(tab.pid(), None);
+        odd["pid"] = json!(u64::from(u32::MAX) + 1);
+        tab.deliver(&odd);
+        assert_eq!(tab.pid(), None);
+        assert_eq!(named(None).get("pid"), None, "none is not sent");
     }
 
     #[test]

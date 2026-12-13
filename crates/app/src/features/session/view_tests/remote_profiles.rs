@@ -189,6 +189,7 @@ fn studio_full(
             json!([]),
             json!({"model": glm()}),
             vec![],
+            None,
         )],
         Some("request") => {
             let data = match message["command"]["type"].as_str() {
@@ -707,7 +708,7 @@ fn remote_profiles_follow_the_session_back_after_it_reconnects(cx: &mut TestAppC
     });
     played
         .session
-        .deliver(&relay::snapshot("7", json!([]), json!({}), vec![]));
+        .deliver(&relay::snapshot("7", json!([]), json!({}), vec![], None));
     played.play(&view, cx, &studio, listing(&screen));
     screen.read_with(cx, |screen, _| assert!(!screen.on_this_computers_files()));
 }

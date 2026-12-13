@@ -15,6 +15,10 @@
 
 pub mod cli;
 
+/// A process's parent: the app finds the conversation a `gentle-secret`
+/// command runs under by walking up from it.
+pub use native::parent;
+
 /// The `screen` tool every agent loads (`gentle-screen.ts`), written into
 /// the app's extensions folder with this executable's path in it.
 pub fn install_extension() -> Option<std::path::PathBuf> {
