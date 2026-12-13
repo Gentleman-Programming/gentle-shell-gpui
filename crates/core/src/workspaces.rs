@@ -482,12 +482,17 @@ pub fn drag_while_sorted(drawn: &[usize], from: usize, to: usize) -> Vec<usize> 
 /// composition may change under the freeze without a frozen position
 /// ever pointing at a different row. `K` is the row's stable identity: a
 /// workspace's name for the sidebar, a session's id for a machine's
-/// list.
+/// list. A renamed key is re-keyed in place ([`Self::rename`]), so the
+/// renamed row keeps its frozen place.
 ///
 /// The fresh order applies when the pointer leaves, when the setting
 /// changes ([`Self::changed`]) and — deferred past a drag, because gpui
 /// reports `hover(false)` the moment one starts — when the drag ends
-/// outside the list ([`Self::drag_ended`]).
+/// outside the list ([`Self::drag_ended`]). Orders that can move a row
+/// on their own pass `freezable` as true; Manual passes false and never
+/// freezes — nothing moves a row there without the user's own drag, so
+/// its saved order draws, and a freeze a sorted order engaged is
+/// dropped when Manual comes back.
 pub struct FrozenOrder<K: Eq + Clone> {
     pointer_over: bool,
     dragging: bool,
@@ -548,16 +553,39 @@ impl<K: Eq + Clone> FrozenOrder<K> {
         self.dragging
     }
 
+    /// Whether the freeze is engaged: the pointer is over the list, or a
+    /// drag is holding it open. Manual has no freeze — but its pointer
+    /// state still tracks the hover, so a list that shares the freeze
+    /// (a machine's sessions, engaged the same way) can ask whether to
+    /// freeze a row that joined later.
+    pub fn engaged(&self) -> bool {
+        self.pointer_over || self.dragging
+    }
+
     /// The pointer entered or left the list: entering freezes the rows as
     /// they are drawn, leaving applies the fresh order again — unless a
     /// drag is in progress (`dragging`, gpui's `hover(false)` when one
-    /// starts): the freeze outlives the drag. Whether what is drawn
-    /// changed.
-    pub fn pointer(&mut self, over: bool, dragging: bool, keys: &[K], fresh: &[usize]) -> bool {
+    /// starts): the freeze outlives the drag. `freezable` is false for
+    /// Manual, which never freezes: nothing moves a row there on its own,
+    /// so the freeze never engages and one engaged by a sorted order is
+    /// dropped. Whether what is drawn changed.
+    pub fn pointer(
+        &mut self,
+        over: bool,
+        dragging: bool,
+        freezable: bool,
+        keys: &[K],
+        fresh: &[usize],
+    ) -> bool {
         let before = self.drawn(keys, fresh);
+        if !freezable {
+            self.frozen = None;
+        }
         if over {
             self.pointer_over = true;
-            self.frozen = Some(freeze(keys, fresh));
+            if freezable {
+                self.frozen = Some(freeze(keys, fresh));
+            }
         } else if dragging {
             self.dragging = true;
         } else {
@@ -588,13 +616,32 @@ impl<K: Eq + Clone> FrozenOrder<K> {
 
     /// The order setting changed, or the list itself moved: the fresh
     /// order applies at once, even under the pointer, and stays frozen
-    /// there. Whether what is drawn changed.
-    pub fn changed(&mut self, keys: &[K], fresh: &[usize]) -> bool {
+    /// there. `freezable` is false for Manual, which never freezes: the
+    /// freeze a sorted order engaged is dropped and its saved order
+    /// draws, so the drag that goes back to Manual shows its result at
+    /// once. Whether what is drawn changed.
+    pub fn changed(&mut self, freezable: bool, keys: &[K], fresh: &[usize]) -> bool {
         let before = self.drawn(keys, fresh);
-        if self.pointer_over || self.dragging {
-            self.frozen = Some(freeze(keys, fresh));
+        if freezable {
+            if self.pointer_over || self.dragging {
+                self.frozen = Some(freeze(keys, fresh));
+            }
+        } else {
+            self.frozen = None;
         }
         before != self.drawn(keys, fresh)
+    }
+
+    /// A row's key changed without the row moving (a workspace renamed):
+    /// the freeze is re-keyed in place, so the row keeps its frozen place
+    /// instead of dropping to the end. Not frozen: nothing to re-key.
+    pub fn rename(&mut self, old: &K, new: &K) {
+        let Some(frozen) = &mut self.frozen else {
+            return;
+        };
+        if let Some(at) = frozen.iter().position(|key| key == old) {
+            frozen[at] = new.clone();
+        }
     }
 }
 
@@ -1351,13 +1398,13 @@ mod workspace_order_tests {
         // No pointer yet: the fresh order draws.
         assert_eq!(view.drawn(&keys, &[0, 1]), &[0, 1]);
         // Entering freezes the order as drawn; nothing moves yet.
-        assert!(!view.pointer(true, false, &keys, &[0, 1]));
+        assert!(!view.pointer(true, false, true, &keys, &[0, 1]));
         // A later change doesn't move the rows under the pointer.
         assert_eq!(view.drawn(&keys, &[1, 0]), &[0, 1]);
         // Leaving applies the fresh order again.
-        assert!(view.pointer(false, false, &keys, &[1, 0]));
+        assert!(view.pointer(false, false, true, &keys, &[1, 0]));
         assert_eq!(view.drawn(&keys, &[1, 0]), &[1, 0]);
-        assert!(!view.pointer(false, false, &keys, &[1, 0]));
+        assert!(!view.pointer(false, false, true, &keys, &[1, 0]));
     }
 
     /// A frozen order keys rows by identity, not position: while the
@@ -1370,14 +1417,14 @@ mod workspace_order_tests {
     fn a_frozen_order_follows_keys_not_positions() {
         let mut view = FrozenOrder::default();
         // Drawn c, b, a.
-        assert!(!view.pointer(true, false, &["a", "b", "c"], &[2, 1, 0]));
+        assert!(!view.pointer(true, false, true, &["a", "b", "c"], &[2, 1, 0]));
         // B is gone, D came: the same length. C and A keep their frozen
         // places and D appends.
         assert_eq!(view.drawn(&["a", "d", "c"], &[0, 1, 2]), &[2, 0, 1]);
         // A is gone too: C stays where it was frozen, D after it.
         assert_eq!(view.drawn(&["c", "d"], &[1, 0]), &[0, 1]);
         // Leaving applies the fresh order.
-        assert!(view.pointer(false, false, &["c", "d"], &[1, 0]));
+        assert!(view.pointer(false, false, true, &["c", "d"], &[1, 0]));
         assert_eq!(view.drawn(&["c", "d"], &[1, 0]), &[1, 0]);
     }
 
@@ -1390,25 +1437,25 @@ mod workspace_order_tests {
     fn a_drag_never_unfreezes_the_list_until_it_ends() {
         let keys = ["a", "b"];
         let mut view = FrozenOrder::default();
-        assert!(!view.pointer(true, false, &keys, &[0, 1]));
+        assert!(!view.pointer(true, false, true, &keys, &[0, 1]));
         // The drag starts: gpui reports hover(false); the freeze holds.
-        assert!(!view.pointer(false, true, &keys, &[1, 0]));
+        assert!(!view.pointer(false, true, true, &keys, &[1, 0]));
         assert!(view.drag_active());
         assert_eq!(view.drawn(&keys, &[1, 0]), &[0, 1]);
         // A change while the drag is active — the drop turning the shown
         // order into the manual one — applies at once and stays frozen.
-        assert!(view.changed(&keys, &[1, 0]));
+        assert!(view.changed(true, &keys, &[1, 0]));
         assert_eq!(view.drawn(&keys, &[1, 0]), &[1, 0]);
         // Ending over the list keeps the freeze, until the pointer leaves.
         assert!(!view.drag_ended(true, &keys, &[1, 0]));
         assert_eq!(view.drawn(&keys, &[1, 0]), &[1, 0]);
-        assert!(!view.pointer(false, false, &keys, &[1, 0]));
+        assert!(!view.pointer(false, false, true, &keys, &[1, 0]));
         assert_eq!(view.drawn(&keys, &[0, 1]), &[0, 1]);
 
         // Ending outside the list applies the fresh order at once.
         let mut view = FrozenOrder::default();
-        assert!(!view.pointer(true, false, &keys, &[0, 1]));
-        assert!(!view.pointer(false, true, &keys, &[1, 0]));
+        assert!(!view.pointer(true, false, true, &keys, &[0, 1]));
+        assert!(!view.pointer(false, true, true, &keys, &[1, 0]));
         assert!(view.drag_ended(false, &keys, &[1, 0]));
         assert_eq!(view.drawn(&keys, &[1, 0]), &[1, 0]);
         // Without a drag behind it, a drag's end is nothing: an ordinary
@@ -1423,13 +1470,60 @@ mod workspace_order_tests {
     fn a_setting_change_applies_at_once_under_the_pointer() {
         let keys = ["a", "b"];
         let mut view = FrozenOrder::default();
-        view.pointer(true, false, &keys, &[0, 1]);
-        assert!(view.changed(&keys, &[1, 0]));
+        view.pointer(true, false, true, &keys, &[0, 1]);
+        assert!(view.changed(true, &keys, &[1, 0]));
         assert_eq!(view.drawn(&keys, &[0, 1]), &[1, 0]);
         // Without the pointer a change draws the fresh order anyway.
         let mut loose = FrozenOrder::default();
-        assert!(!loose.changed(&keys, &[1, 0]));
+        assert!(!loose.changed(true, &keys, &[1, 0]));
         assert_eq!(loose.drawn(&keys, &[0, 1]), &[0, 1]);
+    }
+
+    /// A renamed row keeps its frozen place: the freeze keys rows by
+    /// identity, so a rename re-keys it in place instead of dropping the
+    /// old key and appending the new one at the end.
+    #[test]
+    fn a_renamed_row_keeps_its_frozen_place() {
+        let mut view = FrozenOrder::default();
+        // Drawn b, a, c.
+        assert!(!view.pointer(true, false, true, &["a", "b", "c"], &[1, 0, 2]));
+        // B renamed to z: its row stays drawn first.
+        view.rename(&"b", &"z");
+        assert_eq!(view.drawn(&["a", "z", "c"], &[0, 1, 2]), &[1, 0, 2]);
+        // Leaving applies the fresh order again.
+        assert!(view.pointer(false, false, true, &["a", "z", "c"], &[0, 1, 2]));
+        assert_eq!(view.drawn(&["a", "z", "c"], &[0, 1, 2]), &[0, 1, 2]);
+        // Not frozen: nothing to re-key, and the fresh order draws anyway.
+        let mut loose = FrozenOrder::default();
+        loose.rename(&"a", &"z");
+        assert_eq!(loose.drawn(&["z", "b"], &[0, 1]), &[0, 1]);
+    }
+
+    /// Manual has nothing to freeze — nothing moves a row there on its
+    /// own — so the freeze never engages, a freeze a sorted order
+    /// engaged is dropped when Manual comes back, and the pointer
+    /// resting on the list through the switch still freezes the sorted
+    /// order that follows.
+    #[test]
+    fn manual_never_freezes() {
+        let keys = ["a", "b"];
+        let mut view = FrozenOrder::default();
+        // Manual under the pointer: the fresh order always draws, through
+        // a rename too.
+        assert!(!view.pointer(true, false, false, &keys, &[0, 1]));
+        view.rename(&"a", &"z");
+        assert_eq!(view.drawn(&["z", "b"], &[0, 1]), &[0, 1]);
+        assert!(!view.pointer(false, false, false, &keys, &[0, 1]));
+        // A sorted order freezes under the pointer again.
+        assert!(!view.pointer(true, false, true, &keys, &[0, 1]));
+        assert_eq!(view.drawn(&keys, &[1, 0]), &[0, 1]);
+        // Back to Manual: the freeze is dropped and the fresh order draws.
+        assert!(view.changed(false, &keys, &[1, 0]));
+        assert_eq!(view.drawn(&keys, &[1, 0]), &[1, 0]);
+        // And sorting again while the pointer never left freezes once
+        // more: the fresh order it would give later doesn't move the rows.
+        assert!(!view.changed(true, &keys, &[1, 0]));
+        assert_eq!(view.drawn(&keys, &[0, 1]), &[1, 0]);
     }
 }
 

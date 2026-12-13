@@ -10,13 +10,17 @@
 //! the same setting (Last activity: the session that last changed state
 //! newest first, the idle ones after them in the server's order; Manual
 //! and Recently opened: the server's order). While the pointer is over
-//! the sidebar the drawn order is frozen, so no row moves under a click
-//! ([`FrozenOrder`]): frozen by each row's identity — a workspace's name,
-//! unique among them by the same rule that names them and stable across
-//! a drag's reorder; a session's id, stable across the re-served lists a
-//! `sessions` message brings — the freeze follows identities, not
-//! positions, and outlives the `hover(false)` gpui reports when a drag
-//! starts, until the drag ends.
+//! the sidebar the drawn order is frozen under a sorted one, so no row
+//! moves under a click ([`FrozenOrder`]): frozen by each row's identity —
+//! a workspace's name, unique among them by the same rule that names
+//! them, and stable across a drag's reorder, which indices are not; a
+//! session's id, stable across the re-served lists a `sessions` message
+//! brings — the freeze follows identities, not positions, re-keys in
+//! place when a workspace is renamed, and outlives the `hover(false)`
+//! gpui reports when a drag starts, until the drag ends. Manual never
+//! freezes: nothing can move a row there on its own — a workspace moves
+//! only by the user's own drag, and a machine's sessions only by their
+//! server's own list, which is the order Manual asks for there.
 
 use gentle_core::remote_machines;
 use gentle_core::workspaces::{
@@ -103,32 +107,40 @@ impl Workspace {
     }
 
     /// The pointer entered or left the tab sidebar: entering freezes the
-    /// drawn order — the workspaces' and every other machine's sessions' —
-    /// so a row never jumps out from under a click; leaving applies the
-    /// fresh order again. A leave gpui reports because a drag starts
-    /// doesn't end a freeze ([`FrozenOrder::drag_ended`]).
+    /// drawn order — the workspaces' and every other machine's sessions'
+    /// — under a sorted one, so a row never jumps out from under a click;
+    /// leaving applies the fresh order again. Manual never freezes —
+    /// nothing can move a row there on its own — so there the drawn
+    /// order is always the saved one, even through a rename. A leave
+    /// gpui reports because a drag starts doesn't end the freeze
+    /// ([`FrozenOrder::drag_ended`]).
     pub(super) fn workspace_order_hover(&mut self, over: bool, cx: &mut Context<Self>) {
         let keys = self.workspace_order_keys();
         let fresh = self.fresh_workspace_order(cx);
         let dragging = !over && cx.has_active_drag();
+        let sorted = choice(cx) != WorkspaceOrder::Manual;
         let mut moved = self
             .workspace_order_view
-            .pointer(over, dragging, &keys, &fresh);
+            .pointer(over, dragging, sorted, &keys, &fresh);
         let machines = self.fresh_machines(cx);
         if over {
-            self.machine_order_views = machines
-                .into_iter()
-                .map(|(fingerprint, ids, fresh)| {
-                    let mut view = FrozenOrder::default();
-                    view.pointer(true, false, &ids, &fresh);
-                    (fingerprint, view)
-                })
-                .collect();
+            self.machine_order_views = if sorted {
+                machines
+                    .into_iter()
+                    .map(|(fingerprint, ids, fresh)| {
+                        let mut view = FrozenOrder::default();
+                        view.pointer(true, false, true, &ids, &fresh);
+                        (fingerprint, view)
+                    })
+                    .collect()
+            } else {
+                HashMap::new()
+            };
         } else {
             moved |= machines.into_iter().any(|(fingerprint, ids, fresh)| {
                 self.machine_order_views
                     .get_mut(&fingerprint)
-                    .is_some_and(|view| view.pointer(false, dragging, &ids, &fresh))
+                    .is_some_and(|view| view.pointer(false, dragging, sorted, &ids, &fresh))
             });
             if !dragging {
                 self.machine_order_views = HashMap::new();
@@ -169,15 +181,22 @@ impl Workspace {
 
     /// The order setting changed — chosen in Configuration, or a drag that
     /// switched back to Manual: the new order applies at once, even under
-    /// the pointer.
+    /// the pointer. Manual drops any freeze a sorted order had engaged:
+    /// its drawn order is the saved one and only the user's own actions
+    /// move rows; a machine's sessions follow their server's list, which
+    /// is the order Manual asks for there.
     pub(super) fn workspace_order_changed(&mut self, cx: &mut Context<Self>) {
         let keys = self.workspace_order_keys();
         let fresh = self.fresh_workspace_order(cx);
-        let mut moved = self.workspace_order_view.changed(&keys, &fresh);
+        let sorted = choice(cx) != WorkspaceOrder::Manual;
+        let mut moved = self.workspace_order_view.changed(sorted, &keys, &fresh);
         for (fingerprint, ids, fresh) in self.fresh_machines(cx) {
             if let Some(view) = self.machine_order_views.get_mut(&fingerprint) {
-                moved |= view.changed(&ids, &fresh);
+                moved |= view.changed(sorted, &ids, &fresh);
             }
+        }
+        if !sorted {
+            self.machine_order_views = HashMap::new();
         }
         if moved {
             cx.notify();
@@ -186,9 +205,33 @@ impl Workspace {
 
     /// The order `machine`'s sessions are drawn in: what the setting and
     /// their `since` stamps give ([`remote_session_display_order`]),
-    /// frozen while the pointer is over the sidebar.
-    pub(super) fn machine_session_order(&self, machine: &remote::Machine, cx: &App) -> Vec<usize> {
-        let fresh = remote_session_display_order(&machine_since(machine), choice(cx));
+    /// frozen while the pointer is over the sidebar — a machine that
+    /// connected while the pointer was already over gets its frozen view
+    /// here, on its first draw, the hover that freezes having passed
+    /// before it connected. Manual keeps the server's order without
+    /// freezing and without walking the sessions' stamps: its rows move
+    /// only when their server moves them.
+    pub(super) fn machine_session_order(
+        &mut self,
+        machine: &remote::Machine,
+        cx: &App,
+    ) -> Vec<usize> {
+        let order = choice(cx);
+        let fresh = machine_fresh_order(machine, order);
+        // Only a sorted order freezes, and only while the sidebar's
+        // freeze is engaged — the state the workspaces' view is in, its
+        // pointer tracking the same hover.
+        if order != WorkspaceOrder::Manual
+            && self.workspace_order_view.engaged()
+            && !self
+                .machine_order_views
+                .contains_key(&machine.saved.fingerprint)
+        {
+            let mut view = FrozenOrder::default();
+            view.pointer(true, false, true, &machine_session_ids(machine), &fresh);
+            self.machine_order_views
+                .insert(machine.saved.fingerprint.clone(), view);
+        }
         match self.machine_order_views.get(&machine.saved.fingerprint) {
             Some(view) => view.drawn(&machine_session_ids(machine), &fresh),
             None => fresh,
@@ -210,7 +253,7 @@ impl Workspace {
                         (
                             machine.saved.fingerprint.clone(),
                             machine_session_ids(machine),
-                            remote_session_display_order(&machine_since(machine), order),
+                            machine_fresh_order(machine, order),
                         )
                     })
                     .collect()
@@ -230,22 +273,24 @@ fn machine_session_ids(machine: &remote::Machine) -> Vec<String> {
         .collect()
 }
 
+/// The order a machine's sessions are freshly drawn in, as the setting
+/// gives it over their `since` stamps. Manual keeps the server's order
+/// without walking them: they cannot change it, and a machine's list
+/// can be long — drawn every frame the sidebar is.
+fn machine_fresh_order(machine: &remote::Machine, order: WorkspaceOrder) -> Vec<usize> {
+    if order == WorkspaceOrder::Manual {
+        return (0..machine.sessions.len()).collect();
+    }
+    remote_session_display_order(&machine_since(machine), order)
+}
+
 /// A machine's sessions' `since` stamps, as the order reads them
 /// ([`remote_session_since`]: 0 — with the idle ones — while idle, or when
 /// its host says no `since`).
 fn machine_since(machine: &remote::Machine) -> Vec<u64> {
-    use pi_rpc::remote::relay::Activity as Wire;
     machine
         .sessions
         .iter()
-        .map(|info| {
-            let activity = info.activity.map(|state| match state {
-                Wire::Working => remote_machines::Activity::Working,
-                Wire::Idle => remote_machines::Activity::Idle,
-                Wire::Waiting => remote_machines::Activity::Waiting,
-                Wire::Error => remote_machines::Activity::Error,
-            });
-            remote_session_since(activity, info.since)
-        })
+        .map(|info| remote_session_since(remote::Machine::core_activity(info), info.since))
         .collect()
 }

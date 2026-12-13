@@ -384,6 +384,9 @@ impl Workspace {
             .map(|(_, s)| s.name.as_str());
         let name = workspaces::unique_name(others, &name);
         if let Some(space) = self.spaces.get_mut(index) {
+            // The freeze keys rows by name: re-key it, so the renamed row
+            // keeps its frozen place instead of dropping to the end.
+            self.workspace_order_view.rename(&space.name, &name);
             space.name = name;
         }
         self.schedule_save(cx);
@@ -509,14 +512,13 @@ impl Workspace {
         let sorted = workspace_order::choice(cx) != WorkspaceOrder::Manual;
         let order = if sorted {
             let drawn = self.drawn_workspace_order(cx);
-            let at = |index: usize| drawn.iter().position(|&drawn| drawn == index);
-            match (at(from), at(to)) {
-                (Some(from), Some(to)) => {
-                    gentle_core::workspaces::drag_while_sorted(&drawn, from, to)
-                }
-                // A workspace not drawn (it always is): the plain move.
-                _ => gentle_core::workspaces::reorder_workspaces(self.spaces.len(), from, to),
+            // `drawn` holds every workspace, so each one's place in it is
+            // known: the drag moves in the order shown.
+            let mut place = vec![0; self.spaces.len()];
+            for (at, &index) in drawn.iter().enumerate() {
+                place[index] = at;
             }
+            gentle_core::workspaces::drag_while_sorted(&drawn, place[from], place[to])
         } else {
             gentle_core::workspaces::reorder_workspaces(self.spaces.len(), from, to)
         };
@@ -1050,6 +1052,61 @@ mod tests {
             let names: Vec<&str> = ws.spaces.iter().map(|s| s.name.as_str()).collect();
             assert_eq!(names, ["B", "A"]);
         });
+    }
+
+    /// Renaming a workspace keeps its row where it was drawn, frozen or
+    /// not: the freeze keys rows by name, so a rename re-keys it in place
+    /// under a sorted order instead of dropping the row to the end, and
+    /// Manual never freezes at all — nothing moves a row there on its
+    /// own.
+    #[gpui::test]
+    fn a_renamed_workspace_keeps_its_row(cx: &mut TestAppContext) {
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        use crate::features::workspace::workspace_order;
+        let space = |name: &str, last_active: u64| {
+            let mut space = Space::new(name.into(), std::env::temp_dir());
+            space.last_active = last_active;
+            space
+        };
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        with_workspace(
+            cx,
+            vec![space("B", 30), space("A", 20), space("C", 10)],
+            0,
+            |ws, _window, cx| {
+                assert_eq!(ws.drawn_workspace_order(cx), vec![0, 1, 2], "B, A, C");
+                // The pointer over the sidebar freezes the drawn order.
+                ws.workspace_order_hover(true, cx);
+                // A background reply makes C the most active one: the
+                // freeze holds the rows still.
+                ws.spaces[2].last_active = 40;
+                assert_eq!(
+                    ws.drawn_workspace_order(cx),
+                    vec![0, 1, 2],
+                    "the frozen order holds"
+                );
+                // Renaming B, drawn first, keeps its row first instead of
+                // dropping it to the end of the frozen order.
+                ws.rename_workspace(0, "Z".into(), cx);
+                assert_eq!(ws.drawn_workspace_order(cx), vec![0, 1, 2]);
+                assert_eq!(ws.spaces[0].name, "Z");
+
+                // Manual never freezes: the rename keeps its row there too,
+                // whatever a stamp does.
+                cx.set_global(workspace_order::Choice(WorkspaceOrder::Manual));
+                ws.workspace_order_changed(cx);
+                ws.workspace_order_hover(true, cx);
+                ws.spaces[2].last_active = 50;
+                ws.rename_workspace(1, "Y".into(), cx);
+                assert_eq!(
+                    ws.drawn_workspace_order(cx),
+                    vec![0, 1, 2],
+                    "Manual draws the saved order"
+                );
+                assert_eq!(ws.spaces[1].name, "Y");
+            },
+        );
     }
 
     /// Dragging a workspace while the list is sorted first makes the shown
