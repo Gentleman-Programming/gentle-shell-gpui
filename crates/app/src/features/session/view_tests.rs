@@ -4807,6 +4807,196 @@ fn the_stop_key_puts_the_queued_messages_back_in_the_composer(cx: &mut TestAppCo
     );
 }
 
+/// A stop whose `clear_queue` is never answered still sends the abort, and
+/// the activity line gives up waiting for the agent instead of reading
+/// "stopping…" forever.
+#[cfg(unix)]
+#[gpui::test]
+fn the_abort_goes_out_even_when_the_queue_never_answers(cx: &mut TestAppContext) {
+    let (view, cx) = running_tab_with_escape(cx);
+    let backend = Backend::start(&view, cx);
+    std::fs::write(backend.dir.join("no-answer"), "clear_queue").unwrap();
+    press_escape(cx);
+    press_escape(cx);
+    backend.settle(&view, cx, |read| read.iter().any(|kind| kind == "abort"));
+    let commands = read_commands(&backend);
+    assert!(
+        commands.iter().any(|command| command["type"] == "abort"),
+        "the abort went out without waiting for the queue's answer"
+    );
+    let turn = view.read_with(cx, |view, _| view.turn_since());
+    assert_eq!(
+        view.read_with(cx, |view, _| view.live.stopping),
+        turn,
+        "the line waits for the agent"
+    );
+    cx.executor()
+        .advance_clock(super::rpc::STOP_TIMEOUT + std::time::Duration::from_millis(10));
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |view, _| view.live.stopping),
+        None,
+        "and gives up instead of reading \"stopping…\" forever"
+    );
+    backend.stop(&view, cx);
+}
+
+/// The stopping line gives up on a turn that never settles: it waits for
+/// the agent, and after its timeout it goes and says the stop did not take
+/// effect.
+#[cfg(unix)]
+#[gpui::test]
+fn the_stopping_line_gives_up_when_the_turn_never_settles(cx: &mut TestAppContext) {
+    let (view, cx) = running_tab_with_escape(cx);
+    let backend = Backend::start(&view, cx);
+    press_escape(cx);
+    press_escape(cx);
+    backend.settle(&view, cx, |read| read.iter().any(|kind| kind == "abort"));
+    let turn = view.read_with(cx, |view, _| view.turn_since());
+    assert_eq!(
+        view.read_with(cx, |view, _| view.live.stopping),
+        turn,
+        "the line waits for the agent"
+    );
+    cx.executor()
+        .advance_clock(super::rpc::STOP_TIMEOUT + std::time::Duration::from_millis(10));
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |view, _| view.live.stopping),
+        None,
+        "and gives up when the turn never ends"
+    );
+    backend.stop(&view, cx);
+}
+
+/// The messages the agent had queued come back to the composer when the
+/// agent never answers the abort: they were taken out of its queue, and
+/// they are not lost.
+#[cfg(unix)]
+#[gpui::test]
+fn the_queued_messages_come_back_when_the_abort_is_never_answered(cx: &mut TestAppContext) {
+    let (view, cx) = running_tab_with_escape(cx);
+    let backend = Backend::start(&view, cx);
+    std::fs::write(
+        backend.dir.join("queue.json"),
+        json!({"steering": ["change course"]}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(backend.dir.join("no-answer"), "abort").unwrap();
+    press_escape(cx);
+    press_escape(cx);
+    backend.settle(&view, cx, |read| {
+        read.iter().any(|kind| kind == "clear_queue")
+    });
+    cx.executor()
+        .advance_clock(super::rpc::STOP_TIMEOUT + std::time::Duration::from_millis(10));
+    cx.run_until_parked();
+    assert_eq!(
+        composer_text(&view, cx),
+        "change course\n\ndraft",
+        "the queued messages wait in the composer, unsent"
+    );
+    backend.stop(&view, cx);
+}
+
+/// Wait until the composer of `view` is not `text` any more: an answer
+/// that comes late arrives on the process's own time, not on the test's.
+#[cfg(unix)]
+fn wait_for_composer(view: &Entity<SessionView>, cx: &mut VisualTestContext, text: &str) -> String {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let current = composer_text(view, cx);
+        if current != text {
+            return current;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the composer never changed: {current}"
+        );
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// The `clear_queue` answer arrives after the stop gave up on it: the
+/// messages the agent had queued come back to the composer, unsent. The
+/// agent emptied its queue when it read the command, so the late answer is
+/// the only copy of them.
+#[cfg(unix)]
+#[gpui::test]
+fn the_queued_messages_come_back_when_the_queue_answers_late(cx: &mut TestAppContext) {
+    let (view, cx) = running_tab_with_escape(cx);
+    let backend = Backend::start(&view, cx);
+    std::fs::write(
+        backend.dir.join("queue.json"),
+        json!({"steering": ["change course"]}).to_string(),
+    )
+    .unwrap();
+    // The queue's answer takes a second to come.
+    std::fs::write(backend.dir.join("delay"), "clear_queue 1\n").unwrap();
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| view.on_stop(&super::Stop, window, cx));
+    });
+    backend.settle(&view, cx, |read| read.iter().any(|kind| kind == "abort"));
+    // The stop gives up on a turn that never ends.
+    cx.executor()
+        .advance_clock(super::rpc::STOP_TIMEOUT + std::time::Duration::from_millis(10));
+    cx.run_until_parked();
+    assert_eq!(
+        composer_text(&view, cx),
+        "draft",
+        "the answer has not come yet"
+    );
+    assert_eq!(
+        wait_for_composer(&view, cx, "draft"),
+        "change course\n\ndraft",
+        "the late answer puts the queued messages in the composer, unsent"
+    );
+    let commands = read_commands(&backend);
+    assert!(
+        !commands.iter().any(|command| command["type"] == "prompt"),
+        "nothing was sent to the agent"
+    );
+    backend.stop(&view, cx);
+}
+
+/// A second stop replaced the first one, and the first one's `clear_queue`
+/// answer comes late: the messages the agent had queued come back to the
+/// composer, unsent, and only once.
+#[cfg(unix)]
+#[gpui::test]
+fn the_queued_messages_come_back_when_a_later_stop_replaced_it(cx: &mut TestAppContext) {
+    let (view, cx) = running_tab_with_escape(cx);
+    let backend = Backend::start(&view, cx);
+    std::fs::write(
+        backend.dir.join("queue.json"),
+        json!({"steering": ["change course"]}).to_string(),
+    )
+    .unwrap();
+    // The queue's answer takes two seconds to come, and the abort is never
+    // answered: the stop stays in flight until the answer comes.
+    std::fs::write(backend.dir.join("delay"), "clear_queue 2\n").unwrap();
+    std::fs::write(backend.dir.join("no-answer"), "abort").unwrap();
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| view.on_stop(&super::Stop, window, cx));
+    });
+    backend.settle(&view, cx, |read| read.iter().any(|kind| kind == "abort"));
+    // A second stop replaces the first one.
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| view.on_stop(&super::Stop, window, cx));
+    });
+    assert_eq!(
+        wait_for_composer(&view, cx, "draft"),
+        "change course\n\ndraft",
+        "the late answer of the first stop puts the queued messages in the composer, unsent"
+    );
+    let commands = read_commands(&backend);
+    assert!(
+        !commands.iter().any(|command| command["type"] == "prompt"),
+        "nothing was sent to the agent"
+    );
+    backend.stop(&view, cx);
+}
 /// Counts the tab's requests to close its pane; they count while the
 /// subscription lives.
 fn close_requests(
@@ -5992,15 +6182,24 @@ fn a_long_paste_keeps_its_chip(cx: &mut TestAppContext) {
 /// A stand-in for `gentle-shell --mode rpc`: it appends every command it
 /// reads to the file named by its first argument and answers each with
 /// success; `get_messages` returns a conversation of one user message,
-/// `clear_queue` the contents of `queue.json` beside that file (if any), and
-/// `abort` fails while an `abort-fails` file is there.
+/// `clear_queue` the contents of `queue.json` beside that file (if any, and
+/// it empties the queue as Pi does), and `abort` fails while an `abort-fails`
+/// file is there. A command whose type the `no-answer` file names is read
+/// and never answered. A command whose type the `delay` file names (`<type>
+/// <seconds>`, one per line) is answered only after that many seconds, the
+/// rest of the commands meanwhile: a late answer, as a busy agent gives.
 #[cfg(unix)]
 const FAKE_BACKEND: &str = r#"while IFS= read -r line; do
   printf '%s\n' "$line" >> "$1"
   id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  kind=$(printf '%s' "$line" | sed -n 's/.*"type":"\([^"]*\)".*/\1/p')
+  if [ -n "$kind" ] && [ -e "${1%/*}/no-answer" ] && grep -q "$kind" "${1%/*}/no-answer"; then
+    continue
+  fi
   case "$line" in
     *'"type":"get_messages"'*) data='{"messages":[{"role":"user","content":"hello"}]}' ;;
-    *'"type":"clear_queue"'*) data=$(cat "${1%/*}/queue.json" 2>/dev/null) || data='{}' ;;
+    *'"type":"clear_queue"'*) data=$(cat "${1%/*}/queue.json" 2>/dev/null) || data='{}'
+      rm -f "${1%/*}/queue.json" ;;
     *'"type":"abort"'*) if [ -e "${1%/*}/abort-fails" ]; then
         printf '{"type":"response","id":"%s","success":false,"error":"abort failed"}\n' "$id"
         continue
@@ -6008,7 +6207,12 @@ const FAKE_BACKEND: &str = r#"while IFS= read -r line; do
       data='{}' ;;
     *) data='{}' ;;
   esac
-  printf '{"type":"response","id":"%s","success":true,"data":%s}\n' "$id" "$data"
+  delay=$(grep "^$kind " "${1%/*}/delay" 2>/dev/null | head -n 1 | cut -d' ' -f2)
+  if [ -n "$delay" ]; then
+    ( sleep "$delay"; printf '{"type":"response","id":"%s","success":true,"data":%s}\n' "$id" "$data" ) &
+  else
+    printf '{"type":"response","id":"%s","success":true,"data":%s}\n' "$id" "$data"
+  fi
 done"#;
 
 /// A tab whose backend is [`FAKE_BACKEND`]; its commands go to `log`.
@@ -6101,6 +6305,18 @@ impl Backend {
             .expect("the marker");
         read.truncate(marker);
         read
+    }
+
+    /// Wait until the backend has exited, leaving the tab's own state
+    /// alone: the tab still shows the backend as ready, as it does while
+    /// the answer of a command in flight is on its way.
+    #[cfg(unix)]
+    fn wait_exit(&self) {
+        while let Ok(incoming) = self.incoming.recv_blocking() {
+            if matches!(incoming, pi_rpc::Incoming::Exited(_)) {
+                break;
+            }
+        }
     }
 
     /// Stop the process, wait until it has exited and remove its folder.

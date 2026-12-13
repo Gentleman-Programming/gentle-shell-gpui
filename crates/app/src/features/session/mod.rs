@@ -14,6 +14,7 @@ use pi_rpc::{UiAnswer, UiMethod};
 use crate::shared::{language, ui};
 use gentle_core::double_interrupt::{self, Outcome};
 use gentle_core::skill_source::{SkillScope, SkillSource};
+use gentle_core::stop;
 use gentle_core::transcript::{NoticeLevel, Transcript};
 
 mod agents;
@@ -346,6 +347,15 @@ pub struct SessionView {
     _subscriptions: Vec<Subscription>,
     /// View-only state: live timers, the prompt in flight, picker highlights.
     live: view::Live,
+    /// A stop in flight: what the agent answered to it. `None` when no stop
+    /// is waiting for an answer.
+    stop: Option<stop::Stop>,
+    /// Counts the stops asked for, so a late answer to an earlier one is
+    /// ignored.
+    stop_serial: u64,
+    /// The stops whose queued messages already went back to the composer:
+    /// a late answer never puts them back twice.
+    restored_stops: Vec<u64>,
     model_search: Entity<InputState>,
     history_search: Entity<InputState>,
     /// The `notify` output of the extension command last sent.
@@ -617,6 +627,9 @@ impl SessionView {
             _after_setup: Task::ready(()),
             _subscriptions: subscriptions,
             live: view::Live::default(),
+            stop: None,
+            stop_serial: 0,
+            restored_stops: Vec::new(),
             model_search,
             history_search,
             capture: None,

@@ -1128,6 +1128,7 @@
   "session.activity.queued.other": "queued",
   "session.activity.review_changes.prefix": "Review changes ·",
   "session.activity.stopping": "stopping…",
+  "session.activity.stop_timeout": "The turn did not end: the agent is still working.",
   "session.activity.the_agent": "the agent",
   "session.activity.total": "total",
   "session.activity.waiting.prefix": "waiting for",
