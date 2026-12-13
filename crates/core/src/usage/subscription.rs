@@ -5,7 +5,7 @@
 use serde_json::{Map, Value};
 
 use super::finite;
-use super::time::{DAY, HOUR, MINUTE, WEEK, clock, local_day, parse_iso_ms};
+use super::time::{DAY, HOUR, MINUTE, WEEK, clock, day_label, local_day, parse_iso_ms};
 
 pub const CODEX_PROVIDER: &str = "openai-codex";
 pub const OPENAI_PROVIDER: &str = "openai";
@@ -349,20 +349,26 @@ pub fn window_display_label(window: &UsageWindow) -> String {
 
 /// When this window resets, in the reader's local clock (`offset_secs` from
 /// UTC): a reset later the same local day reads "resets at 5:30 p.m.", a
-/// later day reads "resets Sun 6:00 a.m.", and a past or unknown reset says
-/// nothing.
+/// later day reads "resets Fri Nov 7, 6:00 a.m.", and a past or unknown reset
+/// says nothing.
 pub fn reset_clock_label(reset_at: Option<i64>, now: i64, offset_secs: i64) -> String {
     let Some(reset_at) = reset_at.filter(|at| *at > now) else {
         return String::new();
     };
     let clock = |ms: i64| clock(ms, offset_secs);
-    if local_day(reset_at, offset_secs) == local_day(now, offset_secs) {
+    let reset_day = local_day(reset_at, offset_secs);
+    if reset_day == local_day(now, offset_secs) {
         format!("resets at {}", clock(reset_at))
     } else {
         const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
         // 1970-01-01 (day 0) was a Thursday, four days into the table.
-        let weekday = (local_day(reset_at, offset_secs) + 4).rem_euclid(7) as usize;
-        format!("resets {} {}", WEEKDAYS[weekday], clock(reset_at))
+        let weekday = (reset_day + 4).rem_euclid(7) as usize;
+        format!(
+            "resets {} {}, {}",
+            WEEKDAYS[weekday],
+            day_label(reset_day),
+            clock(reset_at)
+        )
     }
 }
 
@@ -705,14 +711,14 @@ mod tests {
             reset_clock_label(Some(now + 7 * HOUR * 1000), now, 0),
             "resets at 5:30 p.m."
         );
-        // A later day: short weekday first.
+        // A later day: weekday, month and day, then the clock.
         assert_eq!(
             reset_clock_label(
                 Some(now + DAY * 1000 - (4 * HOUR + 30 * MINUTE) * 1000),
                 now,
                 0
             ),
-            "resets Fri 6:00 a.m."
+            "resets Fri Nov 7, 6:00 a.m."
         );
         // Midnight reads as 12 a.m., noon as 12 p.m.
         assert_eq!(
@@ -721,7 +727,7 @@ mod tests {
                 now,
                 0
             ),
-            "resets Sat 12:00 a.m."
+            "resets Sat Nov 8, 12:00 a.m."
         );
         assert_eq!(
             reset_clock_label(Some(now + 2 * HOUR * 1000), now, 0),
@@ -742,7 +748,7 @@ mod tests {
         let utc_now = day * DAY * 1000 + 3 * HOUR * 1000; // local 22:00 the day before
         assert_eq!(
             reset_clock_label(Some(day * DAY * 1000 + 9 * HOUR * 1000), utc_now, offset),
-            "resets Thu 4:00 a.m."
+            "resets Thu Nov 6, 4:00 a.m."
         );
     }
 
