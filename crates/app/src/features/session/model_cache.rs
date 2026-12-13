@@ -45,21 +45,21 @@ pub(super) fn invalidate_context(cx: &mut App, key: &CatalogContextKey) {
 }
 
 /// Invalidate a remote machine's cached catalog and bump the epoch.
-pub(crate) fn invalidate_machine(cx: &mut App, machine: &str) {
+pub(super) fn invalidate_machine(cx: &mut App, machine: &str) {
     cx.default_global::<GlobalModelCatalogCache>()
         .0
         .invalidate_machine(machine);
 }
 
 /// Invalidate all local and WSL cached catalogs and bump the epoch.
-pub(crate) fn invalidate_local(cx: &mut App) {
+pub(super) fn invalidate_local(cx: &mut App) {
     cx.default_global::<GlobalModelCatalogCache>()
         .0
         .invalidate_local();
 }
 
 /// Invalidate every cached catalog and bump the epoch.
-pub(crate) fn invalidate_all(cx: &mut App) {
+pub(super) fn invalidate_all(cx: &mut App) {
     cx.default_global::<GlobalModelCatalogCache>()
         .0
         .invalidate_all();
@@ -67,7 +67,8 @@ pub(crate) fn invalidate_all(cx: &mut App) {
 
 /// Resolve the cache context key for a session's remote machine or local/WSL
 /// backend and homes. Returns `None` for uncertain contexts (such as
-/// `Backend::Command`) so they conservatively miss.
+/// `Backend::Command` or when resolved homes do not belong to `backend`) so
+/// they conservatively miss.
 pub(super) fn context_key_for_session(
     remote_machine: Option<&str>,
     backend: Backend,
@@ -75,7 +76,7 @@ pub(super) fn context_key_for_session(
     match remote_machine {
         Some(machine) => CatalogContextKey::remote(machine),
         None => {
-            let homes = pi_rpc::resolve_homes();
+            let homes = crate::features::backend::homes_for(&backend)?;
             CatalogContextKey::local(
                 backend,
                 homes.agent.to_string_lossy().into_owned(),

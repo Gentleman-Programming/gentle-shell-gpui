@@ -418,8 +418,7 @@ impl SessionView {
                     // resync. The record was already accepted by the permission
                     // slice, so it is never accepted again here.
                     Some(desktop::permission::Report::OutOfOrderSequence) => {
-                        let sends = self.desktop.resync();
-                        self.send_desktop(sends, cx);
+                        self.resync_desktop(cx);
                     }
                     Some(desktop::permission::Report::UnsupportedMethod) => {
                         if !self.is_remote()
@@ -453,8 +452,7 @@ impl SessionView {
                     // Events were lost: the channel owns the get_snapshot
                     // resync, and the lists re-seed once it lands.
                     Some(desktop::supervision::Report::OutOfOrderSequence) => {
-                        let sends = self.desktop.resync();
-                        self.send_desktop(sends, cx);
+                        self.resync_desktop(cx);
                     }
                     Some(desktop::supervision::Report::UnsupportedMethod) => {
                         // The server refused a cancel it advertised: keep the
@@ -480,8 +478,7 @@ impl SessionView {
                     // resync. The record was already accepted, so it is never
                     // accepted again.
                     Some(desktop::subscription::Report::OutOfOrderSequence) => {
-                        let sends = self.desktop.resync();
-                        self.send_desktop(sends, cx);
+                        self.resync_desktop(cx);
                     }
                     _ => self.apply_subscription(applied, cx),
                 }
@@ -496,8 +493,7 @@ impl SessionView {
                     // Events were lost: the channel owns the get_snapshot
                     // resync, and the canvas re-seeds once it lands.
                     Some(desktop::design::Report::OutOfOrderSequence) => {
-                        let sends = self.desktop.resync();
-                        self.send_desktop(sends, cx);
+                        self.resync_desktop(cx);
                     }
                     _ => self.apply_design(applied, cx),
                 }
@@ -524,8 +520,7 @@ impl SessionView {
                     // behind it. The record was already accepted, so it is
                     // never accepted again.
                     Some(desktop::config::Report::OutOfOrderSequence) => {
-                        let sends = self.desktop.resync();
-                        self.send_desktop(sends, cx);
+                        self.resync_desktop(cx);
                         cx.notify();
                     }
                     _ => self.apply_config(applied, cx),
@@ -551,8 +546,7 @@ impl SessionView {
                     // Events were lost: the channel owns the get_snapshot
                     // resync, and the switch is read again behind it.
                     Some(desktop::review::Report::OutOfOrderSequence) => {
-                        let sends = self.desktop.resync();
-                        self.send_desktop(sends, cx);
+                        self.resync_desktop(cx);
                     }
                     _ => self.apply_review(applied, cx),
                 }
@@ -570,8 +564,7 @@ impl SessionView {
                     // record was already accepted, so it is never accepted
                     // again.
                     Some(desktop::voice::Report::OutOfOrderSequence) => {
-                        let sends = self.desktop.resync();
-                        self.send_desktop(sends, cx);
+                        self.resync_desktop(cx);
                     }
                     _ => self.apply_voice(applied, cx),
                 }
@@ -603,6 +596,15 @@ impl SessionView {
             }
         }
         self.sync_review(cx);
+    }
+
+    /// Recover from a desktop RPC sequence gap by invalidating the model
+    /// catalog cache (in case a config/profile event was dropped) and
+    /// requesting a fresh snapshot.
+    fn resync_desktop(&mut self, cx: &mut Context<Self>) {
+        self.invalidate_model_cache(cx);
+        let sends = self.desktop.resync();
+        self.send_desktop(sends, cx);
     }
 
     /// Seed the design canvas once the probe and any in-flight request

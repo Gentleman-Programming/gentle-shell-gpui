@@ -44,7 +44,7 @@ pub fn init(cx: &mut App) {
             })
             .await;
         cx.update(|cx| {
-            crate::features::session::model_cache::invalidate_local(cx);
+            crate::features::session::invalidate_local_model_cache(cx);
         });
     })
     .detach();
@@ -549,6 +549,23 @@ pub fn ensure_homes() {
     }
 }
 
+/// The resolved Gentle Shell homes when `pi_rpc::resolve_homes()` currently
+/// points at `choice`'s own homes: this computer's own for [`Backend::Local`],
+/// or a WSL distro's after [`use_home`] pointed the app at it; `None`
+/// otherwise (a command backend or another backend than the one currently
+/// pointed at). Non-blocking.
+pub fn homes_for(choice: &Backend) -> Option<pi_rpc::Homes> {
+    if !matches!(choice, Backend::Local | Backend::Wsl { .. }) {
+        return None;
+    }
+    let homes_of = HOMES_OF.lock().ok()?.clone();
+    let reads = match &homes_of {
+        Some(backend) => backend == choice,
+        None => *choice == Backend::Local,
+    };
+    reads.then(pi_rpc::resolve_homes)
+}
+
 /// The text of the agent home's `settings.json` where `choice` runs agents,
 /// when this computer reads that home: its own for this computer, a WSL
 /// distro's through `\\wsl.localhost` once the app points at it; `None`
@@ -563,15 +580,8 @@ pub fn agent_settings(choice: &Backend) -> Option<String> {
     if *choice == saved() {
         ensure_homes();
     }
-    let homes_of = HOMES_OF.lock().ok()?.clone();
-    let reads = match &homes_of {
-        Some(backend) => backend == choice,
-        None => *choice == Backend::Local,
-    };
-    if !reads {
-        return None;
-    }
-    std::fs::read_to_string(pi_rpc::resolve_homes().agent.join("settings.json")).ok()
+    let homes = homes_for(choice)?;
+    std::fs::read_to_string(homes.agent.join("settings.json")).ok()
 }
 
 /// Use `home`, the agent dir `gentle-shell --version` names in `choice`, as

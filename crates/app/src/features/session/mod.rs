@@ -25,7 +25,7 @@ mod events;
 mod fork;
 pub mod input_style;
 mod lifecycle;
-pub(crate) mod model_cache;
+mod model_cache;
 
 // A UI test can keep a real session view without launching an RPC process.
 #[cfg(test)]
@@ -53,6 +53,21 @@ pub(crate) use reads::READ_DECIDE_WAIT;
 pub(crate) use state::desktop::reads::{
     ReadFailure, ReadOutcome, ReadRequest, ReadSupport, ReadTicket,
 };
+
+/// Invalidate all local and WSL cached model catalogs and advance the epoch.
+pub(crate) fn invalidate_local_model_cache(cx: &mut App) {
+    model_cache::invalidate_local(cx);
+}
+
+/// Invalidate a remote machine's cached model catalog and advance the epoch.
+pub(crate) fn invalidate_machine_model_cache(cx: &mut App, machine: &str) {
+    model_cache::invalidate_machine(cx, machine);
+}
+
+/// Invalidate every cached model catalog and advance the epoch.
+pub(crate) fn invalidate_all_model_caches(cx: &mut App) {
+    model_cache::invalidate_all(cx);
+}
 
 actions!(session, [Abort, Stop, ToggleAgents, ToggleVoice]);
 

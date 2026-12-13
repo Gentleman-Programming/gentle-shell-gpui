@@ -229,3 +229,80 @@ fn context_isolation_and_invalidation_prevent_cross_context_reuse(cx: &mut TestA
         assert!(model_cache::get(cx, &local_key).is_none());
     });
 }
+
+#[gpui_kit::test]
+fn homes_for_rejects_mismatched_or_command_backends(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    // Ensure HOMES_OF points to this computer's own homes (None / Local).
+    crate::features::backend::use_home(&Backend::Local, None);
+
+    assert!(crate::features::backend::homes_for(&Backend::Local).is_some());
+    assert!(
+        crate::features::backend::homes_for(&Backend::Wsl {
+            distro: "Ubuntu".into(),
+        })
+        .is_none()
+    );
+    assert!(
+        crate::features::backend::homes_for(&Backend::Command {
+            prefix: vec!["orb".into(), "-m".into(), "dev".into()],
+        })
+        .is_none()
+    );
+
+    view.update(cx, |view, _cx| {
+        view.remote = None;
+        view.runs_on = Some(Backend::Wsl {
+            distro: "Ubuntu".into(),
+        });
+        assert!(view.catalog_context_key().is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn local_provider_invalidation_clears_this_machine_without_touching_other_remotes(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = tab(cx);
+    let local_models = vec![sample_model("anthropic", "local-m", "Local Model")];
+    let this_machine_models = vec![sample_model("anthropic", "this-m", "This Machine Model")];
+    let other_remote_models = vec![sample_model("openai", "other-m", "Other Remote Model")];
+
+    view.update(cx, |view, cx| {
+        view.runs_on = Some(Backend::Local);
+        view.remote = None;
+        let local_key = view.catalog_context_key().unwrap();
+        let e0 = model_cache::epoch(cx);
+        assert!(model_cache::put(cx, local_key.clone(), e0, local_models));
+
+        let this_machine_key = gentle_core::model_catalog_cache::CatalogContextKey::remote(
+            gentle_core::remote_machines::THIS_MACHINE,
+        )
+        .unwrap();
+        let other_remote_key =
+            gentle_core::model_catalog_cache::CatalogContextKey::remote("machine-other").unwrap();
+        let e1 = model_cache::epoch(cx);
+        assert!(model_cache::put(
+            cx,
+            this_machine_key.clone(),
+            e1,
+            this_machine_models
+        ));
+        assert!(model_cache::put(
+            cx,
+            other_remote_key.clone(),
+            e1,
+            other_remote_models
+        ));
+
+        crate::features::session::invalidate_local_model_cache(cx);
+        crate::features::session::invalidate_machine_model_cache(
+            cx,
+            gentle_core::remote_machines::THIS_MACHINE,
+        );
+
+        assert!(model_cache::get(cx, &local_key).is_none());
+        assert!(model_cache::get(cx, &this_machine_key).is_none());
+        assert!(model_cache::get(cx, &other_remote_key).is_some());
+    });
+}
