@@ -888,6 +888,7 @@
   "session.builtins.changelog": "Recorre las notas de la versión en Configuración",
   "session.builtins.compact": "Compacta el contexto de la conversación (opcional: qué conservar)",
   "session.builtins.copy": "Copia la última respuesta al portapapeles",
+  "session.builtins.exit": "Cierra la pestaña de este agente y termina su sesión",
   "session.builtins.export": "Exporta la conversación como un archivo HTML",
   "session.builtins.fork": "Bifurca una conversación desde un mensaje anterior",
   "session.builtins.gentle_customize": "Abre la configuración del Desktop",

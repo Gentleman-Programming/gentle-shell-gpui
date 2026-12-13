@@ -4900,6 +4900,44 @@ fn double_ctrl_c_on_the_idle_agent_closes_its_pane(cx: &mut TestAppContext) {
     assert_eq!(sent_prompts(&view, cx), 0);
 }
 
+/// `/exit` and `/quit` close the agent's pane, as the × does: the window is
+/// asked to close it and no turn is opened. Plain `exit` is a prompt.
+#[gpui::test]
+fn the_exit_commands_close_the_pane_and_open_no_turn(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let (closes, _subscription) = close_requests(&view, cx);
+
+    // The `/` menu lists both names with the sentence of the app.
+    view.read_with(cx, |view, _| {
+        let commands = view.commands();
+        for name in ["exit", "quit"] {
+            let command = commands
+                .iter()
+                .find(|command| command.name == name)
+                .unwrap_or_else(|| panic!("/{name} is not in the menu"));
+            assert_eq!(command.description, "session.builtins.exit");
+            assert!(!command.is_soon());
+        }
+    });
+
+    for (index, command) in ["/exit", "/quit"].into_iter().enumerate() {
+        view.update(cx, |view, cx| view.run_prompt(command.to_string(), cx));
+        cx.run_until_parked();
+        assert_eq!(*closes.borrow(), index + 1, "{command} closes the pane");
+        assert!(
+            view.read_with(cx, |view, _| view.live.pending.is_none()),
+            "{command} opens no turn"
+        );
+    }
+    assert_eq!(*closes.borrow(), 2, "both names close the pane");
+
+    // Plain `exit` is the agent's, not a command: it closes nothing. That it
+    // reaches the model is the parser's rule (`builtins::classify`).
+    view.update(cx, |view, cx| view.run_prompt("exit".to_string(), cx));
+    cx.run_until_parked();
+    assert_eq!(*closes.borrow(), 2, "plain exit closes nothing");
+}
+
 /// Ctrl+C while a turn runs stops it, as Esc does, and never arms the close:
 /// the next press, the agent idle again, only shows the hint.
 #[gpui::test]
