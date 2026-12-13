@@ -10,12 +10,11 @@
 //! ([`FrozenOrder`]): frozen by each workspace's name — unique among them
 //! by the same rule that names them, and stable across a drag's reorder,
 //! which indices are not — the freeze follows identities, not positions,
-//! and outlives the `hover(false)` gpui reports when a drag starts, until
-//! the drag ends.
+//! re-keys in place when a workspace is renamed, and outlives the
+//! `hover(false)` gpui reports when a drag starts, until the drag ends.
+//! Manual never freezes: nothing can move a row there on its own.
 
-use gentle_core::workspaces::{
-    TabOrder, WorkspaceOrder, WorkspaceStamps, workspace_display_order,
-};
+use gentle_core::workspaces::{TabOrder, WorkspaceOrder, WorkspaceStamps, workspace_display_order};
 
 use super::*;
 use crate::shared::themes;
@@ -95,16 +94,20 @@ impl Workspace {
     }
 
     /// The pointer entered or left the tab sidebar: entering freezes the
-    /// drawn order, so a row never jumps out from under a click; leaving
-    /// applies the fresh order again. A leave gpui reports because a drag
-    /// starts doesn't end the freeze ([`FrozenOrder::drag_ended`]).
+    /// drawn order under a sorted one, so a row never jumps out from
+    /// under a click; leaving applies the fresh order again. Manual never
+    /// freezes — nothing can move a row there on its own — so there the
+    /// drawn order is always the saved one, even through a rename. A
+    /// leave gpui reports because a drag starts doesn't end the freeze
+    /// ([`FrozenOrder::drag_ended`]).
     pub(super) fn workspace_order_hover(&mut self, over: bool, cx: &mut Context<Self>) {
         let keys = self.workspace_order_keys();
         let fresh = self.fresh_workspace_order(cx);
         let dragging = !over && cx.has_active_drag();
+        let sorted = choice(cx) != WorkspaceOrder::Manual;
         if self
             .workspace_order_view
-            .pointer(over, dragging, &keys, &fresh)
+            .pointer(over, dragging, sorted, &keys, &fresh)
         {
             cx.notify();
         }
@@ -126,11 +129,14 @@ impl Workspace {
 
     /// The order setting changed — chosen in Configuration, or a drag that
     /// switched back to Manual: the new order applies at once, even under
-    /// the pointer.
+    /// the pointer. Manual drops any freeze a sorted order had engaged:
+    /// its drawn order is the saved one and only the user's own actions
+    /// move rows.
     pub(super) fn workspace_order_changed(&mut self, cx: &mut Context<Self>) {
         let keys = self.workspace_order_keys();
         let fresh = self.fresh_workspace_order(cx);
-        if self.workspace_order_view.changed(&keys, &fresh) {
+        let sorted = choice(cx) != WorkspaceOrder::Manual;
+        if self.workspace_order_view.changed(sorted, &keys, &fresh) {
             cx.notify();
         }
     }

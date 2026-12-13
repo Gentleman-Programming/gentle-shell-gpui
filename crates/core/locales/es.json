@@ -291,7 +291,7 @@
   "settings.general.workspaces.choice_workspace_order_activity": "Última actividad",
   "settings.general.workspaces.choice_workspace_order_opened": "Apertura más reciente",
   "settings.general.workspaces.hint_workspace_order_manual": "Los espacios se listan en el orden en que los arrastras; queda como lo dejes.",
-  "settings.general.workspaces.hint_workspace_order_activity": "Primero va el espacio cuyo agente tomó un mensaje o terminó una respuesta más recientemente; abrir una pestaña también cuenta. Los demás siguen, de más recientes a más antiguos. Las filas no se mueven mientras el puntero está sobre la barra lateral.",
+  "settings.general.workspaces.hint_workspace_order_activity": "Primero va el espacio cuyo agente recibió un mensaje o terminó una respuesta más recientemente; abrir una pestaña también cuenta. Los demás siguen, de más recientes a más antiguos. Las filas no se mueven mientras el puntero está sobre la barra lateral.",
   "settings.general.workspaces.hint_workspace_order_opened": "Primero va el espacio creado más recientemente; volver a un espacio no lo mueve. Las filas no se mueven mientras el puntero está sobre la barra lateral.",
   "settings.general.workspaces.tab_order": "Orden de las pestañas dentro del espacio",
   "settings.general.workspaces.choice_order_activity": "Última actividad",

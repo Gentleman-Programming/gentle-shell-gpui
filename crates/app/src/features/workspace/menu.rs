@@ -355,14 +355,13 @@ impl Workspace {
         let compact = self.sidebar_compact;
         let last_active: Vec<u64> = self.spaces.iter().map(|s| s.last_active).collect();
         // The chip lists them in the order the sidebar draws them
-        // ([`workspace_order`]).
+        // ([`workspace_order`]); every workspace is drawn, so each one's
+        // place in that order is known.
         let drawn = self.drawn_workspace_order(cx);
-        let place = |index: usize| {
-            drawn
-                .iter()
-                .position(|&at| at == index)
-                .unwrap_or(usize::MAX)
-        };
+        let mut place = vec![0; self.spaces.len()];
+        for (at, &index) in drawn.iter().enumerate() {
+            place[index] = at;
+        }
         let mut names: Vec<_> = gentle_core::workspaces::chip_workspaces(
             &last_active,
             current,
@@ -371,7 +370,7 @@ impl Workspace {
         .into_iter()
         .map(|index| (index, self.spaces[index].name.clone()))
         .collect();
-        names.sort_by_key(|(index, _)| place(*index));
+        names.sort_by_key(|(index, _)| place[*index]);
         let selected = self.selected_machine.clone();
         let shown = self.focused_pane().and_then(|pane| {
             let at = self
