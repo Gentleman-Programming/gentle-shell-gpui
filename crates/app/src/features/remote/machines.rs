@@ -2816,6 +2816,18 @@ pub fn offers_file_writes(runner: &Runner, cx: &App) -> Option<bool> {
     offers(runner, |machine| machine.file_writes, cx)
 }
 
+/// The runner of the machine whose key is `fingerprint`, while it is in
+/// the list and its server creates, renames, copies and deletes its files;
+/// `None` otherwise (an older server among them).
+pub fn file_writes_runner(fingerprint: &str, cx: &App) -> Option<Runner> {
+    cx.try_global::<Remote>()?
+        .machines
+        .list
+        .iter()
+        .find(|machine| machine.saved.fingerprint == fingerprint && machine.file_writes)
+        .map(|machine| machine.runner.clone())
+}
+
 /// Whether the machine `runner` reaches is still in the list, as
 /// [`offers_files`] says it, and its server reads its Engram.
 pub fn offers_engram(runner: &Runner, cx: &App) -> Option<bool> {

@@ -18,6 +18,9 @@
 //! Opened to pick a folder ([`ExplorerView::picking`]), on this computer or
 //! another machine, its main action chooses the folder instead
 //! ([`ExplorerEvent::Pick`]) and nothing opens.
+//! On a machine whose server changes its files, New folder (⌘⇧N / Ctrl+Shift+N)
+//! names a folder in the one shown; once that machine made it, it is the
+//! folder opened (or chosen).
 
 use crate::shared::button::ActionButton;
 use std::collections::HashSet;
@@ -25,8 +28,9 @@ use std::path::{Path, PathBuf};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -34,7 +38,10 @@ use gentle_core::backend::Backend;
 use gentle_core::explorer::{
     Entry, distro_crumbs, local_crumbs, typed_parent, typed_path, typed_remote_path, visible,
 };
+use pi_rpc::remote::relay::FsChange;
 
+use crate::features::files::ops;
+use crate::features::remote::Runner;
 use crate::shared::ui;
 
 #[cfg(test)]
@@ -103,6 +110,10 @@ pub struct ExplorerView {
     /// The folder being read off the UI thread; a newer navigation replaces
     /// it, which drops the older read.
     listing: Task<()>,
+    /// The name of a new folder being typed, in the folder shown.
+    naming: Option<Entity<InputState>>,
+    /// That folder being made on the machine; ↵ waits for it.
+    making: Option<Task<()>>,
     _subscription: Subscription,
 }
 
@@ -218,6 +229,8 @@ impl ExplorerView {
             error: None,
             scroll: UniformListScrollHandle::new(),
             listing: Task::ready(()),
+            naming: None,
+            making: None,
             _subscription: subscription,
         }
     }
@@ -575,6 +588,88 @@ impl ExplorerView {
         }
     }
 
+    /// The remote machine's runner while its server makes folders: New
+    /// folder is offered only then.
+    fn folder_maker(&self, cx: &App) -> Option<Runner> {
+        let machine = self.remote.as_ref()?;
+        crate::features::remote::file_writes_runner(&machine.fingerprint, cx)
+    }
+
+    /// Type the name of a new folder in the one shown.
+    fn start_naming(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dir.as_os_str().is_empty() || self.folder_maker(cx).is_none() {
+            return;
+        }
+        let input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(crate::shared::language::text(
+                cx,
+                "explorer.new_folder_placeholder",
+            ))
+        });
+        input.update(cx, |state, cx| state.focus(window, cx));
+        self.naming = Some(input);
+        cx.notify();
+    }
+
+    fn stop_naming(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.naming = None;
+        self.making = None;
+        self.filter.update(cx, |state, cx| state.focus(window, cx));
+        cx.notify();
+    }
+
+    /// ↵ on the name: the machine makes that folder in the one shown, off
+    /// the UI thread; then it is listed, selected, and opened (or chosen).
+    /// A name that isn't one, or one the machine refuses, says why and
+    /// stays typed.
+    fn make_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(input) = &self.naming else {
+            return;
+        };
+        if self.making.is_some() {
+            return;
+        }
+        let Some(runner) = self.folder_maker(cx) else {
+            return;
+        };
+        let typed = input.read(cx).value().to_string();
+        let name = match ops::check_name(ops::Disk::There, &typed, &ops::Words::read(cx)) {
+            Ok(name) => name.to_string(),
+            Err(why) => {
+                window.push_notification(Notification::warning(why), cx);
+                return;
+            }
+        };
+        let dir = self.dir.clone();
+        let path = gentle_core::remote_path::join(&remote_path(&dir), &name);
+        let change = FsChange::Create {
+            path: path.clone(),
+            is_dir: true,
+        };
+        self.making = Some(cx.spawn_in(window, async move |this, cx| {
+            let made = cx
+                .background_executor()
+                .spawn(async move { runner.change(&change) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| match made {
+                Ok(()) => {
+                    this.stop_naming(window, cx);
+                    this.load(dir, Some(name), window, cx);
+                    let made = PathBuf::from(path);
+                    cx.emit(if this.pick {
+                        ExplorerEvent::Pick(made)
+                    } else {
+                        ExplorerEvent::OpenAgent(made)
+                    });
+                }
+                Err(refusal) => {
+                    this.making = None;
+                    window.push_notification(Notification::warning(refusal.message), cx);
+                }
+            });
+        }));
+    }
+
     /// A terminal opens on this computer only: none for a remote machine,
     /// nor while picking a folder.
     fn open_terminal(&mut self, cx: &mut Context<Self>) {
@@ -594,6 +689,16 @@ impl ExplorerView {
         } else {
             m.control
         };
+        // Naming a new folder: ↵ makes it, esc drops it, the rest types.
+        if self.naming.is_some() {
+            match keystroke.key.as_str() {
+                "escape" => self.stop_naming(window, cx),
+                "enter" => self.make_folder(window, cx),
+                _ => return,
+            }
+            cx.stop_propagation();
+            return;
+        }
         let typed = !self.filter.read(cx).value().is_empty();
         match keystroke.key.as_str() {
             "escape" if typed => {
@@ -616,6 +721,9 @@ impl ExplorerView {
             "tab" if self.typed.is_some() => self.complete(window, cx),
             "up" => self.move_selection(-1, cx),
             "down" => self.move_selection(1, cx),
+            "n" if secondary && m.shift && self.folder_maker(cx).is_some() => {
+                self.start_naming(window, cx)
+            }
             "p" if m.control => self.move_selection(-1, cx),
             "n" if m.control => self.move_selection(1, cx),
             "right"
@@ -1044,6 +1152,55 @@ impl Render for ExplorerView {
                     }
                 }))
         });
+        // A machine whose server makes folders: New folder, in the header
+        // and the footer's keys.
+        let makes_folders = self.folder_maker(cx).is_some();
+        let new_folder = makes_folders.then(|| {
+            ActionButton::new("explorer-new-folder")
+                .ghost()
+                .xsmall()
+                .flex_none()
+                .debug_selector(|| "explorer-new-folder".into())
+                .icon(Icon::new(IconName::FolderPlus))
+                .label(crate::shared::language::text(cx, "explorer.new_folder"))
+                .tooltip(crate::shared::language::text(cx, "explorer.new_folder_tip"))
+                .on_click(cx.listener(|this, _, window, cx| this.start_naming(window, cx)))
+        });
+        let new_folder_hint = makes_folders.then(|| {
+            ui::hint(
+                [
+                    ui::key_button("explorer-new-folder-key", format!("{secondary} ⇧ N"))
+                        .debug_selector(|| "explorer-new-folder-key".into())
+                        .on_click(cx.listener(|this, _, window, cx| this.start_naming(window, cx))),
+                ],
+                crate::shared::language::text(cx, "explorer.hint.new_folder"),
+            )
+        });
+        let naming = self.naming.as_ref().map(|input| {
+            h_flex()
+                .id("explorer-new-folder-name")
+                .debug_selector(|| "explorer-new-folder-name".into())
+                .h(px(32.))
+                .flex_none()
+                .mx_2()
+                .mt_2()
+                .px_3()
+                .gap_2()
+                .rounded_lg()
+                .bg(ui::raised())
+                .child(
+                    Icon::new(IconName::FolderPlus)
+                        .small()
+                        .text_color(ui::accent()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(14.))
+                        .child(Input::new(input).appearance(false)),
+                )
+        });
         let open_here = ActionButton::new("explorer-open-agent");
         // One primary action: showing the folder in the tab, when offered.
         let open_here = if for_tab {
@@ -1115,6 +1272,7 @@ impl Render for ExplorerView {
                     .child(self.render_crumbs(cx))
                     .children(self.render_switch(cx))
                     .children(show_in_tab)
+                    .children(new_folder)
                     .child(
                         open_here
                             .xsmall()
@@ -1162,6 +1320,7 @@ impl Render for ExplorerView {
                     .min_h_0()
                     .flex()
                     .flex_col()
+                    .children(naming)
                     .child(list)
                     .vertical_scrollbar(&self.scroll),
             )
@@ -1197,7 +1356,8 @@ impl Render for ExplorerView {
                                 ),
                             ]
                             .into_iter()
-                            .take(if remote.is_some() || pick { 4 } else { 5 }),
+                            .take(if remote.is_some() || pick { 4 } else { 5 })
+                            .chain(new_folder_hint),
                         )
                         .debug_selector(|| "explorer-hints".into()),
                     )

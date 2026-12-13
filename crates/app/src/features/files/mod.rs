@@ -5,7 +5,7 @@
 mod changes;
 mod listing;
 mod mermaid;
-mod ops;
+pub(crate) mod ops;
 mod refs;
 mod tree;
 mod viewer;
