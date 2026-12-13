@@ -218,7 +218,11 @@ pub(super) fn saved_title(pane: &SavedPane, cx: &App) -> SharedString {
 
 impl Workspace {
     /// The left sidebar's content.
-    pub(super) fn render_tab_sidebar(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_tab_sidebar(
+        &mut self,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         // Compact here is the effective one (also when the window is too
         // narrow), which the scroll anchor needs to pick the right list.
         self.tab_list.rail_shown.set(compact);

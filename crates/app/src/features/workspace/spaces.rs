@@ -388,6 +388,11 @@ impl Workspace {
             .map(|(_, s)| s.name.as_str());
         let name = workspaces::unique_name(others, &name);
         if let Some(space) = self.spaces.get_mut(index) {
+            // The freezes key rows by name: re-key both, so the renamed
+            // row keeps its frozen place — in the flat order and in its
+            // grouped section — instead of dropping to the end.
+            self.workspace_order_view.rename(&space.name, &name);
+            self.grouped_view.rename(&space.name, &name);
             space.name = name;
         }
         self.schedule_save(cx);
@@ -513,14 +518,13 @@ impl Workspace {
         let sorted = workspace_order::choice(cx) != WorkspaceOrder::Manual;
         let order = if sorted {
             let drawn = self.drawn_workspace_order(cx);
-            let at = |index: usize| drawn.iter().position(|&drawn| drawn == index);
-            match (at(from), at(to)) {
-                (Some(from), Some(to)) => {
-                    gentle_core::workspaces::drag_while_sorted(&drawn, from, to)
-                }
-                // A workspace not drawn (it always is): the plain move.
-                _ => gentle_core::workspaces::reorder_workspaces(self.spaces.len(), from, to),
+            // `drawn` holds every workspace, so each one's place in it is
+            // known: the drag moves in the order shown.
+            let mut place = vec![0; self.spaces.len()];
+            for (at, &index) in drawn.iter().enumerate() {
+                place[index] = at;
             }
+            gentle_core::workspaces::drag_while_sorted(&drawn, place[from], place[to])
         } else {
             gentle_core::workspaces::reorder_workspaces(self.spaces.len(), from, to)
         };
@@ -1120,6 +1124,117 @@ mod tests {
                 assert_eq!(ws.current, 0);
                 ws.go_to_workspace(3, window, cx);
                 assert_eq!(ws.current, 2, "the third workspace is back too");
+            },
+        );
+    }
+
+    /// With every section folded while grouped, next / previous
+    /// workspace and workspace N fall back to the flat drawn order — the
+    /// rows are all on screen, only folded away — instead of doing
+    /// nothing with no section left to walk.
+    #[gpui::test]
+    fn with_every_section_folded_the_keyboard_walks_the_flat_order(cx: &mut TestAppContext) {
+        use gentle_core::workspace_groups::{GroupStatus, WorkspaceGroupBy};
+
+        use crate::features::workspace::workspace_group;
+        // The saved order (idle, needs, working) is the flat drawn order
+        // under Manual; every section is folded.
+        cx.update(|cx| {
+            cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status));
+            cx.set_global(workspace_group::Folded(GroupStatus::ALL.to_vec()));
+        });
+        with_workspace(
+            cx,
+            spaces(&["idle", "needs", "working"]),
+            0,
+            |ws, window, cx| {
+                // A waiting pane in "needs", a running one in "working".
+                for (at, needs_you, running) in [(1, true, false), (2, false, true)] {
+                    ws.switch_workspace(at, window, cx);
+                    ws.open_tab(
+                        PaneKind::Terminal,
+                        std::env::temp_dir(),
+                        None,
+                        None,
+                        window,
+                        cx,
+                    );
+                    let panes: Vec<_> = ws.spaces[at].tabs.iter().flat_map(Tab::leaves).collect();
+                    let pane = ws.panes.get_mut(&panes[0]).unwrap();
+                    pane.needs_you = needs_you;
+                    pane.running = running;
+                }
+                ws.switch_workspace(0, window, cx);
+                // Every section folded: the keyboard walks the flat drawn
+                // order instead of stopping.
+                ws.on_next_workspace(&NextWorkspace, window, cx);
+                assert_eq!(ws.current, 1, "the flat drawn order is walked");
+                ws.on_next_workspace(&NextWorkspace, window, cx);
+                assert_eq!(ws.current, 2, "it wraps through every row");
+                ws.on_prev_workspace(&PrevWorkspace, window, cx);
+                assert_eq!(ws.current, 1);
+                // Workspace N counts the flat drawn order's rows.
+                ws.go_to_workspace(1, window, cx);
+                assert_eq!(ws.current, 0);
+                ws.go_to_workspace(2, window, cx);
+                assert_eq!(ws.current, 1);
+                ws.go_to_workspace(9, window, cx);
+                assert_eq!(ws.current, 2, "the last drawn one");
+            },
+        );
+    }
+
+    /// Renaming a workspace keeps its row where it was drawn, frozen or
+    /// not: the freeze keys rows by name, so a rename re-keys it in place
+    /// under a sorted order instead of dropping the row to the end, and
+    /// Manual never freezes at all — nothing moves a row there on its
+    /// own.
+    #[gpui::test]
+    fn a_renamed_workspace_keeps_its_row(cx: &mut TestAppContext) {
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        use crate::features::workspace::workspace_order;
+        let space = |name: &str, last_active: u64| {
+            let mut space = Space::new(name.into(), std::env::temp_dir());
+            space.last_active = last_active;
+            space
+        };
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        with_workspace(
+            cx,
+            vec![space("B", 30), space("A", 20), space("C", 10)],
+            0,
+            |ws, _window, cx| {
+                assert_eq!(ws.drawn_workspace_order(cx), vec![0, 1, 2], "B, A, C");
+                // The pointer over the sidebar freezes the drawn order.
+                ws.workspace_order_hover(true, cx);
+                // A background reply makes C the most active one: the
+                // freeze holds the rows still.
+                ws.spaces[2].last_active = 40;
+                assert_eq!(
+                    ws.drawn_workspace_order(cx),
+                    vec![0, 1, 2],
+                    "the frozen order holds"
+                );
+                // Renaming B, drawn first, keeps its row first instead of
+                // dropping it to the end of the frozen order.
+                ws.rename_workspace(0, "Z".into(), cx);
+                assert_eq!(ws.drawn_workspace_order(cx), vec![0, 1, 2]);
+                assert_eq!(ws.spaces[0].name, "Z");
+
+                // Manual never freezes: the rename keeps its row there too,
+                // whatever a stamp does.
+                cx.set_global(workspace_order::Choice(WorkspaceOrder::Manual));
+                ws.workspace_order_changed(cx);
+                ws.workspace_order_hover(true, cx);
+                ws.spaces[2].last_active = 50;
+                ws.rename_workspace(1, "Y".into(), cx);
+                assert_eq!(
+                    ws.drawn_workspace_order(cx),
+                    vec![0, 1, 2],
+                    "Manual draws the saved order"
+                );
+                assert_eq!(ws.spaces[1].name, "Y");
             },
         );
     }

@@ -69,7 +69,7 @@ impl Workspace {
 
     /// The Machines section, while another machine is saved; while
     /// searching, only the machines and sessions that match.
-    pub(super) fn machines_section(&self, cx: &mut Context<Self>) -> Option<Div> {
+    pub(super) fn machines_section(&mut self, cx: &mut Context<Self>) -> Option<Div> {
         let state = remote::get(cx)?;
         let query = self.tab_search.read(cx).value().trim().to_lowercase();
         let found = |text: &str| query.is_empty() || text.to_lowercase().contains(&query);
@@ -5094,6 +5094,9 @@ mod tests {
     /// stamp). The rows freeze by session id while the pointer is over the
     /// sidebar — a re-served list keeps each surviving session's row and
     /// appends the ones that came — and a setting change applies at once.
+    /// (Like the module, the test is `cfg(all(test, unix))`: the
+    /// connections it serves a machine over — `recorded` and
+    /// `server_side` — are UnixStream pairs.)
     #[gpui_kit::test]
     fn a_machines_sessions_follow_the_workspace_order(cx: &mut TestAppContext) {
         use crate::features::workspace::workspace_order;
@@ -5142,7 +5145,7 @@ mod tests {
             cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity));
         });
         let order = |cx: &mut VisualTestContext| {
-            workspace.read_with(cx, |ws, cx| {
+            workspace.update(cx, |ws, cx| {
                 let machine = &remote::get(cx).unwrap().machines()[0];
                 ws.machine_session_order(machine, cx)
             })
@@ -5217,5 +5220,158 @@ mod tests {
         cx.update(|_, cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Manual)));
         workspace.update(&mut cx, |ws, cx| ws.workspace_order_changed(cx));
         assert_eq!(order(&mut cx), vec![0, 1, 2]);
+    }
+
+    /// A machine that connects while the pointer is already over the
+    /// sidebar never saw the hover that freezes the drawn order, so its
+    /// frozen view is created on its first draw: from then on its rows
+    /// cannot reorder under the pointer either — a `since` change in a
+    /// re-served list waits, as any other row's move does, until the
+    /// pointer leaves. In Manual there is nothing to hold: its rows
+    /// follow their server's list, and a re-serve that reorders it moves
+    /// them. (Like the module, the test is `cfg(all(test, unix))`:
+    /// its relay harness, `recorded` and `server_side`, talks over
+    /// UnixStream pairs.)
+    #[gpui_kit::test]
+    fn a_machine_connecting_under_the_pointer_freezes_on_its_first_draw(cx: &mut TestAppContext) {
+        use crate::features::workspace::workspace_order;
+        use gentle_core::remote_machines::TailnetAddress;
+        use gentle_core::workspaces::WorkspaceOrder;
+        use gpui_kit::VisualTestContext;
+        use pi_rpc::remote::relay::Activity;
+
+        // The re-served list arrives on the machine connection's own
+        // reader thread.
+        cx.executor().allow_parking();
+
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-session-freeze-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let space = Space::new("app".into(), scratch.0.clone());
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        let saved =
+            SavedMachine::over_tailnet(&TailnetAddress::parse("tailscale://127.0.0.1").unwrap());
+        let fingerprint = saved.fingerprint.clone();
+        let doing = |id: &str, state: Activity, since: u64| SessionInfo {
+            activity: Some(state),
+            since: Some(since),
+            ..SessionInfo::named(id, id)
+        };
+        cx.update(|_, cx| {
+            remote::load(Some(store), Some(dir), false, cx);
+            cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity));
+        });
+        // The pointer is over the sidebar before the machine connects.
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(true, cx));
+        cx.update(|_, cx| {
+            let (connection, _) = recorded();
+            remote::serve_machine(
+                saved,
+                connection,
+                &pi_rpc::remote::plain::hello(),
+                vec![
+                    doing("old", Activity::Working, 100),
+                    doing("new", Activity::Working, 900),
+                ],
+                cx,
+            );
+        });
+        let order = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |ws, cx| {
+                let machine = &remote::get(cx).unwrap().machines()[0];
+                ws.machine_session_order(machine, cx)
+            })
+        };
+        // Last activity: the one working since 900 leads. This first draw
+        // is what freezes the machine, the hover having passed before it
+        // connected.
+        assert_eq!(order(&mut cx), vec![1, 0]);
+        // A re-served list makes `old` the newest: frozen, the rows keep
+        // their places under the pointer.
+        let (ours, server) = server_side();
+        cx.update(|_, cx| {
+            remote::reconnect(
+                &fingerprint,
+                Some(ours),
+                &pi_rpc::remote::plain::hello(),
+                cx,
+            )
+        });
+        server
+            .send(&pi_rpc::remote::relay::sessions(&[
+                doing("old", Activity::Working, 2000),
+                doing("new", Activity::Working, 900),
+            ]))
+            .unwrap();
+        // The message is read on the connection's own thread.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while cx.update(|_, cx| {
+            remote::get(cx)
+                .unwrap()
+                .machines()
+                .iter()
+                .find(|machine| machine.saved.fingerprint == fingerprint)
+                .unwrap()
+                .sessions_listed()
+        }) < 2
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the new sessions message never arrived"
+            );
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            order(&mut cx),
+            vec![1, 0],
+            "frozen: the rows keep their places under the pointer"
+        );
+        // In Manual there is nothing to hold: the machine's rows follow
+        // their server's list, and a re-serve that reorders it moves them.
+        cx.update(|_, cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Manual)));
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_changed(cx));
+        let (ours, server) = server_side();
+        cx.update(|_, cx| {
+            remote::reconnect(
+                &fingerprint,
+                Some(ours),
+                &pi_rpc::remote::plain::hello(),
+                cx,
+            )
+        });
+        server
+            .send(&pi_rpc::remote::relay::sessions(&[
+                doing("new", Activity::Working, 900),
+                doing("old", Activity::Working, 2000),
+            ]))
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while cx.update(|_, cx| {
+            remote::get(cx)
+                .unwrap()
+                .machines()
+                .iter()
+                .find(|machine| machine.saved.fingerprint == fingerprint)
+                .unwrap()
+                .sessions_listed()
+        }) < 3
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the new sessions message never arrived"
+            );
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            order(&mut cx),
+            vec![0, 1],
+            "in Manual the server's order draws, freeze or none"
+        );
     }
 }

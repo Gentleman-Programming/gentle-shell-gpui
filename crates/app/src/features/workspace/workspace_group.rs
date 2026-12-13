@@ -2,18 +2,19 @@
 //! app's `settings.json`): None, today's list, or Status, up to three
 //! sections — Needs you, Working, Idle — holding this computer's
 //! workspaces. Inside a section the rows follow the workspace order
-//! ([`gentle_core::workspaces::WorkspaceOrder`], #848): under Last activity the same activity
-//! stamp orders them newest first, otherwise the drawn order holds. A
-//! section header folds its section; the folded sections are saved in the
-//! app's `settings.json` too (`workspaceGroupFolded`). While the pointer is
-//! over the sidebar the sections freeze by identity
+//! ([`gentle_core::workspaces::WorkspaceOrder`]): under Last activity
+//! the same activity stamp orders them newest first, otherwise the
+//! drawn order holds. A section header folds its section; the folded
+//! sections are saved in the app's `settings.json` too
+//! (`workspaceGroupFolded`). While the pointer is over the sidebar the
+//! sections freeze by identity
 //! ([`gentle_core::workspace_groups::FrozenSections`], over
 //! `gentle_core::workspaces::FrozenOrder`): each section keeps the
-//! workspaces it froze with, by name, as the drawn order does.
+//! workspaces it froze with, by name, as the drawn order does — under
+//! every order, Manual included, because an agent's state moves a row
+//! between sections on its own.
 
-use gentle_core::workspace_groups::{
-    self, FrozenSpace, GroupStatus, GroupedItem, WorkspaceGroupBy,
-};
+use gentle_core::workspace_groups::{self, FrozenSpace, GroupStatus, WorkspaceGroupBy};
 
 use super::*;
 use crate::shared::themes;
@@ -101,54 +102,68 @@ impl Workspace {
     }
 
     /// The sections the setting and the statuses give right now, before
-    /// the sidebar's freeze: this computer's workspaces in their drawn
-    /// order, each carrying its index in the saved list — the position a
-    /// row resolves by at render. `keys` are the same workspaces as the
-    /// freeze reads them, their statuses looked up once for the set.
+    /// the sidebar's freeze, from the render's one stamp walk
+    /// (`products`, [`Workspace::fresh_workspace_products`]): this
+    /// computer's workspaces in their drawn order, each carrying its
+    /// index in the saved list — the position a row resolves by at
+    /// render. `keys` are the same workspaces as the freeze reads them,
+    /// their statuses looked up once for the set.
     pub(super) fn fresh_group_sections(
         &self,
         keys: &[FrozenSpace],
+        products: &super::workspace_order::FreshWorkspaces,
         cx: &App,
     ) -> Vec<workspace_groups::GroupedSection> {
-        let stamps = self.workspace_stamps();
-        let spaces: Vec<(usize, GroupStatus, u64)> = self
-            .fresh_workspace_order(cx)
-            .into_iter()
-            .map(|index| (index, keys[index].status, stamps[index].activity_key()))
+        let spaces: Vec<(usize, GroupStatus, u64)> = products
+            .order
+            .iter()
+            .map(|&index| (index, keys[index].status, products.activity[index]))
             .collect();
-        workspace_groups::status_sections(&spaces, &[], super::workspace_order::choice(cx))
+        workspace_groups::status_sections(&spaces, super::workspace_order::choice(cx))
     }
 
     /// The order the keyboard walks workspaces in: the drawn workspace
     /// order — or, while grouped, the drawn sections' own, skipping the
     /// folded ones (a folded section's rows are not on screen to walk);
     /// a search opens every section, so none is skipped then. With
-    /// Group by: None this is exactly the drawn order, as before.
+    /// every section folded the keyboard falls back to the flat drawn
+    /// order — the rows are all on screen, only folded away — instead
+    /// of stopping with nothing left to walk. With Group by: None this
+    /// is exactly the drawn order, as before.
     pub(super) fn keyboard_workspace_order(&self, cx: &App) -> Vec<usize> {
         if choice(cx) != WorkspaceGroupBy::Status {
             return self.drawn_workspace_order(cx);
         }
         let folded = folded(cx);
         let searching = self.searching(cx);
-        self.drawn_group_sections(cx)
+        let products = self.fresh_workspace_products(cx);
+        let walked: Vec<usize> = self
+            .drawn_group_sections(&products, cx)
             .iter()
             .filter(|section| searching || !folded.contains(&section.status))
-            .flat_map(|section| section.items.iter().copied())
-            .filter_map(|item| match item {
-                GroupedItem::Space(index) => Some(index),
-                GroupedItem::Session { .. } => None,
-            })
-            .collect()
+            .flat_map(|section| section.spaces.iter().copied())
+            .collect();
+        if walked.is_empty() {
+            self.drawn_workspace_order(cx)
+        } else {
+            walked
+        }
     }
 
     /// The sections to draw: the fresh ones, frozen by identity while
     /// the pointer is over the sidebar — each section keeps the
     /// workspaces it froze with, by name, so a row never jumps out from
-    /// under a click when an agent's state changes elsewhere.
-    pub(super) fn drawn_group_sections(&self, cx: &App) -> Vec<workspace_groups::GroupedSection> {
+    /// under a click when an agent's state changes elsewhere. Reads the
+    /// render's one stamp walk (`products`,
+    /// [`Workspace::fresh_workspace_products`]).
+    pub(super) fn drawn_group_sections(
+        &self,
+        products: &super::workspace_order::FreshWorkspaces,
+        cx: &App,
+    ) -> Vec<workspace_groups::GroupedSection> {
         let keys = self.group_keys(cx);
         self.grouped_view
-            .drawn(&keys, &self.fresh_group_sections(&keys, cx))
+            .drawn(&keys, &self.fresh_group_sections(&keys, products, cx))
     }
 
     /// What section `space` belongs to: an agent waiting for an answer

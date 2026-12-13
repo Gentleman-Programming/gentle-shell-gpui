@@ -605,16 +605,8 @@ impl Machine {
     /// How its session `info` reads now: what it does, or, while this
     /// machine is unreachable, what it did when last seen.
     pub fn status(&self, info: &SessionInfo) -> Option<remote_machines::SessionStatus> {
-        use pi_rpc::remote::relay::Activity as Wire;
-        use remote_machines::Activity;
-        let activity = info.activity.map(|activity| match activity {
-            Wire::Working => Activity::Working,
-            Wire::Idle => Activity::Idle,
-            Wire::Waiting => Activity::Waiting,
-            Wire::Error => Activity::Error,
-        });
         remote_machines::session_status(
-            activity,
+            Self::core_activity(info),
             info.since,
             info.error.as_deref(),
             info.restored,
@@ -623,6 +615,20 @@ impl Machine {
             crate::features::usage::now_ms().max(0) as u64,
             crate::features::usage::local_offset_secs(),
         )
+    }
+
+    /// What a session's wire activity is as the core reads it: the one
+    /// vocabulary both its readers — the status it shows
+    /// ([`Self::status`]) and the order its rows draw in
+    /// (`workspace_order`) — map it to, instead of each again.
+    pub(crate) fn core_activity(info: &SessionInfo) -> Option<remote_machines::Activity> {
+        use pi_rpc::remote::relay::Activity as Wire;
+        info.activity.map(|activity| match activity {
+            Wire::Working => remote_machines::Activity::Working,
+            Wire::Idle => remote_machines::Activity::Idle,
+            Wire::Waiting => remote_machines::Activity::Waiting,
+            Wire::Error => remote_machines::Activity::Error,
+        })
     }
 
     /// Keep `saved` connected, starting with `connection` when there is one

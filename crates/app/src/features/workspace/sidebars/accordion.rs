@@ -20,7 +20,10 @@ use gentle_core::workspace_groups::WorkspaceGroupBy;
 use gpui_kit::component::scroll::ScrollableElement as _;
 
 impl Workspace {
-    pub(in super::super) fn render_accordion_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(in super::super) fn render_accordion_sidebar(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let searching = self.searching(cx);
         let grouped = workspace_group::choice(cx) == WorkspaceGroupBy::Status;
         let mut list = v_flex()

@@ -13,13 +13,14 @@ use super::*;
 use crate::features::workspace::workspace_group;
 use crate::shared::language;
 use gentle_core::remote_machines::Placement;
-use gentle_core::workspace_groups::{GroupStatus, GroupedItem, GroupedSection};
+use gentle_core::workspace_groups::{GroupStatus, GroupedSection};
 
 impl Workspace {
     /// The grouped sections as the sidebar draws them, and how many of
     /// their rows the search leaves. A folded section keeps its header
-    /// and count; while searching every section opens, so no match can
-    /// hide behind a fold.
+    /// and count; while searching every section opens — its header
+    /// showing the matches it leaves instead of the fold — so no match
+    /// can hide behind a fold and a click never changes the saved one.
     pub(super) fn status_groups(
         &self,
         detached: &[Detached],
@@ -27,8 +28,11 @@ impl Workspace {
     ) -> (Vec<Div>, usize) {
         let searching = self.searching(cx);
         let query = self.tab_search.read(cx).value().trim().to_lowercase();
-        let spaces = self.sidebar_spaces_in(&self.fresh_workspace_order(cx), cx);
-        let sections = self.drawn_group_sections(cx);
+        // One stamp walk for the whole draw: the drawn order the rows
+        // resolve by and the activity keys the sections merge by.
+        let products = self.fresh_workspace_products(cx);
+        let spaces = self.sidebar_spaces_in(&products.order, cx);
+        let sections = self.drawn_group_sections(&products, cx);
         let folded = workspace_group::folded(cx);
         let mut matches = 0;
         let mut drawn: Vec<Div> = Vec::new();
@@ -36,23 +40,20 @@ impl Workspace {
             // A folded section keeps only its header; the search opens
             // every section that has a match.
             if folded.contains(&section.status) && !searching {
-                drawn.push(
-                    v_flex()
-                        .gap_px()
-                        .child(self.section_header(section, true, cx)),
-                );
+                drawn.push(v_flex().gap_px().child(self.section_header(
+                    section,
+                    true,
+                    section.spaces.len(),
+                    cx,
+                )));
                 continue;
             }
             let mut items: Vec<AnyElement> = Vec::new();
-            for &item in &section.items {
+            let mut rows = 0;
+            for &index in &section.spaces {
                 // A row carries its workspace's index in the saved list,
                 // so a frozen section keeps its workspaces while the
                 // fresh order changes behind the pointer.
-                let GroupedItem::Space(index) = item else {
-                    // The other machines' sessions list in the Machines
-                    // section, not here (yet).
-                    continue;
-                };
                 let Some(mut space) = spaces.iter().find(|space| space.index == index).cloned()
                 else {
                     continue;
@@ -68,6 +69,7 @@ impl Workspace {
                 if searching && tabs.is_empty() && sessions.is_empty() && !named {
                     continue;
                 }
+                rows += 1;
                 matches += 1;
                 let open = searching || self.sidebar_space_listed(index);
                 items.push(
@@ -93,26 +95,54 @@ impl Workspace {
             drawn.push(
                 v_flex()
                     .gap_px()
-                    .child(self.section_header(section, false, cx))
+                    .child(self.section_header(
+                        section,
+                        folded.contains(&section.status) && !searching,
+                        rows,
+                        cx,
+                    ))
                     .children(items),
             );
         }
         (drawn, matches)
     }
 
+    /// A section header's click: fold or unfold its section, saved in
+    /// the app's settings — unless a search is on: every section opens
+    /// for a search and the header shows the matches it leaves, so a
+    /// fold toggled behind one would apply invisibly when the search
+    /// closes; the click leaves the saved fold alone then.
+    pub(super) fn toggle_section_fold(&mut self, status: GroupStatus, cx: &mut Context<Self>) {
+        if self.searching(cx) {
+            return;
+        }
+        workspace_group::toggle_folded(status, cx);
+        cx.notify();
+    }
+
     /// A section's header, like the sidebar's other section headers: its
-    /// chevron, its name and its count. A click folds or unfolds the
-    /// section, saved in the app's settings.
+    /// chevron, its name and its count — while a search is on, the
+    /// matches it leaves in the section, and no fold to click: every
+    /// section opens for the search, so its header cannot fold one.
+    /// A click folds or unfolds the section, saved in the app's
+    /// settings.
     fn section_header(
         &self,
         section: &GroupedSection,
         folded: bool,
+        count: usize,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let status = section.status;
-        let count: SharedString = section.items.len().to_string().into();
+        let count: SharedString = count.to_string().into();
+        let searching = self.searching(cx);
         let tip: SharedString = language::text(cx, "workspace.sidebar.group.fold_tip").into();
-        h_flex()
+        let fold = (!searching).then(|| {
+            cx.listener(move |this: &mut Workspace, _, _, cx| {
+                this.toggle_section_fold(status, cx);
+            })
+        });
+        let mut header = h_flex()
             .id(SharedString::from(format!("status-group-{}", status.id())))
             .flex_none()
             .w_full()
@@ -121,15 +151,6 @@ impl Workspace {
             .pb_1()
             .gap_1()
             .rounded_md()
-            .cursor_pointer()
-            .hover(|d| d.bg(ui::surface_hover()))
-            .when(!self.popups_open(), |d| {
-                d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            })
-            .on_click(cx.listener(move |_, _, _, cx| {
-                workspace_group::toggle_folded(status, cx);
-                cx.notify();
-            }))
             .child(
                 Icon::new(if folded {
                     IconName::ChevronRight
@@ -155,7 +176,17 @@ impl Workspace {
                     .text_size(ui::code_rems(ui::SIDEBAR_METADATA_SIZE))
                     .text_color(ui::faint())
                     .child(count),
-            )
+            );
+        if let Some(fold) = fold {
+            header = header
+                .cursor_pointer()
+                .hover(|d| d.bg(ui::surface_hover()))
+                .when(!self.popups_open(), |d| {
+                    d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                })
+                .on_click(fold);
+        }
+        header
     }
 }
 
@@ -165,7 +196,7 @@ mod tests {
     use super::super::super::Tab;
     use super::super::super::Workspace;
     use super::super::super::tab_panel::tests::with_workspace;
-    use super::{GroupStatus, GroupedItem};
+    use super::GroupStatus;
     use crate::features::workspace::{workspace_group, workspace_order};
     use crate::shared::pane::PaneKind;
     use gentle_core::workspace_groups::WorkspaceGroupBy;
@@ -187,13 +218,13 @@ mod tests {
     fn drawn(
         workspace: &gpui::Entity<Workspace>,
         cx: &TestAppContext,
-    ) -> Vec<(GroupStatus, Vec<GroupedItem>)> {
+    ) -> Vec<(GroupStatus, Vec<usize>)> {
         cx.read(|cx| {
-            workspace
-                .read(cx)
-                .drawn_group_sections(cx)
+            let ws = workspace.read(cx);
+            let products = ws.fresh_workspace_products(cx);
+            ws.drawn_group_sections(&products, cx)
                 .into_iter()
-                .map(|section| (section.status, section.items))
+                .map(|section| (section.status, section.spaces))
                 .collect()
         })
     }
@@ -414,19 +445,19 @@ mod tests {
     fn drawn_names(workspace: &gpui::Entity<Workspace>, cx: &TestAppContext) -> Vec<Vec<String>> {
         cx.read(|cx| {
             let ws = workspace.read(cx);
+            let products = ws.fresh_workspace_products(cx);
             let entries = ws.sidebar_spaces(cx);
-            ws.drawn_group_sections(cx)
+            ws.drawn_group_sections(&products, cx)
                 .iter()
                 .map(|section| {
                     section
-                        .items
+                        .spaces
                         .iter()
-                        .filter_map(|item| match item {
-                            GroupedItem::Space(index) => entries
+                        .filter_map(|index| {
+                            entries
                                 .iter()
                                 .find(|space| space.index == *index)
-                                .map(|space| space.name.to_string()),
-                            GroupedItem::Session { .. } => None,
+                                .map(|space| space.name.to_string())
                         })
                         .collect()
                 })
@@ -493,12 +524,9 @@ mod tests {
         assert_eq!(
             drawn(&workspace, cx),
             vec![
-                (GroupStatus::NeedsYou, vec![GroupedItem::Space(0)]),
-                (GroupStatus::Working, vec![GroupedItem::Space(1)]),
-                (
-                    GroupStatus::Idle,
-                    vec![GroupedItem::Space(2), GroupedItem::Space(3)]
-                ),
+                (GroupStatus::NeedsYou, vec![0]),
+                (GroupStatus::Working, vec![1]),
+                (GroupStatus::Idle, vec![2, 3]),
             ]
         );
         // Last activity orders the section's rows by the same stamp: the
@@ -508,12 +536,9 @@ mod tests {
         assert_eq!(
             drawn(&workspace, cx),
             vec![
-                (GroupStatus::NeedsYou, vec![GroupedItem::Space(0)]),
-                (GroupStatus::Working, vec![GroupedItem::Space(1)]),
-                (
-                    GroupStatus::Idle,
-                    vec![GroupedItem::Space(3), GroupedItem::Space(2)]
-                ),
+                (GroupStatus::NeedsYou, vec![0]),
+                (GroupStatus::Working, vec![1]),
+                (GroupStatus::Idle, vec![3, 2]),
             ]
         );
         // While the pointer is over the sidebar the sections freeze: an
@@ -544,12 +569,9 @@ mod tests {
         assert_eq!(
             drawn(&workspace, cx),
             vec![
-                (GroupStatus::NeedsYou, vec![GroupedItem::Space(0)]),
-                (GroupStatus::Working, vec![GroupedItem::Space(1)]),
-                (
-                    GroupStatus::Idle,
-                    vec![GroupedItem::Space(3), GroupedItem::Space(2)]
-                ),
+                (GroupStatus::NeedsYou, vec![0]),
+                (GroupStatus::Working, vec![1]),
+                (GroupStatus::Idle, vec![3, 2]),
             ],
             "frozen under the pointer: the running workspace still works"
         );
@@ -564,14 +586,8 @@ mod tests {
         assert_eq!(
             drawn(&workspace, cx),
             vec![
-                (
-                    GroupStatus::NeedsYou,
-                    vec![GroupedItem::Space(1), GroupedItem::Space(0)]
-                ),
-                (
-                    GroupStatus::Idle,
-                    vec![GroupedItem::Space(3), GroupedItem::Space(2)]
-                ),
+                (GroupStatus::NeedsYou, vec![1, 0]),
+                (GroupStatus::Idle, vec![3, 2]),
             ],
             "leaving applies the fresh sections again"
         );
@@ -596,15 +612,265 @@ mod tests {
         assert_eq!(
             drawn(&workspace, cx),
             vec![
-                (
-                    GroupStatus::NeedsYou,
-                    vec![GroupedItem::Space(0), GroupedItem::Space(1)]
-                ),
-                (
-                    GroupStatus::Idle,
-                    vec![GroupedItem::Space(2), GroupedItem::Space(3)]
-                ),
+                (GroupStatus::NeedsYou, vec![0, 1]),
+                (GroupStatus::Idle, vec![2, 3]),
             ]
         );
+    }
+
+    /// Renaming a workspace while grouped keeps its row in its section
+    /// and in its place in it, frozen or not: the grouped freeze keys
+    /// rows by name too, so a rename re-keys it instead of dropping the
+    /// renamed row to the end of its section.
+    #[gpui_kit::test]
+    fn a_renamed_workspace_keeps_its_row_in_its_section(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-status-groups-rename-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let root = scratch.0.clone();
+        // Two idle workspaces; Last activity draws "alpha" (30) before
+        // "beta" (10).
+        let spaces = vec![
+            Space::new("alpha".into(), root.clone()),
+            Space::new("beta".into(), root.clone()),
+        ];
+        type Captured = gpui::Entity<Workspace>;
+        let captured: Rc<RefCell<Option<Captured>>> = Rc::default();
+        let out = captured.clone();
+        with_workspace(cx, spaces, 0, move |_, _, cx| {
+            *out.borrow_mut() = Some(cx.entity());
+        });
+        let workspace = captured.borrow_mut().take().unwrap();
+        cx.update(|cx| {
+            let window = cx.windows()[0];
+            window
+                .update(cx, |_, _, cx| {
+                    workspace.update(cx, |ws, _| {
+                        ws.spaces[0].last_active = 30;
+                        ws.spaces[1].last_active = 10;
+                    });
+                })
+                .unwrap();
+        });
+        cx.update(|cx| cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status)));
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        // The pointer over the sidebar freezes what is drawn: Idle
+        // holds "alpha" then "beta".
+        cx.update(|cx| {
+            let window = cx.windows()[0];
+            window
+                .update(cx, |_, _, cx| {
+                    workspace.update(cx, |ws, cx| ws.workspace_order_hover(true, cx))
+                })
+                .unwrap();
+        });
+        // Renaming "alpha", drawn first, keeps its row first in Idle.
+        cx.update(|cx| {
+            let window = cx.windows()[0];
+            window
+                .update(cx, |_, _, cx| {
+                    workspace.update(cx, |ws, cx| ws.rename_workspace(0, "renamed".into(), cx))
+                })
+                .unwrap();
+        });
+        assert_eq!(
+            drawn_names(&workspace, cx),
+            vec![vec!["renamed".to_string(), "beta".to_string()]],
+            "the renamed workspace keeps its row, not the section's end"
+        );
+        // Leaving applies the fresh sections: the same rows, new name.
+        cx.update(|cx| {
+            let window = cx.windows()[0];
+            window
+                .update(cx, |_, _, cx| {
+                    workspace.update(cx, |ws, cx| ws.workspace_order_hover(false, cx))
+                })
+                .unwrap();
+        });
+        assert_eq!(
+            drawn_names(&workspace, cx),
+            vec![vec!["renamed".to_string(), "beta".to_string()]]
+        );
+    }
+
+    /// Under Group by: Status with Manual order the sections still
+    /// freeze while the pointer is over the sidebar — an agent's state
+    /// moves a row between sections on its own even when no order
+    /// sorts the rows inside them — while the flat list Manual draws
+    /// never freezes: nothing moves a row there on its own.
+    #[gpui_kit::test]
+    fn the_sections_freeze_under_manual_while_grouped(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-status-groups-manual-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let root = scratch.0.clone();
+        // "calm" idle, "busy" working, in their saved order.
+        let spaces = vec![
+            Space::new("calm".into(), root.clone()),
+            Space::new("busy".into(), root.clone()),
+        ];
+        type Captured = gpui::Entity<Workspace>;
+        let captured: Rc<RefCell<Option<Captured>>> = Rc::default();
+        let out = captured.clone();
+        with_workspace(cx, spaces, 1, move |_, _, cx| {
+            *out.borrow_mut() = Some(cx.entity());
+        });
+        let workspace = captured.borrow_mut().take().unwrap();
+        // A running pane in "busy"; "calm" has none.
+        cx.update(|cx| {
+            let window = cx.windows()[0];
+            window
+                .update(cx, |_, window, cx| {
+                    workspace.update(cx, |ws, cx| {
+                        ws.open_tab(PaneKind::Terminal, root.clone(), None, None, window, cx);
+                        let panes: Vec<_> =
+                            ws.spaces[1].tabs.iter().flat_map(Tab::leaves).collect();
+                        let pane = ws.panes.get_mut(&panes[0]).unwrap();
+                        pane.running = true;
+                    });
+                })
+                .unwrap();
+        });
+        cx.update(|cx| cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status)));
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Manual)));
+        assert_eq!(
+            drawn_names(&workspace, cx),
+            vec![vec!["busy".to_string()], vec!["calm".to_string()],]
+        );
+        // The pointer over the sidebar freezes the sections, Manual or
+        // not: "busy" stops working behind the freeze and stays in
+        // Working until the pointer leaves.
+        cx.update(|cx| {
+            let window = cx.windows()[0];
+            window
+                .update(cx, |_, _, cx| {
+                    workspace.update(cx, |ws, cx| ws.workspace_order_hover(true, cx))
+                })
+                .unwrap();
+        });
+        cx.update(|cx| {
+            let window = cx.windows()[0];
+            window
+                .update(cx, |_, _, cx| {
+                    workspace.update(cx, |ws, _| {
+                        let panes: Vec<_> =
+                            ws.spaces[1].tabs.iter().flat_map(Tab::leaves).collect();
+                        let pane = ws.panes.get_mut(&panes[0]).unwrap();
+                        pane.running = false;
+                    });
+                })
+                .unwrap();
+        });
+        assert_eq!(
+            drawn_names(&workspace, cx),
+            vec![vec!["busy".to_string()], vec!["calm".to_string()],],
+            "the sections freeze under Manual while the pointer is over"
+        );
+        // The flat order Manual draws never freezes: its drawn order is
+        // always the saved one.
+        cx.update(|cx| {
+            let window = cx.windows()[0];
+            window
+                .update(cx, |_, _, cx| {
+                    workspace.update(cx, |ws, cx| ws.workspace_order_hover(false, cx))
+                })
+                .unwrap();
+        });
+        assert_eq!(
+            drawn_names(&workspace, cx),
+            vec![vec!["calm".to_string(), "busy".to_string()]],
+            "leaving applies the fresh sections"
+        );
+        cx.read(|cx| {
+            assert_eq!(
+                workspace.read(cx).drawn_workspace_order(cx),
+                vec![0, 1],
+                "the flat order never freezes under Manual"
+            )
+        });
+    }
+
+    /// While a search lists every section open, a section header's click
+    /// leaves the saved fold alone: the fold applies to the closed list,
+    /// so toggling it behind a search would move rows invisibly when the
+    /// search closes. Without a search the click folds and unfolds as
+    /// always (isolated: the save writes the data dir).
+    #[gpui_kit::test]
+    fn a_search_leaves_the_saved_folds_alone(cx: &mut TestAppContext) {
+        if crate::features::workspace::isolate_test_homes(
+            "features::workspace::sidebars::status_groups::tests::a_search_leaves_the_saved_folds_alone",
+        ) {
+            return;
+        }
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-status-groups-fold-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let root = scratch.0.clone();
+        let spaces = vec![Space::new("calm".into(), root.clone())];
+        type Captured = gpui::Entity<Workspace>;
+        let captured: Rc<RefCell<Option<Captured>>> = Rc::default();
+        let out = captured.clone();
+        with_workspace(cx, spaces, 0, move |_, _, cx| {
+            *out.borrow_mut() = Some(cx.entity());
+        });
+        let workspace = captured.borrow_mut().take().unwrap();
+        cx.update(|cx| cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status)));
+        // While a search is on, the header's click does not fold.
+        cx.update(|cx| {
+            let window = cx.windows()[0];
+            window
+                .update(cx, |_, window, cx| {
+                    workspace.update(cx, |ws, cx| {
+                        ws.tab_search
+                            .update(cx, |input, cx| input.set_value("calm", window, cx));
+                        ws.toggle_section_fold(GroupStatus::Idle, cx);
+                    });
+                })
+                .unwrap();
+        });
+        cx.read(|cx| {
+            assert!(
+                workspace_group::folded(cx).is_empty(),
+                "a fold toggled behind a search does not persist"
+            )
+        });
+        // Without a search the click folds, and unfolds again.
+        cx.update(|cx| {
+            let window = cx.windows()[0];
+            window
+                .update(cx, |_, window, cx| {
+                    workspace.update(cx, |ws, cx| {
+                        ws.tab_search
+                            .update(cx, |input, cx| input.set_value("", window, cx));
+                        ws.toggle_section_fold(GroupStatus::Idle, cx);
+                    });
+                })
+                .unwrap();
+        });
+        cx.read(|cx| {
+            assert_eq!(
+                workspace_group::folded(cx),
+                vec![GroupStatus::Idle],
+                "without a search the fold saves as always"
+            )
+        });
+        cx.update(|cx| {
+            let window = cx.windows()[0];
+            window
+                .update(cx, |_, _, cx| {
+                    workspace.update(cx, |ws, cx| ws.toggle_section_fold(GroupStatus::Idle, cx))
+                })
+                .unwrap();
+        });
+        cx.read(|cx| assert!(workspace_group::folded(cx).is_empty(), "and unfolds again"));
     }
 }
