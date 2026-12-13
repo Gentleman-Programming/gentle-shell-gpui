@@ -1364,9 +1364,10 @@ impl SessionView {
     /// Name the conversation (RPC `set_session_name`): the tab title shows
     /// the name at once. An agent not up yet gets it once it is
     /// ([`Self::send_pending_name`] after its first `get_state`); a refusal
-    /// puts the name it had back.
+    /// puts the name it had back. The name is this conversation's: another
+    /// one shown later on the same backend neither shows nor gets it.
     pub fn rename(&mut self, name: String, cx: &mut Context<Self>) {
-        if !self.pending_name.choose(&name) {
+        if !self.pending_name.choose(self.conversation, &name) {
             return;
         }
         self.send_pending_name(cx);
@@ -1377,7 +1378,7 @@ impl SessionView {
     /// Whether the conversation has a name, its agent's or one given here
     /// still on its way: a model-written title doesn't replace it.
     fn has_name(&self) -> bool {
-        self.session_name.is_some() || self.pending_name.shown().is_some()
+        self.session_name.is_some() || self.pending_name.shown(self.conversation).is_some()
     }
 
     /// Send the name given here that waits for the agent, when it is up and
@@ -1386,16 +1387,22 @@ impl SessionView {
         if self.link().is_none() {
             return;
         }
-        let Some(name) = self.pending_name.take_to_send() else {
+        let conversation = self.conversation;
+        let Some(name) = self.pending_name.take_to_send(conversation) else {
             return;
         };
         let command = json!({"type": "set_session_name", "name": name});
         self.request(command, cx, move |this, result, _| {
+            this.pending_name.answered(conversation, &name);
+            // The tab shows another conversation now: the answer, taken or
+            // refused, was about the one it named.
+            if this.conversation != conversation {
+                return;
+            }
             if this.report(result).is_some() {
                 // `sync_chrome` (after this) tells the window.
-                this.session_name = Some(name.clone());
+                this.session_name = Some(name);
             }
-            this.pending_name.answered(&name);
         });
     }
 

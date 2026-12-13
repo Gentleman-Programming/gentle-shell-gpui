@@ -808,7 +808,7 @@ impl SessionView {
     /// of those arrives.
     pub fn named_title(&self) -> Option<String> {
         self.pending_name
-            .shown()
+            .shown(self.conversation)
             .map(str::to_string)
             .or_else(|| self.session_name.clone())
             .or_else(|| self.title.clone())

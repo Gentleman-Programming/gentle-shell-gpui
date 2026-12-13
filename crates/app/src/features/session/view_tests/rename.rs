@@ -3,6 +3,8 @@
 //! agent says of its old name takes it back before it has taken the new one.
 //! The agent's side is played by the test, as in `sleep`.
 
+use std::path::PathBuf;
+
 use gpui_kit::{Entity, TestAppContext, VisualTestContext};
 use serde_json::{Value, json};
 
@@ -50,6 +52,36 @@ fn answer(
 /// `set_session_name` succeeds without data, as Pi answers it.
 fn renamed() -> Value {
     json!({"type": "response", "command": "set_session_name", "success": true})
+}
+
+/// Open another saved conversation on the same backend, whose state names it
+/// `name`, as `switch_session` and the state read after it answer.
+fn switch_to(
+    played: &mut Played,
+    view: &Entity<SessionView>,
+    cx: &mut VisualTestContext,
+    name: &str,
+) {
+    view.update(cx, |view, cx| {
+        view.open_session(PathBuf::from("b.jsonl"), cx)
+    });
+    played.settle(view, cx);
+    answer(
+        played,
+        view,
+        cx,
+        "switch_session",
+        json!({"type": "response", "command": "switch_session", "success": true,
+               "data": {"cancelled": false}}),
+    );
+    answer(
+        played,
+        view,
+        cx,
+        "get_state",
+        json!({"type": "response", "command": "get_state", "success": true,
+               "data": {"sessionName": name}}),
+    );
 }
 
 #[gpui_kit::test]
@@ -116,4 +148,38 @@ fn a_rename_before_the_agent_is_up_waits_and_is_sent_once_it_is(cx: &mut TestApp
     answer(&mut played, &view, cx, "set_session_name", renamed());
     assert_eq!(named(&view, cx).as_deref(), Some("Plan"));
     assert_eq!(renames(&played).len(), 1, "sent once");
+}
+
+#[gpui_kit::test]
+fn a_rename_answered_after_switching_conversations_stays_with_the_one_it_named(
+    cx: &mut TestAppContext,
+) {
+    let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+    view.update(cx, |view, cx| view.rename("Plan A".into(), cx));
+    played.settle(&view, cx);
+    assert_eq!(renames(&played), ["Plan A"]);
+    // Conversation B on the same backend, before A's rename is answered.
+    switch_to(&mut played, &view, cx, "Plan B");
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan B"));
+    // A's answer arrives late: it named A, not the conversation shown.
+    answer(&mut played, &view, cx, "set_session_name", renamed());
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan B"));
+    assert_eq!(renames(&played), ["Plan A"], "B is never renamed");
+}
+
+#[gpui_kit::test]
+fn a_rename_still_waiting_for_the_agent_is_not_sent_to_another_conversation(
+    cx: &mut TestAppContext,
+) {
+    let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+    let up = view.update(cx, |view, _| {
+        std::mem::replace(&mut view.backend.status, BackendStatus::Starting)
+    });
+    view.update(cx, |view, cx| view.rename("Plan A".into(), cx));
+    played.settle(&view, cx);
+    assert!(renames(&played).is_empty());
+    view.update(cx, |view, _| view.backend.status = up);
+    switch_to(&mut played, &view, cx, "Plan B");
+    assert!(renames(&played).is_empty(), "A's name never reaches B");
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan B"));
 }
