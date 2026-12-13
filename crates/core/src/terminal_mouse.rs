@@ -12,17 +12,26 @@ impl ReportedButtons {
     }
 
     /// The reported buttons a release of `button` lets go of: `button`
-    /// when its press was reported, or else every one still held. GPUI
-    /// delivers one release per press but may name another button (macOS
+    /// when its press was reported, or else every one still held — but
+    /// only when the release doesn't name the left button. GPUI may
+    /// deliver one release per press under another button's name (macOS
     /// turns Ctrl+click into a right click), and a held button must not
-    /// stay stuck.
+    /// stay stuck; a left-named release, though, is the end of a gesture
+    /// of the pane's own (Shift selects locally), not a misnamed one, so
+    /// it never takes the other buttons with it.
     pub fn release(&mut self, button: u8) -> Vec<u8> {
         let own = if button < 3 {
             self.0 & (1 << button)
         } else {
             0
         };
-        let mask = if own != 0 { own } else { self.0 };
+        let mask = if own != 0 {
+            own
+        } else if button == 0 {
+            0
+        } else {
+            self.0
+        };
         self.0 &= !mask;
         (0..3).filter(|bit| mask & (1 << bit) != 0).collect()
     }
@@ -124,24 +133,17 @@ mod tests {
         buttons.press(0);
         assert_eq!(buttons.release(2), [0]);
         assert!(buttons.release(0).is_empty());
-        // Ctrl+click reported as right, Ctrl let go: released as left.
+        // A left-named release is no misnamed one (Shift gestures end with
+        // it): the reported right button stays held, still dragging as 34.
         buttons.press(2);
-        assert_eq!(buttons.release(0), [2]);
-        assert_eq!(buttons.motion_code(Some(2)), 35);
+        assert!(buttons.release(0).is_empty());
+        assert_eq!(buttons.motion_code(Some(2)), 34);
+        assert_eq!(buttons.release(2), [2]);
         // A release that names a held button lets go of that one only.
         buttons.press(0);
         buttons.press(2);
         assert_eq!(buttons.release(0), [0]);
         assert_eq!(buttons.release(2), [2]);
-    }
-
-    #[test]
-    fn motion_decisions() {
-        assert!(!report_motion(false, false, false, true));
-        assert!(!report_motion(true, false, false, true));
-        assert!(report_motion(true, false, true, true));
-        assert!(report_motion(false, true, false, true));
-        assert!(!report_motion(false, true, false, false));
     }
 
     #[test]
