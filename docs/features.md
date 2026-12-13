@@ -514,6 +514,12 @@ Beside the permission chip, with a Gentle Shell newer than 4.8.0: "Review on / o
 
 ---
 
+### Engram vault — Credentials the session may use, switched by you
+
+Beside the permission chip, with a Gentle Shell that offers the vault and a vault on the machine: "Vault locked", or "Vault · 2 on" with how many entries this session may use. Its card unlocks the vault (Gentle Shell then asks for the passphrase in a masked field over the composer; it goes only to this session and is never stored, shown or copied), lists each entry with its kind and destination and a switch, and locks it again. Every entry starts off, a switch only moves when Gentle Shell says it did, and an entry changed since you switched it on shows off with a note until you switch it on again. The agent cannot unlock the vault or switch an entry on, and you are only asked for the passphrase when you pressed Unlock. A session on another machine is unlocked from that machine. Hidden on a Gentle Shell without the vault methods.
+
+---
+
 ### Where agents run — WSL2, a Linux VM or a container
 
 Configuration → General → **Where agents run** keeps the app as the native frontend and runs your agents, terminals, git and Setup elsewhere: on **WSL** (Windows: pick a distro; the ones with `gentle-shell` are marked, and the default one that has it is suggested) or through a **Command** that reaches another environment (OrbStack `orb -m dev --`, Lima `limactl shell dev`, a container `docker exec -i dev`). A project opened from `\\wsl.localhost\<distro>\` always runs in that distro. Setup checks Node.js, Gentle Shell and your providers there and opens a terminal there to fix what's missing; signing in to a provider is `/login` in that terminal. Engram, Maestro, Gentle Tower and the music player install and run there too. In WSL, Configuration, sessions and usage read the distro's own Gentle Shell home. Open agent tabs stay where they started.

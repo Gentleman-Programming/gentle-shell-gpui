@@ -30,7 +30,8 @@ use pi_rpc::desktop_rpc::{
     StatsRange, StatsScope, StatusSeverity, SubagentThread, SwitchSessionResult, Telemetry,
     TelemetryToggle, ThreadItem, UpdateState, UsageLimit, UsageLimitScope, UsageRefresh,
     UsageResetAt, UsageStatsDay, UsageStatsModel, UsageStatsProvider, UsageStatsTotals,
-    UsageStatsTruncated, UsageStatus, UsageWindow, WIDGET_KEY, decode_payload, decode_widget,
+    UsageStatsTruncated, UsageStatus, UsageWindow, VaultEntry, VaultEntryKind, VaultState,
+    WIDGET_KEY, decode_payload, decode_widget,
 };
 use pi_rpc::{Response, UiMethod, UiRequest};
 use serde_json::{Value, json};
@@ -4940,7 +4941,7 @@ fn capabilities_expose_the_profile_apply_method_and_event() {
 
 /// The `capabilities` methods of Gentle Shell 5.0.0 plus the telemetry
 /// slice of upstream main, as the spec and a live backend list them.
-const MAIN_METHODS: [&str; 34] = [
+const MAIN_METHODS: [&str; 38] = [
     "capabilities",
     "get_snapshot",
     "get_config",
@@ -4975,6 +4976,10 @@ const MAIN_METHODS: [&str; 34] = [
     "reload_credentials",
     "get_telemetry",
     "set_telemetry",
+    "get_vault_state",
+    "unlock_vault",
+    "set_vault_grant",
+    "lock_vault",
 ];
 const MAIN_EVENTS: [&str; 10] = [
     "config_changed",
@@ -5014,7 +5019,7 @@ const RELEASE_4_8_EVENTS: [&str; 7] = [
     "profile_applied",
     "agents_update",
 ];
-const NEW_METHODS: [DesktopMethod; 20] = [
+const NEW_METHODS: [DesktopMethod; 24] = [
     DesktopMethod::GetJobOutput,
     DesktopMethod::GetSubagentThread,
     DesktopMethod::ListSessions,
@@ -5035,6 +5040,10 @@ const NEW_METHODS: [DesktopMethod; 20] = [
     DesktopMethod::ReloadCredentials,
     DesktopMethod::GetTelemetry,
     DesktopMethod::SetTelemetry,
+    DesktopMethod::GetVaultState,
+    DesktopMethod::UnlockVault,
+    DesktopMethod::SetVaultGrant,
+    DesktopMethod::LockVault,
 ];
 
 fn capabilities_of(methods: &[&str], events: &[&str]) -> Capabilities {
@@ -5194,6 +5203,7 @@ fn new_methods_with_required_params_only_come_from_their_typed_requests() {
         DesktopMethod::SetReviewMode,
         DesktopMethod::SetBackgroundSubagents,
         DesktopMethod::SetTelemetry,
+        DesktopMethod::SetVaultGrant,
     ] {
         assert_eq!(
             DesktopRequest::new("desktop-1", method, json!({})),
@@ -5218,6 +5228,9 @@ fn new_methods_with_required_params_only_come_from_their_typed_requests() {
         DesktopMethod::GetAuthStatus,
         DesktopMethod::ReloadCredentials,
         DesktopMethod::GetTelemetry,
+        DesktopMethod::GetVaultState,
+        DesktopMethod::UnlockVault,
+        DesktopMethod::LockVault,
     ] {
         let mut session = DesktopSession::new();
         let request = session.issue(method).unwrap();
@@ -5550,6 +5563,207 @@ fn telemetry_errors_are_typed_and_never_retryable() {
             Err(DesktopRpcError::RemoteError(DesktopErrorInfo {
                 code: code.as_str().into(),
                 message: "it failed".into(),
+            }))
+        );
+    }
+}
+
+// --- the Engram vault ----------------------------------------------------
+
+fn vault_unlocked() -> Value {
+    json!({ "exists": true, "unlocked": true, "entries": [
+        { "name": "prod", "kind": "ssh-target", "destination": "deploy@prod.example", "on": true, "changed": false },
+        { "name": "api", "kind": "http-credential", "destination": "https://api.example", "on": false, "changed": true },
+        { "name": "portal", "kind": "web-login", "destination": "https://portal.example", "on": false, "changed": false },
+    ]})
+}
+
+#[test]
+fn vault_requests_use_the_exact_wire_names_and_never_carry_a_passphrase() {
+    assert_eq!(
+        DesktopRequest::get_vault_state("desktop-1")
+            .unwrap()
+            .payload(),
+        payload("desktop-1", "get_vault_state", "{}")
+    );
+    assert_eq!(
+        DesktopRequest::unlock_vault("desktop-2").unwrap().payload(),
+        payload("desktop-2", "unlock_vault", "{}")
+    );
+    assert_eq!(
+        DesktopRequest::set_vault_grant("desktop-3", "prod", true)
+            .unwrap()
+            .payload(),
+        payload(
+            "desktop-3",
+            "set_vault_grant",
+            r#"{"entry":"prod","on":true}"#
+        )
+    );
+    assert_eq!(
+        DesktopRequest::lock_vault("desktop-4").unwrap().payload(),
+        payload("desktop-4", "lock_vault", "{}")
+    );
+    let mut session = DesktopSession::new();
+    assert_eq!(
+        session
+            .issue_set_vault_grant("api", false)
+            .unwrap()
+            .payload(),
+        payload(
+            "desktop-1",
+            "set_vault_grant",
+            r#"{"entry":"api","on":false}"#
+        )
+    );
+    // An empty entry name never produces a request, nor occupies the slot.
+    let mut session = DesktopSession::new();
+    assert_eq!(
+        session.issue_set_vault_grant("", true),
+        Err(DesktopRpcError::InvalidId(DesktopMethod::SetVaultGrant))
+    );
+    assert_eq!(session.pending(), None);
+}
+
+#[test]
+fn vault_state_decodes_locked_and_unlocked() {
+    let locked = ok_response(json!({ "exists": true, "unlocked": false, "entries": [] }))
+        .vault_state()
+        .unwrap();
+    assert_eq!(
+        locked,
+        VaultState {
+            exists: true,
+            unlocked: false,
+            entries: Vec::new(),
+        }
+    );
+    let unlocked = ok_response(vault_unlocked()).vault_state().unwrap();
+    assert!(unlocked.unlocked);
+    assert_eq!(
+        unlocked.entries[0],
+        VaultEntry {
+            name: "prod".into(),
+            kind: VaultEntryKind::SshTarget,
+            destination: "deploy@prod.example".into(),
+            on: true,
+            changed: false,
+        }
+    );
+    assert_eq!(unlocked.entries[1].kind, VaultEntryKind::HttpCredential);
+    assert!(unlocked.entries[1].changed);
+    assert_eq!(unlocked.entries[2].kind, VaultEntryKind::WebLogin);
+    assert_eq!(unlocked.granted(), 1);
+    // A kind this client does not know yet still lists, as sent.
+    let mut newer = vault_unlocked();
+    newer["entries"][0]["kind"] = json!("smtp-relay");
+    let newer = ok_response(newer).vault_state().unwrap();
+    assert_eq!(
+        newer.entries[0].kind,
+        VaultEntryKind::Other("smtp-relay".into())
+    );
+    assert_eq!(newer.entries[0].kind.as_str(), "smtp-relay");
+}
+
+#[test]
+fn vault_state_rejects_missing_or_wrongly_typed_fields() {
+    let entry = json!({ "name": "prod", "kind": "ssh-target", "destination": "d", "on": true, "changed": false });
+    let mut broken = Vec::new();
+    for field in ["exists", "unlocked", "entries"] {
+        let mut data = json!({ "exists": true, "unlocked": true, "entries": [entry.clone()] });
+        data.as_object_mut().unwrap().remove(field);
+        broken.push(data);
+    }
+    for field in ["name", "kind", "destination", "on", "changed"] {
+        let mut wrong = entry.clone();
+        wrong.as_object_mut().unwrap().remove(field);
+        broken.push(json!({ "exists": true, "unlocked": true, "entries": [wrong] }));
+        let mut typed = entry.clone();
+        typed[field] = if matches!(field, "on" | "changed") {
+            json!("yes")
+        } else {
+            json!(1)
+        };
+        broken.push(json!({ "exists": true, "unlocked": true, "entries": [typed] }));
+    }
+    broken.push(json!({ "exists": "true", "unlocked": true, "entries": [] }));
+    broken.push(json!({ "exists": true, "unlocked": 0, "entries": [] }));
+    broken.push(json!({ "exists": true, "unlocked": true, "entries": {} }));
+    broken.push(json!([]));
+    for data in broken {
+        let error = ok_response(data.clone()).vault_state().unwrap_err();
+        assert!(
+            matches!(error, DesktopRpcError::MalformedPayload(_)),
+            "{data}: {error}"
+        );
+    }
+}
+
+#[test]
+fn vault_events_decode_the_exact_names_and_payloads() {
+    let changed = some_event(4, "vault_state_changed", vault_unlocked());
+    assert_eq!(changed.vault_state_changed().unwrap().entries.len(), 3);
+    assert!(
+        some_event(5, "telemetry_changed", vault_unlocked())
+            .vault_state_changed()
+            .is_err()
+    );
+    assert!(
+        some_event(6, "vault_state_changed", json!({ "exists": true }))
+            .vault_state_changed()
+            .is_err()
+    );
+
+    let nonce = "0123456789abcdefABCDEF0123456789";
+    let requested = some_event(7, "vault_passphrase_requested", json!({ "nonce": nonce }));
+    assert_eq!(requested.vault_passphrase_requested().unwrap(), nonce);
+    assert!(
+        some_event(8, "vault_state_changed", json!({ "nonce": nonce }))
+            .vault_passphrase_requested()
+            .is_err()
+    );
+    for data in [
+        json!({}),
+        json!({ "nonce": 1 }),
+        json!({ "nonce": "" }),
+        json!({ "nonce": "0123456789abcdef" }),
+        json!({ "nonce": "0123456789abcdef0123456789abcdef0" }),
+        json!({ "nonce": "0123456789abcdef0123456789abcdeg" }),
+    ] {
+        assert!(
+            some_event(9, "vault_passphrase_requested", data.clone())
+                .vault_passphrase_requested()
+                .is_err(),
+            "{data}"
+        );
+    }
+}
+
+#[test]
+fn vault_errors_are_typed_and_never_retryable() {
+    for code in [
+        DesktopErrorCode::InvalidRequest,
+        DesktopErrorCode::VaultMissing,
+        DesktopErrorCode::VaultAlreadyUnlocked,
+        DesktopErrorCode::VaultCancelled,
+        DesktopErrorCode::VaultWrongPassphrase,
+        DesktopErrorCode::VaultUnavailable,
+        DesktopErrorCode::VaultLocked,
+        DesktopErrorCode::VaultEntryUnknown,
+        DesktopErrorCode::VaultBusyRefused,
+    ] {
+        assert!(!code.is_retryable(), "{code}");
+        let error = record_response(
+            decode_widget(&widget(&error_line("desktop-3", code.as_str(), "refused")))
+                .unwrap()
+                .unwrap(),
+        );
+        assert_eq!(error.error().unwrap().kind(), Some(code));
+        assert_eq!(
+            error.vault_state(),
+            Err(DesktopRpcError::RemoteError(DesktopErrorInfo {
+                code: code.as_str().into(),
+                message: "refused".into(),
             }))
         );
     }
@@ -7072,6 +7286,14 @@ fn every_documented_error_code_is_typed() {
         "telemetry_command_failed",
         "telemetry_output_invalid",
         "telemetry_policy_unsupported",
+        "vault_missing",
+        "vault_already_unlocked",
+        "vault_cancelled",
+        "vault_wrong_passphrase",
+        "vault_unavailable",
+        "vault_locked",
+        "vault_entry_unknown",
+        "vault_busy_refused",
         "not_found",
         "internal_error",
     ];

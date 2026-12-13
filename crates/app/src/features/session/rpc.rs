@@ -20,6 +20,7 @@ use super::state::desktop::permission::Applied as PermissionApplied;
 use super::state::desktop::review::Applied as ReviewApplied;
 use super::state::desktop::subscription::Applied as SubscriptionApplied;
 use super::state::desktop::supervision::Applied as SupervisionApplied;
+use super::state::desktop::vault::Applied as VaultApplied;
 use super::state::desktop::{self, Applied as DesktopApplied, Send as DesktopSend};
 use super::state::{BackendStatus, Link, ModelInfo, Preload, Provisional};
 use super::{SessionEvent, SessionView, attachments, builtins};
@@ -37,7 +38,8 @@ const DESKTOP_TIMEOUT: Duration = Duration::from_secs(10);
 /// The reads that may legitimately take longer: a listing or stats scan
 /// reads every session file in scope, a switch replaces the session, an
 /// update refresh is bounded by the server's own 15-second deadline, and a
-/// status read audits every managed asset file.
+/// status read audits every managed asset file. An `unlock_vault` gets it
+/// too: its timer only runs until the passphrase prompt arrives.
 const DESKTOP_SLOW_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn desktop_timeout(method: DesktopMethod) -> Duration {
@@ -46,7 +48,8 @@ fn desktop_timeout(method: DesktopMethod) -> Duration {
         | DesktopMethod::SwitchSession
         | DesktopMethod::GetUsageStats
         | DesktopMethod::GetUpdateStatus
-        | DesktopMethod::GetStatus => DESKTOP_SLOW_TIMEOUT,
+        | DesktopMethod::GetStatus
+        | DesktopMethod::UnlockVault => DESKTOP_SLOW_TIMEOUT,
         _ => DESKTOP_TIMEOUT,
     }
 }
@@ -388,6 +391,59 @@ impl SessionView {
         cx.notify();
     }
 
+    /// Act on a vault decision: say what failed, send what the slice asked
+    /// for, and redraw the chip.
+    pub(super) fn apply_vault(&mut self, applied: VaultApplied, cx: &mut Context<Self>) {
+        if let Some(report) = applied.report {
+            let words = desktop::vault::Words::read(cx);
+            self.transcript
+                .notice(NoticeLevel::Warning, report.message(&words));
+        }
+        self.send_desktop(applied.sends, cx);
+        let resync = self.desktop.flush_resync();
+        self.send_desktop(resync, cx);
+        cx.notify();
+    }
+
+    /// Send what the vault slice owes once the channel is free.
+    pub(super) fn sync_vault(&mut self, cx: &mut Context<Self>) {
+        let applied = self.desktop.vault_pump();
+        if !applied.sends.is_empty() || applied.report.is_some() {
+            self.apply_vault(applied, cx);
+        }
+    }
+
+    /// Ask to unlock the vault: the session then asks for the passphrase.
+    pub(super) fn unlock_vault(&mut self, cx: &mut Context<Self>) {
+        if self.desktop.vault_mut().unlock() {
+            self.sync_vault(cx);
+        }
+        cx.notify();
+    }
+
+    /// Ask to switch `entry` on or off for this session. The switch moves
+    /// only when the server says so.
+    pub(super) fn set_vault_grant(&mut self, entry: &str, on: bool, cx: &mut Context<Self>) {
+        if self.desktop.vault_mut().set_grant(entry, on) {
+            self.sync_vault(cx);
+        }
+        cx.notify();
+    }
+
+    /// Ask to lock the vault.
+    pub(super) fn lock_vault(&mut self, cx: &mut Context<Self>) {
+        if self.desktop.vault_mut().lock() {
+            self.sync_vault(cx);
+        }
+        cx.notify();
+    }
+
+    /// Read the vault again: the chip opened.
+    pub(super) fn refresh_vault(&mut self, cx: &mut Context<Self>) {
+        self.desktop.vault_mut().refresh();
+        self.sync_vault(cx);
+    }
+
     /// Send what the review slice owes once the channel is free.
     pub(super) fn sync_review(&mut self, cx: &mut Context<Self>) {
         if !self.asks_on_its_own() {
@@ -662,16 +718,7 @@ impl SessionView {
             self.expire_desktop(generation, method, cx);
             return;
         }
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(desktop_timeout(method))
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                // Only its own request: a newer one has another generation.
-                this.expire_desktop(generation, method, cx);
-            });
-        })
-        .detach();
+        self.arm_desktop_timer(generation, method, cx);
         self.request(
             send.request.prompt_command(),
             cx,
@@ -706,6 +753,28 @@ impl SessionView {
 
     /// A pending timeout fired: hand it to the slice that issued the request,
     /// so a probe timer never abandons a permission request and vice versa.
+    /// Expire the request `generation` of `method` once its timeout passes.
+    fn arm_desktop_timer(&self, generation: u64, method: DesktopMethod, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(desktop_timeout(method))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                // Only its own request: a newer one has another generation.
+                this.expire_desktop(generation, method, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// The vault passphrase prompt went away before the `unlock_vault`
+    /// reply: the unlock times out again from now.
+    pub(super) fn vault_prompt_closed(&mut self, cx: &mut Context<Self>) {
+        if let Some(generation) = self.desktop.vault_mut().prompt_closed() {
+            self.arm_desktop_timer(generation, DesktopMethod::UnlockVault, cx);
+        }
+    }
+
     fn expire_desktop(&mut self, generation: u64, method: DesktopMethod, cx: &mut Context<Self>) {
         match method {
             // The core channel, and `get_changes`/`get_change_diff`, which
@@ -748,6 +817,13 @@ impl SessionView {
                 let applied = self.desktop.review_expire(generation);
                 self.apply_review(applied, cx);
             }
+            DesktopMethod::GetVaultState
+            | DesktopMethod::UnlockVault
+            | DesktopMethod::SetVaultGrant
+            | DesktopMethod::LockVault => {
+                let applied = self.desktop.vault_expire(generation);
+                self.apply_vault(applied, cx);
+            }
             DesktopMethod::GetJobOutput | DesktopMethod::GetSubagentThread => {
                 let applied = self.desktop.output_expire(generation);
                 self.apply_output(applied, cx);
@@ -773,6 +849,7 @@ impl SessionView {
         // output read.
         self.sync_config(cx);
         self.sync_review(cx);
+        self.sync_vault(cx);
         self.sync_output(cx);
     }
 
@@ -827,6 +904,13 @@ impl SessionView {
                 let applied = self.desktop.review_outer(generation, handled);
                 self.apply_review(applied, cx);
             }
+            DesktopMethod::GetVaultState
+            | DesktopMethod::UnlockVault
+            | DesktopMethod::SetVaultGrant
+            | DesktopMethod::LockVault => {
+                let applied = self.desktop.vault_outer(generation, handled);
+                self.apply_vault(applied, cx);
+            }
             DesktopMethod::GetJobOutput | DesktopMethod::GetSubagentThread => {
                 let applied = self.desktop.output_outer(generation, handled);
                 self.apply_output(applied, cx);
@@ -849,6 +933,7 @@ impl SessionView {
         }
         self.sync_config(cx);
         self.sync_review(cx);
+        self.sync_vault(cx);
         self.sync_output(cx);
     }
 
@@ -991,7 +1076,12 @@ impl SessionView {
     /// and the draft stay. Any other one (compacted, another session) starts
     /// the view over. Whether a turn runs comes from the snapshot's state:
     /// the events that said so may never have reached the tab.
-    pub(super) fn apply_snapshot(&mut self, snapshot: &Value, cx: &mut Context<Self>) {
+    pub(super) fn apply_snapshot(
+        &mut self,
+        snapshot: &Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.reconnecting = false;
         self.waking = None;
         let all = snapshot["messages"].as_array();
@@ -1014,7 +1104,7 @@ impl SessionView {
         if !continues {
             self.reset_conversation();
         }
-        self.extension.dialogs.clear();
+        self.clear_dialogs(window, cx);
         self.apply_state(&snapshot["state"]);
         if let Some(messages) = messages {
             self.apply_messages(messages);

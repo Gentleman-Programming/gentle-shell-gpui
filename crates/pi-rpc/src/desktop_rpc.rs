@@ -114,6 +114,121 @@ mod stats;
 mod status;
 mod telemetry;
 mod updates;
+mod vault {
+    //! `get_vault_state`, `unlock_vault`, `set_vault_grant` and `lock_vault`:
+    //! the Engram credential vault a person unlocks once and whose entries they
+    //! switch on and off for one session. All four answer the same state, and
+    //! `vault_state_changed` carries it after every change, whoever made it.
+    //!
+    //! No request ever carries the passphrase: after `unlock_vault` the session
+    //! sends `vault_passphrase_requested` with a fresh nonce, then asks with an
+    //! `input` dialog titled [`crate::VAULT_PASSPHRASE_TITLE`] followed by that
+    //! nonce, which only the window that asked answers.
+
+    use super::{DesktopMethod, DesktopRpcError, decode_data};
+    use serde::Deserialize;
+    use serde_json::{Value, json};
+
+    /// What an entry gives access to. A kind this client does not know yet is
+    /// kept as sent, so a newer Gentle Shell's entries still list.
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    pub enum VaultEntryKind {
+        SshTarget,
+        HttpCredential,
+        WebLogin,
+        Other(String),
+    }
+
+    impl VaultEntryKind {
+        /// The wire name.
+        pub fn as_str(&self) -> &str {
+            match self {
+                Self::SshTarget => "ssh-target",
+                Self::HttpCredential => "http-credential",
+                Self::WebLogin => "web-login",
+                Self::Other(kind) => kind,
+            }
+        }
+    }
+
+    impl From<String> for VaultEntryKind {
+        fn from(kind: String) -> Self {
+            match kind.as_str() {
+                "ssh-target" => Self::SshTarget,
+                "http-credential" => Self::HttpCredential,
+                "web-login" => Self::WebLogin,
+                _ => Self::Other(kind),
+            }
+        }
+    }
+
+    impl<'de> Deserialize<'de> for VaultEntryKind {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            String::deserialize(deserializer).map(Self::from)
+        }
+    }
+
+    /// One vault entry as the session lists it: never a secret, only what it
+    /// opens and whether this session may use it. `changed` is an entry modified
+    /// since it was switched on: the session shows it off until switched on
+    /// again.
+    #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+    pub struct VaultEntry {
+        pub name: String,
+        pub kind: VaultEntryKind,
+        pub destination: String,
+        pub on: bool,
+        pub changed: bool,
+    }
+
+    /// The answer of every vault method and the `vault_state_changed` payload.
+    /// `entries` is empty while the vault is locked.
+    #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+    pub struct VaultState {
+        pub exists: bool,
+        pub unlocked: bool,
+        pub entries: Vec<VaultEntry>,
+    }
+
+    impl VaultState {
+        pub(super) fn from_data(data: &Value) -> Result<Self, DesktopRpcError> {
+            decode_data(data)
+        }
+
+        /// How many entries this session may use now.
+        pub fn granted(&self) -> usize {
+            self.entries.iter().filter(|entry| entry.on).count()
+        }
+    }
+
+    /// The `vault_passphrase_requested` payload: exactly 32 hex characters
+    /// naming the one passphrase prompt that follows.
+    pub(super) fn nonce_from_data(data: &Value) -> Result<String, DesktopRpcError> {
+        #[derive(Deserialize)]
+        struct Requested {
+            nonce: String,
+        }
+        let Requested { nonce } = decode_data(data)?;
+        if nonce.len() != 32 || !nonce.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(DesktopRpcError::MalformedPayload(
+                "a vault passphrase nonce is 32 hex characters".into(),
+            ));
+        }
+        Ok(nonce)
+    }
+
+    /// The `set_vault_grant` params: exactly `{ entry, on }`, with a non-empty
+    /// entry name.
+    pub(super) fn set_vault_grant_params(entry: &str, on: bool) -> Result<Value, DesktopRpcError> {
+        if entry.is_empty() {
+            return Err(DesktopRpcError::InvalidId(DesktopMethod::SetVaultGrant));
+        }
+        Ok(json!({ "entry": entry, "on": on }))
+    }
+}
 
 pub use auth::{AuthSource, AuthStatus, AuthType, ProviderAuth, ReloadCredentials};
 pub use background::{
@@ -162,6 +277,7 @@ pub use updates::{
     PackageKind, PackageScope, PackageUpdate, PackageUpdateState, PackagesUpdate, PiUpdate,
     ShellChannel, ShellUpdate, UpdateState, UpdateStatus,
 };
+pub use vault::{VaultEntry, VaultEntryKind, VaultState};
 
 /// Schema of the inner request, response and event records.
 pub const SCHEMA: &str = "gentle-shell.desktop-rpc/v1";
@@ -224,14 +340,19 @@ pub enum DesktopMethod {
     ReloadCredentials,
     GetTelemetry,
     SetTelemetry,
+    GetVaultState,
+    UnlockVault,
+    SetVaultGrant,
+    LockVault,
 }
 
 impl DesktopMethod {
     /// Every method this client knows, in the order `capabilities` lists
     /// them on Gentle Shell 5.0.0 (the telemetry pair is last, as upstream
-    /// main lists it). Which ones a peer offers is only what its
-    /// `capabilities` say: Gentle Shell 4.8.0 offers fourteen of them.
-    pub const ALL: [Self; 34] = [
+    /// main lists it), then the Engram vault's four. Which ones a peer
+    /// offers is only what its `capabilities` say: Gentle Shell 4.8.0 offers
+    /// fourteen of them.
+    pub const ALL: [Self; 38] = [
         Self::Capabilities,
         Self::GetSnapshot,
         Self::GetConfig,
@@ -266,6 +387,10 @@ impl DesktopMethod {
         Self::ReloadCredentials,
         Self::GetTelemetry,
         Self::SetTelemetry,
+        Self::GetVaultState,
+        Self::UnlockVault,
+        Self::SetVaultGrant,
+        Self::LockVault,
     ];
 
     /// The wire name of the method.
@@ -305,6 +430,10 @@ impl DesktopMethod {
             Self::ReloadCredentials => "reload_credentials",
             Self::GetTelemetry => "get_telemetry",
             Self::SetTelemetry => "set_telemetry",
+            Self::GetVaultState => "get_vault_state",
+            Self::UnlockVault => "unlock_vault",
+            Self::SetVaultGrant => "set_vault_grant",
+            Self::LockVault => "lock_vault",
         }
     }
 
@@ -312,8 +441,8 @@ impl DesktopMethod {
     /// constructor: the config methods name a store, never a path,
     /// `apply_profile` takes exactly its documented keys, and the methods with
     /// a required param (an id, a root and path, a review or
-    /// background-subagents change, a telemetry write) would only be refused by the server with
-    /// `{}`, so the generic `params` path is closed to them.
+    /// background-subagents change, a telemetry write, a vault grant) would only be refused by the
+    /// server with `{}`, so the generic `params` path is closed to them.
     fn requires_typed_params(self) -> bool {
         matches!(
             self,
@@ -327,6 +456,7 @@ impl DesktopMethod {
                 | Self::SetReviewMode
                 | Self::SetBackgroundSubagents
                 | Self::SetTelemetry
+                | Self::SetVaultGrant
         )
     }
 
@@ -367,6 +497,10 @@ impl DesktopMethod {
             "reload_credentials" => Ok(Self::ReloadCredentials),
             "get_telemetry" => Ok(Self::GetTelemetry),
             "set_telemetry" => Ok(Self::SetTelemetry),
+            "get_vault_state" => Ok(Self::GetVaultState),
+            "unlock_vault" => Ok(Self::UnlockVault),
+            "set_vault_grant" => Ok(Self::SetVaultGrant),
+            "lock_vault" => Ok(Self::LockVault),
             other => Err(DesktopRpcError::UnsupportedMethod(other.to_string())),
         }
     }
@@ -960,6 +1094,38 @@ impl DesktopRequest {
         )
     }
 
+    /// The `get_vault_state` request. It takes no params.
+    pub fn get_vault_state(request_id: impl Into<String>) -> Result<Self, DesktopRpcError> {
+        Self::new(request_id, DesktopMethod::GetVaultState, json!({}))
+    }
+
+    /// The `unlock_vault` request. It takes no params: the passphrase never
+    /// travels in a request (the prompt line may be stored), the session asks
+    /// for it with an `input` dialog titled [`crate::VAULT_PASSPHRASE_TITLE`]
+    /// and a nonce (see [`DesktopEvent::vault_passphrase_requested`]).
+    pub fn unlock_vault(request_id: impl Into<String>) -> Result<Self, DesktopRpcError> {
+        Self::new(request_id, DesktopMethod::UnlockVault, json!({}))
+    }
+
+    /// The `set_vault_grant` request: exactly `{ entry, on }`; an empty entry
+    /// name is refused before sending.
+    pub fn set_vault_grant(
+        request_id: impl Into<String>,
+        entry: &str,
+        on: bool,
+    ) -> Result<Self, DesktopRpcError> {
+        Self::build(
+            request_id,
+            DesktopMethod::SetVaultGrant,
+            vault::set_vault_grant_params(entry, on)?,
+        )
+    }
+
+    /// The `lock_vault` request. It takes no params.
+    pub fn lock_vault(request_id: impl Into<String>) -> Result<Self, DesktopRpcError> {
+        Self::new(request_id, DesktopMethod::LockVault, json!({}))
+    }
+
     /// A request for a known method, validated against the id and size limits
     /// before anything reaches the transport. The config methods are refused
     /// here: their params come only from [`Self::get_config`] and
@@ -1107,6 +1273,14 @@ wire_enum! {
         TelemetryCommandFailed => "telemetry_command_failed",
         TelemetryOutputInvalid => "telemetry_output_invalid",
         TelemetryPolicyUnsupported => "telemetry_policy_unsupported",
+        VaultMissing => "vault_missing",
+        VaultAlreadyUnlocked => "vault_already_unlocked",
+        VaultCancelled => "vault_cancelled",
+        VaultWrongPassphrase => "vault_wrong_passphrase",
+        VaultUnavailable => "vault_unavailable",
+        VaultLocked => "vault_locked",
+        VaultEntryUnknown => "vault_entry_unknown",
+        VaultBusyRefused => "vault_busy_refused",
         NotFound => "not_found",
         InternalError => "internal_error",
     }
@@ -1322,6 +1496,12 @@ impl DesktopResponse {
         Telemetry::from_data(self.data()?)
     }
 
+    /// The response to any of the four vault methods: the vault's state
+    /// after it.
+    pub fn vault_state(&self) -> Result<VaultState, DesktopRpcError> {
+        VaultState::from_data(self.data()?)
+    }
+
     fn data(&self) -> Result<&Value, DesktopRpcError> {
         self.result
             .as_ref()
@@ -1415,6 +1595,22 @@ impl DesktopEvent {
     pub fn telemetry_changed(&self) -> Result<Telemetry, DesktopRpcError> {
         expect_event(self, "telemetry_changed")?;
         Telemetry::from_data(&self.data)
+    }
+
+    /// Decode the data of a `vault_state_changed` event, verifying the exact
+    /// event name before the shape, exactly like [`Self::agents_update`].
+    pub fn vault_state_changed(&self) -> Result<VaultState, DesktopRpcError> {
+        expect_event(self, "vault_state_changed")?;
+        VaultState::from_data(&self.data)
+    }
+
+    /// Decode the nonce of a `vault_passphrase_requested` event: the session
+    /// sends it right before the passphrase prompt titled
+    /// `gentle-shell.vault-passphrase/v1:<nonce>`, which only a window whose
+    /// `unlock_vault` is pending may show, once.
+    pub fn vault_passphrase_requested(&self) -> Result<String, DesktopRpcError> {
+        expect_event(self, "vault_passphrase_requested")?;
+        vault::nonce_from_data(&self.data)
     }
 }
 
@@ -4017,6 +4213,20 @@ impl DesktopSession {
         self.issue_with(
             DesktopMethod::SetTelemetry,
             telemetry::set_telemetry_params(enabled),
+        )
+    }
+
+    /// Issue `set_vault_grant` with exactly `{ entry, on }`, refusing an
+    /// empty entry name without occupying the session. The other vault
+    /// methods have no params and are issued with [`Self::issue`].
+    pub fn issue_set_vault_grant(
+        &mut self,
+        entry: &str,
+        on: bool,
+    ) -> Result<DesktopRequest, DesktopRpcError> {
+        self.issue_with(
+            DesktopMethod::SetVaultGrant,
+            vault::set_vault_grant_params(entry, on)?,
         )
     }
 

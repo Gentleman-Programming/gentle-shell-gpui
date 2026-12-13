@@ -34,6 +34,7 @@ pub(in crate::features::session) struct Live {
     pub(in crate::features::session) history_scroll: ScrollHandle,
     pub(super) permission_picker: bool,
     pub(super) review_picker: bool,
+    pub(super) vault_picker: bool,
     pub(super) model_cursor: usize,
     pub(super) model_query: String,
     pub(super) model_scroll: ScrollHandle,
