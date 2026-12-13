@@ -121,8 +121,9 @@ impl LinkGesture {
     fn new(cell: (usize, usize)) -> Self {
         Self { cell, moved: false }
     }
-    /// The grid cell under the pointer, `None` once it left the grid.
-    fn moved(&mut self, cell: Option<(usize, usize)>) {
+    /// Note the grid cell under the pointer, `None` once it left the grid:
+    /// the gesture counts as moved once that isn't the pressed cell.
+    fn track(&mut self, cell: Option<(usize, usize)>) {
         self.moved |= cell != Some(self.cell);
     }
     fn release(&self, modifier: bool) -> bool {
@@ -1118,6 +1119,8 @@ impl TerminalView {
         };
         if self.link_press.is_some() {
             self.selecting = false;
+            self.term.lock().selection = None;
+            cx.notify();
             return;
         }
         let mut term = self.term.lock();
@@ -1140,7 +1143,7 @@ impl TerminalView {
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         let cell = self.grid_cell(event.position);
         if let Some((gesture, point, side, _)) = self.link_press.as_mut() {
-            gesture.moved(cell);
+            gesture.track(cell);
             if gesture.moved && event.pressed_button == Some(MouseButton::Left) && !self.selecting {
                 self.term.lock().selection =
                     Some(Selection::new(SelectionType::Simple, *point, *side));
@@ -2079,6 +2082,30 @@ mod tests {
             selection,
             "a jitter within the cell doesn't start a selection"
         );
+    }
+
+    /// A modifier-click that opens a link clears the selection the click
+    /// replaces, as the plain click path would.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_link_click_clears_the_selection_it_replaces(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, origin, cell) = link_pane(cx, "see https://example.test/x end");
+        let from = cell_center(origin, cell, 0.);
+        let to = cell_center(origin, cell, 2.);
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        let selected = cx.update(|_, cx| view.read(cx).term.lock().selection_to_string());
+        assert!(
+            selected.is_some_and(|text| !text.is_empty()),
+            "text is selected first"
+        );
+        let at = cell_center(origin, cell, 6.);
+        let modifier = link_modifier(&mut cx);
+        cx.simulate_click(at, modifier);
+        assert_eq!(cx.opened_url().as_deref(), Some("https://example.test/x"));
+        let selection = cx.update(|_, cx| view.read(cx).term.lock().selection.is_none());
+        assert!(selection, "opening the link clears the selection");
     }
 
     /// An OSC 8 link whose destination is not a web page opens nothing,

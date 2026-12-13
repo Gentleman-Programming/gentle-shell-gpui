@@ -9,7 +9,9 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::{Term, cell::Flags};
 
-/// An absolute HTTP(S) URL with a well-formed authority.
+/// An absolute HTTP(S) URL with a well-formed authority. A host outside
+/// ASCII never opens: the authority parser rejects it. Its punycode form,
+/// an `xn--` host, is plain ASCII and opens.
 fn valid_http(uri: &str) -> bool {
     let scheme = uri
         .get(..8)
@@ -75,8 +77,10 @@ fn plain_url(token: &str) -> bool {
 
 /// The destination a modifier-click at `point` opens, `None` when the cell
 /// isn't a link. A plain-text URL is a whole whitespace-delimited token; a
-/// logical line wrapped over more than 64 grid rows (minified logs) is too
-/// long to rebuild safely, so nothing anywhere inside it opens.
+/// logical line wrapped over more than 64 grid rows (minified logs), or one
+/// whose rebuilt text would exceed 16,384 cells (the cap that binds first
+/// on very wide panes), is too long to rebuild safely, so nothing anywhere
+/// inside it opens.
 pub(super) fn link_at(term: &Term<Listener>, point: Point) -> Option<String> {
     let grid = term.grid();
     let cell = &grid[point];
@@ -301,6 +305,21 @@ mod tests {
             let start = if input.starts_with("word") { 5 } else { 0 };
             assert_eq!(at(&term, 0, start).as_deref(), Some(plain), "{input:?}");
         }
+    }
+
+    /// A link with a host outside ASCII never opens (the authority parser
+    /// rejects it); its punycode form, an `xn--` host, is plain ASCII and
+    /// opens.
+    #[test]
+    fn idn_hosts_open_only_in_punycode() {
+        let punycode = "https://xn--espaa-rta.test/";
+        let text = format!("see {punycode} end");
+        let term = terminal(&text, 120);
+        for col in 4..4 + punycode.len() {
+            assert_eq!(at(&term, 0, col).as_deref(), Some(punycode), "{col}");
+        }
+        never_opens("see https://españa.test/ end");
+        never_opens("https://café.test/x");
     }
 
     #[test]
