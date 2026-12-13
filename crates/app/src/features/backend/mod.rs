@@ -558,8 +558,8 @@ pub fn homes_for(choice: &Backend) -> Option<pi_rpc::Homes> {
     if !matches!(choice, Backend::Local | Backend::Wsl { .. }) {
         return None;
     }
-    let homes_of = HOMES_OF.lock().ok()?.clone();
-    let reads = match &homes_of {
+    let homes_of = HOMES_OF.lock().ok()?;
+    let reads = match &*homes_of {
         Some(backend) => backend == choice,
         None => *choice == Backend::Local,
     };
@@ -595,9 +595,8 @@ pub fn use_home(choice: &Backend, home: Option<&str>) {
         .map(|dir| PathBuf::from(choice.host_path(dir)))
         .filter(|dir| dir.is_dir())
         .map(pi_rpc::backend_homes);
-    if let Ok(mut homes_of) = HOMES_OF.lock() {
-        *homes_of = homes.is_some().then(|| choice.clone());
-    }
+    let mut homes_of = HOMES_OF.lock().unwrap_or_else(|e| e.into_inner());
+    *homes_of = homes.is_some().then(|| choice.clone());
     pi_rpc::use_backend_homes(homes);
 }
 
