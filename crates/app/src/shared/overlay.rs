@@ -152,7 +152,8 @@ impl LiveSlots {
     }
 
     /// Put in something that floats over the view's content (an island,
-    /// absolute): indicators it covers aren't drawn.
+    /// absolute): indicators it covers aren't drawn. Only the part of it
+    /// left visible by the clips it is drawn under covers anything.
     pub(crate) fn cover(&self) -> impl IntoElement {
         self.cover_holding(None)
     }
@@ -169,9 +170,10 @@ impl LiveSlots {
         canvas(
             move |bounds, window, _| {
                 let owner = window.current_view();
+                let shown = bounds.intersect(&window.content_mask().bounds);
                 slots.0.borrow_mut().covers.push(Cover {
                     owner,
-                    bounds,
+                    bounds: shown,
                     holds,
                 });
             },
@@ -292,9 +294,13 @@ impl Element for Indicators {
 mod tests {
     use std::rc::Rc;
 
-    use gpui_kit::{Bounds, ElementId, EntityId, IntoElement as _, Pixels, div, point, px, size};
+    use gpui_kit::{
+        AppContext as _, Bounds, Context, ElementId, Entity, EntityId, InteractiveElement as _,
+        IntoElement, ParentElement as _, Pixels, Render, Styled as _, TestAppContext, Window, div,
+        point, px, size,
+    };
 
-    use super::{Cover, Registry, Slot};
+    use super::{Cover, LiveLayer, LiveSlots, Registry, Slot};
 
     fn bounds(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
         Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
@@ -370,5 +376,53 @@ mod tests {
             holds: None,
         });
         assert_eq!(drawn(&registry), [wave]);
+    }
+
+    /// A cover far taller than the clip it sits in, and an indicator just
+    /// below that clip: on screen, nothing lies over it.
+    struct Host {
+        slots: LiveSlots,
+        layer: Entity<LiveLayer>,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.slots.clear(cx.entity_id());
+            div()
+                .relative()
+                .size_full()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .h(px(50.))
+                                .overflow_hidden()
+                                .child(div().relative().h(px(200.)).child(self.slots.cover())),
+                        )
+                        .child(div().mt(px(20.)).child(self.slots.slot("probe", || {
+                            div()
+                                .size(px(10.))
+                                .debug_selector(|| "probe".into())
+                                .into_any_element()
+                        }))),
+                )
+                .child(self.layer.clone())
+        }
+    }
+
+    #[gpui::test]
+    fn a_cover_hides_nothing_past_the_clip_it_is_drawn_under(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            let slots = LiveSlots::default();
+            let layer = cx.new(|_| LiveLayer::new(slots.clone()));
+            Host { slots, layer }
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("probe").is_some(),
+            "the clipped-away part of the cover lies over nothing"
+        );
     }
 }

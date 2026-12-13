@@ -68,6 +68,9 @@ pub type Deliver = Box<dyn FnOnce(String, &mut App)>;
 /// Who started a take, and where its text goes: into a composer's draft
 /// (through its [`Deliver`]), or onto the Test's row.
 pub enum Taker {
+    // Nothing in the app starts a composer's take while the voice toggle
+    // owns the composer's mic and keys; its tests still do.
+    #[cfg_attr(not(test), allow(dead_code))]
     Composer(Deliver),
     Test,
 }

@@ -53,6 +53,8 @@ gpui_kit::assets::icon_assets!(
         X,
         Zap,
         Paperclip,
+        // Configuration → Agent UI.
+        Shapes,
         // Configuration → Water reminder.
         Droplets,
         // Configuration → Keyboard.
@@ -107,6 +109,8 @@ gpui_kit::assets::icon_assets!(
         Music,
         SkipForward,
         Volume2,
+        // Composer voice dictation: the recording stop glyph.
+        CircleStop,
         Square,
         // The device panel.
         Apple,
@@ -134,6 +138,7 @@ gpui_kit::assets::icon_assets!(
         Table,
         ClipboardList,
         ListChecks,
+        CheckCheck,
         SquareKanban,
         ChartColumn,
         GripVertical,
@@ -389,10 +394,49 @@ impl AssetSource for AppAssets {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::AssetSource as _;
-    use gpui_kit::assets::IconName;
+    use super::*;
+    use gpui_kit::AssetSource;
 
-    use super::AppAssets;
+    /// Every glyph the composer's voice states render must be embedded: a
+    /// name outside the asset sets compiles but paints an empty button.
+    #[test]
+    fn voice_state_icons_are_embedded() {
+        for path in [
+            "icons/mic.svg",
+            "icons/circle-stop.svg",
+            "icons/loader-circle.svg",
+            "icons/download.svg",
+            "icons/check.svg",
+        ] {
+            let bytes = AppAssets
+                .load(path)
+                .unwrap_or_else(|error| panic!("{path} is not embedded: {error}"));
+            assert!(
+                bytes.is_some(),
+                "{path} must be embedded for the voice states"
+            );
+        }
+    }
+
+    #[test]
+    fn review_accept_all_icon_is_bundled() {
+        let path = gpui_kit::assets::IconName::CheckCheck.path();
+        let svg = AppAssets
+            .load(&path)
+            .unwrap()
+            .expect("Accept all icon is bundled");
+        assert!(std::str::from_utf8(&svg).unwrap().contains("<svg"));
+    }
+
+    #[test]
+    fn agent_ui_shapes_icon_is_bundled() {
+        let path = gpui_kit::assets::IconName::Shapes.path();
+        let svg = AppAssets
+            .load(&path)
+            .unwrap()
+            .expect("Agent UI icon is bundled");
+        assert!(std::str::from_utf8(&svg).unwrap().contains("<svg"));
+    }
 
     /// Every icon Configuration › Dictation draws resolves to an embedded
     /// SVG: one missing from both GPUI Kit's default bundle and
@@ -400,30 +444,30 @@ mod tests {
     #[test]
     fn the_dictation_page_s_icons_resolve_to_embedded_assets() {
         for icon in [
-            IconName::AudioLines,
-            IconName::Languages,
-            IconName::Speech,
-            IconName::HardDriveDownload,
-            IconName::CirclePower,
-            IconName::MessageCircle,
-            IconName::Maximize2,
-            IconName::Star,
-            IconName::ChevronDown,
-            IconName::Cpu,
-            IconName::Gauge,
-            IconName::Download,
-            IconName::Trash,
-            IconName::RefreshCw,
-            IconName::CircleCheck,
-            IconName::CircleAlert,
-            IconName::TriangleAlert,
-            IconName::Minus,
-            IconName::Plus,
-            IconName::X,
+            gpui_kit::assets::IconName::AudioLines,
+            gpui_kit::assets::IconName::Languages,
+            gpui_kit::assets::IconName::Speech,
+            gpui_kit::assets::IconName::HardDriveDownload,
+            gpui_kit::assets::IconName::CirclePower,
+            gpui_kit::assets::IconName::MessageCircle,
+            gpui_kit::assets::IconName::Maximize2,
+            gpui_kit::assets::IconName::Star,
+            gpui_kit::assets::IconName::ChevronDown,
+            gpui_kit::assets::IconName::Cpu,
+            gpui_kit::assets::IconName::Gauge,
+            gpui_kit::assets::IconName::Download,
+            gpui_kit::assets::IconName::Trash,
+            gpui_kit::assets::IconName::RefreshCw,
+            gpui_kit::assets::IconName::CircleCheck,
+            gpui_kit::assets::IconName::CircleAlert,
+            gpui_kit::assets::IconName::TriangleAlert,
+            gpui_kit::assets::IconName::Minus,
+            gpui_kit::assets::IconName::Plus,
+            gpui_kit::assets::IconName::X,
             // The composer's microphone, its bubble and the Test.
-            IconName::Mic,
-            IconName::MicOff,
-            IconName::Square,
+            gpui_kit::assets::IconName::Mic,
+            gpui_kit::assets::IconName::MicOff,
+            gpui_kit::assets::IconName::Square,
         ] {
             let path = icon.path();
             let bytes = AppAssets

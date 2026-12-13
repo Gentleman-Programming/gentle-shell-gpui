@@ -35,10 +35,17 @@ actions!(gentle, [ZoomIn, ZoomOut, ActualSize]);
 /// Key context of the workspace while pane mode is on.
 const PANE_MODE: &str = "GentleWorkspace && pane_mode";
 
+/// The fastest the window redraws while another app is in front: 15 fps,
+/// half of GPUI's default. An agent at work keeps the window drawing
+/// (streamed text, live indicators) while the person waits elsewhere, and
+/// every frame repaints the whole window, so behind other windows each
+/// costs the GPU as much as in front. Text and indicators stay current.
+const INACTIVE_FRAME: std::time::Duration = std::time::Duration::from_micros(66_667);
+
 /// The leader (one-shot) bindings as `(keystrokes, action)`, all built from
 /// `prefix` (the user's leader from `keymap.json`; `ctrl-space` by default).
 /// Bound without a context: the leader must start from whatever has focus.
-fn leader_bindings(prefix: &str) -> Vec<(String, Box<dyn Action>)> {
+pub(crate) fn leader_bindings(prefix: &str) -> Vec<(String, Box<dyn Action>)> {
     fn entry<A: Action>(prefix: &str, key: &str, action: A) -> (String, Box<dyn Action>) {
         (format!("{prefix} {key}"), Box::new(action))
     }
@@ -151,6 +158,7 @@ pub fn run(
         crate::features::dictation::shortcut::init(cx);
         crate::features::backend::init(cx);
         workspace::last_tab::init(cx);
+        workspace::remote_close::init(cx);
         workspace::tab_order::init(cx);
         crate::features::diagnostics::start(cx);
 
@@ -181,6 +189,7 @@ pub fn run(
                 traffic_light_position: Some(point(px(14.), px(11.))),
             }),
             app_id: Some("dev.gentle-shell.gpui".into()),
+            inactive_frame_interval: Some(INACTIVE_FRAME),
             #[cfg(target_os = "linux")]
             icon: crate::platform::icons::window_icon(),
             ..TitleBar::window_options()
@@ -210,11 +219,15 @@ pub fn run(
             });
             built = Some(workspace.clone());
             // The scene reads the shown tab's conversation.
+            // It holds still while that tab's agent works.
             let shown = workspace.clone();
+            let working = workspace.clone();
             cx.new(|_| {
-                crate::shared::backdrop::Shell::new(workspace, move |cx| {
-                    shown.read(cx).scene_app(cx)
-                })
+                crate::shared::backdrop::Shell::new(
+                    workspace,
+                    move |cx| shown.read(cx).scene_app(cx),
+                    move |cx| working.read(cx).scene_working(cx),
+                )
             })
         })
         .expect("failed to open the Gentle Shell window");
@@ -630,6 +643,10 @@ crate::app::shortcuts::define_shortcuts! {
     ("Navigation", "Restore maximized browser card", "escape", crate::features::browser::RestoreCard, Some(crate::features::browser::CONTEXT)),
     ("Agents", "Dismiss, or press twice to stop the response", "escape", session::Abort, Some("GentleSession && !pane_mode")),
     ("Agents", "Stop response", command("cmd-.", "ctrl-."), session::Stop, Some(session::CONTEXT)),
+    // The composer's mic toggle, while the composer has the keyboard (the
+    // handler keeps the keys for any other focus). Clear of the ctrl-space
+    // leader: shift makes it another chord.
+    ("Agents", "Toggle voice dictation", "ctrl-shift-space", session::ToggleVoice, Some(session::CONTEXT)),
     ("Agents", "Toggle Agents panel", command("cmd-shift-a", "ctrl-shift-a"), session::ToggleAgents, Some(session::CONTEXT)),
     // ⌘N in an agent: a new session in a new agent tab, as ⌘T, never in
     // place of the conversation it shows.
@@ -1706,5 +1723,40 @@ mod tests {
         });
         assert_eq!(resolve(cx, "ctrl-k", &in_agent), [OpenPalette.name()]);
         assert!(resolve(cx, "super-k", &in_agent).is_empty());
+    }
+
+    /// The dictation toggle binds ctrl-shift-space in the session, clear of
+    /// the plain ctrl-space leader.
+    #[gpui::test]
+    fn the_voice_toggle_binds_clear_of_the_leader(cx: &mut gpui_kit::TestAppContext) {
+        use gpui::{KeyContext, Keystroke};
+        use gpui_kit::Action as _;
+
+        use crate::features::session;
+
+        cx.update(gpui_kit::init);
+        cx.update(|cx| bind_keys_from(keymap::Keymap::default(), cx));
+        let in_agent = [
+            KeyContext::parse("GentleWorkspace").unwrap(),
+            KeyContext::parse(session::CONTEXT).unwrap(),
+        ];
+        let resolve = |cx: &mut gpui_kit::TestAppContext, keys: &'static str| {
+            let input = [Keystroke::parse(keys).unwrap()];
+            cx.update(|cx| {
+                cx.key_bindings()
+                    .borrow()
+                    .bindings_for_input(&input, &in_agent)
+                    .0
+                    .iter()
+                    .map(|b| b.action().name().to_string())
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(
+            resolve(cx, "ctrl-shift-space"),
+            [session::ToggleVoice.name()]
+        );
+        // The leader is plain ctrl-space: the toggle never starts it.
+        assert!(!resolve(cx, "ctrl-space").contains(&session::ToggleVoice.name().to_string()));
     }
 }

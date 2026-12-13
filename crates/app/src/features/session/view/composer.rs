@@ -21,14 +21,13 @@ use super::activity::{ChipPopoverOptions, chip_popover};
 use super::dialogs::checkbox_box;
 use super::session_details::{DetailsText, context_metrics, render_session_details};
 use super::{COMPOSER_MAX, FileStrip, NARROW, TINY, file_tile, image_tile, number_badge};
-use crate::features::dictation::{self, TakeShown, bubble, shortcut};
+use crate::features::dictation::{self, TakeShown, bubble};
 use crate::features::session::attachments::{self, PastedText};
 use crate::features::session::submit::{IMAGE_TOKEN_ID, SKILL_TOKEN_ID};
 use crate::features::session::{CONTEXT, SessionView, Stop};
 use crate::shared::kisses::{HEART, LIPS, noise, paint_sprite};
 use crate::shared::language;
 use crate::shared::ui;
-use gentle_core::dictation::ShortcutMode;
 use gentle_core::input_style::InputStyle;
 use gentle_core::transcript::format_tokens;
 
@@ -49,7 +48,9 @@ impl SessionView {
         self.busy().then(|| {
             self.live_slots
                 .slot("action-ring", move || {
-                    ui::orbit(ui::petal(), radius).into_any_element()
+                    ui::orbit(ui::petal(), radius)
+                        .debug_selector(|| "action-ring".into())
+                        .into_any_element()
                 })
                 .absolute()
                 .top(px(-GAP))
@@ -167,7 +168,11 @@ impl SessionView {
             let mut rows = vec![
                 (texts.conversation.clone(), self.title()),
                 (texts.project.clone(), self.cwd().display().to_string()),
-                (texts.backend.clone(), self.credential_backend().label()),
+                (
+                    texts.backend.clone(),
+                    self.credential_backend()
+                        .label_text(&|key| language::text(cx, key)),
+                ),
             ];
             if let Some(model) = &self.models.current {
                 rows.push((
@@ -658,7 +663,8 @@ impl SessionView {
             .tooltip(language::text(cx, "session.composer.attach_tooltip"))
             .disabled(!ready)
             .on_click(cx.listener(|this, _, window, cx| this.pick_attachments(window, cx)));
-        let mic = self.render_mic(ready, cx);
+        // The mic toggle beside send, only on a Shell with the voice domain.
+        let voice = self.render_voice_button(cx);
         // The model, effort and plan chips every style keeps together.
         let controls = h_flex()
             .min_w_0()
@@ -766,11 +772,11 @@ impl SessionView {
                             .child(
                                 row()
                                     .child(attach)
-                                    .child(mic)
                                     .child(controls)
                                     .child(spacer())
                                     .children(ring)
                                     .children(usage)
+                                    .children(voice)
                                     .child(action),
                             ),
                     ),
@@ -798,10 +804,10 @@ impl SessionView {
                                 .bg(ui::border()),
                         )
                         .child(attach)
-                        .child(mic)
                         .child(spacer())
                         .children(ring)
                         .children(usage)
+                        .children(voice)
                         .child(action),
                 ),
             // Console: a framed `❯` line in the code font; the model,
@@ -840,13 +846,19 @@ impl SessionView {
                                 .child("❀"),
                         )
                         .child(segment(div()).min_w_0().flex_shrink(1.).child(controls))
-                        .child(segment(div()).px_1().gap_0p5().child(attach).child(mic))
+                        .child(segment(div()).px_1().child(attach))
                         .child(spacer())
                         .children(ring)
                         .children(usage.map(|usage| {
                             segment(div()).px_1().border_r_0().border_l_1().child(usage)
                         }))
-                        .child(segment(div()).border_r_0().border_l_1().child(action))
+                        .child(
+                            segment(div())
+                                .border_r_0()
+                                .border_l_1()
+                                .children(voice)
+                                .child(action),
+                        )
                         .into_any_element(),
                 );
                 h_flex()
@@ -912,7 +924,7 @@ impl SessionView {
                                 .children(attachments.map(|a| div().pt_2().child(a)))
                                 .child(text),
                         )
-                        .child(on_text_line(mic))
+                        .children(voice.map(on_text_line))
                         .child(on_text_line(action)),
                 )
                 .child(
@@ -945,11 +957,11 @@ impl SessionView {
                         row()
                             .px_0p5()
                             .child(attach)
-                            .child(mic)
                             .child(spacer())
                             .children(ring)
                             .children(usage)
                             .child(controls)
+                            .children(voice)
                             .child(action),
                     ),
             ),
@@ -968,6 +980,7 @@ impl SessionView {
             .children(self.render_slash_menu(cx))
             .children(self.render_dialog(cx))
             .children(self.render_review_confirm(cx))
+            .children(self.render_voice_confirm(cx))
             .child(self.render_activity(rem_size, window, cx))
             // Drawer: the task list rises from behind the input box, so the
             // sheet goes first and the box paints over its tucked-in edge.
@@ -987,40 +1000,6 @@ impl SessionView {
             .children(self.render_kisses())
             .children(self.render_dictation_bubble(narrow, cx));
         (main.into_any_element(), strip)
-    }
-
-    /// The microphone beside attach: a take of dictation for this tab
-    /// (`features::dictation`). Lit while it records; working while its text
-    /// is on its way; disabled while another tab records or the agent isn't
-    /// ready for a draft.
-    fn render_mic(&self, ready: bool, cx: &mut Context<Self>) -> Button {
-        let take = self.dictation_take(cx);
-        let elsewhere = dictation::get(cx).is_some_and(|d| d.busy_elsewhere(cx.entity_id()));
-        let recording = matches!(take, Some(TakeShown::Recording { .. }));
-        let transcribing = matches!(take, Some(TakeShown::Transcribing));
-        let chosen = shortcut::current(cx);
-        let tip = if elsewhere {
-            "session.composer.mic_elsewhere"
-        } else if recording {
-            "session.composer.mic_stop"
-        } else if transcribing {
-            "dictation.bubble.transcribing"
-        } else if chosen.mode == ShortcutMode::Hold {
-            "session.composer.mic_hold"
-        } else {
-            "session.composer.mic"
-        };
-        let tip = language::text(cx, tip).replace("{keys}", &shortcut::keys_text(&chosen));
-        Button::new("mic")
-            .debug_selector(|| "composer-mic".into())
-            .ghost()
-            .xsmall()
-            .text_color(if recording { ui::petal() } else { ui::muted() })
-            .icon(Icon::new(IconName::Mic))
-            .tooltip(tip)
-            .loading(transcribing)
-            .disabled(!ready || elsewhere || transcribing)
-            .on_click(cx.listener(|this, _, window, cx| this.press_mic(window, cx)))
     }
 
     /// The voice bubble floating over the conversation, above the composer,

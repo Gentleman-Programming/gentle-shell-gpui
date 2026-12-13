@@ -1570,7 +1570,8 @@ mod tests {
 
     /// S12: free keys recorded become the shortcut at once and are saved in
     /// the app's `settings.json` with the mode chosen; a new start reads
-    /// them back; Reset brings the default keys back, keeping the mode.
+    /// them back; Reset can't bring the default keys back while the voice
+    /// toggle owns them.
     #[gpui::test]
     fn the_shortcut_recorded_persists(cx: &mut TestAppContext) {
         use crate::features::dictation::shortcut;
@@ -1618,7 +1619,8 @@ mod tests {
             assert_eq!(shortcut::current(cx), recorded);
         });
 
-        // Reset: the default keys, the mode kept.
+        // Reset: the default keys belong to the voice toggle
+        // (`ToggleVoice`) now, so they are refused and what was saved stays.
         cx.update(|_, cx| {
             settings.update(cx, |this, cx| {
                 this.use_shortcut_keys(gentle_core::dictation::DEFAULT_SHORTCUT_KEYS.into(), cx)
@@ -1626,8 +1628,9 @@ mod tests {
         });
         assert_eq!(
             saved_shortcut(),
-            Some(json!({"keys": "ctrl-shift-space", "mode": "hold"}))
+            Some(json!({"keys": "f9", "mode": "hold"}))
         );
+        cx.update(|_, cx| assert_eq!(shortcut::current(cx), recorded));
     }
 
     /// S15: the Test's bubble takes the look chosen (its wave style and
