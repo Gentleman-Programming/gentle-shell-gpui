@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use gentle_core::skill_source::SkillSource;
+use gentle_core::stop;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
 use pi_rpc::PiProcess;
@@ -30,6 +31,11 @@ use crate::features::profiles::{
 use crate::shared::language;
 use gentle_core::transcript::NoticeLevel;
 use gentle_core::voice::VoicePhase;
+
+/// How long the activity line may read "stopping…" before the tab says the
+/// agent did not answer and lets the user act again. A turn stuck in a tool
+/// call never settles on its own, and the line must not wait for it.
+pub(super) const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long a Desktop request may stay unanswered before the tab drops it.
 /// The extension answers from the same session, so this only fires when
@@ -1318,9 +1324,10 @@ impl SessionView {
 
     /// Stop what is running: a `!command` with `abort_bash` (its `bash`
     /// response then settles the card), the turn with `abort` (the activity
-    /// line reads "stopping…" until it ends). Messages queued for the turn
-    /// come out of the queue and wait in the composer, unsent, ahead of the
-    /// draft, as Pi's own Esc puts them back.
+    /// line reads "stopping…" until it ends, or until the agent stops
+    /// answering). Messages queued for the turn come out of the queue and
+    /// wait in the composer, unsent, ahead of the draft, as Pi's own Esc
+    /// puts them back.
     pub(super) fn stop(&mut self, cx: &mut Context<Self>) {
         self.stop_then(false, cx);
     }
@@ -1337,47 +1344,195 @@ impl SessionView {
                 this.report(result);
             });
         }
-        if self.busy() {
-            self.live.stopping = self.turn_since();
-            cx.notify();
-            // Pi's Esc: take the queued messages out first so abort does not
-            // resume them. A failed clear leaves them queued: abort resumes
-            // them then, so nothing is lost.
-            self.request(
-                json!({"type": "clear_queue"}),
-                cx,
-                move |this, result, cx| {
-                    let queued = result.map(|data| queued_text(&data)).unwrap_or_default();
-                    this.request(json!({"type": "abort"}), cx, move |this, result, cx| {
-                        let stopped = this.report(result).is_some();
-                        if queued.is_empty() {
-                            return;
-                        }
-                        if stopped && send_queued {
-                            // Pi answers `abort` once its turn has ended, maybe
-                            // before this tab has seen that turn end: a new
-                            // prompt, never a steer.
-                            this.send_prompt_as(queued, Vec::new(), false, cx);
-                        } else {
-                            // Not asked to send them, or the turn may still run
-                            // and a send could steer it: the messages wait in
-                            // the composer, unsent, ahead of the draft.
-                            this.in_window(cx, move |this, window, cx| {
-                                let draft = this.composer.read(cx).value().to_string();
-                                let text = [queued.as_str(), draft.as_str()]
-                                    .into_iter()
-                                    .filter(|part| !part.trim().is_empty())
-                                    .collect::<Vec<_>>()
-                                    .join("\n\n");
-                                let end = text.len();
-                                this.set_composer_text(text, end, window, cx);
-                                cx.notify();
-                            });
-                        }
-                    });
-                },
-            );
+        if !self.busy() {
+            return;
         }
+        // A stop already in flight keeps the messages it read: they go back
+        // to the composer, so a second stop never loses them.
+        self.restore_pending_queue(cx);
+        self.live.stopping = self.turn_since();
+        let serial = self.stop_serial + 1;
+        self.stop_serial = serial;
+        self.stop_turn_ended = false;
+        self.stop = Some(stop::Stop::new(send_queued));
+        cx.notify();
+        // Pi's Esc: take the queued messages out first so abort does not
+        // resume them. A failed clear leaves them queued: abort resumes
+        // them then, so nothing is lost.
+        //
+        // Both commands go out now, in that order: the abort does not wait
+        // for the queue's answer, so a lost answer cannot swallow it. Pi
+        // fires the run's abort signal as soon as the command arrives, so
+        // the tool call stops at once; it answers the abort only once the
+        // turn is idle, and that answer is what the line waits for.
+        self.request(
+            json!({"type": "clear_queue"}),
+            cx,
+            move |this, result, cx| {
+                let queued = result.map(|data| queued_text(&data)).unwrap_or_default();
+                this.stop_queued(queued, serial, cx);
+            },
+        );
+        self.request(json!({"type": "abort"}), cx, move |this, result, cx| {
+            let taken = this.report(result).is_some();
+            this.stop_aborted(taken, serial, cx);
+        });
+        // The line may not stick: a turn that never settles (a tool call
+        // that never ends) would keep it, and the tab busy, forever.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(STOP_TIMEOUT).await;
+            let _ = this.update(cx, |this, cx| this.stop_timed_out(serial, cx));
+        })
+        .detach();
+    }
+
+    /// The agent answered `clear_queue`: the messages it had queued.
+    ///
+    /// The answer may come after the stop it belongs to is over: the stop
+    /// gave up on it (`stop_timed_out`) or another stop replaced it. The
+    /// agent emptied its queue when it read the command, so this text is
+    /// the only copy of the user's messages: it goes back to the composer,
+    /// unsent, exactly as a stop that finished on time does.
+    pub(super) fn stop_queued(&mut self, queued: String, serial: u64, cx: &mut Context<Self>) {
+        if self.stop.is_none() || serial != self.stop_serial {
+            self.restore_queue_once(queued, serial, cx);
+            return;
+        }
+        if let Some(current) = self.stop.as_mut() {
+            current.queued(queued);
+        }
+        self.stop_finished(cx);
+    }
+
+    /// The agent answered `abort`, or refused it.
+    pub(super) fn stop_aborted(&mut self, taken: bool, serial: u64, cx: &mut Context<Self>) {
+        let Some(current) = self.stop.as_mut() else {
+            return;
+        };
+        if serial != self.stop_serial {
+            return;
+        }
+        current.aborted(taken);
+        if current.refused() {
+            // The abort did not take: the line must not wait for a turn
+            // that may never end.
+            self.live.stopping = None;
+        }
+        self.stop_finished(cx);
+    }
+
+    /// The stop is over: the messages the agent had queued go back to the
+    /// composer, or out as a new prompt.
+    fn stop_finished(&mut self, cx: &mut Context<Self>) {
+        let Some(current) = self.stop.as_ref() else {
+            return;
+        };
+        let Some(outcome) = current.outcome() else {
+            return;
+        };
+        let queued = current.queued_text().unwrap_or_default().to_string();
+        self.stop = None;
+        match outcome.queued {
+            stop::Queued::None => {}
+            stop::Queued::Prompt => {
+                // Pi answers `abort` once its turn has ended, maybe before
+                // this tab has seen that turn end: a new prompt, never a
+                // steer.
+                self.send_prompt_as(queued, Vec::new(), false, cx);
+            }
+            stop::Queued::Composer => {
+                // Not asked to send them, or the turn may still run and a
+                // send could steer it: the messages wait in the composer,
+                // unsent, ahead of the draft.
+                self.restore_queue_once(queued, self.stop_serial, cx);
+            }
+        }
+    }
+
+    /// The messages the agent had queued go back to the composer, unsent,
+    /// ahead of the draft, as Pi's own Esc puts them.
+    fn restore_queued(&mut self, queued: String, cx: &mut Context<Self>) {
+        if queued.trim().is_empty() {
+            return;
+        }
+        self.in_window(cx, move |this, window, cx| {
+            let draft = this.composer.read(cx).value().to_string();
+            let text = [queued.as_str(), draft.as_str()]
+                .into_iter()
+                .filter(|part| !part.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let end = text.len();
+            this.set_composer_text(text, end, window, cx);
+            cx.notify();
+        });
+    }
+
+    /// The messages a stop in flight read go back to the composer, and the
+    /// stop is over: a new one starts from there.
+    fn restore_pending_queue(&mut self, cx: &mut Context<Self>) {
+        let Some(current) = self.stop.as_ref() else {
+            return;
+        };
+        let queued = current.queued_text().unwrap_or_default().to_string();
+        self.stop = None;
+        self.restore_queue_once(queued, self.stop_serial, cx);
+    }
+
+    /// The messages the agent had queued go back to the composer, unsent,
+    /// once per stop: the answer that carries them may come after the stop
+    /// that asked for them is over, and a stop that already put them back
+    /// does not put them back twice.
+    pub(super) fn restore_queue_once(
+        &mut self,
+        queued: String,
+        serial: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if queued.trim().is_empty() {
+            return;
+        }
+        if self.restored_stops.contains(&serial) {
+            return;
+        }
+        self.restored_stops.push(serial);
+        self.restore_queued(queued, cx);
+    }
+
+    /// The turn did not end: the agent is still working. The line goes, so
+    /// the tab is usable again, and the user is told the stop did not land.
+    ///
+    /// Pi answers the abort only once the turn is idle, so a turn that never
+    /// ends never answers it: the line cannot wait for that forever.
+    fn stop_timed_out(&mut self, serial: u64, cx: &mut Context<Self>) {
+        if serial != self.stop_serial {
+            return;
+        }
+        // Nothing left to expire: both the stop record and the stopping
+        // indicator have already cleared.
+        if self.stop.is_none() && self.live.stopping.is_none() {
+            return;
+        }
+        // A stop still waiting for an answer keeps the messages it read:
+        // they go back to the composer, unsent.
+        let queued = self
+            .stop
+            .as_ref()
+            .and_then(|current| current.queued_text())
+            .unwrap_or_default()
+            .to_string();
+        self.restore_queue_once(queued, serial, cx);
+        let had_stopping_line = self.live.stopping.is_some();
+        self.stop = None;
+        self.live.stopping = None;
+        // Show the warning only while the stopped logical turn has not ended,
+        // so a turn that already ended (even if a new turn started after it)
+        // never gets a false notice.
+        if had_stopping_line && !self.stop_turn_ended && self.turn_since().is_some() {
+            let note = crate::shared::language::text(cx, "session.activity.stop_timeout");
+            self.transcript.notice(NoticeLevel::Warning, note);
+        }
+        cx.notify();
     }
 
     /// RPC `new_session`: a fresh conversation on the same backend. A fresh

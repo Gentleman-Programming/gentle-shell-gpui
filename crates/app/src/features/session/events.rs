@@ -87,6 +87,7 @@ impl SessionView {
                 self.backend.status = BackendStatus::Exited(code);
                 self.usage.compacting = false;
                 self.transcript.interrupt();
+                self.stop_turn_ended = true;
                 self.extension.dialogs.clear();
                 // Nothing the dead backend said or numbered applies any more.
                 self.desktop.reset();
@@ -210,6 +211,7 @@ impl SessionView {
             _ => {}
         }
         if effects.settled {
+            self.stop_turn_ended = true;
             self.activity.phase = None;
             self.activity.queued = 0;
             self.refresh_stats(cx);

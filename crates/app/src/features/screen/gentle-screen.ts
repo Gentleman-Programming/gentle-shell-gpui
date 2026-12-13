@@ -19,12 +19,23 @@ type Json = Record<string, unknown>;
 /** Runs one operation; its `{ok}` or `{error}` answer. */
 function run(op: Json, signal?: AbortSignal): Promise<Json> {
 	const { promise, resolve, reject } = Promise.withResolvers<Json>();
-	execFile(APP, ["--screen", "--json", JSON.stringify(op)], { signal, maxBuffer: 8 << 20 }, (error, stdout, stderr) => {
+	// The child gets a deadline of its own: a `gentle-screen` that hangs
+	// (its window poll can overshoot its own limit) must not hold the turn
+	// forever. Node kills it and the answer comes back as an error.
+	const wait =
+		typeof op.wait === "number" && Number.isFinite(op.wait)
+			? Math.max(1, Math.min(120, op.wait))
+			: 20;
+	const timeout = op.op === "launch" ? Math.ceil(wait * 1000 + 15_000) : 30_000;
+	execFile(APP, ["--screen", "--json", JSON.stringify(op)], { signal, maxBuffer: 8 << 20, timeout }, (error, stdout, stderr) => {
 		const text = stdout.trim();
 		if (text) {
 			try {
 				return resolve(JSON.parse(text) as Json);
 			} catch {}
+		}
+		if (error && (error as { killed?: boolean }).killed) {
+			return reject(new Error(`gentle-screen did not answer within ${Math.round(timeout / 1000)} s`));
 		}
 		reject(new Error(stderr.trim() || error?.message || "gentle-screen gave no answer"));
 	});

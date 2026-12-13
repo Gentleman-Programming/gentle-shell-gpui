@@ -1149,6 +1149,7 @@
   "session.activity.queued.other": "en cola",
   "session.activity.review_changes.prefix": "Revisar cambios ·",
   "session.activity.stopping": "deteniendo…",
+  "session.activity.stop_timeout": "El turno no terminó: el agente sigue trabajando.",
   "session.activity.the_agent": "el agente",
   "session.activity.total": "total",
   "session.activity.waiting.prefix": "esperando a",
