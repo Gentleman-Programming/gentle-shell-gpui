@@ -2795,6 +2795,19 @@ impl Server {
                 attachment.forwarding = Some(Forwarding { gate, records });
             }
         }
+        // Each of them is told another agent answers now: a snapshot of it,
+        // as an attach gets, asked once every tap is in place (#1173).
+        let snapshot = if following.is_empty() {
+            None
+        } else {
+            let asked = (|| {
+                let messages = process.relay(json!({"type": "get_messages"}))?;
+                anyhow::Ok((messages, process.relay(json!({"type": "get_state"}))?))
+            })();
+            asked
+                .map_err(|error| eprintln!("session {id}: could not ask for a snapshot: {error:#}"))
+                .ok()
+        };
         state.refresh(id);
         state.persist(&self.saved_path());
         state.announce();
@@ -2802,9 +2815,13 @@ impl Server {
         eprintln!("session {id}: woken");
         self.follow_later(id, generation, incoming)?;
         self.remember_file_later(id);
-        // Their client never detached, so it gets what the new agent says
-        // from where it left off, without a snapshot of its own.
+        // Their client never detached: it gets the new agent's snapshot, then
+        // what it says, the waking request's answer included.
         for (number, serial, connection, pending, gate, records) in following {
+            let Some((messages, state_id)) = snapshot.clone() else {
+                self.unforwarded(number, serial, id);
+                continue;
+            };
             let forwarder = Forwarder {
                 session: id.to_string(),
                 tag: serial,
@@ -2820,7 +2837,7 @@ impl Server {
                 std::thread::Builder::new()
                     .name("forward".into())
                     .spawn(move || {
-                        let end = forwarder.run(None);
+                        let end = forwarder.run(&messages, &state_id);
                         server.ended(number, serial, end);
                     })
             {
@@ -3780,7 +3797,7 @@ impl Server {
         std::thread::Builder::new()
             .name("forward".into())
             .spawn(move || {
-                let end = forwarder.run(Some((&messages, &state_id)));
+                let end = forwarder.run(&messages, &state_id);
                 server.ended(number, serial, end);
             })
             .map(|_| ())
@@ -3916,15 +3933,11 @@ struct Forwarder {
 }
 
 impl Forwarder {
-    /// Send the snapshot when there is one, then every record, until the
-    /// client falls behind or the agent stops. `messages` and `state` are the
-    /// ids of the `get_messages` and `get_state` requests sent after the tap
-    /// began; a session that woke under a client that never detached has
-    /// neither, and gets what its new agent says from where it left off.
-    fn run(self, snapshot: Option<(&str, &str)>) -> End {
-        if let Some((messages, state)) = snapshot
-            && let Err(end) = self.join(messages, state)
-        {
+    /// Send the snapshot, then every record, until the client falls behind
+    /// or the agent stops. `messages` and `state` are the ids of the
+    /// `get_messages` and `get_state` requests sent after the tap began.
+    fn run(self, messages: &str, state: &str) -> End {
+        if let Err(end) = self.join(messages, state) {
             return end;
         }
         loop {

@@ -1119,6 +1119,11 @@ impl SessionView {
             }
         }
         self.transcript.running = snapshot["state"]["isStreaming"].as_bool() == Some(true);
+        // The agent behind it may be a new one (its server restarted, or the
+        // session woke up), numbering its Desktop events from 1 again: the
+        // channel starts over, and the commands read below probe it (#1173).
+        self.reset_desktop_channel();
+        self.permission.reset(self.desktop.session());
         self.refresh_models(cx);
         self.refresh_thinking_levels(cx);
         self.refresh_commands(cx);

@@ -8075,6 +8075,8 @@ fn hibernating_stops_the_agent_keeps_the_session_listed_and_a_prompt_wakes_it() 
 
     // The client attached when it went to sleep is not detached: a prompt
     // wakes it, resuming its own conversation, and the answer comes back.
+    // Before it, a snapshot tells the client another agent answers now
+    // (#1173).
     client
         .send(&relay::request(
             &session,
@@ -8082,7 +8084,20 @@ fn hibernating_stops_the_agent_keeps_the_session_listed_and_a_prompt_wakes_it() 
             json!({"type": "prompt", "message": "again"}),
         ))
         .unwrap();
-    assert_eq!(next(&client, "response")["id"], "p2");
+    let mut before = Vec::new();
+    let answer = loop {
+        let message = plain::first_message(&client, Duration::from_secs(10)).expect("no response");
+        if message["type"] == "response" {
+            break message;
+        }
+        before.push(message);
+    };
+    assert_eq!(answer["id"], "p2");
+    let snapshot = before
+        .iter()
+        .find(|message| message["type"] == "snapshot")
+        .unwrap_or_else(|| panic!("no snapshot after the wake: {before:?}"));
+    assert_eq!(snapshot["session"], session.as_str());
     let started = agents_started(&scratch);
     assert_eq!(started.len(), 2, "{started:?}");
     assert_eq!(
