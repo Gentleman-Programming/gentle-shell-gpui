@@ -28,6 +28,8 @@ pub enum MicError {
     Denied,
     /// It failed otherwise, and said why.
     Failed(String),
+    /// It records in a sample format the app can't read (its name).
+    Unsupported(String),
 }
 
 impl MicError {
@@ -201,16 +203,21 @@ impl Mic {
         Levels(self.heard.clone())
     }
 
-    /// Stop and take what it heard, 16 kHz mono.
-    pub fn finish(self) -> Vec<f32> {
+    /// Stop and take what it heard, 16 kHz mono; one that failed gives
+    /// its failure instead (looked at under the same lock).
+    pub fn finish(self) -> Result<Vec<f32>, MicError> {
         let mut heard = lock(&self.heard);
         heard.closed = true;
-        std::mem::take(&mut heard.samples)
+        if let MicState::Failed(error) = &heard.state {
+            return Err(error.clone());
+        }
+        Ok(std::mem::take(&mut heard.samples))
     }
 }
 
 /// The stream's thread: build it on the default input device, play it, and
-/// keep it until the [`Mic`] stops (or goes).
+/// keep it until the [`Mic`] stops (or goes). A take cancelled while the
+/// stream was built never plays it.
 fn run(heard: Arc<Mutex<Heard>>, stopped: mpsc::Receiver<()>) {
     let stream = match open_stream(&heard) {
         Ok(stream) => stream,
@@ -219,6 +226,13 @@ fn run(heard: Arc<Mutex<Heard>>, stopped: mpsc::Receiver<()>) {
             return;
         }
     };
+    if matches!(stopped.try_recv(), Err(mpsc::TryRecvError::Disconnected)) {
+        return;
+    }
+    if let Err(error) = stream.play() {
+        lock(&heard).fail(MicError::from_cpal(&error));
+        return;
+    }
     {
         let mut heard = lock(&heard);
         if heard.state == MicState::Opening {
@@ -230,6 +244,7 @@ fn run(heard: Arc<Mutex<Heard>>, stopped: mpsc::Receiver<()>) {
     drop(stream);
 }
 
+/// The input stream of the default device, built but not playing yet.
 fn open_stream(heard: &Arc<Mutex<Heard>>) -> Result<cpal::Stream, MicError> {
     let host = cpal::default_host();
     let device = host.default_input_device().ok_or(MicError::NoDevice)?;
@@ -239,23 +254,21 @@ fn open_stream(heard: &Arc<Mutex<Heard>>) -> Result<cpal::Stream, MicError> {
     lock(heard).format(usize::from(supported.channels()), supported.sample_rate());
     let config = supported.config();
     let heard = heard.clone();
-    let stream = match supported.sample_format() {
+    match supported.sample_format() {
         cpal::SampleFormat::F32 => build::<f32>(&device, config, heard),
         cpal::SampleFormat::F64 => build::<f64>(&device, config, heard),
         cpal::SampleFormat::I8 => build::<i8>(&device, config, heard),
         cpal::SampleFormat::I16 => build::<i16>(&device, config, heard),
+        cpal::SampleFormat::I24 => build::<cpal::I24>(&device, config, heard),
         cpal::SampleFormat::I32 => build::<i32>(&device, config, heard),
         cpal::SampleFormat::I64 => build::<i64>(&device, config, heard),
         cpal::SampleFormat::U8 => build::<u8>(&device, config, heard),
         cpal::SampleFormat::U16 => build::<u16>(&device, config, heard),
+        cpal::SampleFormat::U24 => build::<cpal::U24>(&device, config, heard),
         cpal::SampleFormat::U32 => build::<u32>(&device, config, heard),
         cpal::SampleFormat::U64 => build::<u64>(&device, config, heard),
-        other => Err(MicError::Failed(format!(
-            "the microphone's sample format ({other}) isn't supported"
-        ))),
-    }?;
-    stream.play().map_err(|error| MicError::from_cpal(&error))?;
-    Ok(stream)
+        other => Err(MicError::Unsupported(other.to_string())),
+    }
 }
 
 /// An input stream of samples of type `T`, each block converted to `f32`
@@ -333,7 +346,7 @@ mod tests {
         let mic = Mic::heard(vec![0.2; 3_200]);
         assert_eq!(mic.state(), MicState::Live);
         let heard = mic.heard.clone();
-        assert_eq!(mic.finish().len(), 3_200);
+        assert_eq!(mic.finish().map(|heard| heard.len()), Ok(3_200));
         lock(&heard).hear(&[0.3; 640]);
         lock(&heard).fail(MicError::NoDevice);
         let heard = lock(&heard);

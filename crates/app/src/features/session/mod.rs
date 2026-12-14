@@ -465,8 +465,9 @@ impl SessionView {
                             this.start_composer_pulse(cx);
                         } else {
                             // The voice toggle's keys may come up where the
-                            // composer can't see them: the next press counts.
-                            this.live.dictation_keys.reset();
+                            // composer can't see them: a recording they hold
+                            // stops now, and the next press counts.
+                            this.voice_keys_lost(cx);
                         }
                         cx.notify();
                     }

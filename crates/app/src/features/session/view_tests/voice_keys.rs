@@ -248,6 +248,45 @@ fn a_release_before_the_shell_accepts_the_start_stops_it_once_started(cx: &mut T
     assert_eq!(phase(&view, cx), VoicePhase::Transcribing);
 }
 
+/// The composer loses the keyboard: its keys' release goes elsewhere.
+fn blur(view: &Entity<SessionView>, cx: &mut VisualTestContext) {
+    cx.update(|window, cx| window.blur(cx));
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| assert!(!view.composer_focused));
+}
+
+/// S4: in Hold, the composer losing the keyboard while the keys are held
+/// stops the recording (their release won't reach it); a recording a
+/// tap left running goes on.
+#[gpui::test]
+fn hold_stops_a_held_recording_when_the_composer_loses_the_keyboard(cx: &mut TestAppContext) {
+    let (view, cx) = shell_tab(cx);
+    bind(KEYS, cx);
+    key_mode(ShortcutMode::Hold, cx);
+    focus(&view, cx);
+
+    keys_start(&view, 2, cx);
+    wait(500, cx);
+    occupy(&view, cx);
+    blur(&view, cx);
+    stopped(&view, 3, cx);
+
+    // A tap: still recording once the keys are up, and after the blur.
+    focus(&view, cx);
+    keys_start(&view, 4, cx);
+    occupy(&view, cx);
+    release(KEYS, cx);
+    assert!(pump(&view, cx).is_none(), "a tap stops nothing");
+    occupy(&view, cx);
+    blur(&view, cx);
+    assert!(pump(&view, cx).is_none(), "its recording goes on");
+    assert_eq!(phase(&view, cx), VoicePhase::Recording);
+}
+
 /// S4: Toggle (the default) is the voice toggle as it always was: the
 /// keys' release does nothing, the next press stops.
 #[gpui::test]

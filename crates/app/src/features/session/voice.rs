@@ -84,6 +84,18 @@ impl SessionView {
         cx.notify();
     }
 
+    /// The composer lost the keyboard, so the voice toggle's keys come up
+    /// where it can't see them: in Hold, a recording they still hold stops
+    /// as letting go would stop it (one a tap left running goes on), and
+    /// the next press counts as one.
+    pub(super) fn voice_keys_lost(&mut self, cx: &mut Context<Self>) {
+        let keys = &self.live.dictation_keys;
+        if keys.pressed() && keys.holding() && self.desktop.voice_release() {
+            self.sync_voice(cx);
+        }
+        self.live.dictation_keys.reset();
+    }
+
     /// The bubble's Stop: stop and transcribe the recording, whichever
     /// engine records it (a take started without the voice toggle stops
     /// on its own).
@@ -346,7 +358,7 @@ fn host_failure(problem: &TakeProblem) -> HostFailure {
     match problem {
         TakeProblem::NoMicrophone => HostFailure::NoMicrophone,
         TakeProblem::Denied => HostFailure::Denied,
-        TakeProblem::MicFailed(_) => HostFailure::MicFailed,
+        TakeProblem::MicFailed(_) | TakeProblem::UnsupportedFormat(_) => HostFailure::MicFailed,
         TakeProblem::NotSent => HostFailure::NotSent,
         TakeProblem::Refused(_) => HostFailure::Refused,
         TakeProblem::NothingHeard => HostFailure::NothingHeard,

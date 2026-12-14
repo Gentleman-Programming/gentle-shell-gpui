@@ -959,6 +959,10 @@ fn a_microphone_that_fails_mid_take_ends_it_with_its_problem(cx: &mut TestAppCon
             super::MicError::Failed("the device was unplugged".into()),
             super::TakeProblem::MicFailed("the device was unplugged".into()),
         ),
+        (
+            super::MicError::Unsupported("dsd-u8".into()),
+            super::TakeProblem::UnsupportedFormat("dsd-u8".into()),
+        ),
     ] {
         let mic = super::Mic::heard(vec![0.2; 1_600]);
         let fail = mic.failer();
@@ -1063,6 +1067,77 @@ fn an_empty_test_transcription_stays_on_the_test_s_row(cx: &mut TestAppContext) 
         Some(super::TakeProblem::NothingRecognized)
     );
     assert_eq!(shown(view, cx), None);
+}
+
+/// A microphone that failed before Stop, its failure not looked at yet:
+/// the take ends with that failure, and what it heard is not sent.
+#[cfg(unix)]
+#[gpui::test]
+fn a_microphone_that_failed_before_stop_ends_the_take_with_its_problem(cx: &mut TestAppContext) {
+    use std::time::Duration;
+
+    let received = cx.update(super::fake_server);
+    let view = a_view(cx);
+    let mic = super::Mic::heard(vec![0.2; 1_600]);
+    let fail = mic.failer();
+    assert!(cx.update(|cx| super::start_with(view, composer(), move || mic, cx)));
+    assert_eq!(
+        received.recv_timeout(Duration::from_secs(10)).unwrap()["action"],
+        "preload"
+    );
+    fail(super::MicError::NoDevice);
+    stop(cx);
+    assert_eq!(shown(view, cx), None);
+    assert_eq!(problem(view, cx), Some(super::TakeProblem::NoMicrophone));
+    assert!(
+        received.recv_timeout(Duration::from_millis(300)).is_err(),
+        "a failed microphone's take is not transcribed"
+    );
+}
+
+/// The app's own reason for a microphone it can't read is in the
+/// interface language, the device's format named as it is.
+#[gpui::test]
+fn an_unsupported_microphone_format_is_told_in_the_interface_language(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        crate::shared::language::use_for_test("es", cx);
+        let told = super::problem_text(&super::TakeProblem::UnsupportedFormat("dsd-u8".into()), cx);
+        assert_eq!(
+            told,
+            "El micrófono graba en un formato que la app no admite (dsd-u8)."
+        );
+    });
+}
+
+/// A download that ended as Cancel was sent never answers with an error:
+/// once its model shows as downloaded, the error of a later download of
+/// the same model shows, and that download is no longer waited for.
+#[gpui::test]
+fn a_download_that_ended_before_its_cancel_leaves_no_expected_error(cx: &mut TestAppContext) {
+    cx.update(|cx| remote::load(None, None, false, cx));
+    let model = "whisper-base-q5_k_m";
+    cx.update(|cx| {
+        let dictation = cx.default_global::<super::Dictation>();
+        dictation.requested.insert(model.into());
+        dictation.cancelled_now();
+    });
+    assert!(hear(wire::dictation_status(&status(&[model], None)), cx));
+    // Deleted since, and downloaded again: this time it fails.
+    cx.update(|cx| {
+        cx.global_mut::<super::Dictation>()
+            .requested
+            .insert(model.into());
+    });
+    assert!(hear(
+        json!({"type": "error", "id": format!("dictation:download:{model}"),
+            "message": "the checksum did not match"}),
+        cx
+    ));
+    assert_eq!(
+        dictation_error(cx).as_deref(),
+        Some("the checksum did not match")
+    );
+    cx.update(|cx| assert!(!get(cx).unwrap().requested(model)));
 }
 
 /// The codes this machine's server answers the phone with are the voice

@@ -22,8 +22,7 @@ use gentle_core::dictation::{
 };
 use gentle_core::voice::ComposerEngine;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use pi_rpc::remote::dictation::{
@@ -865,7 +864,7 @@ pub(super) fn progress(text: String, fraction: Option<f32>) -> Div {
                 .gap_2()
                 .text_xs()
                 .text_color(ui::muted())
-                .child(Spinner::new().xsmall().color(ui::accent()))
+                .child(ui::spinner(Size::XSmall, ui::accent()))
                 .child(div().flex_1().min_w_0().truncate().child(text)),
         )
         .when_some(fraction, |line, fraction| {
@@ -947,9 +946,7 @@ fn state_row(status: &DictationStatus, cx: &App) -> Div {
                 Some(icon) => div()
                     .flex_none()
                     .child(Icon::new(icon).xsmall().text_color(color)),
-                None => div()
-                    .flex_none()
-                    .child(Spinner::new().xsmall().color(color)),
+                None => div().flex_none().child(ui::spinner(Size::XSmall, color)),
             })
             .child(div().min_w_0().text_xs().text_color(ui::fg()).child(text)),
     )

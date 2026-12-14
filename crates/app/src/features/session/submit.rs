@@ -53,9 +53,10 @@ impl SessionView {
     /// user's own attachments are judged first, then the disk (off the UI
     /// thread), then the backend.
     pub(super) fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // While this tab's microphone records, Enter stops it and
-        // transcribes; while its text is on its way, Enter waits. The text
-        // lands in the draft, nothing is sent.
+        // A take of this tab's microphone the voice toggle didn't start:
+        // Enter stops it and transcribes into the draft, or waits while
+        // its text is on its way; nothing is sent. The voice toggle's own
+        // take is cut below, and sent once its text lands.
         if self.dictation_enter(cx) {
             return;
         }

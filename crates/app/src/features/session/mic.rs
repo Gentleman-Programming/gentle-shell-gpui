@@ -35,9 +35,11 @@ impl SessionView {
         voice_stop_hint(key, cx)
     }
 
-    /// Enter (or Send) while this tab has a take: stop and transcribe while
-    /// it records, nothing while its text is on its way; never send the
-    /// draft meanwhile. Whether it took the key.
+    /// Enter (or Send) while this tab has a take: the voice toggle's take
+    /// is left to `submit`, which cuts it and sends the draft once its text
+    /// lands; any other is stopped and transcribed while it records, and
+    /// nothing happens while its text is on its way. Whether it took the
+    /// key.
     pub(super) fn dictation_enter(&mut self, cx: &mut Context<Self>) -> bool {
         match self.dictation_take(cx) {
             // The voice toggle's own take: the send cuts it and submits once

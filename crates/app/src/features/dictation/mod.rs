@@ -133,6 +133,9 @@ pub enum TakeProblem {
     Denied,
     /// The microphone failed, and said why.
     MicFailed(String),
+    /// The microphone records in a sample format the app can't read (its
+    /// name).
+    UnsupportedFormat(String),
     /// This machine's server isn't connected (or went).
     NotSent,
     /// The server refused it, or couldn't do it, and said why.
@@ -262,11 +265,15 @@ impl Dictation {
         self.cancelled.extend(requested);
     }
 
-    /// Take a new status: models that arrived are no longer waited for,
-    /// and the wait for devices ends once the list is another, or nothing
+    /// Take a new status: models that arrived are no longer waited for
+    /// (nor their cancel's error), and the wait for devices ends once the list is another, or nothing
     /// downloads (the engine a listing may need is there).
     fn take_status(&mut self, status: DictationStatus) {
         self.requested
+            .retain(|id| !status.installed.iter().any(|installed| installed == id));
+        // A download that ended as Cancel was sent answers no error: its
+        // model's next download may fail on its own.
+        self.cancelled
             .retain(|id| !status.installed.iter().any(|installed| installed == id));
         if let Some(known) = &self.devices_asked
             && (status.devices != *known || status.download.is_none())
@@ -536,12 +543,7 @@ fn poll(cx: &mut App) -> bool {
         return false;
     };
     if let MicState::Failed(error) = state {
-        let problem = match error {
-            MicError::NoDevice => TakeProblem::NoMicrophone,
-            MicError::Denied => TakeProblem::Denied,
-            MicError::Failed(reason) => TakeProblem::MicFailed(reason),
-        };
-        let told = cx.global_mut::<Dictation>().take_failed(problem);
+        let told = cx.global_mut::<Dictation>().take_failed(mic_problem(error));
         tell_owner(told, cx);
         redraw(view, cx);
         return false;
@@ -557,6 +559,16 @@ fn poll(cx: &mut App) -> bool {
         redraw(view, cx);
     }
     true
+}
+
+/// The take's problem for its microphone's failure.
+fn mic_problem(error: MicError) -> TakeProblem {
+    match error {
+        MicError::NoDevice => TakeProblem::NoMicrophone,
+        MicError::Denied => TakeProblem::Denied,
+        MicError::Failed(reason) => TakeProblem::MicFailed(reason),
+        MicError::Unsupported(format) => TakeProblem::UnsupportedFormat(format),
+    }
 }
 
 fn redraw(view: Option<EntityId>, cx: &mut App) {
@@ -579,7 +591,17 @@ pub fn stop(cx: &mut App) {
         return;
     };
     let view = dictation.owner.as_ref().map(|owner| owner.view);
-    let samples = recording.mic.finish();
+    // A microphone that failed since it was last looked at ends the take
+    // with its failure: what it heard before isn't the recording.
+    let samples = match recording.mic.finish() {
+        Ok(samples) => samples,
+        Err(error) => {
+            let told = dictation.take_failed(mic_problem(error));
+            tell_owner(told, cx);
+            redraw(view, cx);
+            return;
+        }
+    };
     if samples.is_empty() {
         let told = dictation.take_failed(TakeProblem::NothingHeard);
         tell_owner(told, cx);
@@ -686,6 +708,9 @@ pub fn problem_text(problem: &TakeProblem, cx: &App) -> String {
         TakeProblem::Denied => language::text(cx, "dictation.take.denied"),
         TakeProblem::MicFailed(reason) => {
             language::text(cx, "dictation.take.mic_failed").replace("{}", reason)
+        }
+        TakeProblem::UnsupportedFormat(format) => {
+            language::text(cx, "dictation.take.mic_format").replace("{format}", format)
         }
         TakeProblem::NotSent => language::text(cx, "dictation.take.not_sent"),
         TakeProblem::Refused(reason) => {

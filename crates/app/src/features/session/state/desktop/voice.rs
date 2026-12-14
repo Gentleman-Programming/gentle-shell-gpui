@@ -182,7 +182,9 @@ impl Voice {
         if engine == self.engine {
             return false;
         }
-        let shell_recording = self.engine == ComposerEngine::Shell && self.recording();
+        // A start still on the wire may open the Shell's mic too.
+        let shell_recording = self.engine == ComposerEngine::Shell
+            && (self.recording() || self.pending == Some(Action::Start));
         self.engine = engine;
         self.machine = VoiceMachine::default();
         self.confirming = false;
@@ -635,6 +637,14 @@ impl Voice {
                 truncated: transcript.truncated,
             }),
         );
+        // Hold's keys came up while a start whose outcome was lost was on
+        // its way: a recording it started stops now; none, nothing owed.
+        if self.stop_owed && self.pending.is_none() {
+            self.stop_owed = false;
+            if self.recording() && self.queued.is_none() {
+                self.queued = Some(Action::Stop);
+            }
+        }
         // The live text only applies while recording; the machine ignores
         // it in any other phase and clears it on every exit.
         if let Some(text) = partial.clone() {
@@ -682,11 +692,14 @@ impl Voice {
 
     /// Drop the request in flight. An action's outcome is unknown, so the
     /// status is read again; the generation moves, so a late timer is stale.
+    /// A stop Hold's keys owe a start stays owed until the status says
+    /// whether it started ([`Self::apply_snapshot`]).
     fn rollback(&mut self, session: &mut DesktopSession) {
         session.abandon();
         self.generation += 1;
-        self.stop_owed = false;
-        if self.pending.take().is_some() {
+        let pending = self.pending.take();
+        self.stop_owed &= pending == Some(Action::Start);
+        if pending.is_some() {
             self.read_due = self.supported();
         }
     }
@@ -1142,6 +1155,73 @@ mod tests {
         assert_eq!(method, "voice_stop");
         let _ = voice.apply(&mut session, &ok(&id, json!({"ok": true})));
         assert!(!voice.stop(), "already transcribing");
+    }
+
+    /// S2: the GPU engine chosen while the Shell's start is still on the
+    /// wire: once the Shell answers it, the recording it may have started
+    /// is cancelled, as one already recording is.
+    #[test]
+    fn choosing_the_gpu_while_a_shell_start_is_on_the_wire_cancels_it() {
+        let (mut voice, mut session) = seeded();
+        assert!(voice.toggle());
+        let (id, method) = sent(&voice.pump(&mut session));
+        assert_eq!(method, "voice_start");
+        assert!(voice.set_engine(gentle_core::voice::ComposerEngine::HostGpu));
+        assert!(
+            voice.pump(&mut session).sends.is_empty(),
+            "the slot is busy"
+        );
+        let _ = voice.apply(&mut session, &ok(&id, json!({"ok": true})));
+        let (_, method) = sent(&voice.pump(&mut session));
+        assert_eq!(method, "voice_cancel");
+    }
+
+    /// S4 Hold: the keys came up while a start timed out: what it came to
+    /// is read, a recording it started is stopped, and one it didn't start
+    /// owes nothing to the next one.
+    #[test]
+    fn a_hold_release_outlives_a_start_that_timed_out() {
+        let (mut voice, mut session) = seeded();
+        assert!(voice.toggle());
+        let generation = voice.pump(&mut session).sends[0].generation;
+        assert!(voice.release());
+        assert_eq!(
+            voice.expire(&mut session, generation).report,
+            Some(Report::Timeout)
+        );
+        let (id, method) = sent(&voice.pump(&mut session));
+        assert_eq!(method, "voice_status");
+        let _ = voice.apply(&mut session, &ok(&id, status(true, true, false)));
+        assert_eq!(voice.machine().phase(), VoicePhase::Recording);
+        let (id, method) = sent(&voice.pump(&mut session));
+        assert_eq!(method, "voice_stop", "the released start is stopped");
+        let _ = voice.apply(&mut session, &ok(&id, json!({"ok": true})));
+        let _ = voice.apply(
+            &mut session,
+            &event(1, VOICE_UPDATE, status(true, false, false)),
+        );
+        assert_eq!(voice.machine().phase(), VoicePhase::Idle);
+
+        // The start that timed out never started: nothing is owed.
+        assert!(voice.toggle());
+        let generation = voice.pump(&mut session).sends[0].generation;
+        assert!(voice.release());
+        let _ = voice.expire(&mut session, generation);
+        let (id, _) = sent(&voice.pump(&mut session));
+        let _ = voice.apply(&mut session, &ok(&id, status(true, false, false)));
+        assert!(voice.pump(&mut session).sends.is_empty());
+        assert!(voice.toggle());
+        let (id, _) = sent(&voice.pump(&mut session));
+        let _ = voice.apply(&mut session, &ok(&id, json!({"ok": true})));
+        let _ = voice.apply(
+            &mut session,
+            &event(2, VOICE_UPDATE, status(true, true, false)),
+        );
+        assert!(
+            voice.pump(&mut session).sends.is_empty(),
+            "a later recording is not stopped for it"
+        );
+        assert_eq!(voice.machine().phase(), VoicePhase::Recording);
     }
 
     #[test]
