@@ -1976,8 +1976,16 @@ export function conversation(machineId, sessionId) {
 
   // Read how the host's dictation stands; what it answers is null when it
   // can't be read.
+  // Not through `request`: this answer's `error` is the contract's status
+  // field (voice_unavailable, decode_failed), not a refusal.
   async function readHostVoice() {
-    hostVoice = await request('api/transcribe/status').catch(() => null);
+    try {
+      const response = await fetch('api/transcribe/status', { headers: { accept: 'application/json' } });
+      const data = response.ok ? await response.json() : null;
+      hostVoice = typeof data?.installed === 'boolean' ? data : null;
+    } catch {
+      hostVoice = null;
+    }
     return hostVoice;
   }
   readHostVoice();

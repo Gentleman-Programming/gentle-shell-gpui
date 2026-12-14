@@ -877,3 +877,298 @@ fn the_voice_status_reads_as_the_contract_and_only_through_phone_access() {
         405
     );
 }
+
+/// The POST gates and refusal statuses of /api/transcribe and its preload,
+/// pinned so the coded answers never move a status.
+mod post_gates {
+    use super::*;
+
+    /// Every POST gate and coded refusal status of /api/transcribe and
+    /// /api/transcribe/preload, as numbers only, so baseline and candidate
+    /// compare.
+    #[test]
+    fn post_statuses_unchanged() {
+        let (scratch, dictation) = stand_in::setup(
+            "vp-post",
+            json!({"model": null}),
+            stand_in::no_worker(stand_in::no_fetch()),
+        );
+        let phone = Phone::serve(&scratch.0, dictation);
+        let own = phone.own();
+        let json_ct = "Content-Type: application/json\r\n";
+        let mut seen = Vec::new();
+        for target in ["/api/transcribe", "/api/transcribe/preload"] {
+            let body = if target == "/api/transcribe" {
+                spoken(800)
+            } else {
+                "{}".to_string()
+            };
+            let cases: Vec<(&str, String, String)> = vec![
+                ("own", own.clone(), body.clone()),
+                ("malformed", own.clone(), "[]".to_string()),
+                (
+                    "cross-origin",
+                    format!("{json_ct}Origin: https://evil.example\r\n"),
+                    body.clone(),
+                ),
+                (
+                    "cross-site",
+                    format!("{json_ct}Sec-Fetch-Site: cross-site\r\n"),
+                    body.clone(),
+                ),
+                (
+                    "intruder",
+                    format!("{json_ct}Tailscale-User-Login: intruder@example.com\r\n"),
+                    body.clone(),
+                ),
+                (
+                    "text/plain",
+                    "Content-Type: text/plain\r\n".to_string(),
+                    body.clone(),
+                ),
+            ];
+            for (name, headers, body) in cases {
+                let (status, answer) = phone.post(target, &headers, &body);
+                println!("PROBE {target} {name} -> {status} {answer}");
+                seen.push(status);
+            }
+            let foreign = phone.request("POST", target, &own, &body).replacen(
+                &format!("Host: 127.0.0.1:{}", phone.port),
+                "Host: evil.example",
+                1,
+            );
+            let (status, answer) = read(&phone.raw(&foreign));
+            println!("PROBE {target} foreign-host -> {status} {answer}");
+            seen.push(status);
+            let get = phone.request("GET", target, "", "");
+            let (status, answer) = read(&phone.raw(&get));
+            println!("PROBE {target} GET -> {status} {answer}");
+            seen.push(status);
+            let big = format!(
+                "POST /{}{target} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{own}Content-Length: {}\r\n\r\n",
+                phone.prefix,
+                phone.port,
+                if target == "/api/transcribe" {
+                    LIMIT + 1
+                } else {
+                    1024 * 1024 + 1
+                }
+            );
+            let (status, answer) = read(&phone.raw(&big));
+            println!("PROBE {target} oversize -> {status} {answer}");
+            seen.push(status);
+        }
+        assert_eq!(
+            seen,
+            [
+                502, 400, 403, 403, 403, 415, 403, 405, 413, 502, 400, 403, 403, 403, 415, 403,
+                405, 413
+            ]
+        );
+    }
+}
+
+/// GET /api/transcribe/status behind Phone access: its gates, and a body
+/// holding only the voice contract's status fields.
+mod status_route {
+    use super::*;
+
+    fn get_as(phone: &Phone, target: &str, host: &str, headers: &str) -> (u16, Value) {
+        let req = format!(
+            "GET /{}{target} HTTP/1.1\r\nHost: {host}\r\n{headers}Content-Length: 0\r\n\r\n",
+            phone.prefix
+        );
+        read(&phone.raw(&req))
+    }
+
+    fn contract_only(body: &Value) {
+        let mut keys: Vec<&String> = body.as_object().unwrap().keys().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            ["download", "error", "installed", "installing"],
+            "{body}"
+        );
+        assert!(
+            body["installed"].is_boolean() && body["installing"].is_boolean(),
+            "{body}"
+        );
+        match &body["download"] {
+            Value::Null => {}
+            Value::Object(d) => {
+                let mut k: Vec<&String> = d.keys().collect();
+                k.sort();
+                assert_eq!(k, ["done_bytes", "total_bytes"]);
+                assert!(d.values().all(Value::is_u64));
+            }
+            other => panic!("download {other}"),
+        }
+        match &body["error"] {
+            Value::Null => {}
+            Value::String(code) => {
+                assert!(VoiceCode::ALL.iter().any(|c| c.as_str() == code), "{code}")
+            }
+            other => panic!("error {other}"),
+        }
+    }
+
+    #[test]
+    fn status_gates() {
+        let (scratch, dictation) = stand_in::setup(
+            "vp-gates",
+            json!({}),
+            stand_in::no_worker(stand_in::no_fetch()),
+        );
+        let phone = Phone::serve(&scratch.0, dictation);
+        let host = format!("127.0.0.1:{}", phone.port);
+        for target in ["/api/transcribe/status", "/api/push"] {
+            for (name, h, headers, want) in [
+                ("foreign-host", "evil.example", "", 403u16),
+                ("foreign-ts-host", "other.tail1234.ts.net", "", 403),
+                ("no-host", "", "", 403),
+                (
+                    "intruder",
+                    host.as_str(),
+                    "Tailscale-User-Login: intruder@example.com\r\n",
+                    403,
+                ),
+            ] {
+                let (status, answer) = get_as(&phone, target, h, headers);
+                println!("PROBE GET {target} {name} -> {status} {answer}");
+                assert_eq!(status, want, "{target} {name}");
+            }
+            let wrong = format!(
+                "GET /{}{target} HTTP/1.1\r\nHost: {host}\r\n\r\n",
+                "0".repeat(phone.prefix.len())
+            );
+            let none = format!("GET {target} HTTP/1.1\r\nHost: {host}\r\n\r\n");
+            let short = format!(
+                "GET /{}{target} HTTP/1.1\r\nHost: {host}\r\n\r\n",
+                &phone.prefix[..phone.prefix.len() - 1]
+            );
+            for (name, req) in [
+                ("wrong-prefix", wrong),
+                ("no-prefix", none),
+                ("short-prefix", short),
+            ] {
+                let (status, answer) = read(&phone.raw(&req));
+                println!("PROBE GET {target} {name} -> {status} {answer}");
+                assert_eq!(status, 404, "{target} {name}");
+            }
+        }
+        // A GET from another site's page: the same rule as any GET (not
+        // same-site checked; no CORS headers, which `read` asserts).
+        let cross = "Origin: https://evil.example\r\nSec-Fetch-Site: cross-site\r\n";
+        let (a, body) = get_as(&phone, "/api/transcribe/status", &host, cross);
+        let (b, push) = get_as(&phone, "/api/push", &host, cross);
+        println!("PROBE cross-site GET status -> {a} {body}; push -> {b} {push}");
+        assert_ne!(b, 403);
+        assert_eq!(a, 200);
+        for method in ["POST", "PUT", "DELETE", "PATCH"] {
+            let req = format!(
+                "{method} /{}/api/transcribe/status HTTP/1.1\r\nHost: {host}\r\n{}Content-Length: 2\r\n\r\n{{}}",
+                phone.prefix,
+                phone.own()
+            );
+            let (status, answer) = read(&phone.raw(&req));
+            println!("PROBE {method} status -> {status} {answer}");
+            assert_eq!(status, 405, "{method}");
+        }
+        let req = format!(
+            "POST /{}/api/transcribe/status HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nOrigin: https://evil.example\r\nContent-Length: 2\r\n\r\n{{}}",
+            phone.prefix
+        );
+        assert_eq!(
+            read(&phone.raw(&req)).0,
+            403,
+            "cross-origin POST before 405"
+        );
+        let (status, body) = get_as(&phone, "/api/transcribe/status?x=1", &host, "");
+        println!("PROBE query -> {status} {body}");
+        assert_eq!(status, 200);
+        assert_eq!(get_as(&phone, "/api/transcribe/status/", &host, "").0, 404);
+        assert_eq!(get_as(&phone, "/api/transcribe/STATUS", &host, "").0, 404);
+        let big = format!(
+            "GET /{}/api/transcribe/status HTTP/1.1\r\nHost: {host}\r\nContent-Length: {}\r\n\r\n",
+            phone.prefix,
+            1024 * 1024 + 1
+        );
+        assert_eq!(read(&phone.raw(&big)).0, 413);
+    }
+
+    #[test]
+    fn status_without_owner_when_not_local() {
+        let (scratch, dictation) = stand_in::setup(
+            "vp-owner",
+            json!({}),
+            stand_in::no_worker(stand_in::no_fetch()),
+        );
+        let bound = bind(0, &scratch.0).unwrap();
+        let port = bound.listeners[0].local_addr().unwrap().port();
+        let hub = Hub::start(Paths::in_dir(&scratch.0), "vp-owner".into(), &[]);
+        let running = bound.serve(hub.clone(), dictation, false).unwrap();
+        let phone = Phone {
+            port,
+            prefix: running.prefix.clone(),
+            running: Some(running),
+            hub,
+        };
+        for target in ["/api/transcribe/status", "/api/push"] {
+            let (status, answer) = phone.get(target, "");
+            println!("PROBE not-local no-login GET {target} -> {status} {answer}");
+            assert_eq!(status, 403);
+        }
+    }
+
+    #[test]
+    fn status_body_leaks_nothing() {
+        for (name, settings, want_error) in [
+            ("vp-leak-noload", json!({}), Some("decode_failed")),
+            ("vp-leak-nomodel", json!({"model": null}), None),
+            (
+                "vp-leak-notdl",
+                json!({"model": "whisper-small-q5_k_m"}),
+                None,
+            ),
+            (
+                "vp-leak-noengine",
+                json!({"engine": "gentle-voice"}),
+                Some("voice_unavailable"),
+            ),
+        ] {
+            let (scratch, dictation) =
+                stand_in::setup(name, settings, stand_in::no_worker(stand_in::no_fetch()));
+            let phone = Phone::serve(&scratch.0, dictation.clone());
+            let (st, refused) = phone.post("/api/transcribe", &phone.own(), &spoken(800));
+            println!("PROBE {name} transcribe -> {st} {refused}");
+            let reason = refused["error"].as_str().unwrap_or_default().to_string();
+            let full = dictation.status();
+            let raw = phone.raw(&phone.request("GET", "/api/transcribe/status", "", ""));
+            let (status, body) = read(&raw);
+            println!(
+                "PROBE {name} status -> {status} {body} (internal state {:?})",
+                full.state
+            );
+            assert_eq!(status, 200);
+            contract_only(&body);
+            assert_eq!(body["error"].as_str(), want_error, "{name}");
+            let text = body.to_string();
+            assert!(
+                reason.is_empty() || !text.contains(&reason),
+                "{name}: {text}"
+            );
+            for needle in ["/", "\\", "whisper", "ggml", ".bin", "vulkan", "cuda"] {
+                assert!(
+                    !text.to_lowercase().contains(needle),
+                    "{name}: {needle} in {text}"
+                );
+            }
+            for device in &full.devices {
+                assert!(!text.contains(&device.name), "{name}: device");
+            }
+            if let Some(model) = &full.settings.model {
+                assert!(!text.contains(model.as_str()), "{name}: model id");
+            }
+        }
+    }
+}
