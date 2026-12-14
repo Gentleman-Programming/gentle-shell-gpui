@@ -242,6 +242,17 @@ pub(crate) fn canonical_share(path: &str) -> String {
     }
 }
 
+/// The WSL distros whose servers are the machines `machines` name
+/// (`wsl://<distro>`), in order.
+pub fn distros_of_machines(machines: &[&str]) -> Vec<String> {
+    machines
+        .iter()
+        .filter_map(|machine| machine.strip_prefix(crate::remote_machines::WSL_SCHEME))
+        .filter(|distro| !distro.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 /// `(distro, rest)` of `\\wsl.localhost\<distro>\<rest>` or
 /// `\\wsl$\<distro>\<rest>`, either slash, also in the verbatim form
 /// Windows canonicalizes it to (`\\?\UNC\wsl.localhost\…`).
@@ -466,6 +477,20 @@ mod tests {
         assert_eq!(Backend::for_folder(r"C:\Users\ana\api"), None);
         assert_eq!(Backend::for_folder(r"\\server\share\api"), None);
         assert_eq!(Backend::for_folder("/home/ana/api"), None);
+    }
+
+    /// Only WSL machines name a distro; this machine's and a remote one's
+    /// keys don't, nor an empty distro.
+    #[test]
+    fn only_wsl_machines_name_a_distro() {
+        let machines = [
+            "wsl://Ubuntu",
+            "local://this-machine",
+            "wsl://",
+            "ssh://box",
+            "wsl://Debian",
+        ];
+        assert_eq!(distros_of_machines(&machines), ["Ubuntu", "Debian"]);
     }
 
     #[test]

@@ -2565,12 +2565,17 @@ pub fn close_once_connected(
     undo: Option<u64>,
     cx: &mut App,
 ) -> Result<(), String> {
-    let machine = machine(fingerprint, cx).ok_or(GONE)?;
-    if machine.connection.is_none() {
-        machine.closing.push((session.to_string(), undo));
-        return Ok(());
+    if machine(fingerprint, cx).is_none() {
+        return Err(GONE.into());
     }
-    close(fingerprint, session, undo, cx)
+    if close(fingerprint, session, undo, cx).is_err()
+        && let Some(machine) = machine(fingerprint, cx)
+    {
+        // Not connected yet, or a connection that looks live but can't send
+        // (its loss not heard of yet): queued for the next connection.
+        machine.closing.push((session.to_string(), undo));
+    }
+    Ok(())
 }
 
 /// A tab starting on `session` keeps it: a close queued for it on the

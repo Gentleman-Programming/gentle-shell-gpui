@@ -342,15 +342,35 @@ impl Workspace {
     }
 
     /// Connect the server of each WSL distro in use (the saved backend's,
-    /// a workspace's under `\\wsl.localhost\<distro>\`), so the sessions it
-    /// runs without a tab list under Workspaces.
+    /// a workspace's under `\\wsl.localhost\<distro>\`, a restored tab's
+    /// saved owner), so the sessions it runs without a tab list under
+    /// Workspaces and a sleeping tab shows as such.
     pub(in super::super) fn connect_wsl_servers(&self, cx: &mut App) {
         let roots = self.space_roots();
         let roots: Vec<&str> = roots.iter().map(String::as_str).collect();
         let saved = crate::features::backend::saved();
-        for distro in gentle_core::backend::distros_in_use(&saved, &roots) {
+        let owners = self.saved_owners();
+        let owners: Vec<&str> = owners.iter().map(String::as_str).collect();
+        let distros = gentle_core::backend::distros_in_use(&saved, &roots)
+            .into_iter()
+            .chain(gentle_core::backend::distros_of_machines(&owners));
+        for distro in distros {
             remote::ensure_wsl(&distro, cx);
         }
+    }
+
+    /// The machines saved as the owners of the tabs not built yet.
+    fn saved_owners(&self) -> Vec<String> {
+        self.spaces
+            .iter()
+            .flat_map(|space| &space.tabs)
+            .filter_map(|tab| match &tab.state {
+                TabState::Unbuilt(saved) => Some(saved),
+                TabState::Built { .. } => None,
+            })
+            .flat_map(|saved| saved.layout.leaves())
+            .filter_map(|pane| pane.machine.clone())
+            .collect()
     }
 
     /// Where a session of this machine running in `cwd` lists once no tab
@@ -3812,6 +3832,51 @@ mod tests {
                 .any(|machine| machine.saved.fingerprint == "wsl://Debian")
         });
         assert!(listed, "the distro's server is followed");
+    }
+
+    /// A restored tab whose agent a distro's server ran, in a folder of this
+    /// computer and with this computer as the saved backend, connects that
+    /// distro's server too: its sleep status and detached sessions need it.
+    #[gpui_kit::test]
+    fn a_restored_tab_saved_on_a_distro_connects_its_distro_s_server(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-wsl-owner-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let root = scratch.0.join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut space = Space::new("proj".into(), root.clone());
+        space.tabs.push(Tab {
+            id: 1,
+            pinned: false,
+            state: TabState::Unbuilt(SavedTab {
+                layout: PaneTree::Leaf(SavedPane {
+                    kind: PaneKind::Agent,
+                    cwd: root.clone(),
+                    path: None,
+                    session: None,
+                    title: Some("s1".into()),
+                    served: Some("s1".into()),
+                    machine: Some("wsl://Ubuntu".into()),
+                }),
+                pinned: false,
+                focused: 0,
+                stamps: Default::default(),
+            }),
+        });
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        cx.update(|_, cx| remote::load(Some(store), Some(dir), false, cx));
+        cx.update(|_, cx| workspace.update(cx, |ws, cx| ws.connect_wsl_servers(cx)));
+        let listed = cx.update(|_, cx| {
+            remote::get(cx)
+                .unwrap()
+                .machines()
+                .iter()
+                .any(|machine| machine.saved.fingerprint == "wsl://Ubuntu")
+        });
+        assert!(listed, "the saved owner's distro's server is followed");
     }
 
     /// Launched on a new folder in a WSL distro's share, with this computer
