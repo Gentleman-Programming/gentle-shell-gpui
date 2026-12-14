@@ -8,6 +8,7 @@ mod card;
 mod colors;
 mod images;
 mod keys;
+mod links;
 mod mouse;
 mod paste;
 
@@ -15,6 +16,7 @@ pub(crate) use keys::{CONTEXT as KEY_CONTEXT, SendKeystroke, shortcut_catalog};
 
 use card::{Hovered, PastedPaths, PathBounds, PathPaint, PathSpans, hovered_path, paint_card};
 use images::{ImageLayer, ImagePaint, ImageStore, convert, image_paints, paint_images};
+use links::Links;
 use paste::{
     ClipboardPaste, MAX_PASTED_IMAGES, PastedImage, SavedImages, TempImages, clipboard_paste,
     paste_sends_ctrl_v, pasted_paths_text, save_images,
@@ -81,7 +83,7 @@ fn font_size(window: &Window) -> Pixels {
 }
 
 /// Events a terminal pane reports to its host.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminalEvent {
     /// The OSC title changed (or was reset); re-read [`TerminalView::title`].
     TitleChanged,
@@ -93,6 +95,9 @@ pub enum TerminalEvent {
     /// changed: a `cd` prints its prompt), at most once every
     /// [`SHELL_WROTE_EVERY`]; a write within it is told when it is up.
     ShellWrote,
+    /// A file link was clicked: the host shows the file, at its line, the
+    /// way it opens an agent's file.
+    OpenPath { path: PathBuf, line: Option<u32> },
 }
 
 /// Forwards PTY/terminal events from the I/O thread to the view.
@@ -259,6 +264,16 @@ pub struct TerminalView {
     /// The pasted paths the last frame found in the rows: looked for again
     /// only when the rows or the pasted images change.
     spans: Rc<RefCell<PathSpans>>,
+    /// The file links the last frame found in the rows, looked for again
+    /// only when the rows, the shell's folder or the disk's answers change.
+    links: Rc<RefCell<Links>>,
+    /// Where the last frame painted each link, for the pointer.
+    link_bounds: Rc<RefCell<PathBounds>>,
+    /// The link under the pointer, if any: painted in the accent.
+    hovered_link: Rc<Cell<Option<usize>>>,
+    /// The link a plain press went down on, and the cell it went down on:
+    /// released on the same link without leaving that cell, it opens.
+    pressed_link: Option<(usize, Pos, Side)>,
     /// Where the pointer is, while it is over the pane: the hover follows
     /// a path that moves under it.
     pointer: Rc<Cell<Option<Point<Pixels>>>>,
@@ -713,6 +728,10 @@ impl TerminalView {
             hovered: Rc::new(RefCell::new(None)),
             path_bounds: Rc::new(RefCell::new(Vec::new())),
             spans: Rc::new(RefCell::new(PathSpans::default())),
+            links: Rc::new(RefCell::new(Links::default())),
+            link_bounds: Rc::new(RefCell::new(Vec::new())),
+            hovered_link: Rc::new(Cell::new(None)),
+            pressed_link: None,
             pointer: Rc::new(Cell::new(None)),
             cell: Some((font_size, ui::terminal_mono(), metrics)),
             selecting: false,
@@ -1473,6 +1492,12 @@ impl TerminalView {
         let selecting = event.button == MouseButton::Left && (!reports || event.modifiers.shift);
         if selecting {
             let (point, side) = self.grid_point(event.position);
+            // A plain press on a link may open it: released on the same
+            // link, without leaving the cell it went down on.
+            self.pressed_link = (event.click_count == 1 && !event.modifiers.shift)
+                .then(|| hovered_path(&self.link_bounds.borrow(), event.position))
+                .flatten()
+                .map(|(link, _)| (link, point, side));
             let mut term = self.term.lock();
             match term.selection.as_mut() {
                 Some(selection) if event.modifiers.shift => selection.update(point, side),
@@ -1508,6 +1533,13 @@ impl TerminalView {
                 *self.hovered.borrow_mut() = hovered;
                 cx.notify();
             }
+            // A link under the pointer takes the accent.
+            let link =
+                hovered_path(&self.link_bounds.borrow(), event.position).map(|(link, _)| link);
+            if link != self.hovered_link.get() {
+                self.hovered_link.set(link);
+                cx.notify();
+            }
             let mode = self.modes();
             let button = match event.pressed_button {
                 Some(button) if mode.contains(Mode::MOUSE_DRAG) => match mouse::code(button) {
@@ -1539,6 +1571,13 @@ impl TerminalView {
             return;
         }
         let (point, side) = self.grid_point(event.position);
+        // A drag off the cell the press went down on is not a click on a link.
+        if self
+            .pressed_link
+            .is_some_and(|(_, at, on)| (at, on) != (point, side))
+        {
+            self.pressed_link = None;
+        }
         if let Some(selection) = self.term.lock().selection.as_mut() {
             selection.update(point, side);
         }
@@ -1554,12 +1593,33 @@ impl TerminalView {
             return;
         }
         self.selecting = false;
+        let link = self.pressed_link.take().filter(|(link, ..)| {
+            hovered_path(&self.link_bounds.borrow(), event.position)
+                .is_some_and(|(over, _)| over == *link)
+        });
         let mut term = self.term.lock();
         if term.selection.as_ref().is_some_and(|s| s.is_empty()) {
             term.selection = None;
         }
         drop(term);
+        if let Some((link, ..)) = link {
+            self.open_link(link, cx);
+        }
         cx.notify();
+    }
+
+    /// S6: a clicked link opens where its kind says: a web page in the
+    /// system's browser, a folder in the file manager, any other file in
+    /// the app's viewer at its line, as an agent's file opens.
+    fn open_link(&self, link: usize, cx: &mut Context<Self>) {
+        let Some(span) = self.links.borrow().span(link) else {
+            return;
+        };
+        match span.target() {
+            links::Target::System(path) => cx.open_with_system(&path),
+            links::Target::Reveal(path) => cx.reveal_path(&path),
+            links::Target::Viewer { path, line } => cx.emit(TerminalEvent::OpenPath { path, line }),
+        }
     }
 
     /// `button` pressed or released at a cell, as the program's modes encode it.
@@ -1794,6 +1854,8 @@ struct Frame {
     path_bounds: PathBounds,
     /// The pasted image whose path the pointer is on, and the rectangle.
     hovered: Option<Hovered>,
+    /// Where the frame painted each link, with its link.
+    link_bounds: PathBounds,
     /// Images the engine dropped since the last repaint; their textures
     /// are freed when this frame is painted.
     freed: Vec<Arc<RenderImage>>,
@@ -1908,11 +1970,26 @@ struct ShapePaint {
     color: Hsla,
 }
 
+/// The paths the rows name, for a frame: the pasted images' (for their
+/// cards) and the file links.
+struct Paths<'a> {
+    pasted: PastedPaths<'a>,
+    links: &'a mut Links,
+}
+
+/// What the pointer is on: a pasted image's path (for its card) and a link
+/// (painted in the accent).
+#[derive(Clone, Copy, Default)]
+struct Pointer {
+    pasted: Option<Hovered>,
+    link: Option<usize>,
+}
+
 fn build_frame(
     term: &mut Crosswords<Listener>,
     images: &mut ImageStore,
-    pasted: &mut PastedPaths,
-    hovered: Option<Hovered>,
+    paths: &mut Paths,
+    hovered: Pointer,
     origin: Point<Pixels>,
     metrics: CellMetrics,
     focused: bool,
@@ -1956,9 +2033,11 @@ fn build_frame(
         images: Vec::new(),
         paths: Vec::new(),
         path_bounds: Vec::new(),
-        hovered,
+        link_bounds: Vec::new(),
+        hovered: hovered.pasted,
         freed: std::mem::take(&mut images.dropped),
     };
+    let pasted = &mut paths.pasted;
     // Each pasted path's cells, for the pointer and its card; the path's
     // glyphs stay as they are.
     let path_fg = palette.foreground(AnsiColor::Named(NamedColor::Foreground), false);
@@ -1988,6 +2067,21 @@ fn build_frame(
                 size(cell.width * count as f32, cell.height),
             );
             frame.path_bounds.push((bounds, span.image));
+        }
+    }
+    // Each link's cells: underlined, in the accent under the pointer; and
+    // where each is painted, for the pointer.
+    let mut link_of = HashMap::new();
+    for (link, span) in paths.links.get(&rows).iter().enumerate() {
+        for &(row, col, count) in &span.parts {
+            let at = origin + gpui_kit::point(cell.width * col as f32, cell.height * row as f32);
+            frame.link_bounds.push((
+                Bounds::new(at, size(cell.width * count as f32, cell.height)),
+                link,
+            ));
+            for column in col..col + count {
+                link_of.insert((row, column), (link, hovered.link == Some(link)));
+            }
         }
     }
     let columns = rows.first().map_or(0, |cells| cells.inner.len());
@@ -2060,9 +2154,11 @@ fn build_frame(
                 (_, None) => flush_bg(&mut frame, bg_run.take()),
             }
 
-            // Text.
-            let decorated =
-                !hidden && flags.intersects(StyleFlags::ALL_UNDERLINES | StyleFlags::STRIKEOUT);
+            // Text. A link's cell is underlined, in the accent under the pointer.
+            let link = link_of.get(&(row, col)).copied();
+            let decorated = !hidden
+                && (flags.intersects(StyleFlags::ALL_UNDERLINES | StyleFlags::STRIKEOUT)
+                    || link.is_some());
             // A Unicode image placeholder shows its image and a token's path
             // shows its picture, never a glyph.
             let placeholder = square.c() == KITTY_PLACEHOLDER;
@@ -2124,6 +2220,13 @@ fn build_frame(
                 undercurl: flags.contains(StyleFlags::UNDERCURL),
                 strike: flags.contains(StyleFlags::STRIKEOUT),
             };
+            let mut style = style;
+            if let Some((_, under_pointer)) = link {
+                style.underline = true;
+                if under_pointer {
+                    style.color = ui::accent();
+                }
+            }
             // Non-ASCII glyphs (wide chars, box drawing, fallback fonts) get their
             // own origin so they never push the rest of the row off the grid; with
             // a font that isn't monospace, every glyph does.
@@ -2334,6 +2437,13 @@ impl Render for TerminalView {
         let hovered = self.hovered.clone();
         let path_bounds = self.path_bounds.clone();
         let spans = self.spans.clone();
+        let links = self.links.clone();
+        let link_bounds = self.link_bounds.clone();
+        let link_hovered = self.hovered_link.clone();
+        // A remote shell's paths are on another computer: never links.
+        let link_cwd = (!self.is_remote())
+            .then(|| self.shell_cwd().or_else(|| self.cwd.clone()))
+            .flatten();
         let pointer = self.pointer.clone();
         let focus_handle = self.focus_handle.clone();
         let entity = cx.entity();
@@ -2359,15 +2469,31 @@ impl Render for TerminalView {
                 // Pasted pictures the budget let go since the last frame, the
                 // oldest first: their textures are freed with it.
                 let evicted = std::mem::take(&mut images.pasted_evicted);
+                let hovered_link = pointer
+                    .get()
+                    .and_then(|position| hovered_path(&link_bounds.borrow(), position))
+                    .map(|(link, _)| link);
+                link_hovered.set(hovered_link);
                 let mut pasted = pasted.borrow_mut();
                 images
                     .dropped
                     .extend(pasted.drain(..evicted).map(|image| image.image.image));
+                let mut spans = spans.borrow_mut();
+                let mut links = links.borrow_mut();
+                links.cwd = link_cwd.clone();
+                let mut paths = Paths {
+                    pasted: PastedPaths::new(&pasted, &mut spans),
+                    links: &mut links,
+                };
+                let hovered_at = Pointer {
+                    pasted: *hovered.borrow(),
+                    link: hovered_link,
+                };
                 let mut frame = build_frame(
                     &mut term,
                     &mut images,
-                    &mut PastedPaths::new(&pasted, &mut spans.borrow_mut()),
-                    *hovered.borrow(),
+                    &mut paths,
+                    hovered_at,
                     bounds.origin,
                     metrics,
                     focused,
@@ -2380,6 +2506,7 @@ impl Render for TerminalView {
                     *hovered.borrow_mut() = frame.hovered;
                 }
                 *path_bounds.borrow_mut() = frame.path_bounds.clone();
+                *link_bounds.borrow_mut() = frame.link_bounds.clone();
                 frame
             },
             move |bounds, frame, window, cx| {
@@ -2506,6 +2633,7 @@ mod tests {
         BACKSLASH, CellMetrics, DEFAULT_CURSOR, Frame, Geometry, ImageLayer, ImageStore, Listener,
         PastedImage, SCROLLBACK_LINES, apc, build_frame, relay_output, same_advance, windows_argv,
     };
+    use super::{Links, Paths, Pointer};
     use crate::features::files::FileDrag;
     use gpui_kit::component::h_flex;
     use gpui_kit::{
@@ -3018,8 +3146,11 @@ mod tests {
                 build_frame(
                     &mut view.term.lock(),
                     &mut ImageStore::default(),
-                    &mut PastedPaths::new(pasted, &mut PathSpans::default()),
-                    None,
+                    &mut Paths {
+                        pasted: PastedPaths::new(pasted, &mut PathSpans::default()),
+                        links: &mut Links::default(),
+                    },
+                    Pointer::default(),
                     point(px(0.), px(0.)),
                     cell(true),
                     true,
@@ -4188,8 +4319,11 @@ mod tests {
             on_screen = build_frame(
                 &mut term.lock(),
                 &mut ImageStore::default(),
-                &mut PastedPaths::new(&[], &mut PathSpans::default()),
-                None,
+                &mut Paths {
+                    pasted: PastedPaths::new(&[], &mut PathSpans::default()),
+                    links: &mut Links::default(),
+                },
+                Pointer::default(),
                 point(px(0.), px(0.)),
                 cell(true),
                 true,
@@ -4258,8 +4392,11 @@ mod tests {
                 build_frame(
                     &mut view.term.lock(),
                     &mut ImageStore::default(),
-                    &mut PastedPaths::new(&[], &mut PathSpans::default()),
-                    None,
+                    &mut Paths {
+                        pasted: PastedPaths::new(&[], &mut PathSpans::default()),
+                        links: &mut Links::default(),
+                    },
+                    Pointer::default(),
                     point(px(0.), px(0.)),
                     cell(true),
                     true,
@@ -4427,8 +4564,11 @@ mod tests {
         let frame = build_frame(
             &mut term,
             &mut ImageStore::default(),
-            &mut PastedPaths::new(&[], &mut PathSpans::default()),
-            None,
+            &mut Paths {
+                pasted: PastedPaths::new(&[], &mut PathSpans::default()),
+                links: &mut Links::default(),
+            },
+            Pointer::default(),
             point(px(0.), px(0.)),
             cell(true),
             true,
@@ -4551,8 +4691,11 @@ mod tests {
         let frame = build_frame(
             &mut term,
             &mut ImageStore::default(),
-            &mut PastedPaths::new(&[], &mut PathSpans::default()),
-            None,
+            &mut Paths {
+                pasted: PastedPaths::new(&[], &mut PathSpans::default()),
+                links: &mut Links::default(),
+            },
+            Pointer::default(),
             point(px(0.), px(0.)),
             cell(true),
             true,
@@ -4582,8 +4725,11 @@ mod tests {
         let frame = build_frame(
             &mut term,
             &mut ImageStore::default(),
-            &mut PastedPaths::new(&[], &mut PathSpans::default()),
-            None,
+            &mut Paths {
+                pasted: PastedPaths::new(&[], &mut PathSpans::default()),
+                links: &mut Links::default(),
+            },
+            Pointer::default(),
             point(px(0.), px(0.)),
             cell(false),
             true,
@@ -4622,8 +4768,11 @@ mod tests {
         let frame = build_frame(
             &mut term,
             &mut ImageStore::default(),
-            &mut PastedPaths::new(&[], &mut PathSpans::default()),
-            None,
+            &mut Paths {
+                pasted: PastedPaths::new(&[], &mut PathSpans::default()),
+                links: &mut Links::default(),
+            },
+            Pointer::default(),
             point(px(0.), px(0.)),
             cell(true),
             true,
@@ -4754,8 +4903,11 @@ mod tests {
         let frame = build_frame(
             &mut term,
             &mut images,
-            &mut PastedPaths::new(&[], &mut PathSpans::default()),
-            None,
+            &mut Paths {
+                pasted: PastedPaths::new(&[], &mut PathSpans::default()),
+                links: &mut Links::default(),
+            },
+            Pointer::default(),
             point(px(0.), px(0.)),
             cell(true),
             true,
@@ -4784,8 +4936,11 @@ mod tests {
         let frame = build_frame(
             &mut term,
             &mut images,
-            &mut PastedPaths::new(&[], &mut PathSpans::default()),
-            None,
+            &mut Paths {
+                pasted: PastedPaths::new(&[], &mut PathSpans::default()),
+                links: &mut Links::default(),
+            },
+            Pointer::default(),
             point(px(0.), px(0.)),
             cell(true),
             true,
@@ -4806,8 +4961,11 @@ mod tests {
         let frame = build_frame(
             &mut term,
             &mut images,
-            &mut PastedPaths::new(&[], &mut PathSpans::default()),
-            None,
+            &mut Paths {
+                pasted: PastedPaths::new(&[], &mut PathSpans::default()),
+                links: &mut Links::default(),
+            },
+            Pointer::default(),
             point(px(0.), px(0.)),
             cell(true),
             true,
@@ -4826,8 +4984,11 @@ mod tests {
             build_frame(
                 term,
                 images,
-                &mut PastedPaths::new(&[], &mut PathSpans::default()),
-                None,
+                &mut Paths {
+                    pasted: PastedPaths::new(&[], &mut PathSpans::default()),
+                    links: &mut Links::default(),
+                },
+                Pointer::default(),
                 point(px(0.), px(0.)),
                 cell(true),
                 true,
@@ -4891,8 +5052,11 @@ mod tests {
         let frame = build_frame(
             &mut term,
             &mut images,
-            &mut PastedPaths::new(&[], &mut PathSpans::default()),
-            None,
+            &mut Paths {
+                pasted: PastedPaths::new(&[], &mut PathSpans::default()),
+                links: &mut Links::default(),
+            },
+            Pointer::default(),
             point(px(0.), px(0.)),
             cell(true),
             true,
@@ -5022,8 +5186,11 @@ mod tests {
             build_frame(
                 &mut term_with(format!("cat {path} | x").as_bytes()),
                 &mut ImageStore::default(),
-                &mut PastedPaths::new(pasted, &mut PathSpans::default()),
-                None,
+                &mut Paths {
+                    pasted: PastedPaths::new(pasted, &mut PathSpans::default()),
+                    links: &mut Links::default(),
+                },
+                Pointer::default(),
                 point(px(10.), px(20.)),
                 cell(true),
                 true,
@@ -5073,8 +5240,11 @@ mod tests {
         let frame = build_frame(
             &mut term_with(format!("abcd{path}").as_bytes()),
             &mut ImageStore::default(),
-            &mut PastedPaths::new(&[pasted(path)], &mut PathSpans::default()),
-            None,
+            &mut Paths {
+                pasted: PastedPaths::new(&[pasted(path)], &mut PathSpans::default()),
+                links: &mut Links::default(),
+            },
+            Pointer::default(),
             point(px(0.), px(0.)),
             cell(true),
             true,
@@ -5172,8 +5342,11 @@ mod tests {
         let frame = build_frame(
             &mut term,
             &mut images,
-            &mut PastedPaths::new(&[], &mut PathSpans::default()),
-            None,
+            &mut Paths {
+                pasted: PastedPaths::new(&[], &mut PathSpans::default()),
+                links: &mut Links::default(),
+            },
+            Pointer::default(),
             point(px(0.), px(0.)),
             cell(true),
             true,
@@ -5214,8 +5387,11 @@ mod tests {
         let frame = build_frame(
             &mut term,
             &mut images,
-            &mut PastedPaths::new(&[], &mut PathSpans::default()),
-            None,
+            &mut Paths {
+                pasted: PastedPaths::new(&[], &mut PathSpans::default()),
+                links: &mut Links::default(),
+            },
+            Pointer::default(),
             point(px(0.), px(0.)),
             cell(true),
             true,
@@ -5365,6 +5541,7 @@ mod pane_tests {
     };
 
     use super::TerminalView;
+    use super::{Links, Paths, Pointer};
     use crate::features::files::FileTreeView;
 
     /// Where the shell says the helper is ready, and what the helper got.
@@ -6153,5 +6330,285 @@ bind '"\C-v": "handed\n"'
             b"\x1b[<64;5;3M",
             "with reports the wheel is a report"
         );
+    }
+
+    /// A scratch folder with the files a line names: `src/main.rs`, a
+    /// `notes` folder and `page.html`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn linked_folder() -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("gs-terminal-click-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("notes")).unwrap();
+        std::fs::write(dir.join("src/main.rs"), b"fn main() {}\n").unwrap();
+        std::fs::write(dir.join("page.html"), b"<p>page</p>").unwrap();
+        dir
+    }
+
+    /// The row the link tests write: the paths in it, and one that is not.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    const LINKED_ROW: &str = "see src/main.rs:12, notes/, page.html and nope/missing.rs here";
+
+    type Told = std::rc::Rc<std::cell::RefCell<Vec<super::TerminalEvent>>>;
+
+    /// A pane whose shell's folder is `dir`, showing the row, with what it
+    /// tells its host.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn linked_pane(
+        cx: &mut gpui::TestAppContext,
+        dir: &std::path::Path,
+    ) -> (
+        Entity<super::TerminalView>,
+        VisualTestContext,
+        rio_vt::corcovado::channel::Receiver<rio_vt::event::Msg>,
+        Told,
+    ) {
+        let (view, mut cx, rx) = reporting_pane(cx);
+        let events: Told = Default::default();
+        let told = events.clone();
+        // The host's ear on the pane: kept for the test.
+        std::mem::forget(cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event: &super::TerminalEvent, _| {
+                told.borrow_mut().push(event.clone())
+            })
+        }));
+        program_wrote(&view, &mut cx, LINKED_ROW.as_bytes());
+        cx.run_until_parked();
+        in_folder(&view, &mut cx, dir);
+        (view, cx, rx, events)
+    }
+
+    /// The shell's folder as `dir`, and a frame drawn with it: a write made
+    /// the pane read the shell's real folder, which the test's shell has
+    /// elsewhere.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn in_folder(
+        view: &Entity<super::TerminalView>,
+        cx: &mut VisualTestContext,
+        dir: &std::path::Path,
+    ) {
+        view.update(cx, |view, cx| {
+            view.shell_folder = Some(dir.to_path_buf());
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+
+    /// The point at the middle of `text` on row 0.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn on(
+        text: &str,
+        cx: &VisualTestContext,
+        view: &Entity<super::TerminalView>,
+    ) -> gpui::Point<gpui::Pixels> {
+        let column = LINKED_ROW.find(text).unwrap() + text.len() / 2;
+        cell_point(view, cx, 0, column)
+    }
+
+    /// S5, S6, S7: a click on a file the row names tells the host to open
+    /// it at its line and selects nothing; the pointer on it makes it the
+    /// hovered link; a path that exists nowhere is not a link.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_click_on_a_file_link_opens_it_at_its_line(cx: &mut gpui::TestAppContext) {
+        let dir = linked_folder();
+        let (view, mut cx, rx, events) = linked_pane(cx, &dir);
+        let at = on("src/main.rs", &cx, &view);
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.run_until_parked();
+        view.read_with(&cx, |view, _| {
+            assert_eq!(view.hovered_link.get(), Some(0), "the pointer is on a link");
+            assert_eq!(view.link_bounds.borrow().len(), 3, "three links in the row");
+        });
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        assert_eq!(
+            selection(&view, &cx),
+            (Some(true), true),
+            "a press selects, empty"
+        );
+        cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            *events.borrow(),
+            [super::TerminalEvent::OpenPath {
+                path: dir.join("src/main.rs"),
+                line: Some(12),
+            }]
+        );
+        assert_eq!(
+            selection(&view, &cx),
+            (None, false),
+            "the click left no selection"
+        );
+        assert!(reports(&rx).is_empty(), "nothing went to the program");
+
+        let nowhere = on("nope/missing.rs", &cx, &view);
+        cx.simulate_mouse_move(nowhere, None, Modifiers::none());
+        cx.simulate_mouse_down(nowhere, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(nowhere, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            events.borrow().len(),
+            1,
+            "a path that exists nowhere is not a link"
+        );
+        view.read_with(&cx, |view, _| assert_eq!(view.hovered_link.get(), None));
+        assert_eq!(selection(&view, &cx), (None, false));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S6, S1: with mouse reporting on, a click on a link is the program's,
+    /// and opens nothing.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_click_on_a_link_with_mouse_reporting_goes_to_the_program(cx: &mut gpui::TestAppContext) {
+        let dir = linked_folder();
+        let (view, mut cx, rx, events) = linked_pane(cx, &dir);
+        program_wrote(&view, &mut cx, b"\x1b[?1000h\x1b[?1006h");
+        in_folder(&view, &mut cx, &dir);
+        view.read_with(&cx, |view, _| {
+            assert_eq!(view.link_bounds.borrow().len(), 3)
+        });
+        let at = on("src/main.rs", &cx, &view);
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        // The middle of the link, as the program counts columns (from 1).
+        let column = LINKED_ROW.find("src/main.rs").unwrap() + "src/main.rs".len() / 2 + 1;
+        assert_eq!(
+            reports(&rx),
+            [
+                format!("\x1b[<0;{column};1M"),
+                format!("\x1b[<3;{column};1m"),
+            ]
+        );
+        assert!(events.borrow().is_empty(), "nothing opened");
+        assert_eq!(selection(&view, &cx), (None, false));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S6: a drag that starts on a link selects text and opens nothing.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_drag_from_a_link_selects_and_opens_nothing(cx: &mut gpui::TestAppContext) {
+        let dir = linked_folder();
+        let (view, mut cx, rx, events) = linked_pane(cx, &dir);
+        let from = on("src/main.rs", &cx, &view);
+        let to = on("page.html", &cx, &view);
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            selection(&view, &cx),
+            (Some(false), false),
+            "the drag selected"
+        );
+        assert!(events.borrow().is_empty(), "a drag opens nothing");
+        assert!(reports(&rx).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S7: a link's cells are underlined in their own color, and in the
+    /// accent while the pointer is on the link; the rest of the row is not.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_link_is_underlined_and_takes_the_accent_under_the_pointer(cx: &mut gpui::TestAppContext) {
+        use super::{ImageStore, PastedPaths, PathSpans, build_frame};
+        let dir = linked_folder();
+        let (view, cx, _rx, _events) = linked_pane(cx, &dir);
+        // (color, underlined) of each cell of row 0, as the frame paints it.
+        let painted = |hovered: Option<usize>| {
+            view.read_with(&cx, |view, _| {
+                let metrics = view.cell.as_ref().unwrap().2;
+                let frame = build_frame(
+                    &mut view.term.lock(),
+                    &mut ImageStore::default(),
+                    &mut Paths {
+                        pasted: PastedPaths::new(&[], &mut PathSpans::default()),
+                        links: &mut Links::in_folder(Some(dir.clone())),
+                    },
+                    Pointer {
+                        link: hovered,
+                        ..Default::default()
+                    },
+                    point(px(0.), px(0.)),
+                    metrics,
+                    true,
+                );
+                assert_eq!(frame.link_bounds.len(), 3);
+                let width = metrics.size.width;
+                let shown = |text: &str| width * text.chars().count() as f32;
+                assert_eq!(
+                    frame
+                        .link_bounds
+                        .iter()
+                        .map(|(bounds, link)| (bounds.size.width, *link))
+                        .collect::<Vec<_>>(),
+                    [
+                        (shown("src/main.rs:12"), 0),
+                        (shown("notes/"), 1),
+                        (shown("page.html"), 2),
+                    ]
+                );
+                let mut cells: Vec<Option<(gpui_kit::Hsla, bool)>> = vec![None; LINKED_ROW.len()];
+                for batch in &frame.batches {
+                    if batch.row != 0 {
+                        continue;
+                    }
+                    let mut at = batch.col;
+                    for run in &batch.runs {
+                        for _ in 0..run.len {
+                            if cells[at].is_none() {
+                                cells[at] = Some((run.color, run.underline.is_some()));
+                            }
+                            at += 1;
+                        }
+                    }
+                }
+                cells
+            })
+        };
+        // What `text` is painted in.
+        let over = |cells: &[Option<(gpui_kit::Hsla, bool)>], text: &str| {
+            let at = LINKED_ROW.find(text).unwrap();
+            cells[at..at + text.len()]
+                .iter()
+                .map(|cell| cell.unwrap())
+                .collect::<Vec<_>>()
+        };
+        // Within one frame: links underlined, in the text's color unless hovered.
+        let checked = |hovered: Option<usize>| {
+            let cells = painted(hovered);
+            let word = over(&cells, "see");
+            let text = word[0].0;
+            assert!(
+                word.iter().all(|(_, underlined)| !underlined),
+                "a word is not underlined"
+            );
+            for link in ["src/main.rs:12", "notes/", "page.html"] {
+                let cells = over(&cells, link);
+                assert!(
+                    cells.iter().all(|(_, underlined)| *underlined),
+                    "{link} is underlined"
+                );
+                if hovered == Some(1) && link == "notes/" {
+                    assert!(
+                        cells.iter().all(|(color, _)| *color == super::ui::accent()),
+                        "the hovered link takes the accent"
+                    );
+                } else {
+                    assert!(
+                        cells.iter().all(|(color, _)| *color == text),
+                        "{link} keeps the text's color"
+                    );
+                }
+            }
+        };
+        checked(None);
+        checked(Some(1));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

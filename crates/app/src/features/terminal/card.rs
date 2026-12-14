@@ -63,7 +63,7 @@ impl<'a> PastedPaths<'a> {
 
 /// What `path_spans` reads of the rows and of the pasted paths: the same
 /// key means the same spans.
-fn spans_key(rows: &[Row<Square>], paths: &[PastedImage]) -> u64 {
+pub(super) fn spans_key(rows: &[Row<Square>], paths: &[PastedImage]) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher as _};
     let mut hash = DefaultHasher::new();
     for cells in rows {
@@ -91,14 +91,19 @@ pub(super) struct PathPaint {
     pub(super) style: RunStyle,
 }
 
-/// Where the visible rows show each pasted image's path: every place it
-/// occurs, across the soft wrap of a line too.
-pub(super) fn path_spans(rows: &[Row<Square>], pasted: &[PastedImage]) -> Vec<PathSpan> {
-    let mut spans = Vec::new();
+/// One logical line of the visible rows: the row and every row it
+/// soft-wraps into, as its characters and the cell of each
+/// (`row`, `column`, `cells`).
+pub(super) struct LogicalLine {
+    pub(super) text: Vec<char>,
+    pub(super) cells: Vec<(usize, usize, usize)>,
+}
+
+/// The visible rows, as logical lines.
+pub(super) fn logical_lines(rows: &[Row<Square>]) -> Vec<LogicalLine> {
+    let mut lines = Vec::new();
     let mut first = 0;
     while first < rows.len() {
-        // One logical line: this row and every row it soft-wraps into, as
-        // its characters and the cell of each.
         let mut text = Vec::new();
         let mut cells = Vec::new();
         let mut last = first;
@@ -126,6 +131,34 @@ pub(super) fn path_spans(rows: &[Row<Square>], pasted: &[PastedImage]) -> Vec<Pa
                 break;
             }
         }
+        lines.push(LogicalLine { text, cells });
+        first = last;
+    }
+    lines
+}
+
+/// `cells`, as a run per row: `(row, first column, cells)`.
+pub(super) fn runs(cells: &[(usize, usize, usize)]) -> Vec<(usize, usize, usize)> {
+    let mut parts: Vec<(usize, usize, usize)> = Vec::new();
+    let mut end = None;
+    for &(row, col, width) in cells {
+        if end != Some((row, col)) {
+            parts.push((row, col, 0));
+        }
+        if let Some((_, _, count)) = parts.last_mut() {
+            *count += width;
+        }
+        end = Some((row, col + width));
+    }
+    parts
+}
+
+/// Where the visible rows show each pasted image's path: every place it
+/// occurs, across the soft wrap of a line too.
+pub(super) fn path_spans(rows: &[Row<Square>], pasted: &[PastedImage]) -> Vec<PathSpan> {
+    let mut spans = Vec::new();
+    for line in logical_lines(rows) {
+        let (text, cells) = (line.text, line.cells);
         for (image, pasted) in pasted.iter().enumerate() {
             let needle: Vec<char> = pasted.path.chars().collect();
             if needle.is_empty() || text.len() < needle.len() {
@@ -135,21 +168,10 @@ pub(super) fn path_spans(rows: &[Row<Square>], pasted: &[PastedImage]) -> Vec<Pa
                 if text[start..start + needle.len()] != needle[..] {
                     continue;
                 }
-                let mut parts: Vec<(usize, usize, usize)> = Vec::new();
-                let mut end = None;
-                for (row, col, width) in cells[start..start + needle.len()].iter().copied() {
-                    if end != Some((row, col)) {
-                        parts.push((row, col, 0));
-                    }
-                    if let Some((_, _, count)) = parts.last_mut() {
-                        *count += width;
-                    }
-                    end = Some((row, col + width));
-                }
+                let parts = runs(&cells[start..start + needle.len()]);
                 spans.push(PathSpan { image, parts });
             }
         }
-        first = last;
     }
     spans
 }

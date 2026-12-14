@@ -84,3 +84,16 @@ into a link that opens that file.
   now `\u0085`), outside this feature.
 - **L8** "for html file open system browser. for the rest open gentle shell editor or viewer"
   (rewrites S6; T2 not yet started, nothing reopened).
+- **L11** T2 (S5–S7) implemented, uncommitted: `terminal/links.rs` cuts each logical line's
+  candidates (whitespace, quotes, brackets, braces, parentheses, commas, `·`, `|`, `>`;
+  trailing `:`/`.`/`;` off), keeps those `gentle_core::markdown::paths::resolve` classifies under
+  `shell_cwd()` (the pane's folder until the shell's is read) that exist on disk, with a 5 s
+  per-candidate cache; `card.rs` exposes the logical lines (`logical_lines`, `runs`) it
+  already built; `build_frame` underlines a link's cells and paints the one under the pointer
+  in `ui::accent()`; a plain press released on the same link without leaving its cell emits
+  `TerminalEvent::OpenPath { path, line }` (handled by `open_file_at` in the workspace's three
+  terminal subscriptions), `*.html`/`*.htm` go to `cx.open_with_system`, a folder to
+  `cx.reveal_path`; a drag still selects, a report-mode click is the program's; remote panes
+  link nothing. 7 unit tests + 4 pane tests. The HTML and folder routes are checked at
+  `LinkSpan::target()` level only: the test platform's `open_with_system`/`reveal_path` are
+  `unimplemented!()`.
