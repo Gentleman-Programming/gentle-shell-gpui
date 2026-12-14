@@ -662,8 +662,7 @@ impl FileView {
                 .spawn(async move {
                     let PatchSource { root, rel, commit } = source;
                     let head = if commit.is_none() {
-                        read(&root, &["rev-parse", "--short", "HEAD"])?
-                            .map(|hash| hash.trim().to_string())
+                        head_hash(read(&root, &["rev-parse", "--short", "HEAD"]))
                     } else {
                         None
                     };
@@ -2826,6 +2825,16 @@ struct Patch {
     head: Option<String>,
 }
 
+/// The short HEAD hash a read gave, `None` when it gave none (no commit yet,
+/// or another machine couldn't be asked): the sides row then names the base
+/// side "No commit" and the diff loads all the same.
+fn head_hash(read: Result<Option<String>, Notice>) -> Option<String> {
+    read.ok()
+        .flatten()
+        .map(|hash| hash.trim().to_string())
+        .filter(|hash| !hash.is_empty())
+}
+
 /// The two side names of a diff, as text, `None` where the interface says it
 /// ("No commit", "Local"). A commit's diff names `<c>^` and `<c>` (no left for
 /// a root commit); the work tree's names the short HEAD hash, absent without
@@ -3322,6 +3331,63 @@ Binary files a/logo.png and b/logo.png differ
             assert_eq!(exec["argv"][0], "git", "{exec}");
             assert_eq!(exec["cwd"], there.to_string_lossy().as_ref(), "{exec}");
         }
+        let _ = fs::remove_dir_all(dir.path());
+    }
+
+    /// A HEAD that can't be read (no commit yet, a machine that can't be
+    /// asked) only leaves the base side unnamed; it never fails the load.
+    #[test]
+    fn an_unreadable_head_names_no_commit_instead_of_failing() {
+        let down = || {
+            super::unread(crate::features::git::Unread::Machine(
+                "connection lost".into(),
+            ))
+        };
+        assert_eq!(super::head_hash(Err(down())), None);
+        assert_eq!(super::head_hash(Ok(None)), None);
+        assert_eq!(super::head_hash(Ok(Some("\n".into()))), None);
+        assert_eq!(
+            super::head_hash(Ok(Some("835b7e9\n".into()))),
+            Some("835b7e9".into())
+        );
+    }
+
+    /// A repository with no commit yet still opens a staged new file's
+    /// diff, its base side named "No commit".
+    #[gpui::test]
+    fn a_staged_file_without_any_commit_still_opens(cx: &mut gpui_kit::TestAppContext) {
+        use super::DiffFileStatus::Added;
+        use crate::features::git::{self, Folder};
+
+        if pi_rpc::command("git").arg("--version").output().is_err() {
+            return;
+        }
+        let dir = Folder::here(std::env::temp_dir().join(format!(
+            "gs-viewer-unborn-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )));
+        fs::create_dir_all(dir.path()).unwrap();
+        git::run(&dir, &["init", "-q", "-b", "main"]).unwrap();
+        fs::write(dir.join("staged.txt"), "x\ny\n").unwrap();
+        git::run(&dir, &["add", "staged.txt"]).unwrap();
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let root = dir.to_path_buf();
+        let (view, cx) = cx.add_window_view(move |window, cx| {
+            super::FileView::diff(root.clone(), root.join("staged.txt"), window, cx)
+        });
+        assert_eq!(shown(&view, cx), Ok((Added, 2, 0)));
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.head, None);
+            assert_eq!(
+                view.side_labels(cx),
+                ("No commit".to_string(), "Local".to_string())
+            );
+        });
         let _ = fs::remove_dir_all(dir.path());
     }
 
