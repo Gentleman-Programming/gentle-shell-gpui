@@ -300,7 +300,6 @@ impl SettingsView {
                     if settings
                         .update(cx, |s, cx| {
                             s.capture_key(&event.keystroke, cx)
-                                || s.dictation_shortcut_key(&event.keystroke, cx)
                                 || s.fonts_key(&event.keystroke, window, cx)
                         })
                         .unwrap_or(false)
@@ -481,7 +480,6 @@ impl SettingsView {
     fn navigate_to(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
         self.compact_categories_open = false;
         self.keymap.cancel_capture();
-        self.dictation.cancel_shortcut_capture();
         if self.page != page {
             // A Test still recording on Dictation's Input ends as the page
             // goes, so the microphone never records out of sight.

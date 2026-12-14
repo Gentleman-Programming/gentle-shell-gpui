@@ -12,13 +12,13 @@
 //! server's (`features::dictation`): the page shows what it last said and
 //! asks it to change, and every answer redraws it. Except the composer's
 //! engine (Gentle Shell's voice or this machine's GPU,
-//! `dictation::engine`), the Shortcut, the composer's own keys
-//! (`dictation::shortcut`), and the bubble's look, which the app keeps in
-//! its `settings.json`.
+//! `dictation::engine`), the Shortcut's mode (how the voice toggle's keys
+//! record, `dictation::shortcut`; the keys are the keymap's), and the
+//! bubble's look, which the app keeps in its `settings.json`.
 
 use gentle_core::dictation::{
-    self as rules, BubbleStyle, DEFAULT_SHORTCUT_KEYS, DictationShortcut, ModelState, Phase,
-    ShortcutMode, ShortcutRefusal, StateLabel, engine_actions, model_actions,
+    self as rules, BubbleStyle, ModelState, Phase, ShortcutMode, StateLabel, engine_actions,
+    model_actions,
 };
 use gentle_core::voice::ComposerEngine;
 use gpui_kit::assets::IconName;
@@ -36,6 +36,7 @@ use super::SettingsView;
 use super::dictation_bubble::BubbleColorPicker;
 use super::layout::{Tone, actions, control, note, row_line, section_described, setting};
 use crate::features::dictation::{self, Dictation, TakeShown, Taker, bubble, shortcut};
+use crate::features::session::{self, ToggleVoice};
 use crate::shared::button::ActionButton;
 use crate::shared::{language, ui};
 
@@ -44,18 +45,9 @@ const LANGUAGES_SHOWN: usize = 4;
 
 /// What the page keeps between frames.
 pub(super) struct DictationUi {
-    /// Record new keys waits for the shortcut's keys.
-    shortcut_capture: Option<ShortcutCapture>,
     /// The Bubble page's custom wave color.
     pub(super) bubble_color: BubbleColorPicker,
     _subscriptions: Vec<Subscription>,
-}
-
-/// Record new keys, waiting: the last keys pressed that were refused, and
-/// why.
-#[derive(Default)]
-struct ShortcutCapture {
-    refused: Option<(String, ShortcutRefusal)>,
 }
 
 impl DictationUi {
@@ -67,15 +59,9 @@ impl DictationUi {
             dictation::cancel_take(page, cx);
         })];
         Self {
-            shortcut_capture: None,
             bubble_color: BubbleColorPicker::new(window, cx),
             _subscriptions: subscriptions,
         }
-    }
-
-    /// Leaving the page stops waiting for the shortcut's keys.
-    pub(super) fn cancel_shortcut_capture(&mut self) {
-        self.shortcut_capture = None;
     }
 }
 
@@ -471,54 +457,6 @@ impl SettingsView {
 }
 
 impl SettingsView {
-    /// Wait for the shortcut's new keys (Record new keys).
-    pub(super) fn start_shortcut_capture(&mut self, cx: &mut Context<Self>) {
-        self.dictation.shortcut_capture = Some(ShortcutCapture::default());
-        cx.notify();
-    }
-
-    /// One keystroke while Record new keys waits: Esc cancels, a modifier
-    /// alone waits for its key, keys the app can't give the shortcut are
-    /// shown with why (still waiting), and any others become the shortcut,
-    /// saved at once. Whether the keystroke was taken.
-    pub(super) fn dictation_shortcut_key(
-        &mut self,
-        keystroke: &Keystroke,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if self.dictation.shortcut_capture.is_none() {
-            return false;
-        }
-        if keystroke.is_modifier_key() {
-            return true;
-        }
-        if keystroke.key == "escape" && !keystroke.modifiers.modified() {
-            self.dictation.shortcut_capture = None;
-            cx.notify();
-            return true;
-        }
-        self.use_shortcut_keys(shortcut::stroke(keystroke), cx);
-        true
-    }
-
-    /// Give the shortcut `keys`, keeping its mode, unless the app can't:
-    /// then Record new keys shows why and waits for others.
-    fn use_shortcut_keys(&mut self, keys: String, cx: &mut Context<Self>) {
-        match shortcut::refusal(&keys, cx) {
-            Some(refusal) => {
-                self.dictation.shortcut_capture = Some(ShortcutCapture {
-                    refused: Some((keys, refusal)),
-                });
-            }
-            None => {
-                self.dictation.shortcut_capture = None;
-                let mode = shortcut::current(cx).mode;
-                shortcut::set(DictationShortcut { keys, mode }, cx);
-            }
-        }
-        cx.notify();
-    }
-
     /// What turns the composer's voice into text: Gentle Shell's voice (the
     /// default) or this machine's GPU, through its server and the model
     /// chosen on Models. The app's own choice, saved at once.
@@ -565,56 +503,30 @@ impl SettingsView {
         )
     }
 
-    /// The composer's dictation shortcut: its keys (Record new keys, Reset
-    /// to default), why keys pressed were refused, a warning when a binding
-    /// took the keys since, and the mode (Toggle or Hold).
+    /// How the voice toggle's keys record: the keys `ToggleVoice` is bound
+    /// to now (the keymap's, changed in Configuration › Keyboard like any
+    /// other shortcut) and the mode, Toggle or Hold.
     pub(super) fn dictation_shortcut_section(&self, cx: &mut Context<Self>) -> Div {
         let chosen = shortcut::current(cx);
-        let capturing = self.dictation.shortcut_capture.as_ref();
-        let taken_now = shortcut::refusal(&chosen.keys, cx).map(|refusal| match &refusal {
-            ShortcutRefusal::Taken(_) => {
-                language::text(cx, "settings.dictation.shortcut.taken_now")
-                    .replace("{keys}", &shortcut::keys_text(&chosen))
-                    .replace("{actions}", &shortcut::taken_actions(&refusal, cx))
-            }
-            _ => shortcut::refusal_text(&chosen.keys, &refusal, cx),
-        });
-        let keys = h_flex()
-            .gap_2()
-            .flex_wrap()
-            .items_center()
-            .justify_end()
-            .child(
+        let bound = ui::action_keys(&ToggleVoice, Some(session::CONTEXT), cx);
+        let keys = match bound {
+            Some(keys) => {
+                let shown = keys.clone();
                 div()
-                    .debug_selector(|| "dictation-shortcut-keys".into())
-                    .child(ui::kbd(shortcut::keys_text(&chosen))),
-            )
-            .child(
-                ActionButton::new("dictation-shortcut-record")
-                    .debug_selector(|| "dictation-shortcut-record".into())
-                    .secondary()
-                    .small()
-                    .icon(Icon::new(IconName::Pencil))
-                    .label(language::text(cx, "settings.dictation.shortcut.record"))
-                    .on_click(cx.listener(|this, _, _, cx| this.start_shortcut_capture(cx))),
-            )
-            .child(
-                ActionButton::new("dictation-shortcut-reset")
-                    .debug_selector(|| "dictation-shortcut-reset".into())
-                    .ghost()
-                    .small()
-                    .icon(Icon::new(IconName::Undo2))
-                    .label(language::text(cx, "settings.dictation.shortcut.reset"))
-                    .disabled(chosen.default_keys())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.use_shortcut_keys(DEFAULT_SHORTCUT_KEYS.to_string(), cx)
-                    })),
-            );
+                    .debug_selector(move || format!("dictation-shortcut-keys:{shown}"))
+                    .child(ui::kbd(keys))
+            }
+            None => div()
+                .debug_selector(|| "dictation-shortcut-unbound".into())
+                .text_xs()
+                .text_color(ui::muted())
+                .child(language::text(cx, "settings.dictation.shortcut.unbound")),
+        };
         let labels = [
             language::text(cx, "settings.dictation.shortcut.toggle"),
             language::text(cx, "settings.dictation.shortcut.hold"),
         ];
-        let mode_hint = match chosen.mode {
+        let mode_hint = match chosen {
             ShortcutMode::Toggle => "settings.dictation.shortcut.mode_hint_toggle",
             ShortcutMode::Hold => "settings.dictation.shortcut.mode_hint_hold",
         };
@@ -628,79 +540,17 @@ impl SettingsView {
             Some(language::text(cx, "settings.dictation.shortcut.keys_hint").into()),
             keys,
         ))
-        .children(capturing.map(|capture| self.shortcut_capture_panel(capture, cx)))
-        .children(taken_now.map(|text| {
-            div()
-                .debug_selector(|| "dictation-shortcut-taken".into())
-                .pb_3()
-                .child(note(Tone::Warning, text))
-        }))
         .child(setting(
             language::text(cx, "settings.dictation.shortcut.mode"),
             Some(language::text(cx, mode_hint).into()),
             ui::segmented(
                 "dictation-shortcut-mode",
                 &labels,
-                ShortcutMode::ALL
-                    .iter()
-                    .position(|mode| *mode == chosen.mode),
-                |index: &usize, _, cx| set_shortcut_mode(ShortcutMode::ALL[*index], cx),
-            ),
+                ShortcutMode::ALL.iter().position(|mode| *mode == chosen),
+                |index: &usize, _, cx| set_key_mode(ShortcutMode::ALL[*index], cx),
+            )
+            .debug_selector(|| "dictation-shortcut-mode".into()),
         ))
-    }
-
-    /// The box Record new keys opens while it waits: the keys pressed that
-    /// were refused and why, or that it waits; Esc cancels.
-    fn shortcut_capture_panel(&self, capture: &ShortcutCapture, cx: &mut Context<Self>) -> Div {
-        let pressed = match &capture.refused {
-            Some((keys, _)) => ui::kbd(ui::keys_text(keys)).into_any_element(),
-            None => div()
-                .text_xs()
-                .text_color(ui::faint())
-                .child(language::text(cx, "settings.keyboard.shortcuts.waiting"))
-                .into_any_element(),
-        };
-        v_flex()
-            .debug_selector(|| "dictation-shortcut-capture".into())
-            .mb_3()
-            .p_3()
-            .gap_2()
-            .rounded_lg()
-            .bg(ui::well())
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(ui::fg())
-                    .child(language::text(cx, "settings.dictation.shortcut.press_keys")),
-            )
-            .child(h_flex().gap_2().items_center().child(pressed))
-            .children(capture.refused.as_ref().map(|(keys, refusal)| {
-                div()
-                    .debug_selector(|| "dictation-shortcut-refused".into())
-                    .child(note(
-                        Tone::Danger,
-                        shortcut::refusal_text(keys, refusal, cx),
-                    ))
-            }))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        ui::key_button("dictation-shortcut-esc", "esc").on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.dictation.shortcut_capture = None;
-                                cx.notify();
-                            },
-                        )),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(ui::muted())
-                            .child(language::text(cx, "settings.keyboard.shortcuts.cancel")),
-                    ),
-            )
     }
 
     /// The Test: record from the microphone, transcribe through the same
@@ -739,9 +589,9 @@ impl SettingsView {
                     None,
                     &style,
                     |_, _, cx| dictation::stop(cx),
-                    move |_, _, cx| {
+                    Some(Box::new(move |_, _, cx| {
                         dictation::cancel_take(page, cx);
-                    },
+                    })),
                     cx,
                 ))
             }
@@ -798,11 +648,10 @@ impl SettingsView {
     }
 }
 
-/// Record with the shortcut's keys in `mode` from now on, saved.
-fn set_shortcut_mode(mode: ShortcutMode, cx: &mut App) {
-    let chosen = shortcut::current(cx);
-    if mode != chosen.mode {
-        shortcut::set(DictationShortcut { mode, ..chosen }, cx);
+/// Record from the voice toggle's keys in `mode` from now on, saved.
+fn set_key_mode(mode: ShortcutMode, cx: &mut App) {
+    if mode != shortcut::current(cx) {
+        shortcut::set(mode, cx);
     }
 }
 
@@ -1186,6 +1035,8 @@ fn threads_row(threads: Option<u16>, connected: bool, cx: &App) -> Div {
 #[cfg(all(test, unix))]
 mod tests {
     use gpui_kit::{TestAppContext, px, size};
+
+    use crate::shared::ui;
     use pi_rpc::remote::dictation::{
         CatalogEntry, Device, DeviceStatus, DictationSettings, DictationStatus, DownloadStatus,
         EngineState, LoadedStatus,
@@ -1291,8 +1142,8 @@ mod tests {
         (
             SettingsPage::DictationInput,
             &[
-                "dictation-shortcut-record",
-                "dictation-shortcut-reset",
+                "dictation-composer-engine-gpu",
+                "dictation-shortcut-mode",
                 "dictation-test-start",
             ],
         ),
@@ -1592,154 +1443,114 @@ mod tests {
         assert_eq!(saved(), Some(json!("shell")));
     }
 
-    /// What the app's `settings.json` holds for the dictation shortcut.
-    fn saved_shortcut() -> Option<serde_json::Value> {
+    /// What the app's `settings.json` holds under `key`.
+    fn saved_key(key: &str) -> Option<serde_json::Value> {
         let path = crate::shared::themes::store_path()?;
-        crate::shared::themes::read_key(&path, gentle_core::dictation::SHORTCUT_SETTINGS_KEY)
+        crate::shared::themes::read_key(&path, key)
     }
 
-    /// S12: keys the app already binds (New agent tab), the leader and keys
-    /// that would type are refused while recording new keys: the reason
-    /// shows, it keeps waiting, the shortcut and `settings.json` stay as
-    /// they were. Esc stops waiting.
+    /// S4, S6: the Shortcut section shows the keys the voice toggle
+    /// (`ToggleVoice`) is bound to in the keymap, whatever they are now, and
+    /// records nothing of its own: no Record new keys, no Reset.
     #[gpui::test]
-    fn a_shortcut_the_app_already_binds_is_refused(cx: &mut TestAppContext) {
-        use crate::features::dictation::shortcut;
+    fn the_shortcut_section_shows_the_voice_toggle_s_keys(cx: &mut TestAppContext) {
+        use crate::features::session::{CONTEXT, ToggleVoice};
         use crate::features::workspace::{isolated_with_shell, settings_capture_window};
-        use gentle_core::dictation::DictationShortcut;
         if isolated_with_shell(
-            "features::settings::dictation::tests::a_shortcut_the_app_already_binds_is_refused",
+            "features::settings::dictation::tests::the_shortcut_section_shows_the_voice_toggle_s_keys",
             false,
         ) {
             return;
         }
         let (settings, mut cx) = settings_capture_window(cx);
+        let shown = |keys: &'static str| -> &'static str {
+            Box::leak(format!("dictation-shortcut-keys:{}", ui::keys_text(keys)).into_boxed_str())
+        };
         cx.update(|window, cx| {
             settings.update(cx, |this, cx| {
-                this.navigate_to(SettingsPage::DictationInput, cx);
-                this.start_shortcut_capture(cx); // Record new keys
+                this.navigate_to(SettingsPage::DictationInput, cx)
             });
             let _ = window.draw(cx);
         });
-        let new_tab = if cfg!(target_os = "macos") {
-            "cmd-t"
-        } else {
-            "ctrl-t"
-        };
-        for keys in [new_tab, "ctrl-space", "shift-a"] {
-            cx.simulate_keystrokes(keys);
-            cx.update(|window, cx| {
-                let _ = window.draw(cx);
-            });
-            assert!(
-                cx.debug_bounds("dictation-shortcut-refused").is_some(),
-                "{keys} is refused with its reason"
-            );
-            assert!(
-                cx.debug_bounds("dictation-shortcut-capture").is_some(),
-                "still waiting after {keys}"
-            );
-            cx.update(|_, cx| {
-                assert_eq!(
-                    shortcut::current(cx),
-                    DictationShortcut::default(),
-                    "{keys}"
-                )
-            });
-            assert_eq!(saved_shortcut(), None, "nothing saved for {keys}");
-        }
-        cx.update(|_, cx| {
-            let refused = settings.read(cx).dictation.shortcut_capture.as_ref();
-            let (keys, refusal) = refused.and_then(|c| c.refused.clone()).unwrap();
-            assert_eq!(keys, "shift-a");
-            assert_eq!(
-                refusal,
-                gentle_core::dictation::ShortcutRefusal::NeedsModifier
-            );
-        });
-        cx.simulate_keystrokes(new_tab);
-        cx.update(|_, cx| {
-            let refused = settings.read(cx).dictation.shortcut_capture.as_ref();
-            let refusal = refused.and_then(|c| c.refused.clone()).unwrap().1;
-            let gentle_core::dictation::ShortcutRefusal::Taken(bound) = refusal else {
-                panic!("{new_tab} is taken: {refusal:?}")
-            };
-            assert!(
-                bound.iter().any(|b| b.action == "gentle::NewTab"),
-                "{bound:?}"
-            );
-        });
-        cx.simulate_keystrokes("escape");
+        assert!(
+            cx.debug_bounds(shown("ctrl-shift-space")).is_some(),
+            "the keymap's default keys"
+        );
+        assert!(cx.debug_bounds("dictation-shortcut-record").is_none());
+        assert!(cx.debug_bounds("dictation-shortcut-reset").is_none());
         cx.update(|window, cx| {
+            cx.bind_keys([gpui_kit::KeyBinding::new(
+                "alt-f9",
+                ToggleVoice,
+                Some(CONTEXT),
+            )]);
             let _ = window.draw(cx);
         });
-        assert!(cx.debug_bounds("dictation-shortcut-capture").is_none());
-        assert_eq!(saved_shortcut(), None);
+        assert!(
+            cx.debug_bounds(shown("alt-f9")).is_some(),
+            "the keys bound now"
+        );
     }
 
-    /// S12: free keys recorded become the shortcut at once and are saved in
-    /// the app's `settings.json` with the mode chosen; a new start reads
-    /// them back; Reset can't bring the default keys back while the voice
-    /// toggle owns them.
+    /// S4: the mode is Toggle until chosen; Hold is saved in the app's
+    /// `settings.json` (`dictationKeyMode`) and a new start reads it back.
+    /// A file an older app wrote with only `dictationShortcut` keeps its
+    /// mode (its keys are ignored).
     #[gpui::test]
-    fn the_shortcut_recorded_persists(cx: &mut TestAppContext) {
+    fn the_key_mode_persists_and_reads_the_old_shortcut_s_mode(cx: &mut TestAppContext) {
         use crate::features::dictation::shortcut;
         use crate::features::workspace::{isolated_with_shell, settings_capture_window};
-        use gentle_core::dictation::{DictationShortcut, ShortcutMode};
+        use gentle_core::dictation::{KEY_MODE_SETTINGS_KEY, SHORTCUT_SETTINGS_KEY, ShortcutMode};
         use serde_json::json;
         if isolated_with_shell(
-            "features::settings::dictation::tests::the_shortcut_recorded_persists",
+            "features::settings::dictation::tests::the_key_mode_persists_and_reads_the_old_shortcut_s_mode",
             false,
         ) {
             return;
         }
         let (settings, mut cx) = settings_capture_window(cx);
-        cx.update(|window, cx| {
-            settings.update(cx, |this, cx| {
-                this.navigate_to(SettingsPage::DictationInput, cx);
-                this.start_shortcut_capture(cx); // Record new keys
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|window, cx| {
+                settings.update(cx, |this, cx| {
+                    this.navigate_to(SettingsPage::DictationInput, cx)
+                });
+                let _ = window.draw(cx);
             });
-            let _ = window.draw(cx);
-        });
-        assert!(cx.debug_bounds("dictation-shortcut-reset").is_some());
-        cx.simulate_keystrokes("f9");
-        cx.update(|window, cx| {
-            let _ = window.draw(cx);
-        });
-        assert!(cx.debug_bounds("dictation-shortcut-capture").is_none());
-        assert_eq!(
-            saved_shortcut(),
-            Some(json!({"keys": "f9", "mode": "toggle"}))
-        );
-
-        cx.update(|_, cx| super::set_shortcut_mode(ShortcutMode::Hold, cx));
-        assert_eq!(
-            saved_shortcut(),
-            Some(json!({"keys": "f9", "mode": "hold"}))
-        );
-        let recorded = DictationShortcut {
-            keys: "f9".into(),
-            mode: ShortcutMode::Hold,
         };
-        // The next start reads what was saved.
         cx.update(|_, cx| {
-            shortcut::set_for_test(DictationShortcut::default(), cx);
             shortcut::init(cx);
-            assert_eq!(shortcut::current(cx), recorded);
+            assert_eq!(shortcut::current(cx), ShortcutMode::Toggle, "the default");
+        });
+        draw(&mut cx);
+        assert_eq!(saved_key(KEY_MODE_SETTINGS_KEY), None, "nothing written");
+        assert!(cx.debug_bounds("dictation-shortcut-mode").is_some());
+        // Hold, as its segment chooses it.
+        cx.update(|_, cx| {
+            super::set_key_mode(ShortcutMode::Hold, cx);
+            assert_eq!(shortcut::current(cx), ShortcutMode::Hold);
+        });
+        assert_eq!(saved_key(KEY_MODE_SETTINGS_KEY), Some(json!("hold")));
+        cx.update(|_, cx| {
+            shortcut::set_for_test(ShortcutMode::Toggle, cx);
+            shortcut::init(cx);
+            assert_eq!(shortcut::current(cx), ShortcutMode::Hold, "read back");
         });
 
-        // Reset: the default keys belong to the voice toggle
-        // (`ToggleVoice`) now, so they are refused and what was saved stays.
+        // An older app's file: only the shortcut it recorded.
+        let path = crate::shared::themes::store_path().expect("the settings file");
+        crate::shared::themes::write_key(&path, KEY_MODE_SETTINGS_KEY, serde_json::Value::Null)
+            .unwrap();
+        crate::shared::themes::write_key(
+            &path,
+            SHORTCUT_SETTINGS_KEY,
+            json!({"keys": "f9", "mode": "hold"}),
+        )
+        .unwrap();
         cx.update(|_, cx| {
-            settings.update(cx, |this, cx| {
-                this.use_shortcut_keys(gentle_core::dictation::DEFAULT_SHORTCUT_KEYS.into(), cx)
-            })
+            shortcut::set_for_test(ShortcutMode::Toggle, cx);
+            shortcut::init(cx);
+            assert_eq!(shortcut::current(cx), ShortcutMode::Hold, "the old mode");
         });
-        assert_eq!(
-            saved_shortcut(),
-            Some(json!({"keys": "f9", "mode": "hold"}))
-        );
-        cx.update(|_, cx| assert_eq!(shortcut::current(cx), recorded));
     }
 
     /// S15: the Test's bubble takes the look chosen (its wave style and

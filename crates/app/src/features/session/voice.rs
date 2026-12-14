@@ -13,15 +13,16 @@
 //! snapshots (`gentle_core::voice`'s `host_*` rules).
 
 use gentle_core::attachments::{self, needs_lead};
-use gentle_core::dictation::Take;
+use gentle_core::dictation::{ShortcutAct, ShortcutMode, Take};
 use gentle_core::voice::{
     ComposerEngine, HostFailure, VoiceError, host_error, host_installed, host_snapshot, host_text,
 };
 use gpui_kit::*;
 
 use super::state::desktop::voice::HostAction;
-use super::{SessionEvent, SessionView, ToggleVoice};
+use super::{CONTEXT, SessionEvent, SessionView, ToggleVoice};
 use crate::features::dictation::{self, ComposerTake, TakeProblem, TakeShown, Taker};
+use crate::shared::ui;
 
 /// The draft region voice owns while recording, in UTF-8 byte offsets:
 /// where the live partial sits, how long it is, and the exact text last
@@ -34,8 +35,11 @@ pub(super) struct Provisional {
 }
 
 impl SessionView {
-    /// `ctrl-shift-space`: the mic toggle, only while the composer has the
-    /// keyboard (any other focus keeps the keys for itself).
+    /// `ctrl-shift-space` (or the keys the keymap binds): the mic toggle,
+    /// only while the composer has the keyboard (any other focus keeps the
+    /// keys for itself). In Hold (Configuration › Dictation), the press
+    /// starts and letting go stops ([`Self::voice_key_up`]); the keys the
+    /// system repeats while held do nothing.
     pub(super) fn on_toggle_voice(
         &mut self,
         _: &ToggleVoice,
@@ -46,7 +50,58 @@ impl SessionView {
             cx.propagate();
             return;
         }
-        self.toggle_voice(cx);
+        if dictation::shortcut::current(cx) == ShortcutMode::Toggle {
+            self.toggle_voice(cx);
+            return;
+        }
+        self.host_voice_refresh(cx);
+        let phase = self.desktop.voice().machine().phase();
+        let now = cx.background_executor().now();
+        match self
+            .live
+            .dictation_keys
+            .down(ShortcutMode::Hold, phase, now)
+        {
+            ShortcutAct::Start | ShortcutAct::Stop => self.toggle_voice(cx),
+            ShortcutAct::Nothing => {}
+        }
+        cx.notify();
+    }
+
+    /// A key came up: in Hold, the voice toggle's key let go after it was
+    /// held past a tap stops the recording, on either engine (or as soon
+    /// as the Shell accepts the start on its way).
+    pub(super) fn voice_key_up(&mut self, event: &KeyUpEvent, cx: &mut Context<Self>) {
+        if !self.live.dictation_keys.pressed()
+            || !ui::releases_action(&ToggleVoice, Some(CONTEXT), &event.keystroke.key, cx)
+        {
+            return;
+        }
+        let now = cx.background_executor().now();
+        if self.live.dictation_keys.up(now) == ShortcutAct::Stop && self.desktop.voice_release() {
+            self.sync_voice(cx);
+        }
+        cx.notify();
+    }
+
+    /// The bubble's Stop: stop and transcribe the recording, whichever
+    /// engine records it (a take started without the voice toggle stops
+    /// on its own).
+    pub(super) fn bubble_stop(&mut self, cx: &mut Context<Self>) {
+        if self.desktop.voice_stop() {
+            self.sync_voice(cx);
+        } else {
+            dictation::stop(cx);
+        }
+        cx.notify();
+    }
+
+    /// The bubble's Cancel: drop the recording (its provisional text
+    /// leaves; the draft stays), or this tab's take awaiting its text.
+    pub(super) fn bubble_cancel(&mut self, cx: &mut Context<Self>) {
+        if !self.voice_escape(cx) {
+            self.dictation_escape(cx);
+        }
     }
 
     /// The mic toggle: start when idle, stop and transcribe when the mic is

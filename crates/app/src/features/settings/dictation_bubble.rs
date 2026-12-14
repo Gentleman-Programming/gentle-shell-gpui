@@ -7,7 +7,9 @@
 //! the theme's accent or one picked) and the bubble itself (size, shape,
 //! whether it shows the time and Stop and Cancel).
 
-use gentle_core::dictation::{BubbleColor, BubbleShape, BubbleSize, WaveStyle, preview_levels};
+use gentle_core::dictation::{
+    BubbleColor, BubbleShape, BubbleSize, ShortcutMode, WaveStyle, preview_levels,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
@@ -124,13 +126,19 @@ impl BubbleColorPicker {
 
 impl SettingsView {
     /// The bubble as it looks now: the real one, recording a sample voice
-    /// (still with reduced motion), with the composer's shortcut hint.
+    /// (still with reduced motion), with how the voice toggle's keys stop
+    /// it in the mode chosen.
     pub(super) fn dictation_bubble_section(&self, cx: &mut Context<Self>) -> Div {
         let style = look::current(cx);
         let levels = preview_levels(ui::live_clock(), LEVELS);
         let wave = bubble::wave(&levels, cx.reduce_motion(), &style);
-        let hint = language::text(cx, "dictation.bubble.press_again")
-            .replace("{keys}", &shortcut::keys_text(&shortcut::current(cx)));
+        let hint = crate::features::session::voice_stop_hint(
+            match shortcut::current(cx) {
+                ShortcutMode::Toggle => "dictation.bubble.press_again",
+                ShortcutMode::Hold => "dictation.bubble.release",
+            },
+            cx,
+        );
         let preview = bubble::bubble(
             "dictation-preview",
             Shown::Recording {
@@ -138,10 +146,10 @@ impl SettingsView {
             },
             wave,
             false,
-            Some(hint.into()),
+            hint.map(Into::into),
             &style,
             |_, _, _| {},
-            |_, _, _| {},
+            Some(Box::new(|_, _, _| {})),
             cx,
         );
         section_described(

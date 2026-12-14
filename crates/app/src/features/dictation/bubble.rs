@@ -15,6 +15,9 @@ use super::{TakeShown, look};
 use crate::shared::button::ActionButton;
 use crate::shared::{language, ui};
 
+/// What a bubble's button does when clicked.
+pub type OnClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+
 /// How many bars the voice wave has (odd: the newest level in the middle).
 pub const BARS: usize = 9;
 
@@ -60,10 +63,11 @@ pub fn wave(levels: &[f32], still: bool, style: &BubbleStyle) -> Div {
 
 /// The bubble for `shown` in `style`: `wave` (the caller draws it: on its
 /// live layer, or [`wave`] in place) and the clock while recording, a
-/// spinner and "Transcribing…" while the text is on its way; Cancel always,
-/// Stop while recording (its label left out when `compact`, the tooltip
+/// spinner and "Transcribing…" while the text is on its way; Cancel
+/// whenever `on_cancel` is given (Gentle Shell can't drop a decode), Stop
+/// while recording (its label left out when `compact`, the tooltip
 /// still naming it). `stop_hint` says how the keys stop it too (the
-/// composer's shortcut): beside the clock while recording, unless
+/// voice toggle's keys): beside the clock while recording, unless
 /// `compact`, and in Stop's tooltip always. Without the time, neither the
 /// clock nor the hint shows; without the buttons, the wave's tooltip says
 /// how to stop and cancel (Enter, the hint, Esc). `id` keeps its buttons
@@ -77,7 +81,7 @@ pub fn bubble(
     stop_hint: Option<SharedString>,
     style: &BubbleStyle,
     on_stop: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    on_cancel: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_cancel: Option<OnClick>,
     cx: &App,
 ) -> Div {
     let recording = matches!(shown, Shown::Recording { .. });
@@ -123,17 +127,18 @@ pub fn bubble(
         ),
     };
     // Without its buttons, the wave says how the keys stop and cancel.
-    let lead = if style.show_buttons {
-        lead.into_any_element()
-    } else {
-        let tip = if recording {
-            format!("{stop_tip} · {cancel_tooltip}")
-        } else {
-            cancel_tooltip.clone()
-        };
-        lead.id((id, 3_usize))
+    let tip = match (recording, on_cancel.is_some()) {
+        (true, true) => Some(format!("{stop_tip} · {cancel_tooltip}")),
+        (true, false) => Some(stop_tip.clone()),
+        (false, true) => Some(cancel_tooltip.clone()),
+        (false, false) => None,
+    };
+    let lead = match tip.filter(|_| !style.show_buttons) {
+        None => lead.into_any_element(),
+        Some(tip) => lead
+            .id((id, 3_usize))
             .tooltip(move |window, cx| ui::tooltip(tip.clone()).build(window, cx))
-            .into_any_element()
+            .into_any_element(),
     };
     let stop = ActionButton::new((id, 1_usize))
         .debug_selector(move || format!("{id}-stop"))
@@ -170,7 +175,7 @@ pub fn bubble(
             .flex_none()
             .gap_1()
             .items_center()
-            .child(
+            .children(on_cancel.map(|on_cancel| {
                 ActionButton::new((id, 0_usize))
                     .debug_selector(move || format!("{id}-cancel"))
                     .ghost()
@@ -178,8 +183,8 @@ pub fn bubble(
                     .when(pill, |cancel| cancel.rounded_full())
                     .icon(Icon::new(IconName::X))
                     .tooltip(cancel_tooltip)
-                    .on_click(on_cancel),
-            )
+                    .on_click(on_cancel)
+            }))
             .when(recording, |actions| actions.child(stop))
     });
     let island = ui::island(cx)

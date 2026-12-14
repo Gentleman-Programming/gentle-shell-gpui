@@ -96,9 +96,13 @@ pub(in crate::features::session) struct Live {
     pub(in crate::features::session) escape_stop: gentle_core::double_interrupt::DoubleInterrupt,
     /// Esc went down and hasn't come up: a key repeat, never a second press.
     pub(in crate::features::session) escape_down: bool,
-    /// The dictation shortcut's keys as this composer saw them: whether
-    /// its take records while they are held (Hold).
+    /// The voice toggle's keys as this composer saw them go down and up:
+    /// whether the recording records while they are held (Hold).
     pub(in crate::features::session) dictation_keys: gentle_core::dictation::ShortcutKeys,
+    /// When the voice toggle's recording started (Gentle Shell's engine
+    /// sends no clock), for its bubble's clock; set and cleared as the
+    /// bubble is drawn.
+    pub(in crate::features::session) voice_since: std::cell::Cell<Option<std::time::Instant>>,
     /// Counts the close and stop hints shown, so each one runs its own fade.
     pub(in crate::features::session) close_hints: u64,
 }

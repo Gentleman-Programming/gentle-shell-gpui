@@ -352,3 +352,45 @@ fn without_a_model_the_gpu_card_leads_to_configuration(cx: &mut TestAppContext) 
         "no take started"
     );
 }
+
+/// S4: in Hold, the keys start a GPU take and letting go of them stops it,
+/// so its audio is transcribed and lands in the draft; a quick tap keeps
+/// it recording until the next press.
+#[cfg(unix)]
+#[gpui::test]
+fn hold_stops_a_gpu_take_when_the_keys_come_up(cx: &mut TestAppContext) {
+    use super::voice_keys::{KEYS, bind, focus, key_mode, press, release, wait};
+    use gentle_core::dictation::ShortcutMode;
+
+    let (view, cx) = gpu_tab(cx);
+    let next = serve(cx);
+    bind(KEYS, cx);
+    key_mode(ShortcutMode::Hold, cx);
+    focus(&view, cx);
+
+    press(KEYS, cx);
+    assert_eq!(next()["action"], "preload");
+    assert_eq!(phase(&view, cx), VoicePhase::Recording);
+    press(KEYS, cx);
+    assert_eq!(phase(&view, cx), VoicePhase::Recording, "a repeat");
+    wait(500, cx);
+    release(KEYS, cx);
+    let transcribe = next();
+    assert_eq!(transcribe["action"], "transcribe");
+    assert_eq!(phase(&view, cx), VoicePhase::Transcribing);
+    text_for(&transcribe["id"], "hola", cx);
+    assert_eq!(phase(&view, cx), VoicePhase::Idle);
+    assert_eq!(composer_text(&view, cx), "hola");
+
+    // A tap: still recording once the keys are up; the next press stops.
+    press(KEYS, cx);
+    assert_eq!(next()["action"], "preload");
+    release(KEYS, cx);
+    assert_eq!(phase(&view, cx), VoicePhase::Recording);
+    press(KEYS, cx);
+    assert_eq!(next()["action"], "transcribe");
+    assert_eq!(phase(&view, cx), VoicePhase::Transcribing);
+    release(KEYS, cx);
+    assert_eq!(phase(&view, cx), VoicePhase::Transcribing);
+    shell_slot_free(&view, cx);
+}

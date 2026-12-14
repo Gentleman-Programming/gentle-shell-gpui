@@ -9,10 +9,10 @@ use std::rc::Rc;
 use gentle_core::dictation::ShortcutMode;
 use gpui_kit::*;
 
-use super::SessionView;
 use super::state::desktop::voice::HostAction;
+use super::{CONTEXT, SessionView, ToggleVoice};
 use crate::features::dictation::{self, Deliver, TakeShown, shortcut};
-use crate::shared::language;
+use crate::shared::{language, ui};
 
 impl SessionView {
     /// This tab's take, as the composer draws it.
@@ -20,25 +20,19 @@ impl SessionView {
         dictation::get(cx)?.take_of(cx.entity_id())
     }
 
-    /// Whether this tab's take records while the shortcut is held (Hold),
-    /// so letting go stops it.
-    pub(super) fn dictation_held(&self) -> bool {
-        self.live.dictation_keys.holding()
-    }
-
-    /// How the shortcut stops this tab's take, for its bubble: let go of
-    /// the keys held (Hold), press them again (Toggle), or press them (a
-    /// take the mic button started in Hold).
-    pub(super) fn dictation_stop_hint(&self, cx: &Context<Self>) -> String {
-        let chosen = shortcut::current(cx);
-        let key = if self.dictation_held() {
+    /// How the voice toggle's keys stop this tab's recording, for its
+    /// bubble: let go of them while they are held (Hold), press them again
+    /// (Toggle), or press them (Hold, a recording the mic or a tap
+    /// started). Nothing when no keys run the toggle.
+    pub(super) fn dictation_stop_hint(&self, cx: &Context<Self>) -> Option<String> {
+        let key = if self.live.dictation_keys.holding() {
             "dictation.bubble.release"
-        } else if chosen.mode == ShortcutMode::Hold {
+        } else if shortcut::current(cx) == ShortcutMode::Hold {
             "dictation.bubble.press"
         } else {
             "dictation.bubble.press_again"
         };
-        language::text(cx, key).replace("{keys}", &shortcut::keys_text(&chosen))
+        voice_stop_hint(key, cx)
     }
 
     /// Enter (or Send) while this tab has a take: stop and transcribe while
@@ -81,4 +75,12 @@ impl SessionView {
             let _ = tab.update(cx, |this, cx| this.host_voice_told(outcome, cx));
         })
     }
+}
+
+/// The bubble's stop hint `key` (`dictation.bubble.*`) with the keys the
+/// voice toggle (`ToggleVoice`) is bound to now; `None` when nothing binds
+/// it.
+pub(crate) fn voice_stop_hint(key: &'static str, cx: &App) -> Option<String> {
+    let keys = ui::action_keys(&ToggleVoice, Some(CONTEXT), cx)?;
+    Some(language::text(cx, key).replace("{keys}", &keys))
 }

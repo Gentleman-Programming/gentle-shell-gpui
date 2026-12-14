@@ -134,6 +134,9 @@ pub(in crate::features::session) struct Voice {
     confirming: bool,
     /// The user action waiting for the slot.
     queued: Option<Action>,
+    /// Hold's keys came up while the start was on the wire: the stop is
+    /// asked as soon as it is accepted.
+    stop_owed: bool,
     /// The action on the wire, so a timeout reconciles the right intent.
     pending: Option<Action>,
     /// Bumped per request, so an old timer cannot drop a newer one.
@@ -184,6 +187,7 @@ impl Voice {
         self.machine = VoiceMachine::default();
         self.confirming = false;
         self.queued = None;
+        self.stop_owed = false;
         match engine {
             ComposerEngine::HostGpu => self.shell_cancel_due |= shell_recording,
             ComposerEngine::Shell => {
@@ -265,6 +269,25 @@ impl Voice {
         }
         self.queued = Some(Action::Stop);
         true
+    }
+
+    /// Hold's keys came up: stop the recording now; a start still waiting
+    /// for the slot is dropped instead, and one on the wire is stopped as
+    /// soon as it is accepted. Whether anything was asked or owed.
+    pub(in crate::features::session) fn release(&mut self) -> bool {
+        if self.recording() {
+            self.queued = Some(Action::Stop);
+            return true;
+        }
+        if self.queued == Some(Action::Start) {
+            self.queued = None;
+            return true;
+        }
+        if self.pending == Some(Action::Start) {
+            self.stop_owed = true;
+            return true;
+        }
+        false
     }
 
     /// Whether Esc cancels a recording right now.
@@ -544,6 +567,7 @@ impl Voice {
     /// One `voice_install`/`voice_start`/`voice_stop`/`voice_cancel` answer.
     fn apply_action(&mut self, action: Action, response: DesktopResponse) -> Applied {
         self.pending = None;
+        let stop_owed = std::mem::take(&mut self.stop_owed);
         let accepted = match action {
             Action::Install => response.voice_install().map(|_| ()),
             Action::Start => response.voice_start().map(|_| ()),
@@ -558,6 +582,10 @@ impl Voice {
                     Action::Stop => self.machine.stop_accepted(),
                     Action::Cancel => self.machine.cancel_accepted(),
                 };
+                // Hold's keys came up while the start was on its way.
+                if action == Action::Start && stop_owed && self.queued.is_none() {
+                    self.queued = Some(Action::Stop);
+                }
                 Applied::default()
             }
             Err(error) => self.refusal(error),
@@ -657,6 +685,7 @@ impl Voice {
     fn rollback(&mut self, session: &mut DesktopSession) {
         session.abandon();
         self.generation += 1;
+        self.stop_owed = false;
         if self.pending.take().is_some() {
             self.read_due = self.supported();
         }
@@ -773,6 +802,67 @@ mod tests {
         let _ = voice.apply(&mut session, &ok(&id, status(true, false, false)));
         assert!(voice.available());
         (voice, session)
+    }
+
+    /// S4 Hold: letting go of the keys stops the recording; a start not
+    /// sent yet is dropped instead, and one on the wire is stopped as soon
+    /// as it is accepted (never when it is refused). Nothing to stop,
+    /// nothing asked.
+    #[test]
+    fn a_hold_release_stops_now_or_once_the_start_is_accepted() {
+        let (mut voice, mut session) = seeded();
+        assert!(!voice.release(), "nothing records");
+
+        // Released before the start left: it never does.
+        assert!(voice.toggle());
+        assert!(voice.release());
+        assert!(voice.pump(&mut session).sends.is_empty());
+        assert_eq!(voice.machine().phase(), VoicePhase::Idle);
+
+        // Released while the start is on the wire: the stop follows it.
+        assert!(voice.toggle());
+        let (id, method) = sent(&voice.pump(&mut session));
+        assert_eq!(method, "voice_start");
+        assert!(voice.release());
+        assert!(
+            voice.pump(&mut session).sends.is_empty(),
+            "the slot is busy"
+        );
+        let _ = voice.apply(&mut session, &ok(&id, json!({"ok": true})));
+        assert_eq!(voice.machine().phase(), VoicePhase::Starting);
+        let (id, method) = sent(&voice.pump(&mut session));
+        assert_eq!(method, "voice_stop");
+        let _ = voice.apply(&mut session, &ok(&id, json!({"ok": true})));
+        assert_eq!(voice.machine().phase(), VoicePhase::Transcribing);
+        let _ = voice.apply(
+            &mut session,
+            &event(1, VOICE_UPDATE, status(true, false, false)),
+        );
+
+        // Released while recording: stopped now.
+        assert!(voice.toggle());
+        let (id, _) = sent(&voice.pump(&mut session));
+        let _ = voice.apply(&mut session, &ok(&id, json!({"ok": true})));
+        let _ = voice.apply(
+            &mut session,
+            &event(2, VOICE_UPDATE, status(true, true, false)),
+        );
+        assert!(voice.release());
+        let (id, method) = sent(&voice.pump(&mut session));
+        assert_eq!(method, "voice_stop");
+        let _ = voice.apply(&mut session, &ok(&id, json!({"ok": true})));
+        let _ = voice.apply(
+            &mut session,
+            &event(3, VOICE_UPDATE, status(true, false, false)),
+        );
+
+        // A refused start owes no stop.
+        assert!(voice.toggle());
+        let (id, _) = sent(&voice.pump(&mut session));
+        assert!(voice.release());
+        let _ = voice.apply(&mut session, &error(&id, "already_recording"));
+        let (_, method) = sent(&voice.pump(&mut session));
+        assert_eq!(method, "voice_status", "the truth is read, nothing stopped");
     }
 
     #[test]

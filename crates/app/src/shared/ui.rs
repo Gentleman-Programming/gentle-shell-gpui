@@ -20,7 +20,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Animation, AnimationElement, AnimationExt as _, App, AsKeystroke as _, Bounds, BoxShadow, Div,
     ElementId, EntityId, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyContext,
-    Keystroke, OperatingSystem, ParentElement as _, Pixels, Rems, SharedString, Stateful,
+    Keystroke, ParentElement as _, Pixels, Rems, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled, Window, canvas, div, ease_out_quint, point, px, rems,
     rgb,
 };
@@ -878,24 +878,10 @@ fn read_action_keys(
     context: Option<&str>,
     cx: &App,
 ) -> Option<SharedString> {
-    let stack: Vec<KeyContext> = context
-        .and_then(|c| KeyContext::parse(c).ok())
-        .into_iter()
-        .collect();
+    let stack = context_stack(context);
     let keymap = cx.key_bindings();
     let keymap = keymap.borrow();
-    // Only bindings that still run the action: not unbound, not taken by
-    // a later binding of the same keys.
-    let live: Vec<_> = keymap
-        .bindings_for_action(action)
-        .filter(|binding| {
-            keymap
-                .bindings_for_input(binding.keystrokes(), &stack)
-                .0
-                .first()
-                .is_some_and(|winner| winner.action().partial_eq(action))
-        })
-        .collect();
+    let live = live_bindings(&keymap, action, &stack);
     let shown = live
         .iter()
         .rev()
@@ -907,6 +893,55 @@ fn read_action_keys(
         .map(|key| keystroke_text(key.as_keystroke()))
         .collect();
     Some(keys.join(" ").into())
+}
+
+/// `context` as the stack a binding is matched in.
+fn context_stack(context: Option<&str>) -> Vec<KeyContext> {
+    context
+        .and_then(|c| KeyContext::parse(c).ok())
+        .into_iter()
+        .collect()
+}
+
+/// The bindings of `action` that still run it in `stack`: not unbound, not
+/// taken by a later binding of the same keys.
+fn live_bindings<'k>(
+    keymap: &'k gpui_kit::Keymap,
+    action: &'k dyn gpui_kit::Action,
+    stack: &[KeyContext],
+) -> Vec<&'k gpui_kit::KeyBinding> {
+    keymap
+        .bindings_for_action(action)
+        .filter(|binding| {
+            keymap
+                .bindings_for_input(binding.keystrokes(), stack)
+                .0
+                .first()
+                .is_some_and(|winner| winner.action().partial_eq(action))
+        })
+        .collect()
+}
+
+/// Whether `key` coming up (its name alone: `space`) ends keys that run
+/// `action` in `context` now: the last key of one of its live bindings.
+/// Its modifiers may already be up.
+pub fn releases_action(
+    action: &dyn gpui_kit::Action,
+    context: Option<&str>,
+    key: &str,
+    cx: &App,
+) -> bool {
+    let stack = context_stack(context);
+    let keymap = cx.key_bindings();
+    let keymap = keymap.borrow();
+    live_bindings(&keymap, action, &stack)
+        .iter()
+        .any(|binding| {
+            binding
+                .keystrokes()
+                .last()
+                .is_some_and(|last| last.as_keystroke().key.eq_ignore_ascii_case(key))
+        })
 }
 
 /// One keystroke as a hint reads it: `⌃⇧Space` on a Mac, `Ctrl+Shift+Space`
@@ -923,12 +958,13 @@ fn keystroke_text(key: &Keystroke) -> String {
 }
 
 /// Keys a keymap spells (`ctrl-shift-space`, `cmd-` for ⌘ or Super) as
-/// [`action_keys`] shows them, for keys the app matches itself (the
-/// dictation shortcut); a stroke that doesn't parse stays as written.
+/// [`action_keys`] shows them, for tests that check a hint names them; a
+/// stroke that doesn't parse stays as written.
+#[cfg(test)]
 pub fn keys_text(keys: &str) -> String {
     keys.split_whitespace()
         .map(|stroke| {
-            Keystroke::parse_with_os(stroke, OperatingSystem::Mac)
+            Keystroke::parse_with_os(stroke, gpui_kit::OperatingSystem::Mac)
                 .map(|key| keystroke_text(&key))
                 .unwrap_or_else(|_| stroke.to_string())
         })

@@ -49,6 +49,7 @@ mod view_tests;
 
 pub use agents::{AgentsPanel, AgentsTab};
 pub(crate) use fork::{ForkEvent, ForkView};
+pub(crate) use mic::voice_stop_hint;
 pub(crate) use reads::READ_DECIDE_WAIT;
 pub(crate) use state::desktop::reads::{
     ReadFailure, ReadOutcome, ReadRequest, ReadSupport, ReadTicket,
@@ -462,6 +463,10 @@ impl SessionView {
                         this.composer_focused = matches!(event, InputEvent::Focus);
                         if this.composer_focused {
                             this.start_composer_pulse(cx);
+                        } else {
+                            // The voice toggle's keys may come up where the
+                            // composer can't see them: the next press counts.
+                            this.live.dictation_keys.reset();
                         }
                         cx.notify();
                     }
@@ -1474,10 +1479,11 @@ impl SessionView {
     }
 
     /// A key came up: a Ctrl+C or Esc after it is a new press, not a key
-    /// repeat.
-    fn on_key_up(&mut self, _: &KeyUpEvent, _: &mut Window, _: &mut Context<Self>) {
+    /// repeat; the voice toggle's, in Hold, stops the recording.
+    fn on_key_up(&mut self, event: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.live.interrupt_held = false;
         self.live.escape_down = false;
+        self.voice_key_up(event, cx);
     }
 }
 

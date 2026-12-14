@@ -1665,6 +1665,12 @@ pub(in crate::features::session) mod desktop {
             self.voice.stop()
         }
 
+        /// Hold's keys came up: stop the recording, now or once its start
+        /// is accepted.
+        pub(in crate::features::session) fn voice_release(&mut self) -> bool {
+            self.voice.release()
+        }
+
         /// Use the mic's `engine` from now on; whether it changed.
         pub(in crate::features::session) fn voice_set_engine(
             &mut self,

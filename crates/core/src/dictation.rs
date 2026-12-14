@@ -17,10 +17,11 @@
 //! and a take's steps ([`Takes`]: recording, transcribing, back to idle;
 //! [`mic_press`]).
 //!
-//! Last, the composer's dictation shortcut ([`DictationShortcut`]): the
-//! keys and the mode (Toggle or Hold) saved in the app's `settings.json`,
-//! which keys it may not take ([`shortcut_refusal`]), and what a press or
-//! a release does to the take ([`ShortcutKeys`]); and the recording
+//! Last, how the composer's voice toggle records from its keys
+//! ([`ShortcutMode`], Toggle or Hold, saved in the app's `settings.json`
+//! under [`KEY_MODE_SETTINGS_KEY`]; an older app's [`DictationShortcut`]
+//! still gives its mode) and what a press or a release does
+//! ([`ShortcutKeys`], with [`HOLD_TAP`]); and the recording
 //! bubble's look ([`BubbleStyle`]: wave style, color, size, shape, what it
 //! shows), also the app's, with the preview's sample voice
 //! ([`preview_levels`]).
@@ -860,7 +861,39 @@ impl ShortcutMode {
             ShortcutMode::Hold => "hold",
         }
     }
+
+    pub fn to_json(self) -> Value {
+        Value::from(self.as_str())
+    }
+
+    /// The voice toggle's saved mode: `mode` (what
+    /// [`KEY_MODE_SETTINGS_KEY`] holds, `"toggle"` or `"hold"`); without
+    /// one, the mode of the shortcut an older app saved (`legacy`, what
+    /// [`SHORTCUT_SETTINGS_KEY`] holds; its keys are ignored, the toggle's
+    /// are the keymap's); else Toggle.
+    pub fn saved(mode: Option<&Value>, legacy: Option<&Value>) -> Self {
+        fn read(value: &Value) -> Option<ShortcutMode> {
+            match value.as_str()? {
+                "toggle" => Some(ShortcutMode::Toggle),
+                "hold" => Some(ShortcutMode::Hold),
+                _ => None,
+            }
+        }
+        mode.and_then(read)
+            .or_else(|| legacy.and_then(|legacy| read(&legacy["mode"])))
+            .unwrap_or_default()
+    }
 }
+
+/// Key of the app's `settings.json` that holds how the composer's voice
+/// toggle records from its keys ([`ShortcutMode`]): `"toggle"` or
+/// `"hold"`. Its keys are the keymap's (`ToggleVoice`).
+pub const KEY_MODE_SETTINGS_KEY: &str = "dictationKeyMode";
+
+/// How long the keys must stay down in Hold for their release to stop the
+/// recording: a shorter tap leaves it recording, as Toggle would, and the
+/// next press stops it.
+pub const HOLD_TAP: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// The composer's dictation shortcut: one chord, as a keymap spells it
 /// (`ctrl-shift-space`, `cmd-` for ⌘ or Super), and how it records.
@@ -1190,7 +1223,7 @@ impl BubbleStyle {
     }
 }
 
-/// What a press or a release of the shortcut does to the take.
+/// What a press or a release of the voice toggle's keys does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShortcutAct {
     Start,
@@ -1198,48 +1231,78 @@ pub enum ShortcutAct {
     Nothing,
 }
 
-/// The shortcut's keys as a composer sees them go down and up: whether
-/// the take under way was started by holding them (Hold), so letting go
-/// stops it.
+/// The voice toggle's keys as a composer sees them go down and up: when
+/// they went down (until they come up, every press is the system
+/// repeating them), and whether the recording under way was started by
+/// holding them (Hold), so letting go stops it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ShortcutKeys {
     holding: bool,
+    pressed: Option<std::time::Instant>,
 }
 
 impl ShortcutKeys {
-    /// Whether the take under way records while the keys are held.
+    /// Whether the recording under way records while the keys are held.
     pub fn holding(&self) -> bool {
         self.holding
     }
 
-    /// The keys went down (`repeat`: the system repeating a held key) in
-    /// `mode` while this composer's take is at `take`.
-    pub fn down(&mut self, mode: ShortcutMode, take: Take, repeat: bool) -> ShortcutAct {
-        if repeat {
+    /// Whether the keys are down (their release not seen yet).
+    pub fn pressed(&self) -> bool {
+        self.pressed.is_some()
+    }
+
+    /// The keys went down at `now` in `mode` while the mic is at `phase`.
+    /// Until they come up, another press is a repeat and does nothing.
+    pub fn down(
+        &mut self,
+        mode: ShortcutMode,
+        phase: crate::voice::VoicePhase,
+        now: std::time::Instant,
+    ) -> ShortcutAct {
+        use crate::voice::VoicePhase;
+        if self.pressed.is_some() {
             return ShortcutAct::Nothing;
         }
-        match mic_press(take) {
-            MicPress::Start => {
+        self.pressed = Some(now);
+        match phase {
+            VoicePhase::Idle => {
                 self.holding = mode == ShortcutMode::Hold;
                 ShortcutAct::Start
             }
-            // In Hold, a take the mic button started (or one whose release
-            // never came) stops on the next press.
-            MicPress::Stop => {
+            // In Hold, a recording the mic button started (or one a tap
+            // left running) stops on the next press.
+            VoicePhase::Starting | VoicePhase::Recording => {
                 self.holding = false;
                 ShortcutAct::Stop
             }
-            MicPress::Wait => ShortcutAct::Nothing,
+            VoicePhase::Transcribing => {
+                self.holding = false;
+                ShortcutAct::Nothing
+            }
         }
     }
 
-    /// The keys came up while this composer's take is at `take`.
-    pub fn up(&mut self, take: Take) -> ShortcutAct {
-        if std::mem::take(&mut self.holding) && take == Take::Recording {
+    /// The keys came up at `now`: Stop when they started the recording in
+    /// Hold and stayed down at least [`HOLD_TAP`]; a shorter tap leaves it
+    /// recording. Whether there is still something to stop is the
+    /// caller's to know.
+    pub fn up(&mut self, now: std::time::Instant) -> ShortcutAct {
+        let held = self
+            .pressed
+            .take()
+            .map(|at| now.saturating_duration_since(at));
+        if std::mem::take(&mut self.holding) && held.is_some_and(|held| held >= HOLD_TAP) {
             ShortcutAct::Stop
         } else {
             ShortcutAct::Nothing
         }
+    }
+
+    /// Forget the keys: their release went where the composer can't see
+    /// it (it lost the focus), so the next press counts as one.
+    pub fn reset(&mut self) {
+        *self = Self::default();
     }
 }
 
@@ -1463,66 +1526,134 @@ mod tests {
         }
     }
 
-    /// S12 Toggle: a press starts a take, the next stops it; nothing while
-    /// its text is on its way; a held key's repeats and the release do
-    /// nothing.
+    /// S4 (voice-gpu): the voice toggle's mode is saved on its own key;
+    /// without it, the mode of the shortcut an older app saved is kept
+    /// (its keys are ignored: the toggle's keys are the keymap's); else
+    /// Toggle.
     #[test]
-    fn toggle_starts_on_one_press_and_stops_on_the_next() {
-        let mut keys = ShortcutKeys::default();
-        let toggle = ShortcutMode::Toggle;
-        assert_eq!(keys.down(toggle, Take::Idle, false), ShortcutAct::Start);
-        assert!(!keys.holding());
+    fn the_key_mode_reads_its_own_key_then_the_old_shortcut_s_mode() {
+        let hold = json!("hold");
+        let toggle = json!("toggle");
+        let old_hold = json!({"keys": "f9", "mode": "hold"});
+        assert_eq!(KEY_MODE_SETTINGS_KEY, "dictationKeyMode");
+        assert_eq!(ShortcutMode::saved(None, None), ShortcutMode::Toggle);
+        assert_eq!(ShortcutMode::saved(Some(&hold), None), ShortcutMode::Hold);
         assert_eq!(
-            keys.down(toggle, Take::Recording, true),
-            ShortcutAct::Nothing
+            ShortcutMode::saved(Some(&toggle), Some(&old_hold)),
+            ShortcutMode::Toggle,
+            "the new key wins"
         );
-        assert_eq!(keys.up(Take::Recording), ShortcutAct::Nothing);
-        assert_eq!(keys.down(toggle, Take::Recording, false), ShortcutAct::Stop);
-        assert_eq!(keys.up(Take::Transcribing(1)), ShortcutAct::Nothing);
         assert_eq!(
-            keys.down(toggle, Take::Transcribing(1), false),
-            ShortcutAct::Nothing
+            ShortcutMode::saved(None, Some(&old_hold)),
+            ShortcutMode::Hold
         );
-        assert_eq!(keys.down(toggle, Take::Idle, true), ShortcutAct::Nothing);
+        assert_eq!(
+            ShortcutMode::saved(None, Some(&json!({"keys": "ctrl-shift-space"}))),
+            ShortcutMode::Toggle
+        );
+        for broken in [json!(null), json!(1), json!("sometimes"), json!({})] {
+            assert_eq!(
+                ShortcutMode::saved(Some(&broken), Some(&old_hold)),
+                ShortcutMode::Hold,
+                "{broken} falls back to the old mode"
+            );
+            assert_eq!(
+                ShortcutMode::saved(Some(&broken), Some(&broken)),
+                ShortcutMode::Toggle,
+                "{broken}"
+            );
+        }
+        assert_eq!(ShortcutMode::Hold.to_json(), hold);
+        assert_eq!(ShortcutMode::Toggle.to_json(), toggle);
     }
 
-    /// S12 Hold: down starts, up stops; repeats while held do nothing; a
-    /// press while a clicked take records stops it, and its release then
-    /// does nothing; a take that ended while held isn't stopped again.
+    /// S4 Hold: a press starts, its release stops once held past the tap
+    /// threshold; repeats while the keys are down do nothing; a quick tap
+    /// keeps it recording, so the next press stops it; a press while a
+    /// clicked recording runs stops it and its release does nothing;
+    /// nothing while the text is on its way.
     #[test]
     fn hold_records_while_the_keys_are_down() {
+        use crate::voice::VoicePhase;
+        use std::time::{Duration, Instant};
+
         let hold = ShortcutMode::Hold;
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        assert_eq!(HOLD_TAP, Duration::from_millis(300));
+
         let mut keys = ShortcutKeys::default();
-        assert_eq!(keys.down(hold, Take::Idle, false), ShortcutAct::Start);
+        assert!(!keys.pressed());
+        assert_eq!(keys.down(hold, VoicePhase::Idle, at(0)), ShortcutAct::Start);
+        assert!(keys.holding() && keys.pressed());
+        // The system repeating the held keys.
+        assert_eq!(
+            keys.down(hold, VoicePhase::Recording, at(40)),
+            ShortcutAct::Nothing
+        );
         assert!(keys.holding());
-        assert_eq!(keys.down(hold, Take::Recording, true), ShortcutAct::Nothing);
-        assert!(keys.holding());
-        assert_eq!(keys.up(Take::Recording), ShortcutAct::Stop);
-        assert!(!keys.holding());
-        assert_eq!(keys.up(Take::Transcribing(1)), ShortcutAct::Nothing);
+        assert_eq!(keys.up(at(300)), ShortcutAct::Stop);
+        assert!(!keys.holding() && !keys.pressed());
+        assert_eq!(keys.up(at(400)), ShortcutAct::Nothing, "one release");
 
-        // A take the mic button started: a press stops it.
+        // A tap: it keeps recording, and the next press stops it.
         let mut keys = ShortcutKeys::default();
-        assert_eq!(keys.down(hold, Take::Recording, false), ShortcutAct::Stop);
+        assert_eq!(keys.down(hold, VoicePhase::Idle, at(0)), ShortcutAct::Start);
+        assert_eq!(keys.up(at(299)), ShortcutAct::Nothing);
         assert!(!keys.holding());
-        assert_eq!(keys.up(Take::Transcribing(2)), ShortcutAct::Nothing);
-
-        // Esc (or Enter) ended the take while the keys were held.
-        let mut keys = ShortcutKeys::default();
-        assert_eq!(keys.down(hold, Take::Idle, false), ShortcutAct::Start);
-        assert_eq!(keys.up(Take::Idle), ShortcutAct::Nothing);
+        assert_eq!(
+            keys.down(hold, VoicePhase::Recording, at(900)),
+            ShortcutAct::Stop
+        );
         assert!(!keys.holding());
-        let mut keys = ShortcutKeys::default();
-        assert_eq!(keys.down(hold, Take::Idle, false), ShortcutAct::Start);
-        assert_eq!(keys.up(Take::Transcribing(3)), ShortcutAct::Nothing);
+        assert_eq!(keys.up(at(2_000)), ShortcutAct::Nothing);
 
-        // Nothing while its text is on its way.
+        // A recording the mic started (or the Shell still opening it): a
+        // press stops it.
         let mut keys = ShortcutKeys::default();
         assert_eq!(
-            keys.down(hold, Take::Transcribing(3), false),
+            keys.down(hold, VoicePhase::Starting, at(0)),
+            ShortcutAct::Stop
+        );
+        assert_eq!(keys.up(at(1_000)), ShortcutAct::Nothing);
+
+        // Nothing while its text is on its way; its release neither.
+        let mut keys = ShortcutKeys::default();
+        assert_eq!(
+            keys.down(hold, VoicePhase::Transcribing, at(0)),
             ShortcutAct::Nothing
         );
         assert!(!keys.holding());
+        assert_eq!(keys.up(at(1_000)), ShortcutAct::Nothing);
+
+        // The keys went up where the composer couldn't see (it lost the
+        // focus): forgotten, so the next press counts.
+        let mut keys = ShortcutKeys::default();
+        assert_eq!(keys.down(hold, VoicePhase::Idle, at(0)), ShortcutAct::Start);
+        keys.reset();
+        assert!(!keys.holding() && !keys.pressed());
+        assert_eq!(
+            keys.down(hold, VoicePhase::Recording, at(5_000)),
+            ShortcutAct::Stop
+        );
+    }
+
+    /// Toggle: every press starts or stops; its release does nothing.
+    #[test]
+    fn toggle_keys_never_stop_on_release() {
+        use crate::voice::VoicePhase;
+        use std::time::{Duration, Instant};
+
+        let toggle = ShortcutMode::Toggle;
+        let t0 = Instant::now();
+        let mut keys = ShortcutKeys::default();
+        assert_eq!(keys.down(toggle, VoicePhase::Idle, t0), ShortcutAct::Start);
+        assert!(!keys.holding());
+        assert_eq!(keys.up(t0 + Duration::from_secs(2)), ShortcutAct::Nothing);
+        assert_eq!(
+            keys.down(toggle, VoicePhase::Recording, t0 + Duration::from_secs(3)),
+            ShortcutAct::Stop
+        );
     }
 
     #[test]

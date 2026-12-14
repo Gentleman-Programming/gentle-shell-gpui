@@ -8,6 +8,7 @@ mod remote_resume;
 mod sleep;
 mod voice;
 mod voice_gpu;
+mod voice_keys;
 
 // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
 use std::cell::RefCell;
@@ -8389,6 +8390,8 @@ fn the_default_bubble_keeps_today_s_geometry(cx: &mut TestAppContext) {
 
     let (view, cx) = tab(cx);
     let backend = Backend::start(&view, cx);
+    // The hint names the voice toggle's keys, as the keymap binds them.
+    voice_keys::bind(voice_keys::KEYS, cx);
     let received = this_machine(cx);
     view.update(cx, |view, cx| {
         let deliver = view.dictation_inbox(cx);
@@ -8537,6 +8540,8 @@ fn waves_only_hides_the_time_and_the_buttons(cx: &mut TestAppContext) {
 
     let (view, cx) = tab(cx);
     let backend = Backend::start(&view, cx);
+    // The hint names the voice toggle's keys, as the keymap binds them.
+    voice_keys::bind(voice_keys::KEYS, cx);
     let received = this_machine(cx);
     view.update(cx, |view, cx| {
         let deliver = view.dictation_inbox(cx);
