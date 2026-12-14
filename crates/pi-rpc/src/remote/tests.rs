@@ -1522,6 +1522,7 @@ mod remote_session {
             json!([]),
             json!({}),
             vec![],
+            None,
         ));
     }
 
@@ -1600,6 +1601,100 @@ mod remote_session {
             tab.following(),
             "the next machine connection must reattach this tab"
         );
+    }
+
+    /// A tab that takes secrets says so in every attach: the first, again
+    /// after the host detached it, and a resync's; one that doesn't never
+    /// does.
+    #[test]
+    fn a_tab_taking_secrets_says_so_in_every_attach() {
+        let temp = TempDir::new("session-secrets");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let client = Arc::new(client);
+        let (tab, rx) = RemoteSession::new("s");
+        tab.take_secrets();
+        tab.attach(client.clone());
+        assert_eq!(next(&served), relay::attach_taking_secrets("s"));
+        snapshot(&tab);
+        tab.deliver(&relay::detached("s", "the session's agent restarted"));
+        assert_eq!(next(&served), relay::attach_taking_secrets("s"));
+        snapshot(&tab);
+        // The tab falls behind (nobody reads it): its resync attaches again,
+        // still taking secrets.
+        let capacity = rx.capacity().expect("unbounded tab backlog");
+        for n in 0..=capacity {
+            tab.deliver(&relay::event("s", json!({"type":"message_update", "n":n})));
+        }
+        assert_eq!(next(&served), relay::detach("s"));
+        assert_eq!(next(&served), relay::attach_taking_secrets("s"));
+        assert!(tab.following());
+
+        let (other, _rx) = RemoteSession::new("t");
+        other.attach(client);
+        assert_eq!(next(&served), relay::attach("t"));
+    }
+
+    /// The host saying who answered one of the session's secrets
+    /// reaches the tab as its own event, the name made plain
+    /// (`relay::answer_label`); before the snapshot it is nobody's news.
+    #[test]
+    fn who_answered_a_secret_reaches_the_tab_as_a_plain_name() {
+        let temp = TempDir::new("session-answered");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, rx) = RemoteSession::new("s");
+        tab.attach(Arc::new(client));
+        assert_eq!(next(&served), relay::attach("s"));
+        tab.deliver(&relay::secret_answered("s", "secret-1", "early"));
+        assert!(rx.try_recv().is_err(), "nothing before the snapshot");
+        snapshot(&tab);
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == SNAPSHOT));
+        tab.deliver(&relay::secret_answered(
+            "s",
+            "secret-2",
+            "Pixel\u{202e}\n 8",
+        ));
+        let Ok(Incoming::Event(event)) = rx.try_recv() else {
+            panic!("who answered never reached the tab");
+        };
+        assert_eq!(event, json!({"type": SECRET_ANSWERED, "by": "Pixel 8"}));
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// The agent's pid is the one the latest snapshot names. It
+    /// is forgotten as the tab attaches again (its agent restarted) until
+    /// the next snapshot names the new agent's, and a snapshot that names
+    /// none (an older server, or one to another machine's client) or names
+    /// something else leaves it unknown.
+    #[test]
+    fn the_agent_pid_is_the_one_the_latest_snapshot_names() {
+        let temp = TempDir::new("session-pid");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, _rx) = RemoteSession::new("s");
+        tab.attach(Arc::new(client));
+        assert_eq!(next(&served), relay::attach("s"));
+        assert_eq!(tab.pid(), None, "no snapshot yet");
+        let named = |pid| relay::snapshot("s", json!([]), json!({}), vec![], pid);
+        tab.deliver(&named(Some(4242)));
+        assert_eq!(tab.pid(), Some(4242));
+
+        tab.deliver(&relay::detached("s", "the session's agent restarted"));
+        assert_eq!(next(&served), relay::attach("s"));
+        assert_eq!(tab.pid(), None, "the old agent's pid is forgotten");
+        tab.deliver(&named(Some(4343)));
+        assert_eq!(tab.pid(), Some(4343));
+
+        tab.deliver(&relay::detached("s", "the session's agent restarted"));
+        assert_eq!(next(&served), relay::attach("s"));
+        tab.deliver(&named(None));
+        assert_eq!(tab.pid(), None);
+        let mut odd = named(None);
+        odd["pid"] = json!("4242");
+        tab.deliver(&odd);
+        assert_eq!(tab.pid(), None);
+        odd["pid"] = json!(u64::from(u32::MAX) + 1);
+        tab.deliver(&odd);
+        assert_eq!(tab.pid(), None);
+        assert_eq!(named(None).get("pid"), None, "none is not sent");
     }
 
     #[test]

@@ -7,6 +7,7 @@
 import { h, append, icon, s } from './dom.js';
 import { markdown, setCopyLabels } from './rich.js';
 import { surface, snapshotOf, eventMessage, kindName, diffBlock } from './surfaces.js';
+import { secretRequests } from './secret.js';
 
 // Absent when the unit tests import the pure helpers below; they give their
 // own with `useShell`.
@@ -1469,6 +1470,17 @@ export function conversation(machineId, sessionId) {
   const tx = h('div', { class: 'tx', role: 'log', 'aria-label': 'Transcript' });
   const ended = h('section', { class: 'ended', role: 'status', hidden: true });
   const asks = h('section', { class: 'asks', 'aria-label': 'Questions from the agent' });
+  const secretBox = h('section', { class: 'asks', 'aria-label': 'Secret requests' });
+  // Who answered a secret this stream showed, when another client did.
+  const answeredNote = h('p', { class: 'answered', role: 'status', hidden: true });
+  // `gentle-secret` requests of this session shown to this stream; the
+  // oldest is drawn. Gone with the stream that was shown them.
+  const secrets = secretRequests({
+    box: secretBox,
+    note: answeredNote,
+    post: (id, reply) => request('api/secret', { machine: machineId, session: sessionId, id, ...reply }),
+    changed: () => drawChrome(),
+  });
   // The working strip: only its words are a live region; the clock ticks outside it.
   const stripIcon = h('span', { 'aria-hidden': 'true' });
   const stripLabel = h('span', { role: 'status' });
@@ -1513,7 +1525,7 @@ export function conversation(machineId, sessionId) {
   screen.replaceChildren(
     h('header', { class: 'convhead' }, backLink(), h('div', { class: 'tw' }, title, machineChip), detailsButton),
     strip,
-    h('main', {}, tx, ended, asks, todoBar, h('div', { class: 'stopwrap' }, stopError), queued, form),
+    h('main', {}, tx, ended, secretBox, answeredNote, asks, todoBar, h('div', { class: 'stopwrap' }, stopError), queued, form),
   );
   tx.append(h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), 'Loading the conversation…'));
   const follow = () => {
@@ -1682,7 +1694,8 @@ export function conversation(machineId, sessionId) {
     const off = machine?.status === 'unreachable';
     const over = Boolean(c.ended) || c.gone;
     const working = isWorking() && !over;
-    const waits = [...c.questions.values()].some((q) => !q.done);
+    // A `gentle-secret` request waits for an answer as a question does.
+    const waits = secrets.size > 0 || [...c.questions.values()].some((q) => !q.done);
     // Working, or a question waiting: the screen says what it is about to do.
     // Not once the session is over: the card above the composer says why.
     strip.hidden = !working && !(waits && !over);
@@ -1708,6 +1721,7 @@ export function conversation(machineId, sessionId) {
       c.asked = asked;
       refill(asks, [...c.questions.values()].map(askCard));
     }
+    secrets.draw();
     refill(queued, c.queue.map((text) => h('li', {}, `Queued · ${firstLine(text, 120)}`)));
     drawTodo();
     drawBar();
@@ -2280,6 +2294,8 @@ export function conversation(machineId, sessionId) {
     `api/session?machine=${encodeURIComponent(machineId)}&session=${encodeURIComponent(sessionId)}`,
     {
       snapshot(snap) {
+        // A new attachment: requests shown to the last one went with it.
+        secrets.forget();
         loadSnapshot(snap);
         schedule();
         refreshAll();
@@ -2295,7 +2311,11 @@ export function conversation(machineId, sessionId) {
         c.questions.delete(data?.id);
         drawChrome();
       },
+      secret: (data) => secrets.secret(data),
+      secret_answered: (data) => secrets.answered(data),
+      secret_gone: (data) => secrets.gone(data),
       ended(data) {
+        secrets.forget();
         c.ended = data?.reason || true;
         c.working = false;
         live.close();
@@ -2312,6 +2332,7 @@ export function conversation(machineId, sessionId) {
       },
     },
     (up, refusals) => {
+      if (!up) secrets.forget();
       c.linked = up;
       c.refusals = refusals;
       showBanner();
@@ -2356,6 +2377,7 @@ export function conversation(machineId, sessionId) {
     revive: () => live.revive(),
     streamDown: () => !c.linked,
     leave() {
+      secrets.forget();
       live.close();
       stopTick();
       stopPoll();

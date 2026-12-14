@@ -15,6 +15,10 @@
 
 pub mod cli;
 
+/// A process's parent: the app finds the conversation a `gentle-secret`
+/// command runs under by walking up from it.
+pub use native::parent;
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const FOCUS_FAILED: &str = "couldn't bring the launched app to the front; no input was sent. Retry only when its window is in front";
 

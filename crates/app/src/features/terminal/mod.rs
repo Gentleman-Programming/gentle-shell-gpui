@@ -288,22 +288,11 @@ fn spawn_pty(
             )
         }
     };
-    let mut env = HashMap::from([
-        ("TERM".to_string(), "xterm-256color".to_string()),
-        ("COLORTERM".to_string(), "truecolor".to_string()),
-        ("TERM_PROGRAM".to_string(), "GentleShell".to_string()),
-    ]);
-    if local.is_some()
-        && let Some(bin) = crate::platform::shims::terminal_bin()
-    {
-        let inherited = std::env::var_os("PATH");
-        let entries = inherited.iter().flat_map(std::env::split_paths);
-        if let Ok(path) = std::env::join_paths(entries.chain([bin]))
-            && let Ok(path) = path.into_string()
-        {
-            env.insert("PATH".into(), path);
-        }
-    }
+    let bin = local
+        .is_some()
+        .then(crate::platform::shims::terminal_bin)
+        .flatten();
+    let env = shell_env(bin);
     // Windows has extra fields (`escape_args`): the update fills them.
     #[allow(clippy::needless_update)]
     #[cfg_attr(not(windows), allow(unused_mut))]
@@ -329,6 +318,33 @@ fn spawn_pty(
     let sender = event_loop.channel();
     event_loop.spawn();
     Ok((sender, shell_idle, shell))
+}
+
+/// The variables a terminal's shell gets on top of the app's own: the
+/// terminal's, and the app's shims (`bin`, a local shell's only) at the end
+/// of `PATH`. The ones a `gentle-shell-server` gives its agents are emptied:
+/// an app started from a served agent's shell has them, and a `gentle-secret`
+/// run here would ask that outer session. The PTY can only add variables;
+/// an empty one names no server, so the command asks this app.
+fn shell_env(bin: Option<PathBuf>) -> HashMap<String, String> {
+    use pi_rpc::remote::relay::{SERVER_ENDPOINT_ENV, SERVER_SECRET_ENV};
+    let mut env = HashMap::from([
+        ("TERM".to_string(), "xterm-256color".to_string()),
+        ("COLORTERM".to_string(), "truecolor".to_string()),
+        ("TERM_PROGRAM".to_string(), "GentleShell".to_string()),
+        (SERVER_ENDPOINT_ENV.to_string(), String::new()),
+        (SERVER_SECRET_ENV.to_string(), String::new()),
+    ]);
+    if let Some(bin) = bin {
+        let inherited = std::env::var_os("PATH");
+        let entries = inherited.iter().flat_map(std::env::split_paths);
+        if let Ok(path) = std::env::join_paths(entries.chain([bin]))
+            && let Ok(path) = path.into_string()
+        {
+            env.insert("PATH".into(), path);
+        }
+    }
+    env
 }
 
 fn mono_font() -> Font {
@@ -1823,7 +1839,7 @@ impl Render for TerminalView {
 
 #[cfg(test)]
 mod tests {
-    use super::{CellMetrics, Geometry, Listener, TermDims, build_frame, same_advance};
+    use super::{CellMetrics, Geometry, Listener, TermDims, build_frame, same_advance, shell_env};
     use alacritty_terminal::index::Side;
     use alacritty_terminal::term::{Config, Term};
     use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
@@ -2291,5 +2307,22 @@ mod tests {
             geometry.cell_at(point(px(0.), px(0.))),
             (0, 0, Side::Left)
         ));
+    }
+
+    /// An app started from a served agent's shell has that agent's server
+    /// variables; a terminal it opens empties them (the PTY can only add
+    /// variables, and an empty one names no server), so a `gentle-secret`
+    /// run there asks this app, never the outer session. The rest stays.
+    #[test]
+    fn a_terminal_shell_never_keeps_a_servers_secret_variables() {
+        use pi_rpc::remote::relay::{SERVER_ENDPOINT_ENV, SERVER_SECRET_ENV};
+        for bin in [None, Some(std::path::PathBuf::from("/app/terminal/bin"))] {
+            let local = bin.is_some();
+            let env = shell_env(bin);
+            assert_eq!(env.get(SERVER_SECRET_ENV).map(String::as_str), Some(""));
+            assert_eq!(env.get(SERVER_ENDPOINT_ENV).map(String::as_str), Some(""));
+            assert_eq!(env["TERM"], "xterm-256color");
+            assert_eq!(env.contains_key("PATH"), local);
+        }
     }
 }

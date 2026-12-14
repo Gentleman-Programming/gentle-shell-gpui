@@ -375,11 +375,15 @@ impl Connection {
     }
 
     /// Send `message` as one line. Never waits for the peer: when the peer
-    /// has left too much unread, the connection closes and this fails.
+    /// has left too much unread, the connection closes and this fails. The
+    /// line is overwritten when it goes, handed on or not, and so is each
+    /// buffer it outgrew while serialized ([`Wiped`]): a message may carry
+    /// a secret's answer (best effort: what TLS keeps is out of reach).
     pub fn send(&self, message: &Value) -> Result<()> {
-        let mut line = serde_json::to_vec(message)?;
-        line.push(b'\n');
-        self.wire.send(&line)
+        let mut line = Wiped::default();
+        serde_json::to_writer(&mut line, message)?;
+        line.write_all(b"\n")?;
+        self.wire.send(&line.0)
     }
 
     /// Close in order: what was sent before goes out, then the connection
@@ -423,6 +427,41 @@ impl Drop for Connection {
     }
 }
 
+/// A line being serialized that leaves no copy behind: each buffer it
+/// outgrows is overwritten before it is freed, and so is the last one when
+/// it is dropped, on every path.
+#[derive(Default)]
+struct Wiped(Vec<u8>);
+
+impl Drop for Wiped {
+    fn drop(&mut self) {
+        wipe(std::mem::take(&mut self.0));
+    }
+}
+
+impl Write for Wiped {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let needed = self.0.len() + bytes.len();
+        if needed > self.0.capacity() {
+            let mut bigger = Vec::with_capacity(needed.max(self.0.capacity() * 2).max(256));
+            bigger.extend_from_slice(&self.0);
+            wipe(std::mem::replace(&mut self.0, bigger));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Overwrite `bytes` before their memory is freed (best effort).
+fn wipe(mut bytes: Vec<u8>) {
+    bytes.fill(0);
+    std::hint::black_box(&mut bytes);
+}
+
 /// Put the encrypted bytes `to_write` brings on the wire, and a keepalive
 /// every `ping_interval`, until a write fails or makes no progress for the
 /// socket's write timeout, or the connection is closed.
@@ -459,6 +498,8 @@ fn write_bytes(
         }
         let written = writer.write_all(&bytes).and_then(|()| writer.flush());
         wire.queued.fetch_sub(bytes.len(), Ordering::SeqCst);
+        // A plain stream's bytes are the line itself.
+        wipe(bytes);
         wire.wake();
         if written.is_err() {
             break;
@@ -588,4 +629,30 @@ fn deliver_lines(
     }
     *scanned = pending.len();
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A line serialized through [`Wiped`] is the JSON `serde_json` gives,
+    /// however often it outgrew its buffer on the way.
+    #[test]
+    fn a_wiped_line_holds_the_whole_message_across_growth() {
+        let message = serde_json::json!({
+            "type": "secret_answer", "session": "s1", "id": "1",
+            "answer": {"ok": {"value": "v".repeat(5000), "toggle": false}},
+        });
+        let mut line = Wiped::default();
+        serde_json::to_writer(&mut line, &message).unwrap();
+        line.write_all(b"\n").unwrap();
+        let mut expected = serde_json::to_vec(&message).unwrap();
+        expected.push(b'\n');
+        assert_eq!(line.0, expected);
+        let mut small = Wiped::default();
+        for byte in b"abc" {
+            small.write_all(&[*byte]).unwrap();
+        }
+        assert_eq!((small.0.as_slice(), small.0.capacity()), (&b"abc"[..], 256));
+    }
 }

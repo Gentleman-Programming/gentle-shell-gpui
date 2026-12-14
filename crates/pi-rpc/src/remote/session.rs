@@ -1,8 +1,9 @@
 //! The device side of the session relay: one of a host's sessions followed
 //! through this computer's [`Connection`] to it, as a tab follows its own
 //! backend. What the host sends for the session comes out as the
-//! [`Incoming`] items a [`crate::PiProcess`] gives, plus three events of
-//! the relay's own ([`SNAPSHOT`], [`RESOLVED`], [`RECONNECTING`]); requests
+//! [`Incoming`] items a [`crate::PiProcess`] gives, plus events of the
+//! relay's own ([`SNAPSHOT`], [`RESOLVED`], [`RECONNECTING`],
+//! [`SECRET_ANSWERED`]); requests
 //! go out as `request` messages and come back by id, answers as `answer`.
 
 use std::collections::HashMap;
@@ -24,6 +25,9 @@ pub const SNAPSHOT: &str = "remote_snapshot";
 pub const RESOLVED: &str = "remote_resolved";
 /// The connection to the host was lost; a [`SNAPSHOT`] comes once it is back.
 pub const RECONNECTING: &str = "remote_reconnecting";
+/// One of the session's `gentle-secret` requests was answered by another
+/// client, named in `by` (`relay::answer_label`); never the answer.
+pub const SECRET_ANSWERED: &str = "remote_secret_answered";
 
 /// How many items a tab can have queued: many UI updates' worth (an update
 /// applies what arrived within a time budget), so a long turn's burst of
@@ -52,6 +56,11 @@ struct Link {
     following: bool,
     /// Only forward session records once this attachment has its snapshot.
     snapshot: bool,
+    /// The agent's process id this attachment's snapshot named.
+    pid: Option<u32>,
+    /// The tab shows the session's `gentle-secret` requests: every attach
+    /// says so.
+    secrets: bool,
     pending: HashMap<String, async_channel::Sender<Response>>,
 }
 
@@ -60,6 +69,7 @@ impl Link {
     /// attachment uses the same machine connection.
     fn disconnect(&mut self) -> Option<Arc<Connection>> {
         self.snapshot = false;
+        self.pid = None;
         self.pending.clear();
         self.connection.take()
     }
@@ -87,6 +97,21 @@ impl RemoteSession {
         &self.session
     }
 
+    /// The process id of the session's agent, as its snapshot named it:
+    /// only a server on this computer names it, to its own clients. None
+    /// until this attachment's snapshot came, and when it named none.
+    pub fn pid(&self) -> Option<u32> {
+        self.state.lock().unwrap().pid
+    }
+
+    /// Show the session's `gentle-secret` requests: each attach from now on
+    /// says so (`"secrets": true`), so its server sends them to this tab's
+    /// machine connection. A server takes it only from its owner's clients
+    /// (its own machine's, a paired device, the owner over the tailnet).
+    pub fn take_secrets(&self) {
+        self.state.lock().unwrap().secrets = true;
+    }
+
     /// Whether the tab still follows the session.
     pub fn following(&self) -> bool {
         self.state.lock().unwrap().following
@@ -106,7 +131,7 @@ impl RemoteSession {
             self.emit(link, Incoming::Event(json!({"type": RECONNECTING})));
         }
         if link.following {
-            match connection.send(&wire::attach(&self.session)) {
+            match connection.send(&self.attach_message(link)) {
                 Ok(()) => link.connection = Some(connection),
                 Err(error) if switching_connections => {
                     self.end_locked(link, format!("Could not reattach this session: {error}."));
@@ -136,6 +161,7 @@ impl RemoteSession {
         match kind {
             Some("snapshot") => {
                 link.snapshot = true;
+                link.pid = wire::snapshot_pid(message);
                 self.emit(
                     &mut link,
                     Incoming::Event(json!({"type": SNAPSHOT,
@@ -170,6 +196,13 @@ impl RemoteSession {
                 self.emit(
                     &mut link,
                     Incoming::Event(json!({"type": RESOLVED, "id": message["id"]})),
+                );
+            }
+            Some("secret_answered") => {
+                let by = wire::answer_label(message["by"].as_str().unwrap_or_default());
+                self.emit(
+                    &mut link,
+                    Incoming::Event(json!({"type": SECRET_ANSWERED, "by": by})),
                 );
             }
             _ => {}
@@ -259,7 +292,7 @@ impl RemoteSession {
         while queued.try_recv().is_ok() {}
         if let Some(connection) = link.disconnect()
             && connection.send(&wire::detach(&self.session)).is_ok()
-            && connection.send(&wire::attach(&self.session)).is_ok()
+            && connection.send(&self.attach_message(link)).is_ok()
         {
             link.connection = Some(connection);
             return;
@@ -267,6 +300,15 @@ impl RemoteSession {
         let _ = self
             .incoming
             .try_send(Incoming::Event(json!({"type": RECONNECTING})));
+    }
+
+    /// `attach`, saying whether the tab takes secrets.
+    fn attach_message(&self, link: &Link) -> Value {
+        if link.secrets {
+            wire::attach_taking_secrets(&self.session)
+        } else {
+            wire::attach(&self.session)
+        }
     }
 
     fn notify_detach(&self, link: &Link) {

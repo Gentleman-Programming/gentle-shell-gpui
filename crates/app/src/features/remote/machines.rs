@@ -2012,6 +2012,11 @@ pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
     if fingerprint == remote_machines::THIS_MACHINE && super::heard_from_this_machine(message, cx) {
         return;
     }
+    // A `gentle-secret` request, straight to the window: never to a tab's
+    // stream, which may drop what it has queued.
+    if super::secrets::heard(fingerprint, message, cx) {
+        return;
+    }
     if matches!(message["type"].as_str(), Some("bot_deleted" | "error"))
         && receive_bot_deleted(fingerprint, message, cx)
     {
@@ -2612,6 +2617,8 @@ fn lost(fingerprint: &str, cx: &mut App) {
     if fingerprint == remote_machines::THIS_MACHINE {
         super::this_machine_lost(cx);
     }
+    // The dialogs its server asked for close: no answer can reach it.
+    super::secrets::lost(fingerprint, cx);
     let Some(machine) = machine(fingerprint, cx) else {
         return;
     };
@@ -2648,6 +2655,25 @@ fn lost(fingerprint: &str, cx: &mut App) {
 /// Send `message` to this machine's server; why not when it isn't
 /// connected.
 pub(super) fn tell_this_machine(message: &Value, cx: &App) -> Result<(), String> {
+    this_machine_connection(cx)?
+        .send(message)
+        .map_err(|err| format!("{err:#}"))
+}
+
+/// The connection to the machine whose key is `fingerprint`, while it is
+/// up.
+pub(super) fn connection_of(fingerprint: &str, cx: &App) -> Option<Arc<Connection>> {
+    cx.try_global::<Remote>()?
+        .machines
+        .list
+        .iter()
+        .find(|machine| machine.saved.fingerprint == fingerprint)?
+        .connection
+        .clone()
+}
+
+/// The connection to this machine's server, while it is up.
+pub(super) fn this_machine_connection(cx: &App) -> Result<Arc<Connection>, String> {
     cx.try_global::<Remote>()
         .and_then(|remote| {
             remote
@@ -2657,9 +2683,7 @@ pub(super) fn tell_this_machine(message: &Value, cx: &App) -> Result<(), String>
                 .find(|machine| machine.saved.is_this_machine())
         })
         .and_then(|machine| machine.connection.clone())
-        .ok_or("this machine's gentle-shell-server isn't connected")?
-        .send(message)
-        .map_err(|err| format!("{err:#}"))
+        .ok_or_else(|| "this machine's gentle-shell-server isn't connected".to_string())
 }
 
 /// How this machine's server stands; `None` when the app doesn't reach it
@@ -3045,6 +3069,9 @@ pub fn follow(
         return Err(OPEN.into());
     }
     let (follower, incoming) = RemoteSession::new(&at.session);
+    // Its server shows its agents' `gentle-secret` requests in their tabs:
+    // this machine's, and another machine's (`secrets.rs`).
+    follower.take_secrets();
     let attachment = match &machine.connection {
         Some(connection) => {
             follower.attach(connection.clone());
