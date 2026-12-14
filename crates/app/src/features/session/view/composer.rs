@@ -1012,11 +1012,9 @@ impl SessionView {
     /// while the voice toggle records or transcribes, on either engine: on
     /// this machine's GPU its take's wave follows the microphone (on the
     /// live layer); Gentle Shell's sends no levels, so its wave rests, as
-    /// with reduced motion, and its clock counts from the start. Else why
-    /// this tab's last take ended without text, if it did.
+    /// with reduced motion, and its clock counts from the start.
     fn render_dictation_bubble(&self, narrow: bool, cx: &mut Context<Self>) -> Option<Div> {
         const ID: &str = "composer-dictation";
-        let view = cx.entity_id();
         let style = dictation::look::current(cx);
         let voice = self.desktop.voice();
         let phase = if voice.available() {
@@ -1055,16 +1053,7 @@ impl SessionView {
                 (Shown::Recording { elapsed_ms }, wave)
             }
             (None, VoicePhase::Transcribing) => (Shown::Transcribing, div().into_any_element()),
-            (None, VoicePhase::Idle) => {
-                let problem = dictation::get(cx)?.take_problem(view)?.clone();
-                let card = bubble::problem(
-                    ID,
-                    dictation::problem_text(&problem, cx),
-                    move |_, _, cx| dictation::dismiss_problem(view, cx),
-                    cx,
-                );
-                return Some(self.float_dictation(card));
-            }
+            (None, VoicePhase::Idle) => return None,
         };
         // Gentle Shell can't drop a decode: its transcribing bubble has no
         // Cancel.

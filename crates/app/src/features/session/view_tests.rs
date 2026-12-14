@@ -8063,8 +8063,7 @@ fn this_machine(cx: &mut VisualTestContext) -> std::sync::mpsc::Receiver<Value> 
 
 /// S11: while the composer's microphone records, its bubble floats above
 /// the composer with the voice wave, the clock, Cancel and Stop, all inside
-/// the pane, narrow or wide, at 80, 100 and 150 % interface size. A take
-/// that ends without text says why there.
+/// the pane, narrow or wide, at 80, 100 and 150 % interface size.
 #[cfg(unix)]
 #[gpui::test]
 fn the_dictation_bubble_floats_above_the_composer_inside_narrow_and_wide_panes(
@@ -8132,21 +8131,6 @@ fn the_dictation_bubble_floats_above_the_composer_inside_narrow_and_wide_panes(
     assert!(cx.debug_bounds("composer-dictation-bubble").is_some());
     assert!(cx.debug_bounds("composer-dictation-cancel").is_some());
     assert!(cx.debug_bounds("composer-dictation-stop").is_none());
-    // Refused: the bubble says why instead.
-    cx.update(|_, cx| {
-        assert!(crate::features::remote::heard_from_this_machine(
-            &json!({"type": "error", "id": "dictation:mic:1", "message": "no model is chosen"}),
-            cx,
-        ));
-    });
-    cx.update(|window, cx| {
-        let _ = window.draw(cx);
-    });
-    assert!(cx.debug_bounds("composer-dictation-bubble").is_none());
-    let problem = cx
-        .debug_bounds("composer-dictation-problem")
-        .expect("why the take ended");
-    assert!(problem.left() >= px(0.) && problem.right() <= px(1100.));
     backend.stop(&view, cx);
 }
 
@@ -8219,62 +8203,6 @@ fn enter_while_transcribing_does_not_send(cx: &mut TestAppContext) {
         !read.iter().any(|command| command == "prompt"),
         "dictated text is never sent on its own: {read:?}"
     );
-    backend.stop(&view, cx);
-}
-
-/// A3: a transcription that comes back empty (or only spaces) says so in a
-/// card over the composer, with a hint about the microphone; the draft is
-/// left as it was.
-#[cfg(unix)]
-#[gpui::test]
-fn an_empty_transcription_says_so_in_the_composer(cx: &mut TestAppContext) {
-    use std::time::Duration;
-
-    use crate::features::{dictation, remote};
-
-    let (view, cx) = tab(cx);
-    let backend = Backend::start(&view, cx);
-    let received = this_machine(cx);
-    let next = || {
-        received
-            .recv_timeout(Duration::from_secs(10))
-            .expect("a message to the server")
-    };
-    type_text(&view, cx, "please");
-    view.update(cx, |view, cx| {
-        let deliver = view.dictation_inbox(cx);
-        assert!(dictation::start_heard(
-            cx.entity_id(),
-            dictation::Taker::Composer(deliver),
-            vec![0.1; 1_600],
-            cx,
-        ));
-    });
-    assert_eq!(next()["action"], "preload");
-    view.update(cx, |view, cx| assert!(view.dictation_enter(cx)));
-    cx.run_until_parked();
-    let transcribe = next();
-    cx.update(|_, cx| {
-        assert!(remote::heard_from_this_machine(
-            &pi_rpc::remote::relay::dictation_text(&pi_rpc::remote::dictation::DictationText {
-                id: transcribe["id"].as_str().map(str::to_string),
-                text: "  ".into(),
-                ms: 20,
-                audio_ms: 100,
-            }),
-            cx,
-        ));
-    });
-    cx.run_until_parked();
-    cx.update(|window, cx| {
-        let _ = window.draw(cx);
-    });
-    assert!(cx.debug_bounds("composer-dictation-bubble").is_none());
-    assert!(
-        cx.debug_bounds("composer-dictation-problem").is_some(),
-        "an empty transcription says nothing was recognized"
-    );
-    assert_eq!(composer_text(&view, cx), "please");
     backend.stop(&view, cx);
 }
 

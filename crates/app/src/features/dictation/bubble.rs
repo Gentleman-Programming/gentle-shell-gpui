@@ -7,7 +7,7 @@
 
 use gentle_core::dictation::{BubbleShape, BubbleSize, BubbleStyle, clock};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{Icon, Sizable as _, Size, h_flex};
+use gpui_kit::component::{Icon, Size, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -211,48 +211,4 @@ pub fn bubble(
         .children(status)
         .children(hint)
         .children(buttons)
-}
-
-/// Why a take ended without text, as a small floating card with a way to
-/// dismiss it: `text` and `on_dismiss`.
-pub fn problem(
-    id: &'static str,
-    text: String,
-    on_dismiss: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    cx: &App,
-) -> Div {
-    ui::island(cx)
-        .debug_selector(move || format!("{id}-problem"))
-        .relative()
-        .max_w(rems(420. / 16.))
-        .occlude()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .min_w_0()
-        .pl_3()
-        .pr_1p5()
-        .py_1()
-        .child(
-            Icon::new(IconName::MicOff)
-                .xsmall()
-                .text_color(ui::danger()),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_xs()
-                .text_color(ui::fg())
-                .child(text),
-        )
-        .child(
-            ActionButton::new((id, 2_usize))
-                .ghost()
-                .xsmall()
-                .icon(Icon::new(IconName::X))
-                .tooltip(language::text(cx, "dictation.bubble.dismiss"))
-                .on_click(on_dismiss),
-        )
 }

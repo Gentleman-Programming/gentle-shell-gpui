@@ -244,8 +244,7 @@ fn send_cuts_a_gpu_take_and_esc_drops_one(cx: &mut TestAppContext) {
 /// S2 (c): a take that fails shows its closed code (never the server's
 /// words) through the voice path: a refusal while the model is downloaded
 /// is a failed decode, one after it went is the missing model, a blank text
-/// is no speech; the draft stays and the bubble's own card doesn't repeat
-/// it.
+/// is no speech; the draft stays.
 #[cfg(unix)]
 #[gpui::test]
 fn a_failing_gpu_take_surfaces_its_mapped_code(cx: &mut TestAppContext) {
@@ -269,7 +268,6 @@ fn a_failing_gpu_take_surfaces_its_mapped_code(cx: &mut TestAppContext) {
     assert_eq!(phase(&view, cx), VoicePhase::Idle);
     assert_eq!(composer_text(&view, cx), "keep me");
     assert!(warnings(cx) > before, "the code is notified");
-    assert!(!drawn(cx, "composer-dictation-problem"));
 
     // Blank text: no speech.
     toggle(&view, cx);
@@ -310,7 +308,6 @@ fn a_gpu_take_without_the_server_is_unavailable(cx: &mut TestAppContext) {
     toggle(&view, cx);
     assert_eq!(error(&view, cx), Some(VoiceError::VoiceUnavailable));
     assert_eq!(phase(&view, cx), VoicePhase::Idle);
-    assert!(!drawn(cx, "composer-dictation-problem"));
 }
 
 /// S2: with no model downloaded on this machine, the mic's card says so

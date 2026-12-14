@@ -19,8 +19,8 @@
 //!
 //! Last, how the composer's voice toggle records from its keys
 //! ([`ShortcutMode`], Toggle or Hold, saved in the app's `settings.json`
-//! under [`KEY_MODE_SETTINGS_KEY`]; an older app's [`DictationShortcut`]
-//! still gives its mode) and what a press or a release does
+//! under [`KEY_MODE_SETTINGS_KEY`]; an older app's shortcut
+//! ([`SHORTCUT_SETTINGS_KEY`]) still gives its mode) and what a press or a release does
 //! ([`ShortcutKeys`], with [`HOLD_TAP`]); and the recording
 //! bubble's look ([`BubbleStyle`]: wave style, color, size, shape, what it
 //! shows), also the app's, with the preview's sample voice
@@ -31,7 +31,6 @@ use std::collections::VecDeque;
 use serde_json::{Value, json};
 
 use crate::attachments::human_size;
-use crate::keymap::{DefaultKey, same_keys, validate_keys};
 
 /// Whether the model is in memory, as the server says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -827,19 +826,10 @@ pub fn mic_press(take: Take) -> MicPress {
     }
 }
 
-/// Key of the app's `settings.json` that holds the composer's dictation
-/// shortcut: `{"keys": "ctrl-shift-space", "mode": "toggle"}`.
+/// Key of the app's `settings.json` where an older app kept the composer's
+/// dictation shortcut, `{"keys": "ctrl-shift-space", "mode": "toggle"}`:
+/// only its mode is still read ([`ShortcutMode::saved`]).
 pub const SHORTCUT_SETTINGS_KEY: &str = "dictationShortcut";
-
-/// The shortcut's keys until the user records others: Ctrl+Shift+Space
-/// (⌃⇧Space on a Mac). Space is the push-to-talk key people expect, and
-/// with Ctrl+Shift it is free everywhere the app looks: the app binds
-/// Ctrl+Space as its leader and gpui-kit's fields bind Shift+Space, but
-/// nothing binds Ctrl+Shift+Space, and neither macOS (⌃Space and ⌃⌥Space
-/// switch input sources, ⌘Space is Spotlight, ⌃⌘Space the character
-/// viewer), Windows (Win+Space and Ctrl+Space switch the keyboard or the
-/// IME) nor GNOME or KDE Plasma (Super+Space) keep it by default.
-pub const DEFAULT_SHORTCUT_KEYS: &str = "ctrl-shift-space";
 
 /// How the shortcut records.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -894,140 +884,6 @@ pub const KEY_MODE_SETTINGS_KEY: &str = "dictationKeyMode";
 /// recording: a shorter tap leaves it recording, as Toggle would, and the
 /// next press stops it.
 pub const HOLD_TAP: std::time::Duration = std::time::Duration::from_millis(300);
-
-/// The composer's dictation shortcut: one chord, as a keymap spells it
-/// (`ctrl-shift-space`, `cmd-` for ⌘ or Super), and how it records.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DictationShortcut {
-    pub keys: String,
-    pub mode: ShortcutMode,
-}
-
-impl Default for DictationShortcut {
-    fn default() -> Self {
-        Self {
-            keys: DEFAULT_SHORTCUT_KEYS.to_string(),
-            mode: ShortcutMode::Toggle,
-        }
-    }
-}
-
-impl DictationShortcut {
-    /// The saved value: keys that aren't one chord read as the default
-    /// keys, a mode other than `hold` as Toggle.
-    pub fn from_json(value: &Value) -> Self {
-        let keys = value["keys"]
-            .as_str()
-            .filter(|keys| chord(keys).is_some())
-            .unwrap_or(DEFAULT_SHORTCUT_KEYS);
-        let mode = match value["mode"].as_str() {
-            Some("hold") => ShortcutMode::Hold,
-            _ => ShortcutMode::Toggle,
-        };
-        Self {
-            keys: keys.to_string(),
-            mode,
-        }
-    }
-
-    pub fn to_json(&self) -> Value {
-        json!({"keys": self.keys, "mode": self.mode.as_str()})
-    }
-
-    /// Whether its keys are the default ones (Reset has nothing to do).
-    pub fn default_keys(&self) -> bool {
-        same_keys(&self.keys, DEFAULT_SHORTCUT_KEYS)
-    }
-
-    /// Whether a key going down as `stroke` (a keymap's spelling, `cmd-`
-    /// for the platform key) presses these keys, whatever order the
-    /// modifiers come in.
-    pub fn pressed_by(&self, stroke: &str) -> bool {
-        chord(stroke).is_some() && same_keys(&self.keys, stroke)
-    }
-
-    /// Whether `key` coming up (its name alone: `space`) is this chord's
-    /// key; its modifiers may already be up.
-    pub fn released_by(&self, key: &str) -> bool {
-        chord(&self.keys).is_some_and(|(_, own)| own.eq_ignore_ascii_case(key))
-    }
-}
-
-/// Why keys can't be the dictation shortcut.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ShortcutRefusal {
-    /// Not one chord: nothing, a sequence, or not modifiers and a key.
-    NotOneChord,
-    /// It would type or edit in the composer: it needs Ctrl, Alt or ⌘
-    /// (Super), unless its key is a function key (F1…F24).
-    NeedsModifier,
-    /// It is the leader key, which starts the app's leader sequences.
-    Leader,
-    /// The app runs these on those keys now (or on sequences starting
-    /// with them), each action and context once.
-    Taken(Vec<DefaultKey>),
-}
-
-/// Why `keys` can't be the shortcut, given every binding the keymap runs
-/// now (`bound`, in any context: the shortcut is taken ahead of them in
-/// the composer, and would only puzzle elsewhere) and the `leader`; `None`
-/// when they can.
-pub fn shortcut_refusal(
-    keys: &str,
-    bound: &[DefaultKey],
-    leader: Option<&str>,
-) -> Option<ShortcutRefusal> {
-    let Some((modifiers, key)) = chord(keys) else {
-        return Some(ShortcutRefusal::NotOneChord);
-    };
-    let commands = modifiers
-        .iter()
-        .any(|m| !matches!(*m, "shift" | "fn" | "function"));
-    if !commands && !function_key(key) {
-        return Some(ShortcutRefusal::NeedsModifier);
-    }
-    if leader.is_some_and(|leader| same_keys(leader, keys)) {
-        return Some(ShortcutRefusal::Leader);
-    }
-    let mut taken: Vec<DefaultKey> = Vec::new();
-    for binding in bound {
-        let first = binding.keys.split_whitespace().next().unwrap_or_default();
-        let known = taken
-            .iter()
-            .any(|t| t.action == binding.action && t.context == binding.context);
-        if same_keys(first, keys) && !known {
-            taken.push(binding.clone());
-        }
-    }
-    (!taken.is_empty()).then_some(ShortcutRefusal::Taken(taken))
-}
-
-/// `keys` as one chord: its modifiers and its key; `None` when it is not
-/// one valid keystroke.
-fn chord(keys: &str) -> Option<(Vec<&str>, &str)> {
-    let mut strokes = keys.split_whitespace();
-    let stroke = strokes.next()?;
-    if strokes.next().is_some() || validate_keys(stroke).is_err() {
-        return None;
-    }
-    let mut modifiers = Vec::new();
-    let mut rest = stroke;
-    while let Some((head, tail)) = rest.split_once('-') {
-        if tail.is_empty() {
-            break;
-        }
-        modifiers.push(head);
-        rest = tail;
-    }
-    Some((modifiers, rest))
-}
-
-/// F1…F24: keys that type nothing, so they may stand alone.
-fn function_key(key: &str) -> bool {
-    key.strip_prefix('f')
-        .and_then(|n| n.parse::<u8>().ok())
-        .is_some_and(|n| (1..=24).contains(&n))
-}
 
 /// Key of the app's `settings.json` that holds the recording bubble's
 /// look ([`BubbleStyle`]).
@@ -1383,147 +1239,6 @@ mod tests {
             "a kept language the model lists shows once"
         );
         assert!(language_choices(&[], &[], "en").is_empty());
-    }
-
-    fn bound(keys: &str, action: &str, context: Option<&str>) -> DefaultKey {
-        DefaultKey {
-            keys: keys.into(),
-            action: action.into(),
-            context: context.map(Into::into),
-        }
-    }
-
-    /// S12: the saved shortcut reads back as it was written; anything
-    /// else reads as Ctrl+Shift+Space in Toggle, the default.
-    #[test]
-    fn the_shortcut_round_trips_and_falls_back_to_the_default() {
-        let hold = DictationShortcut {
-            keys: "alt-f9".into(),
-            mode: ShortcutMode::Hold,
-        };
-        assert_eq!(hold.to_json(), json!({"keys": "alt-f9", "mode": "hold"}));
-        assert_eq!(DictationShortcut::from_json(&hold.to_json()), hold);
-        let default = DictationShortcut::default();
-        assert_eq!(default.keys, "ctrl-shift-space");
-        assert_eq!(default.mode, ShortcutMode::Toggle);
-        assert!(default.default_keys());
-        assert!(!hold.default_keys());
-        assert_eq!(
-            default.to_json(),
-            json!({"keys": "ctrl-shift-space", "mode": "toggle"})
-        );
-        for broken in [
-            Value::Null,
-            json!("ctrl-d"),
-            json!({}),
-            json!({"keys": 3, "mode": "sometimes"}),
-            json!({"keys": "ctrl-a b"}),
-            json!({"keys": "ctrl-"}),
-        ] {
-            assert_eq!(DictationShortcut::from_json(&broken), default, "{broken}");
-        }
-        // Each half falls back on its own.
-        assert_eq!(
-            DictationShortcut::from_json(&json!({"keys": "ctrl-alt-d", "mode": 1})),
-            DictationShortcut {
-                keys: "ctrl-alt-d".into(),
-                mode: ShortcutMode::Toggle,
-            }
-        );
-        assert_eq!(
-            DictationShortcut::from_json(&json!({"mode": "hold"})).mode,
-            ShortcutMode::Hold
-        );
-        assert_eq!(ShortcutMode::Toggle.as_str(), "toggle");
-        assert_eq!(ShortcutMode::Hold.as_str(), "hold");
-    }
-
-    /// The chord matches a key going down with its modifiers in any order,
-    /// and its key coming up with or without them.
-    #[test]
-    fn a_press_matches_the_whole_chord_and_a_release_its_key() {
-        let shortcut = DictationShortcut::default();
-        assert!(shortcut.pressed_by("ctrl-shift-space"));
-        assert!(shortcut.pressed_by("shift-ctrl-space"));
-        assert!(!shortcut.pressed_by("ctrl-space"));
-        assert!(!shortcut.pressed_by("ctrl-shift-alt-space"));
-        assert!(!shortcut.pressed_by("ctrl-shift-d"));
-        assert!(shortcut.released_by("space"));
-        assert!(!shortcut.released_by("shift"));
-        assert!(!shortcut.released_by("d"));
-        let f9 = DictationShortcut {
-            keys: "f9".into(),
-            mode: ShortcutMode::Hold,
-        };
-        assert!(f9.pressed_by("f9"));
-        assert!(!f9.pressed_by("shift-f9"));
-        assert!(f9.released_by("f9"));
-        // A chord on `-` itself.
-        let minus = DictationShortcut {
-            keys: "cmd--".into(),
-            mode: ShortcutMode::Toggle,
-        };
-        assert!(minus.pressed_by("cmd--"));
-        assert!(minus.released_by("-"));
-    }
-
-    /// S12: keys another binding runs (or starts a sequence with), the
-    /// leader, keys that would type in the composer and anything that
-    /// isn't one chord are refused; free chords and function keys pass.
-    #[test]
-    fn the_shortcut_refuses_taken_typing_and_leader_keys() {
-        let keymap = [
-            bound("ctrl-t", "gentle::NewTab", None),
-            bound("ctrl-a", "input::SelectAll", Some("Input")),
-            bound("ctrl-a", "input::SelectAll", Some("Input")),
-            bound("ctrl-alt-w j", "gentle::FocusDown", Some("GentleWorkspace")),
-            bound("ctrl-space h", "gentle::FocusLeft", None),
-        ];
-        let leader = Some("ctrl-space");
-        let refusal = |keys: &str| shortcut_refusal(keys, &keymap, leader);
-        assert_eq!(refusal("ctrl-shift-space"), None);
-        assert_eq!(refusal("f9"), None);
-        assert_eq!(refusal("alt-f9"), None);
-        assert_eq!(refusal("cmd-shift-d"), None);
-        assert_eq!(
-            refusal("ctrl-t"),
-            Some(ShortcutRefusal::Taken(vec![keymap[0].clone()]))
-        );
-        // Modifiers in another order are the same keys; each action once.
-        assert_eq!(
-            refusal("ctrl-a"),
-            Some(ShortcutRefusal::Taken(vec![keymap[1].clone()]))
-        );
-        // The first keys of a sequence are taken too.
-        assert_eq!(
-            refusal("alt-ctrl-w"),
-            Some(ShortcutRefusal::Taken(vec![keymap[3].clone()]))
-        );
-        assert_eq!(refusal("ctrl-space"), Some(ShortcutRefusal::Leader));
-        // With the leader off, its old keys are free unless bound.
-        assert_eq!(shortcut_refusal("ctrl-space", &keymap[..4], None), None);
-        for typing in [
-            "d",
-            "shift-d",
-            "space",
-            "shift-space",
-            "enter",
-            "escape",
-            "fn-a",
-        ] {
-            assert_eq!(
-                refusal(typing),
-                Some(ShortcutRefusal::NeedsModifier),
-                "{typing}"
-            );
-        }
-        for broken in ["", "ctrl-a b", "ctrl-", "ctrl-shift", "hyper-x"] {
-            assert_eq!(
-                refusal(broken),
-                Some(ShortcutRefusal::NotOneChord),
-                "{broken:?}"
-            );
-        }
     }
 
     /// S4 (voice-gpu): the voice toggle's mode is saved on its own key;
