@@ -329,6 +329,91 @@ impl DictationText {
     }
 }
 
+/// The voice contract's closed codes (Gentle Shell's `voice_*`, and the
+/// app's `gentle_core::voice::VoiceError`) that this machine's dictation
+/// answers the phone with: a refused request's `code`, and the voice
+/// status's `error`. Codes only: a reason in words stays on the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoiceCode {
+    /// The request itself was malformed.
+    InvalidRequest,
+    /// Dictation can't take it now: busy, stopping, its turn didn't come in
+    /// time, or its engine isn't there.
+    VoiceUnavailable,
+    /// No model is chosen, or the chosen one isn't downloaded.
+    NotInstalled,
+    /// The audio held no words.
+    NoSpeech,
+    /// The model couldn't be loaded or couldn't transcribe it.
+    DecodeFailed,
+}
+
+impl VoiceCode {
+    pub const ALL: [Self; 5] = [
+        Self::InvalidRequest,
+        Self::VoiceUnavailable,
+        Self::NotInstalled,
+        Self::NoSpeech,
+        Self::DecodeFailed,
+    ];
+
+    /// The wire code.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidRequest => "invalid_request",
+            Self::VoiceUnavailable => "voice_unavailable",
+            Self::NotInstalled => "not_installed",
+            Self::NoSpeech => "no_speech",
+            Self::DecodeFailed => "decode_failed",
+        }
+    }
+}
+
+/// Why dictation as `status` stands can't transcribe before anything runs:
+/// an engine that isn't there yet, or no model chosen or downloaded.
+/// `None` when it can.
+pub fn unready(status: &DictationStatus) -> Option<VoiceCode> {
+    let settings = &status.settings;
+    if settings.engine != Engine::TranscribeCpp {
+        return Some(VoiceCode::VoiceUnavailable);
+    }
+    let installed = settings
+        .model
+        .as_ref()
+        .is_some_and(|model| status.installed.contains(model));
+    (!installed).then_some(VoiceCode::NotInstalled)
+}
+
+/// The voice contract's status as the phone reads it:
+/// `{installed, installing, download: {done_bytes, total_bytes}|null,
+/// error}`. `installed` when the chosen model is downloaded for an engine
+/// that is there; `installing` while that model downloads, with its bytes;
+/// `error` a code, never a reason: the engine that isn't there, or a
+/// load or run that failed while the model is there. Recording and
+/// transcribing are the phone's own.
+pub fn voice_status(status: &DictationStatus) -> Value {
+    let unready = unready(status);
+    let chosen = status.settings.model.as_deref();
+    let download = status
+        .download
+        .as_ref()
+        .filter(|download| {
+            unready == Some(VoiceCode::NotInstalled) && Some(download.target.as_str()) == chosen
+        })
+        .map(|download| json!({"done_bytes": download.done, "total_bytes": download.total}));
+    let error = match (unready, &status.state) {
+        (Some(VoiceCode::VoiceUnavailable), _) => Some(VoiceCode::VoiceUnavailable),
+        (None, EngineState::Failed(_)) => Some(VoiceCode::DecodeFailed),
+        _ => None,
+    };
+    json!({
+        "installed": unready.is_none(),
+        "installing": download.is_some(),
+        "download": download,
+        "error": error.map(VoiceCode::as_str),
+    })
+}
+
 /// What a client asks of a server's dictation, read from a `dictation`
 /// message.
 #[derive(Debug, Clone)]
@@ -1198,5 +1283,130 @@ mod tests {
                 audio_ms: 2,
             })
         );
+    }
+
+    /// A status with `settings` (over the defaults), `installed` and
+    /// `download`.
+    fn standing(
+        settings: Value,
+        installed: &[&str],
+        download: Option<DownloadStatus>,
+    ) -> DictationStatus {
+        DictationStatus {
+            settings: DictationSettings::merged(&DictationSettings::default(), &settings).unwrap(),
+            installed: installed.iter().map(|id| id.to_string()).collect(),
+            download,
+            ..DictationStatus::default()
+        }
+    }
+
+    #[test]
+    fn the_voice_codes_are_the_contract_s_wire_names() {
+        let names: Vec<&str> = VoiceCode::ALL.iter().map(|code| code.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "invalid_request",
+                "voice_unavailable",
+                "not_installed",
+                "no_speech",
+                "decode_failed",
+            ]
+        );
+    }
+
+    #[test]
+    fn dictation_is_unready_without_its_engine_or_its_model_downloaded() {
+        let model = "whisper-base-q5_k_m";
+        assert_eq!(
+            unready(&standing(json!({"model": model}), &[model], None)),
+            None
+        );
+        assert_eq!(
+            unready(&standing(json!({}), &[model], None)),
+            Some(VoiceCode::NotInstalled),
+            "no model chosen"
+        );
+        assert_eq!(
+            unready(&standing(
+                json!({"model": "whisper-small-q5_k_m"}),
+                &[model],
+                None
+            )),
+            Some(VoiceCode::NotInstalled),
+            "the chosen one isn't downloaded"
+        );
+        assert_eq!(
+            unready(&standing(
+                json!({"engine": "gentle-voice", "model": model}),
+                &[model],
+                None
+            )),
+            Some(VoiceCode::VoiceUnavailable),
+            "an engine that isn't there yet"
+        );
+    }
+
+    #[test]
+    fn the_voice_status_speaks_the_contract_s_shape() {
+        let model = "whisper-base-q5_k_m";
+        assert_eq!(
+            voice_status(&standing(json!({"model": model}), &[model], None)),
+            json!({"installed": true, "installing": false, "download": null, "error": null})
+        );
+        assert_eq!(
+            voice_status(&standing(json!({}), &[model], None)),
+            json!({"installed": false, "installing": false, "download": null, "error": null})
+        );
+        // The chosen model downloading: its bytes; another download (the
+        // engine, another model) isn't the model installing.
+        let downloading = |target: &str| {
+            Some(DownloadStatus {
+                target: target.into(),
+                done: 100,
+                total: 670,
+            })
+        };
+        assert_eq!(
+            voice_status(&standing(json!({"model": model}), &[], downloading(model))),
+            json!({
+                "installed": false,
+                "installing": true,
+                "download": {"done_bytes": 100, "total_bytes": 670},
+                "error": null,
+            })
+        );
+        for other in [ENGINE_TARGET, "whisper-small-q5_k_m"] {
+            assert_eq!(
+                voice_status(&standing(
+                    json!({"model": model}),
+                    &[model],
+                    downloading(other)
+                )),
+                json!({"installed": true, "installing": false, "download": null, "error": null}),
+                "{other}"
+            );
+        }
+        // An engine that isn't there yet, and a load or run that failed
+        // (its reason stays on the host): codes only.
+        assert_eq!(
+            voice_status(&standing(
+                json!({"engine": "gentle-voice", "model": model}),
+                &[model],
+                None
+            )),
+            json!({"installed": false, "installing": false, "download": null, "error": "voice_unavailable"})
+        );
+        let mut failed = standing(json!({"model": model}), &[model], None);
+        failed.state = EngineState::Failed("C:\\Users\\x\\model.bin: bad".into());
+        assert_eq!(
+            voice_status(&failed),
+            json!({"installed": true, "installing": false, "download": null, "error": "decode_failed"})
+        );
+        // A failure while the model isn't there is the model missing,
+        // which `installed` already says.
+        let mut missing = standing(json!({}), &[], None);
+        missing.state = EngineState::Failed("choose a dictation model first".into());
+        assert_eq!(voice_status(&missing)["error"], Value::Null);
     }
 }

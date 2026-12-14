@@ -98,8 +98,8 @@ fn install(state: &Path, id: &str) {
 /// `load-<start>` before `loaded`, and those in `$RUN_GATE` for
 /// `run-<start>-<run>` before answering a run (a stand-in whose `$DIR` is
 /// gone ends instead of waiting for ever). Runs listed (as
-/// `<start>-<run>`) in `$FAIL_ON` get an error reply, and in `$BACKEND_ON`
-/// one the GPU's backend failed. Runs listed in `$HELPER_ON` get that
+/// `<start>-<run>`) in `$FAIL_ON` get an error reply, in `$EMPTY_ON` no
+/// words, and in `$BACKEND_ON` one the GPU's backend failed. Runs listed in `$HELPER_ON` get that
 /// failure from a helper process once `reply-<start>-<run>` exists, while
 /// the stand-in itself only sleeps (so a test can freeze it meanwhile).
 /// Listing starts in `$LIST_GATE` signal `pid-<start>` and wait for
@@ -151,6 +151,8 @@ while IFS= read -r header; do
   sleep "${RUN_DELAY:-0}"
   if listed "${FAIL_ON:-}" "$SPAWN-$run"; then
     printf '{"type":"error","id":%s,"message":"the model refused it"}\n' "$id"
+  elif listed "${EMPTY_ON:-}" "$SPAWN-$run"; then
+    printf '{"type":"text","id":%s,"text":"","ms":1}\n' "$id"
   elif listed "${BACKEND_ON:-}" "$SPAWN-$run"; then
     printf '{"type":"error","id":%s,"message":"vulkan: device lost","backend":true}\n' "$id"
   else

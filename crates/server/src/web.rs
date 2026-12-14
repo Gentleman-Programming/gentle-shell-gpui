@@ -41,9 +41,10 @@
 //!   machine's server reports it.
 //! - `POST /api/bot-daily` `{machine,botId,daily}`: set that rule, or turn it
 //!   off with `null`; the same answer.
-//! - `POST /api/transcribe` `{audio,language?}`: `{text,ms,audioMs}`, and
-//!   `POST /api/transcribe/preload` `{}`: the host's dictation for the
-//!   composer, with limits of its own ([`dictation`]).
+//! - `POST /api/transcribe` `{audio,language?}`: `{text,ms,audioMs}`,
+//!   `POST /api/transcribe/preload` `{}` and `GET /api/transcribe/status`:
+//!   the host's dictation for the composer, in the voice contract's codes
+//!   and status, with limits of its own ([`dictation`]).
 //!
 //! Who gets in ([`admit`]): only connections from this machine, naming it
 //! (`127.0.0.1`, `localhost`, `::1`) or its own MagicDNS name as the host,
@@ -879,7 +880,11 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, served: &Served, stop: &Atomic
             served.voice.transcribe(&mut request, &mut stream);
             return;
         }
-        ("POST", "/api/transcribe/preload") => served.voice.preload(&request),
+        ("POST", "/api/transcribe/preload") => {
+            served.voice.preload(&request, &mut stream);
+            return;
+        }
+        ("GET", "/api/transcribe/status") => served.voice.status(),
         (
             _,
             "/api/events" | "/api/session" | "/api/browse" | "/api/bots" | "/api/bot-assignments",
@@ -894,7 +899,7 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, served: &Served, stop: &Atomic
         )
         | (_, "/api/command" | "/api/answer" | "/api/open" | "/api/desktop")
         | (_, "/api/approve" | "/api/push" | "/api/close")
-        | (_, "/api/transcribe" | "/api/transcribe/preload") => {
+        | (_, "/api/transcribe" | "/api/transcribe/preload" | "/api/transcribe/status") => {
             Err((405, "that method is not served there".into()))
         }
         (_, path) if path.starts_with("/api/") => Err((404, "no such API".into())),

@@ -10,7 +10,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use pi_rpc::remote::dictation::{MAX_AUDIO_BASE64, encode_pcm16};
+use pi_rpc::remote::dictation::{MAX_AUDIO_BASE64, VoiceCode, encode_pcm16};
 use serde_json::{Value, json};
 
 use super::super::{Running, bind};
@@ -72,6 +72,11 @@ impl Phone {
         read(&self.raw(&self.request("POST", target, headers, body)))
     }
 
+    /// A GET of `target` with `headers`: its status and JSON.
+    fn get(&self, target: &str, headers: &str) -> (u16, Value) {
+        read(&self.raw(&self.request("GET", target, headers, "")))
+    }
+
     /// `request` as sent: the answer (empty when the connection closed
     /// first).
     fn raw(&self, request: &str) -> String {
@@ -122,6 +127,12 @@ fn read(answer: &str) -> (u16, Value) {
     assert!(head.contains("Cache-Control: no-store"), "{head}");
     assert!(!head.contains("Access-Control"), "{head}");
     (status, serde_json::from_str(body).unwrap_or(Value::Null))
+}
+
+/// A refusal as the phone reads it: its status, its reason and the voice
+/// contract's `code`.
+fn refusal(status: u16, why: &str, code: &str) -> (u16, Value) {
+    (status, json!({"error": why, "code": code}))
 }
 
 /// `samples` of silence as the phone sends them.
@@ -320,16 +331,17 @@ fn audio_past_five_minutes_is_refused_by_its_size_before_it_is_read_or_decoded()
     padded.push_str(&" ".repeat(LIMIT - padded.len()));
     assert_eq!(
         phone.post("/api/transcribe", &own, &padded),
-        (400, json!({"error": "audio must be base64 text"}))
+        refusal(400, "audio must be base64 text", "invalid_request")
     );
     // Longer audio than five minutes, by its length alone.
     let long = json!({"audio": "A".repeat(MAX_AUDIO_BASE64 + 4)}).to_string();
     assert!(long.len() <= LIMIT);
     assert_eq!(
         phone.post("/api/transcribe", &own, &long),
-        (
+        refusal(
             400,
-            json!({"error": "audio must be at most 5 minutes (4800000 samples at 16 kHz)"})
+            "audio must be at most 5 minutes (4800000 samples at 16 kHz)",
+            "invalid_request"
         )
     );
     assert!(!phone.voice().busy());
@@ -367,13 +379,13 @@ fn malformed_audio_is_refused_and_reaches_no_worker() {
     ] {
         assert_eq!(
             phone.post("/api/transcribe", &own, body),
-            (400, json!({"error": why})),
+            refusal(400, why, "invalid_request"),
             "{body}"
         );
     }
     assert_eq!(
         phone.post("/api/transcribe/preload", &own, "[]"),
-        (400, json!({"error": "the body must be a JSON object"}))
+        refusal(400, "the body must be a JSON object", "invalid_request")
     );
     assert!(!phone.voice().busy());
 }
@@ -393,7 +405,7 @@ fn one_phone_transcription_runs_at_a_time() {
         assert!(phone.voice().busy());
         assert_eq!(
             phone.post("/api/transcribe", &own, &spoken(800)),
-            (503, json!({"error": UNDER_WAY}))
+            refusal(503, UNDER_WAY, "voice_unavailable")
         );
         stand_in::open(&signals, "run-1-1");
         assert_eq!(first.join().unwrap(), heard(1600));
@@ -456,7 +468,7 @@ fn a_transcription_that_waits_too_long_for_its_turn_is_told_so() {
     let own = phone.own();
     assert_eq!(
         phone.post("/api/transcribe", &own, &spoken(800)),
-        (504, json!({"error": supervisor::LATE}))
+        refusal(504, supervisor::LATE, "voice_unavailable")
     );
     assert!(!phone.voice().busy());
     stand_in::open(&signals, "load-1");
@@ -501,7 +513,7 @@ fn a_run_that_started_in_time_answers_its_own_failure_however_long_it_takes() {
         stand_in::open(&signals, "run-1-2");
         assert_eq!(
             failing.join().unwrap(),
-            (502, json!({"error": "the model refused it"}))
+            refusal(502, "the model refused it", "decode_failed")
         );
     });
     assert!(!phone.voice().busy());
@@ -606,7 +618,7 @@ fn a_transcription_without_an_honest_length_is_refused() {
     );
     assert_eq!(
         read(&phone.raw_then(&lie, &body[20..])),
-        (400, json!({"error": "the body must be a JSON object"}))
+        refusal(400, "the body must be a JSON object", "invalid_request")
     );
     assert!(!phone.voice().busy());
 }
@@ -697,7 +709,7 @@ fn a_transcription_once_dictation_stops_is_told_to_try_again_later() {
     let phone = Phone::serve(&scratch.0, dictation.clone());
     dictation.shutdown();
     let own = phone.own();
-    let stopping = (503, json!({"error": supervisor::STOPPING}));
+    let stopping = refusal(503, supervisor::STOPPING, "voice_unavailable");
     assert_eq!(phone.post("/api/transcribe", &own, &spoken(800)), stopping);
     assert_eq!(phone.post("/api/transcribe/preload", &own, "{}"), stopping);
     assert!(!phone.voice().busy());
@@ -719,7 +731,7 @@ fn a_transcription_past_dictations_places_to_wait_is_told_it_is_busy() {
     });
     assert_eq!(
         phone.post("/api/transcribe", &phone.own(), &spoken(800)),
-        (503, json!({"error": supervisor::BUSY}))
+        refusal(503, supervisor::BUSY, "voice_unavailable")
     );
     assert!(!phone.voice().busy());
     for run in 1..=supervisor::MAX_WAITING + 1 {
@@ -732,16 +744,136 @@ fn a_transcription_past_dictations_places_to_wait_is_told_it_is_busy() {
 
 /// Dictation's refusals by their kind, as the shared texts tell them:
 /// busy or stopping is to try again later (503), a wait for a turn that
-/// ran out 504, and any other (the engine's own) 502.
+/// ran out 504, both voice unavailable; any other (the engine's own) 502,
+/// whose code is why dictation as it stands can't transcribe (no model,
+/// no engine), else a failed decode.
 #[test]
 fn dictations_refusals_answer_by_their_kind() {
-    for (why, status) in [
-        (supervisor::BUSY, 503),
-        (supervisor::STOPPING, 503),
-        (supervisor::LATE, 504),
-        ("the model refused it", 502),
-        ("choose a dictation model first", 502),
+    use VoiceCode::*;
+    for (why, unready, status, code) in [
+        (supervisor::BUSY, None, 503, VoiceUnavailable),
+        (
+            supervisor::STOPPING,
+            Some(NotInstalled),
+            503,
+            VoiceUnavailable,
+        ),
+        (supervisor::LATE, None, 504, VoiceUnavailable),
+        ("the model refused it", None, 502, DecodeFailed),
+        (
+            "choose a dictation model first",
+            Some(NotInstalled),
+            502,
+            NotInstalled,
+        ),
+        ("not yet", Some(VoiceUnavailable), 502, VoiceUnavailable),
     ] {
-        assert_eq!(refused(why.to_string()), (status, why.to_string()));
+        assert_eq!(
+            refused(why.to_string(), unready),
+            (status, why.to_string(), code)
+        );
     }
+}
+
+/// A transcription or a preload with no model chosen, the chosen one not
+/// downloaded, or an engine that isn't there yet is refused (502, as
+/// before) with the code for it; a model there that fails to load is a
+/// failed decode. None reaches a worker (there is none here).
+#[test]
+fn a_missing_model_or_engine_is_refused_by_its_code() {
+    for (name, settings, code) in [
+        ("web-nomodel", json!({"model": null}), "not_installed"),
+        (
+            "web-notdownloaded",
+            json!({"model": "whisper-small-q5_k_m"}),
+            "not_installed",
+        ),
+        (
+            "web-noengine",
+            json!({"engine": "gentle-voice"}),
+            "voice_unavailable",
+        ),
+        ("web-noload", json!({}), "decode_failed"),
+    ] {
+        let (scratch, dictation) =
+            stand_in::setup(name, settings, stand_in::no_worker(stand_in::no_fetch()));
+        let phone = Phone::serve(&scratch.0, dictation);
+        let own = phone.own();
+        for (target, body) in [
+            ("/api/transcribe", spoken(800)),
+            ("/api/transcribe/preload", "{}".to_string()),
+        ] {
+            if (target, code) == ("/api/transcribe/preload", "decode_failed") {
+                // A preload starts the load and answers at once.
+                continue;
+            }
+            let (status, answer) = phone.post(target, &own, &body);
+            assert_eq!(
+                (status, &answer["code"]),
+                (502, &json!(code)),
+                "{name} {target}"
+            );
+            assert!(answer["error"].is_string(), "{name} {target}: {answer}");
+        }
+        assert!(!phone.voice().busy());
+    }
+}
+
+/// Audio the model heard no words in is answered as before (200, its
+/// empty text and times) with the code `no_speech`.
+#[cfg(unix)]
+#[test]
+fn audio_with_no_words_is_answered_no_speech() {
+    let (scratch, dictation, _signals, _spawned) =
+        stand_in::staged("web-nospeech", json!({}), &[("EMPTY_ON", "1-1")], |_| {});
+    let phone = Phone::serve(&scratch.0, dictation);
+    let own = phone.own();
+    assert_eq!(
+        phone.post("/api/transcribe", &own, &spoken(800)),
+        (
+            200,
+            json!({"text": "", "ms": 1, "audioMs": 50, "code": "no_speech"})
+        )
+    );
+    // Words come back without a code.
+    assert_eq!(
+        phone.post("/api/transcribe", &own, &spoken(800)),
+        heard(800)
+    );
+}
+
+/// `GET /api/transcribe/status` reads the voice contract's status from the
+/// host's dictation, behind Phone access's gates for a read: the prefix,
+/// the owner, a GET only.
+#[test]
+fn the_voice_status_reads_as_the_contract_and_only_through_phone_access() {
+    let (scratch, dictation) = stand_in::setup(
+        "web-status",
+        json!({}),
+        stand_in::no_worker(stand_in::no_fetch()),
+    );
+    let phone = Phone::serve(&scratch.0, dictation.clone());
+    let ready = json!({"installed": true, "installing": false, "download": null, "error": null});
+    assert_eq!(phone.get("/api/transcribe/status", ""), (200, ready));
+    dictation.change(&json!({"model": null})).unwrap();
+    assert_eq!(
+        phone.get("/api/transcribe/status", ""),
+        (
+            200,
+            json!({"installed": false, "installing": false, "download": null, "error": null})
+        )
+    );
+    // Someone who isn't this machine's owner in Tailscale.
+    let intruder = "Tailscale-User-Login: intruder@example.com\r\n";
+    assert_eq!(phone.get("/api/transcribe/status", intruder).0, 403);
+    // Not under the prefix.
+    let elsewhere = phone
+        .request("GET", "/api/transcribe/status", "", "")
+        .replacen(&format!("/{}", phone.prefix), "", 1);
+    assert_eq!(read(&phone.raw(&elsewhere)).0, 404);
+    // Only a GET.
+    assert_eq!(
+        phone.post("/api/transcribe/status", &phone.own(), "{}").0,
+        405
+    );
 }

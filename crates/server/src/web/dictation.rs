@@ -6,7 +6,19 @@
 //!   phone starts recording); `{ok:true}` at once.
 //! - `POST /api/transcribe` `{audio, language?}`: `audio` is 16 kHz mono
 //!   PCM16 little-endian in base64, at most five minutes; `language` a code
-//!   such as `es` (else the setting's). Answered `{text, ms, audioMs}`.
+//!   such as `es` (else the setting's). Answered `{text, ms, audioMs}`, with
+//!   `code: "no_speech"` when it held no words.
+//! - `GET /api/transcribe/status`: the voice contract's status,
+//!   `{installed, installing, download: {done_bytes, total_bytes}|null,
+//!   error}` ([`voice_status`]); recording and transcribing are the phone's.
+//!
+//! A refusal of either POST is `{error, code}`: its reason as before, and
+//! the voice contract's closed code ([`VoiceCode`]): `invalid_request` for
+//! a body or audio that isn't what the route takes, `voice_unavailable`
+//! while it can't be taken now (another phone's dictation, busy, stopping,
+//! its turn too late, an engine that isn't there), `not_installed` without
+//! a model chosen and downloaded, else `decode_failed`. The gates every
+//! request of Phone access goes through first answer as they do for any.
 //!
 //! Its limits: a body up to [`LIMIT`] (five minutes of audio as base64),
 //! refused by its `Content-Length` before any of it is read (one larger
@@ -28,11 +40,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use pi_rpc::remote::dictation::{DictationRequest, MAX_AUDIO_BASE64};
+use pi_rpc::remote::dictation::{
+    DictationRequest, MAX_AUDIO_BASE64, VoiceCode, unready, voice_status,
+};
 use serde_json::{Value, json};
 
 use super::{Answer, Request, body};
 use crate::dictation::supervisor::{self, Dictation};
+
+/// A refusal of the phone's dictation: its status, its reason, and the
+/// voice contract's code for it.
+type Refusal = (u16, String, VoiceCode);
+
+/// What a dictation request comes to: its JSON, or its refusal.
+type Coded = Result<Value, Refusal>;
 
 /// The longest transcription body: five minutes of audio as base64, and
 /// room for the rest of its object.
@@ -106,33 +127,50 @@ impl Voice {
         self.busy.load(Ordering::SeqCst)
     }
 
-    /// `POST /api/transcribe/preload`.
-    pub(super) fn preload(&self, request: &Request) -> Answer {
-        body(request)?;
-        self.dictation.preload().map_err(refused)?;
-        Ok(json!({"ok": true}))
+    /// `GET /api/transcribe/status`.
+    pub(super) fn status(&self) -> Answer {
+        Ok(voice_status(&self.dictation.status()))
+    }
+
+    /// `POST /api/transcribe/preload`, answered on `stream`.
+    pub(super) fn preload(&self, request: &Request, stream: &mut TcpStream) {
+        let answer = body(request)
+            .map_err(invalid)
+            .and_then(|_| self.dictation.preload().map_err(|why| self.refused(why)))
+            .map(|()| json!({"ok": true}));
+        let _ = write(stream, answer);
     }
 
     /// `POST /api/transcribe`, from the phone on `stream`: answered on it.
     pub(super) fn transcribe(&self, request: &mut Request, stream: &mut TcpStream) {
         let (answer, watch) = self.transcription(request, stream);
-        let _ = super::write_answer(stream, answer);
+        let _ = write(stream, answer);
         // Its connection ends now, and the watcher's copy of it goes.
         drop(watch);
     }
 
+    /// Dictation's refusal `why`, with the code for how it stands now.
+    fn refused(&self, why: String) -> Refusal {
+        let standing = match why.as_str() {
+            supervisor::BUSY | supervisor::STOPPING | supervisor::LATE => None,
+            _ => unready(&self.dictation.status()),
+        };
+        refused(why, standing)
+    }
+
     /// What a transcription comes to, with its watcher while there is one.
     /// The phone's turn is free again before it is answered.
-    fn transcription(&self, request: &mut Request, stream: &TcpStream) -> (Answer, Option<Watch>) {
+    fn transcription(&self, request: &mut Request, stream: &TcpStream) -> (Coded, Option<Watch>) {
         let Some(turn) = Turn::take(&self.busy) else {
-            return (Err((503, UNDER_WAY.to_string())), None);
+            let why = UNDER_WAY.to_string();
+            return (Err((503, why, VoiceCode::VoiceUnavailable)), None);
         };
         let message = body(request);
         // Its body, as large as the audio, is let go once parsed.
         request.body = Vec::new();
         let (pcm, language) = match message.and_then(parse) {
             Ok(parsed) => parsed,
-            Err(why) => return (Err(why), None),
+            Err(why) => return (Err(invalid(why)), None),
         };
         let times = self.times();
         let watch = Watch::start(stream, &self.dictation, turn.release(), times.watch);
@@ -145,11 +183,36 @@ impl Voice {
         );
         drop((pcm, turn));
         let answer = match ran {
-            Ok(text) => Ok(json!({"text": text.text, "ms": text.ms, "audioMs": text.audio_ms})),
-            Err(why) => Err(refused(why)),
+            Ok(text) => {
+                let mut answer =
+                    json!({"text": text.text, "ms": text.ms, "audioMs": text.audio_ms});
+                if text.text.trim().is_empty() {
+                    answer["code"] = json!(VoiceCode::NoSpeech.as_str());
+                }
+                Ok(answer)
+            }
+            Err(why) => Err(self.refused(why)),
         };
         (answer, watch)
     }
+}
+
+/// Write `answer` on `stream`: its JSON, or `{error, code}` with its
+/// status.
+fn write(stream: &mut TcpStream, answer: Coded) -> std::io::Result<()> {
+    match answer {
+        Ok(body) => super::reply(stream, 200, &body),
+        Err((status, why, code)) => super::reply(
+            stream,
+            status,
+            &json!({"error": why, "code": code.as_str()}),
+        ),
+    }
+}
+
+/// A body or audio the route doesn't take.
+fn invalid((status, why): (u16, String)) -> Refusal {
+    (status, why, VoiceCode::InvalidRequest)
 }
 
 /// What the relay's `transcribe` checks, checked the same way: its audio by
@@ -164,16 +227,18 @@ fn parse(mut message: Value) -> Result<(Vec<f32>, Option<String>), (u16, String)
     }
 }
 
-/// The status of dictation's refusal `why`: try again later when it is
-/// busy or stopping, or (504) when it waited too long for its turn; else
-/// the engine (a process of its own) didn't do it.
-fn refused(why: String) -> (u16, String) {
-    let status = match why.as_str() {
-        supervisor::BUSY | supervisor::STOPPING => 503,
-        supervisor::LATE => 504,
-        _ => 502,
+/// The status and code of dictation's refusal `why`: try again later when
+/// it is busy or stopping, or (504) when it waited too long for its turn,
+/// voice unavailable either way; else the engine (a process of its own)
+/// didn't do it, for the reason dictation as it stands can't transcribe
+/// (`unready`: no model, no engine) or else a failed decode.
+fn refused(why: String, unready: Option<VoiceCode>) -> Refusal {
+    let (status, code) = match why.as_str() {
+        supervisor::BUSY | supervisor::STOPPING => (503, VoiceCode::VoiceUnavailable),
+        supervisor::LATE => (504, VoiceCode::VoiceUnavailable),
+        _ => (502, unready.unwrap_or(VoiceCode::DecodeFailed)),
     };
-    (status, why)
+    (status, why, code)
 }
 
 /// The phone's one transcription, held until dropped or released by its

@@ -9937,9 +9937,10 @@ fn phone_private_bot_create_is_owner_only_and_forwards_to_the_relay() {
 }
 
 /// The phone's dictation goes to this machine's own: with no model chosen
-/// it says so (502, the engine didn't run), for a preload and for exactly
-/// five minutes of audio, which passes the size limit; a sample more is
-/// refused by its length.
+/// its status says it isn't installed, and a preload and exactly five
+/// minutes of audio (which passes the size limit) are refused with the
+/// voice contract's `not_installed` (502, the engine didn't run); a sample
+/// more is refused by its length (`invalid_request`).
 #[test]
 fn phone_dictation_reaches_this_machines_dictation() {
     use pi_rpc::remote::dictation::encode_pcm16;
@@ -9957,7 +9958,14 @@ fn phone_dictation_reaches_this_machines_dictation() {
     let web = web_of(&client);
     assert_eq!(web.error, None);
     let phone = (port, web.prefix.as_str());
-    let none = json!({"error": "choose a dictation model first"});
+    assert_eq!(
+        http(phone, "GET", "/api/transcribe/status", None, None),
+        (
+            200,
+            json!({"installed": false, "installing": false, "download": null, "error": null})
+        )
+    );
+    let none = json!({"error": "choose a dictation model first", "code": "not_installed"});
     assert_eq!(
         http(
             phone,
@@ -9978,7 +9986,10 @@ fn phone_dictation_reaches_this_machines_dictation() {
         http(phone, "POST", "/api/transcribe", None, Some(&more)),
         (
             400,
-            json!({"error": "audio must be at most 5 minutes (4800000 samples at 16 kHz)"})
+            json!({
+                "error": "audio must be at most 5 minutes (4800000 samples at 16 kHz)",
+                "code": "invalid_request",
+            })
         )
     );
 }

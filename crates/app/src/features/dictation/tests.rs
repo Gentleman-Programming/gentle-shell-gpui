@@ -1064,3 +1064,15 @@ fn an_empty_test_transcription_stays_on_the_test_s_row(cx: &mut TestAppContext) 
     );
     assert_eq!(shown(view, cx), None);
 }
+
+/// The codes this machine's server answers the phone with are the voice
+/// contract's, as the composer reads them: none outside its closed set.
+#[test]
+fn the_phones_dictation_codes_are_the_voice_contracts() {
+    use gentle_core::voice::VoiceError;
+    use pi_rpc::remote::dictation::VoiceCode;
+    for code in VoiceCode::ALL {
+        let error = VoiceError::parse(code.as_str());
+        assert_eq!(error.map(VoiceError::as_str), Some(code.as_str()));
+    }
+}

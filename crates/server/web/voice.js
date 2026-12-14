@@ -112,17 +112,48 @@ export function insertAt(value, start, end, text) {
   return { value: before + lead + words + trail + after, caret: before.length + lead.length + words.length };
 }
 
-// What a take that came to nothing says.
-export const NOTHING_RECORDED = 'Nothing was recorded. Check that the microphone isn’t muted, then try again.';
-export const NOTHING_RECOGNIZED = 'Nothing was recognized. Check that the microphone isn’t muted, then try again.';
+// -- What to tell the person. A problem is `''` (none), `{key, vars}` (a
+// text of the phone's catalog, `phone.ui.<key>`, chosen by the voice
+// contract's code or by what the microphone said) or `{text}` (a refusal
+// with no code, in the host's or the browser's words).
+
+// The voice contract's codes the host's dictation answers with (the
+// desktop's voice speaks the same); any other is no code.
+export const CODES = ['invalid_request', 'voice_unavailable', 'not_installed', 'no_speech', 'decode_failed'];
+
+// The problem a code says.
+export function said(code, vars) {
+  return vars ? { key: `voice_${code}`, vars } : { key: `voice_${code}` };
+}
+
+// The problem a failed request says: by its code, else in its own words.
+export function problemOf(error) {
+  if (CODES.includes(error?.code)) return said(error.code);
+  return { text: error?.message || String(error) };
+}
+
+// Why the host's dictation (its `api/transcribe/status`, the voice
+// contract's `{installed, installing, download, error}`) can't take a
+// take now: no engine there, its model downloading (how far), or none;
+// null when it can, or when how it stands isn't known.
+export function readiness(status) {
+  if (!status || status.installed) return null;
+  if (status.error === 'voice_unavailable') return said('voice_unavailable');
+  if (status.installing) {
+    const { done_bytes: done = 0, total_bytes: total = 0 } = status.download || {};
+    return { key: 'voice_installing', vars: { percent: total > 0 ? Math.floor((done * 100) / total) : 0 } };
+  }
+  return said('not_installed');
+}
 
 // -- The take flow: what dictation in the composer does, as pure steps the
 // page drives. A flow is `{take, takes, problem}`: `take` is null (no take)
-// or `{n, phase, audio}`, `phase` one of
+// or `{n, phase, audio}`, `phase` the voice contract's
 //   'starting'      the microphone is being opened,
 //   'recording'     it listens,
 //   'transcribing'  the take is being encoded or the host transcribes it,
-//   'held'          a transient failure kept its encoded `audio` for Retry;
+//   'idle'          nothing goes on: a transient failure kept its encoded
+//                   `audio` for Retry;
 // `takes` counts the takes started, and `problem` is what to tell the
 // person. Each step answers `[flow, effects]`: what the page does next, in
 // order, each `{do}` one of
@@ -142,15 +173,20 @@ export function takeFlow() {
   return { take: null, takes: 0, problem: '' };
 }
 
+// The flow's phase: its take's, or 'idle' without one.
+export function phaseOf(flow) {
+  return flow.take?.phase ?? 'idle';
+}
+
 const is = (flow, n, ...phases) => flow.take?.n === n && phases.includes(flow.take.phase);
 const ended = (flow, problem = '') => ({ ...flow, take: null, problem });
 
 // The mic: a new take when none listens or transcribes (one held for Retry
 // is dropped); stop when one listens; else nothing.
 export function micPressed(flow) {
-  const phase = flow.take?.phase;
+  const phase = phaseOf(flow);
   if (phase === 'recording') return stopTake(flow, flow.take.n);
-  if (phase && phase !== 'held') return [flow, []];
+  if (phase !== 'idle') return [flow, []];
   const n = flow.takes + 1;
   return [
     { take: { n, phase: 'starting', audio: null }, takes: n, problem: '' },
@@ -162,6 +198,12 @@ export function micPressed(flow) {
 export function captured(flow, n) {
   if (!is(flow, n, 'starting')) return [flow, [{ do: 'discard' }]];
   return [{ ...flow, take: { ...flow.take, phase: 'recording' } }, [{ do: 'listen' }]];
+}
+
+// The host's dictation can't take a take now (`problem`, from
+// [`readiness`]): nothing starts, and a take held for Retry goes.
+export function notReady(flow, problem) {
+  return phaseOf(flow) === 'idle' ? [ended(flow, problem), []] : [flow, []];
 }
 
 // Take `n`'s microphone couldn't open: `problem` says why.
@@ -178,15 +220,16 @@ export function stopTake(flow, n) {
 // Take `n` encoded as `audio` (base64; empty when nothing was heard).
 export function encoded(flow, n, audio) {
   if (!is(flow, n, 'transcribing')) return [flow, []];
-  if (!audio) return [ended(flow, NOTHING_RECORDED), []];
+  if (!audio) return [ended(flow, said('no_speech')), []];
   return [{ ...flow, take: { ...flow.take, audio } }, [{ do: 'transcribe', audio }]];
 }
 
-// The host's `text` for take `n`: into the draft; none heard says so.
+// The host's `text` for take `n`: into the draft; none heard (its code
+// `no_speech`, or blank text) says so.
 export function transcribed(flow, n, text) {
   if (!is(flow, n, 'transcribing')) return [flow, []];
   const words = String(text || '').trim();
-  if (!words) return [ended(flow, NOTHING_RECOGNIZED), []];
+  if (!words) return [ended(flow, said('no_speech')), []];
   return [ended(flow), [{ do: 'insert', text: words }]];
 }
 
@@ -199,18 +242,19 @@ export function passing(error) {
   return error?.status === 503 || error?.status === 504 || Boolean(error?.network);
 }
 
-// Take `n`'s transcription failed with `error`: held for Retry when that
-// may pass, else ended; its message is the problem either way.
+// Take `n`'s transcription failed with `error`: held for Retry (idle, its
+// audio kept) when that may pass, else ended; its code, or its message
+// without one, is the problem either way.
 export function failed(flow, n, error) {
   if (!is(flow, n, 'transcribing')) return [flow, []];
-  const problem = error?.message || String(error);
+  const problem = problemOf(error);
   if (!passing(error) || !flow.take.audio) return [ended(flow, problem), []];
-  return [{ ...flow, take: { ...flow.take, phase: 'held' }, problem }, []];
+  return [{ ...flow, take: { ...flow.take, phase: 'idle' }, problem }, []];
 }
 
 // Send a held take's audio again.
 export function retryTake(flow) {
-  if (flow.take?.phase !== 'held') return [flow, []];
+  if (flow.take?.phase !== 'idle') return [flow, []];
   const take = { ...flow.take, phase: 'transcribing' };
   return [{ ...flow, take, problem: '' }, [{ do: 'transcribe', audio: take.audio }]];
 }
@@ -221,7 +265,7 @@ export function retryTake(flow) {
 // tries the host again anyway.
 export function preloadFailed(flow, n, error) {
   if (typeof error?.status !== 'number' || !is(flow, n, 'starting', 'recording')) return [flow, []];
-  return [ended(flow, error.message), [{ do: 'release' }]];
+  return [ended(flow, problemOf(error)), [{ do: 'release' }]];
 }
 
 // Cancel, or leaving the conversation: whatever the take does stops, and
@@ -234,7 +278,7 @@ export function cancelTake(flow) {
 // Whether the draft may be sent: never while a take listens or transcribes
 // (its text joins the draft first); a take held for Retry doesn't wait.
 export function maySend(flow) {
-  return !flow.take || flow.take.phase === 'held';
+  return phaseOf(flow) === 'idle';
 }
 
 // Whether this page may ask for the microphone: browsers offer it only to a
@@ -243,22 +287,23 @@ export function canRecord(nav = globalThis.navigator, secure = globalThis.isSecu
   return Boolean(secure && nav?.mediaDevices?.getUserMedia);
 }
 
-// What to tell the person when the microphone can't be used: `error` is
-// what asking for it threw (none when the page may not ask).
+// What to tell the person when the microphone can't be used (the voice
+// contract's `capture_failed`, by its kind): `error` is what asking for it
+// threw (none when the page may not ask).
 export function micProblem(error, secure = globalThis.isSecureContext) {
-  if (!secure) return 'The microphone needs a secure page. Open the host at its https:// address (its .ts.net name), then try again.';
+  if (!secure) return { key: 'voice_mic_secure' };
   switch (error?.name) {
     case 'NotAllowedError':
     case 'SecurityError':
-      return 'Microphone access is blocked. Allow it for this site in the browser’s settings, then try again.';
+      return { key: 'voice_mic_blocked' };
     case 'NotFoundError':
     case 'OverconstrainedError':
-      return 'No microphone was found.';
+      return { key: 'voice_mic_missing' };
     case 'NotReadableError':
     case 'AbortError':
-      return 'The microphone couldn’t start. Another app may be using it.';
+      return { key: 'voice_mic_busy' };
     default:
-      return error ? `Couldn’t use the microphone: ${error.message || error.name}` : 'This browser can’t record from the microphone.';
+      return error ? { key: 'voice_mic_failed', vars: { reason: error.message || error.name } } : { key: 'voice_mic_unsupported' };
   }
 }
 
