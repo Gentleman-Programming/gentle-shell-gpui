@@ -101,6 +101,14 @@ impl SessionView {
         let stopping_word = language::text(cx, "session.activity.stopping");
         let waiting_for = language::text(cx, "session.activity.waiting.prefix");
         let working = language::text(cx, "session.activity.working");
+        // A session its server put to sleep says so while it is idle, and
+        // that it is waking while its agent starts again (`sleep.rs`): quiet,
+        // never an error or a warning.
+        let asleep = self
+            .sleep()
+            .label_key()
+            .map(|key| language::text(cx, key))
+            .filter(|_| !busy);
 
         let left = h_flex()
             .flex_1()
@@ -168,6 +176,22 @@ impl SessionView {
                             .child(tool),
                     )
                 })
+            })
+            .when_some(asleep, |this, line| {
+                this.child(
+                    h_flex()
+                        .min_w_0()
+                        .gap_1()
+                        .text_color(ui::muted())
+                        .child(Icon::new(IconName::Moon).xsmall().text_color(ui::faint()))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .child(line),
+                        ),
+                )
             });
 
         let width = self.pane_width.get();
@@ -281,6 +305,28 @@ impl SessionView {
                     format!("{} {unit}", self.activity.queued),
                     ui::warning(),
                 ))
+                .when(busy && !stopping, |this| {
+                    this.child(
+                        ActionButton::new("send-queued-now")
+                            .debug_selector(|| "send-queued-now".into())
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(IconName::ArrowUp))
+                            .when(!collapse, |button| {
+                                button.label(language::text(cx, "session.activity.send_now"))
+                            })
+                            .tooltip(language::text(cx, "session.activity.send_now_hint"))
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                if view.activity.queued > 0
+                                    && view.busy()
+                                    && view.turn_since() == since
+                                    && view.live.stopping != since
+                                {
+                                    view.stop_and_send_queued(cx);
+                                }
+                            })),
+                    )
+                })
             })
             // Tern-style: jobs and widgets live in chips here instead of a
             // side panel. The task list floats at the top of the
