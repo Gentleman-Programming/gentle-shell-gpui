@@ -670,14 +670,15 @@ impl ReviewView {
             },
         )
         .replace("{n}", &waiting.to_string());
-        let why = blocker.map(|key| language::text(cx, key));
-        let tooltip = why
-            .clone()
+        // The reason a send is off is said once, in the trigger's tooltip.
+        let tooltip = blocker
+            .map(|key| language::text(cx, key))
             .unwrap_or_else(|| language::text(cx, "review_notes.send.tooltip"));
         let mut button = ActionButton::new("review-notes-send")
             .ghost()
             .xsmall()
             .icon(Icon::new(IconName::MessageSquare))
+            .dropdown_caret(true)
             .tooltip(if wide {
                 tooltip
             } else {
@@ -699,10 +700,6 @@ impl ReviewView {
             div()
                 .flex_none()
                 .child(button.dropdown_menu(move |menu, _, _| {
-                    let mut menu = menu;
-                    if let Some(why) = &why {
-                        menu = menu.item(PopupMenuItem::label(why.clone())).separator();
-                    }
                     let (send, insert, copy) = (view.clone(), view.clone(), view.clone());
                     menu.item(PopupMenuItem::new(texts.0.clone()).disabled(off).on_click(
                         move |_, _, cx| {
@@ -1496,6 +1493,27 @@ Those go now; the rest (1) stay as drafts."
         assert_eq!(statuses(&rig, cx), [Status::Resolved]);
         cx.run_until_parked();
         assert!(!shown(cx, &also));
+        clean(rig);
+    }
+
+    /// S6: the trigger reads "N notes · Send to agent ▾": even with the label
+    /// folded away (narrow window) the button keeps its chevron, so it is
+    /// wider than the square icon-only button it was.
+    #[gpui::test]
+    fn notes_trigger_carries_the_dropdown_chevron(cx: &mut TestAppContext) {
+        let (rig, cx) = send_rig(cx, "chevron");
+        cx.simulate_resize(gpui_kit::size(gpui_kit::px(500.), gpui_kit::px(600.)));
+        note(&rig, cx, "one");
+        rig.view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        let b = cx.debug_bounds("review-notes-send").expect("trigger drawn");
+        assert!(
+            b.size.width > b.size.height,
+            "icon + chevron, not a square icon: {:?}",
+            b.size
+        );
+        assert!(cx.debug_bounds("review-close").is_some());
+        assert!(cx.debug_bounds("review-maximize").is_some());
         clean(rig);
     }
 
