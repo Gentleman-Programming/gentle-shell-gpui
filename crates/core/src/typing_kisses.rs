@@ -82,19 +82,45 @@ fn is_ignorable_leading(c: char) -> bool {
     c.is_whitespace() || c.is_control() || c == '\u{200D}' || is_variation_selector(c)
 }
 
+/// Whether `c` is a supported visible emoji or decorative symbol base
+/// (covers emoji blocks including alphabetic emoji bases such as `ℹ️`, `Ⓜ️`,
+/// `🅰️`, `🅱️`, plus visible shapes like `★`, `✦`, `✿`; rejects invisible
+/// formatting characters such as U+200B and plain letters/digits).
+fn is_emoji_or_symbol_base(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x00A9
+            | 0x00AE
+            | 0x2122
+            | 0x2139
+            | 0x2194..=0x21AA
+            | 0x2300..=0x23FF
+            | 0x24C2
+            | 0x25A0..=0x27BF
+            | 0x2934..=0x2935
+            | 0x2B00..=0x2BFF
+            | 0x3030
+            | 0x303D
+            | 0x3297
+            | 0x3299
+            | 0x1F000..=0x1FAFF
+    )
+}
+
 /// Whether the extracted cluster is a valid emoji or decorative symbol
-/// (rejects plain words, letters, digits, and ASCII punctuation while allowing
-/// emoji sequences, keycaps like `1️⃣`, and calmer Unicode shapes like `★`).
+/// (rejects plain words, letters, digits, invisible formatting characters,
+/// and ASCII punctuation while allowing emoji sequences, keycaps like `1️⃣`,
+/// and calmer Unicode shapes like `★`).
 fn is_allowed_particle_cluster(first: char, cluster: &str) -> bool {
     if cluster.contains('\u{20E3}') {
         return matches!(first, '0'..='9' | '#' | '*');
     }
-    !first.is_ascii() && !first.is_alphanumeric()
+    is_emoji_or_symbol_base(first)
 }
 
 /// Normalize a user-provided particle glyph to its first single emoji or
-/// decorative symbol cluster. Whitespace, control characters, and plain
-/// alphanumeric/ASCII text are rejected (`None`).
+/// decorative symbol cluster. Whitespace, control/invisible characters, and
+/// plain alphanumeric/ASCII text are rejected (`None`).
 pub fn normalize_glyph(raw: &str) -> Option<String> {
     let mut chars = raw.chars().peekable();
     let first = loop {
@@ -123,12 +149,10 @@ pub fn normalize_glyph(raw: &str) -> Option<String> {
             let mut lookahead = chars.clone();
             lookahead.next(); // skip ZWJ
             if let Some(joined) = lookahead.next()
-                && !joined.is_whitespace()
-                && !joined.is_control()
-                && joined != '\u{200D}'
+                && is_emoji_or_symbol_base(joined)
             {
                 out.push(chars.next().unwrap()); // ZWJ
-                out.push(chars.next().unwrap()); // joined base char
+                out.push(chars.next().unwrap()); // joined emoji base char
             } else {
                 break;
             }
@@ -164,9 +188,18 @@ mod tests {
         assert_eq!(normalize_glyph("lion"), None);
         assert_eq!(normalize_glyph("123"), None);
         assert_eq!(normalize_glyph("!"), None);
+        assert_eq!(normalize_glyph("\u{200B}"), None);
         assert_eq!(normalize_glyph("★"), Some("★".to_string()));
         assert_eq!(normalize_glyph("✦"), Some("✦".to_string()));
         assert_eq!(normalize_glyph("1️⃣"), Some("1️⃣".to_string()));
+        assert_eq!(normalize_glyph("ℹ️"), Some("ℹ️".to_string()));
+        assert_eq!(normalize_glyph("Ⓜ️"), Some("Ⓜ️".to_string()));
+        assert_eq!(normalize_glyph("🅰️"), Some("🅰️".to_string()));
+        assert_eq!(normalize_glyph("🅱️"), Some("🅱️".to_string()));
+        assert_eq!(
+            normalize_glyph("🦁\u{200D}A\u{200D}B"),
+            Some("🦁".to_string())
+        );
     }
 
     #[test]

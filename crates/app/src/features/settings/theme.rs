@@ -692,9 +692,37 @@ impl SettingsView {
                                         .bg(ui::well())
                                         .border_1()
                                         .border_color(ui::border())
+                                        .on_key_down(cx.listener(
+                                            |this, event: &KeyDownEvent, window, cx| {
+                                                if event.keystroke.modifiers.modified() {
+                                                    return;
+                                                }
+                                                let forward = match event.keystroke.key.as_str() {
+                                                    "right" | "down" => true,
+                                                    "left" | "up" => false,
+                                                    _ => return,
+                                                };
+                                                let handles = &this.typing_kisses.choice_handles;
+                                                let Some(at) = handles
+                                                    .iter()
+                                                    .position(|h| h.is_focused(window))
+                                                else {
+                                                    return;
+                                                };
+                                                let next = gentle_core::list_nav::cycle(
+                                                    at,
+                                                    handles.len(),
+                                                    forward,
+                                                );
+                                                handles[next].focus(window, cx);
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            },
+                                        ))
                                         .child(
                                             div()
                                                 .id("typing-kisses-default")
+                                                .track_focus(&self.typing_kisses.choice_handles[0])
                                                 .h(rems(28. / 16.))
                                                 .px_2p5()
                                                 .flex()
@@ -720,13 +748,29 @@ impl SettingsView {
                                                 })
                                                 .cursor_pointer()
                                                 .hover(|d| d.bg(ui::surface_hover()))
+                                                .focus_visible(|s| s.border_color(ui::petal()))
                                                 .child(language::text(
                                                     cx,
                                                     "settings.appearance.theme.typing_kisses_default",
                                                 ))
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.select_kiss_preset(None, window, cx);
-                                                })),
+                                                }))
+                                                .on_key_down(cx.listener(
+                                                    |this, event: &KeyDownEvent, window, cx| {
+                                                        if !event.keystroke.modifiers.modified()
+                                                            && matches!(
+                                                                event.keystroke.key.as_str(),
+                                                                "enter" | "space"
+                                                            )
+                                                        {
+                                                            this.select_kiss_preset(
+                                                                None, window, cx,
+                                                            );
+                                                            cx.stop_propagation();
+                                                        }
+                                                    },
+                                                )),
                                         )
                                         .child(
                                             div()
@@ -741,6 +785,10 @@ impl SettingsView {
                                                     active_glyph.as_deref() == Some(*preset);
                                                 div()
                                                     .id(("typing-kisses-preset", index))
+                                                    .track_focus(
+                                                        &self.typing_kisses.choice_handles
+                                                            [index + 1],
+                                                    )
                                                     .size(rems(28. / 16.))
                                                     .flex()
                                                     .items_center()
@@ -760,6 +808,7 @@ impl SettingsView {
                                                     .text_sm()
                                                     .cursor_pointer()
                                                     .hover(|d| d.bg(ui::surface_hover()))
+                                                    .focus_visible(|s| s.border_color(ui::petal()))
                                                     .child(*preset)
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
@@ -768,6 +817,26 @@ impl SettingsView {
                                                                 window,
                                                                 cx,
                                                             );
+                                                        },
+                                                    ))
+                                                    .on_key_down(cx.listener(
+                                                        move |this,
+                                                              event: &KeyDownEvent,
+                                                              window,
+                                                              cx| {
+                                                            if !event.keystroke.modifiers.modified()
+                                                                && matches!(
+                                                                    event.keystroke.key.as_str(),
+                                                                    "enter" | "space"
+                                                                )
+                                                            {
+                                                                this.select_kiss_preset(
+                                                                    Some(preset),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                                cx.stop_propagation();
+                                                            }
                                                         },
                                                     ))
                                             },
@@ -790,6 +859,7 @@ impl SettingsView {
                         .child(
                             div()
                                 .id("typing-kisses-preview")
+                                .track_focus(&self.typing_kisses.preview_handle)
                                 .relative()
                                 .w(rems(104. / 16.))
                                 .h(rems(52. / 16.))
@@ -803,11 +873,20 @@ impl SettingsView {
                                     d.border_color(ui::accent().opacity(0.6))
                                         .bg(ui::surface_hover())
                                 })
+                                .focus_visible(|s| s.border_color(ui::petal()))
                                 .tooltip(move |window, cx| {
                                     ui::tooltip(preview_tooltip.clone()).build(window, cx)
                                 })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.trigger_kiss_preview(cx);
+                                }))
+                                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                    if !event.keystroke.modifiers.modified()
+                                        && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                                    {
+                                        this.trigger_kiss_preview(cx);
+                                        cx.stop_propagation();
+                                    }
                                 }))
                                 .child(
                                     div()
@@ -1670,6 +1749,9 @@ fn background_slider(
 /// Typing kisses' custom emoji field and one-shot preview burst.
 pub(super) struct TypingKissesControls {
     custom: Entity<InputState>,
+    /// Focus handles for `[Default, preset_0, ..., preset_n]`.
+    choice_handles: Vec<FocusHandle>,
+    preview_handle: FocusHandle,
     /// Staggered particles for the one-shot preview burst: `(launch_time, seed)`.
     burst: Vec<(Instant, usize)>,
     next_seed: usize,
@@ -1733,8 +1815,14 @@ impl TypingKissesControls {
                 }
             },
         );
+        let choice_handles = (0..=typing_kisses::PRESET_GLYPHS.len())
+            .map(|_| cx.focus_handle().tab_stop(true))
+            .collect();
+        let preview_handle = cx.focus_handle().tab_stop(true);
         Self {
             custom,
+            choice_handles,
+            preview_handle,
             burst: Vec::new(),
             next_seed: 0,
             syncing: false,
