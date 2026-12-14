@@ -3947,6 +3947,8 @@ Binary files a/logo.png and b/logo.png differ
             untracked.iter().any(|exec| exec["argv"]
                 == serde_json::json!([
                     "git",
+                    "-c",
+                    "core.fsmonitor=false",
                     "diff",
                     "--no-index",
                     "--no-color",
