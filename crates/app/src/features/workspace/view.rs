@@ -43,11 +43,10 @@ impl Workspace {
             TabState::Unbuilt(_) => tab
                 .state
                 .saved_focused()
-                .and_then(|pane| Some((pane.served.as_deref()?, &pane.cwd)))
-                .is_some_and(|(id, cwd)| {
-                    // This machine's server, or the WSL distro's whose share holds it.
-                    let backend = crate::features::backend::for_tab(cwd);
-                    let machine = crate::features::session::served_on(&backend);
+                .and_then(|pane| Some((pane.served.as_deref()?, pane)))
+                .is_some_and(|(id, pane)| {
+                    // The server it was saved on: this machine's or a WSL distro's.
+                    let machine = super::panes::saved_owner(pane);
                     crate::features::remote::asleep(&machine, id, cx)
                 }),
         }
@@ -1591,6 +1590,7 @@ exec /bin/cat >/dev/null
                             session: None,
                             title: None,
                             served: None,
+                            machine: None,
                         }),
                         pinned: false,
                         focused: 0,

@@ -231,6 +231,17 @@ pub fn distros_in_use(saved: &Backend, roots: &[&str]) -> Vec<String> {
     distros
 }
 
+/// `path` with a WSL distro's share spelled as [`Backend::host_path`]
+/// spells it (`\\wsl.localhost\<distro>\…`), whichever alias or verbatim
+/// form it came in (`\\wsl$\…`, `\\?\UNC\wsl$\…`); any other path as
+/// it is.
+pub(crate) fn canonical_share(path: &str) -> String {
+    match wsl_share(path) {
+        Some((distro, rest)) => format!(r"\\wsl.localhost\{distro}\{rest}"),
+        None => path.to_string(),
+    }
+}
+
 /// `(distro, rest)` of `\\wsl.localhost\<distro>\<rest>` or
 /// `\\wsl$\<distro>\<rest>`, either slash, also in the verbatim form
 /// Windows canonicalizes it to (`\\?\UNC\wsl.localhost\…`).

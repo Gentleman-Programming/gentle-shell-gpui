@@ -301,6 +301,10 @@ impl Workspace {
                 .session
                 .as_ref()
                 .and_then(|session| session.read(cx).served().map(str::to_string)),
+            machine: pane.session.as_ref().and_then(|session| {
+                let session = session.read(cx);
+                session.served().map(|_| session.served_machine())
+            }),
         })
     }
 
@@ -444,6 +448,7 @@ mod tests {
             session: None,
             title: None,
             served: None,
+            machine: None,
         }
     }
 
@@ -463,6 +468,23 @@ mod tests {
                 focused: 1,
             }),
         }
+    }
+
+    /// A served pane's machine is saved and read back; a record saved
+    /// before panes had one reads with none (its folder's backend tells).
+    #[test]
+    fn a_served_pane_s_machine_is_saved_and_older_records_have_none() {
+        let saved = SavedPane {
+            served: Some("s1".into()),
+            machine: Some("wsl://Ubuntu".into()),
+            ..pane(PaneKind::Agent, "/home/shop")
+        };
+        let json = serde_json::to_string(&saved).unwrap();
+        assert_eq!(serde_json::from_str::<SavedPane>(&json).unwrap(), saved);
+        let older = r#"{"kind":"agent","cwd":"/home/shop","served":"s1"}"#;
+        let older = serde_json::from_str::<SavedPane>(older).unwrap();
+        assert_eq!(older.machine, None);
+        assert_eq!(older.served.as_deref(), Some("s1"));
     }
 
     /// A tab never shown is written back as restored, even though no live

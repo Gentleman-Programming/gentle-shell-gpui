@@ -391,9 +391,10 @@ impl Workspace {
             .filter_map(|tab| tab.state.unbuilt())
             .flat_map(|saved| saved.layout.leaves())
             .filter_map(|pane| {
-                let backend = crate::features::backend::for_tab(&pane.cwd);
-                let machine = crate::features::session::served_on(&backend);
-                Some((machine, pane.served.clone()?))
+                Some((
+                    super::super::panes::saved_owner(&pane),
+                    pane.served.clone()?,
+                ))
             });
         built.chain(unbuilt).collect()
     }
@@ -2840,6 +2841,7 @@ mod tests {
                     session: None,
                     title: Some(served.into()),
                     served: Some(served.into()),
+                    machine: None,
                 }),
                 pinned: false,
                 focused: 0,
@@ -3523,6 +3525,7 @@ mod tests {
                     session: None,
                     title: Some("held".into()),
                     served: Some("held".into()),
+                    machine: None,
                 }),
                 pinned: false,
                 focused: 0,
@@ -3754,6 +3757,39 @@ mod tests {
         });
     }
 
+    /// A tab not built yet keeps the machine its session was saved on, a
+    /// WSL distro's, though its folder alone would say this machine: the
+    /// session lists as that tab only, and asleep there marks it asleep.
+    #[gpui_kit::test]
+    fn an_unbuilt_tab_s_session_belongs_to_the_machine_it_was_saved_on(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-wsl-owner-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let folder = std::path::Path::new("/home/ana/api");
+        let mut tab = served_tab(1, "kept", folder);
+        if let TabState::Unbuilt(saved) = &mut tab.state
+            && let PaneTree::Leaf(pane) = &mut saved.layout
+        {
+            pane.machine = Some("wsl://Ubuntu".into());
+        }
+        let sessions = vec![SessionInfo {
+            hibernated: true,
+            ..listed("kept", folder)
+        }];
+        let (workspace, mut cx, _) = wsl_sessions(cx, &scratch, vec![tab], sessions);
+        workspace.update(&mut cx, |ws, cx| {
+            let detached: Vec<_> = ws
+                .detached_sessions(cx)
+                .into_iter()
+                .map(|d| d.at.session)
+                .collect();
+            assert!(detached.is_empty(), "{detached:?}");
+            assert!(ws.tab_asleep(&ws.spaces[0].tabs[0], cx));
+        });
+    }
+
     /// With a workspace in a WSL distro's share, the app connects that
     /// distro's server, so its sessions list without a tab started there.
     #[gpui_kit::test]
@@ -3776,6 +3812,33 @@ mod tests {
                 .any(|machine| machine.saved.fingerprint == "wsl://Debian")
         });
         assert!(listed, "the distro's server is followed");
+    }
+
+    /// Launched on a new folder in a WSL distro's share, with this computer
+    /// as the saved backend, the app connects that distro's server too.
+    #[gpui_kit::test]
+    fn a_launch_folder_in_a_wsl_share_connects_its_distro_s_server(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-wsl-launch-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let home = Space::new("home".into(), std::env::temp_dir());
+        let (workspace, mut cx) = drawn_workspace(cx, home, 1280., 1.);
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        cx.update(|_, cx| remote::load(Some(store), Some(dir), false, cx));
+        let folder = std::path::PathBuf::from(r"\\wsl.localhost\Ubuntu\home\ana\shop");
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.show_launch(Some(folder), None, window, cx))
+        });
+        let listed = cx.update(|_, cx| {
+            remote::get(cx)
+                .unwrap()
+                .machines()
+                .iter()
+                .any(|machine| machine.saved.fingerprint == "wsl://Ubuntu")
+        });
+        assert!(listed, "the launch folder's distro's server is followed");
     }
 
     /// A diff of another machine's repository (a remote tab's change or
@@ -4431,6 +4494,7 @@ mod tests {
                     session: None,
                     title: Some("here".into()),
                     served: None,
+                    machine: None,
                 }),
                 pinned: false,
                 focused: 0,
@@ -4827,6 +4891,7 @@ mod tests {
                     session: None,
                     title: Some("here".into()),
                     served: None,
+                    machine: None,
                 }),
                 pinned: false,
                 focused: 0,
@@ -4935,6 +5000,7 @@ mod tests {
                 session: None,
                 title: Some("here".into()),
                 served: None,
+                machine: None,
             })
         };
         let mut space = Space::new("app".into(), root.clone());
@@ -5239,6 +5305,7 @@ mod tests {
                     session: None,
                     title: Some("here".into()),
                     served: None,
+                    machine: None,
                 }),
                 pinned: false,
                 focused: 0,

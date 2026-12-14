@@ -168,6 +168,11 @@ pub fn place_sessions(
     roots: &[&str],
     ignore_case: bool,
 ) -> Vec<Placement> {
+    // A distro's share under either alias (`\\wsl$`, `\\wsl.localhost`).
+    let roots: Vec<String> = roots
+        .iter()
+        .map(|root| crate::backend::canonical_share(root))
+        .collect();
     sessions
         .iter()
         .map(|(id, cwd)| {
@@ -177,10 +182,11 @@ pub fn place_sessions(
             let Some(cwd) = cwd else {
                 return Placement::Elsewhere;
             };
+            let cwd = crate::backend::canonical_share(cwd);
             roots
                 .iter()
                 .enumerate()
-                .filter(|(_, root)| crate::paths::within(cwd, root, ignore_case))
+                .filter(|(_, root)| crate::paths::within(&cwd, root, ignore_case))
                 // The deepest; the first of equal ones.
                 .rev()
                 .max_by_key(|(_, root)| crate::paths::normalize(root).len())
@@ -820,6 +826,60 @@ mod tests {
             [
                 Placement::Workspace(0),
                 Placement::Workspace(1),
+                Placement::Elsewhere
+            ]
+        );
+    }
+
+    /// A workspace saved under the `\\wsl$` alias of a distro's share holds
+    /// that distro's sessions as `\\wsl.localhost` does (also verbatim),
+    /// whole names only and in that distro only.
+    #[test]
+    fn a_wsl_distro_s_session_lists_under_a_workspace_saved_as_wsl_dollar() {
+        let wsl = Machine::in_wsl("Ubuntu");
+        let roots = [
+            r"\\wsl$\Ubuntu\home\ana\api",
+            r"\\?\UNC\wsl$\Ubuntu\srv\web",
+            r"\\wsl$\Debian\home\ana\tools",
+        ];
+        let folders = [
+            host_folder(&wsl, "/home/ana/api/src"),
+            host_folder(&wsl, "/srv/web"),
+            host_folder(&wsl, "/home/ana/api-b"),
+            host_folder(&wsl, "/home/ana/tools"),
+        ];
+        let sessions: Vec<(&str, Option<&str>)> =
+            folders.iter().map(|f| ("s", Some(f.as_str()))).collect();
+        assert_eq!(
+            place_sessions(&sessions, &[], &roots, true),
+            [
+                Placement::Workspace(0),
+                Placement::Workspace(1),
+                Placement::Elsewhere,
+                Placement::Elsewhere
+            ]
+        );
+    }
+
+    /// Other roots hold sessions as before: a share that isn't WSL's and a
+    /// drive, whole names only.
+    #[test]
+    fn sessions_list_under_other_shares_and_drives_as_before() {
+        let roots = [r"\\server\share\code", r"C:\Work"];
+        let sessions = [
+            ("a", Some(r"\\server\share\code\app")),
+            ("b", Some(r"\\?\UNC\server\share\code")),
+            ("c", Some(r"C:\Work\site")),
+            ("d", Some(r"C:\Workshop")),
+            ("e", Some(r"\\server\share\codes")),
+        ];
+        assert_eq!(
+            place_sessions(&sessions, &[], &roots, true),
+            [
+                Placement::Workspace(0),
+                Placement::Workspace(0),
+                Placement::Workspace(1),
+                Placement::Elsewhere,
                 Placement::Elsewhere
             ]
         );
