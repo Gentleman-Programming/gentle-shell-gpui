@@ -19,6 +19,9 @@ pub mod cli;
 /// command runs under by walking up from it.
 pub use native::parent;
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const FOCUS_FAILED: &str = "couldn't bring the launched app to the front; no input was sent. Retry only when its window is in front";
+
 /// The `screen` tool every agent loads (`gentle-screen.ts`), written into
 /// the app's extensions folder with this executable's path in it.
 pub fn install_extension() -> Option<std::path::PathBuf> {
