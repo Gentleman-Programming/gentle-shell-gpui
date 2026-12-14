@@ -372,6 +372,17 @@ impl ReviewView {
         .join(" · ")
     }
 
+    /// The rail's title: `Notes · N`, N being every note (the total the status
+    /// line summarizes), while the list below shows the review-level and
+    /// outdated ones.
+    fn rail_title(&self, cx: &App) -> String {
+        let n = self
+            .notes
+            .as_ref()
+            .map_or(0, |notes| notes.read(cx).notes().len());
+        format!("{} · {n}", language::text(cx, "review_notes.rail.title"))
+    }
+
     fn resolve_rail_note(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Some(notes) = &self.notes {
             notes.update(cx, |notes, cx| notes.resolve(id, cx));
@@ -572,6 +583,7 @@ impl ReviewView {
             .collect::<Vec<_>>();
         let editor = self.rail_editor.as_ref().map(|e| e.editor.clone());
         let counts = self.rail_counts(cx);
+        let title = self.rail_title(cx);
         let problem = notes
             .read(cx)
             .save_error()
@@ -603,11 +615,7 @@ impl ReviewView {
                                 .text_size(rems(12. / 16.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(ui::muted())
-                                .child(format!(
-                                    "{} · {}",
-                                    language::text(cx, "review_notes.rail.title"),
-                                    saved.len()
-                                )),
+                                .child(title),
                         )
                         .child(
                             ActionButton::new("review-note-add")
@@ -1446,6 +1454,51 @@ Those go now; the rest (1) stay as drafts."
             rig.view.read_with(cx, |v, cx| v.rail_counts(cx)),
             "Drafts 1 · Sent 1 · Resolved 1"
         );
+        clean(rig);
+    }
+
+    /// The rail's title counts every note the status line summarizes, not
+    /// only the review-level ones.
+    #[gpui::test]
+    fn the_rail_title_counts_all_notes_like_the_status_line(cx: &mut TestAppContext) {
+        use gentle_core::review_notes::{LineRange, Side};
+        let (rig, cx) = send_rig(cx, "rail-title");
+        let file_note = |cx: &mut gpui_kit::VisualTestContext, text: &str| {
+            rig.model.update(cx, |m, cx| {
+                m.add(
+                    super::NewNote {
+                        path: Some("a.rs".into()),
+                        side: Side::Modified,
+                        lines: Some(LineRange { start: 1, end: 1 }),
+                        kind: "Problem".into(),
+                        text: text.into(),
+                        source: Some("x\ny\n".into()),
+                    },
+                    cx,
+                )
+            })
+        };
+        let title = |rig: &Rig, cx: &mut gpui_kit::VisualTestContext| {
+            rig.view.read_with(cx, |v, cx| v.rail_title(cx))
+        };
+        assert_eq!(title(&rig, cx), "Notes · 0");
+        let a = file_note(cx, "a");
+        file_note(cx, "b");
+        assert_eq!(title(&rig, cx), "Notes · 2");
+        assert_eq!(
+            rig.view.read_with(cx, |v, cx| v.rail_counts(cx)),
+            "Drafts 2"
+        );
+        // Mixed statuses: the title equals the sum of the counts shown.
+        let r = note(&rig, cx, "review");
+        rig.model
+            .update(cx, |m, cx| m.mark_sent(std::slice::from_ref(&a), 1, cx));
+        rig.model.update(cx, |m, cx| m.resolve(&r, cx));
+        assert_eq!(
+            rig.view.read_with(cx, |v, cx| v.rail_counts(cx)),
+            "Drafts 1 · Sent 1 · Resolved 1"
+        );
+        assert_eq!(title(&rig, cx), "Notes · 3");
         clean(rig);
     }
 
