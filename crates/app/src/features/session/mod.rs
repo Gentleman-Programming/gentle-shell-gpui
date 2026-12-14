@@ -35,11 +35,13 @@ impl Global for InertTestBackend {}
 
 mod reads;
 mod rpc;
+mod sleep;
 mod state;
 mod submit;
 pub mod thinking_view;
 pub mod todo_style;
 mod view;
+mod voice;
 pub use view::todo_styles::{TodoBrief, tab_ring};
 #[cfg(test)]
 mod view_tests;
@@ -51,7 +53,7 @@ pub(crate) use state::desktop::reads::{
     ReadFailure, ReadOutcome, ReadRequest, ReadSupport, ReadTicket,
 };
 
-actions!(session, [Abort, Stop, ToggleAgents]);
+actions!(session, [Abort, Stop, ToggleAgents, ToggleVoice]);
 
 pub const CONTEXT: &str = "GentleSession";
 
@@ -101,6 +103,8 @@ pub enum SessionEvent {
     /// The session's Engram status was clicked: the Memory screen on the
     /// project and memory it names.
     OpenMemory(gentle_core::engram::MemoryTarget),
+    /// Configuration on Where agents run (a WSL distro's Engram port).
+    OpenRunsOn,
     /// The thinking level was set (and the backend took it): the window
     /// plays that level's surge.
     Effort(String),
@@ -198,11 +202,23 @@ pub struct SessionView {
     /// This conversation is on screen with nothing over the window (the
     /// workspace says so): its web views may show.
     web_shown: bool,
+    /// The backend's events repaint at most ~30 times a second.
+    stream_pace: crate::shared::ui::StreamPace,
     /// Another machine's session this tab follows instead of a backend of
     /// its own: conversation-only, never saved.
     remote: Option<crate::features::remote::SessionRef>,
     /// The connection to that machine was lost and the tab waits for it.
     reconnecting: bool,
+    /// Its server last listed the session asleep: no agent of its own runs,
+    /// and a message of this tab would start one (`sleep.rs`).
+    asleep: bool,
+    /// The wake attempt shown as "Waking…" while waiting for an answer.
+    waking: Option<u64>,
+    /// Latest wake attempt, even after its indicator clears.
+    wake_attempt: u64,
+    /// The tab asked this show to wake it: showing it again asks anew, and no
+    /// frame of the same show asks twice.
+    wake_asked: bool,
     /// The session of this machine's server the tab's agent runs in, once
     /// it does: a restart starts it again there, under the same id.
     served: Option<String>,
@@ -222,6 +238,17 @@ pub struct SessionView {
     composer: Entity<TextareaState>,
     /// The composer has the keyboard: its border takes the accent.
     composer_focused: bool,
+    /// The draft region voice owns while recording: the live partial text,
+    /// replaced by each event, committed or removed when recording ends.
+    /// `None` when voice owns nothing — including after a user edit inside
+    /// the region detaches it, leaving their text as-is.
+    voice_provisional: Option<voice::Provisional>,
+    /// A send while recording cut the transcription: its final text is
+    /// committed over the provisional region and auto-submitted once.
+    voice_send_pending: bool,
+    /// Voice is writing the composer right now: its own Change events must
+    /// not detach the provisional region.
+    voice_writing: bool,
     /// When the composer last took the keyboard: its pulse plays for
     /// `PULSE` from then (see `composer_shell`), a frame at a time.
     composer_pulse: Option<std::time::Instant>,
@@ -417,6 +444,7 @@ impl SessionView {
                     InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
                     InputEvent::Change => {
                         this.sync_tokens(window, cx);
+                        this.voice_provisional_check(cx);
                         this.blow_kiss(cx);
                         cx.notify();
                     }
@@ -465,7 +493,9 @@ impl SessionView {
             }),
             // Ctrl+C must beat Copy (Ctrl+C off macOS) unless text is
             // selected, and every other key drops its pending first press
-            // (and a pending first Esc).
+            // (and a pending first Esc). The composer's editing chords
+            // (Ctrl+U, Ctrl+K, Ctrl+C) beat them all: what is typed is
+            // cleared before the interrupt takes the press.
             // The model picker's, the `@` file menu's and the `/` menu's
             // ↑/↓/Enter must beat the focused search field and composer (and
             // the `@` menu's arrows beat ↑/↓ prompt history).
@@ -473,7 +503,8 @@ impl SessionView {
                 let consumed = weak
                     .update(cx, |this, cx| {
                         this.escape_key(&event.keystroke, cx);
-                        this.interrupt_key(&event.keystroke, window, cx)
+                        this.composer_edit_key(&event.keystroke, window, cx)
+                            || this.interrupt_key(&event.keystroke, window, cx)
                             || this.history_picker_key(&event.keystroke, window, cx)
                             || this.model_picker_key(&event.keystroke, window, cx)
                             || this.path_menu_key(&event.keystroke, window, cx)
@@ -530,8 +561,13 @@ impl SessionView {
             canvas: None,
             runs_on: None,
             web_shown: false,
+            stream_pace: Default::default(),
             remote: None,
             reconnecting: false,
+            asleep: false,
+            waking: None,
+            wake_attempt: 0,
+            wake_asked: false,
             served: None,
             attach_served: false,
             keep_running: false,
@@ -539,6 +575,9 @@ impl SessionView {
             remote_shown: None,
             composer,
             composer_focused: false,
+            voice_provisional: None,
+            voice_send_pending: false,
+            voice_writing: false,
             composer_pulse: None,
             kisses: Vec::new(),
             kisses_blown: 0,
@@ -906,6 +945,36 @@ impl SessionView {
         self.composer.clone()
     }
 
+    /// Where the keyboard goes when this session's pane is focused: a
+    /// waiting dialog's field, the session itself for a select or a confirm
+    /// (whose keys it reads), else the composer. Focusing it leaves what
+    /// was typed in the dialog's field as it is.
+    pub fn keyboard_target(&self, cx: &App) -> FocusHandle {
+        match self.extension.dialogs.front().map(|d| &d.method) {
+            Some(UiMethod::Input { .. } | UiMethod::Editor { .. }) => {
+                self.dialog_input.read(cx).focus_handle(cx)
+            }
+            Some(_) => self.focus_handle.clone(),
+            None => self.composer.read(cx).focus_handle(cx),
+        }
+    }
+
+    /// Receive `request` as if the backend had sent it.
+    #[cfg(test)]
+    pub(crate) fn receive_ui(
+        &mut self,
+        request: pi_rpc::UiRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.handle_batch(vec![pi_rpc::Incoming::Ui(request)], window, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dialog_text(&self, cx: &App) -> String {
+        self.dialog_input.read(cx).value().to_string()
+    }
+
     /// Show an informational line in the conversation.
     pub fn note(&mut self, text: String, cx: &mut Context<Self>) {
         self.transcript.notice(NoticeLevel::Info, text);
@@ -1000,6 +1069,12 @@ impl SessionView {
     /// tell a notice from an earlier one in the same pane.
     pub fn conversation(&self) -> u64 {
         self.conversation
+    }
+
+    /// The agent is at work here (a turn or a `!command`): the theme's
+    /// scene holds still meanwhile.
+    pub fn scene_working(&self) -> bool {
+        self.stoppable()
     }
 
     /// What the theme's scene reads of this conversation (`g.app`).
@@ -1210,6 +1285,9 @@ impl SessionView {
             true
         } else if !self.extension.dialogs.is_empty() {
             self.answer_dialog(UiAnswer::Cancelled, window, cx);
+            true
+        } else if self.voice_escape(cx) {
+            // A live recording closes before Esc would stop a turn.
             true
         } else if !self.slash_menu_open(cx) && self.genui.collapse_on_escape(window, cx) {
             // The `/` menu, open over an expanded surface, closes first.
