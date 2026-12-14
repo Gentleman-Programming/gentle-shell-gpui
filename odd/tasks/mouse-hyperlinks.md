@@ -1,0 +1,86 @@
+# Mouse pass-through and file hyperlinks in the terminal pane
+
+The terminal pane (`crates/app/src/features/terminal/`, engine `rio-vt` 0.5.32) must send
+standard mouse events to the program it runs, and must turn every file path it renders
+into a link that opens that file.
+
+## Specs
+
+- **S1** Mouse events reach the program. While the program has mouse reporting on
+  (`Mode::MOUSE_MODE`), a press, a drag and a release of the left, right and middle
+  buttons are written to the PTY encoded by the active mode: SGR (`SGR_MOUSE`,
+  `\x1b[<b;c;rM` / `m`), UTF-8 (`UTF8_MOUSE`), else normal X10 (`\x1b[M` with the
+  32 offset). `MOUSE_MOTION` and `MOUSE_DRAG` decide whether a move with no button or
+  with a button held is reported. Modifier bits follow the SGR/normal convention
+  (Shift 4, Alt/Option 8, Ctrl 16). Columns and rows are 1-based screen positions.
+- **S2** "gentle shell tui needs standards the mouse events. scrolling, when clicking over
+  a card is like pressiong ctrl-o, etc": the wheel is forwarded for every mouse-report
+  mode, not only with SGR (`\x1b[<64;…` / `\x1b[<65;…`, or the normal encoding), and a
+  click on a card is delivered to the TUI, which decides what it means.
+- **S3** Selection and reporting coexist. While mouse reporting is on, a press with Shift
+  held keeps the local text selection and sends nothing; a press without Shift goes to the
+  program and starts no selection. With no mouse reporting, selection works as today.
+- **S4** On the alternate screen with no mouse reporting, the wheel sends arrow keys
+  whether or not the program set `?1007h` (`ALTERNATE_SCROLL`), honoring `APP_CURSOR`.
+  With mouse reporting, S2 wins.
+- **S5** "hyperlink for every file in rio terminal to open correctley each file … when
+  showing in command shell or when showing in a tui like gentle shell tui", "including
+  path as rendered": every existing file or folder path in the visible rows, taken as
+  rendered (across the soft wrap of a line too), becomes a link. A candidate is cut from
+  the line's text (separators: whitespace and the punctuation around it: quotes,
+  brackets, braces, parentheses, commas, `·`, `|`, `>`, trailing `:`, `.`, `;`), then
+  classified by `gentle_core::markdown::paths::resolve` with the pane's `shell_cwd()`
+  and the home folder; a candidate that does not exist on disk is not a link.
+- **S6** Opening a link: a press and release on the same link without dragging opens it.
+  "for html file open system browser. for the rest open gentle shell editor or viewer":
+  a file named `*.html` / `*.htm` opens in the system browser (`cx.open_url` with its
+  `file://` URL, or the system-open path the session answers use); any other file opens
+  in the app's own editor/viewer at its line (`path:42`, `path:42:7`), the way
+  `session/view/paths.rs` `open_path` does (`SessionEvent::OpenFile`); a folder is
+  revealed in the file manager (`cx.reveal_path`). While the program has mouse
+  reporting on the click goes to the program (S1). A drag over a link still selects
+  text.
+- **S7** Links are visible: a link is underlined, and under the pointer it uses the
+  accent color. No new user-facing strings (no tooltip, no context menu, no locale keys).
+- **S8** No behavior the request did not name changes: keys, paste, images, the pasted
+  path hover card, the interrupt close hint and remote terminals behave as before.
+  Hyperlink detection is local terminals only (remote terminals keep today's behavior).
+
+## Tasks
+
+- **T1** (S1–S4) Mouse reports: `crates/app/src/features/terminal/mouse.rs` (new, the
+  encoding) and `mod.rs` handlers; view-level tests asserting the bytes reaching the
+  PTY per mode and button, the Shift rule and the alternate-screen arrows. Route:
+  `gentle-ai-worker`. Commit: `feat(terminal): report mouse clicks, drags and wheel to the program`.
+- **T2** (S5–S7) File links: `crates/app/src/features/terminal/links.rs` (new, candidate
+  cutting and lookup), `card.rs`/frame painting, `mod.rs` click handling, a public seam
+  to the session's `open_path` logic; tests in the terminal feature (cutting, wrap,
+  non-existent paths, open routing). Route: `gentle-ai-worker`, after T1 is committed
+  (both touch `mod.rs`). Commit: `feat(terminal): link every file path the pane shows and open it on click`.
+- **T3** (S8) `cargo fmt`, `cargo clippy --workspace --all-targets --locked -- -D warnings`,
+  `cargo test`, run from the repo root as `AGENTS.md` documents. Route: inline.
+
+## Log
+
+- **L1** "investigate how to create a hyperlink for every file in rio terminal to open correctley each file"
+- **L2** "when showing in command shell or when showing in a tui like gentle shell tui"
+- **L3** "also mouse is not working in rio-vt, like scrolling and clicking"
+- **L4** "gentle shell tui needs standards the mouse events. scrolling, when clicking over a card is like pressiong ctrl-o, etc"
+- **L5** Approval of the mouse plan, verbatim: "create branch feat/mouse-hyperlinks and continue with mouse support and hyperlinlks for files including path as rendered". Branch created.
+- **L6** Assumptions recorded (no answer asked): plain click, no modifier, opens a link
+  (S6); link opens in the app viewer; remote terminals out of scope (S8).
+- **L7** Investigation evidence: clicks never reach the PTY (only `mod.rs` wheel branch
+  with SGR); rio-vt and teletypewriter ship no mouse report builder; the app reads
+  `Crosswords::mode()`; `card.rs` `path_spans` builds logical lines with their cells.
+- **L9** T1 (S1–S4) implemented, uncommitted: `terminal/mouse.rs` encodes SGR > UTF-8 > normal
+  (no release under X10); `mod.rs` wires left/middle/right press, drag, motion and release,
+  wheel in every mouse mode, arrows on the alternate screen without `?1007h`; a Shift press
+  never reports and its release follows only a reported press (`reported_button`). 9 pane
+  tests + 5 unit tests green.
+- **L10** Parent: added the per-cell drag dedupe (`reported_move`), test
+  `a_drag_is_reported_once_per_cell` RED then GREEN; `cargo test -p gentle-shell-gpui terminal::`
+  144 passed, 1 failed: the pre-existing `paste::tests::a_control_character_in_a_posix_pasted_path_is_ansi_c_quoted`,
+  which fails on the uncommitted `crates/core/src/paths.rs` change already in the tree (U+0085
+  now `\u0085`), outside this feature.
+- **L8** "for html file open system browser. for the rest open gentle shell editor or viewer"
+  (rewrites S6; T2 not yet started, nothing reopened).
