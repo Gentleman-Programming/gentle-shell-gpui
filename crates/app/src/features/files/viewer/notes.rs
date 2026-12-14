@@ -417,6 +417,7 @@ mod tests {
     use super::{FileView, ReviewNotes};
     use crate::features::git;
     use crate::features::review::{notes_store, set_kinds};
+    use crate::shared::note_editor::NoteEditor;
 
     struct Rig {
         root: PathBuf,
@@ -532,6 +533,45 @@ mod tests {
             (l.annotations.len(), l.markers.len(), l.decorations.len())
         });
         assert_eq!(shown, (1, 1, 1), "the note's box, dot and background show");
+        let _ = std::fs::remove_dir_all(&rig.root);
+        let _ = std::fs::remove_dir_all(&rig.data);
+    }
+
+    fn draft_editor(rig: &Rig, cx: &VisualTestContext) -> Entity<NoteEditor> {
+        rig.view.read_with(cx, |v, _| {
+            v.notes
+                .as_ref()
+                .unwrap()
+                .draft
+                .as_ref()
+                .unwrap()
+                .editor
+                .clone()
+        })
+    }
+
+    #[gpui::test]
+    fn typing_right_after_opening_lands_in_the_input_and_tab_cycles_the_kind(
+        cx: &mut TestAppContext,
+    ) {
+        let Some((rig, cx)) = rig(cx, "notes-keys") else {
+            return;
+        };
+        cx.update(|_, cx| {
+            crate::app::bind_keys_from(Default::default(), cx);
+        });
+        rig.view.update(cx, |v, cx| v.set_annotate(true, cx));
+        let r = range(&rig, cx, DiffSide::Modified, 2, 2);
+        cx.update(|window, cx| {
+            rig.view.update(cx, |v, cx| v.start_note(&r, window, cx));
+        });
+        cx.run_until_parked();
+        let editor = draft_editor(&rig, cx);
+        cx.simulate_keystrokes("a b tab");
+        assert_eq!(editor.read_with(cx, |e, cx| e.text(cx)), "ab", "no click");
+        assert_eq!(editor.read_with(cx, |e, _| e.kind().to_string()), "Nit");
+        cx.simulate_keystrokes("shift-tab");
+        assert_eq!(editor.read_with(cx, |e, _| e.kind().to_string()), "Problem");
         let _ = std::fs::remove_dir_all(&rig.root);
         let _ = std::fs::remove_dir_all(&rig.data);
     }
