@@ -453,7 +453,7 @@ fn serve(cx: &mut TestAppContext) -> impl Fn() -> Value + use<> {
 /// A composer's taker whose text goes nowhere.
 #[cfg(unix)]
 fn composer() -> super::Taker {
-    super::Taker::Composer(Box::new(|_, _| {}))
+    super::Taker::Composer(std::rc::Rc::new(|_, _| {}))
 }
 
 /// Stop the take that records, and let what it sends go.
@@ -474,7 +474,121 @@ fn a_view(cx: &mut TestAppContext) -> gpui_kit::EntityId {
 fn inbox() -> (super::Deliver, std::rc::Rc<std::cell::RefCell<Vec<String>>>) {
     let got = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let into = got.clone();
-    (Box::new(move |text, _| into.borrow_mut().push(text)), got)
+    (
+        std::rc::Rc::new(move |told, _| {
+            if let super::ComposerTake::Text(text) = told {
+                into.borrow_mut().push(text);
+            }
+        }),
+        got,
+    )
+}
+
+/// Everything a composer's take tells its owner, in order.
+#[cfg(unix)]
+fn told() -> (
+    super::Deliver,
+    std::rc::Rc<std::cell::RefCell<Vec<super::ComposerTake>>>,
+) {
+    let got = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let into = got.clone();
+    (
+        std::rc::Rc::new(move |told, _| into.borrow_mut().push(told)),
+        got,
+    )
+}
+
+/// T3: a composer's take tells its owner (the voice toggle's GPU engine)
+/// when its audio leaves, its text, and why it ended without one (the
+/// server not there, a refusal, nothing heard or recognized), each after
+/// the update that moved it; the problem is still kept as before.
+#[cfg(unix)]
+#[gpui::test]
+fn a_composer_s_take_tells_its_owner_how_it_goes(cx: &mut TestAppContext) {
+    use super::{ComposerTake, TakeProblem};
+
+    cx.update(|cx| remote::load(None, None, false, cx));
+    let view = a_view(cx);
+    let (deliver, got) = told();
+    assert!(!start(
+        view,
+        super::Taker::Composer(deliver),
+        vec![0.2; 800],
+        cx
+    ));
+    cx.run_until_parked();
+    assert_eq!(*got.borrow(), [ComposerTake::Failed(TakeProblem::NotSent)]);
+
+    let next = serve(cx);
+    let (deliver, got) = told();
+    assert!(start(
+        view,
+        super::Taker::Composer(deliver),
+        vec![0.2; 800],
+        cx
+    ));
+    let _preload = next();
+    stop(cx);
+    let transcribe = next()["id"].clone();
+    assert!(hear(text_for(&transcribe, "hola"), cx));
+    cx.run_until_parked();
+    assert_eq!(
+        *got.borrow(),
+        [
+            ComposerTake::Transcribing,
+            ComposerTake::Text("hola".into())
+        ]
+    );
+
+    let (deliver, got) = told();
+    assert!(start(
+        view,
+        super::Taker::Composer(deliver),
+        vec![0.2; 800],
+        cx
+    ));
+    let preload = next()["id"].clone();
+    assert!(hear(refusal(&preload, "no model is chosen"), cx));
+    cx.run_until_parked();
+    assert_eq!(
+        *got.borrow(),
+        [ComposerTake::Failed(TakeProblem::Refused(
+            "no model is chosen".into()
+        ))]
+    );
+    assert_eq!(
+        problem(view, cx),
+        Some(TakeProblem::Refused("no model is chosen".into()))
+    );
+
+    let (deliver, got) = told();
+    assert!(start(view, super::Taker::Composer(deliver), Vec::new(), cx));
+    let _preload = next();
+    stop(cx);
+    assert_eq!(
+        *got.borrow(),
+        [ComposerTake::Failed(TakeProblem::NothingHeard)]
+    );
+
+    let (deliver, got) = told();
+    assert!(start(
+        view,
+        super::Taker::Composer(deliver),
+        vec![0.2; 800],
+        cx
+    ));
+    let _preload = next();
+    stop(cx);
+    let transcribe = next()["id"].clone();
+    assert!(hear(text_for(&transcribe, " "), cx));
+    cx.run_until_parked();
+    assert_eq!(
+        *got.borrow(),
+        [
+            ComposerTake::Transcribing,
+            ComposerTake::Failed(TakeProblem::NothingRecognized)
+        ]
+    );
 }
 
 #[cfg(unix)]

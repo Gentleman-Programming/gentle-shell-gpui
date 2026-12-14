@@ -1,19 +1,23 @@
 //! The composer's mic toggle and the install confirmation it opens on first
-//! use. Only on a Shell that offers the voice domain and whose first status
-//! arrived; older ones show nothing here. The states are the machine's:
-//! idle mic, recording stop, transcribing spinner, installing progress.
+//! use. On the Shell's engine only on a Shell that offers the voice domain
+//! and whose first status arrived; older ones show nothing here. On this
+//! machine's GPU engine always, and the card says no model is downloaded
+//! there and leads to Configuration › Dictation. The states are the
+//! machine's: idle mic, recording stop, transcribing spinner, installing
+//! progress.
 
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::features::session::{CONTEXT, SessionView, ToggleVoice};
 use crate::shared::button::ActionButton;
 use crate::shared::{language, ui};
-use gentle_core::voice::VoicePhase;
+use gentle_core::voice::{ComposerEngine, VoicePhase};
 
 /// The human's answer to the install confirmation: approve (`true`) or
 /// decline.
@@ -113,7 +117,9 @@ impl SessionView {
             return None;
         }
         let weak = cx.entity().downgrade();
+        let host = self.desktop.voice().engine() == ComposerEngine::HostGpu;
         Some(voice_confirm_card(
+            host,
             Rc::new(move |approved, _, cx| {
                 let _ = weak.update(cx, |this, cx| {
                     if approved {
@@ -129,8 +135,25 @@ impl SessionView {
 }
 
 /// The confirmation card: approving queues `voice_install`, declining sends
-/// nothing. The download's progress shows in the mic button afterwards.
-fn voice_confirm_card(on_answer: Answer, cx: &App) -> AnyElement {
+/// nothing. The download's progress shows in the mic button afterwards. On
+/// the GPU engine (`host`) it says this machine has no model and approving
+/// opens Configuration › Dictation instead.
+fn voice_confirm_card(host: bool, on_answer: Answer, cx: &App) -> AnyElement {
+    let (title, message, confirm, icon) = if host {
+        (
+            "session.voice.host_install_title",
+            "session.voice.host_install_message",
+            "session.voice.host_install_confirm",
+            IconName::Settings,
+        )
+    } else {
+        (
+            "session.voice.install_title",
+            "session.voice.install_message",
+            "session.voice.install_confirm",
+            IconName::Download,
+        )
+    };
     let approve = on_answer.clone();
     let decline = on_answer;
     let card = v_flex()
@@ -154,11 +177,7 @@ fn voice_confirm_card(on_answer: Answer, cx: &App) -> AnyElement {
                         .justify_center()
                         .rounded_lg()
                         .bg(ui::accent().opacity(0.12))
-                        .child(
-                            Icon::new(IconName::Download)
-                                .small()
-                                .text_color(ui::accent()),
-                        ),
+                        .child(Icon::new(icon).small().text_color(ui::accent())),
                 )
                 .child(
                     div()
@@ -167,7 +186,7 @@ fn voice_confirm_card(on_answer: Answer, cx: &App) -> AnyElement {
                         .text_size(rems(14. / 16.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(ui::fg())
-                        .child(language::text(cx, "session.voice.install_title")),
+                        .child(language::text(cx, title)),
                 ),
         )
         .child(
@@ -175,7 +194,10 @@ fn voice_confirm_card(on_answer: Answer, cx: &App) -> AnyElement {
                 .text_size(rems(13. / 16.))
                 .text_color(ui::muted())
                 .whitespace_normal()
-                .child(language::text(cx, "session.voice.install_message")),
+                .when(host, |message| {
+                    message.debug_selector(|| "voice-install-host".into())
+                })
+                .child(language::text(cx, message)),
         )
         .child(
             h_flex()
@@ -184,8 +206,12 @@ fn voice_confirm_card(on_answer: Answer, cx: &App) -> AnyElement {
                     ActionButton::new("voice-install-confirm")
                         .primary()
                         .small()
-                        .icon(Icon::new(IconName::Check))
-                        .label(language::text(cx, "session.voice.install_confirm"))
+                        .icon(Icon::new(if host {
+                            IconName::Settings
+                        } else {
+                            IconName::Check
+                        }))
+                        .label(language::text(cx, confirm))
                         .debug_selector(|| "voice-install-confirm".into())
                         .on_click(move |_, window, cx| approve(true, window, cx)),
                 )

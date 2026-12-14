@@ -466,6 +466,12 @@ impl SettingsView {
         self.navigate_to(SettingsPage::AgentsGentleAi, cx);
     }
 
+    /// The composer's GPU dictation has no model: Dictation's Models, where
+    /// this machine's models are downloaded.
+    pub(crate) fn show_dictation(&mut self, cx: &mut Context<Self>) {
+        self.navigate_to(SettingsPage::DictationModels, cx);
+    }
+
     /// `/gentle:music` when the player is not installed or usable.
     pub(crate) fn show_music(&mut self, cx: &mut Context<Self>) {
         self.navigate_to(SettingsPage::IntegrationsMusic, cx);

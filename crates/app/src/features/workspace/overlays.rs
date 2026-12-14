@@ -1183,6 +1183,14 @@ impl Workspace {
         }
     }
 
+    /// Configuration on Dictation's models.
+    pub(super) fn open_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings(window, cx);
+        if let Some((Overlay::Settings(view), _)) = &self.overlay {
+            view.update(cx, |view, cx| view.show_dictation(cx));
+        }
+    }
+
     /// Configuration on Remote access.
     pub(super) fn open_remote_access(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_settings(window, cx);

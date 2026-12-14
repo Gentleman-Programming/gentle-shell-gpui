@@ -416,7 +416,7 @@ impl SettingsPage {
                 "settings-nav-dictation-input",
                 "settings.nav.dictation.input",
                 "settings.nav.dictation.input.description",
-                "dictation input shortcut hotkey keys push-to-talk hold toggle microphone mic test record recording latency",
+                "dictation input composer engine gentle shell voice parakeet gpu transcribe.cpp shortcut hotkey keys push-to-talk hold toggle microphone mic test record recording latency",
             ),
             Self::DictationBubble => (
                 C::Dictation,

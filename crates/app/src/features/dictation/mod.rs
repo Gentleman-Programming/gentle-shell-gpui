@@ -19,8 +19,15 @@
 //! composer's draft, never sent on its own, or onto the Test's row. Each
 //! take has a number: its load is `mic:preload:<n>` and its transcription
 //! `mic:<n>`, so an answer for an earlier take never ends a later one.
+//!
+//! A composer's take is the voice toggle's GPU engine
+//! (`gentle_core::voice::ComposerEngine::HostGpu`): its owner is told when
+//! it starts transcribing, its text, and why it ended without one
+//! ([`ComposerTake`]), and feeds that to the same voice machine the Shell
+//! engine drives.
 
 use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gentle_core::dictation::{MicPress, Take, Takes, mic_press, to_pcm16};
@@ -36,6 +43,7 @@ use crate::shared::language;
 
 pub mod bubble;
 mod capture;
+pub mod engine;
 pub mod look;
 pub mod shortcut;
 #[cfg(test)]
@@ -62,17 +70,43 @@ const MIC_PRELOAD: &str = "mic:preload:";
 /// live, failed or reached the limit, and whether its clock moved on.
 const POLL: Duration = Duration::from_millis(50);
 
-/// Puts a take's text where its owner wants it (a composer's draft).
-pub type Deliver = Box<dyn FnOnce(String, &mut App)>;
+/// What a composer's take tells its owner, after the update that moved it
+/// (never while the take's state is borrowed).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ComposerTake {
+    /// It stopped (by hand or at the limit) and its audio is on its way.
+    Transcribing,
+    /// The server's text came.
+    Text(String),
+    /// It ended without text, and why.
+    Failed(TakeProblem),
+}
 
-/// Who started a take, and where its text goes: into a composer's draft
-/// (through its [`Deliver`]), or onto the Test's row.
+/// Tells a composer how its take goes (its voice machine).
+pub type Deliver = Rc<dyn Fn(ComposerTake, &mut App)>;
+
+/// Who started a take, and where its text goes: to a composer (through
+/// its [`Deliver`]), or onto the Test's row.
 pub enum Taker {
-    // Nothing in the app starts a composer's take while the voice toggle
-    // owns the composer's mic and keys; its tests still do.
-    #[cfg_attr(not(test), allow(dead_code))]
     Composer(Deliver),
     Test,
+}
+
+/// What a take owes its composer, told once the update is done.
+struct Told(Deliver, ComposerTake);
+
+impl Told {
+    fn send(self, cx: &mut App) {
+        let Told(deliver, outcome) = self;
+        cx.defer(move |cx| deliver(outcome, cx));
+    }
+}
+
+/// Tell `told` (when there is anything to tell).
+fn tell_owner(told: Option<Told>, cx: &mut App) {
+    if let Some(told) = told {
+        told.send(cx);
+    }
 }
 
 /// The view a take belongs to and where its text goes.
@@ -275,19 +309,26 @@ impl Dictation {
         self.tested.as_ref()
     }
 
-    /// The take ended without text: its owner shows why.
-    fn take_failed(&mut self, problem: TakeProblem) {
+    /// The take ended without text: its owner shows why, and a composer
+    /// is told (what is returned, to send once this update is done).
+    #[must_use]
+    fn take_failed(&mut self, problem: TakeProblem) -> Option<Told> {
         self.takes.cancel();
         self.recording = None;
-        if let Some(owner) = self.owner.take() {
-            self.take_problem.insert(owner.view, problem);
+        let owner = self.owner.take()?;
+        self.take_problem.insert(owner.view, problem.clone());
+        match owner.taker {
+            Taker::Composer(deliver) => Some(Told(deliver, ComposerTake::Failed(problem))),
+            Taker::Test => None,
         }
     }
 
     /// Take the server's refusal of the request whose action (its id after
     /// [`ID_PREFIX`]) is `action`: whatever that request was waited for
     /// ends. A download this page cancelled says so without showing it.
-    fn take_error(&mut self, action: &str, reason: &str) {
+    /// What a composer is owed, to send once this update is done.
+    #[must_use]
+    fn take_error(&mut self, action: &str, reason: &str) -> Option<Told> {
         if let Some(take) = action.strip_prefix(MIC) {
             // A take's: its own load (only while it records: once it is
             // transcribing, its transcription answers) or its transcription
@@ -297,20 +338,21 @@ impl Dictation {
                 None => take.parse().is_ok_and(|id| self.takes.heard(id)),
             };
             if ends {
-                self.take_failed(TakeProblem::Refused(reason.to_string()));
+                return self.take_failed(TakeProblem::Refused(reason.to_string()));
             }
-            return;
+            return None;
         }
         if action == "devices" {
             self.devices_asked = None;
         }
         if let Some(model) = action.strip_prefix(DOWNLOAD) {
             if self.cancelled.remove(model) {
-                return;
+                return None;
             }
             self.requested.remove(model);
         }
         self.problem = Some(Problem::Refused(reason.to_string()));
+        None
     }
 }
 
@@ -447,6 +489,9 @@ fn start_with(view: EntityId, taker: Taker, open: impl FnOnce() -> Mic, cx: &mut
     if !sent {
         dictation.takes.cancel();
         dictation.take_problem.insert(view, TakeProblem::NotSent);
+        if let Taker::Composer(deliver) = taker {
+            Told(deliver, ComposerTake::Failed(TakeProblem::NotSent)).send(cx);
+        }
         cx.refresh_windows();
         return false;
     }
@@ -496,7 +541,8 @@ fn poll(cx: &mut App) -> bool {
             MicError::Denied => TakeProblem::Denied,
             MicError::Failed(reason) => TakeProblem::MicFailed(reason),
         };
-        cx.global_mut::<Dictation>().take_failed(problem);
+        let told = cx.global_mut::<Dictation>().take_failed(problem);
+        tell_owner(told, cx);
         redraw(view, cx);
         return false;
     }
@@ -535,13 +581,22 @@ pub fn stop(cx: &mut App) {
     let view = dictation.owner.as_ref().map(|owner| owner.view);
     let samples = recording.mic.finish();
     if samples.is_empty() {
-        dictation.take_failed(TakeProblem::NothingHeard);
+        let told = dictation.take_failed(TakeProblem::NothingHeard);
+        tell_owner(told, cx);
         redraw(view, cx);
         return;
     }
     let Some(id) = dictation.takes.stop() else {
         return;
     };
+    let told = match &dictation.owner {
+        Some(Owner {
+            taker: Taker::Composer(deliver),
+            ..
+        }) => Some(Told(deliver.clone(), ComposerTake::Transcribing)),
+        _ => None,
+    };
+    tell_owner(told, cx);
     let encode = cx.background_executor().spawn(async move {
         stamp(
             wire::dictation_transcribe(None, &to_pcm16(&samples), None),
@@ -568,7 +623,8 @@ fn send_take(id: u64, message: &Value, cx: &mut App) {
     }
     let dictation = cx.global_mut::<Dictation>();
     let view = dictation.owner.as_ref().map(|owner| owner.view);
-    dictation.take_failed(TakeProblem::NotSent);
+    let told = dictation.take_failed(TakeProblem::NotSent);
+    tell_owner(told, cx);
     redraw(view, cx);
 }
 
@@ -663,14 +719,18 @@ fn take_text(text: DictationText, cx: &mut App) {
     let view = owner.view;
     match owner.taker {
         Taker::Test => dictation.tested = Some(text),
-        Taker::Composer(_) if text.text.trim().is_empty() => {
+        Taker::Composer(deliver) if text.text.trim().is_empty() => {
             dictation
                 .take_problem
                 .insert(view, TakeProblem::NothingRecognized);
+            Told(
+                deliver,
+                ComposerTake::Failed(TakeProblem::NothingRecognized),
+            )
+            .send(cx);
         }
         Taker::Composer(deliver) => {
-            let words = text.text;
-            cx.defer(move |cx| deliver(words, cx));
+            Told(deliver, ComposerTake::Text(text.text)).send(cx);
         }
     }
     cx.notify(view);
@@ -731,7 +791,8 @@ pub(crate) fn lost(cx: &mut App) {
     // recording goes on: stopping it says the server isn't there.
     if matches!(dictation.takes.now(), Take::Transcribing(_)) {
         let view = dictation.owner.as_ref().map(|owner| owner.view);
-        dictation.take_failed(TakeProblem::NotSent);
+        let told = dictation.take_failed(TakeProblem::NotSent);
+        tell_owner(told, cx);
         redraw(view, cx);
     }
 }
@@ -770,7 +831,8 @@ pub(crate) fn heard(message: &Value, cx: &mut App) -> bool {
                 return false;
             };
             let reason = message["message"].as_str().unwrap_or_default();
-            cx.default_global::<Dictation>().take_error(action, reason);
+            let told = cx.default_global::<Dictation>().take_error(action, reason);
+            tell_owner(told, cx);
         }
         _ => return false,
     }

@@ -463,8 +463,12 @@ impl SessionView {
     }
 
     /// Send what the voice slice owes once the channel is free: the user's
-    /// action first, then the status read the probe or a rollback owes.
+    /// action first, then the status read the probe or a rollback owes. On
+    /// the GPU engine the action runs this tab's own take instead.
     pub(super) fn sync_voice(&mut self, cx: &mut Context<Self>) {
+        if let Some(action) = self.desktop.voice_take_host() {
+            self.run_host_voice(action, cx);
+        }
         let applied = self.desktop.voice_pump();
         if !applied.sends.is_empty() || applied.report.is_some() {
             self.apply_voice(applied, cx);

@@ -10,14 +10,17 @@
 //! transcribes through the composer's own path and shows the text with how
 //! long it took (the recording bubble's look is `dictation_bubble.rs`'s). Everything else here is this machine's
 //! server's (`features::dictation`): the page shows what it last said and
-//! asks it to change, and every answer redraws it. Except the Shortcut,
-//! the composer's own keys (`dictation::shortcut`), and the bubble's look,
-//! which the app keeps in its `settings.json`.
+//! asks it to change, and every answer redraws it. Except the composer's
+//! engine (Gentle Shell's voice or this machine's GPU,
+//! `dictation::engine`), the Shortcut, the composer's own keys
+//! (`dictation::shortcut`), and the bubble's look, which the app keeps in
+//! its `settings.json`.
 
 use gentle_core::dictation::{
     self as rules, BubbleStyle, DEFAULT_SHORTCUT_KEYS, DictationShortcut, ModelState, Phase,
     ShortcutMode, ShortcutRefusal, StateLabel, engine_actions, model_actions,
 };
+use gentle_core::voice::ComposerEngine;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
@@ -514,6 +517,52 @@ impl SettingsView {
             }
         }
         cx.notify();
+    }
+
+    /// What turns the composer's voice into text: Gentle Shell's voice (the
+    /// default) or this machine's GPU, through its server and the model
+    /// chosen on Models. The app's own choice, saved at once.
+    pub(super) fn dictation_composer_engine_section(&self, cx: &mut Context<Self>) -> Div {
+        let chosen = dictation::engine::current(cx);
+        section_described(
+            IconName::Mic,
+            language::text(cx, "settings.dictation.composer_engine.section"),
+            language::text(cx, "settings.dictation.composer_engine.description"),
+        )
+        .child(
+            v_flex()
+                .gap_1()
+                .child(
+                    choice(
+                        "dictation-composer-engine-shell",
+                        chosen == ComposerEngine::Shell,
+                        true,
+                        language::text(cx, "settings.dictation.composer_engine.shell"),
+                        Some(language::text(
+                            cx,
+                            "settings.dictation.composer_engine.shell_hint",
+                        )),
+                        None,
+                        |_, _, cx| dictation::engine::set(ComposerEngine::Shell, cx),
+                    )
+                    .debug_selector(|| "dictation-composer-engine-shell".into()),
+                )
+                .child(
+                    choice(
+                        "dictation-composer-engine-gpu",
+                        chosen == ComposerEngine::HostGpu,
+                        true,
+                        language::text(cx, "settings.dictation.composer_engine.gpu"),
+                        Some(language::text(
+                            cx,
+                            "settings.dictation.composer_engine.gpu_hint",
+                        )),
+                        None,
+                        |_, _, cx| dictation::engine::set(ComposerEngine::HostGpu, cx),
+                    )
+                    .debug_selector(|| "dictation-composer-engine-gpu".into()),
+                ),
+        )
     }
 
     /// The composer's dictation shortcut: its keys (Record new keys, Reset
@@ -1481,6 +1530,66 @@ mod tests {
         cx.update(|_, cx| say(&none, cx));
         draw(&mut cx);
         assert!(cx.debug_bounds("dictation-language-loading").is_none());
+    }
+
+    /// S2 (T2, e): the composer's engine is Gentle Shell's voice until it is
+    /// chosen, nothing written; choosing this machine's GPU on Input saves
+    /// it in `settings.json`, the next start reads it back, and choosing the
+    /// Shell again saves that.
+    #[gpui::test]
+    fn the_composer_engine_defaults_to_the_shell_and_persists(cx: &mut TestAppContext) {
+        use crate::features::dictation::engine;
+        use crate::features::workspace::{isolated_with_shell, settings_capture_window};
+        use gentle_core::voice::{COMPOSER_ENGINE_SETTINGS_KEY, ComposerEngine};
+        use serde_json::json;
+        if isolated_with_shell(
+            "features::settings::dictation::tests::the_composer_engine_defaults_to_the_shell_and_persists",
+            false,
+        ) {
+            return;
+        }
+        let saved = || {
+            let path = crate::shared::themes::store_path()?;
+            crate::shared::themes::read_key(&path, COMPOSER_ENGINE_SETTINGS_KEY)
+        };
+        let (settings, mut cx) = settings_capture_window(cx);
+        cx.simulate_resize(size(px(1280.), px(1400.)));
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|window, cx| {
+                settings.update(cx, |this, cx| {
+                    this.navigate_to(SettingsPage::DictationInput, cx)
+                });
+                let _ = window.draw(cx);
+            });
+        };
+        cx.update(|_, cx| {
+            engine::init(cx);
+            assert_eq!(engine::current(cx), ComposerEngine::Shell);
+        });
+        assert_eq!(saved(), None, "nothing written until chosen");
+        draw(&mut cx);
+        assert!(cx.debug_bounds("dictation-composer-engine-shell").is_some());
+        let gpu = cx
+            .debug_bounds("dictation-composer-engine-gpu")
+            .expect("the GPU choice")
+            .center();
+        cx.simulate_click(gpu, gpui_kit::Modifiers::none());
+        cx.update(|_, cx| assert_eq!(engine::current(cx), ComposerEngine::HostGpu));
+        assert_eq!(saved(), Some(json!("host-gpu")));
+        // The next start reads what was saved.
+        cx.update(|_, cx| {
+            engine::set_for_test(ComposerEngine::Shell, cx);
+            engine::init(cx);
+            assert_eq!(engine::current(cx), ComposerEngine::HostGpu);
+        });
+        draw(&mut cx);
+        let shell = cx
+            .debug_bounds("dictation-composer-engine-shell")
+            .expect("the Shell choice")
+            .center();
+        cx.simulate_click(shell, gpui_kit::Modifiers::none());
+        cx.update(|_, cx| assert_eq!(engine::current(cx), ComposerEngine::Shell));
+        assert_eq!(saved(), Some(json!("shell")));
     }
 
     /// What the app's `settings.json` holds for the dictation shortcut.

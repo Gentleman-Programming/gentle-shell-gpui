@@ -7,6 +7,7 @@ mod remote_profiles;
 mod remote_resume;
 mod sleep;
 mod voice;
+mod voice_gpu;
 
 // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
 use std::cell::RefCell;
@@ -7967,6 +7968,8 @@ fn a_snapshot_of_another_conversation_resets_the_view(cx: &mut TestAppContext) {
 /// transcribes; the reply's text lands in the draft at the cursor, spaced
 /// from the word before it, and nothing is sent to the agent. Esc while the
 /// next take records drops it: nothing transcribed, the draft unchanged.
+/// (A composer's take is the GPU engine's: its text reaches the draft
+/// through the voice toggle's machine.)
 #[cfg(unix)]
 #[gpui::test]
 fn dictated_text_lands_in_the_draft_and_is_never_sent(cx: &mut TestAppContext) {
@@ -7974,6 +7977,9 @@ fn dictated_text_lands_in_the_draft_and_is_never_sent(cx: &mut TestAppContext) {
 
     use crate::features::{dictation, remote};
 
+    cx.update(|cx| {
+        dictation::engine::set_for_test(gentle_core::voice::ComposerEngine::HostGpu, cx)
+    });
     let (view, cx) = tab(cx);
     let backend = Backend::start(&view, cx);
     let received = this_machine(cx);
@@ -8153,6 +8159,9 @@ fn enter_while_transcribing_does_not_send(cx: &mut TestAppContext) {
 
     use crate::features::{dictation, remote};
 
+    cx.update(|cx| {
+        dictation::engine::set_for_test(gentle_core::voice::ComposerEngine::HostGpu, cx)
+    });
     let (view, cx) = tab(cx);
     let backend = Backend::start(&view, cx);
     let received = this_machine(cx);

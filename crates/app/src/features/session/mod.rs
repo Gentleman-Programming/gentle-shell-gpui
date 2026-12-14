@@ -106,6 +106,9 @@ pub enum SessionEvent {
     OpenMemory(gentle_core::engram::MemoryTarget),
     /// Configuration on Where agents run (a WSL distro's Engram port).
     OpenRunsOn,
+    /// Configuration on Dictation's models: the mic's GPU engine has no
+    /// model downloaded on this machine.
+    OpenDictation,
     /// The thinking level was set (and the backend took it): the window
     /// plays that level's surge.
     Effort(String),
@@ -545,6 +548,10 @@ impl SessionView {
             cx.observe_global_in::<language::InterfaceLanguage>(window, |this, window, cx| {
                 this.refresh_placeholders(window, cx)
             }),
+            // Configuration › Dictation chose the mic's engine.
+            cx.observe_global::<crate::features::dictation::engine::ComposerEngineChoice>(
+                |this, cx| this.voice_engine_changed(cx),
+            ),
         ];
         let live_slots = crate::shared::overlay::LiveSlots::default();
         let live_layer = cx.new(|_| crate::shared::overlay::LiveLayer::new(live_slots.clone()));
@@ -648,6 +655,9 @@ impl SessionView {
             local_offset: std::cell::OnceCell::new(),
             plan_seed_asked: std::cell::Cell::new(None),
         };
+        // The mic's engine, as Configuration › Dictation chose it.
+        this.desktop
+            .voice_set_engine(crate::features::dictation::engine::current(cx));
         if start_now {
             this.ensure_started(window, cx);
         }

@@ -2,7 +2,7 @@
 //! hasn't answered, or why it refused): Models (the engine and the model
 //! catalog), Performance (the device, how long the model stays loaded and
 //! how it stands), Language (the spoken language and the text style),
-//! Input (the composer's shortcut and the recording Test)
+//! Input (the composer's engine, its shortcut and the recording Test)
 //! and Bubble (a live preview of the recording bubble, its wave and color,
 //! its size, shape and what it shows).
 
@@ -26,6 +26,7 @@ pub(super) fn render(
             .child(view.dictation_language_section(cx))
             .child(view.dictation_style_section(cx)),
         SettingsPage::DictationInput => stack
+            .child(view.dictation_composer_engine_section(cx))
             .child(view.dictation_shortcut_section(cx))
             .child(view.dictation_test_section(cx)),
         SettingsPage::DictationBubble => stack
