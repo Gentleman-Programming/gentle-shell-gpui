@@ -24,7 +24,7 @@ use super::{COMPOSER_MAX, FileStrip, NARROW, TINY, file_tile, image_tile, number
 use crate::features::session::attachments::{self, PastedText};
 use crate::features::session::submit::{IMAGE_TOKEN_ID, SKILL_TOKEN_ID};
 use crate::features::session::{CONTEXT, SessionView, Stop};
-use crate::shared::kisses::{HEART, LIPS, noise, paint_sprite};
+use crate::shared::kisses;
 use crate::shared::language;
 use crate::shared::ui;
 use gentle_core::input_style::InputStyle;
@@ -505,7 +505,8 @@ impl SessionView {
             let kisses = kisses.clone();
             canvas(
                 |_, _, _| {},
-                move |_, _, window, _| {
+                move |_, _, window, cx| {
+                    let glyph = kisses::glyph(cx);
                     let mut flying = false;
                     for (born, from, i) in &kisses {
                         let age = born.elapsed().as_secs_f32() / KISS_LIFE.as_secs_f32();
@@ -513,35 +514,7 @@ impl SessionView {
                             continue;
                         }
                         flying = true;
-                        let i = *i;
-                        let travel = 1. - (1. - age).powi(3);
-                        let rise = 26. + 18. * noise(i, 2);
-                        let drift = (noise(i, 1) * 2. - 1.) * 12.;
-                        let sway = (age * 9. + i as f32).sin() * 4.;
-                        let at = point(
-                            from.x + px(drift * travel + sway),
-                            from.y - px(rise * travel),
-                        );
-                        let grow = ui::spring((age * 3.).min(1.));
-                        let dot = (1.1 + 0.4 * noise(i, 3)) * (0.5 + 0.5 * grow);
-                        let alpha = if age > 0.55 { (1. - age) / 0.45 } else { 1. };
-                        let heart = i % 4 == 3;
-                        let (body, line) = if heart {
-                            (ui::petal(), ui::petal())
-                        } else {
-                            (
-                                hsla(340. / 360., 0.85, 0.62, 1.),
-                                hsla(340. / 360., 0.70, 0.30, 1.),
-                            )
-                        };
-                        paint_sprite(
-                            window,
-                            if heart { &HEART } else { &LIPS },
-                            at,
-                            dot,
-                            body.opacity(alpha),
-                            line.opacity(alpha),
-                        );
+                        kisses::paint_particle(window, cx, *from, *i, age, glyph.as_deref());
                     }
                     // Only the layer's copy paints: the slot's is invisible.
                     if flying {

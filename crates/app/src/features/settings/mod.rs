@@ -115,6 +115,8 @@ pub struct SettingsView {
     custom_background: theme::BackgroundControls,
     /// Panel borders' custom color picker.
     panel_border_color: theme::PanelBorderColor,
+    /// Typing kisses' custom emoji input and one-shot preview burst.
+    typing_kisses: theme::TypingKissesControls,
     /// Pending background-helper policy command and its feedback.
     background: background::BackgroundUiState,
     /// Gentle Shell and Pi update progress and feedback.
@@ -311,6 +313,7 @@ impl SettingsView {
             glass: theme::GlassSliders::new(cx),
             custom_background: theme::BackgroundControls::new(cx),
             panel_border_color: theme::PanelBorderColor::new(window, cx),
+            typing_kisses: theme::TypingKissesControls::new(window, cx),
             background: background::BackgroundUiState::default(),
             shell_update: upgrade::ShellUpdateUiState::default(),
             _app_update: cx.observe_global::<app_update::AppUpdate>(|_, cx| cx.notify()),
@@ -378,6 +381,7 @@ impl SettingsView {
         self.fonts.refresh_placeholder(window, cx);
         self.keymap.refresh_placeholder(window, cx);
         self.bug_report.refresh_placeholder(window, cx);
+        self.typing_kisses.refresh_placeholder(window, cx);
         cx.notify();
     }
 

@@ -7,7 +7,7 @@
 //! the panel edges.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::shared::button::ActionButton;
 use gentle_core::appearance_preview::Grid;
@@ -16,7 +16,7 @@ use gentle_core::input_style::InputStyle;
 use gentle_core::interface_size;
 use gentle_core::panel_borders::PanelBorders;
 use gentle_core::theme_decorations::ThemeDecorations;
-use gentle_core::typing_kisses::TypingKisses;
+use gentle_core::typing_kisses::{self, TypingKisses};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -34,10 +34,16 @@ use crate::platform::video::{self, VideoError};
 use crate::shared::backdrop::custom::{self as custom_background, CustomBackground, MAX_DIM};
 use crate::shared::backdrop::model::{Fit, VideoSource};
 use crate::shared::backdrop::{self, SHARE_EXTENSION};
-use crate::shared::{language, themes, ui};
+use crate::shared::{kisses, language, themes, ui};
 
 /// A shared theme bigger than this isn't downloaded.
 const MAX_DOWNLOAD: u64 = 32 << 20;
+/// Duration of one particle in the Typing kisses preview burst.
+const KISS_PREVIEW_LIFE: Duration = Duration::from_millis(700);
+/// Stagger between particles in the one-shot preview burst.
+const KISS_PREVIEW_STAGGER: Duration = Duration::from_millis(65);
+/// Number of particles in the one-shot preview burst.
+const KISS_PREVIEW_BURST: usize = 4;
 
 /// Which themes the library shows, by kind.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -601,26 +607,7 @@ impl SettingsView {
                 }),
             ),
         ))
-        .child({
-            let choice = crate::shared::kisses::typing(cx);
-            let labels: Vec<String> = TypingKisses::ALL
-                .iter()
-                .map(|choice| language::text(cx, kisses_key(*choice)))
-                .collect();
-            setting(
-                language::text(cx, "settings.appearance.theme.typing_kisses"),
-                Some(language::text(cx, kisses_summary_key(choice)).into()),
-                ui::segmented(
-                    "typing-kisses",
-                    &labels,
-                    TypingKisses::ALL.iter().position(|c| *c == choice),
-                    cx.listener(|_, index: &usize, _, cx| {
-                        crate::shared::kisses::set_typing(TypingKisses::ALL[*index], cx);
-                        cx.notify();
-                    }),
-                ),
-            )
-        })
+        .child(self.typing_kisses_row(cx))
         .child(self.panel_borders_row(cx))
         .when(Grid::QUAD.columns(self.preview_fit()).is_none(), |d| {
             d.child(widen_note(cx))
@@ -638,6 +625,279 @@ impl SettingsView {
                     .child(note(Tone::Danger, format!("{scene_stopped}: {error}"))),
             )
         })
+    }
+
+    /// Typing kisses: Auto / Off, plus particle presets, custom emoji input
+    /// and a clickable one-shot preview box while Auto is selected.
+    fn typing_kisses_row(&self, cx: &mut Context<Self>) -> Div {
+        let choice = kisses::typing(cx);
+        let labels: Vec<String> = TypingKisses::ALL
+            .iter()
+            .map(|choice| language::text(cx, kisses_key(*choice)))
+            .collect();
+        let active_glyph = kisses::glyph(cx);
+        let is_default = active_glyph.is_none();
+        let is_custom = active_glyph
+            .as_deref()
+            .is_some_and(|g| !typing_kisses::PRESET_GLYPHS.contains(&g));
+        let preview_label =
+            language::text(cx, "settings.appearance.theme.typing_kisses_preview_label");
+        let preview_tooltip = language::text(
+            cx,
+            "settings.appearance.theme.typing_kisses_preview_tooltip",
+        );
+        let burst = self.typing_kisses.burst.clone();
+        let preview_glyph = active_glyph.clone();
+
+        v_flex()
+            .child(setting(
+                language::text(cx, "settings.appearance.theme.typing_kisses"),
+                Some(language::text(cx, kisses_summary_key(choice)).into()),
+                ui::segmented(
+                    "typing-kisses",
+                    &labels,
+                    TypingKisses::ALL.iter().position(|c| *c == choice),
+                    cx.listener(|this, index: &usize, _, cx| {
+                        let next = TypingKisses::ALL[*index];
+                        kisses::set_typing(next, cx);
+                        if next == TypingKisses::Auto {
+                            this.trigger_kiss_preview(cx);
+                        } else {
+                            this.typing_kisses.burst.clear();
+                            cx.notify();
+                        }
+                    }),
+                ),
+            ))
+            .when(choice == TypingKisses::Auto, |d| {
+                d.child(
+                    h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .pb_3()
+                        .child(
+                            h_flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .p_0p5()
+                                        .gap_0p5()
+                                        .rounded_lg()
+                                        .bg(ui::well())
+                                        .border_1()
+                                        .border_color(ui::border())
+                                        .child(
+                                            div()
+                                                .id("typing-kisses-default")
+                                                .h(rems(28. / 16.))
+                                                .px_2p5()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded_md()
+                                                .border_1()
+                                                .border_color(if is_default {
+                                                    ui::accent()
+                                                } else {
+                                                    gpui_kit::transparent_black()
+                                                })
+                                                .bg(if is_default {
+                                                    ui::accent().opacity(0.16)
+                                                } else {
+                                                    gpui_kit::transparent_black()
+                                                })
+                                                .text_xs()
+                                                .text_color(if is_default {
+                                                    ui::fg()
+                                                } else {
+                                                    ui::muted()
+                                                })
+                                                .cursor_pointer()
+                                                .hover(|d| d.bg(ui::surface_hover()))
+                                                .child(language::text(
+                                                    cx,
+                                                    "settings.appearance.theme.typing_kisses_default",
+                                                ))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.select_kiss_preset(None, window, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(1.))
+                                                .h(rems(14. / 16.))
+                                                .mx_0p5()
+                                                .bg(ui::border()),
+                                        )
+                                        .children(typing_kisses::PRESET_GLYPHS.iter().enumerate().map(
+                                            |(index, preset)| {
+                                                let selected =
+                                                    active_glyph.as_deref() == Some(*preset);
+                                                div()
+                                                    .id(("typing-kisses-preset", index))
+                                                    .size(rems(28. / 16.))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded_md()
+                                                    .border_1()
+                                                    .border_color(if selected {
+                                                        ui::accent()
+                                                    } else {
+                                                        gpui_kit::transparent_black()
+                                                    })
+                                                    .bg(if selected {
+                                                        ui::accent().opacity(0.16)
+                                                    } else {
+                                                        gpui_kit::transparent_black()
+                                                    })
+                                                    .text_sm()
+                                                    .cursor_pointer()
+                                                    .hover(|d| d.bg(ui::surface_hover()))
+                                                    .child(*preset)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.select_kiss_preset(
+                                                                Some(preset),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    ui::field()
+                                        .w(rems(92. / 16.))
+                                        .h(rems(34. / 16.))
+                                        .when(is_custom, |d| d.border_color(ui::accent()))
+                                        .child(
+                                            div().flex_1().min_w_0().child(
+                                                Input::new(&self.typing_kisses.custom)
+                                                    .appearance(false)
+                                                    .small(),
+                                            ),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("typing-kisses-preview")
+                                .relative()
+                                .w(rems(104. / 16.))
+                                .h(rems(52. / 16.))
+                                .rounded_lg()
+                                .bg(ui::well())
+                                .border_1()
+                                .border_color(ui::border())
+                                .overflow_hidden()
+                                .cursor_pointer()
+                                .hover(|d| {
+                                    d.border_color(ui::accent().opacity(0.6))
+                                        .bg(ui::surface_hover())
+                                })
+                                .tooltip(move |window, cx| {
+                                    ui::tooltip(preview_tooltip.clone()).build(window, cx)
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.trigger_kiss_preview(cx);
+                                }))
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top(rems(4. / 16.))
+                                        .right(rems(7. / 16.))
+                                        .text_size(rems(10. / 16.))
+                                        .text_color(ui::faint())
+                                        .child(preview_label),
+                                )
+                                .child(
+                                    canvas(
+                                        |_, _, _| {},
+                                        move |bounds, _, window, cx| {
+                                            let now = Instant::now();
+                                            let origin = point(
+                                                bounds.center().x,
+                                                bounds.bottom() - px(10.),
+                                            );
+                                            let mut flying = false;
+                                            for (born, seed) in &burst {
+                                                if now < *born {
+                                                    flying = true;
+                                                    continue;
+                                                }
+                                                let age = now
+                                                    .saturating_duration_since(*born)
+                                                    .as_secs_f32()
+                                                    / KISS_PREVIEW_LIFE.as_secs_f32();
+                                                if age >= 1. {
+                                                    continue;
+                                                }
+                                                flying = true;
+                                                kisses::paint_particle(
+                                                    window,
+                                                    cx,
+                                                    origin,
+                                                    *seed,
+                                                    age,
+                                                    preview_glyph.as_deref(),
+                                                );
+                                            }
+                                            if flying {
+                                                ui::request_animation_frame(window);
+                                            } else {
+                                                kisses::paint_resting_particle(
+                                                    window,
+                                                    cx,
+                                                    bounds.center(),
+                                                    preview_glyph.as_deref(),
+                                                );
+                                            }
+                                        },
+                                    )
+                                    .size_full(),
+                                ),
+                        ),
+                )
+            })
+    }
+
+    fn trigger_kiss_preview(&mut self, cx: &mut Context<Self>) {
+        self.typing_kisses.burst.clear();
+        if !cx.reduce_motion() {
+            let now = Instant::now();
+            for n in 0..KISS_PREVIEW_BURST {
+                let born = now + KISS_PREVIEW_STAGGER * n as u32;
+                let seed = self.typing_kisses.next_seed;
+                self.typing_kisses.next_seed = self.typing_kisses.next_seed.wrapping_add(1);
+                self.typing_kisses.burst.push((born, seed));
+            }
+        }
+        cx.notify();
+    }
+
+    fn select_kiss_preset(
+        &mut self,
+        preset: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        kisses::set_glyph(preset, cx);
+        if !self.typing_kisses.custom.read(cx).value().is_empty() {
+            self.typing_kisses.syncing = true;
+            self.typing_kisses
+                .custom
+                .update(cx, |state, cx| state.set_value("", window, cx));
+            self.typing_kisses.syncing = false;
+        }
+        self.trigger_kiss_preview(cx);
     }
 
     /// Panel borders: a miniature of two panels per choice, each with the
@@ -1405,6 +1665,92 @@ fn background_slider(
         cx.notify();
     });
     (slider, subscription)
+}
+
+/// Typing kisses' custom emoji field and one-shot preview burst.
+pub(super) struct TypingKissesControls {
+    custom: Entity<InputState>,
+    /// Staggered particles for the one-shot preview burst: `(launch_time, seed)`.
+    burst: Vec<(Instant, usize)>,
+    next_seed: usize,
+    syncing: bool,
+    _change: Subscription,
+}
+
+impl TypingKissesControls {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<SettingsView>) -> Self {
+        let placeholder = language::text(
+            cx,
+            "settings.appearance.theme.typing_kisses_custom_placeholder",
+        );
+        let initial = kisses::glyph(cx)
+            .filter(|g| !typing_kisses::PRESET_GLYPHS.contains(&g.as_str()))
+            .unwrap_or_default();
+        let custom = cx.new(|cx| {
+            let state = InputState::new(window, cx).placeholder(placeholder);
+            if initial.is_empty() {
+                state
+            } else {
+                state.default_value(initial)
+            }
+        });
+        let change = cx.subscribe_in(
+            &custom,
+            window,
+            |this, input, event: &InputEvent, window, cx| {
+                if !matches!(event, InputEvent::Change) || this.typing_kisses.syncing {
+                    return;
+                }
+                let raw = input.read(cx).value().to_string();
+                let current_custom = kisses::glyph(cx)
+                    .filter(|g| !typing_kisses::PRESET_GLYPHS.contains(&g.as_str()));
+                if raw.trim().is_empty() {
+                    // Only revert to default when clearing an active custom
+                    // glyph; never overwrite a selected preset.
+                    if current_custom.is_some() {
+                        kisses::set_glyph(None, cx);
+                        this.trigger_kiss_preview(cx);
+                    }
+                    return;
+                }
+                let Some(glyph) = typing_kisses::normalize_glyph(&raw) else {
+                    // Reject non-emoji/non-symbol text immediately so invalid
+                    // characters never sit in the field pretending to be saved.
+                    let restore = current_custom.unwrap_or_default();
+                    this.typing_kisses.syncing = true;
+                    input.update(cx, |state, cx| state.set_value(restore, window, cx));
+                    this.typing_kisses.syncing = false;
+                    return;
+                };
+                if raw != glyph {
+                    this.typing_kisses.syncing = true;
+                    input.update(cx, |state, cx| state.set_value(glyph.clone(), window, cx));
+                    this.typing_kisses.syncing = false;
+                }
+                if kisses::glyph(cx).as_deref() != Some(glyph.as_str()) {
+                    kisses::set_glyph(Some(&glyph), cx);
+                    this.trigger_kiss_preview(cx);
+                }
+            },
+        );
+        Self {
+            custom,
+            burst: Vec::new(),
+            next_seed: 0,
+            syncing: false,
+            _change: change,
+        }
+    }
+
+    pub(super) fn refresh_placeholder(&self, window: &mut Window, cx: &mut Context<SettingsView>) {
+        let placeholder = language::text(
+            cx,
+            "settings.appearance.theme.typing_kisses_custom_placeholder",
+        );
+        self.custom.update(cx, |state, cx| {
+            state.set_placeholder(placeholder, window, cx)
+        });
+    }
 }
 
 /// Panel borders' custom color: the picker, seeded with the saved color
