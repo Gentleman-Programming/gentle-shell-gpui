@@ -91,6 +91,8 @@ fn is_emoji_or_symbol_base(c: char) -> bool {
         c as u32,
         0x00A9
             | 0x00AE
+            | 0x203C
+            | 0x2049
             | 0x2122
             | 0x2139
             | 0x2194..=0x21AA
@@ -196,6 +198,8 @@ mod tests {
         assert_eq!(normalize_glyph("Ⓜ️"), Some("Ⓜ️".to_string()));
         assert_eq!(normalize_glyph("🅰️"), Some("🅰️".to_string()));
         assert_eq!(normalize_glyph("🅱️"), Some("🅱️".to_string()));
+        assert_eq!(normalize_glyph("‼️"), Some("‼️".to_string()));
+        assert_eq!(normalize_glyph("⁉️"), Some("⁉️".to_string()));
         assert_eq!(
             normalize_glyph("🦁\u{200D}A\u{200D}B"),
             Some("🦁".to_string())
