@@ -1441,11 +1441,13 @@ fn a_second_download_of_the_same_model_joins_the_first() {
     let (first, first_ended) = ended();
     let (second, second_ended) = ended();
     dictation.download(SMALL, first).unwrap();
+    // The status names the download before its fetch reports progress
+    // (done 0 of the catalog's size): wait for the gated fetch's 5 of 10.
     let status = wait_for(&dictation, |status| {
         status
             .download
             .as_ref()
-            .is_some_and(|download| download.target == SMALL)
+            .is_some_and(|download| download.target == SMALL && download.done == 5)
     });
     assert_eq!(
         status.download,
