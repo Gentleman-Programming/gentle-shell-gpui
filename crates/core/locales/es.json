@@ -1366,6 +1366,7 @@
   "session.lifecycle.wsl_server.down": "El agente de esta pestaña se ejecuta en el gentle-shell-server dentro de WSL {}, al que no se pudo llegar: {}.",
   "session.lifecycle.wsl_server.refused": "El gentle-shell-server dentro de WSL {} no inició el agente de esta pestaña: {}.",
   "session.lifecycle.wsl_server.no_answer": "El gentle-shell-server dentro de WSL {} no respondió en {} s. Se inicia cuando no hay ninguno en marcha; Reintentar se lo vuelve a pedir.",
+  "session.lifecycle.stage_failed": "No se pudo copiar {file} en {into}, un archivo que la app da a cada agente.",
   "session.lifecycle.engram_title": "Memoria en {environment}",
   "session.lifecycle.engram_title_blocked": "La memoria en {environment} no puede arrancar",
   "session.lifecycle.engram_moved": "Otra instalación de Engram (la de Windows u otra distro) responde en el puerto {taken}, así que el Engram de esta ahora usa el puerto {port}.",

@@ -1366,6 +1366,7 @@
   "session.lifecycle.wsl_server.down": "This tab's agent runs in the gentle-shell-server inside WSL {}, which couldn't be reached: {}.",
   "session.lifecycle.wsl_server.refused": "The gentle-shell-server inside WSL {} didn't start this tab's agent: {}.",
   "session.lifecycle.wsl_server.no_answer": "The gentle-shell-server inside WSL {} didn't answer within {} s. It starts when none runs; Try again asks it again.",
+  "session.lifecycle.stage_failed": "Couldn't copy {file} into {into}, a file the app gives every agent.",
   "session.lifecycle.engram_title": "Memory on {environment}",
   "session.lifecycle.engram_title_blocked": "Memory on {environment} can't start",
   "session.lifecycle.engram_moved": "Another Engram installation (Windows' or another distro's) answers on port {taken}, so this one's Engram now uses port {port}.",

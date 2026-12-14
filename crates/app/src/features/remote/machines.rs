@@ -2009,7 +2009,12 @@ fn attached(
     request_idle_timeout(fingerprint, None, cx);
     refresh_bots(fingerprint, cx);
     for (session, undo) in closing {
-        let _ = close(fingerprint, &session, undo, cx);
+        // One this connection couldn't send waits for the next.
+        if close(fingerprint, &session, undo, cx).is_err()
+            && let Some(machine) = self::machine(fingerprint, cx)
+        {
+            machine.closing.push((session, undo));
+        }
     }
     refresh_terminals(fingerprint, cx);
     cx.refresh_windows();
@@ -2566,6 +2571,15 @@ pub fn close_once_connected(
         return Ok(());
     }
     close(fingerprint, session, undo, cx)
+}
+
+/// A tab starting on `session` keeps it: a close queued for it on the
+/// machine whose key is `fingerprint` ([`close_once_connected`]) is never
+/// sent.
+pub fn keep_served(fingerprint: &str, session: &str, cx: &mut App) {
+    if let Some(machine) = machine(fingerprint, cx) {
+        machine.closing.retain(|(closing, _)| closing != session);
+    }
 }
 
 /// Whether the machine whose key is `fingerprint` runs

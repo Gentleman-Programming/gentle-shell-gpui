@@ -561,20 +561,21 @@ impl SessionView {
             // its agent from the app, as before.
             let server = super::server_for(&runs_on);
             if let Some(server) = &server {
-                if let Some(distro) = server.wsl() {
-                    let distro = distro.to_string();
-                    let ensured = this.update(cx, |_, cx| {
-                        crate::features::remote::ensure_wsl(&distro, cx);
-                    });
-                    if ensured.is_err() {
-                        return;
+                let ensured = this.update(cx, |_, cx| {
+                    if let Some(distro) = server.wsl() {
+                        crate::features::remote::ensure_wsl(distro, cx);
                     }
+                    // A close queued for the session this tab follows again
+                    // (a tab closed before its server connected) never goes.
+                    if let Some(served) = &served {
+                        crate::features::remote::keep_served(&server.fingerprint, served, cx);
+                    }
+                });
+                if ensured.is_err() {
+                    return;
                 }
                 if let Err(why) = server_up(&this, server, cx).await {
-                    let _ = this.update(cx, |this, cx| {
-                        this.backend.status = BackendStatus::Failed(why);
-                        cx.notify();
-                    });
+                    let _ = this.update(cx, |this, cx| this.start_failed(why, launched, cx));
                     return;
                 }
             }
@@ -617,8 +618,7 @@ impl SessionView {
                 Ok(built) => built,
                 Err(error) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.backend.status = BackendStatus::Failed(format!("{error:#}"));
-                        cx.notify();
+                        this.start_failed(build_error(&error, cx), launched, cx)
                     });
                     return;
                 }
@@ -661,10 +661,8 @@ impl SessionView {
                     let id = match started {
                         Ok(id) => id,
                         Err(why) => {
-                            let _ = this.update(cx, |this, cx| {
-                                this.backend.status = BackendStatus::Failed(why);
-                                cx.notify();
-                            });
+                            let _ =
+                                this.update(cx, |this, cx| this.start_failed(why, launched, cx));
                             return;
                         }
                     };
@@ -703,8 +701,7 @@ impl SessionView {
                 Ok(started) => started,
                 Err(error) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.backend.status = BackendStatus::Failed(format!("{error:#}"));
-                        cx.notify();
+                        this.start_failed(format!("{error:#}"), launched, cx)
                     });
                     return;
                 }
@@ -918,6 +915,17 @@ impl SessionView {
         self.usage.reset_session_stats();
         self.usage.context_latch.rearm();
     }
+
+    /// The tab's agent didn't start, for `why`: the tab says so and keeps
+    /// the conversation it would have resumed (`resume`), so its Try again
+    /// resumes it, unless another one was asked for meanwhile.
+    fn start_failed(&mut self, why: String, resume: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.backend.status = BackendStatus::Failed(why);
+        if self.backend.pending_session.is_none() {
+            self.backend.pending_session = resume;
+        }
+        cx.notify();
+    }
 }
 
 impl SessionView {
@@ -1024,6 +1032,35 @@ fn agent_error(
         .replacen("{}", &detail, 1)
 }
 
+/// A file the app gives every agent (its instructions, an extension) that
+/// couldn't be copied into the backend `into` a tab's server runs in.
+#[derive(Debug)]
+struct NotStaged {
+    file: std::path::PathBuf,
+    into: gentle_core::backend::Backend,
+}
+
+impl std::fmt::Display for NotStaged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} -> {}", self.file.display(), self.into.label())
+    }
+}
+
+impl std::error::Error for NotStaged {}
+
+/// What a tab whose agent couldn't be readied says on its stopped card: a
+/// file that couldn't be copied in the interface language, anything else
+/// as it came.
+fn build_error(error: &anyhow::Error, cx: &App) -> String {
+    let Some(failed) = error.downcast_ref::<NotStaged>() else {
+        return format!("{error:#}");
+    };
+    let into = failed.into.label_text(&|key| language::text(cx, key));
+    language::text(cx, "session.lifecycle.stage_failed")
+        .replace("{file}", &failed.file.display().to_string())
+        .replace("{into}", &into)
+}
+
 /// What the tab's server adds to its own launch for it on `runs_on`: the
 /// tab's variables (`env`, and its canvas in `files`). For a local tab, the
 /// app's instance record (as `features::backend::launch_spec` gives a local
@@ -1057,11 +1094,10 @@ fn served_launch(
     }
     let staged = |file: &std::path::Path| {
         stage(runs_on, file).ok_or_else(|| {
-            anyhow::anyhow!(
-                "Couldn't copy {} into {}, a file the app gives every agent.",
-                file.display(),
-                runs_on.label()
-            )
+            anyhow::Error::new(NotStaged {
+                file: file.to_path_buf(),
+                into: runs_on.clone(),
+            })
         })
     };
     Ok(pi_rpc::remote::relay::Launch {
@@ -1772,7 +1808,11 @@ mod tests {
             resumed,
             "the stopped tab did not restart on its conversation"
         );
-        view.read_with(cx, |view, _| assert!(view.backend.is_ready()));
+        view.read_with(cx, |view, _| {
+            assert!(view.backend.is_ready());
+            // Started on it: no longer waiting to be resumed.
+            assert_eq!(view.backend.pending_session, None);
+        });
         stop(&view, cx);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -2092,6 +2132,77 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A restored tab follows again the session a tab closed before its
+    /// server connected had queued to close: that close is never sent, so
+    /// the agent the tab attaches to keeps running.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_restored_tab_cancels_the_close_queued_for_its_session_before_its_server_connected(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::features::remote::{MachineState, close_once_connected, reconnect, set_server};
+        use gentle_core::remote_machines::Machine as Saved;
+        use pi_rpc::remote::relay::{SessionInfo, UNDO_CLOSE_SECS, sessions};
+        use std::io::{BufRead as _, Write as _};
+
+        let dir = temp_dir("wsl-queued-close");
+        cx.executor().allow_parking();
+        let (view, cx) = tab_on(&dir.join("gentle-shell"), cx);
+        let wsl = Saved::in_wsl("Ubuntu");
+        cx.update(|_, cx| {
+            crate::features::remote::load(None, None, false, cx);
+            set_server(wsl.clone(), MachineState::Connecting, cx);
+            close_once_connected(&wsl.fingerprint, "s1", Some(UNDO_CLOSE_SECS), cx).unwrap();
+        });
+        view.update_in(cx, |view, window, cx| {
+            view.runs_on = Some(gentle_core::backend::Backend::Wsl {
+                distro: "Ubuntu".into(),
+            });
+            view.follow_served(Some("s1".into()));
+            view.start(window, cx);
+        });
+        cx.run_until_parked();
+
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let connection = pi_rpc::remote::Connection::plain(
+            pi_rpc::remote::Stream::Unix(ours),
+            wsl.fingerprint.clone(),
+        )
+        .unwrap();
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut answer = theirs.try_clone().unwrap();
+            for line in std::io::BufReader::new(theirs).lines() {
+                let Ok(line) = line else { break };
+                let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    continue;
+                };
+                let kind = message["type"].as_str().unwrap_or_default();
+                if kind == "list" {
+                    let listed = sessions(&[SessionInfo::named("s1", "s1")]);
+                    let _ = writeln!(answer, "{listed}");
+                }
+                if ["attach", "restart", "open", "close"].contains(&kind) {
+                    let session = message["session"].as_str().unwrap_or_default();
+                    let _ = sent.send(format!("{kind} {session}").trim_end().to_string());
+                }
+            }
+        });
+        let hello = serde_json::json!({"type": "hello", "closeUndo": true});
+        cx.update(|_, cx| reconnect(&wsl.fingerprint, Some(connection), &hello, cx));
+        let mut asked = Vec::new();
+        within(|| {
+            cx.executor().advance_clock(Duration::from_millis(100));
+            cx.run_until_parked();
+            asked.extend(received.try_iter());
+            asked.iter().any(|sent: &String| sent.starts_with("attach"))
+                && view.read_with(cx, |view, _| view.backend.is_ready())
+        });
+        assert_eq!(asked, ["attach s1"]);
+        view.read_with(cx, |view, _| assert!(view.backend.is_ready()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A WSL tab waits for its distro's server at least as long as that
     /// server's transport waits for its `hello` (a cold distro starts
     /// slowly), so it doesn't say the server didn't answer before the
@@ -2153,6 +2264,76 @@ mod tests {
         assert!(failed, "the tab did not fail with {expected:?}: {status}");
         view.read_with(cx, |view, _| assert!(view.process().is_none()));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A tab whose server doesn't start its agent keeps the conversation it
+    /// would resume, so its Try again resumes it rather than a new one.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_tab_whose_server_is_down_keeps_the_conversation_it_would_resume(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::BackendStatus;
+        use crate::features::remote::{MachineState, set_server};
+        use gentle_core::remote_machines::Machine as Saved;
+
+        let dir = temp_dir("wsl-down-resume");
+        cx.executor().allow_parking();
+        let (view, cx) = tab_on(&dir.join("gentle-shell"), cx);
+        cx.update(|_, cx| {
+            crate::features::remote::load(None, None, false, cx);
+            set_server(
+                Saved::in_wsl("Ubuntu"),
+                MachineState::Unreachable("wsl.exe is missing.".into()),
+                cx,
+            );
+        });
+        let conversation = dir.join("conversation.jsonl");
+        view.update_in(cx, |view, window, cx| {
+            view.runs_on = Some(gentle_core::backend::Backend::Wsl {
+                distro: "Ubuntu".into(),
+            });
+            view.backend.pending_session = Some(conversation.clone());
+            view.start(window, cx);
+        });
+        let failed = within(|| {
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| {
+                matches!(view.backend.status, BackendStatus::Failed(_))
+            })
+        });
+        assert!(failed, "the tab did not fail");
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.backend.pending_session, Some(conversation.clone()));
+            assert_eq!(view.session_file(), Some(conversation.clone()));
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A file the app gives every agent that couldn't be copied into a WSL
+    /// distro is named, in the interface language, on the stopped tab.
+    #[gpui::test]
+    fn a_file_that_could_not_be_copied_into_the_distro_is_named_in_the_interface_language(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let error = anyhow::Error::new(super::NotStaged {
+            file: std::path::PathBuf::from("/opt/app/instructions.md"),
+            into: gentle_core::backend::Backend::Wsl {
+                distro: "Ubuntu".into(),
+            },
+        });
+        let said = cx.update(|cx| super::build_error(&error, cx));
+        assert_eq!(
+            said,
+            "Couldn't copy /opt/app/instructions.md into WSL · Ubuntu, a file the app gives \
+             every agent."
+        );
+        // Any other failure reads as it came.
+        let other = anyhow::anyhow!("WSL · Ubuntu can't reach /x.");
+        assert_eq!(
+            cx.update(|cx| super::build_error(&other, cx)),
+            "WSL · Ubuntu can't reach /x."
+        );
     }
 
     /// A command backend still runs its agent from the app, whatever this
