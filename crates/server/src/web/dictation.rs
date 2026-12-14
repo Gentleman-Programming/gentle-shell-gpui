@@ -78,7 +78,8 @@ const UNDER_WAY: &str = "a dictation from the phone is under way; try again once
 /// The host's dictation as the phone reaches it.
 pub(super) struct Voice {
     dictation: Arc<Dictation>,
-    /// A phone's transcription holds it.
+    /// A phone's transcription holds it: the host's dictation keeps it,
+    /// across restarts of Phone access.
     busy: Arc<AtomicBool>,
     /// Its limits in time: the constants above, shorter in tests.
     times: Mutex<Times>,
@@ -96,8 +97,8 @@ pub(super) struct Times {
 impl Voice {
     pub(super) fn new(dictation: Arc<Dictation>) -> Arc<Self> {
         Arc::new(Self {
+            busy: dictation.phone_turn().clone(),
             dictation,
-            busy: Arc::new(AtomicBool::new(false)),
             times: Mutex::new(Times {
                 body: BODY_DEADLINE,
                 wait: WAIT,

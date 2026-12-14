@@ -418,6 +418,49 @@ fn one_phone_transcription_runs_at_a_time() {
     );
 }
 
+/// Phone access turned off and on while a phone's transcription runs: the
+/// phone's turn is still that one's, so another phone is told to try
+/// again instead of waiting behind it.
+#[cfg(unix)]
+#[test]
+fn the_phone_turn_outlives_a_restart_of_phone_access() {
+    let (scratch, dictation, signals, _spawned) =
+        stand_in::staged("web-restart", json!({}), &[("RUN_GATE", "1")], |_| {});
+    let mut phone = Phone::serve(&scratch.0, dictation.clone());
+    let own = phone.own();
+    let again = scratch.0.join("again");
+    std::fs::create_dir_all(&again).unwrap();
+    std::thread::scope(|scope| {
+        let (port, prefix) = (phone.port, phone.prefix.clone());
+        let first = scope.spawn(move || {
+            let request = format!(
+                "POST /{prefix}/api/transcribe HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{own}\
+                 Content-Length: {}\r\n\r\n{}",
+                spoken(1600).len(),
+                spoken(1600)
+            );
+            let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let _ = socket.write_all(request.as_bytes());
+            let mut answer = Vec::new();
+            let _ = socket.read_to_end(&mut answer);
+            read(&String::from_utf8_lossy(&answer))
+        });
+        stand_in::signalled(&signals, "running-1-1");
+        phone.running.take().unwrap().stop();
+        let restarted = Phone::serve(&again, dictation.clone());
+        // Were it to wait, it would be told it waited too long instead.
+        restarted
+            .voice()
+            .set_times(|times| times.wait = Duration::from_millis(300));
+        assert_eq!(
+            restarted.post("/api/transcribe", &restarted.own(), &spoken(800)),
+            refusal(503, UNDER_WAY, "voice_unavailable")
+        );
+        stand_in::open(&signals, "run-1-1");
+        assert_eq!(first.join().unwrap(), heard(1600));
+    });
+}
+
 /// A phone that leaves while its transcription waits for the model frees
 /// its place at once: the next one goes, and is the only audio the worker
 /// gets.

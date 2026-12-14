@@ -580,6 +580,10 @@ pub struct Dictation {
     stopping: AtomicBool,
     /// How many times the idle watcher has looked.
     idle_checks: AtomicU64,
+    /// Phone access's one transcription at a time (`web/dictation.rs`):
+    /// kept with the host's dictation, so turning Phone access off and on
+    /// never frees a turn a phone still holds.
+    phone_turn: Arc<AtomicBool>,
     /// Once set, the next listing waits here, after its place was freed
     /// and before it clears what it kept, until the test sends (or drops
     /// the sender).
@@ -621,6 +625,7 @@ impl Dictation {
             listener: OnceLock::new(),
             stopping: AtomicBool::new(false),
             idle_checks: AtomicU64::new(0),
+            phone_turn: Arc::default(),
             #[cfg(test)]
             listing_pause: Mutex::new(None),
         });
@@ -742,6 +747,11 @@ impl Dictation {
         };
         drop(unloaded);
         self.announce();
+    }
+
+    /// Whether a phone's transcription holds Phone access's one turn.
+    pub(crate) fn phone_turn(&self) -> &Arc<AtomicBool> {
+        &self.phone_turn
     }
 
     /// The text spoken in `pcm` (16 kHz mono), in `language`, else the
@@ -1512,6 +1522,11 @@ impl Dictation {
                 Engine::Unloaded | Engine::Failed(_) => Next::Load,
             };
             match next {
+                // Its time for a turn passed while it waited: the worker
+                // free now is for whoever comes next.
+                Next::Take if by.is_some_and(|by| Instant::now() >= by) => {
+                    return (inner, Err(LATE.into()));
+                }
                 Next::Take => {
                     let Engine::Ready { worker, .. } = &mut inner.engine else {
                         unreachable!("the engine was ready");

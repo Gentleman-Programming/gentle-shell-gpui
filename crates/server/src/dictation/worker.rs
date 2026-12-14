@@ -49,7 +49,7 @@
 //! line that isn't a reply either way, and on Windows also finds a reply
 //! printed right after a partial line.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -537,19 +537,22 @@ struct WorkerArgs {
 }
 
 impl WorkerArgs {
-    /// The arguments after `dictation-worker`.
-    fn parse(args: &[String]) -> Result<Self, String> {
+    /// The arguments after `dictation-worker`: the paths as the system
+    /// gave them (one need not be UTF-8), the rest read as text.
+    fn parse<A: AsRef<OsStr>>(args: &[A]) -> Result<Self, String> {
         let (mut native, mut model) = (None, None);
         let (mut device, mut threads) = (Device::Auto, 0);
-        let mut args = args.iter();
+        let mut args = args.iter().map(AsRef::as_ref);
         while let Some(flag) = args.next() {
+            let flag = flag.to_string_lossy();
             let value = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
-            match flag.as_str() {
+            match flag.as_ref() {
                 "--native" => native = Some(PathBuf::from(value)),
                 "--model" => model = Some(PathBuf::from(value)),
-                "--device" => device = parse_device(value)?,
+                "--device" => device = parse_device(&value.to_string_lossy())?,
                 "--threads" => {
                     threads = value
+                        .to_string_lossy()
                         .parse()
                         .map_err(|_| "--threads must be a number from 0 to 65535".to_string())?
                 }
@@ -598,9 +601,9 @@ fn parse_device(text: &str) -> Result<Device, String> {
 }
 
 /// The engine folder `--list-devices` is given (the arguments after it).
-fn list_args(args: &[String]) -> Result<PathBuf, String> {
+fn list_args<A: AsRef<OsStr>>(args: &[A]) -> Result<PathBuf, String> {
     match args {
-        [flag, native] if flag == "--native" => Ok(PathBuf::from(native)),
+        [flag, native] if flag.as_ref() == "--native" => Ok(PathBuf::from(native.as_ref())),
         _ => Err(LIST_USAGE.into()),
     }
 }
@@ -620,7 +623,7 @@ fn list_devices_args(native: &Path) -> Vec<OsString> {
 /// on stdin and stdout until stdin ends; with `--list-devices`, tell the
 /// devices and end. A failure, bad arguments included, is also told on
 /// stdout as the worker's own error, so the server can show why.
-pub fn run_worker(args: &[String]) -> Result<()> {
+pub fn run_worker(args: &[OsString]) -> Result<()> {
     let mut output = protocol_output();
     let result = match args.split_first() {
         Some((flag, rest)) if flag == "--list-devices" => list_args(rest)

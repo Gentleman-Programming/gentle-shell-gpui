@@ -1096,6 +1096,27 @@ fn a_run_started_in_time_reloads_on_the_cpu_past_its_time_for_a_turn() {
     assert_eq!(spawned.load(Ordering::SeqCst), 2);
 }
 
+/// T4s.1: a transcription whose time for its turn has passed by the time
+/// the worker is free is told [`LATE`]: it never starts a run, and the
+/// worker stays for the next one.
+#[cfg(unix)]
+#[test]
+fn a_transcription_past_its_time_for_a_turn_never_takes_a_free_worker() {
+    let spawned = Arc::new(AtomicUsize::new(0));
+    let (_scratch, dictation) = setup("pastdue", json!({}), parts(&spawned, &[], no_fetch()));
+    assert_eq!(text(&dictation, 1, None), "1 auto verbatim");
+    let by = Instant::now();
+    assert_eq!(
+        dictation
+            .transcribe_for(&[0.1; 2], None, &|| false, Some(by))
+            .err()
+            .as_deref(),
+        Some(LATE)
+    );
+    assert_eq!(text(&dictation, 3, None), "3 auto verbatim");
+    assert_eq!(spawned.load(Ordering::SeqCst), 1);
+}
+
 /// T2s.13: the run the GPU lost gets its text on the CPU.
 #[cfg(unix)]
 #[test]

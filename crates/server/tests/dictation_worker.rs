@@ -15,9 +15,11 @@ const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 const DEADLINE: Duration = Duration::from_secs(30);
 
 /// What `dictation-worker <args>` printed on stdout, one JSON value per
-/// line, what it printed on stderr, and its exit code.
-fn worker(args: &[&str]) -> (Vec<Value>, String, Option<i32>) {
-    let child = Command::new(SERVER)
+/// line, what it printed on stderr, and its exit code. One still running
+/// at [`DEADLINE`] is killed and reaped before the test fails.
+fn worker<A: AsRef<std::ffi::OsStr>>(args: &[A]) -> (Vec<Value>, String, Option<i32>) {
+    use std::io::Read as _;
+    let mut child = Command::new(SERVER)
         .arg("dictation-worker")
         .args(args)
         .stdin(Stdio::piped())
@@ -25,12 +27,34 @@ fn worker(args: &[&str]) -> (Vec<Value>, String, Option<i32>) {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::spawn(move || sender.send(child.wait_with_output()));
-    let output = receiver
-        .recv_timeout(DEADLINE)
-        .unwrap_or_else(|_| panic!("the worker did not end within {DEADLINE:?}"))
-        .unwrap();
+    let drain = |mut pipe: Box<dyn std::io::Read + Send>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = pipe.read_to_end(&mut bytes);
+            bytes
+        })
+    };
+    // Its input ends at once, as `wait_with_output` would end it.
+    drop(child.stdin.take());
+    let stdout = drain(Box::new(child.stdout.take().unwrap()));
+    let stderr = drain(Box::new(child.stderr.take().unwrap()));
+    let until = std::time::Instant::now() + DEADLINE;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= until {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the worker did not end within {DEADLINE:?}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let output = std::process::Output {
+        status,
+        stdout: stdout.join().unwrap(),
+        stderr: stderr.join().unwrap(),
+    };
     let stdout = String::from_utf8(output.stdout).unwrap();
     let lines = stdout
         .lines()
@@ -130,6 +154,29 @@ fn a_missing_engine_is_one_error_line_and_exit_1() {
     assert!(
         message.starts_with(&format!("no transcribe.cpp bundle at {}", native.display())),
         "{message}"
+    );
+    assert_eq!(code, Some(1));
+}
+
+/// A folder whose name isn't UTF-8 (a server state folder may be one on
+/// Unix) reaches the worker as it is: a missing model there is still one
+/// error line and exit 1, its path told as it reads.
+#[cfg(unix)]
+#[test]
+fn a_path_that_is_not_utf8_reaches_the_worker_as_it_is() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let scratch = Scratch::new("not-utf8");
+    let dir = scratch.0.join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+    let model = dir.join("missing.gguf");
+    let (lines, _, code) = worker(&[
+        std::ffi::OsStr::new("--native"),
+        dir.as_os_str(),
+        std::ffi::OsStr::new("--model"),
+        model.as_os_str(),
+    ]);
+    assert_eq!(
+        lines,
+        vec![error(&format!("no model at {}", model.display()))]
     );
     assert_eq!(code, Some(1));
 }
@@ -275,7 +322,8 @@ fn native_stdout_goes_to_stderr_not_the_protocol() {
         .collect();
     assert_eq!(kinds, ["devices", "loaded", "text", "devices"]);
     assert_eq!(worker.child.wait().unwrap().code(), Some(0));
-    let stderr: String = worker.stderr.try_iter().collect();
+    // To its end: the thread that forwards it may not have yet.
+    let stderr: String = worker.stderr.iter().collect();
     assert!(stderr.contains("MARKER: native code talking"), "{stderr}");
 }
 
