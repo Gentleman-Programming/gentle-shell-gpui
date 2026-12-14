@@ -459,6 +459,7 @@ pub(crate) fn bind_keys_from(user: keymap::Keymap, cx: &mut App) -> Vec<String> 
     *native_leader_setting(cx).borrow_mut() = user.leader.clone();
     cx.bind_keys(pane_mode_bindings());
     files::bind_keys(cx);
+    crate::shared::note_editor::bind_keys(cx);
     workspace::sidebars::bind_keys(cx);
     crate::features::canvas::bind_keys(cx);
     crate::features::terminal::bind_keys(cx);

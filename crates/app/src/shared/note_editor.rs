@@ -35,6 +35,22 @@ pub fn color_of(kinds: &[NoteKind], name: &str) -> Hsla {
         .map_or_else(ui::muted, |k| kind_color(&k.color))
 }
 
+actions!(note_editor, [NextKind, PreviousKind]);
+
+const CONTEXT: &str = "NoteEditor";
+
+/// Bind Tab / Shift+Tab to the kind actions. The text input and the window
+/// root bind Tab themselves (indent, focus traversal) and a binding is
+/// matched before any key handler, so the editor needs bindings of its own
+/// in its key context. Called from the app's key setup, which runs again
+/// whenever the keymap reloads.
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("tab", NextKind, Some(CONTEXT)),
+        KeyBinding::new("shift-tab", PreviousKind, Some(CONTEXT)),
+    ]);
+}
+
 /// What the editor tells its host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NoteEditorEvent {
@@ -48,6 +64,9 @@ pub struct NoteEditor {
     /// Asks only for a follow-up text (reopening a note): no kind chips.
     follow_up: bool,
     input: Entity<TextareaState>,
+    /// The caret goes to the input when it first renders: the host that
+    /// opened the editor (a click on "+") may take the focus back before.
+    focus_pending: bool,
     texts: EditorTexts,
     _input: Subscription,
 }
@@ -117,6 +136,7 @@ impl NoteEditor {
             kind: at,
             follow_up: false,
             input,
+            focus_pending: true,
             _input: events,
             texts: EditorTexts {
                 save: language::text(cx, "review_notes.editor.save"),
@@ -205,7 +225,10 @@ impl NoteEditor {
 }
 
 impl Render for NoteEditor {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.focus_pending) {
+            self.input.update(cx, |state, cx| state.focus(window, cx));
+        }
         let chips = self.kinds.iter().enumerate().map(|(ix, kind)| {
             let color = kind_color(&kind.color);
             let selected = ix == self.kind;
@@ -229,6 +252,9 @@ impl Render for NoteEditor {
             .border_b_1()
             .border_color(ui::border())
             .text_size(rems(12. / 16.))
+            .key_context(CONTEXT)
+            .on_action(cx.listener(|this, _: &NextKind, _, cx| this.cycle_kind(false, cx)))
+            .on_action(cx.listener(|this, _: &PreviousKind, _, cx| this.cycle_kind(true, cx)))
             .capture_key_down(cx.listener(Self::on_key))
             .when(!self.follow_up, |d| {
                 d.child(h_flex().flex_wrap().gap_1().children(chips))
@@ -541,6 +567,102 @@ mod tests {
             "Tab types nothing"
         );
         assert!(seen.borrow().is_empty());
+    }
+
+    /// The editor as the UI opens it: app keys bound, nothing focused by hand.
+    fn open_like_ui(cx: &mut TestAppContext) -> (Entity<NoteEditor>, &mut VisualTestContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::app::bind_keys_from(Default::default(), cx);
+        });
+        let mut built = None;
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let editor = cx.new(|cx| NoteEditor::new(kinds(), None, "", window, cx));
+            built = Some(editor.clone());
+            gpui_kit::base::Root::new(editor, window, cx)
+        });
+        (built.expect("the editor was built"), cx)
+    }
+
+    #[gpui::test]
+    fn opening_the_editor_puts_the_caret_in_the_input(cx: &mut TestAppContext) {
+        let (editor, cx) = open_like_ui(cx);
+        cx.simulate_keystrokes("a b c");
+        assert_eq!(editor.read_with(cx, |e, cx| e.text(cx)), "abc");
+    }
+
+    #[gpui::test]
+    fn tab_and_shift_tab_cycle_the_kind_with_the_apps_real_key_bindings(cx: &mut TestAppContext) {
+        let (editor, cx) = open_like_ui(cx);
+        let kind = |cx: &mut VisualTestContext| editor.read_with(cx, |e, _| e.kind().to_string());
+        cx.simulate_keystrokes("x tab");
+        assert_eq!(kind(cx), "Suggestion");
+        cx.simulate_keystrokes("shift-tab shift-tab");
+        assert_eq!(kind(cx), "Nit");
+        assert_eq!(
+            editor.read_with(cx, |e, cx| e.text(cx)),
+            "x",
+            "Tab types nothing"
+        );
+    }
+
+    #[gpui::test]
+    fn tab_still_cycles_after_the_keymap_is_applied_again(cx: &mut TestAppContext) {
+        let (editor, cx) = open_like_ui(cx);
+        cx.update(|_, cx| {
+            crate::app::bind_keys_from(Default::default(), cx);
+        });
+        cx.simulate_keystrokes("tab");
+        assert_eq!(
+            editor.read_with(cx, |e, _| e.kind().to_string()),
+            "Suggestion"
+        );
+        cx.simulate_keystrokes("shift-tab");
+        assert_eq!(editor.read_with(cx, |e, _| e.kind().to_string()), "Problem");
+    }
+
+    /// A host that opens the editor on a click and keeps the focus, as the
+    /// diff does when "+" is pressed.
+    struct Host {
+        focus: gpui_kit::FocusHandle,
+        editor: Option<Entity<NoteEditor>>,
+    }
+
+    impl gpui_kit::Render for Host {
+        fn render(
+            &mut self,
+            _: &mut gpui_kit::Window,
+            _: &mut gpui_kit::Context<Self>,
+        ) -> impl gpui_kit::IntoElement {
+            use gpui_kit::{InteractiveElement as _, ParentElement as _};
+            gpui_kit::div()
+                .track_focus(&self.focus)
+                .children(self.editor.clone())
+        }
+    }
+
+    #[gpui::test]
+    fn the_input_has_the_caret_even_when_the_host_takes_the_focus_back(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (host, cx) = cx.add_window_view(|_, cx| Host {
+            focus: cx.focus_handle(),
+            editor: None,
+        });
+        cx.update(|window, cx| {
+            let focus = host.read(cx).focus.clone();
+            window.focus(&focus, cx);
+        });
+        cx.update(|window, cx| {
+            host.update(cx, |host, cx| {
+                host.editor = Some(cx.new(|cx| NoteEditor::new(kinds(), None, "", window, cx)));
+                let focus = host.focus.clone();
+                window.focus(&focus, cx);
+                cx.notify();
+            });
+        });
+        cx.simulate_keystrokes("a b");
+        let editor = host.read_with(cx, |h, _| h.editor.clone().unwrap());
+        assert_eq!(editor.read_with(cx, |e, cx| e.text(cx)), "ab");
     }
 
     #[gpui::test]
