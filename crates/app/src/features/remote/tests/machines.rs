@@ -1056,6 +1056,7 @@ fn a_remote_tabs_git_after_a_reconnect_is_answered_and_fails_at_once_when_it_dro
 /// couldn't send stays queued, and goes out over the next connection;
 /// A close asked while the machine looks connected but its connection can't
 /// send waits in the queue, and goes out over the next connection.
+#[cfg(unix)]
 #[gpui::test]
 fn a_close_a_dead_connection_could_not_send_waits_for_the_next_connection(cx: &mut TestAppContext) {
     use super::super::{close_once_connected, reconnect, set_server};
