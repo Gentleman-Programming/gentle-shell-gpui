@@ -5,7 +5,9 @@
 //! test reads ([`super::this_machine`]); its answers are fed as it would
 //! send them. No Shell voice domain is offered on these tabs.
 
-use gentle_core::voice::{ComposerEngine, VoiceError, VoicePhase};
+use gentle_core::voice::ComposerEngine;
+#[cfg(unix)]
+use gentle_core::voice::{VoiceError, VoicePhase};
 use gpui_kit::{Entity, TestAppContext, VisualTestContext};
 use pi_rpc::desktop_rpc::{PROMPT_COMMAND, SCHEMA, WIDGET_KEY};
 use serde_json::json;
@@ -46,10 +48,12 @@ fn without_voice_domain(view: &Entity<SessionView>, cx: &mut VisualTestContext) 
     });
 }
 
+#[cfg(unix)]
 fn phase(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> VoicePhase {
     view.read_with(cx, |view, _| view.desktop.voice().machine().phase())
 }
 
+#[cfg(unix)]
 fn error(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> Option<VoiceError> {
     view.read_with(cx, |view, _| view.desktop.voice().machine().error())
 }
@@ -129,6 +133,7 @@ fn caret_to_end(view: &Entity<SessionView>, cx: &mut VisualTestContext) {
     });
 }
 
+#[cfg(unix)]
 /// Toggle the mic and let what it does run.
 fn toggle(view: &Entity<SessionView>, cx: &mut VisualTestContext) {
     view.update(cx, |view, cx| view.toggle_voice(cx));
