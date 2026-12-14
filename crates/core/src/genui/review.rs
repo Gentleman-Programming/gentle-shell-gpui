@@ -887,13 +887,17 @@ impl Editable for Review {
             }
             Change::EditNote { id, kind, text } => {
                 let next = self.notes.iter().map(|n| n.updated).max().unwrap_or(0) + 1;
-                let text = clean_comment(Some(text)).ok_or("a note needs a text")?;
+                let text = clean_comment(Some(text)).ok_or("a note needs a kind and a text")?;
+                let kind = truncate(kind.trim(), MAX_KIND);
+                if kind.is_empty() {
+                    return Err("a note needs a kind and a text".into());
+                }
                 let note = self
                     .notes
                     .iter_mut()
                     .find(|n| n.id == *id)
                     .ok_or_else(|| format!("unknown note \"{id}\""))?;
-                note.kind = truncate(kind.trim(), MAX_KIND);
+                note.kind = kind;
                 note.text = text;
                 note.updated = next;
             }
@@ -1446,6 +1450,30 @@ mod tests {
                 MAX_NOTES + 1
             )]
         );
+    }
+
+    #[test]
+    fn editing_a_note_rejects_an_empty_kind_like_adding_one() {
+        let mut review = sample();
+        review
+            .apply(&Change::AddNote(note(
+                "n1",
+                "a",
+                NoteSide::Modified,
+                None,
+                "keep",
+            )))
+            .unwrap();
+        let before = review.notes[0].clone();
+        let err = review
+            .apply(&Change::EditNote {
+                id: "n1".into(),
+                kind: "  ".into(),
+                text: "other".into(),
+            })
+            .unwrap_err();
+        assert_eq!(err, "a note needs a kind and a text");
+        assert_eq!(review.notes[0], before);
     }
 
     #[test]
