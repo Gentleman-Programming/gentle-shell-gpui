@@ -1313,6 +1313,8 @@ function reviewNotes(raw: unknown, fail: (message: string) => undefined): Json[]
 	raw.slice(0, REVIEW_NOTES).forEach((note, i) => {
 		const ok = isObject(note) && typeof note.id === "string" && note.id !== "" && typeof note.kind === "string" && typeof note.text === "string";
 		if (!ok) return fail(`note ${i + 1} needs an id, a kind and a text`);
+		// The app drops a note with an empty kind or text and then refuses the whole review.
+		if ((note.kind as string).trim() === "" || (note.text as string).trim() === "") return fail(`note ${i + 1} needs a non-empty kind and text`);
 		if (ids.has(note.id as string)) return fail(`duplicate note "${note.id}"`);
 		ids.add(note.id as string);
 		notes.push(note as Json);
