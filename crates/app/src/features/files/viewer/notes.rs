@@ -1051,22 +1051,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&rig.data);
     }
 
-    fn draft_editor(
-        rig: &Rig,
-        cx: &VisualTestContext,
-    ) -> Entity<crate::shared::note_editor::NoteEditor> {
-        rig.view.read_with(cx, |v, _| {
-            v.notes
-                .as_ref()
-                .unwrap()
-                .draft
-                .as_ref()
-                .unwrap()
-                .editor
-                .clone()
-        })
-    }
-
     fn add_note(
         rig: &Rig,
         cx: &mut VisualTestContext,
