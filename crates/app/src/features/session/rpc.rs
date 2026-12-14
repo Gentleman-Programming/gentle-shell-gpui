@@ -20,13 +20,16 @@ use super::state::desktop::permission::Applied as PermissionApplied;
 use super::state::desktop::review::Applied as ReviewApplied;
 use super::state::desktop::subscription::Applied as SubscriptionApplied;
 use super::state::desktop::supervision::Applied as SupervisionApplied;
+use super::state::desktop::voice::Applied as VoiceApplied;
 use super::state::desktop::{self, Applied as DesktopApplied, Send as DesktopSend};
 use super::state::{BackendStatus, Link, ModelInfo, Preload, Provisional};
 use super::{SessionEvent, SessionView, attachments, builtins};
 use crate::features::profiles::{
     ConfigChange, ConfigFailure, ConfigOutcome, ConfigSupport, ConfigTicket, ProfileApply,
 };
+use crate::shared::language;
 use gentle_core::transcript::NoticeLevel;
+use gentle_core::voice::VoicePhase;
 
 /// How long a Desktop request may stay unanswered before the tab drops it.
 /// The extension answers from the same session, so this only fires when
@@ -278,6 +281,11 @@ impl SessionView {
     /// Send the next queued config request once the channel is free, then
     /// collect the default model and pump the reads queue. Both queues share one slot.
     pub(super) fn sync_config(&mut self, cx: &mut Context<Self>) {
+        // A sleeping session starts its agent for any message: the tab asks
+        // it nothing of its own (`sleep.rs`).
+        if !self.asks_on_its_own() {
+            return;
+        }
         let applied = self.desktop.config_pump();
         if !applied.sends.is_empty() || applied.report.is_some() {
             self.apply_config(applied, cx);
@@ -316,6 +324,9 @@ impl SessionView {
 
     /// Send an owed job output or thread read once the channel is free.
     pub(super) fn sync_output(&mut self, cx: &mut Context<Self>) {
+        if !self.asks_on_its_own() {
+            return;
+        }
         let applied = self.desktop.output_pump();
         if !applied.sends.is_empty() {
             self.apply_output(applied, cx);
@@ -381,9 +392,82 @@ impl SessionView {
 
     /// Send what the review slice owes once the channel is free.
     pub(super) fn sync_review(&mut self, cx: &mut Context<Self>) {
+        if !self.asks_on_its_own() {
+            return;
+        }
         let applied = self.desktop.review_pump();
         if !applied.sends.is_empty() || applied.report.is_some() {
             self.apply_review(applied, cx);
+        }
+    }
+
+    /// Act on a voice decision: say what failed through the tab's report
+    /// path, notify a new error code without blocking anything, write the
+    /// live partial into the draft's provisional region, and commit the
+    /// one-shot transcript over that region. A send the user asked for while
+    /// recording submits once the commit lands; an empty or failed outcome
+    /// removes the provisional, keeps the draft and never submits.
+    pub(super) fn apply_voice(&mut self, applied: VoiceApplied, cx: &mut Context<Self>) {
+        if let Some(report) = applied.report {
+            let words = desktop::voice::Words::read(cx);
+            self.transcript
+                .notice(NoticeLevel::Warning, report.message(&words));
+        }
+        self.send_desktop(applied.sends, cx);
+        // A gap seen while the voice request was in flight is due now that
+        // it settled or rolled back.
+        let resync = self.desktop.flush_resync();
+        self.send_desktop(resync, cx);
+        if let Some(code) = applied.error {
+            let message = language::text(cx, super::voice::error_key(code));
+            self.toast(Notification::warning(message), cx);
+            // A failed outcome never submits: the provisional leaves and the
+            // user's draft stays as it was.
+            if self.voice_send_pending || self.voice_provisional.is_some() {
+                self.voice_send_pending = false;
+                self.in_window(cx, |this, window, cx| {
+                    this.voice_remove_provisional(window, cx);
+                });
+            }
+        }
+        if let Some(partial) = applied.partial {
+            self.in_window(cx, move |this, window, cx| {
+                this.voice_write_partial(partial, window, cx);
+            });
+        }
+        if let Some(transcript) = applied.transcript {
+            let truncated = transcript.truncated;
+            self.in_window(cx, move |this, window, cx| {
+                let committed = this.commit_dictation(transcript.text, window, cx);
+                if truncated {
+                    let note = language::text(cx, "session.voice.truncated");
+                    this.toast(Notification::warning(note), cx);
+                }
+                if this.voice_send_pending {
+                    this.voice_send_pending = false;
+                    if committed {
+                        this.submit(window, cx);
+                    }
+                }
+            });
+        } else if self.desktop.voice().machine().phase() == VoicePhase::Idle
+            && self.voice_provisional.is_some()
+        {
+            // Recording ended without a delivery (a cancel, a failure, a
+            // reset): the provisional leaves with it.
+            self.in_window(cx, |this, window, cx| {
+                this.voice_remove_provisional(window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    /// Send what the voice slice owes once the channel is free: the user's
+    /// action first, then the status read the probe or a rollback owes.
+    pub(super) fn sync_voice(&mut self, cx: &mut Context<Self>) {
+        let applied = self.desktop.voice_pump();
+        if !applied.sends.is_empty() || applied.report.is_some() {
+            self.apply_voice(applied, cx);
         }
     }
 
@@ -581,6 +665,7 @@ impl SessionView {
     /// probe.
     pub(super) fn reset_desktop_channel(&mut self) {
         self.desktop.reset();
+        self.voice_detach();
     }
 
     /// Cancel one running background job over `cancel_job`. There is no job
@@ -755,6 +840,16 @@ impl SessionView {
                 let applied = self.desktop.reads_expire(generation);
                 self.apply_reads(applied, cx);
             }
+            // The voice slice owns its timers: roll its request back and
+            // say what happened.
+            DesktopMethod::VoiceStatus
+            | DesktopMethod::VoiceInstall
+            | DesktopMethod::VoiceStart
+            | DesktopMethod::VoiceStop
+            | DesktopMethod::VoiceCancel => {
+                let applied = self.desktop.voice_expire(generation);
+                self.apply_voice(applied, cx);
+            }
         }
         // Whichever request was dropped, the shared slot may be free for the
         // next queued config request or screen read, review change or owed
@@ -762,6 +857,7 @@ impl SessionView {
         self.sync_config(cx);
         self.sync_review(cx);
         self.sync_output(cx);
+        self.sync_voice(cx);
     }
 
     /// Pi answered the outer prompt: hand the disposition to the slice that
@@ -834,10 +930,21 @@ impl SessionView {
                 let applied = self.desktop.reads_outer(generation, handled);
                 self.apply_reads(applied, cx);
             }
+            // As in `expire_desktop`: the voice slice rolls its own request
+            // back when Pi did not take the prompt.
+            DesktopMethod::VoiceStatus
+            | DesktopMethod::VoiceInstall
+            | DesktopMethod::VoiceStart
+            | DesktopMethod::VoiceStop
+            | DesktopMethod::VoiceCancel => {
+                let applied = self.desktop.voice_outer(generation, handled);
+                self.apply_voice(applied, cx);
+            }
         }
         self.sync_config(cx);
         self.sync_review(cx);
         self.sync_output(cx);
+        self.sync_voice(cx);
     }
 
     /// Pi's command list: what the `/` menu offers, and the discovery that
@@ -961,7 +1068,7 @@ impl SessionView {
     }
 
     /// What `get_state` says of the model, thinking, name and compaction.
-    fn apply_state(&mut self, state: &Value) {
+    pub(super) fn apply_state(&mut self, state: &Value) {
         self.models.current = ModelInfo::parse(&state["model"]);
         self.models.thinking = state["thinkingLevel"].as_str().unwrap_or("off").to_string();
         self.session_name = state["sessionName"].as_str().map(str::to_string);
@@ -981,6 +1088,7 @@ impl SessionView {
     /// the events that said so may never have reached the tab.
     pub(super) fn apply_snapshot(&mut self, snapshot: &Value, cx: &mut Context<Self>) {
         self.reconnecting = false;
+        self.waking = None;
         let all = snapshot["messages"].as_array();
         let messages = all.filter(|messages| !messages.is_empty());
         let session = &snapshot["state"]["sessionId"];
@@ -1447,9 +1555,10 @@ impl SessionView {
                 };
                 match data["text"].as_str().filter(|t| !t.trim().is_empty()) {
                     Some(text) => this.copy_text(text.to_string(), cx),
-                    None => {
-                        this.toast(Notification::warning("There is no answer to copy yet."), cx)
-                    }
+                    None => this.toast(
+                        Notification::warning(language::text(cx, "session.copy.no_answer")),
+                        cx,
+                    ),
                 }
             },
         );
