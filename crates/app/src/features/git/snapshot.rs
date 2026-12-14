@@ -1,15 +1,16 @@
 //! The right rail's and file tree's change list: porcelain v1 status and
-//! numstat, with untracked files' line counts read from disk and cached.
+//! numstat, with untracked files' line counts read from disk and cached
+//! (not on another machine, whose files aren't this computer's).
 
 use std::path::Path;
 
 use gentle_core::git::status::{GitSnapshot, parse_numstat, parse_status};
 use pi_rpc::file_cache::{FileCache, Stamp};
 
-use super::git;
+use super::{Folder, git};
 
 /// `None` when `cwd` is not inside a git work tree.
-pub fn snapshot(cwd: &Path) -> Option<GitSnapshot> {
+pub fn snapshot(cwd: &Folder) -> Option<GitSnapshot> {
     let status = git(
         cwd,
         &[
@@ -56,7 +57,7 @@ pub fn snapshot(cwd: &Path) -> Option<GitSnapshot> {
     for file in &mut files {
         if let Some(&(added, removed)) = stats.get(&file.path) {
             (file.added, file.removed) = (added, removed);
-        } else if file.status == '?' {
+        } else if file.status == '?' && !cwd.is_remote() {
             file.added = count_lines(&cwd.join(&file.path));
             file.removed = Some(0);
         }
@@ -137,7 +138,7 @@ mod tests {
         let snapshot = snapshot(&dir).unwrap();
 
         let unchanged = std::fs::read(dir.join(".git/index")).unwrap() == index;
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(dir.path());
         assert_eq!(snapshot.branch.as_deref(), Some("main"));
         let files: Vec<_> = snapshot
             .files

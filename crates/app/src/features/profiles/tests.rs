@@ -18,6 +18,7 @@ use pi_rpc::desktop_rpc::{
 };
 use serde_json::{Value, json};
 
+use super::actions::{export_folder, missing_sign_in, notes_besides};
 use super::apply::{
     SettingsWrite, apply_orchestrator_settings, make_default, sha256_hex, update_managed_ownership,
 };
@@ -1482,6 +1483,87 @@ fn not_applied_and_session_answers_carry_their_notes() {
     assert!(port.sets.is_empty());
 }
 
+/// Gentle Shell's note when the session could not switch to `provider`.
+fn no_authentication(provider: &str) -> ProfileNote {
+    ProfileNote {
+        level: ProfileNoteLevel::Info,
+        text: format!(
+            "Applied profile \"openai\".\nno authentication is configured for {provider}; \
+             this session keeps its current model."
+        ),
+    }
+}
+
+#[test]
+fn a_model_kept_for_want_of_a_sign_in_names_the_provider() {
+    use ProfileApplyMode::{Default, Session};
+    let profile = ("openai", "gpt-6.1-sol");
+    let glm = Some(("zai", "glm-5.3"));
+    // Use in this session: the provider offers none of the session's models,
+    // whether or not the session's model is known (before a switch).
+    for current in [glm, None] {
+        assert_eq!(
+            missing_sign_in(profile, current, &["zai"], &[], Session),
+            Some("openai".into())
+        );
+    }
+    // Gentle Shell says so, whatever the models list (Make default too).
+    for mode in [Session, Default] {
+        assert_eq!(
+            missing_sign_in(
+                profile,
+                glm,
+                &["zai", "openai"],
+                &[no_authentication("openai")],
+                mode
+            ),
+            Some("openai".into())
+        );
+    }
+    // Make default without that note may not touch the session.
+    assert_eq!(missing_sign_in(profile, glm, &["zai"], &[], Default), None);
+    // Another provider's note is not this one's.
+    assert_eq!(
+        missing_sign_in(
+            profile,
+            glm,
+            &["zai", "openai"],
+            &[no_authentication("openai-codex")],
+            Session
+        ),
+        None
+    );
+    // Signed in there, or already on the profile's model: nothing to warn.
+    assert_eq!(
+        missing_sign_in(profile, glm, &["zai", "openai"], &[], Session),
+        None
+    );
+    assert_eq!(
+        missing_sign_in(profile, Some(profile), &["zai"], &[], Session),
+        None
+    );
+    // No models reported yet: nothing is known to be missing.
+    assert_eq!(missing_sign_in(profile, glm, &[], &[], Session), None);
+}
+
+#[test]
+fn notes_besides_drop_only_the_providers_no_authentication_line() {
+    let routes = ProfileNote {
+        level: ProfileNoteLevel::Info,
+        text: "Subagent routes follow \"openai\".".into(),
+    };
+    assert_eq!(
+        notes_besides(&[routes, no_authentication("openai")], "openai"),
+        "Subagent routes follow \"openai\". Applied profile \"openai\"."
+    );
+    // Another provider's line stays.
+    assert_eq!(
+        notes_besides(&[no_authentication("zai")], "openai"),
+        "Applied profile \"openai\".\nno authentication is configured for zai; this session \
+         keeps its current model."
+    );
+}
+
 #[test]
 fn a_shell_apply_holds_every_write_until_it_answers() {
     let mut port = FakePort::default();
@@ -1674,7 +1756,7 @@ fn reported_agents_join_only_the_roots_gentle_shell_does_not_read() {
         "defaultOrchestrator": { "status": "set", "model": "openai/gpt-5", "thinking": "high" }
     }))
     .unwrap();
-    let names = reported_names(&definitions, &env);
+    let names = reported_names(&definitions, Some(&env));
     // The same names the file discovery finds, from the Shell where it reads.
     assert_eq!(names, assignment_names(&discover_agents(&env)));
     assert!(names.iter().any(|name| name == "project-covered"));
@@ -1726,7 +1808,7 @@ fn agents_that_say_where_they_came_from_are_the_whole_list() {
         entry("local", "project", Some("project")),
     ]));
     assert_eq!(
-        reported_names(&sourced, &env),
+        reported_names(&sourced, Some(&env)),
         assignment_names_of(["jd-judge-a", "explore", "local"])
     );
 
@@ -1739,7 +1821,7 @@ fn agents_that_say_where_they_came_from_are_the_whole_list() {
         ]));
         assert!(!mixed.lists_every_root(), "{odd:?}");
         assert_eq!(
-            reported_names(&mixed, &env),
+            reported_names(&mixed, Some(&env)),
             assignment_names_of(["also-on-disk", "explore", "on-disk", "worker"]),
             "{odd:?}"
         );
@@ -1766,4 +1848,21 @@ fn publishing_toggles_the_repo_pin_layer_by_name() {
     );
     assert_eq!(write, ConfigWrite::clear_pin(PinSource::Repo));
     assert!(repo_pin_write(None, "team").is_err(), "outside a worktree");
+}
+
+/// Export opens in Gentle Shell's config home on this computer, so
+/// `/gentle:profiles import` finds it, and nowhere before the homes are
+/// resolved; only another machine's tab, which has none here, opens in the
+/// home folder.
+#[test]
+fn export_opens_in_the_config_home_here_and_the_home_folder_only_for_a_remote_tab() {
+    let config = std::path::Path::new("/config");
+    let home = || Some(PathBuf::from("/home"));
+    assert_eq!(
+        export_folder(Some(config), false, home()),
+        Some(config.to_path_buf())
+    );
+    assert_eq!(export_folder(None, false, home()), None, "not resolved yet");
+    assert_eq!(export_folder(None, true, home()), home());
+    assert_eq!(export_folder(None, true, None), None);
 }

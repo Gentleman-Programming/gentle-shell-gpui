@@ -30,3 +30,8 @@ httparse = "1.10"
 # through pi-rpc and the app.
 base64 = "0.22"
 ureq = { version = "3", features = ["platform-verifier"] }
+
+[target.'cfg(unix)'.dependencies]
+# PTY and controlling-terminal syscalls (Linux and macOS terminals); already
+# pinned in Cargo.lock.
+libc = "0.2"

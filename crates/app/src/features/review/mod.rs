@@ -58,6 +58,12 @@ impl ReviewView {
         &self.opened
     }
 
+    #[cfg(all(test, unix))]
+    pub(crate) fn shown_diff(&self) -> Option<&std::path::Path> {
+        self.diff.as_ref()?;
+        self.shown.as_deref()
+    }
+
     /// The review of the repository `cwd` is in, showing the first changed
     /// file's diff once its status is read. It opens at once: git names the
     /// repository's top level in the background, and the changes list comes
@@ -67,7 +73,10 @@ impl ReviewView {
         let root = cx.spawn_in(window, async move |this, cx| {
             let root = cx
                 .background_executor()
-                .spawn(async move { crate::features::git::toplevel(&folder).unwrap_or(folder) })
+                .spawn(async move {
+                    crate::features::git::toplevel(&crate::features::git::Folder::here(&folder))
+                        .map_or(folder, |top| top.to_path_buf())
+                })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| this.attach(root, window, cx));
         });
@@ -302,7 +311,11 @@ mod tests {
         ));
         let sub = dir.join("crates").join("app");
         std::fs::create_dir_all(&sub).unwrap();
-        crate::features::git::run(&dir, &["init", "-q", "-b", "main"]).unwrap();
+        crate::features::git::run(
+            &crate::features::git::Folder::here(&dir),
+            &["init", "-q", "-b", "main"],
+        )
+        .unwrap();
         let top = std::fs::canonicalize(&dir).unwrap();
 
         let cx = cx.add_empty_window();

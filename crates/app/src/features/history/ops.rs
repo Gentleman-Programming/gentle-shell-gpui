@@ -2,12 +2,11 @@
 //! for a name or a message, and the confirmations before what can't be
 //! undone.
 
-use std::path::Path;
-
 use gentle_core::git::ops::{InProgress, PullMode, ResetMode, explain_prompt, replace_subject};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
 
 use super::{HistoryView, Outcome};
@@ -74,7 +73,7 @@ impl HistoryView {
         &mut self,
         doing: &'static str,
         done: impl Into<String>,
-        job: impl FnOnce(&Path) -> Result<(), String> + Send + 'static,
+        job: impl FnOnce(&git::Folder) -> Result<(), String> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
         if self.busy.is_some() {
@@ -398,20 +397,46 @@ impl HistoryView {
         .detach();
     }
 
+    /// Say, in a notification, why what would open on this computer (an
+    /// agent, an editor) doesn't for another machine's repository; whether
+    /// it is one.
+    pub(super) fn say_why_not_here(&self, window: &mut Window, cx: &mut App) -> bool {
+        let Some(machine) = self.toplevel.machine() else {
+            return false;
+        };
+        let reason = crate::features::remote::opens_later(machine.name(), cx);
+        window.push_notification(Notification::info(reason), cx);
+        true
+    }
+
     pub(super) fn explain(&self, short: &str, subject: &str, window: &mut Window, cx: &mut App) {
+        // An agent here can't read another machine's repository.
+        if self.say_why_not_here(window, cx) {
+            return;
+        }
         window.dispatch_action(
             Box::new(AskAgent {
-                cwd: self.toplevel.clone(),
+                cwd: self.toplevel.to_path_buf(),
                 prompt: explain_prompt(short, subject),
             }),
             cx,
         );
     }
 
+    /// A terminal in the repository's folder, on the machine it is on.
     pub(super) fn open_terminal(&self, window: &mut Window, cx: &mut App) {
+        if let Some(machine) = self.toplevel.machine() {
+            let action = crate::features::remote::OpenTerminal {
+                machine: machine.fingerprint().to_owned(),
+                name: machine.name().to_owned(),
+                cwd: self.toplevel.path().to_string_lossy().into_owned(),
+            };
+            window.dispatch_action(Box::new(action), cx);
+            return;
+        }
         window.dispatch_action(
             Box::new(OpenTerminalAt {
-                cwd: self.toplevel.clone(),
+                cwd: self.toplevel.to_path_buf(),
             }),
             cx,
         );
@@ -421,9 +446,19 @@ impl HistoryView {
         let Some(commit) = self.selected_commit() else {
             return;
         };
+        // Another machine's repository: its diff is read there.
+        if self.toplevel.is_remote() {
+            let open = crate::features::remote::OpenDiff {
+                root: self.toplevel.clone(),
+                path,
+                commit: Some((commit.hash.clone(), commit.parents.first().cloned())),
+            };
+            window.dispatch_action(Box::new(open), cx);
+            return;
+        }
         window.dispatch_action(
             Box::new(OpenCommitDiff {
-                root: self.toplevel.clone(),
+                root: self.toplevel.to_path_buf(),
                 path: path.into(),
                 commit: commit.hash.clone(),
                 parent: commit.parents.first().cloned(),

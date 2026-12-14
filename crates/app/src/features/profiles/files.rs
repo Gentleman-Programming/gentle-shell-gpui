@@ -282,12 +282,12 @@ pub(super) fn orchestrator_route(orchestrator: &DefaultOrchestrator) -> Option<R
 /// The screen's assignment names from what Gentle Shell reported. An answer
 /// that says where each agent came from lists every root `/gentle:profiles`
 /// does, so it is the whole list; an older Shell's (no `source`) is joined
-/// with the agents of the roots its read does not cover, read from `env`.
-pub(super) fn reported_names(definitions: &AgentDefinitions, env: &Env) -> Vec<String> {
-    let uncovered = if definitions.lists_every_root() {
-        Vec::new()
-    } else {
-        uncovered_agents(env)
+/// with the agents of the roots its read does not cover, read from `env`
+/// (none for another machine's Shell: those roots are not on this computer).
+pub(super) fn reported_names(definitions: &AgentDefinitions, env: Option<&Env>) -> Vec<String> {
+    let uncovered = match env {
+        Some(env) if !definitions.lists_every_root() => uncovered_agents(env),
+        _ => Vec::new(),
     };
     let reported: Vec<String> = definitions
         .agents

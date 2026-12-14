@@ -2,16 +2,14 @@
 //! what acts on it (stage, unstage, discard, stash, commit, push), plus the
 //! last commit message and the staged diff.
 
-use std::path::Path;
-
 use gentle_core::git::status::{EntryKind, StatusEntry, WorkTree, parse_status_v2};
 use gentle_core::git::truncate_diff;
 
-use super::{git, run};
+use super::{Folder, git, run};
 
 /// The work tree of the repository at `toplevel`, with each entry's staged
 /// and unstaged line counts; `None` outside one.
-pub fn work_tree(toplevel: &Path) -> Option<WorkTree> {
+pub fn work_tree(toplevel: &Folder) -> Option<WorkTree> {
     let mut tree = git(
         toplevel,
         &[
@@ -41,7 +39,7 @@ pub fn work_tree(toplevel: &Path) -> Option<WorkTree> {
 
 /// Run `args` on `paths`, which are file names from `git status`: taken
 /// literally, so a name with `[`, `*` or `?` never matches other files.
-fn run_with(cwd: &Path, args: &[&str], paths: &[String]) -> Result<(), String> {
+fn run_with(cwd: &Folder, args: &[&str], paths: &[String]) -> Result<(), String> {
     let mut all: Vec<&str> = vec!["--literal-pathspecs"];
     all.extend(args);
     all.push("--");
@@ -49,15 +47,15 @@ fn run_with(cwd: &Path, args: &[&str], paths: &[String]) -> Result<(), String> {
     run(cwd, &all).map(drop)
 }
 
-fn has_head(toplevel: &Path) -> bool {
+fn has_head(toplevel: &Folder) -> bool {
     git(toplevel, &["rev-parse", "--verify", "-q", "HEAD"]).is_some()
 }
 
-pub fn stage(toplevel: &Path, paths: &[String]) -> Result<(), String> {
+pub fn stage(toplevel: &Folder, paths: &[String]) -> Result<(), String> {
     run_with(toplevel, &["add", "-A"], paths)
 }
 
-pub fn unstage(toplevel: &Path, paths: &[String]) -> Result<(), String> {
+pub fn unstage(toplevel: &Folder, paths: &[String]) -> Result<(), String> {
     if has_head(toplevel) {
         run_with(toplevel, &["restore", "--staged"], paths)
     } else {
@@ -66,11 +64,11 @@ pub fn unstage(toplevel: &Path, paths: &[String]) -> Result<(), String> {
 }
 
 /// Stage every tracked file's edits; untracked files stay out.
-pub fn stage_tracked(toplevel: &Path) -> Result<(), String> {
+pub fn stage_tracked(toplevel: &Folder) -> Result<(), String> {
     run(toplevel, &["add", "-u"]).map(drop)
 }
 
-pub fn unstage_all(toplevel: &Path) -> Result<(), String> {
+pub fn unstage_all(toplevel: &Folder) -> Result<(), String> {
     if has_head(toplevel) {
         run(toplevel, &["reset", "-q"]).map(drop)
     } else {
@@ -81,7 +79,7 @@ pub fn unstage_all(toplevel: &Path) -> Result<(), String> {
 /// Throw away one side of an entry. Unstaged: the worktree goes back to the
 /// index (untracked files are deleted). Staged: index and worktree go back
 /// to HEAD (a staged new file is deleted).
-pub fn discard(toplevel: &Path, entry: &StatusEntry, staged: bool) -> Result<(), String> {
+pub fn discard(toplevel: &Folder, entry: &StatusEntry, staged: bool) -> Result<(), String> {
     let path = vec![entry.path.clone()];
     if !staged {
         return match entry.kind {
@@ -109,7 +107,7 @@ pub fn discard(toplevel: &Path, entry: &StatusEntry, staged: bool) -> Result<(),
 }
 
 /// How many stashes the repository keeps.
-pub fn stash_count(toplevel: &Path) -> usize {
+pub fn stash_count(toplevel: &Folder) -> usize {
     git(
         toplevel,
         &["--no-optional-locks", "stash", "list", "--format=%gd"],
@@ -118,7 +116,7 @@ pub fn stash_count(toplevel: &Path) -> usize {
 }
 
 /// Stash every change, untracked files included.
-pub fn stash_push(toplevel: &Path, message: &str) -> Result<(), String> {
+pub fn stash_push(toplevel: &Folder, message: &str) -> Result<(), String> {
     let mut args = vec!["stash", "push", "--include-untracked"];
     if !message.trim().is_empty() {
         args.extend(["-m", message.trim()]);
@@ -128,7 +126,7 @@ pub fn stash_push(toplevel: &Path, message: &str) -> Result<(), String> {
 
 /// `git commit`; an amend with an empty summary keeps the old message.
 pub fn commit(
-    toplevel: &Path,
+    toplevel: &Folder,
     summary: &str,
     description: &str,
     amend: bool,
@@ -154,7 +152,7 @@ pub fn commit(
 
 /// `git push`, publishing the branch to a remote first when it has no
 /// upstream (`origin` if present, else the only/first remote).
-pub fn push(toplevel: &Path) -> Result<(), String> {
+pub fn push(toplevel: &Folder) -> Result<(), String> {
     if git(toplevel, &["rev-parse", "--abbrev-ref", "@{upstream}"]).is_some() {
         return run(toplevel, &["push"]).map(drop);
     }
@@ -173,7 +171,7 @@ pub fn push(toplevel: &Path) -> Result<(), String> {
 }
 
 /// The last commit's message as `(summary, description)`.
-pub fn last_commit_message(toplevel: &Path) -> Option<(String, String)> {
+pub fn last_commit_message(toplevel: &Folder) -> Option<(String, String)> {
     let message = git(toplevel, &["log", "-1", "--format=%B"])?;
     let message = message.trim();
     let (summary, description) = message.split_once('\n').unwrap_or((message, ""));
@@ -181,7 +179,7 @@ pub fn last_commit_message(toplevel: &Path) -> Option<(String, String)> {
 }
 
 /// The staged diff with a stat header, cut to `max` bytes on a line break.
-pub fn staged_diff(toplevel: &Path, max: usize) -> Result<String, String> {
+pub fn staged_diff(toplevel: &Folder, max: usize) -> Result<String, String> {
     let diff = run(
         toplevel,
         &[
@@ -203,17 +201,17 @@ mod tests {
     /// A fresh repository under the temp folder, named after `test`: the
     /// clock alone can repeat across tests running at once (macOS keeps
     /// microseconds), and two `git init`s in one folder collide.
-    fn repo(test: &str) -> Option<std::path::PathBuf> {
+    fn repo(test: &str) -> Option<Folder> {
         pi_rpc::command("git").arg("--version").output().ok()?;
-        let dir = std::env::temp_dir().join(format!(
+        let dir = Folder::here(std::env::temp_dir().join(format!(
             "gentle-git-changes-{test}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        )));
+        std::fs::create_dir_all(dir.path()).unwrap();
         run(&dir, &["init", "-q", "-b", "main"]).unwrap();
         Some(dir)
     }
@@ -241,7 +239,7 @@ mod tests {
         }
 
         let count = stash_count(&dir);
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(dir.path());
         assert_eq!(count, 2);
     }
 
@@ -267,7 +265,7 @@ mod tests {
             dir.join("notes1.txt").exists(),
             "discarding one file deleted another"
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(dir.path());
     }
 
     /// Staging takes the same literal names.
@@ -287,7 +285,7 @@ mod tests {
         };
         assert_eq!(kind("notes[1].txt"), EntryKind::Tracked);
         assert_eq!(kind("notes1.txt"), EntryKind::Untracked);
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(dir.path());
     }
 
     /// The Changes tab polls `work_tree` every few seconds: it must not
@@ -302,7 +300,7 @@ mod tests {
         let tree = work_tree(&dir).unwrap();
 
         let unchanged = std::fs::read(dir.join(".git/index")).unwrap() == index;
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(dir.path());
         let entries: Vec<_> = tree
             .entries
             .iter()

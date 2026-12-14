@@ -18,13 +18,14 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{file_icon, status_color};
-use crate::features::git::{self, ChangeGroup, EntryKind, StatusEntry, WorkTree};
+use crate::features::git::{self, ChangeGroup, EntryKind, Folder, StatusEntry, WorkTree};
 use crate::shared::{language, themes, ui};
 
 const POLL: Duration = Duration::from_secs(3);
@@ -87,7 +88,7 @@ pub fn bind_keys(cx: &mut App) {
 #[derive(Clone, PartialEq)]
 struct Repo {
     /// Status paths are relative to this, not to the sidebar's root.
-    toplevel: PathBuf,
+    toplevel: Folder,
     tree: WorkTree,
     /// Shortened path of the repository when the sidebar's root sits inside a larger one.
     repository: Option<String>,
@@ -96,9 +97,9 @@ struct Repo {
 }
 
 impl Repo {
-    fn read(root: &Path, toplevel: PathBuf) -> Option<Self> {
+    fn read(root: &Path, toplevel: Folder) -> Option<Self> {
         let tree = git::work_tree(&toplevel)?;
-        let repository = git::repository_path(root, &toplevel);
+        let repository = git::repository_path(&Folder::here(root), &toplevel);
         let stashes = if tree.entries.is_empty() {
             git::stash_count(&toplevel)
         } else {
@@ -144,8 +145,8 @@ pub struct ChangesView {
     repo: Option<Option<Repo>>,
     /// The work tree shown once the sidebar picked it from the focused tab
     /// ([`Self::show_worktree`]); until then the root's, found by the first
-    /// read.
-    worktree: Option<PathBuf>,
+    /// read. Another machine's for a tab following one of its sessions.
+    worktree: Option<Folder>,
     /// [`Self::worktree`]'s shortened path when it is another worktree than
     /// the root's, named over the list.
     worktree_label: Option<String>,
@@ -186,6 +187,7 @@ pub struct ChangesView {
 }
 
 impl EventEmitter<ChangesEvent> for ChangesView {}
+impl EventEmitter<super::GitRan> for ChangesView {}
 
 impl Focusable for ChangesView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -330,7 +332,7 @@ impl ChangesView {
         }
     }
 
-    fn toplevel(&self) -> Option<PathBuf> {
+    fn toplevel(&self) -> Option<Folder> {
         self.repo
             .as_ref()?
             .as_ref()
@@ -338,8 +340,9 @@ impl ChangesView {
     }
 
     /// Show the work tree at `toplevel`: the root's, or (`other`) another
-    /// worktree of its repository the focused tab works in.
-    pub fn show_worktree(&mut self, toplevel: PathBuf, other: bool, cx: &mut Context<Self>) {
+    /// worktree of its repository the focused tab works in, or the one on
+    /// another machine a tab following one of its sessions works in.
+    pub fn show_worktree(&mut self, toplevel: Folder, other: bool, cx: &mut Context<Self>) {
         if self.worktree.as_ref() == Some(&toplevel) {
             return;
         }
@@ -356,6 +359,12 @@ impl ChangesView {
         cx.notify();
     }
 
+    /// The work tree shown, once one was ([`Self::show_worktree`]).
+    #[cfg(all(test, unix))]
+    pub fn shown_worktree(&self) -> Option<&Folder> {
+        self.worktree.as_ref()
+    }
+
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let job = self.status_job();
         cx.spawn(async move |this, cx| {
@@ -369,7 +378,7 @@ impl ChangesView {
         let root = self.root.clone();
         let known = self.worktree.clone().or_else(|| self.toplevel());
         async move {
-            let toplevel = known.or_else(|| git::toplevel(&root))?;
+            let toplevel = known.or_else(|| git::toplevel(&Folder::here(&root)))?;
             Repo::read(&root, toplevel)
         }
     }
@@ -530,7 +539,7 @@ impl ChangesView {
     /// failure shows git's message under the commit box.
     fn git_op(
         &mut self,
-        job: impl FnOnce(&Path) -> Result<(), String> + Send + 'static,
+        job: impl FnOnce(&Folder) -> Result<(), String> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
         let Some(toplevel) = self.toplevel() else {
@@ -567,12 +576,73 @@ impl ChangesView {
         }
     }
 
+    /// A click or Enter on a change: its diff; another machine's is read
+    /// there ([`crate::features::remote::OpenDiff`]).
+    fn open_entry(
+        &mut self,
+        path: &str,
+        group: ChangeGroup,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.click_entry(path, group, cx);
+        if let Some(root) = self.toplevel().filter(|top| top.is_remote()) {
+            let open = crate::features::remote::OpenDiff {
+                root,
+                path: path.to_string(),
+                commit: None,
+            };
+            window.dispatch_action(Box::new(open), cx);
+        }
+    }
+
+    /// The context menu's Open file: the change's file in the editor; on
+    /// another machine whose server reads its files, read there, read-only,
+    /// as its Files open one; or why it can't open here.
+    fn open_file(&self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(top) = self.toplevel() else {
+            return;
+        };
+        if top
+            .machine()
+            .is_some_and(|machine| crate::features::remote::offers_files(machine, cx) == Some(true))
+        {
+            let open = crate::features::remote::OpenFile {
+                path: top.join(path),
+                root: top,
+            };
+            window.dispatch_action(Box::new(open), cx);
+            return;
+        }
+        if !self.say_why_not_here(window, cx) {
+            cx.emit(ChangesEvent::OpenFile(top.join(path)));
+        }
+    }
+
+    /// Why a change of another machine's repository doesn't open here, as a
+    /// notification; whether it is one (nothing for a repository here).
+    fn say_why_not_here(&self, window: &mut Window, cx: &mut App) -> bool {
+        let Some(top) = self.toplevel() else {
+            return false;
+        };
+        let Some(machine) = top.machine() else {
+            return false;
+        };
+        let reason = crate::features::remote::opens_later(machine.name(), cx);
+        window.push_notification(Notification::info(reason), cx);
+        true
+    }
+
     fn click_entry(&mut self, path: &str, group: ChangeGroup, cx: &mut Context<Self>) {
         let Some(toplevel) = self.toplevel() else {
             return;
         };
         self.selected = Some((group, path.to_string()));
-        cx.emit(ChangesEvent::OpenDiff(toplevel.join(path)));
+        // A path on another machine isn't one on this computer: its diff
+        // opens from `open_entry`, read there.
+        if !toplevel.is_remote() {
+            cx.emit(ChangesEvent::OpenDiff(toplevel.join(path)));
+        }
         cx.notify();
     }
 
@@ -637,11 +707,11 @@ impl ChangesView {
         }
     }
 
-    fn open_selected(&mut self, _: &OpenSelected, _: &mut Window, cx: &mut Context<Self>) {
+    fn open_selected(&mut self, _: &OpenSelected, window: &mut Window, cx: &mut Context<Self>) {
         let Some((group, path)) = self.selected.clone() else {
             return;
         };
-        self.click_entry(&path, group, cx);
+        self.open_entry(&path, group, window, cx);
     }
 
     /// The entry on the highlighted row: the keys act only on what the list
@@ -819,6 +889,7 @@ impl ChangesView {
         let push_failed = language::text(cx, "files.changes.push_failed");
         self.error = None;
         cx.notify();
+        let ran = toplevel.clone();
         self._commit = cx.spawn_in(window, async move |this, cx| {
             let (committed, result, tree) = cx
                 .background_executor()
@@ -848,9 +919,20 @@ impl ChangesView {
                         .update(cx, |state, cx| state.set_value("", window, cx));
                 }
                 this.apply(tree, cx);
+                // Even when the change count stays (an amend): HEAD may have moved.
+                cx.emit(super::GitRan(ran));
                 cx.notify();
             });
         });
+    }
+
+    /// Commit what is staged with `summary`, as the commit button does.
+    #[cfg(test)]
+    pub(crate) fn commit_as(&mut self, summary: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let summary = summary.to_string();
+        self.summary
+            .update(cx, |state, cx| state.set_value(summary, window, cx));
+        self.commit(false, window, cx);
     }
 
     fn generate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1272,6 +1354,7 @@ impl ChangesView {
                 }
             };
             let actions_id = format!("{id}-actions");
+            let toggle_id = format!("{id}-toggle");
             h_flex()
                 .id(SharedString::from(actions_id.clone()))
                 .debug_selector(move || actions_id)
@@ -1289,7 +1372,8 @@ impl ChangesView {
                         .on_click(discard),
                 )
                 .child(
-                    ActionButton::new(SharedString::from(format!("{id}-toggle")))
+                    ActionButton::new(SharedString::from(toggle_id.clone()))
+                        .debug_selector(move || toggle_id)
                         .ghost()
                         .xsmall()
                         .icon(Icon::new(if staged {
@@ -1402,7 +1486,9 @@ impl ChangesView {
                     cx.notify();
                 }
             }))
-            .on_click(cx.listener(move |this, _, _, cx| this.click_entry(&path, group, cx)))
+            .on_click(
+                cx.listener(move |this, _, window, cx| this.open_entry(&path, group, window, cx)),
+            )
             .context_menu(move |menu, _, cx| {
                 let entry = menu_entry.clone();
                 let deleted = match group {
@@ -1411,12 +1497,8 @@ impl ChangesView {
                 };
                 let open = {
                     let (weak, path) = (weak.clone(), entry.path.clone());
-                    move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                        let _ = weak.update(cx, |this, cx| {
-                            if let Some(top) = this.toplevel() {
-                                cx.emit(ChangesEvent::OpenFile(top.join(&path)));
-                            }
-                        });
+                    move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                        let _ = weak.update(cx, |this, cx| this.open_file(&path, window, cx));
                     }
                 };
                 let discard = {
@@ -1859,12 +1941,18 @@ fn commit_prompt(diff: &str) -> String {
 
 /// Run the user's Gentle Shell once, in print mode without a session or
 /// tools, on the staged diff. Blocking; call off the UI thread.
-fn generate_message(toplevel: &Path) -> Result<(String, String), String> {
+fn generate_message(toplevel: &Folder) -> Result<(String, String), String> {
     let diff = git::staged_diff(toplevel, DIFF_LIMIT)?;
     if diff.trim().is_empty() {
         return Err("Stage some changes first; the message is written from the staged diff".into());
     }
-    let spec = crate::features::backend::shell_spec(toplevel).map_err(|e| format!("{e:#}"))?;
+    // Another machine's diff is written up by this computer's Gentle Shell.
+    let spec = if toplevel.is_remote() {
+        crate::features::backend::home_shell_spec()
+    } else {
+        crate::features::backend::shell_spec(toplevel)
+    }
+    .map_err(|e| format!("{e:#}"))?;
     // Launcher options (home selectors) come before Pi's own arguments;
     // interactive-host dialogs make no sense for a one-shot print run.
     let mut command = spec.print_command(["--print", "--no-session", "--no-tools"]);
@@ -1915,7 +2003,7 @@ fn parse_commit_message(reply: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ChangeGroup, ChangesView, Line, Repo, parse_commit_message, read_group_by_folder,
+        ChangeGroup, ChangesView, Folder, Line, Repo, parse_commit_message, read_group_by_folder,
         write_group_by_folder,
     };
     use gentle_core::git::status::parse_status_v2;
@@ -1946,7 +2034,7 @@ mod tests {
         let (view, cx) =
             cx.add_window_view(|window, cx| ChangesView::new(root.clone(), window, cx));
         let repo = |raw: &str| Repo {
-            toplevel: root.clone(),
+            toplevel: Folder::here(&root),
             tree: parse_status_v2(raw),
             repository: None,
             stashes: 0,
@@ -2005,7 +2093,7 @@ mod tests {
         let (view, cx) =
             cx.add_window_view(|window, cx| ChangesView::new(root.clone(), window, cx));
         let repo = |toplevel: &std::path::PathBuf, file: &str| Repo {
-            toplevel: toplevel.clone(),
+            toplevel: Folder::here(toplevel),
             tree: parse_status_v2(&format!("? {file}\0")),
             repository: None,
             stashes: 0,
@@ -2022,7 +2110,7 @@ mod tests {
                 view.visible = false;
                 view.tree_mode = false;
                 view.apply(Some(repo(&root, "root.txt")), cx);
-                view.show_worktree(linked.clone(), true, cx);
+                view.show_worktree(Folder::here(&linked), true, cx);
                 // A read of the root still running when the tab moved.
                 view.apply(Some(repo(&root, "late.txt")), cx);
                 assert_eq!(files(view), ["Untracked root.txt"]);
@@ -2031,7 +2119,7 @@ mod tests {
                 let location = view.location(cx).unwrap();
                 assert!(location.starts_with("Worktree: ") && location.ends_with("login"));
                 // Back on a tab at the root.
-                view.show_worktree(root.clone(), false, cx);
+                view.show_worktree(Folder::here(&root), false, cx);
                 view.apply(Some(repo(&linked, "login-late.txt")), cx);
                 assert_eq!(files(view), ["Untracked login.txt"]);
                 view.apply(Some(repo(&root, "root.txt")), cx);
@@ -2041,6 +2129,227 @@ mod tests {
         });
     }
 
+    /// A remote tab's change opens its diff read on its machine: a click
+    /// (a tracked or an untracked file) asks for it there, says nothing and
+    /// opens nothing of this computer's; its Open file still says why it
+    /// doesn't open here.
+    #[gpui::test]
+    fn a_remote_change_opens_its_diff_on_its_machine(cx: &mut gpui_kit::TestAppContext) {
+        use crate::features::remote::OpenDiff;
+        use gpui_kit::component::WindowExt as _;
+        cx.update(gpui_kit::init);
+        let asked: std::rc::Rc<std::cell::RefCell<Vec<OpenDiff>>> = Default::default();
+        let seen = asked.clone();
+        cx.update(|cx| {
+            cx.on_action(move |action: &OpenDiff, _| seen.borrow_mut().push(action.clone()));
+        });
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let ours = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_theirs, _) = listener.accept().unwrap();
+        let connection =
+            pi_rpc::remote::Connection::plain(pi_rpc::remote::Stream::Tcp(ours), "studio".into());
+        let machine = crate::features::remote::Runner::over("studio", connection.unwrap());
+        let there = Folder::on(machine, "/home/me/app");
+        let root = std::env::temp_dir();
+        let (window, view) = cx
+            .update(|cx| {
+                gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
+                    gpui_kit::AppContext::new(cx, |cx| ChangesView::new(root, window, cx))
+                })
+            })
+            .unwrap();
+        let cx = &mut gpui_kit::VisualTestContext::from_window(window, cx);
+        let opened = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = opened.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event: &super::ChangesEvent, _| {
+                if matches!(
+                    event,
+                    super::ChangesEvent::OpenDiff(_) | super::ChangesEvent::OpenFile(_)
+                ) {
+                    counted.set(counted.get() + 1);
+                }
+            })
+            .detach();
+        });
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.visible = false;
+                view.apply(
+                    Some(Repo {
+                        toplevel: there.clone(),
+                        tree: parse_status_v2("1 .M N... 100644 100644 100644 0 0 b.rs\0? a.rs\0"),
+                        repository: None,
+                        stashes: 0,
+                    }),
+                    cx,
+                );
+                let before = window.notifications(cx).len();
+                view.open_entry("a.rs", ChangeGroup::Untracked, window, cx);
+                view.open_entry("b.rs", ChangeGroup::Unstaged, window, cx);
+                assert_eq!(window.notifications(cx).len(), before);
+                // The context menu's Open file says why it doesn't.
+                view.open_file("a.rs", window, cx);
+                assert_eq!(window.notifications(cx).len(), before + 1);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(opened.get(), 0);
+        let diff = |path: &str| OpenDiff {
+            root: there.clone(),
+            path: path.into(),
+            commit: None,
+        };
+        assert_eq!(*asked.borrow(), [diff("a.rs"), diff("b.rs")]);
+    }
+
+    /// On a remote tab whose machine reads its files, the context menu's
+    /// Open file opens the change's file there, read-only, the way its
+    /// Files open one (`remote::OpenFile`), with nothing said; a machine
+    /// whose server doesn't read files says why instead.
+    #[gpui::test]
+    fn a_remote_changes_open_file_reads_it_there(cx: &mut gpui_kit::TestAppContext) {
+        use crate::features::remote::{self, OpenFile, SavedMachine, SessionRef};
+        use gentle_core::remote_machines::SshAddress;
+        use gpui_kit::component::WindowExt as _;
+        use pi_rpc::remote::relay::SessionInfo;
+        cx.update(gpui_kit::init);
+        let scratch = std::env::temp_dir().join(format!(
+            "gentle-changes-open-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let asked: std::rc::Rc<std::cell::RefCell<Vec<OpenFile>>> = Default::default();
+        let seen = asked.clone();
+        let (store, dir) = (scratch.join("settings.json"), scratch.join("remote"));
+        cx.update(|cx| {
+            cx.on_action(move |action: &OpenFile, _| seen.borrow_mut().push(action.clone()));
+            remote::load(Some(store), Some(dir), false, cx);
+        });
+        let mut pairs = Vec::new();
+        let mut folder = |host: &str, hello: serde_json::Value, cx: &mut gpui_kit::App| {
+            let saved = SavedMachine::over_ssh(&SshAddress::parse(&format!("me@{host}")).unwrap());
+            let at = SessionRef {
+                machine: saved.fingerprint.clone(),
+                machine_name: saved.name.clone(),
+                session: "far".into(),
+                title: "far".into(),
+            };
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let ours = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            pairs.push(listener.accept().unwrap().0);
+            let connection =
+                pi_rpc::remote::Connection::plain(pi_rpc::remote::Stream::Tcp(ours), host.into());
+            let session = SessionInfo {
+                cwd: Some("/home/me/app".into()),
+                ..SessionInfo::named("far", "far")
+            };
+            remote::serve_machine(saved, connection.unwrap(), &hello, vec![session], cx);
+            remote::session_folder(&at, cx).unwrap()
+        };
+        let reads = cx.update(|cx| {
+            folder(
+                "reads",
+                serde_json::json!({"type": "hello", "version": 1, "exec": true, "files": true}),
+                cx,
+            )
+        });
+        let older = cx.update(|cx| {
+            folder(
+                "older",
+                serde_json::json!({"type": "hello", "version": 1, "exec": true}),
+                cx,
+            )
+        });
+        let root = std::env::temp_dir();
+        let (window, view) = cx
+            .update(|cx| {
+                gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
+                    gpui_kit::AppContext::new(cx, |cx| ChangesView::new(root, window, cx))
+                })
+            })
+            .unwrap();
+        let cx = &mut gpui_kit::VisualTestContext::from_window(window, cx);
+        let opened = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = opened.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event: &super::ChangesEvent, _| {
+                if matches!(event, super::ChangesEvent::OpenFile(_)) {
+                    counted.set(counted.get() + 1);
+                }
+            })
+            .detach();
+        });
+        let open = |top: &Folder, cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|window, cx| {
+                let before = window.notifications(cx).len();
+                view.update(cx, |view, cx| {
+                    view.visible = false;
+                    view.apply(
+                        Some(Repo {
+                            toplevel: top.clone(),
+                            tree: parse_status_v2("? src/a.rs\0"),
+                            repository: None,
+                            stashes: 0,
+                        }),
+                        cx,
+                    );
+                    view.open_file("src/a.rs", window, cx);
+                });
+                window.notifications(cx).len() - before
+            })
+        };
+        assert_eq!(open(&reads, cx), 0, "nothing to say");
+        cx.run_until_parked();
+        assert_eq!(
+            *asked.borrow(),
+            [OpenFile {
+                root: reads.clone(),
+                path: std::path::PathBuf::from("/home/me/app/src/a.rs"),
+            }]
+        );
+        assert_eq!(open(&older, cx), 1, "says why");
+        cx.run_until_parked();
+        assert_eq!(asked.borrow().len(), 1);
+        assert_eq!(opened.get(), 0, "never one of this computer's");
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// The context menu's Open file opens a change of a repository here.
+    #[gpui::test]
+    fn open_file_opens_a_change_here(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = std::env::temp_dir();
+        let (view, cx) =
+            cx.add_window_view(|window, cx| ChangesView::new(root.clone(), window, cx));
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = opened.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event: &super::ChangesEvent, _| {
+                if let super::ChangesEvent::OpenFile(path) = event {
+                    seen.borrow_mut().push(path.clone());
+                }
+            })
+            .detach();
+        });
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.visible = false;
+                view.apply(
+                    Some(Repo {
+                        toplevel: Folder::here(&root),
+                        tree: parse_status_v2("? a.rs\0"),
+                        repository: None,
+                        stashes: 0,
+                    }),
+                    cx,
+                );
+                view.open_file("a.rs", window, cx);
+            });
+        });
+        assert_eq!(*opened.borrow(), [root.join("a.rs")]);
+    }
+
     #[gpui::test]
     fn keyboard_selection_follows_the_visible_rows(cx: &mut gpui_kit::TestAppContext) {
         cx.update(gpui_kit::init);
@@ -2048,7 +2357,7 @@ mod tests {
         let (view, cx) =
             cx.add_window_view(|window, cx| ChangesView::new(root.clone(), window, cx));
         let repo = |raw: &str| Repo {
-            toplevel: root.clone(),
+            toplevel: Folder::here(&root),
             tree: parse_status_v2(raw),
             repository: None,
             stashes: 0,
@@ -2151,6 +2460,120 @@ mod tests {
         assert_eq!(parse_commit_message("\n```\n```\n"), None);
     }
 
+    struct ChangesWorktree {
+        folder: Folder,
+        _dir: crate::TestDir,
+    }
+
+    impl ChangesWorktree {
+        fn new(files: usize) -> Self {
+            let dir = crate::TestDir::new();
+            let repo = Self {
+                folder: Folder::here(&dir.0),
+                _dir: dir,
+            };
+            repo.git(&["init", "-q", "--template=", "-b", "main"]);
+            for i in 0..files {
+                std::fs::write(repo.folder.join(format!("{i:02}.rs")), "fn main() {}\n").unwrap();
+            }
+            repo
+        }
+
+        fn git(&self, args: &[&str]) -> String {
+            super::git::run(&self.folder, args).unwrap()
+        }
+
+        fn open<'a>(
+            &self,
+            cx: &'a mut gpui_kit::TestAppContext,
+        ) -> (
+            gpui_kit::Entity<ChangesView>,
+            &'a mut gpui_kit::VisualTestContext,
+        ) {
+            cx.update(gpui_kit::init);
+            let root = self.folder.path().to_path_buf();
+            let (view, cx) = cx.add_window_view(|window, cx| ChangesView::new(root, window, cx));
+            cx.update(|_, cx| {
+                view.update(cx, |view, cx| {
+                    view.show_worktree(self.folder.clone(), false, cx)
+                });
+            });
+            cx.run_until_parked();
+            (view, cx)
+        }
+    }
+
+    #[gpui::test]
+    fn changes_git_report_scroll_replaces_the_row_under_a_stationary_pointer(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{Modifiers, ScrollDelta, ScrollEvent, point, px};
+
+        let repo = ChangesWorktree::new(80);
+        let (_, cx) = repo.open(cx);
+        let first = cx.debug_bounds("change-Untracked-00.rs").unwrap();
+        let at = first.center();
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("change-Untracked-00.rs-actions").is_some());
+        assert!(cx.debug_bounds("change-Untracked-01.rs-actions").is_none());
+
+        // The wheel moves the rows, not the mouse; no click or staging.
+        cx.simulate_event(ScrollEvent {
+            position: at,
+            delta: ScrollDelta::Pixels(point(px(0.), -first.size.height)),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+
+        assert_eq!(cx.debug_bounds("change-Untracked-01.rs"), Some(first));
+        assert!(cx.debug_bounds("change-Untracked-00.rs-actions").is_none());
+        assert!(cx.debug_bounds("change-Untracked-01.rs-actions").is_some());
+        assert_eq!(repo.git(&["ls-files", "--cached"]), "");
+    }
+
+    #[gpui::test]
+    fn changes_git_report_opening_diffs_and_staging_use_the_clicked_rows(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::Modifiers;
+
+        let repo = ChangesWorktree::new(2);
+        let (view, cx) = repo.open(cx);
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = opened.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event: &super::ChangesEvent, _| {
+                if let super::ChangesEvent::OpenDiff(path) = event {
+                    seen.borrow_mut().push(path.clone());
+                }
+            })
+            .detach();
+        });
+        let click = |cx: &mut gpui_kit::VisualTestContext, selector| {
+            let at = cx.debug_bounds(selector).unwrap().center();
+            cx.simulate_click(at, Modifiers::none());
+            cx.run_until_parked();
+        };
+
+        click(cx, "change-Untracked-00.rs");
+        assert_eq!(*opened.borrow(), [repo.folder.join("00.rs")]);
+        assert_eq!(repo.git(&["ls-files", "--cached"]), "");
+
+        click(cx, "change-Untracked-00.rs-toggle");
+        assert_eq!(*opened.borrow(), [repo.folder.join("00.rs")]);
+        assert_eq!(repo.git(&["ls-files", "--cached", "-z"]), "00.rs\0");
+        assert!(cx.debug_bounds("change-Staged-00.rs").is_some());
+        assert!(cx.debug_bounds("change-Untracked-00.rs").is_none());
+
+        click(cx, "change-Untracked-01.rs");
+        assert_eq!(
+            *opened.borrow(),
+            [repo.folder.join("00.rs"), repo.folder.join("01.rs")]
+        );
+        assert_eq!(repo.git(&["ls-files", "--cached", "-z"]), "00.rs\0");
+    }
+
     #[gpui::test]
     fn staging_a_hovered_row_does_not_panic_when_another_row_takes_its_place(
         cx: &mut gpui_kit::TestAppContext,
@@ -2160,7 +2583,7 @@ mod tests {
         let (view, cx) =
             cx.add_window_view(|window, cx| ChangesView::new(root.clone(), window, cx));
         let repo = |raw: &str| Repo {
-            toplevel: root.clone(),
+            toplevel: Folder::here(&root),
             tree: parse_status_v2(raw),
             repository: None,
             stashes: 0,

@@ -312,20 +312,60 @@ fn a_session_is_found_by_id_in_any_project() {
 fn the_shell_lists_only_its_own_folder_and_when_it_offers_both_methods() {
     let cwd = Path::new("/w/proj");
     let rpc = [ReadSupport::Rpc, ReadSupport::Rpc];
-    assert_eq!(choose_source(Some(cwd), cwd, rpc), Source::Shell);
+    assert_eq!(choose_source(Some(cwd), cwd, rpc, false), Source::Shell);
     assert_eq!(
-        choose_source(Some(Path::new("/w/other")), cwd, rpc),
+        choose_source(Some(Path::new("/w/other")), cwd, rpc, false),
         Source::Files,
         "another folder's tab would list another project"
     );
-    assert_eq!(choose_source(None, cwd, rpc), Source::Files);
+    assert_eq!(choose_source(None, cwd, rpc, false), Source::Files);
     assert_eq!(
-        choose_source(Some(cwd), cwd, [ReadSupport::Rpc, ReadSupport::Legacy]),
+        choose_source(
+            Some(cwd),
+            cwd,
+            [ReadSupport::Rpc, ReadSupport::Legacy],
+            false
+        ),
         Source::Files,
         "listing without switching by id is the files' job"
     );
     assert_eq!(
-        choose_source(Some(cwd), cwd, [ReadSupport::NotReady, ReadSupport::Rpc]),
+        choose_source(
+            Some(cwd),
+            cwd,
+            [ReadSupport::NotReady, ReadSupport::Rpc],
+            false
+        ),
+        Source::Undecided
+    );
+}
+
+/// A tab of another machine lists that machine's sessions through its
+/// Shell, whose folder there is not the tab's own (this computer's): never
+/// this computer's files, also when its Shell can't list or switch.
+#[test]
+fn a_remote_tab_never_lists_this_computers_files() {
+    let here = Path::new("/Users/me/workspace");
+    let there = Path::new("/srv/gentle-shell");
+    let rpc = [ReadSupport::Rpc, ReadSupport::Rpc];
+    assert_eq!(choose_source(Some(here), there, rpc, true), Source::Shell);
+    for support in [
+        [ReadSupport::Rpc, ReadSupport::Legacy],
+        [ReadSupport::Legacy, ReadSupport::Rpc],
+        [ReadSupport::Legacy, ReadSupport::Legacy],
+    ] {
+        assert_eq!(
+            choose_source(Some(here), there, support, true),
+            Source::Unserved
+        );
+    }
+    assert_eq!(
+        choose_source(
+            Some(here),
+            there,
+            [ReadSupport::NotReady, ReadSupport::Rpc],
+            true
+        ),
         Source::Undecided
     );
 }
@@ -754,4 +794,34 @@ fn a_row_renames_its_session_file(cx: &mut TestAppContext) {
     let shown = cx.update(|_, cx| view.read(cx).sessions[0].name.clone());
     assert_eq!(shown.as_deref(), Some("Login fixes"));
     assert!(cx.update(|_, cx| view.read(cx).renaming.is_none()));
+}
+
+/// A restored tab without a saved title is named from its session file: its
+/// name, else its first prompt; a file with neither gives no title.
+#[test]
+fn a_session_file_names_a_restored_tab() {
+    let tmp = TempDir::new("file-title");
+    let head = header("abc", "/w", "2024-12-03T14:00:00.000Z");
+    let prompted = write_session(
+        &tmp.0,
+        "a.jsonl",
+        &[head.clone(), user("u1", "Fix the relay titles\\nmore", 1)],
+    );
+    assert_eq!(
+        super::file_title(&prompted).as_deref(),
+        Some("Fix the relay titles …")
+    );
+    let named = write_session(
+        &tmp.0,
+        "b.jsonl",
+        &[
+            head.clone(),
+            user("u1", "first prompt", 1),
+            r#"{"type":"session_info","id":"i1","parentId":"u1","timestamp":"2024-12-03T14:01:00.000Z","name":"Auth fixes"}"#.to_string(),
+        ],
+    );
+    assert_eq!(super::file_title(&named).as_deref(), Some("Auth fixes"));
+    let empty = write_session(&tmp.0, "c.jsonl", &[head]);
+    assert_eq!(super::file_title(&empty), None);
+    assert_eq!(super::file_title(&tmp.0.join("missing.jsonl")), None);
 }

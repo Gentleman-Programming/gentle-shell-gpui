@@ -40,6 +40,7 @@
 mod client;
 mod connection;
 mod devices;
+mod exec;
 mod host;
 mod identity;
 pub mod local;
@@ -56,6 +57,7 @@ mod tls;
 pub use client::{Unreachable, connect, pair};
 pub use connection::{Connection, Stream};
 pub use devices::Device;
+pub use exec::Execs;
 pub use host::{Host, Listener, PairingRequest};
 pub use identity::Identity;
 pub use pairing::{CODE_LIFETIME, CONFIRM_LIFETIME, PairingLink};

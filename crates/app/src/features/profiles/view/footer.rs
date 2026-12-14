@@ -30,6 +30,7 @@ impl ProfilesView {
                 let (icon, color) = match tone {
                     Tone::Info => (IconName::Info, ui::muted()),
                     Tone::Good => (IconName::CircleCheck, ui::success()),
+                    Tone::Warn => (IconName::TriangleAlert, ui::warning()),
                     Tone::Bad => (IconName::CircleAlert, ui::danger()),
                 };
                 d.child(
@@ -41,7 +42,16 @@ impl ProfilesView {
                         .text_xs()
                         .text_color(color)
                         .child(Icon::new(icon).xsmall().flex_shrink_0().mt(px(1.)))
-                        .child(div().flex_1().min_w_0().child(message.clone())),
+                        .child(div().flex_1().min_w_0().child(message.clone()))
+                        .when(self.sign_in, |d| {
+                            d.child(
+                                ActionButton::new("profiles-sign-in")
+                                    .small()
+                                    .icon(Icon::new(IconName::LogIn))
+                                    .label(language::text(cx, "profiles.footer.sign_in"))
+                                    .on_click(cx.listener(|this, _, _, cx| this.press_sign_in(cx))),
+                            )
+                        }),
                 )
             })
             .child(

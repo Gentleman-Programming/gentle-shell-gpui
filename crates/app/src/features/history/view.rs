@@ -362,7 +362,8 @@ impl HistoryView {
                     }),
             )
             .child(div().flex_1())
-            .when(self.docked, |d| {
+            // The full pane reads this computer's folders only.
+            .when(self.docked && !self.toplevel.is_remote(), |d| {
                 d.child(
                     ActionButton::new("git-open-full")
                         .ghost()
@@ -370,7 +371,10 @@ impl HistoryView {
                         .icon(Icon::new(IconName::Maximize2))
                         .tooltip(language::text(cx, "history.open_full"))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            cx.emit(OpenFullHistory(this.toplevel.clone(), this.scope.clone()));
+                            cx.emit(OpenFullHistory(
+                                this.toplevel.to_path_buf(),
+                                this.scope.clone(),
+                            ));
                         })),
                 )
             })
@@ -597,7 +601,10 @@ impl HistoryView {
             let weak = weak.clone();
             let lfs = self.lfs;
             let ides = self.ides.clone();
-            let root = self.toplevel.clone();
+            let root = self.toplevel.to_path_buf();
+            // Known now, so a click never opens another machine's path here,
+            // even once the view is gone.
+            let remote = self.toplevel.is_remote();
             ActionButton::new("git-more")
                 .ghost()
                 .xsmall()
@@ -654,7 +661,7 @@ impl HistoryView {
                         |this, window, cx| this.open_terminal(window, cx),
                     ));
                     for ide in ides.iter() {
-                        let (ide, root) = (ide.clone(), root.clone());
+                        let (ide, root, weak) = (ide.clone(), root.clone(), weak.clone());
                         menu = menu.item(
                             PopupMenuItem::new(format!(
                                 "{} {}",
@@ -663,6 +670,12 @@ impl HistoryView {
                             ))
                             .icon(Icon::new(IconName::CodeXml))
                             .on_click(move |_, window, cx| {
+                                // An editor here can't open another machine's folder.
+                                if remote {
+                                    let _ = weak
+                                        .update(cx, |this, cx| this.say_why_not_here(window, cx));
+                                    return;
+                                }
                                 if let Err(err) = ides::open(&ide, &root) {
                                     window.push_notification(
                                         Notification::error(format!(
@@ -2171,6 +2184,18 @@ impl HistoryView {
 
 impl Render for HistoryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(reason) = self.unavailable.clone() {
+            return v_flex()
+                .track_focus(&self.focus)
+                .size_full()
+                .min_h_0()
+                .p_4()
+                .gap_2()
+                .text_xs()
+                .text_color(ui::muted())
+                .child(Icon::new(IconName::Monitor).small())
+                .child(reason);
+        }
         let width = self.width.clone();
         let view = cx.entity_id();
         v_flex()
