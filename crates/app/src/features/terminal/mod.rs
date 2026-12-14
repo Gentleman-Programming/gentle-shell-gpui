@@ -8,6 +8,7 @@ mod card;
 mod colors;
 mod images;
 mod keys;
+mod mouse;
 mod paste;
 
 pub(crate) use keys::{CONTEXT as KEY_CONTEXT, SendKeystroke, shortcut_catalog};
@@ -265,6 +266,11 @@ pub struct TerminalView {
     /// interface size or the terminal font changes.
     cell: Option<(Pixels, SharedString, CellMetrics)>,
     selecting: bool,
+    /// The button whose press went to the program: its release follows.
+    reported_button: Option<MouseButton>,
+    /// The last move reported to the program: its button and cell, so a
+    /// pointer resting in a cell is not reported again.
+    reported_move: Option<(u8, usize, usize)>,
     scroll_accum: f32,
     /// Dead-key / IME composition in progress.
     marked: Option<String>,
@@ -708,6 +714,8 @@ impl TerminalView {
             pointer: Rc::new(Cell::new(None)),
             cell: Some((font_size, ui::terminal_mono(), metrics)),
             selecting: false,
+            reported_button: None,
+            reported_move: None,
             scroll_accum: 0.,
             marked: None,
             shell_idle,
@@ -1433,6 +1441,8 @@ impl TerminalView {
         (Pos::new(Line(row as i32 - offset), Column(col)), side)
     }
 
+    /// A press: the program's when it asked for the mouse (Shift keeps the
+    /// left button's selection local, and sends nothing), else a selection.
     fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -1440,24 +1450,36 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle, cx);
-        let (point, side) = self.grid_point(event.position);
-        let mut term = self.term.lock();
-        match term.selection.as_mut() {
-            Some(selection) if event.modifiers.shift => selection.update(point, side),
-            _ => {
-                let ty = match event.click_count {
-                    2 => SelectionType::Semantic,
-                    n if n >= 3 => SelectionType::Lines,
-                    _ => SelectionType::Simple,
-                };
-                term.selection = Some(Selection::new(ty, point, side));
+        let reports = self.modes().intersects(Mode::MOUSE_MODE);
+        let selecting = event.button == MouseButton::Left && (!reports || event.modifiers.shift);
+        if selecting {
+            let (point, side) = self.grid_point(event.position);
+            let mut term = self.term.lock();
+            match term.selection.as_mut() {
+                Some(selection) if event.modifiers.shift => selection.update(point, side),
+                _ => {
+                    let ty = match event.click_count {
+                        2 => SelectionType::Semantic,
+                        n if n >= 3 => SelectionType::Lines,
+                        _ => SelectionType::Simple,
+                    };
+                    term.selection = Some(Selection::new(ty, point, side));
+                }
             }
+        } else if reports && !event.modifiers.shift {
+            let (row, col, _) = self.geometry.borrow().cell_at(event.position);
+            self.mouse_report(event.button, &event.modifiers, col, row, true);
+            self.reported_button = Some(event.button);
+        } else {
+            self.reported_button = None;
+            self.reported_move = None;
         }
-        drop(term);
-        self.selecting = true;
+        self.selecting = selecting;
         cx.notify();
     }
 
+    /// A move: the selection's while one is in progress, else the
+    /// program's when it asked for moves, with a button held or without.
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.pointer.set(Some(event.position));
         if !self.selecting {
@@ -1467,8 +1489,34 @@ impl TerminalView {
                 *self.hovered.borrow_mut() = hovered;
                 cx.notify();
             }
+            let mode = self.modes();
+            let button = match event.pressed_button {
+                Some(button) if mode.contains(Mode::MOUSE_DRAG) => match mouse::code(button) {
+                    Some(code) => code | mouse::MOTION,
+                    None => return,
+                },
+                None if mode.contains(Mode::MOUSE_MOTION) => mouse::NO_BUTTON | mouse::MOTION,
+                _ => return,
+            };
+            let (row, col, _) = self.geometry.borrow().cell_at(event.position);
+            // A move is reported once per cell, not once per event.
+            if self.reported_move == Some((button, col, row)) {
+                return;
+            }
+            self.reported_move = Some((button, col, row));
+            if let Some(report) = mouse::encode(
+                mode,
+                button,
+                mouse::modifiers(&event.modifiers),
+                col,
+                row,
+                true,
+            ) {
+                self.write(report);
+            }
+            return;
         }
-        if !self.selecting || event.pressed_button != Some(MouseButton::Left) {
+        if event.pressed_button != Some(MouseButton::Left) {
             return;
         }
         let (point, side) = self.grid_point(event.position);
@@ -1478,7 +1526,14 @@ impl TerminalView {
         cx.notify();
     }
 
-    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+    /// A release: the program's when the press was, else the selection's end.
+    fn on_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.reported_button == Some(event.button) {
+            self.reported_button = None;
+            let (row, col, _) = self.geometry.borrow().cell_at(event.position);
+            self.mouse_report(event.button, &event.modifiers, col, row, false);
+            return;
+        }
         self.selecting = false;
         let mut term = self.term.lock();
         if term.selection.as_ref().is_some_and(|s| s.is_empty()) {
@@ -1486,6 +1541,30 @@ impl TerminalView {
         }
         drop(term);
         cx.notify();
+    }
+
+    /// `button` pressed or released at a cell, as the program's modes encode it.
+    fn mouse_report(
+        &self,
+        button: MouseButton,
+        modifiers: &Modifiers,
+        column: usize,
+        row: usize,
+        pressed: bool,
+    ) {
+        let Some(code) = mouse::code(button) else {
+            return;
+        };
+        if let Some(report) = mouse::encode(
+            self.modes(),
+            code,
+            mouse::modifiers(modifiers),
+            column,
+            row,
+            pressed,
+        ) {
+            self.write(report);
+        }
     }
 
     /// The pointer left the pane: where it was is forgotten, whether or not
@@ -1500,6 +1579,8 @@ impl TerminalView {
         }
     }
 
+    /// The wheel: the program's when it asked for the mouse (S2), arrow
+    /// keys on the alternate screen (S4), else the scrollback.
     fn on_scroll_event(
         &mut self,
         event: &ScrollEvent,
@@ -1514,12 +1595,19 @@ impl TerminalView {
         }
         self.scroll_accum -= lines as f32 * line_height;
         let mode = self.term.lock().mode();
-        if mode.intersects(Mode::MOUSE_MODE) && mode.contains(Mode::SGR_MOUSE) {
+        if mode.intersects(Mode::MOUSE_MODE) {
+            // The wheel is a button for the program, in its encoding.
             let (row, col, _) = self.geometry.borrow().cell_at(event.position);
-            let button = if lines > 0 { 64 } else { 65 };
-            let report = format!("\x1b[<{button};{};{}M", col + 1, row + 1);
-            self.write(report.repeat(lines.unsigned_abs() as usize).into_bytes());
-        } else if mode.contains(Mode::ALT_SCREEN | Mode::ALTERNATE_SCROLL) {
+            let button = if lines > 0 {
+                mouse::WHEEL_UP
+            } else {
+                mouse::WHEEL_DOWN
+            };
+            let modifiers = mouse::modifiers(&event.modifiers);
+            if let Some(report) = mouse::encode(mode, button, modifiers, col, row, true) {
+                self.write(report.repeat(lines.unsigned_abs() as usize));
+            }
+        } else if mode.contains(Mode::ALT_SCREEN) {
             let app_cursor = mode.contains(Mode::APP_CURSOR);
             let arrow = match (lines > 0, app_cursor) {
                 (true, true) => "\x1bOA",
@@ -2297,9 +2385,15 @@ impl Render for TerminalView {
             }))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Right, cx.listener(Self::on_mouse_up))
             .on_scroll(cx.listener(Self::on_scroll_event))
             .on_hover(cx.listener(Self::on_hover))
             .drag_over::<FileDrag>(|style, _, _, _| style.bg(ui::surface_hover()))
@@ -3631,7 +3725,7 @@ mod tests {
     }
 
     /// Every byte the pane typed into its PTY.
-    fn typed_bytes(rx: &channel::Receiver<rio_vt::event::Msg>) -> Vec<u8> {
+    pub(super) fn typed_bytes(rx: &channel::Receiver<rio_vt::event::Msg>) -> Vec<u8> {
         let mut typed = Vec::new();
         while let Ok(msg) = rx.try_recv() {
             if let rio_vt::event::Msg::Input(bytes) = msg {
@@ -5491,5 +5585,466 @@ bind '"\C-v": "handed\n"'
         });
         wait_for("cmd-v-text-pasted", "plain words");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A pane whose PTY is a channel the test reads: the exact bytes of the
+    /// mouse reports. Every cell is 2 x 16 px, so the grid reaches past
+    /// column 95, where the UTF-8 encoding differs from the normal one.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn reporting_pane(
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        gpui_kit::Entity<super::TerminalView>,
+        gpui_kit::VisualTestContext,
+        rio_vt::corcovado::channel::Receiver<rio_vt::event::Msg>,
+    ) {
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        // A shell that only waits: the test reads the bytes the pane hands
+        // its PTY instead.
+        let (tx, rx) = rio_vt::corcovado::channel::channel();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut view = super::TerminalView::with_shell(
+                std::env::temp_dir(),
+                || {
+                    (
+                        "/bin/sh".to_string(),
+                        vec!["-c".to_string(), "exec sleep 30".to_string()],
+                    )
+                },
+                window,
+                cx,
+            );
+            if let Some(real) = view.pty.take() {
+                let _ = real.send(rio_vt::event::Msg::Shutdown);
+            }
+            view.pty = Some(tx);
+            let cell = gpui_kit::size(px(2.), px(16.));
+            view.cell = Some((
+                super::font_size(window),
+                crate::shared::ui::terminal_mono(),
+                super::CellMetrics {
+                    size: cell,
+                    monospace: true,
+                },
+            ));
+            *view.geometry.borrow_mut() = super::Geometry {
+                origin: point(px(0.), px(0.)),
+                cell,
+                columns: 200,
+                lines: 24,
+                engine_size: None,
+            };
+            view
+        });
+        cx.run_until_parked();
+        (view, cx.clone(), rx)
+    }
+
+    /// Each write the pane handed its PTY since the last read, as text.
+    fn reports(rx: &rio_vt::corcovado::channel::Receiver<rio_vt::event::Msg>) -> Vec<String> {
+        let mut reports = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let rio_vt::event::Msg::Input(bytes) = msg {
+                reports.push(String::from_utf8_lossy(&bytes).into_owned());
+            }
+        }
+        reports
+    }
+
+    /// The middle of cell (`row`, `column`) of the pane's grid.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn cell_point(
+        view: &gpui_kit::Entity<super::TerminalView>,
+        cx: &gpui::VisualTestContext,
+        row: usize,
+        column: usize,
+    ) -> gpui::Point<gpui::Pixels> {
+        view.read_with(cx, |view, _| {
+            let geometry = view.geometry.borrow();
+            let cell = geometry.cell;
+            geometry.origin
+                + gpui_kit::point(
+                    cell.width * column as f32 + cell.width / 2.,
+                    cell.height * row as f32 + cell.height / 2.,
+                )
+        })
+    }
+
+    /// What the program in the pane wrote: its modes follow.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn program_wrote(
+        view: &gpui_kit::Entity<super::TerminalView>,
+        cx: &mut gpui::VisualTestContext,
+        bytes: &[u8],
+    ) {
+        cx.update(|_, cx| {
+            view.update(cx, |view, _| {
+                rio_vt::performer::handler::Processor::default()
+                    .advance(&mut *view.term.lock(), bytes)
+            })
+        });
+    }
+
+    /// The wheel at `at`, by `lines` rows: up when positive.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn wheel(cx: &mut gpui::VisualTestContext, at: gpui::Point<gpui::Pixels>, lines: f32) {
+        cx.simulate_event(gpui::ScrollEvent {
+            position: at,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(lines * 16.))),
+            modifiers: gpui::Modifiers::none(),
+            touch_phase: gpui::TouchPhase::default(),
+            source: gpui::ScrollSource::default(),
+        });
+    }
+
+    /// Whether the pane's selection is missing or empty, and whether a
+    /// drag is in progress.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn selection(
+        view: &gpui_kit::Entity<super::TerminalView>,
+        cx: &gpui::VisualTestContext,
+    ) -> (Option<bool>, bool) {
+        view.read_with(cx, |view, _| {
+            let term = view.term.lock();
+            (
+                term.selection.as_ref().map(|s| s.is_empty()),
+                view.selecting,
+            )
+        })
+    }
+
+    /// S1: with SGR reports on, a press, a drag and a release of each
+    /// button reach the program with its button, the drag with the motion
+    /// bit; Ctrl and Alt add their bits; none of it selects.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_press_drag_and_release_of_every_button_reaches_the_program_as_sgr(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, mut cx, rx) = reporting_pane(cx);
+        program_wrote(&view, &mut cx, b"\x1b[?1000h\x1b[?1002h\x1b[?1006h");
+        let buttons = [
+            (MouseButton::Left, 0u8),
+            (MouseButton::Middle, 1),
+            (MouseButton::Right, 2),
+        ];
+        let mut expected = Vec::new();
+        for (button, code) in buttons {
+            let from = cell_point(&view, &cx, 2, 4);
+            let to = cell_point(&view, &cx, 2, 6);
+            cx.simulate_mouse_down(from, button, Modifiers::none());
+            assert_eq!(selection(&view, &cx), (None, false), "a press selects");
+            cx.simulate_mouse_move(to, Some(button), Modifiers::none());
+            assert_eq!(selection(&view, &cx), (None, false), "a drag selects");
+            cx.simulate_mouse_up(to, button, Modifiers::none());
+            expected.push(format!("\x1b[<{code};5;3M"));
+            expected.push(format!("\x1b[<{};7;3M", code + 32));
+            expected.push(format!("\x1b[<{};7;3m", code + 3));
+        }
+        let at = cell_point(&view, &cx, 3, 9);
+        let modifiers = Modifiers {
+            control: true,
+            alt: true,
+            ..Modifiers::none()
+        };
+        cx.simulate_mouse_down(at, MouseButton::Left, modifiers);
+        cx.simulate_mouse_up(at, MouseButton::Left, modifiers);
+        expected.push("\x1b[<24;10;4M".to_string());
+        expected.push("\x1b[<27;10;4m".to_string());
+        cx.run_until_parked();
+        assert_eq!(reports(&rx), expected);
+        assert_eq!(selection(&view, &cx), (None, false));
+    }
+
+    /// S1: with the pointer moving reported and no button held, each move
+    /// reaches the program with the no-button motion code.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_move_with_no_button_reaches_the_program_when_asked(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, rx) = reporting_pane(cx);
+        program_wrote(&view, &mut cx, b"\x1b[?1003h\x1b[?1006h");
+        let at = cell_point(&view, &cx, 5, 7);
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(super::tests::typed_bytes(&rx), b"\x1b[<35;8;6M");
+        // Only drags asked: a move with no button is the pane's own.
+        program_wrote(&view, &mut cx, b"\x1b[?1002h");
+        cx.simulate_mouse_move(cell_point(&view, &cx, 5, 8), None, Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            super::tests::typed_bytes(&rx).is_empty(),
+            "a move with no button reported"
+        );
+    }
+
+    /// S1: a drag is reported once per cell it enters, not once per move
+    /// event: the program is not flooded while the pointer crosses a cell.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_drag_is_reported_once_per_cell(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, rx) = reporting_pane(cx);
+        program_wrote(&view, &mut cx, b"\x1b[?1002h\x1b[?1006h");
+        let cell = cell_point(&view, &cx, 2, 6);
+        let next = cell_point(&view, &cx, 2, 7);
+        cx.simulate_mouse_down(
+            cell_point(&view, &cx, 2, 4),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        cx.simulate_mouse_move(cell, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_move(cell, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_move(next, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_move(cell, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(next, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            reports(&rx),
+            [
+                "\x1b[<0;5;3M",
+                "\x1b[<32;7;3M",
+                "\x1b[<32;8;3M",
+                "\x1b[<32;7;3M",
+                "\x1b[<3;8;3m",
+            ]
+        );
+    }
+
+    /// S1: with UTF-8 reports on, a press, a drag and a release are three
+    /// values after `ESC [ M`, each 32 past its 1-based place, and a value
+    /// from 128 up is its code point in UTF-8.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_click_reaches_the_program_as_utf8(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, rx) = reporting_pane(cx);
+        program_wrote(&view, &mut cx, b"\x1b[?1000h\x1b[?1002h\x1b[?1005h");
+        assert!(view.read_with(&cx, |view, _| {
+            view.modes().contains(super::Mode::UTF8_MOUSE)
+        }));
+        let from = cell_point(&view, &cx, 2, 100);
+        let to = cell_point(&view, &cx, 2, 102);
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        // Left is 32, column 101 is U+0085, row 3 is 35; the drag adds 32,
+        // the release is button 3, column 103 is U+0087.
+        let expected: &[&[u8]] = &[
+            b"\x1b[M \xc2\x85#",
+            b"\x1b[M@\xc2\x87#",
+            b"\x1b[M#\xc2\x87#",
+        ];
+        assert_eq!(super::tests::typed_bytes(&rx), expected.concat());
+        assert_eq!(selection(&view, &cx), (None, false));
+    }
+
+    /// S1: with the normal encoding, a press and a release are three bytes
+    /// after `ESC [ M`, each 32 past its place, the release 3 past its
+    /// button; a drag is not reported when only clicks were asked.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_click_reaches_the_program_in_the_normal_encoding(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, rx) = reporting_pane(cx);
+        program_wrote(&view, &mut cx, b"\x1b[?1000h");
+        cx.simulate_mouse_down(
+            cell_point(&view, &cx, 2, 4),
+            MouseButton::Middle,
+            Modifiers::none(),
+        );
+        cx.simulate_mouse_move(
+            cell_point(&view, &cx, 2, 6),
+            Some(MouseButton::Middle),
+            Modifiers::none(),
+        );
+        assert_eq!(
+            super::tests::typed_bytes(&rx),
+            b"\x1b[M!%#".to_vec(),
+            "the press, and no drag"
+        );
+        cx.simulate_mouse_up(
+            cell_point(&view, &cx, 2, 6),
+            MouseButton::Middle,
+            Modifiers::none(),
+        );
+        cx.run_until_parked();
+        assert_eq!(super::tests::typed_bytes(&rx), b"\x1b[M$'#".to_vec());
+        assert_eq!(selection(&view, &cx), (None, false));
+    }
+
+    /// S1: under X10 (`?9h`) the press reaches the program in the normal
+    /// encoding and the release does not.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn an_x10_program_hears_the_press_and_not_the_release(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, rx) = reporting_pane(cx);
+        program_wrote(&view, &mut cx, b"\x1b[?9h");
+        let at = cell_point(&view, &cx, 1, 3);
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        assert_eq!(super::tests::typed_bytes(&rx), b"\x1b[M $\"");
+        cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            super::tests::typed_bytes(&rx).is_empty(),
+            "the release was reported"
+        );
+        assert_eq!(selection(&view, &cx), (None, false));
+    }
+
+    /// S2: the wheel reaches the program for every mouse-reporting mode, in
+    /// the mode's encoding: once per row, up before down.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn the_wheel_reaches_the_program_in_every_mouse_mode(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, rx) = reporting_pane(cx);
+        let at = cell_point(&view, &cx, 3, 4);
+        for (asked, up, down) in [
+            (
+                &b"\x1b[?1000h\x1b[?1006h"[..],
+                &b"\x1b[<64;5;4M"[..],
+                &b"\x1b[<65;5;4M"[..],
+            ),
+            (
+                &b"\x1b[?1000h\x1b[?1005h"[..],
+                &b"\x1b[M`%$"[..],
+                &b"\x1b[Ma%$"[..],
+            ),
+            (&b"\x1b[?1000h"[..], &b"\x1b[M`%$"[..], &b"\x1b[Ma%$"[..]),
+            (&b"\x1b[?9h"[..], &b"\x1b[M`%$"[..], &b"\x1b[Ma%$"[..]),
+        ] {
+            program_wrote(
+                &view,
+                &mut cx,
+                b"\x1b[?1000l\x1b[?1002l\x1b[?1005l\x1b[?1006l\x1b[?9l",
+            );
+            program_wrote(&view, &mut cx, asked);
+            assert!(super::tests::typed_bytes(&rx).is_empty());
+            wheel(&mut cx, at, 2.);
+            assert_eq!(
+                super::tests::typed_bytes(&rx),
+                [up, up].concat(),
+                "{asked:?}"
+            );
+            wheel(&mut cx, at, -1.);
+            assert_eq!(super::tests::typed_bytes(&rx), down, "{asked:?}");
+        }
+    }
+
+    /// S3: with reports on, a plain press goes to the program and starts no
+    /// selection; Shift keeps the selection and sends nothing.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn shift_keeps_the_selection_and_sends_nothing(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, rx) = reporting_pane(cx);
+        program_wrote(
+            &view,
+            &mut cx,
+            b"\x1b[?1000h\x1b[?1002h\x1b[?1006hhello world",
+        );
+        let from = cell_point(&view, &cx, 0, 0);
+        let to = cell_point(&view, &cx, 0, 5);
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        assert_eq!(selection(&view, &cx), (None, false), "the press selected");
+        cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+        assert_eq!(selection(&view, &cx), (None, false), "the drag selected");
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            super::tests::typed_bytes(&rx),
+            [
+                b"\x1b[<0;1;1M".as_slice(),
+                b"\x1b[<32;6;1M",
+                b"\x1b[<3;6;1m"
+            ]
+            .concat()
+        );
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::none()
+        };
+        cx.simulate_mouse_down(from, MouseButton::Left, shift);
+        assert!(selection(&view, &cx).0.is_some(), "Shift selects");
+        assert!(selection(&view, &cx).1, "the Shift drag is on");
+        cx.simulate_mouse_move(to, Some(MouseButton::Left), shift);
+        cx.simulate_mouse_up(to, MouseButton::Left, shift);
+        cx.run_until_parked();
+        assert!(
+            super::tests::typed_bytes(&rx).is_empty(),
+            "the Shift drag was reported"
+        );
+        assert_eq!(
+            selection(&view, &cx),
+            (Some(false), false),
+            "the Shift selection stays"
+        );
+        // A Shift press of another button neither reports nor selects.
+        cx.simulate_mouse_down(from, MouseButton::Right, shift);
+        cx.simulate_mouse_up(from, MouseButton::Right, shift);
+        cx.run_until_parked();
+        assert!(
+            super::tests::typed_bytes(&rx).is_empty(),
+            "Shift and another button reported"
+        );
+        assert_eq!(selection(&view, &cx), (Some(false), false));
+    }
+
+    /// S3: with no mouse reporting, a press selects as it always did and
+    /// nothing is sent.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn without_reports_a_press_selects_and_sends_nothing(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, rx) = reporting_pane(cx);
+        program_wrote(&view, &mut cx, b"hello world");
+        let from = cell_point(&view, &cx, 0, 0);
+        let to = cell_point(&view, &cx, 0, 5);
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+        assert_eq!(selection(&view, &cx), (Some(false), true));
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(selection(&view, &cx), (Some(false), false));
+        assert!(
+            super::tests::typed_bytes(&rx).is_empty(),
+            "a selection was sent"
+        );
+    }
+
+    /// S4: on the alternate screen with no mouse reporting, the wheel sends
+    /// the arrow keys without `?1007h`, honoring the application cursor
+    /// mode; with reports on the wheel is the program's (S2), and on the
+    /// main screen nothing is sent.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn the_wheel_sends_arrows_on_the_alternate_screen_without_alternate_scroll(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, mut cx, rx) = reporting_pane(cx);
+        let origin = cell_point(&view, &cx, 0, 0);
+        wheel(&mut cx, origin, 2.);
+        assert!(
+            super::tests::typed_bytes(&rx).is_empty(),
+            "the main screen sent keys"
+        );
+        // The engine sets it on entering the alternate screen: off again.
+        program_wrote(&view, &mut cx, b"\x1b[?1049h\x1b[?1007l");
+        let modes = view.read_with(&cx, |view, _| view.modes());
+        assert!(modes.contains(super::Mode::ALT_SCREEN));
+        assert!(!modes.contains(super::Mode::ALTERNATE_SCROLL));
+        let at = cell_point(&view, &cx, 2, 4);
+        wheel(&mut cx, at, 2.);
+        assert_eq!(super::tests::typed_bytes(&rx), b"\x1b[A\x1b[A");
+        wheel(&mut cx, at, -1.);
+        assert_eq!(super::tests::typed_bytes(&rx), b"\x1b[B");
+        program_wrote(&view, &mut cx, b"\x1b[?1h");
+        wheel(&mut cx, at, 1.);
+        assert_eq!(super::tests::typed_bytes(&rx), b"\x1bOA");
+        wheel(&mut cx, at, -1.);
+        assert_eq!(super::tests::typed_bytes(&rx), b"\x1bOB");
+        program_wrote(&view, &mut cx, b"\x1b[?1000h\x1b[?1006h");
+        wheel(&mut cx, at, 1.);
+        assert_eq!(
+            super::tests::typed_bytes(&rx),
+            b"\x1b[<64;5;3M",
+            "with reports the wheel is a report"
+        );
     }
 }
