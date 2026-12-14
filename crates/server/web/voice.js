@@ -2,7 +2,7 @@
 // what the host's dictation takes (16 kHz mono PCM16 little-endian, in
 // base64, at most five minutes). The audio lives in memory only, until it
 // is sent or cancelled. The pure helpers are exported for the tests
-// (`node --test crates/server/web/tests`).
+// (`node --test crates/server/web/tests/voice.test.mjs`).
 
 // The rate the host's dictation takes, and the most it takes at once.
 export const RATE = 16000;
@@ -233,6 +233,15 @@ export function transcribed(flow, n, text) {
   return [ended(flow), [{ do: 'insert', text: words }]];
 }
 
+// The host's answer for take `n`: its `text` lands as [`transcribed`]; an
+// answer whose body never arrived (no `text`: the connection dropped after
+// its headers) is held for Retry, its audio kept, as a network failure.
+export function answered(flow, n, answer) {
+  if (typeof answer?.text === 'string') return transcribed(flow, n, answer.text);
+  if (!is(flow, n, 'transcribing')) return [flow, []];
+  return [{ ...flow, take: { ...flow.take, phase: 'idle' }, problem: { key: 'voice_answer_lost' } }, []];
+}
+
 // Whether a failure to transcribe may pass if tried again: the host busy
 // (503: another phone's dictation, dictation busy or stopping, too many
 // large requests), its turn not coming in time (504: the load or run it
@@ -311,11 +320,22 @@ export function micProblem(error, secure = globalThis.isSecureContext) {
 // captured (nothing more is kept). Answers `{level(), stop(), cancel()}`:
 // `level()` is how loud it is now (0 to 1, from an AnalyserNode); `stop()`
 // resolves to what was captured, as 16 kHz PCM16; both stop and cancel
-// release the microphone, and cancel keeps nothing.
-export async function capture({ onFull = () => {} } = {}) {
+// release the microphone, and cancel keeps nothing. `signal` aborts the
+// setup: the microphone goes back at once, even while the setup waits
+// (for the worklet's module), and the capture rejects with an AbortError.
+export async function capture({ onFull = () => {}, signal } = {}) {
   const media = await navigator.mediaDevices.getUserMedia({
     audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
   });
+  const giveBack = () => {
+    for (const track of media.getTracks()) track.stop();
+  };
+  const cancelled = () => new DOMException('the take was cancelled', 'AbortError');
+  if (signal?.aborted) {
+    giveBack();
+    throw cancelled();
+  }
+  signal?.addEventListener('abort', giveBack, { once: true });
   let context = null;
   try {
     context = new AudioContext();
@@ -370,6 +390,8 @@ export async function capture({ onFull = () => {} } = {}) {
         take(channels);
       };
     }
+    if (signal?.aborted) throw cancelled();
+    signal?.removeEventListener('abort', giveBack);
     source.connect(node);
     // Some browsers run only a node that leads to the speakers: through
     // silence.
@@ -413,7 +435,8 @@ export async function capture({ onFull = () => {} } = {}) {
       },
     };
   } catch (error) {
-    for (const track of media.getTracks()) track.stop();
+    signal?.removeEventListener('abort', giveBack);
+    giveBack();
     context?.close().catch(() => {});
     throw error;
   }

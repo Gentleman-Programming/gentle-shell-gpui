@@ -1511,16 +1511,16 @@ export function conversation(machineId, sessionId) {
   const sendError = h('p', { class: 'err', role: 'alert' });
   // Dictation: the mic in the composer, and while it listens a bubble
   // floating above it with the voice wave, the time and its controls.
-  const micButton = h('button', { class: 'mic', type: 'button', 'aria-label': 'Dictate', onclick: toggleMic }, icon('mic'));
+  const micButton = h('button', { class: 'mic', type: 'button', 'aria-label': ui('voice_dictate'), onclick: toggleMic }, icon('mic'));
   const waveBars = Array.from({ length: BARS }, () => h('span', {}));
   const wave = h('div', { class: 'wave', 'aria-hidden': 'true' }, waveBars);
   const voiceSpin = icon('spin', 'spin');
   const voiceClock = h('span', { class: 'vt' });
   const voiceStatus = h('span', { class: 'vs', role: 'status' });
-  const voiceCancel = h('button', { class: 'vx', type: 'button', 'aria-label': 'Cancel dictation', onclick: cancelDictation }, icon('x'));
-  const voiceStop = h('button', { class: 'vgo', type: 'button', 'aria-label': 'Stop and transcribe', onclick: () => step(take.stopTake(flow, flow.take?.n)) }, icon('check'));
-  const voiceRetry = h('button', { class: 'btn primary small', type: 'button', onclick: () => step(take.retryTake(flow)) }, 'Retry');
-  const bubble = h('div', { class: 'voice', role: 'group', 'aria-label': 'Dictation', hidden: true },
+  const voiceCancel = h('button', { class: 'vx', type: 'button', 'aria-label': ui('voice_cancel'), onclick: cancelDictation }, icon('x'));
+  const voiceStop = h('button', { class: 'vgo', type: 'button', 'aria-label': ui('voice_stop'), onclick: () => step(take.stopTake(flow, flow.take?.n)) }, icon('check'));
+  const voiceRetry = h('button', { class: 'btn primary small', type: 'button', onclick: () => step(take.retryTake(flow)) }, ui('voice_retry'));
+  const bubble = h('div', { class: 'voice', role: 'group', 'aria-label': ui('voice_bubble'), hidden: true },
     wave, voiceSpin, voiceClock, voiceStatus, h('div', { class: 'acts' }, voiceCancel, voiceRetry, voiceStop));
   const voiceError = h('p', { class: 'err', role: 'alert' });
   const form = h('form', { class: 'composer', onsubmit: (e) => {
@@ -1924,6 +1924,8 @@ export function conversation(machineId, sessionId) {
   // contract's status): null until read, and when it can't be.
   let hostVoice = null;
   let rec = null; // the open microphone
+  let opening = null; // the microphone being opened: aborting it gives it back
+  let readying = null; // the mic tap waiting for the host's word: only it may start a take
   let abort = null; // the transcription under way
   let placing = null; // where the take's text goes: the caret and draft it started from
   let levels = [];
@@ -1953,6 +1955,8 @@ export function conversation(machineId, sessionId) {
         case 'release':
           stopVoiceTick?.();
           stopVoiceTick = null;
+          opening?.abort();
+          opening = null;
           rec?.cancel();
           rec = null;
           break;
@@ -1991,6 +1995,8 @@ export function conversation(machineId, sessionId) {
   readHostVoice();
 
   async function toggleMic() {
+    // A tap while the host is asked again: that ask answers for both.
+    if (readying) return;
     if (take.phaseOf(flow) === 'idle' && !canRecord()) {
       flow = { ...flow, problem: micProblem(null, globalThis.isSecureContext) };
       drawChrome();
@@ -1999,7 +2005,13 @@ export function conversation(machineId, sessionId) {
     // The host said it can't take a take: ask again (a model may have
     // come since), and start none while it still can't.
     if (take.phaseOf(flow) === 'idle' && take.readiness(hostVoice)) {
-      const problem = take.readiness(await readHostVoice());
+      const asking = {};
+      readying = asking;
+      const status = await readHostVoice();
+      // Cancelled meanwhile, or the conversation was left: nothing starts.
+      if (readying !== asking) return;
+      readying = null;
+      const problem = take.readiness(status);
       if (problem) {
         step(take.notReady(flow, problem));
         return;
@@ -2018,17 +2030,23 @@ export function conversation(machineId, sessionId) {
   // Stop listening, stop waiting for the text, or drop the audio kept for
   // Retry: nothing is kept.
   function cancelDictation() {
+    readying = null;
     step(take.cancelTake(flow));
   }
 
   async function openMic(n) {
+    const ours = new AbortController();
+    opening = ours;
     let opened;
     try {
-      opened = await capture({ onFull: () => step(take.stopTake(flow, n)) });
+      opened = await capture({ onFull: () => step(take.stopTake(flow, n)), signal: ours.signal });
     } catch (error) {
-      step(take.captureFailed(flow, n, micProblem(error, true)));
+      if (opening === ours) opening = null;
+      // Cancelled while it opened: the microphone went back, nothing to say.
+      if (!ours.signal.aborted) step(take.captureFailed(flow, n, micProblem(error, true)));
       return;
     }
+    if (opening === ours) opening = null;
     const [next, effects] = take.captured(flow, n);
     if (effects.some((effect) => effect.do === 'discard')) opened.cancel();
     else rec = opened;
@@ -2064,7 +2082,7 @@ export function conversation(machineId, sessionId) {
       return;
     }
     if (abort === ours) abort = null;
-    step(take.transcribed(flow, n, answer?.text));
+    step(take.answered(flow, n, answer));
   }
 
   // At the caret the take started from, unless the draft changed since:
@@ -2101,7 +2119,7 @@ export function conversation(machineId, sessionId) {
     if (voiceError.textContent !== problem) voiceError.textContent = problem;
     micButton.classList.toggle('on', phase === 'recording');
     micButton.setAttribute('aria-pressed', String(phase === 'recording'));
-    micButton.setAttribute('aria-label', phase === 'recording' ? 'Stop and transcribe' : 'Dictate');
+    micButton.setAttribute('aria-label', ui(phase === 'recording' ? 'voice_stop' : 'voice_dictate'));
     micButton.disabled = phase === 'starting' || phase === 'transcribing' || (phase === 'idle' && blocked);
     if (!flow.take) return;
     wave.hidden = phase !== 'recording';
@@ -2109,7 +2127,7 @@ export function conversation(machineId, sessionId) {
     voiceClock.hidden = phase !== 'recording';
     voiceStop.hidden = phase !== 'recording';
     voiceRetry.hidden = !held;
-    voiceStatus.textContent = { starting: 'Starting the microphone…', recording: 'Listening', transcribing: 'Transcribing…', idle: sayProblem(flow.problem) }[phase];
+    voiceStatus.textContent = phase === 'idle' ? sayProblem(flow.problem) : ui(`voice_phase_${phase}`);
     if (phase === 'recording') drawWave();
   }
 

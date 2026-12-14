@@ -1898,3 +1898,118 @@ test('the client only reads the catalogs the host injects into it', async () => 
   const outside = literals.filter((key) => !exact.includes(key) && !prefixes.some((prefix) => key.startsWith(prefix)));
   assert.deepEqual(outside, [], 'every literal key belongs to a catalog the host injects');
 });
+
+// ---------------------------------------------------------------------------
+// Dictation in the composer: the page around the take flow (voice.js).
+
+// A conversation whose host answers each `api/transcribe/status` read with
+// the next of `statuses` (a promise to hold it, or the status itself), on a
+// secure page whose microphone opens at once; `getUserMedia` counts asks.
+function dictating(t, statuses, texts = botCatalog) {
+  const asks = { mic: 0, preload: 0 };
+  const tracks = [];
+  const route = async (path) => {
+    if (path === 'api/transcribe/status') {
+      const next = statuses.shift();
+      return answer(await next);
+    }
+    if (path === 'api/transcribe/preload') asks.preload += 1;
+    return answer({ ok: true });
+  };
+  const env = page(t, [studio([{ id: 's1', state: 'idle', title: 'Talk', cwd: '/work/x' }])], route);
+  app.useTexts(texts);
+  const make = document.createElement;
+  document.createElement = (tag) => {
+    const el = make(tag);
+    el.style.setProperty = () => {};
+    return el;
+  };
+  const saved = { navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator'), isSecureContext: Object.getOwnPropertyDescriptor(globalThis, 'isSecureContext') };
+  Object.defineProperty(globalThis, 'isSecureContext', { configurable: true, value: true });
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { mediaDevices: { getUserMedia: async () => {
+      asks.mic += 1;
+      const track = { stopped: false, stop() { this.stopped = true; } };
+      tracks.push(track);
+      return { getTracks: () => [track] };
+    } } },
+  });
+  globalThis.AudioContext = class {
+    constructor() { this.state = 'running'; this.sampleRate = 48000; this.destination = {}; }
+    createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
+    createAnalyser() { return { connect() {}, getFloatTimeDomainData() {} }; }
+    createScriptProcessor() { return { connect: (next) => next, disconnect() {} }; }
+    createGain() { return { gain: {}, connect: (next) => next }; }
+    close() { return Promise.resolve(); }
+  };
+  t.after(() => {
+    for (const [name, descriptor] of Object.entries(saved)) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else delete globalThis[name];
+    }
+    delete globalThis.AudioContext;
+  });
+  const view = app.conversation('m', 's1');
+  env.leaves.push(() => view.leave());
+  const box = classed(env.root, 'composer')[0];
+  return { ...env, view, asks, tracks, mic: classed(box, 'mic')[0], bubble: classed(box, 'voice')[0] };
+}
+const unready = { installed: false, installing: false, download: null, error: null };
+const ready = { installed: true, installing: false, download: null, error: null };
+const held = () => {
+  let give;
+  const promise = new Promise((resolve) => { give = resolve; });
+  return { promise, give };
+};
+
+test('the phone’s dictation controls speak the phone’s language', async (t) => {
+  const es = JSON.parse(readFileSync(new URL('../../../core/locales/es.json', import.meta.url), 'utf8'));
+  const { mic, bubble } = dictating(t, [ready, ready], es);
+  await settle();
+  assert.equal(mic.getAttribute('aria-label'), 'Dictar');
+  assert.equal(bubble.getAttribute('aria-label'), 'Dictado');
+  const named = (cls) => classed(bubble, cls)[0];
+  assert.equal(named('vx').getAttribute('aria-label'), 'Cancelar el dictado');
+  assert.equal(named('vgo').getAttribute('aria-label'), 'Detener y transcribir');
+  assert.equal(textOf(byTag(bubble, 'BUTTON').find((b) => hasClass(b, 'primary'))), 'Reintentar');
+  await mic.click();
+  await settle();
+  assert.equal(textOf(named('vs')), 'Escuchando');
+  assert.equal(mic.getAttribute('aria-label'), 'Detener y transcribir');
+});
+
+test('a mic tap still asking the host starts nothing once the conversation is left', async (t) => {
+  const later = held();
+  const { view, asks, mic } = dictating(t, [unready, later.promise]);
+  await settle();
+  const tap = mic.click();
+  await settle();
+  view.leave();
+  later.give(ready);
+  await tap;
+  await settle();
+  assert.equal(asks.mic, 0, 'the microphone was never asked for');
+  assert.equal(asks.preload, 0);
+});
+
+test('taps while the host is asked start one take, and the next tap stops it', async (t) => {
+  const first = held();
+  const second = held();
+  const { asks, mic, bubble } = dictating(t, [unready, first.promise, second.promise]);
+  await settle();
+  const taps = [mic.click(), mic.click()];
+  await settle();
+  first.give(ready);
+  await settle();
+  await settle();
+  second.give(ready);
+  await Promise.all(taps);
+  await settle();
+  assert.equal(asks.mic, 1, 'one take');
+  assert.equal(mic.getAttribute('aria-pressed'), 'true', 'still listening');
+  assert.equal(bubble.hidden, false);
+  await mic.click();
+  await settle();
+  assert.equal(mic.getAttribute('aria-pressed'), 'false', 'the next tap stops it');
+});

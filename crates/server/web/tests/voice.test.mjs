@@ -1,9 +1,11 @@
-// Unit tests for the phone's dictation helpers: `node --test crates/server/web/tests`.
+// Unit tests for the phone's dictation helpers: `node --test crates/server/web/tests/voice.test.mjs`.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   BARS,
   CODES,
+  answered,
+  capture,
   MAX_SAMPLES,
   bars,
   canRecord,
@@ -334,4 +336,66 @@ test('held audio is dropped by Cancel, by a new take, and by a failure that will
     takes: 1,
     problem: { key: 'voice_decode_failed' },
   });
+});
+
+test('an answer whose body never arrived keeps the audio for Retry; a real one lands', () => {
+  const sent = through(start, open(), stop(), encode('AUDIO'))[0];
+  for (const lost of [null, undefined, {}, { text: 7 }]) {
+    const [flow, effects] = answered(sent, 1, lost);
+    assert.deepEqual(flow, { take: { n: 1, phase: 'idle', audio: 'AUDIO' }, takes: 1, problem: { key: 'voice_answer_lost' } }, `${JSON.stringify(lost)}`);
+    assert.deepEqual(effects, []);
+  }
+  assert.deepEqual(answered(sent, 1, { text: ' hi ' })[1], [{ do: 'insert', text: 'hi' }]);
+  assert.deepEqual(answered(sent, 1, { text: '', code: 'no_speech' })[0].problem, { key: 'voice_no_speech' });
+  // A late answer for another take changes nothing.
+  assert.deepEqual(answered(sent, 2, null), [sent, []]);
+});
+
+// A microphone the browser gives: its tracks, and whether each was stopped.
+function fakeMic(t, { addModule = () => new Promise(() => {}) } = {}) {
+  const tracks = [{ stopped: false, stop() { this.stopped = true; } }];
+  let give;
+  const given = new Promise((resolve) => { give = resolve; });
+  const saved = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { mediaDevices: { getUserMedia: () => given } },
+  });
+  globalThis.document = { baseURI: 'https://host.example/p/' };
+  globalThis.AudioWorkletNode = class {};
+  globalThis.AudioContext = class {
+    constructor() { this.state = 'running'; this.sampleRate = 48000; this.audioWorklet = { addModule }; }
+    createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
+    createAnalyser() { return { connect() {} }; }
+    close() { return Promise.resolve(); }
+  };
+  t.after(() => {
+    if (saved) Object.defineProperty(globalThis, 'navigator', saved);
+    else delete globalThis.navigator;
+    for (const name of ['document', 'AudioWorkletNode', 'AudioContext']) delete globalThis[name];
+  });
+  return { tracks, give: () => give({ getTracks: () => tracks }) };
+}
+
+test('a take cancelled while its microphone is set up gives the microphone back at once', async (t) => {
+  const mic = fakeMic(t);
+  const cancel = new AbortController();
+  const opening = capture({ signal: cancel.signal });
+  mic.give();
+  await new Promise((resolve) => setImmediate(resolve));
+  // The worklet's module never arrives; Cancel is pressed meanwhile.
+  assert.equal(mic.tracks[0].stopped, false, 'still opening');
+  cancel.abort();
+  assert.equal(mic.tracks[0].stopped, true, 'the microphone goes back before setup ends');
+  opening.catch(() => {});
+});
+
+test('a microphone the browser gives after the take was cancelled goes back unused', async (t) => {
+  const mic = fakeMic(t);
+  const cancel = new AbortController();
+  const opening = capture({ signal: cancel.signal });
+  cancel.abort();
+  mic.give();
+  await assert.rejects(opening, { name: 'AbortError' });
+  assert.equal(mic.tracks[0].stopped, true);
 });
