@@ -43,6 +43,10 @@ message=${GENTLE_UI_MODE:-hello}
 prev=
 for arg; do
   if [ "$arg" = --print ]; then
+    case "$*" in *'Fix the titles'*) echo 'Prompt in arguments'; exit 0 ;; esac
+    input=$(cat)
+    case "$input" in *'Fix the titles
+more'*) ;; *) echo 'Missing prompt'; exit 0 ;; esac
     project=$(cd -P "${0%/*}/project" && pwd -P) || exit 1
     cwd=$(pwd -P) || exit 1
     case "$cwd" in

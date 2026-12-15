@@ -849,11 +849,20 @@ fn title_reply(cwd: &std::path::Path, asked: &str) -> Option<String> {
     let spec = pi_rpc::resolve_backend(cwd).ok()?;
     let mut command =
         spec.print_command(["--print", "--no-session", "--no-tools", "--thinking", "off"]);
+    // Keep conversation text out of the process list on shared hosts.
+    // Write concurrently so a full pipe cannot delay the probe deadline.
+    let (input, mut writer) = std::io::pipe().ok()?;
+    let request = asked.to_owned();
+    std::thread::Builder::new()
+        .spawn(move || {
+            use std::io::Write as _;
+            let _ = writer.write_all(request.as_bytes());
+        })
+        .ok()?;
     let workdir = probe_workdir().ok()?;
     command
         .current_dir(&workdir)
-        .arg(asked)
-        .stdin(std::process::Stdio::null())
+        .stdin(input)
         .stderr(std::process::Stdio::null());
     let result = pi_rpc::output_within(&mut command, TITLE_TIMEOUT);
     let _ = std::fs::remove_dir_all(&workdir);
