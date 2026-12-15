@@ -7,6 +7,7 @@
 mod assignments;
 mod daily;
 mod new_bot;
+mod schedules;
 mod settings;
 
 use std::cell::RefCell;
@@ -17,7 +18,7 @@ use gpui_kit::*;
 
 use crate::features::remote::{self, Machine};
 
-pub(crate) use assignments::{Doing, bot_doing, daily_on, doing, reason, startable, title};
+pub(crate) use assignments::{Doing, bot_doing, doing, reason, scheduled, startable, title};
 pub(crate) use new_bot::{NewBotEvent, NewBotSheet};
 pub(crate) use settings::{BotSheet, BotSheetEvent};
 

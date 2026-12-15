@@ -15,7 +15,7 @@ use crate::shared::{button::ActionButton, language, ui};
 /// Weekdays as the server numbers them (0 is Sunday), shown Monday first.
 pub(super) const WEEK: [u8; 7] = [1, 2, 3, 4, 5, 6, 0];
 
-const DAY_NAMES: [&str; 7] = [
+pub(super) const DAY_NAMES: [&str; 7] = [
     "bots.daily.day.0",
     "bots.daily.day.1",
     "bots.daily.day.2",
@@ -36,7 +36,7 @@ pub(super) struct Schedule {
 
 /// `days` in words: every day, or Monday-first names with runs of three or
 /// more as ranges ("Mon–Fri", "Mon, Wed").
-fn days_text(days: Option<&[u8]>, every: String, name: impl Fn(u8) -> String) -> String {
+pub(super) fn days_text(days: Option<&[u8]>, every: String, name: impl Fn(u8) -> String) -> String {
     let Some(days) = days.filter(|days| days.len() < 7) else {
         return every;
     };
@@ -58,7 +58,7 @@ fn days_text(days: Option<&[u8]>, every: String, name: impl Fn(u8) -> String) ->
         .join(", ")
 }
 
-fn offset_text(minutes: i32) -> String {
+pub(super) fn offset_text(minutes: i32) -> String {
     let sign = if minutes < 0 { '-' } else { '+' };
     let minutes = minutes.unsigned_abs();
     format!("{sign}{:02}:{:02}", minutes / 60, minutes % 60)

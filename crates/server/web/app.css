@@ -284,6 +284,19 @@ button.shead:hover .eyebrow { color: var(--fg) }
 .bot-readonly { margin: 0; padding: var(--gap) var(--inset); border-radius: var(--row-radius); background: var(--surface); border: 1px solid var(--edge); white-space: pre-wrap; overflow-wrap: anywhere }
 .bot-work { white-space: pre-wrap; overflow-wrap: anywhere }
 .bot-days { display: flex; flex-wrap: wrap; gap: 4px }
+/* A bot's schedules: each one's rule, work, next run and what stops it, with
+   its actions below the words, so a narrow screen never squeezes them. */
+.schedule { display: grid; gap: var(--gap); padding: var(--inset); border-radius: var(--row-radius); background: var(--surface); border: 1px solid var(--edge) }
+.schedule .rb { min-width: 0; display: grid; gap: 2px }
+.schedule .ct { font-weight: 650; overflow-wrap: anywhere }
+.schedule .ca { color: var(--muted); font-size: var(--tab-size); overflow-wrap: anywhere }
+.schedule .ca.warn { color: var(--warning) }
+.schedule .ca.err { color: var(--error) }
+.schedule .hint { margin: 0 }
+.schedules .acts { display: flex; flex-wrap: wrap; gap: var(--gap) }
+.schedules .acts .btn { width: auto }
+.schedule-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--gap) }
+.gform .schedule-row input, .gform .schedule-row select { width: auto; flex: 1 1 6rem; min-width: 0 }
 
 /* Settings */
 .sgroup { background: var(--surface); border: 1px solid var(--edge); border-radius: var(--panel-radius); padding: var(--gutter) }
