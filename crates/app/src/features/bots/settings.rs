@@ -1,15 +1,21 @@
 //! A bot's settings, in a small sheet below its row: its folder and what it
-//! is for, as its server keeps them (there is no editing a bot), and its
-//! scheduled work (`daily.rs`), which can be saved or turned off here. Where
-//! its server can delete a bot, "Delete bot…" asks the sidebar to confirm.
+//! is for, as its server keeps them (there is no editing a bot), its
+//! scheduled work (`daily.rs`), which can be saved or turned off here, and
+//! its schedules (`schedules/`). Where its server can delete a bot, "Delete
+//! bot…" asks the sidebar to confirm. Its body scrolls, and its actions wrap
+//! onto another line rather than leave the sheet.
 
 use gentle_core::list_nav;
-use gpui_kit::component::input::{IndentInline, OutdentInline, TextareaState};
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::input::{Enter, IndentInline, OutdentInline, TextareaState};
+use gpui_kit::component::{WindowExt as _, h_flex, v_flex};
 use gpui_kit::*;
 
 use super::new_bot::SHEET_WIDTH;
 use crate::shared::{button::ActionButton, language, ui, ui::ScrollArea as _};
+
+/// What the sheet keeps beside its scrolling body, in px at 100 %: its
+/// title, the machine, its actions, its padding and the window's margin.
+const BODY_ROOM: f32 = 160.;
 
 pub(crate) enum BotSheetEvent {
     Close,
@@ -31,6 +37,7 @@ pub(crate) struct BotSheet {
     /// Each weekday toggle's, Monday first.
     pub(super) day_focus: Vec<FocusHandle>,
     pub(super) send_error: Option<&'static str>,
+    pub(super) schedules: super::schedules::Schedules,
     pub(super) save_focus: FocusHandle,
     pub(super) off_focus: FocusHandle,
     delete_focus: FocusHandle,
@@ -50,6 +57,7 @@ impl BotSheet {
             schedule: None,
             day_focus: (0..7).map(|_| cx.focus_handle()).collect(),
             send_error: None,
+            schedules: super::schedules::Schedules::new(cx),
             save_focus: cx.focus_handle(),
             off_focus: cx.focus_handle(),
             delete_focus: cx.focus_handle(),
@@ -60,6 +68,11 @@ impl BotSheet {
             m.daily_online() && m.bot_daily(&this.bot).is_none_or(|d| !d.is_pending())
         }) {
             this.request(None, cx);
+        }
+        if super::machine(&this.target, cx).is_some_and(|m| {
+            m.schedules_online() && m.bot_schedules(&this.bot).is_none_or(|s| !s.is_pending())
+        }) {
+            this.request_schedules(None, cx);
         }
         this
     }
@@ -94,11 +107,15 @@ impl BotSheet {
                 stops.push(schedule.time.read(cx).focus_handle(cx));
                 stops.extend(self.day_focus.iter().cloned());
             }
-            if self.daily_text(cx).is_some() {
-                stops.push(self.off_focus.clone());
+            // Its actions give way to the schedule editor's while it is open.
+            if !self.schedules.editing() {
+                if self.daily_text(cx).is_some() {
+                    stops.push(self.off_focus.clone());
+                }
+                stops.push(self.save_focus.clone());
             }
-            stops.push(self.save_focus.clone());
         }
+        stops.extend(self.schedule_stops(cx));
         if self.can_delete(cx) {
             stops.push(self.delete_focus.clone());
         }
@@ -121,7 +138,11 @@ impl BotSheet {
             Some(_) if next == 1 && time.is_some() && self.clock(cx).is_some() => time
                 .unwrap()
                 .update(cx, |input, cx| input.focus(window, cx)),
-            _ => stops[next].focus(window, cx),
+            _ => {
+                if !self.focus_schedule_field(&stops[next], window, cx) {
+                    stops[next].focus(window, cx)
+                }
+            }
         }
         cx.notify();
     }
@@ -137,9 +158,16 @@ impl BotSheet {
         let day = (self.day_focus.iter())
             .position(|f| f.is_focused(window))
             .map(|at| super::daily::WEEK[at]);
+        if press && !secondary && self.press_schedule(window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         match keystroke.key.as_str() {
+            // Esc leaves the schedule editor first, then the sheet.
+            "escape" if self.schedules.editing() => self.close_schedule_editor(window, cx),
             "escape" => cx.emit(BotSheetEvent::Close),
             "tab" => self.step(!keystroke.modifiers.shift, window, cx),
+            "enter" if secondary && self.in_schedule_editor(window, cx) => self.save_schedule(cx),
             "enter" if secondary => self.save(cx),
             _ if press && self.save_focus.is_focused(window) => self.save(cx),
             _ if press && self.off_focus.is_focused(window) => self.turn_off(cx),
@@ -189,6 +217,12 @@ impl Render for BotSheet {
                     body = body.child(daily);
                     actions = Some(buttons);
                 }
+                // While a schedule is being edited, its Cancel and Save take
+                // the daily work's place among the actions.
+                if let Some((schedules, editing)) = self.schedules_section(window, cx) {
+                    body = body.child(schedules);
+                    actions = editing.or(actions);
+                }
             }
             None => {
                 body = body.child(
@@ -217,8 +251,20 @@ impl Render for BotSheet {
                 )
         });
         let title = spec.map_or_else(|| self.bot.clone(), |spec| spec.name);
-        let sheet = ui::island(cx)
-            .debug_selector(|| "bot-sheet".into())
+        let mut sheet = ui::island(cx).debug_selector(|| "bot-sheet".into());
+        // Tab and Shift-Tab on its buttons: the window's root binds them to
+        // its own focus walk, which runs before any key handler and would
+        // leave the sheet; the sheet walks its own places instead. The kit
+        // doesn't name those actions, so they are built by name.
+        for (name, forward) in [("root::Tab", true), ("root::TabPrev", false)] {
+            if let Ok(action) = cx.build_action(name, None) {
+                let this = cx.entity().downgrade();
+                sheet = sheet.on_boxed_action(&*action, move |_, window, cx| {
+                    let _ = this.update(cx, |this, cx| this.step(forward, window, cx));
+                });
+            }
+        }
+        let sheet = sheet
             .occlude()
             .w(rems(SHEET_WIDTH / 16.))
             .max_w(window.viewport_size().width - px(16.))
@@ -233,8 +279,21 @@ impl Render for BotSheet {
                 this.step(false, window, cx);
                 cx.stop_propagation();
             }))
+            // ⌘↵ (Ctrl+↵) in the schedule editor saves it, before its field
+            // takes the key as a new line.
+            .capture_action(cx.listener(|this, action: &Enter, window, cx| {
+                if action.secondary && this.in_schedule_editor(window, cx) {
+                    this.save_schedule(cx);
+                    cx.stop_propagation();
+                }
+            }))
             .on_key_down(cx.listener(Self::on_key))
-            .on_mouse_down_out(cx.listener(|_, _, _, cx| cx.emit(BotSheetEvent::Close)))
+            // A click in a confirmation it opened is not a click away from it.
+            .on_mouse_down_out(cx.listener(|_, _, window, cx| {
+                if !window.has_active_dialog(cx) {
+                    cx.emit(BotSheetEvent::Close)
+                }
+            }))
             .child(
                 div()
                     .min_w_0()
@@ -251,10 +310,21 @@ impl Render for BotSheet {
                     .text_color(ui::muted())
                     .child(language::text(cx, "bots.settings.on").replace("{}", &self.place)),
             )
-            .child(body)
+            .child(
+                div()
+                    .id("bot-sheet-body")
+                    .min_w_0()
+                    .max_h(
+                        window.viewport_size().height
+                            - rems(BODY_ROOM / 16.).to_pixels(window.rem_size()),
+                    )
+                    .scroll_y()
+                    .child(body),
+            )
             .child(
                 h_flex()
                     .pt_2()
+                    .flex_wrap()
                     .gap_2()
                     .child(
                         div()

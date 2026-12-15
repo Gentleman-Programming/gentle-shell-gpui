@@ -122,12 +122,18 @@ pub(crate) fn bot_doing(machine: &Machine, bot: &str) -> (usize, bool) {
     )
 }
 
-/// Whether the bot's daily work is on, as its server last said.
-pub(crate) fn daily_on(machine: &Machine, bot: &str) -> bool {
-    machine
+/// Whether the bot runs work by itself, as its server last said: its daily
+/// work is on, or it has a schedule.
+pub(crate) fn scheduled(machine: &Machine, bot: &str) -> bool {
+    let daily = machine
         .bot_daily(bot)
         .and_then(|daily| daily.rule.as_ref())
-        .is_some_and(Option::is_some)
+        .is_some_and(Option::is_some);
+    let schedules = machine
+        .bot_schedules(bot)
+        .and_then(|schedules| schedules.list.as_ref())
+        .is_some_and(|list| !list.is_empty());
+    daily || schedules
 }
 
 /// An assignment's one-line title: its first line with text, its spaces

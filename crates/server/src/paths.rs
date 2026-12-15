@@ -68,8 +68,13 @@ impl Paths {
         self.dir.join(format!("bot-{bot_id}-daily.json"))
     }
 
+    /// The owner's schedules for this bot and each one's checkpoint and skips.
+    pub fn bot_schedules(&self, bot_id: &str) -> PathBuf {
+        self.dir.join(format!("bot-{bot_id}-schedules.json"))
+    }
+
     /// Every file the server keeps for this bot: its assignment list, replies,
-    /// run records and daily rule share the `bot-<id>-` prefix.
+    /// run records, daily rule and schedules share the `bot-<id>-` prefix.
     pub fn bot_files(&self, bot_id: &str) -> Result<Vec<PathBuf>> {
         let prefix = format!("bot-{bot_id}-");
         let mut files = Vec::new();
