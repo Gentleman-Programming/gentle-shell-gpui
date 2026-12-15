@@ -2583,6 +2583,8 @@
   "terminal.error.start.prefix": "Could not start the shell:",
   "terminal.relay.end": "End Terminal",
   "terminal.relay.ending": "Ending terminal…",
+  "terminal.link_tip.mac": "⌘ Cmd-click to open",
+  "terminal.link_tip.other": "Ctrl-click to open",
   "terminal.relay.detached": "Detached",
   "terminal.relay.paste_image_skipped": "Cannot paste local images into a remote terminal",
   "terminal.relay.drop_paths_skipped": "Cannot drop local files into a remote terminal",
