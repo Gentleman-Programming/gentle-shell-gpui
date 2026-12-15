@@ -241,6 +241,20 @@ into a link that opens that file.
   Tests `a_path_is_detected_from_its_root_on_both_separators`,
   `a_match_inside_a_url_scheme_is_no_path_and_wrappers_are_trimmed`, `a_bare_name_needs_a_dot`,
   `a_bare_name_that_exists_is_a_link_on_a_row_without_a_separator`. `card.rs` untouched.
+- **L33** T10 (S12) implemented, uncommitted: the tooltip (`link_tip`, `link_tip_key`, `set_link_tip`, the
+  canvas's `window.set_tooltip`) and the Cmd/Ctrl-click rule are gone with their tests and the two
+  `terminal.link_tip.*` keys; with mouse reporting on a Cmd or Ctrl press on a link is the program's.
+  Hovering a link opens `gpui_component`'s `PopupMenu` (as the session's link menu and `menu_for` do),
+  built from `terminal/link_menu.rs` (`System`, `Choice`, `choices`, `labels`: a file's three entries,
+  a folder's two, the reveal key by system), focused, drawn `deferred(anchored().position(...))` under
+  the link, over the canvas; arrows/Enter/Escape are the menu's and a key it leaves ends in the menu's
+  frame, so nothing reaches the PTY. It closes when the pointer is off the link and more than a row
+  from the menu (the pane's hover end, the menu's hover end, or a move), on Escape, or on a press
+  outside it; the menu covers the pane for hit-testing (`.occlude()`), which also ends the pane's hover
+  on any key, so the close rule is by pointer position, not by hover. Keys `terminal.link_menu.open`
+  ("Open file" / "Abrir archivo") and `terminal.link_menu.open_with` ("Open with default app" / "Abrir
+  con la app predeterminada"). The system opener and reveal choices are asserted at the entries'
+  level: the test platform's `open_with_system`/`reveal_path` are `unimplemented!()`.
 
 ## Specs (continued)
 

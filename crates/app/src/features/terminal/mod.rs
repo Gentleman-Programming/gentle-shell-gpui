@@ -8,6 +8,7 @@ mod card;
 mod colors;
 mod images;
 mod keys;
+mod link_menu;
 mod links;
 mod mouse;
 mod paste;
@@ -16,6 +17,7 @@ pub(crate) use keys::{CONTEXT as KEY_CONTEXT, SendKeystroke, shortcut_catalog};
 
 use card::{Hovered, PastedPaths, PathBounds, PathPaint, PathSpans, hovered_path, paint_card};
 use images::{ImageLayer, ImagePaint, ImageStore, convert, image_paints, paint_images};
+use link_menu::{Choice, System, choices, labels};
 use links::Links;
 use paste::{
     ClipboardPaste, MAX_PASTED_IMAGES, PastedImage, SavedImages, TempImages, clipboard_paste,
@@ -35,7 +37,7 @@ use gentle_core::box_drawing::{self, Corner, Piece};
 use gentle_core::double_interrupt::{self, DoubleInterrupt, Outcome};
 use gentle_core::paths::ShellKind;
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{WindowExt as _, notification::Notification};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -271,9 +273,9 @@ pub struct TerminalView {
     link_bounds: Rc<RefCell<PathBounds>>,
     /// The link under the pointer, if any: painted in the accent.
     hovered_link: Rc<Cell<Option<usize>>>,
-    /// S9: the tooltip over the link under the pointer, saying Cmd-click
-    /// (Ctrl-click) opens it: its text while one is shown, `None` otherwise.
-    link_tip: Rc<RefCell<Option<SharedString>>>,
+    /// S12: the menu over the link under the pointer, while the pointer is
+    /// on the link or on the menu.
+    link_menu: Option<LinkMenu>,
     /// The link a plain press went down on, and the cell it went down on:
     /// released on the same link without leaving that cell, it opens.
     pressed_link: Option<(usize, Pos, Side)>,
@@ -732,7 +734,7 @@ impl TerminalView {
             links: Rc::new(RefCell::new(Links::default())),
             link_bounds: Rc::new(RefCell::new(Vec::new())),
             hovered_link: Rc::new(Cell::new(None)),
-            link_tip: Rc::new(RefCell::new(None)),
+            link_menu: None,
             pressed_link: None,
             pointer: Rc::new(Cell::new(None)),
             cell: Some((font_size, ui::terminal_mono(), metrics)),
@@ -1464,16 +1466,6 @@ impl TerminalView {
         (Pos::new(Line(row as i32 - offset), Column(col)), side)
     }
 
-    /// The catalog key of the link tooltip, spelled for this platform: Cmd
-    /// on macOS, Ctrl where the keyboard prints Ctrl.
-    fn link_tip_key() -> &'static str {
-        if cfg!(target_os = "macos") {
-            "terminal.link_tip.mac"
-        } else {
-            "terminal.link_tip.other"
-        }
-    }
-
     /// A press: the program's when it asked for the mouse (Shift keeps the
     /// left button's selection local, and sends nothing), else a selection.
     fn on_mouse_down(
@@ -1484,12 +1476,7 @@ impl TerminalView {
     ) {
         window.focus(&self.focus_handle, cx);
         let reports = self.modes().intersects(Mode::MOUSE_MODE);
-        // Cmd or Ctrl on a link opens it here, even where the program has
-        // the mouse: the convention for following a link in a terminal.
-        let follows = (event.modifiers.platform || event.modifiers.control)
-            && hovered_path(&self.link_bounds.borrow(), event.position).is_some();
-        let selecting =
-            event.button == MouseButton::Left && (!reports || event.modifiers.shift || follows);
+        let selecting = event.button == MouseButton::Left && (!reports || event.modifiers.shift);
         if selecting {
             let (point, side) = self.grid_point(event.position);
             // A plain press on a link may open it: released on the same
@@ -1519,15 +1506,17 @@ impl TerminalView {
             self.reported_move = None;
         }
         self.selecting = selecting;
-        if selecting {
-            set_link_tip(&self.link_tip, false, cx);
-        }
         cx.notify();
     }
 
     /// A move: the selection's while one is in progress, else the
     /// program's when it asked for moves, with a button held or without.
-    fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.pointer.set(Some(event.position));
         if !self.selecting {
             // A pasted path under the pointer shows its picture.
@@ -1536,14 +1525,14 @@ impl TerminalView {
                 *self.hovered.borrow_mut() = hovered;
                 cx.notify();
             }
-            // A link under the pointer takes the accent.
-            let link =
-                hovered_path(&self.link_bounds.borrow(), event.position).map(|(link, _)| link);
-            set_link_tip(&self.link_tip, link.is_some(), cx);
+            // A link under the pointer takes the accent, and shows its menu.
+            let hovered_link = hovered_path(&self.link_bounds.borrow(), event.position);
+            let link = hovered_link.map(|(link, _)| link);
             if link != self.hovered_link.get() {
                 self.hovered_link.set(link);
                 cx.notify();
             }
+            self.show_link_menu(hovered_link, window, cx);
             let mode = self.modes();
             let button = match event.pressed_button {
                 Some(button) if mode.contains(Mode::MOUSE_DRAG) => match mouse::code(button) {
@@ -1626,6 +1615,122 @@ impl TerminalView {
         }
     }
 
+    /// S12: the menu over the link under the pointer. The one open stays
+    /// while it is for the same link, another link's replaces it, and off
+    /// the links, or with the pointer, it closes. It opens under the link,
+    /// from its left edge, holding the focus for its keys.
+    fn show_link_menu(
+        &mut self,
+        hovered: Option<(usize, Bounds<Pixels>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.link_menu.as_ref().map(|open| open.link) == hovered.map(|(link, _)| link) {
+            return;
+        }
+        self.close_link_menu(window, cx);
+        let Some((link, bounds)) = hovered else {
+            return;
+        };
+        let Some(span) = self.links.borrow().span(link) else {
+            return;
+        };
+        // What the entries open, as the link was when its menu opened: the
+        // rows may change under an open menu.
+        let (path, line, dir) = (span.path, span.line, span.dir);
+        let view = cx.entity().downgrade();
+        let system = System::here();
+        let entries = choices(dir)
+            .iter()
+            .copied()
+            .zip(labels(dir, system, cx))
+            .collect::<Vec<_>>();
+        let menu = PopupMenu::build(window, cx, move |menu, _, _| {
+            entries.into_iter().fold(menu, |menu, (choice, label)| {
+                let view = view.clone();
+                let path = path.clone();
+                menu.item(PopupMenuItem::new(label).icon(choice.icon()).on_click(
+                    move |_, _, cx| {
+                        let _ =
+                            view.update(cx, |this, cx| this.choose_link(choice, &path, line, cx));
+                    },
+                ))
+            })
+        });
+        menu.focus_handle(cx).focus(window, cx);
+        let dismiss = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, window, cx| {
+            this.close_link_menu(window, cx)
+        });
+        self.link_menu = Some(LinkMenu {
+            menu,
+            link,
+            position: point(bounds.left(), bounds.bottom()),
+            frame: Rc::new(RefCell::new(None)),
+            reach: self.geometry.borrow().cell.height,
+            _dismiss: dismiss,
+        });
+        cx.notify();
+    }
+
+    /// S12: a chosen entry: the file in the app's viewer at its line, the
+    /// path in the system's own opener, or in the file manager, selected.
+    fn choose_link(&self, choice: Choice, path: &Path, line: Option<u32>, cx: &mut Context<Self>) {
+        match choice {
+            Choice::Viewer => cx.emit(TerminalEvent::OpenPath {
+                path: path.to_path_buf(),
+                line,
+            }),
+            Choice::System => cx.open_with_system(path),
+            Choice::Reveal => cx.reveal_path(path),
+        }
+    }
+
+    /// S12: the pane's or the menu's hover ended: under the menu, which
+    /// covers the pane, while the keyboard is in use, or with the pointer
+    /// gone. The menu closes only in the last case.
+    fn left_link_hover(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let on_link = self.link_menu.as_ref().is_some_and(|open| {
+            hovered_path(&self.link_bounds.borrow(), position)
+                .is_some_and(|(link, _)| link == open.link)
+        });
+        if !on_link
+            && !self
+                .link_menu
+                .as_ref()
+                .is_some_and(|open| open.holds(position))
+        {
+            self.show_link_menu(None, window, cx);
+        }
+    }
+
+    /// S12: closes the link menu, giving the focus back to the pane if the
+    /// menu holds it.
+    fn close_link_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = self.link_menu.take() else {
+            return;
+        };
+        if open.menu.focus_handle(cx).is_focused(window) {
+            self.focus_handle.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// S12: the menu for the link under the pointer, where the last frame
+    /// painted it: for a link that moved under a pointer that didn't.
+    fn link_under_pointer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let hovered = self
+            .pointer
+            .get()
+            .and_then(|position| hovered_path(&self.link_bounds.borrow(), position));
+        self.hovered_link.set(hovered.map(|(link, _)| link));
+        self.show_link_menu(hovered, window, cx);
+    }
+
     /// `button` pressed or released at a cell, as the program's modes encode it.
     fn mouse_report(
         &self,
@@ -1652,10 +1757,10 @@ impl TerminalView {
 
     /// The pointer left the pane: where it was is forgotten, whether or not
     /// a pasted path was hovered, and none is hovered any more.
-    fn on_hover(&mut self, hovered: &bool, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_hover(&mut self, hovered: &bool, window: &mut Window, cx: &mut Context<Self>) {
         if !*hovered {
             self.pointer.set(None);
-            set_link_tip(&self.link_tip, false, cx);
+            self.left_link_hover(window.mouse_position(), window, cx);
             if self.hovered.borrow().is_some() {
                 *self.hovered.borrow_mut() = None;
                 cx.notify();
@@ -2414,19 +2519,71 @@ fn paint_boxes(frame: &Frame, font_size: Pixels, window: &mut Window) {
     }
 }
 
-/// S9: shows the link tooltip with the catalog's text, or hides it. Says
-/// whether that changed, so a caller that notifies anyway needs no other
-/// signal.
-fn set_link_tip(tip: &RefCell<Option<SharedString>>, shown: bool, cx: &App) -> bool {
-    let text = shown.then(|| SharedString::from(language::text(cx, TerminalView::link_tip_key())));
-    let mut tip = tip.borrow_mut();
-    if *tip == text {
-        return false;
-    }
-    *tip = text;
-    true
+/// S12: the menu over a link: its items, the link they are for, where it
+/// opened, where it was last drawn and the focus to give back.
+struct LinkMenu {
+    menu: Entity<PopupMenu>,
+    link: usize,
+    position: Point<Pixels>,
+    /// The menu's bounds in the window, as the last frame drew it.
+    frame: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    /// A row's height: the pointer's reach around the menu, so traveling
+    /// from the link to an entry crosses no gap that closes it.
+    reach: Pixels,
+    _dismiss: Subscription,
 }
 
+impl LinkMenu {
+    /// Whether the pointer is on the menu, as it was last drawn, or within
+    /// a row of it.
+    fn holds(&self, position: Point<Pixels>) -> bool {
+        self.frame
+            .borrow()
+            .is_some_and(|frame| frame.dilate(self.reach).contains(&position))
+    }
+}
+
+/// S12: the menu's frame over the canvas at `position`, above what was
+/// drawn before it. Its bounds are kept for [`LinkMenu::holds`], and its
+/// hover's end reaches the pane. While the menu holds the focus, a key the
+/// menu leaves unconsumed ends here too, so none of it reaches the program.
+fn link_menu_frame(
+    menu: Entity<PopupMenu>,
+    position: Point<Pixels>,
+    frame: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    view: WeakEntity<TerminalView>,
+) -> AnyElement {
+    let drawn = {
+        let frame = frame.clone();
+        move |children: Vec<Bounds<Pixels>>, _: &mut Window, _: &mut App| {
+            *frame.borrow_mut() = children.first().cloned();
+        }
+    };
+    let left = {
+        move |hovered: &bool, window: &mut Window, cx: &mut App| {
+            if !*hovered {
+                let position = window.mouse_position();
+                let _ = view.update(cx, |this, cx| this.left_link_hover(position, window, cx));
+            }
+        }
+    };
+    deferred(
+        anchored()
+            .position(position)
+            .snap_to_window_with_margin(px(8.))
+            .child(
+                div()
+                    .on_children_prepainted(drawn)
+                    .id("terminal-link-menu")
+                    .debug_selector(|| "terminal-link-menu".into())
+                    .on_hover(left)
+                    .on_key_down(|_, _, cx| cx.stop_propagation())
+                    .child(menu),
+            ),
+    )
+    .with_priority(1)
+    .into_any_element()
+}
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::shared::diagnostics::render("TerminalView");
@@ -2458,9 +2615,6 @@ impl Render for TerminalView {
         let links = self.links.clone();
         let link_bounds = self.link_bounds.clone();
         let link_hovered = self.hovered_link.clone();
-        let tip_state = self.link_tip.clone();
-        let link_tip = self.link_tip.clone();
-        let pointer_at = self.pointer.clone();
         let selecting = self.selecting;
         // A remote shell's paths are on another computer: never links.
         let link_cwd = (!self.is_remote())
@@ -2469,6 +2623,7 @@ impl Render for TerminalView {
         let pointer = self.pointer.clone();
         let focus_handle = self.focus_handle.clone();
         let entity = cx.entity();
+        let menu_owner = entity.downgrade();
 
         let grid = canvas(
             move |bounds, _window, _cx| {
@@ -2492,11 +2647,17 @@ impl Render for TerminalView {
                     .get()
                     .and_then(|position| hovered_path(&link_bounds.borrow(), position))
                     .map(|(link, _)| link);
-                link_hovered.set(hovered_link);
-                // S9: the tooltip follows a link that moves under a resting
-                // pointer, and waits for a selection drag to end.
-                if !selecting {
-                    set_link_tip(&tip_state, hovered_link.is_some(), _cx);
+                // S12: the menu follows a link that moves under a resting
+                // pointer, once this frame says where the link is now. A
+                // pointer the pane no longer knows moves nothing.
+                if pointer.get().is_some()
+                    && link_hovered.replace(hovered_link) != hovered_link
+                    && !selecting
+                {
+                    _window.defer(_cx, move |window, cx| {
+                        let _ =
+                            menu_owner.update(cx, |this, cx| this.link_under_pointer(window, cx));
+                    });
                 }
                 let pasted = pasted.borrow();
                 let mut spans = spans.borrow_mut();
@@ -2528,19 +2689,6 @@ impl Render for TerminalView {
                 }
                 *path_bounds.borrow_mut() = frame.path_bounds.clone();
                 *link_bounds.borrow_mut() = frame.link_bounds.clone();
-                // S9: the tooltip is drawn near the pointer, over the canvas.
-                let shown = link_tip.borrow().clone();
-                if let Some(text) = shown {
-                    let still_shown = link_tip.clone();
-                    let view = ui::tooltip(text).build(_window, _cx);
-                    _window.set_tooltip(AnyTooltip {
-                        view,
-                        mouse_position: pointer_at.get().unwrap_or(bounds.origin),
-                        check_visible_and_update: Rc::new(move |_, _, _| {
-                            still_shown.borrow().is_some()
-                        }),
-                    });
-                }
                 frame
             },
             move |bounds, frame, window, cx| {
@@ -2638,6 +2786,14 @@ impl Render for TerminalView {
                             cx.theme().font_family.clone(),
                         )),
                 )
+            })
+            .when_some(self.link_menu.as_ref(), |this, open| {
+                this.child(link_menu_frame(
+                    open.menu.clone(),
+                    open.position,
+                    open.frame.clone(),
+                    cx.entity().downgrade(),
+                ))
             });
         if self.relay.is_some() && !self.exited {
             terminal
@@ -5494,6 +5650,7 @@ mod pane_tests {
     };
 
     use super::TerminalView;
+    use super::link_menu::System;
     use super::{Links, Paths, Pointer};
     use crate::features::files::FileTreeView;
 
@@ -6360,101 +6517,258 @@ bind '"\C-v": "handed\n"'
         cell_point(view, cx, 0, column)
     }
 
-    /// S9: the pointer on a link shows the tooltip that says Cmd-click
-    /// (Ctrl-click elsewhere) opens it, with the catalog's text; it
-    /// leaves with the pointer, and never shows while a selection drag is in
-    /// progress.
+    /// The labels of the link menu's entries as the pane draws them on this
+    /// system: a file's, or a folder's.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn link_menu_labels(dir: bool, cx: &mut VisualTestContext) -> Vec<String> {
+        cx.update(|_, cx| super::link_menu::labels(dir, System::here(), cx))
+    }
+
+    /// Whether the pane's link menu has the keyboard focus.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn link_menu_focused(view: &Entity<super::TerminalView>, cx: &mut VisualTestContext) -> bool {
+        cx.update(|window, cx| {
+            view.read_with(cx, |view, cx| {
+                view.link_menu
+                    .as_ref()
+                    .is_some_and(|open| open.menu.focus_handle(cx).is_focused(window))
+            })
+        })
+    }
+
+    /// S12: the pointer on a link shows its menu: three entries for a file,
+    /// the last named for this system; it opens under the link with the
+    /// focus, stays while the pointer is on it, follows the pointer to
+    /// another link, and closes off the links and with the pane.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[gpui::test]
-    fn a_link_under_the_pointer_shows_the_open_tooltip(cx: &mut gpui::TestAppContext) {
+    fn a_link_under_the_pointer_shows_its_menu(cx: &mut gpui::TestAppContext) {
         let dir = linked_folder();
-        let (view, mut cx, _rx, events) = linked_pane(cx, &dir);
-        let text = |cx: &mut VisualTestContext| {
-            cx.update(|_, cx| {
-                crate::shared::language::text(cx, super::TerminalView::link_tip_key())
-            })
+        let (view, mut cx, rx, events) = linked_pane(cx, &dir);
+        let reveal = match System::here() {
+            System::Macos => "Reveal in Finder",
+            System::Windows => "Reveal in File Explorer",
+            System::Linux => "Reveal in File Manager",
         };
-        let shown = text(&mut cx);
-        assert!(!shown.is_empty(), "the catalog has the tooltip");
-        if cfg!(target_os = "macos") {
-            assert!(
-                shown.contains("Cmd") && !shown.contains("Ctrl"),
-                "Cmd on macOS: {shown}"
-            );
-        } else {
-            assert!(
-                shown.contains("Ctrl") && !shown.contains("Cmd"),
-                "Ctrl here: {shown}"
-            );
-        }
-        let tip = |cx: &VisualTestContext| {
-            view.read_with(cx, |view, _| {
-                view.link_tip.borrow().as_ref().map(|tip| tip.to_string())
-            })
+        assert_eq!(
+            link_menu_labels(false, &mut cx),
+            ["Open file", "Open with default app", reveal],
+            "a file's three entries"
+        );
+        let open = |cx: &VisualTestContext| {
+            view.read_with(cx, |view, _| view.link_menu.as_ref().map(|open| open.link))
         };
-        assert_eq!(tip(&cx), None, "no tooltip without the pointer on a link");
+        assert_eq!(open(&cx), None, "no menu without the pointer on a link");
 
         let at = on("src/main.rs", &cx, &view);
         cx.simulate_mouse_move(at, None, Modifiers::none());
         cx.run_until_parked();
-        assert_eq!(
-            tip(&cx),
-            Some(text(&mut cx)),
-            "the tooltip is on over a link"
-        );
+        assert_eq!(open(&cx), Some(0), "the menu is open for the link");
+        let menu = cx
+            .debug_bounds("terminal-link-menu")
+            .expect("the menu is drawn");
+        // Under the link, from its left edge, holding the focus.
+        view.read_with(&cx, |view, _| {
+            let (link, bounds) = super::hovered_path(&view.link_bounds.borrow(), at).unwrap();
+            assert_eq!(link, 0);
+            assert_eq!(
+                view.link_menu.as_ref().unwrap().position,
+                point(bounds.left(), bounds.bottom())
+            );
+            assert_eq!(menu.origin, point(bounds.left(), bounds.bottom()));
+        });
+        assert!(link_menu_focused(&view, &mut cx), "the menu has the focus");
+        cx.simulate_mouse_move(menu.center(), None, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(open(&cx), Some(0), "the pointer on the menu keeps it open");
 
         let nowhere = on("nope/missing.rs", &cx, &view);
         cx.simulate_mouse_move(nowhere, None, Modifiers::none());
         cx.run_until_parked();
-        assert_eq!(tip(&cx), None, "it leaves a link with the pointer");
+        assert_eq!(open(&cx), None, "it closes off the links and the menu");
 
-        // A drag that starts on a link selects, and shows no tooltip,
-        // over the link or off it, until it ends.
-        cx.simulate_mouse_move(at, None, Modifiers::none());
+        let other = on("page.html", &cx, &view);
+        cx.simulate_mouse_move(other, None, Modifiers::none());
         cx.run_until_parked();
-        assert_eq!(tip(&cx), Some(text(&mut cx)));
-        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
-        cx.run_until_parked();
-        assert_eq!(
-            selection(&view, &cx),
-            (Some(true), true),
-            "the drag selects"
-        );
-        assert_eq!(tip(&cx), None, "no tooltip once a drag is in progress");
-        cx.simulate_mouse_move(nowhere, Some(MouseButton::Left), Modifiers::none());
-        cx.run_until_parked();
-        assert_eq!(
-            selection(&view, &cx),
-            (Some(false), true),
-            "the drag goes on"
-        );
-        assert_eq!(tip(&cx), None, "no tooltip while the drag goes on");
-        cx.simulate_mouse_up(nowhere, MouseButton::Left, Modifiers::none());
-        cx.run_until_parked();
-        assert_eq!(
-            selection(&view, &cx),
-            (Some(false), false),
-            "the drag ended"
-        );
-        assert_eq!(tip(&cx), None, "off a link after the drag");
-
-        // Back on a link the tooltip returns; it leaves with the pointer.
-        cx.simulate_mouse_move(at, None, Modifiers::none());
-        cx.run_until_parked();
-        assert_eq!(
-            tip(&cx),
-            Some(text(&mut cx)),
-            "the tooltip is back on a link"
-        );
+        assert_eq!(open(&cx), Some(2), "it follows the pointer to another link");
         cx.simulate_mouse_move(point(px(-200.), px(-200.)), None, Modifiers::none());
         cx.run_until_parked();
         assert_eq!(
-            tip(&cx),
+            open(&cx),
             None,
-            "the tooltip leaves the pane with the pointer"
+            "it closes with the pointer leaving the pane"
         );
-        assert!(events.borrow().is_empty(), "a drag opens nothing");
-        assert!(reports(&_rx).is_empty(), "nothing went to the program");
+        assert!(
+            !link_menu_focused(&view, &mut cx),
+            "nothing stays focused on it"
+        );
+        assert!(events.borrow().is_empty(), "hovering opens nothing");
+        assert!(reports(&rx).is_empty(), "nothing went to the program");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S12: a folder's menu has no "Open file": the system's opener and the
+    /// file manager, in that order, and it opens under the folder's link.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_folder_links_menu_has_no_open_file_entry(cx: &mut gpui::TestAppContext) {
+        let dir = linked_folder();
+        let (view, mut cx, _rx, events) = linked_pane(cx, &dir);
+        let reveal = match System::here() {
+            System::Macos => "Reveal in Finder",
+            System::Windows => "Reveal in File Explorer",
+            System::Linux => "Reveal in File Manager",
+        };
+        assert_eq!(
+            link_menu_labels(true, &mut cx),
+            ["Open with default app", reveal],
+            "a folder's two entries"
+        );
+        let at = on("notes/", &cx, &view);
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.run_until_parked();
+        view.read_with(&cx, |view, _| {
+            let open = view.link_menu.as_ref().expect("the folder has a menu");
+            assert_eq!(open.link, 1);
+            assert!(
+                view.links
+                    .borrow()
+                    .span(open.link)
+                    .is_some_and(|span| span.dir)
+            );
+        });
+        assert!(
+            cx.debug_bounds("terminal-link-menu").is_some(),
+            "it is drawn"
+        );
+        assert!(events.borrow().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S12: the menu's keys choose: the arrows move the highlight, wrapping
+    /// around, Enter chooses "Open file" and tells the host to open the file
+    /// at its line; Escape closes without choosing; none of it reaches the
+    /// program, and the focus returns to the pane.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn the_link_menus_keys_choose_and_send_nothing_to_the_program(cx: &mut gpui::TestAppContext) {
+        let dir = linked_folder();
+        let (view, mut cx, rx, events) = linked_pane(cx, &dir);
+        let at = on("src/main.rs", &cx, &view);
+        let closed =
+            |cx: &VisualTestContext| view.read_with(cx, |view, _| view.link_menu.is_none());
+        // From nothing highlighted, four Down go round the three entries.
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.run_until_parked();
+        assert!(link_menu_focused(&view, &mut cx));
+        cx.simulate_keystrokes("down down down down enter");
+        cx.run_until_parked();
+        assert_eq!(
+            *events.borrow(),
+            [super::TerminalEvent::OpenPath {
+                path: dir.join("src/main.rs"),
+                line: Some(12),
+            }],
+            "Down wrapped to the first entry, and Enter chose it"
+        );
+        assert!(closed(&cx), "choosing closes the menu");
+        assert!(
+            !link_menu_focused(&view, &mut cx),
+            "the focus left the menu"
+        );
+        assert!(
+            reports(&rx).is_empty(),
+            "the arrows and Enter reached no program"
+        );
+
+        // From nothing highlighted, Up starts at the last entry.
+        events.borrow_mut().clear();
+        cx.simulate_mouse_move(on("page.html", &cx, &view), None, Modifiers::none());
+        cx.run_until_parked();
+        assert!(link_menu_focused(&view, &mut cx));
+        cx.simulate_keystrokes("up up up enter");
+        cx.run_until_parked();
+        assert_eq!(
+            *events.borrow(),
+            [super::TerminalEvent::OpenPath {
+                path: dir.join("page.html"),
+                line: None,
+            }],
+            "Up started at the last entry and wrapped round to the first"
+        );
+        assert!(closed(&cx));
+        assert!(
+            reports(&rx).is_empty(),
+            "the arrows and Enter reached no program"
+        );
+
+        // Escape closes without choosing.
+        events.borrow_mut().clear();
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.run_until_parked();
+        assert!(view.read_with(&cx, |view, _| view.link_menu.is_some()));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(closed(&cx), "Escape closes the menu");
+        assert!(events.borrow().is_empty(), "and chooses nothing");
+        assert!(reports(&rx).is_empty(), "the Escape reached no program");
+        // The pane has the keyboard back: a key goes to the program again.
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert_eq!(reports(&rx), ["\x1b"], "the pane has its keys back");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S12: the pointer travels from the link to the menu, off the link's
+    /// bounds on the way, and the menu stays open; a click on its first
+    /// entry chooses it: "Open file" tells the host to open the file
+    /// at its line, and the click is neither a selection in the pane nor the
+    /// program's.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_click_on_the_link_menus_first_entry_opens_the_file(cx: &mut gpui::TestAppContext) {
+        let dir = linked_folder();
+        let (view, mut cx, rx, events) = linked_pane(cx, &dir);
+        program_wrote(&view, &mut cx, b"\x1b[?1000h\x1b[?1006h");
+        in_folder(&view, &mut cx, &dir);
+        let at = on("src/main.rs", &cx, &view);
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.run_until_parked();
+        let menu = cx.debug_bounds("terminal-link-menu").unwrap();
+        // The first entry: one item height below the menu's top.
+        let entry = point(menu.left() + px(24.), menu.top() + px(17.));
+        assert!(menu.contains(&entry), "the entry is on the menu");
+        // The pointer travels from the link to the entry, leaving the link's
+        // bounds on the way: the menu stays open for the click.
+        for part in [0.25, 0.5, 0.75] {
+            cx.simulate_mouse_move(at + (entry - at) * part, None, Modifiers::none());
+            cx.run_until_parked();
+            assert!(
+                view.read_with(&cx, |view, _| view.link_menu.is_some()),
+                "the menu stays open on the way to it, at {part}"
+            );
+        }
+        assert!(
+            !view.read_with(&cx, |view, _| {
+                super::hovered_path(&view.link_bounds.borrow(), entry).is_some()
+            }),
+            "the entry is off the link"
+        );
+        cx.simulate_mouse_move(entry, None, Modifiers::none());
+        cx.simulate_mouse_down(entry, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(entry, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            *events.borrow(),
+            [super::TerminalEvent::OpenPath {
+                path: dir.join("src/main.rs"),
+                line: Some(12),
+            }],
+            "the click on \"Open file\" opened the file"
+        );
+        assert!(reports(&rx).is_empty(), "the click was not the program's");
+        assert_eq!(selection(&view, &cx), (None, false), "nor a selection");
+        assert!(view.read_with(&cx, |view, _| view.link_menu.is_none()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -6563,8 +6877,8 @@ bind '"\C-v": "handed\n"'
 
     /// S5: a path the program wrapped itself, with no wrap flag and a gutter
     /// on each row (one cell, then a space), is a link
-    /// over both rows: the pointer on the second row is on it, with the
-    /// tooltip, and a click there opens the file at its line.
+    /// over both rows: the pointer on the second row is on it, with its
+    /// menu, and a click there opens the file at its line.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[gpui::test]
     fn a_path_the_program_wrapped_itself_is_a_link_over_both_rows(cx: &mut gpui::TestAppContext) {
@@ -6612,13 +6926,13 @@ bind '"\C-v": "handed\n"'
                 "the wrapped path is a link over both rows"
             );
         });
-        // The gutter of the second row is no link: no hover, no tooltip.
+        // The gutter of the second row is no link: no hover, no menu.
         let gutter = cell_point(&view, &cx, 2, 1);
         cx.simulate_mouse_move(gutter, None, Modifiers::none());
         cx.run_until_parked();
         view.read_with(&cx, |view, _| {
             assert_eq!(view.hovered_link.get(), None, "the gutter is no link");
-            assert!(view.link_tip.borrow().is_none(), "and shows no tooltip");
+            assert!(view.link_menu.is_none(), "and shows no menu");
         });
         let at = cell_point(&view, &cx, 2, 3 + rest.len() / 2);
         cx.simulate_mouse_move(at, None, Modifiers::none());
@@ -6633,7 +6947,7 @@ bind '"\C-v": "handed\n"'
                 Some(file.join("main.rs")),
                 "the second row is the link"
             );
-            assert!(view.link_tip.borrow().is_some(), "with its tooltip");
+            assert!(view.link_menu.is_some(), "with its menu");
         });
         cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
         cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
@@ -6680,11 +6994,12 @@ bind '"\C-v": "handed\n"'
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// S6, S1: with mouse reporting on, a press on a link with Cmd or Ctrl
-    /// held opens the link and is not the program's.
+    /// S12, S1: with mouse reporting on, a press on a link with Cmd or Ctrl
+    /// held is the program's, as any press: a report is written, nothing
+    /// opens, and the menu over the link closes with the press.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[gpui::test]
-    fn a_cmd_or_ctrl_click_on_a_link_opens_it_with_mouse_reporting_on(
+    fn a_cmd_or_ctrl_press_on_a_link_with_mouse_reporting_goes_to_the_program(
         cx: &mut gpui::TestAppContext,
     ) {
         let dir = linked_folder();
@@ -6693,19 +7008,33 @@ bind '"\C-v": "handed\n"'
             program_wrote(&view, &mut cx, b"\x1b[?1000h\x1b[?1006h");
             in_folder(&view, &mut cx, &dir);
             let at = on("src/main.rs", &cx, &view);
+            cx.simulate_mouse_move(at, None, Modifiers::none());
+            cx.run_until_parked();
+            assert!(
+                view.read_with(&cx, |view, _| view.link_menu.is_some()),
+                "the menu is over the link"
+            );
             cx.simulate_mouse_down(at, MouseButton::Left, modifier);
             cx.simulate_mouse_up(at, MouseButton::Left, modifier);
             cx.run_until_parked();
+            // The middle of the link, as the program counts columns (from 1);
+            // Ctrl adds its bit, Cmd none.
+            let column = LINKED_ROW.find("src/main.rs").unwrap() + "src/main.rs".len() / 2 + 1;
+            let bits = u8::from(modifier.control) * 16;
             assert_eq!(
-                *events.borrow(),
-                [super::TerminalEvent::OpenPath {
-                    path: dir.join("src/main.rs"),
-                    line: Some(12),
-                }],
-                "the link opened with {modifier:?}"
+                reports(&rx),
+                [
+                    format!("\x1b[<{bits};{column};1M"),
+                    format!("\x1b[<{bits};{column};1m"),
+                ],
+                "the press with {modifier:?} went to the program"
             );
-            assert!(reports(&rx).is_empty(), "nothing went to the program");
+            assert!(events.borrow().is_empty(), "nothing opened");
             assert_eq!(selection(&view, &cx), (None, false));
+            assert!(
+                view.read_with(&cx, |view, _| view.link_menu.is_none()),
+                "the press closed the menu"
+            );
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
