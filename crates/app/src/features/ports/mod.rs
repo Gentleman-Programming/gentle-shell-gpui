@@ -86,16 +86,7 @@ impl PortsView {
                             .retain(|pid, _| ports::still_listening(*pid, &snapshot.rows));
                         State::Loaded(snapshot)
                     }
-                    Err(error) => State::Failed(
-                        if error
-                            .get_ref()
-                            .is_some_and(|e| e.is::<system_ports::TableKeptChanging>())
-                        {
-                            language::text(cx, "ports.table_changing")
-                        } else {
-                            error.to_string()
-                        },
-                    ),
+                    Err(error) => State::Failed(error_text(&error, cx)),
                 };
                 cx.notify();
             });
@@ -131,7 +122,7 @@ impl PortsView {
                 match result {
                     Ok(Some((target, mode))) => Self::open_confirmation(target, mode, window, cx),
                     Ok(None) => this.target_changed(pid, cx),
-                    Err(error) => this.record_error(pid, error),
+                    Err(error) => this.record_error(pid, error, cx),
                 }
                 cx.notify();
             });
@@ -213,11 +204,11 @@ impl PortsView {
                                 force: Some(target),
                                 no_window,
                                 ports_changed,
-                                error: error.map(|error| error.to_string()),
+                                error: error.map(|error| error_text(&error, cx)),
                             },
                         );
                     }
-                    Err(error) => this.record_error(pid, error),
+                    Err(error) => this.record_error(pid, error, cx),
                 }
                 this.reload(cx);
             });
@@ -231,8 +222,8 @@ impl PortsView {
         self.reload(cx);
     }
 
-    fn record_error(&mut self, pid: u32, error: std::io::Error) {
-        self.attempts.entry(pid).or_default().error = Some(error.to_string());
+    fn record_error(&mut self, pid: u32, error: std::io::Error, cx: &App) {
+        self.attempts.entry(pid).or_default().error = Some(error_text(&error, cx));
     }
 
     fn render_card(
@@ -559,5 +550,18 @@ impl Render for PortsView {
                         ),
                 )
             })
+    }
+}
+
+/// What a failed read or stop says: the app's own errors come from the
+/// catalogs, native OS errors as the system words them.
+fn error_text(error: &std::io::Error, cx: &App) -> String {
+    if error
+        .get_ref()
+        .is_some_and(|e| e.is::<system_ports::TableKeptChanging>())
+    {
+        language::text(cx, "ports.table_changing")
+    } else {
+        error.to_string()
     }
 }
