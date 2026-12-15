@@ -168,12 +168,12 @@ impl PaletteView {
                     detail: format!(
                         "{} {}",
                         language::text(cx, "palette.workspaces.in"),
-                        ui::split_path(&self.root).1
+                        ui::split_path(&self.create_root).1
                     ),
                     group: language::text(cx, "palette.group.workspaces"),
                     action: PaletteAction::CreateWorkspace {
                         name: query.to_string(),
-                        root: self.root.clone(),
+                        root: self.create_root.clone(),
                     },
                     pending: false,
                     workspace: None,
@@ -452,8 +452,6 @@ mod tests {
     use std::path::PathBuf;
     use std::{cell::RefCell, rc::Rc};
 
-    use crate::shared::ui;
-
     use gentle_core::commands::Screen;
 
     use super::super::{
@@ -479,6 +477,7 @@ mod tests {
             workspaces,
             recent,
             root: std::env::temp_dir(),
+            create_root: std::env::temp_dir(),
             category,
             tab_layout: TabLayout::Horizontal,
             browser_card: None,
@@ -789,28 +788,37 @@ mod tests {
             current: index == 0,
             activity: Default::default(),
         };
-        let (view, cx) = open(
-            cx,
-            Category::Workspaces,
-            vec![row(1, 0, "alpha")],
-            Vec::new(),
-        );
+        // The focused pane's folder (a worktree) differs from the
+        // workspace root the files and branches list.
+        cx.update(gpui_kit::init);
+        let input = PaletteInput {
+            tabs: Vec::new(),
+            commands: Vec::new(),
+            workspaces: vec![row(1, 0, "alpha")],
+            recent: Vec::new(),
+            root: PathBuf::from("/x/root"),
+            create_root: PathBuf::from("/x/proj"),
+            category: Category::Workspaces,
+            tab_layout: TabLayout::Horizontal,
+            browser_card: None,
+        };
+        let (view, cx) = cx.add_window_view(|window, cx| PaletteView::new(input, window, cx));
         search(&view, "beta", cx);
-        view.read_with(cx, |this, _| {
+        view.read_with(cx, |this, cx| {
             let create = &this.rows[0];
-            let root = this.root.clone();
-            assert!(
-                create
-                    .detail
-                    .ends_with(&ui::split_path(&root).1.to_string()),
-                "the create row shows the switcher's root: {}",
-                create.detail
+            assert_eq!(
+                create.detail,
+                format!(
+                    "{} proj",
+                    crate::shared::language::text(cx, "palette.workspaces.in")
+                ),
+                "the create row names the create root, not the workspace root"
             );
             assert_eq!(
                 create.action,
                 PaletteAction::CreateWorkspace {
                     name: "beta".into(),
-                    root,
+                    root: PathBuf::from("/x/proj"),
                 },
                 "the action creates in the folder the row shows"
             );
@@ -1620,6 +1628,7 @@ mod tests {
             workspaces: Vec::new(),
             recent: Vec::new(),
             root: std::env::temp_dir(),
+            create_root: std::env::temp_dir(),
             category: Category::Commands,
             tab_layout: TabLayout::Horizontal,
             browser_card: None,

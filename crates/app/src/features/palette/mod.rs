@@ -129,8 +129,8 @@ pub enum PaletteAction {
     },
     DeleteWorkspace(usize),
     /// A new workspace named `name`, rooted at the folder its create row
-    /// shows — the current folder when the switcher opened, kept by the
-    /// row through a current-workspace change behind the switcher
+    /// shows — the focused pane's folder when the switcher opened, kept
+    /// by the row through a current-workspace change behind the switcher
     /// (deleting the current one switches to another), so the row never
     /// names one folder while Enter creates in another. One in another
     /// folder comes from the explorer ([`Self::OpenExplorer`]).
@@ -285,6 +285,12 @@ pub struct PaletteInput {
     pub recent: Vec<PathBuf>,
     /// The current workspace's root, for files and branches.
     pub root: PathBuf,
+    /// The folder the create row names and creates in: the focused
+    /// pane's folder (`active_cwd`) when the switcher opened, kept
+    /// through a current-workspace change behind the switcher (deleting
+    /// the current one switches to another), so the row never names one
+    /// folder while Enter creates in another.
+    pub create_root: PathBuf,
     pub category: Category,
     /// Current window tab placement; determines the available view command.
     pub tab_layout: TabLayout,
@@ -335,6 +341,10 @@ pub struct PaletteView {
     workspaces: Vec<WorkspaceRow>,
     recent: Vec<PathBuf>,
     root: PathBuf,
+    /// The folder the create row names and creates in, captured from the
+    /// focused pane's folder when the switcher opened
+    /// ([`PaletteInput::create_root`]).
+    create_root: PathBuf,
     files: Option<Vec<FileEntry>>,
     branches: Option<Vec<Branch>>,
     /// The workspace being renamed inline, keyed by its id — a deletion
@@ -426,6 +436,7 @@ impl PaletteView {
             workspaces: input.workspaces,
             recent: input.recent,
             root: input.root,
+            create_root: input.create_root,
             files: None,
             branches: None,
             renaming: None,
@@ -698,6 +709,21 @@ impl PaletteView {
     pub(crate) fn picked(&self) -> Option<(usize, String)> {
         let row = self.rows.get(self.selected)?;
         row.workspace.map(|index| (index, row.title.clone()))
+    }
+
+    /// The create row the search draws, as its detail text and the folder
+    /// its action creates in, for the app's integration tests, which
+    /// cannot reach the rows. None when the search draws none.
+    #[cfg(test)]
+    pub(crate) fn create_row(&self) -> Option<(String, PathBuf)> {
+        let row = self
+            .rows
+            .iter()
+            .find(|row| matches!(row.action, PaletteAction::CreateWorkspace { .. }))?;
+        let PaletteAction::CreateWorkspace { root, .. } = &row.action else {
+            unreachable!("the row was just matched")
+        };
+        Some((row.detail.clone(), root.clone()))
     }
 }
 
