@@ -7912,6 +7912,120 @@ mod tests {
         );
     }
 
+    /// A machine's list can go empty while the sidebar's freeze holds
+    /// its rows — every session closed at once — and a drag that ends
+    /// over the sidebar makes the hover report the pointer over the
+    /// panel again, a re-entry whose rebuild must not drop the frozen
+    /// view the empty list would lose: the machine's rows froze under
+    /// the pointer, so the sessions that come back — their activity
+    /// reversed, the setting's fresh order the other way around —
+    /// keep the order they froze in while the pointer stays. Only a
+    /// machine with no view yet waits for rows
+    /// ([`a_machine_whose_first_list_comes_empty_freezes_only_once_rows_arrive`]).
+    /// (Like the module, the test is `cfg(all(test, unix))`: its relay
+    /// harness, `recorded` and `server_side`, talks over UnixStream
+    /// pairs.)
+    #[gpui_kit::test]
+    fn a_machine_whose_list_empties_under_a_drag_keeps_its_frozen_order(cx: &mut TestAppContext) {
+        use crate::features::workspace::{TabLayout, workspace_order};
+        use gentle_core::remote_machines::TailnetAddress;
+        use gentle_core::workspaces::WorkspaceOrder;
+        use gpui_kit::VisualTestContext;
+        use pi_rpc::remote::relay::Activity;
+
+        // The re-served lists arrive on the machine connection's own
+        // reader thread.
+        cx.executor().allow_parking();
+
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-session-empty-drag-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let space = Space::new("app".into(), scratch.0.clone());
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        // The freeze the test engages is the vertical sidebar's, and a
+        // panel that stops being drawn releases it — a workspace in
+        // horizontal tabs never draws one: the test shows the sidebar
+        // the freeze lives in, as the app does when it hovers it.
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx))
+        });
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        let saved =
+            SavedMachine::over_tailnet(&TailnetAddress::parse("tailscale://127.0.0.1").unwrap());
+        let fingerprint = saved.fingerprint.clone();
+        let doing = |id: &str, state: Activity, since: u64| SessionInfo {
+            activity: Some(state),
+            since: Some(since),
+            ..SessionInfo::named(id, id)
+        };
+        cx.update(|_, cx| {
+            remote::load(Some(store), Some(dir), false, cx);
+            let (connection, _) = recorded();
+            remote::serve_machine(
+                saved,
+                connection,
+                &pi_rpc::remote::plain::hello(),
+                vec![
+                    doing("a", Activity::Working, 900),
+                    doing("b", Activity::Working, 100),
+                ],
+                cx,
+            );
+            cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity));
+        });
+        let order = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |ws, cx| {
+                let machine = &remote::get(cx).unwrap().machines()[0];
+                ws.machine_session_order(machine, cx)
+            })
+        };
+        // The pointer over the sidebar freezes the rows as drawn: `a`,
+        // the most recently active one, first.
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(true, cx));
+        assert_eq!(order(&mut cx), vec![0, 1]);
+        // A drag holds the freeze open, and the machine's list goes
+        // empty while it runs: no row draws, the view's freeze
+        // surviving it.
+        workspace.update(&mut cx, |ws, cx| {
+            ws.workspace_order_drag_over_panel(true, cx)
+        });
+        re_serve(&fingerprint, &mut cx, &[], 2);
+        assert!(order(&mut cx).is_empty());
+        // The drag ends over the sidebar and the hover reports the
+        // pointer over the panel again: the rebuild the re-entry makes
+        // keeps the machine's frozen view through its empty list.
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_drag_ended(true, cx));
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(true, cx));
+        // The sessions come back with their activity reversed — `b` now
+        // the most recently active one — and keep the frozen order
+        // while the pointer stays: `a` first, as it froze.
+        re_serve(
+            &fingerprint,
+            &mut cx,
+            &[
+                doing("a", Activity::Working, 100),
+                doing("b", Activity::Working, 900),
+            ],
+            3,
+        );
+        assert_eq!(
+            order(&mut cx),
+            vec![0, 1],
+            "the returning sessions keep the frozen order while the pointer stays"
+        );
+        // Leaving applies the fresh order: `b`, now the most active
+        // one, first.
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(false, cx));
+        assert_eq!(
+            order(&mut cx),
+            vec![1, 0],
+            "leaving applies the fresh order"
+        );
+    }
+
     /// Serve `fingerprint`'s machine `sessions` as a fresh list and wait
     /// for it: each re-serve reconnects the machine, and `listed` counts
     /// the lists it has taken, the counter surviving the connection's
