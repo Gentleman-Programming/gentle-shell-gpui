@@ -49,6 +49,19 @@ into a link that opens that file.
 - **S8** No behavior the request did not name changes: keys, paste, images, the pasted
   path hover card, the interrupt close hint and remote terminals behave as before.
   Hyperlink detection is local terminals only (remote terminals keep today's behavior).
+- **S9** "when hovering over a hyperlink show a tooltip saying that with pressing cmd or
+  ctrl and click will open it": while the pointer rests on a link, the pane shows a tooltip
+  near the pointer with a catalog text that says Cmd-click (macOS) or Ctrl-click (others)
+  opens it. It leaves when the pointer leaves the link, and does not appear while a
+  selection drag is in progress. The key is added to every file in `crates/core/locales/`
+  (English source of truth, neutral Spanish with tú forms), and `node scripts/check-locales.mjs`
+  passes.
+- **S10** "test if a hyperlink of a file outside the project folder can open that file.
+  ( full path )", "for mac -> cmd+click", "for linix and win -> ctrl+click": a link whose
+  text is an absolute path to an existing file outside the pane's folder and outside
+  the project (the test uses a temporary directory, as the other link tests do) is a
+  link and opens that file at its line. The tooltip and the open rule name Cmd on macOS
+  and Ctrl on Linux and Windows.
 
 ## Tasks
 
@@ -63,6 +76,9 @@ into a link that opens that file.
   (both touch `mod.rs`). Commit: `feat(terminal): link every file path the pane shows and open it on click`.
 - **T3** (S8) `cargo fmt`, `cargo clippy --workspace --all-targets --locked -- -D warnings`,
   `cargo test`, run from the repo root as `AGENTS.md` documents. Route: inline.
+- **T4** (S9) Link tooltip: a locale key in every `crates/core/locales/*.json`, the
+  tooltip shown and cleared from the pane's hover tracking in `mod.rs`, a view-level test
+  that the tooltip state follows the pointer on and off a link. Route: `gentle-ai-worker`.
 
 ## Log
 
@@ -112,3 +128,18 @@ into a link that opens that file.
 - **L14** "now click works. clicking over a hyperlink pressing cmd or ctrl does not work",
   "hover works": S6 rewritten; a Cmd/Ctrl press on a link is the pane's, not the
   program's. Test `a_cmd_or_ctrl_click_on_a_link_opens_it_with_mouse_reporting_on`.
+- **L15** "hyperlinks must have the full path to be able to open them" (pending: the failing
+  case is not known yet; links already open by absolute path).
+- **L16** "when hovering over a hyperlink show a tooltip saying that with pressing cmd or ctrl
+  and click will open it" (adds S9 and T4).
+- **L17** "- for mac -> cmd+click", "- for linix and win -> ctrl+click", "- test if a hyperlink
+  of a file outside the project folder can open that file. ( full path )" (adds S10; its
+  test joins T4's run because both edit mod.rs).
+- **L18** T4 (S9, S10) implemented, uncommitted: `terminal.link_tip.mac` ("⌘ Cmd-click to open")
+  and `terminal.link_tip.other` ("Ctrl-click to open") in `en.json` and `es.json`, chosen by
+  `TerminalView::link_tip_key()` as `ui.close_hint` does; the pane keeps `link_tip` (the text while
+  shown) in `set_link_tip`, set from the hover tracking in `on_mouse_move`, the frame's
+  prepaint and `on_hover`, cleared when a selection drag starts; the canvas prepaint requests it with
+  `window.set_tooltip` and `ui::tooltip`, at the pointer. Tests
+  `a_link_under_the_pointer_shows_the_open_tooltip` (on, off, through a drag, out of the pane;
+  Cmd on macOS, Ctrl elsewhere) and `a_full_path_to_a_file_outside_the_project_is_a_link_that_opens_it`.
