@@ -884,12 +884,37 @@ impl Workspace {
         let id = match saved.kind {
             PaneKind::Browser => return None,
             PaneKind::Agent => {
+                // A served agent runs in the server it was saved on, whatever
+                // its folder's backend says now: a WSL distro's, or this
+                // machine's though the backend became a distro since. A
+                // command backend keeps running it as before.
+                let owner = saved
+                    .served
+                    .as_ref()
+                    .map(|_| saved_owner(saved))
+                    .and_then(|machine| {
+                        if let Some(distro) =
+                            machine.strip_prefix(gentle_core::remote_machines::WSL_SCHEME)
+                        {
+                            return (!distro.is_empty()).then(|| {
+                                gentle_core::backend::Backend::Wsl {
+                                    distro: distro.to_string(),
+                                }
+                            });
+                        }
+                        (machine == gentle_core::remote_machines::THIS_MACHINE
+                            && matches!(
+                                crate::features::backend::for_tab(&saved.cwd),
+                                gentle_core::backend::Backend::Wsl { .. }
+                            ))
+                        .then_some(gentle_core::backend::Backend::Local)
+                    });
+                let runs_on = owner
+                    .clone()
+                    .unwrap_or_else(|| crate::features::backend::for_tab(&saved.cwd));
                 let resume = saved.session.clone().filter(|path| {
                     // WSL reports a distro path, not a path Windows can check.
-                    matches!(
-                        crate::features::backend::for_tab(&saved.cwd),
-                        gentle_core::backend::Backend::Wsl { .. }
-                    ) || path.exists()
+                    matches!(runs_on, gentle_core::backend::Backend::Wsl { .. }) || path.exists()
                 });
                 // Started once its tab is shown (see `start_shown`).
                 let id = self.new_agent_pane(saved.cwd.clone(), None, resume, false, window, cx);
@@ -898,6 +923,9 @@ impl Workspace {
                     session.update(cx, |s, cx| {
                         s.set_restored_title(title, cx);
                         s.follow_served(served);
+                        if let Some(owner) = owner {
+                            s.set_fork_backend(owner);
+                        }
                     });
                 }
                 if let Some(pane) = self.panes.get_mut(&id) {
@@ -2119,18 +2147,34 @@ impl Workspace {
 }
 
 /// The agents of a tab closed before it was built, never attached, end in
-/// this machine's server as a built tab's would (`SessionView::close_agent`).
+/// their server (this machine's, or the WSL distro's their folder runs in)
+/// as a built tab's would (`SessionView::close_agent`), once that server
+/// is connected when it isn't yet.
 pub(super) fn close_unbuilt_agents(saved: &SavedTab, cx: &mut App) {
-    for served in saved
-        .layout
-        .leaves()
-        .iter()
-        .filter_map(|p| p.served.as_ref())
-    {
+    for pane in saved.layout.leaves() {
+        let Some(served) = &pane.served else {
+            continue;
+        };
         let undo = Some(pi_rpc::remote::relay::UNDO_CLOSE_SECS);
-        let here = gentle_core::remote_machines::THIS_MACHINE;
-        let _ = crate::features::remote::close_session(here, served, undo, cx);
+        let machine = saved_owner(&pane);
+        if let Some(distro) = machine
+            .strip_prefix(gentle_core::remote_machines::WSL_SCHEME)
+            .filter(|distro| !distro.is_empty())
+        {
+            crate::features::remote::ensure_wsl(distro, cx);
+        }
+        let _ = crate::features::remote::close_once_connected(&machine, served, undo, cx);
     }
+}
+
+/// The key of the machine whose server runs a saved pane's served agent:
+/// the one it was saved with, else (a record saved before panes kept it)
+/// the one its folder's backend serves on, this machine's or a WSL
+/// distro's.
+pub(super) fn saved_owner(pane: &SavedPane) -> String {
+    pane.machine.clone().unwrap_or_else(|| {
+        crate::features::session::served_on(&crate::features::backend::for_tab(&pane.cwd))
+    })
 }
 
 #[cfg(test)]
@@ -2563,6 +2607,7 @@ mod tests {
                     session: None,
                     title: None,
                     served: None,
+                    machine: None,
                 }),
                 pinned: false,
                 focused: 0,
@@ -2812,6 +2857,94 @@ mod tests {
         });
     }
 
+    /// Closing a restored WSL agent tab never built, while the distro's
+    /// server isn't connected yet, ends its agent there once it is: the
+    /// close isn't dropped, so no agent keeps running unseen in the distro.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn an_unbuilt_wsl_tab_closed_before_its_server_connects_ends_its_agent_there(
+        cx: &mut TestAppContext,
+    ) {
+        let cwd = PathBuf::from(r"\\wsl.localhost\Ubuntu\home\shop");
+        closing_unbuilt_ends_s1_in_ubuntu(cwd, None, cx);
+    }
+
+    /// The same for a tab saved with its session's machine, a WSL
+    /// distro's, though its folder alone would say this machine.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn an_unbuilt_tab_closed_ends_its_agent_on_the_machine_it_was_saved_on(
+        cx: &mut TestAppContext,
+    ) {
+        let owner = Some("wsl://Ubuntu".to_string());
+        closing_unbuilt_ends_s1_in_ubuntu(PathBuf::from("/home/shop"), owner, cx);
+    }
+
+    /// Closes an unbuilt tab whose agent pane in `cwd`, saved on `machine`,
+    /// follows `s1`, while `wsl://Ubuntu` isn't connected yet: once it is,
+    /// that server is asked to close `s1`.
+    #[cfg(unix)]
+    fn closing_unbuilt_ends_s1_in_ubuntu(
+        cwd: PathBuf,
+        machine: Option<String>,
+        cx: &mut TestAppContext,
+    ) {
+        use crate::features::remote::{MachineState, reconnect, set_server};
+        use gentle_core::remote_machines::Machine as Saved;
+        use std::io::BufRead as _;
+
+        cx.executor().allow_parking();
+        cx.update(|cx| crate::features::remote::load(None, None, false, cx));
+        let wsl = Saved::in_wsl("Ubuntu");
+        cx.update(|cx| set_server(wsl.clone(), MachineState::Connecting, cx));
+        let saved = SavedTab {
+            stamps: Default::default(),
+            layout: PaneTree::Leaf(SavedPane {
+                kind: PaneKind::Agent,
+                cwd,
+                path: None,
+                session: None,
+                title: None,
+                served: Some("s1".into()),
+                machine,
+            }),
+            pinned: false,
+            focused: 0,
+        };
+        cx.update(|cx| super::close_unbuilt_agents(&saved, cx));
+
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let connection = pi_rpc::remote::Connection::plain(
+            pi_rpc::remote::Stream::Unix(ours),
+            wsl.fingerprint.clone(),
+        )
+        .unwrap();
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(theirs).lines() {
+                let Ok(line) = line else { break };
+                if let Ok(message) = serde_json::from_str::<serde_json::Value>(&line)
+                    && message["type"] == "close"
+                {
+                    let _ = sent.send(message);
+                }
+            }
+        });
+        let hello = serde_json::json!({"type": "hello", "closeUndo": true});
+        cx.update(|cx| reconnect(&wsl.fingerprint, Some(connection), &hello, cx));
+        let close = received
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the distro's server was asked to close s1");
+        assert_eq!(
+            close,
+            serde_json::json!({
+                "type": "close",
+                "session": "s1",
+                "undo": pi_rpc::remote::relay::UNDO_CLOSE_SECS,
+            })
+        );
+    }
+
     #[gpui::test]
     fn a_restored_wsl_agent_keeps_a_session_path_missing_on_the_host(cx: &mut TestAppContext) {
         let conversation = PathBuf::from(format!(
@@ -2826,6 +2959,7 @@ mod tests {
             session: Some(conversation),
             title: Some("Saved conversation".into()),
             served: None,
+            machine: None,
         };
         let space = Space::new("shop".into(), std::env::temp_dir());
         with_workspace(cx, vec![space], 0, move |workspace, window, cx| {
@@ -2833,6 +2967,86 @@ mod tests {
                 .restore_pane_in_space(0, &saved, window, cx)
                 .unwrap();
             assert_eq!(workspace.saved_pane(id, cx).as_ref(), Some(&saved));
+        });
+    }
+
+    /// A restored agent whose session runs in a WSL distro's server stays
+    /// that server's, though its folder alone would say this machine: it
+    /// starts there, and is saved with that machine again.
+    #[gpui::test]
+    fn a_restored_served_agent_keeps_the_machine_it_was_saved_on(cx: &mut TestAppContext) {
+        let saved = SavedPane {
+            kind: PaneKind::Agent,
+            cwd: PathBuf::from("/home/shop"),
+            path: None,
+            session: None,
+            title: None,
+            served: Some("s1".into()),
+            machine: Some("wsl://Ubuntu".into()),
+        };
+        let space = Space::new("shop".into(), std::env::temp_dir());
+        with_workspace(cx, vec![space], 0, move |workspace, window, cx| {
+            let id = workspace
+                .restore_pane_in_space(0, &saved, window, cx)
+                .unwrap();
+            let session = workspace.panes[&id].session.clone().unwrap();
+            assert_eq!(session.read(cx).served_machine(), "wsl://Ubuntu");
+            assert_eq!(workspace.saved_pane(id, cx).as_ref(), Some(&saved));
+        });
+    }
+
+    /// A restored agent saved on this machine's server stays there though
+    /// its folder's backend is now a WSL distro: it never starts a new agent
+    /// in the distro, leaving its own session detached.
+    #[gpui::test]
+    fn a_restored_agent_saved_on_this_machine_stays_there_when_its_backend_is_wsl(
+        cx: &mut TestAppContext,
+    ) {
+        let saved = SavedPane {
+            kind: PaneKind::Agent,
+            cwd: PathBuf::from(r"\\wsl.localhost\Ubuntu\home\shop"),
+            path: None,
+            session: None,
+            title: None,
+            served: Some("s1".into()),
+            machine: Some(gentle_core::remote_machines::THIS_MACHINE.into()),
+        };
+        let space = Space::new("shop".into(), std::env::temp_dir());
+        with_workspace(cx, vec![space], 0, move |workspace, window, cx| {
+            let id = workspace
+                .restore_pane_in_space(0, &saved, window, cx)
+                .unwrap();
+            let session = workspace.panes[&id].session.clone().unwrap();
+            assert_eq!(
+                session.read(cx).served_machine(),
+                gentle_core::remote_machines::THIS_MACHINE
+            );
+            assert_eq!(workspace.saved_pane(id, cx).as_ref(), Some(&saved));
+        });
+    }
+
+    /// A served agent saved before panes kept their machine still runs where
+    /// its folder's backend says: a distro's share, in that distro.
+    #[gpui::test]
+    fn a_restored_agent_saved_without_its_machine_runs_where_its_folder_says(
+        cx: &mut TestAppContext,
+    ) {
+        let saved = SavedPane {
+            kind: PaneKind::Agent,
+            cwd: PathBuf::from(r"\\wsl.localhost\Ubuntu\home\shop"),
+            path: None,
+            session: None,
+            title: None,
+            served: Some("s1".into()),
+            machine: None,
+        };
+        let space = Space::new("shop".into(), std::env::temp_dir());
+        with_workspace(cx, vec![space], 0, move |workspace, window, cx| {
+            let id = workspace
+                .restore_pane_in_space(0, &saved, window, cx)
+                .unwrap();
+            let session = workspace.panes[&id].session.clone().unwrap();
+            assert_eq!(session.read(cx).served_machine(), "wsl://Ubuntu");
         });
     }
 
@@ -2853,6 +3067,7 @@ mod tests {
             session: Some(conversation),
             served: None,
             title: None,
+            machine: None,
         };
         let space = Space::new("shop".into(), root.clone());
         with_workspace(cx, vec![space], 0, move |workspace, window, cx| {

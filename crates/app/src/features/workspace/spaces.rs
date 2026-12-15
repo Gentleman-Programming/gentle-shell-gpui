@@ -925,6 +925,7 @@ mod tests {
             session: None,
             title: None,
             served: None,
+            machine: None,
         };
         let tab = |id, layout: PaneTree<SavedPane>, focused| Tab {
             id,
