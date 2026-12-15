@@ -252,7 +252,7 @@ pub fn reached_at(machine: &Machine, this_machine: Option<&str>) -> Option<Strin
 
 /// The machine in `list` a host that stepped down says the host `moved`
 /// to ([`reached_at`]); this machine when it is how this machine is reached
-/// (`this_machine`).
+/// (`this_machine`). Never a WSL distro's server, which is never a host.
 pub fn moved_host<'a>(
     list: &'a [Machine],
     moved: &str,
@@ -262,7 +262,7 @@ pub fn moved_host<'a>(
         if machine.is_this_machine() {
             this_machine == Some(moved)
         } else {
-            machine.fingerprint == moved
+            !machine.is_implicit() && machine.fingerprint == moved
         }
     })
 }
@@ -517,8 +517,14 @@ impl SshAddress {
 }
 
 /// The machines in `machines.json`'s text, or why it isn't a machine list.
+/// An implicit machine, never saved, is left out when a file names one.
 pub fn parse(text: &str) -> Result<Vec<Machine>, String> {
-    serde_json::from_str(text).map_err(|error| format!("not a machine list: {error}"))
+    let list: Vec<Machine> =
+        serde_json::from_str(text).map_err(|error| format!("not a machine list: {error}"))?;
+    Ok(list
+        .into_iter()
+        .filter(|machine| !machine.is_implicit())
+        .collect())
 }
 
 /// `machines.json`'s text for `list`.
@@ -976,6 +982,19 @@ mod tests {
     }
 
     #[test]
+    fn a_host_that_moved_to_a_wsl_distro_s_server_names_no_host() {
+        let vps = ServerAddress::parse("me@vps").unwrap().machine();
+        let list = [
+            Machine::this_machine(),
+            Machine::in_wsl("Ubuntu"),
+            vps.clone(),
+        ];
+        assert_eq!(moved_host(&list, "wsl://Ubuntu", None), None);
+        // A saved machine is still found where the host moved.
+        assert_eq!(moved_host(&list, "ssh://me@vps", None), Some(&vps));
+    }
+
+    #[test]
     fn the_hosts_list_takes_what_this_computer_changed_since_it_last_heard_it() {
         let a = machine("a", "a", "ssh://a");
         let b = machine("b", "b", "ssh://b");
@@ -1021,6 +1040,18 @@ mod tests {
         ];
         assert_eq!(parse(&to_text(&list)), Ok(list));
         assert_eq!(parse("[]"), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn a_file_never_brings_back_an_implicit_machine() {
+        let saved = machine("studio", "studio.local", "SHA256:a");
+        let list = vec![
+            Machine::this_machine(),
+            Machine::in_wsl("Ubuntu"),
+            saved.clone(),
+        ];
+        // The saved machines are still read as they were written.
+        assert_eq!(parse(&to_text(&list)), Ok(vec![saved]));
     }
 
     #[test]

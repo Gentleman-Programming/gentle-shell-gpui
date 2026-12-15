@@ -22,8 +22,15 @@ use std::time::Duration;
 /// The command run in the distro: the bridge from the PATH, else from
 /// `~/.local/bin`, where its installer puts it (a non-login `sh` often
 /// lacks it on its PATH).
-const BRIDGE: &str = "command -v gentle-shell-server >/dev/null 2>&1 && exec gentle-shell-server \
-                      stdio || exec \"$HOME/.local/bin/gentle-shell-server\" stdio";
+///
+/// It runs with no controlling terminal (`setsid -w`, where the system has
+/// it), as `gentle_core::backend::path_probe` does: `wsl.exe --exec` leaves
+/// one, and the server's PATH probe (an interactive login shell) would
+/// fight the bridge for it until Linux stops both. `-w` waits, so the
+/// bridge keeps this stdin and stdout.
+const BRIDGE: &str = "if setsid -w true </dev/null >/dev/null 2>&1; then s='setsid -w'; else s=; fi; \
+                      command -v gentle-shell-server >/dev/null 2>&1 && exec $s gentle-shell-server \
+                      stdio || exec $s \"$HOME/.local/bin/gentle-shell-server\" stdio";
 
 /// How long starting the distro, the server and its `hello` may take.
 pub const HELLO_DEADLINE: Duration = Duration::from_secs(30);
@@ -145,6 +152,16 @@ mod tests {
         );
         assert!(argv[6].contains("$HOME/.local/bin/gentle-shell-server\" stdio"));
         assert_eq!(label("Ubuntu-26.04"), "wsl://Ubuntu-26.04");
+    }
+
+    #[test]
+    fn the_bridge_runs_without_a_controlling_terminal_where_setsid_exists() {
+        let script = &argv("Ubuntu")[6];
+        // `wsl.exe --exec` leaves a terminal the server's PATH probe would
+        // fight the bridge for: `setsid -w` drops it and keeps stdio.
+        assert!(script.contains("if setsid -w true </dev/null >/dev/null 2>&1"));
+        assert!(script.contains("exec $s gentle-shell-server stdio"));
+        assert!(script.contains("exec $s \"$HOME/.local/bin/gentle-shell-server\" stdio"));
     }
 
     #[test]

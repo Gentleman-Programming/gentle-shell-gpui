@@ -884,18 +884,30 @@ impl Workspace {
         let id = match saved.kind {
             PaneKind::Browser => return None,
             PaneKind::Agent => {
-                // A served agent runs in the WSL distro's server it was saved
-                // on, whatever its folder alone would say.
+                // A served agent runs in the server it was saved on, whatever
+                // its folder's backend says now: a WSL distro's, or this
+                // machine's though the backend became a distro since. A
+                // command backend keeps running it as before.
                 let owner = saved
                     .served
                     .as_ref()
                     .map(|_| saved_owner(saved))
                     .and_then(|machine| {
-                        let distro =
-                            machine.strip_prefix(gentle_core::remote_machines::WSL_SCHEME)?;
-                        (!distro.is_empty()).then(|| gentle_core::backend::Backend::Wsl {
-                            distro: distro.to_string(),
-                        })
+                        if let Some(distro) =
+                            machine.strip_prefix(gentle_core::remote_machines::WSL_SCHEME)
+                        {
+                            return (!distro.is_empty()).then(|| {
+                                gentle_core::backend::Backend::Wsl {
+                                    distro: distro.to_string(),
+                                }
+                            });
+                        }
+                        (machine == gentle_core::remote_machines::THIS_MACHINE
+                            && matches!(
+                                crate::features::backend::for_tab(&saved.cwd),
+                                gentle_core::backend::Backend::Wsl { .. }
+                            ))
+                        .then_some(gentle_core::backend::Backend::Local)
                     });
                 let runs_on = owner
                     .clone()
@@ -2980,6 +2992,61 @@ mod tests {
             let session = workspace.panes[&id].session.clone().unwrap();
             assert_eq!(session.read(cx).served_machine(), "wsl://Ubuntu");
             assert_eq!(workspace.saved_pane(id, cx).as_ref(), Some(&saved));
+        });
+    }
+
+    /// A restored agent saved on this machine's server stays there though
+    /// its folder's backend is now a WSL distro: it never starts a new agent
+    /// in the distro, leaving its own session detached.
+    #[gpui::test]
+    fn a_restored_agent_saved_on_this_machine_stays_there_when_its_backend_is_wsl(
+        cx: &mut TestAppContext,
+    ) {
+        let saved = SavedPane {
+            kind: PaneKind::Agent,
+            cwd: PathBuf::from(r"\\wsl.localhost\Ubuntu\home\shop"),
+            path: None,
+            session: None,
+            title: None,
+            served: Some("s1".into()),
+            machine: Some(gentle_core::remote_machines::THIS_MACHINE.into()),
+        };
+        let space = Space::new("shop".into(), std::env::temp_dir());
+        with_workspace(cx, vec![space], 0, move |workspace, window, cx| {
+            let id = workspace
+                .restore_pane_in_space(0, &saved, window, cx)
+                .unwrap();
+            let session = workspace.panes[&id].session.clone().unwrap();
+            assert_eq!(
+                session.read(cx).served_machine(),
+                gentle_core::remote_machines::THIS_MACHINE
+            );
+            assert_eq!(workspace.saved_pane(id, cx).as_ref(), Some(&saved));
+        });
+    }
+
+    /// A served agent saved before panes kept their machine still runs where
+    /// its folder's backend says: a distro's share, in that distro.
+    #[gpui::test]
+    fn a_restored_agent_saved_without_its_machine_runs_where_its_folder_says(
+        cx: &mut TestAppContext,
+    ) {
+        let saved = SavedPane {
+            kind: PaneKind::Agent,
+            cwd: PathBuf::from(r"\\wsl.localhost\Ubuntu\home\shop"),
+            path: None,
+            session: None,
+            title: None,
+            served: Some("s1".into()),
+            machine: None,
+        };
+        let space = Space::new("shop".into(), std::env::temp_dir());
+        with_workspace(cx, vec![space], 0, move |workspace, window, cx| {
+            let id = workspace
+                .restore_pane_in_space(0, &saved, window, cx)
+                .unwrap();
+            let session = workspace.panes[&id].session.clone().unwrap();
+            assert_eq!(session.read(cx).served_machine(), "wsl://Ubuntu");
         });
     }
 

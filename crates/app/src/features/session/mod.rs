@@ -773,9 +773,10 @@ impl SessionView {
         }
         let undo = Some(pi_rpc::remote::relay::UNDO_CLOSE_SECS);
         if let Some(served) = &self.served {
-            // Its server: this machine's, or the WSL distro's it runs in.
+            // Its server: this machine's, or the WSL distro's it runs in;
+            // one not connected right now ends it once it is.
             let here = self.served_machine();
-            let _ = crate::features::remote::close_session(&here, served, undo, cx);
+            let _ = crate::features::remote::close_once_connected(&here, served, undo, cx);
             return;
         }
         let Some(at) = &self.remote else {
@@ -1554,5 +1555,67 @@ mod tests {
         for mode in PermissionMode::ALL {
             assert_eq!(from_desktop_mode(to_desktop_mode(mode)), mode);
         }
+    }
+
+    /// Closing a built tab whose distro's server isn't connected right now
+    /// still ends its agent there: the close goes out once it connects.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn closing_a_built_tab_while_its_server_is_down_ends_its_agent_once_it_connects(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::features::remote::{MachineState, reconnect, set_server};
+        use gentle_core::remote_machines::Machine as Saved;
+        use std::io::BufRead as _;
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut view = super::SessionView::new(std::env::temp_dir(), None, window, cx, false);
+            view.runs_on = Some(gentle_core::backend::Backend::Wsl {
+                distro: "Ubuntu".into(),
+            });
+            view.follow_served(Some("s1".into()));
+            view
+        });
+        let wsl = Saved::in_wsl("Ubuntu");
+        cx.update(|_, cx| {
+            crate::features::remote::load(None, None, false, cx);
+            set_server(wsl.clone(), MachineState::Connecting, cx);
+        });
+        view.update(cx, |view, cx| view.close_agent(cx));
+
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let connection = pi_rpc::remote::Connection::plain(
+            pi_rpc::remote::Stream::Unix(ours),
+            wsl.fingerprint.clone(),
+        )
+        .unwrap();
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(theirs).lines() {
+                let Ok(line) = line else { break };
+                if let Ok(message) = serde_json::from_str::<serde_json::Value>(&line)
+                    && message["type"] == "close"
+                {
+                    let _ = sent.send(message);
+                }
+            }
+        });
+        let hello = serde_json::json!({"type": "hello", "version": 1, "closeUndo": true});
+        cx.update(|_, cx| reconnect(&wsl.fingerprint, Some(connection), &hello, cx));
+        let close = received
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the close goes out once the distro's server connects");
+        assert_eq!(
+            close,
+            serde_json::json!({
+                "type": "close",
+                "session": "s1",
+                "undo": pi_rpc::remote::relay::UNDO_CLOSE_SECS
+            })
+        );
     }
 }
