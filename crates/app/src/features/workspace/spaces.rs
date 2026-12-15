@@ -257,8 +257,9 @@ impl Workspace {
         // refresh.
         self.refresh_open_switcher(cx);
         // The switch to the new workspace moved the keyboard to its pane;
-        // an open switcher takes it back without resetting its category,
-        // query or selection, so the person's search keeps the keyboard.
+        // an open switcher takes it back — its inline rename when one
+        // runs, its search otherwise — without resetting its category,
+        // query or selection, so the person's keys keep reaching the rows.
         if let Some((Overlay::Palette(view), _)) = &self.overlay {
             view.update(cx, |view, cx| view.refocus(window, cx));
         }
@@ -533,6 +534,14 @@ impl Workspace {
         // names the workspace it should — the merge keeps each surviving
         // row's place and the highlight follows the workspace it was on.
         self.refresh_open_switcher(cx);
+        // The switch away from the workspace shown, when the deletion
+        // removed it, moved the keyboard to the workspace it switched to;
+        // an open switcher takes it back, as a creation does — its inline
+        // rename when one runs, its search otherwise — so the keys keep
+        // reaching the rows the refresh drew.
+        if let Some((Overlay::Palette(view), _)) = &self.overlay {
+            view.update(cx, |view, cx| view.refocus(window, cx));
+        }
         self.schedule_save(cx);
         cx.notify();
     }
@@ -2576,5 +2585,504 @@ mod tests {
         // The pointer leaves: the fresh order applies at last.
         move_to(&mut cx, outside);
         assert_eq!(drawn(&cx), vec![2, 0, 1]);
+    }
+
+    /// The pointer leaving the window through the panel ends the freeze
+    /// on the exit itself, and no repaint may bring it back: gpui keeps
+    /// the last in-window position after the exit and re-hit-tests it at
+    /// every paint, so the panel draws as hovered while the pointer is
+    /// really in another window and the sidebar would never re-sort
+    /// until the pointer happened to return outside the panel. The exit
+    /// is remembered until a mouse move within the window says the
+    /// pointer is back — and that move over the panel engages the freeze
+    /// itself, because the repaints in between already told gpui the
+    /// panel is hovered, so no hover arrives for the return. Real
+    /// pointer events drive the sequence.
+    #[gpui::test]
+    fn leaving_the_window_through_the_panel_does_not_refreeze_on_repaints(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, MouseExitEvent, MouseMoveEvent, point, px};
+
+        use crate::features::workspaces::TabLayout;
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        use super::super::render::tests::drawn_workspaces;
+        use crate::features::workspace::workspace_order;
+        let space = |name: &str, last_active: u64| {
+            let mut space = Space::new(name.into(), std::env::temp_dir());
+            space.last_active = last_active;
+            space
+        };
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        let (ws, mut cx) = drawn_workspaces(
+            cx,
+            vec![space("A", 30), space("B", 20), space("C", 10)],
+            0,
+            1000.,
+            1.,
+        );
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            // The deferred hover a paint computes runs with this.
+            cx.run_until_parked();
+        };
+        let drawn = |cx: &gpui_kit::VisualTestContext| {
+            ws.read_with(cx, |ws, cx| ws.drawn_workspace_order(cx))
+        };
+        let move_to = |cx: &mut gpui_kit::VisualTestContext,
+                       at: gpui_kit::Point<gpui_kit::Pixels>| {
+            cx.simulate_event(MouseMoveEvent {
+                position: at,
+                pressed_button: None,
+                modifiers: Modifiers::default(),
+            });
+            cx.run_until_parked();
+        };
+        cx.update(|_, cx| ws.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx)));
+        draw(&mut cx);
+        let panel = cx
+            .debug_bounds("tabs-slide-row")
+            .expect("the vertical tab panel draws");
+        let inside = panel.center();
+
+        // The pointer enters: the order freezes as drawn, and B becoming
+        // the most active changes nothing under it.
+        move_to(&mut cx, inside);
+        cx.update(|_, cx| ws.update(cx, |ws, _| ws.spaces[1].last_active = 40));
+        assert_eq!(
+            drawn(&cx),
+            vec![0, 1, 2],
+            "the freeze holds under the pointer"
+        );
+
+        // The pointer leaves the window through the panel: the exit
+        // releases the freeze at once, so the fresh order applies.
+        cx.simulate_event(MouseExitEvent {
+            position: inside,
+            pressed_button: None,
+            modifiers: Modifiers::default(),
+        });
+        cx.run_until_parked();
+        assert_eq!(drawn(&cx), vec![1, 0, 2], "the exit releases the freeze");
+
+        // A background repaint — an agent finishing — hit-tests the
+        // position the pointer left at, still inside the panel: the
+        // panel reports itself hovered, but the pointer is really in
+        // another window, so the order must not freeze behind it.
+        draw(&mut cx);
+        cx.update(|_, cx| ws.update(cx, |ws, _| ws.spaces[2].last_active = 90));
+        assert_eq!(
+            drawn(&cx),
+            vec![2, 1, 0],
+            "no repaint re-freezes the order behind a pointer that left the window"
+        );
+
+        // The pointer comes back over the panel: the freeze engages again
+        // — seeded from the order the last frame drew, B, A, C on screen,
+        // so the change behind it waits — and the rows hold under it.
+        move_to(&mut cx, inside);
+        cx.update(|_, cx| ws.update(cx, |ws, _| ws.spaces[0].last_active = 100));
+        assert_eq!(
+            drawn(&cx),
+            vec![1, 0, 2],
+            "the pointer's return freezes the rows as they are on screen"
+        );
+        // The pointer leaves: the fresh order applies at last.
+        move_to(&mut cx, point(panel.right() + px(200.), panel.center().y));
+        assert_eq!(
+            drawn(&cx),
+            vec![0, 2, 1],
+            "leaving applies the fresh order, the newest change included"
+        );
+    }
+
+    /// A menu opened from the panel occludes it, so the leave its
+    /// occlusion reports is held pending; the pointer then leaves the
+    /// window through the panel and the menu is dismissed there. The
+    /// settle reads gpui's last in-window position — still inside the
+    /// panel — so it would keep holding the freeze forever, no hover
+    /// ever arriving for a pointer outside the window: it must read the
+    /// remembered exit instead and apply the held leave.
+    #[gpui::test]
+    fn a_menu_dismissed_after_the_pointer_left_the_window_releases(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, MouseExitEvent, MouseMoveEvent, point, px};
+
+        use crate::features::workspaces::TabLayout;
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        use super::super::render::tests::drawn_workspaces;
+        use crate::features::workspace::workspace_order;
+        let space = |name: &str, last_active: u64| {
+            let mut space = Space::new(name.into(), std::env::temp_dir());
+            space.last_active = last_active;
+            space
+        };
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        let (ws, mut cx) = drawn_workspaces(
+            cx,
+            vec![space("A", 30), space("B", 20), space("C", 10)],
+            0,
+            1000.,
+            1.,
+        );
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        };
+        let drawn = |cx: &gpui_kit::VisualTestContext| {
+            ws.read_with(cx, |ws, cx| ws.drawn_workspace_order(cx))
+        };
+        let move_to = |cx: &mut gpui_kit::VisualTestContext,
+                       at: gpui_kit::Point<gpui_kit::Pixels>| {
+            cx.simulate_event(MouseMoveEvent {
+                position: at,
+                pressed_button: None,
+                modifiers: Modifiers::default(),
+            });
+            cx.run_until_parked();
+        };
+        cx.update(|_, cx| ws.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx)));
+        draw(&mut cx);
+        let panel = cx
+            .debug_bounds("tabs-slide-row")
+            .expect("the vertical tab panel draws");
+        let inside = panel.center();
+
+        // The pointer enters: the order freezes, and a background reply
+        // would make C first.
+        move_to(&mut cx, inside);
+        cx.update(|_, cx| ws.update(cx, |ws, _| ws.spaces[2].last_active = 40));
+
+        // The right-click menu opens, its occlusion reporting the pointer
+        // gone — a leave held, not applied.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.open_owned_menu(
+                    "test-freeze-menu",
+                    point(px(1.), px(1.)),
+                    |menu, _, _| menu,
+                    window,
+                    cx,
+                )
+            })
+        });
+        // The pointer leaves the window through the panel, and the menu
+        // is dismissed there: the held leave applies, read against the
+        // exit remembered, not the stale position inside.
+        cx.simulate_event(MouseExitEvent {
+            position: inside,
+            pressed_button: None,
+            modifiers: Modifiers::default(),
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| ws.update(cx, |ws, cx| ws.close_menu(window, cx)));
+        assert_eq!(
+            drawn(&cx),
+            vec![2, 0, 1],
+            "dismissing the menu after the pointer left the window applies the held leave"
+        );
+    }
+
+    /// Deleting the workspace shown behind an open switcher (the CLI's
+    /// `remove --force`, or its last tab exiting under "Close the
+    /// workspace") switches to another one, which takes the keyboard
+    /// for its pane: the switcher would still draw open with the right
+    /// highlight, but Enter and typing reached the pane under it. The
+    /// switcher takes its keyboard back after the deletion, as after a
+    /// creation, so the keys keep reaching its rows: Enter opens the
+    /// workspace the arrows picked.
+    #[gpui::test]
+    fn deleting_the_current_workspace_behind_the_switcher_keeps_the_keyboard(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::features::palette::Category;
+
+        use super::super::render::tests::drawn_workspaces;
+        let space = |name: &str| Space::new(name.into(), std::env::temp_dir());
+        let (ws, mut cx) = drawn_workspaces(
+            cx,
+            vec![space("alpha"), space("beta"), space("gamma")],
+            0,
+            1000.,
+            1.,
+        );
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        };
+        // The switcher opens on Workspaces; the arrows pick beta.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.open_palette(Category::Workspaces, window, cx)
+            })
+        });
+        draw(&mut cx);
+        cx.simulate_keystrokes("down");
+        draw(&mut cx);
+        // Alpha, the workspace shown, is removed behind the switcher:
+        // the deletion switches to another workspace, which takes the
+        // keyboard for its pane.
+        cx.update(|window, cx| ws.update(cx, |ws, cx| ws.delete_workspace(0, window, cx)));
+        draw(&mut cx);
+        // Enter opens the workspace the arrows picked, beta: the
+        // keyboard stayed with the switcher through the deletion.
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        ws.read_with(&cx, |ws, _| {
+            assert!(ws.overlay.is_none(), "Enter closed the switcher");
+            assert_eq!(
+                ws.spaces[ws.current].name, "beta",
+                "Enter opens the workspace the arrows picked, not the pane under the switcher"
+            );
+        });
+    }
+
+    /// A workspace created behind the switcher (the CLI's `gsd workspace
+    /// create`) while one of its rows is being renamed inline takes the
+    /// keyboard for the new workspace's pane; giving it back must restore
+    /// the rename field the typing was in, not the search field: the
+    /// typing keeps naming the workspace the pencil clicked, and Enter
+    /// commits it — the typing and Enter go through the real keyboard.
+    #[gpui::test]
+    fn a_workspace_created_behind_an_inline_rename_keeps_the_typing_in_the_field(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::features::palette::Category;
+
+        use super::super::render::tests::drawn_workspaces;
+        let space = |name: &str| Space::new(name.into(), std::env::temp_dir());
+        let (ws, mut cx) = drawn_workspaces(
+            cx,
+            vec![space("alpha"), space("beta"), space("gamma")],
+            0,
+            1000.,
+            1.,
+        );
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        };
+        // The switcher opens on Workspaces and beta's pencil starts its
+        // inline rename, the field holding the keyboard.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.open_palette(Category::Workspaces, window, cx)
+            })
+        });
+        draw(&mut cx);
+        let view = cx.update(|_, cx| match &ws.read(cx).overlay {
+            Some((Overlay::Palette(view), _)) => view.clone(),
+            _ => panic!("the switcher is open"),
+        });
+        view.update_in(&mut cx, |view, window, cx| view.start_rename(1, window, cx));
+        draw(&mut cx);
+        // `gsd workspace create delta` runs behind the rename.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.create_workspace(Some("delta".into()), std::env::temp_dir(), window, cx)
+            })
+        });
+        draw(&mut cx);
+        // The typing keeps naming beta, and Enter commits it.
+        cx.simulate_input("x");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        ws.read_with(&cx, |ws, _| {
+            assert_eq!(
+                ws.spaces[1].name, "x",
+                "the typing stayed in the rename field, not the search"
+            );
+            assert!(
+                ws.overlay.is_some(),
+                "the switcher stays open through its own rename"
+            );
+        });
+    }
+
+    /// A workspace drag carries the workspace it started with, whatever
+    /// changed behind it: a workspace removed while the drag runs (the
+    /// CLI's `remove --force`) compacts the saved list, so the index the
+    /// drag began with can belong to another workspace by the drop —
+    /// moving that one instead and persisting the wrong order as Manual.
+    /// The drop resolves the dragged workspace against the live list and
+    /// moves it. Real pointer events drive the drag.
+    #[gpui::test]
+    fn a_drag_after_a_deletion_behind_it_moves_the_workspace_it_started_with(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::{Modifiers, MouseButton, point, px};
+
+        use crate::features::workspaces::TabLayout;
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        use super::super::render::tests::drawn_workspaces;
+        use crate::features::workspace::workspace_order;
+        if crate::features::workspace::isolate_test_homes(
+            "features::workspace::spaces::tests::a_drag_after_a_deletion_behind_it_moves_the_workspace_it_started_with",
+        ) {
+            return;
+        }
+        let space = |name: &str, opened: u64| {
+            let mut space = Space::new(name.into(), std::env::temp_dir());
+            space.opened = opened;
+            space
+        };
+        // Saved A, B, C, D; Recently opened draws D, C, B, A.
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Opened)));
+        let (ws, mut cx) = drawn_workspaces(
+            cx,
+            vec![
+                space("A", 100),
+                space("B", 200),
+                space("C", 300),
+                space("D", 400),
+            ],
+            1,
+            1000.,
+            1.,
+        );
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        };
+        cx.update(|_, cx| ws.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx)));
+        draw(&mut cx);
+        // B's row, saved index 1, is dragged: the press, the move past
+        // gpui's drag threshold.
+        let b = cx
+            .debug_bounds("accordion-space-1")
+            .expect("B's row draws")
+            .center();
+        cx.simulate_mouse_down(b, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(
+            point(b.x, b.y + px(4.)),
+            Some(MouseButton::Left),
+            Modifiers::default(),
+        );
+        cx.run_until_parked();
+        // Behind the drag, A is removed: the saved list becomes B, C, D
+        // and the sidebar redraws D, C, B under the drag's freeze.
+        cx.update(|window, cx| ws.update(cx, |ws, cx| ws.delete_workspace(0, window, cx)));
+        draw(&mut cx);
+        // The drop lands on D's row, the first one drawn.
+        let d = cx
+            .debug_bounds("accordion-space-2")
+            .expect("D's row draws after the deletion")
+            .center();
+        cx.simulate_mouse_move(d, Some(MouseButton::Left), Modifiers::default());
+        cx.simulate_mouse_up(d, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        ws.read_with(&cx, |ws, _| {
+            let names: Vec<&str> = ws.spaces.iter().map(|s| s.name.as_str()).collect();
+            assert_eq!(
+                names,
+                ["B", "D", "C"],
+                "the drop moved the workspace it dragged, not the one that took its stale index"
+            );
+            assert_eq!(
+                ws.spaces[ws.current].name, "B",
+                "the shown workspace followed its workspace"
+            );
+        });
+    }
+
+    /// The dragged workspace itself may be the one removed behind the
+    /// drag: the drop cancels instead of moving whatever its stale index
+    /// points at now — nothing moves, and the sorted order stays, a
+    /// cancelled drop never switching the setting back to Manual.
+    #[gpui::test]
+    fn a_drop_of_a_workspace_deleted_behind_the_drag_cancels(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, MouseButton, point, px};
+
+        use crate::features::workspaces::TabLayout;
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        use super::super::render::tests::drawn_workspaces;
+        use crate::features::workspace::workspace_order;
+        if crate::features::workspace::isolate_test_homes(
+            "features::workspace::spaces::tests::a_drop_of_a_workspace_deleted_behind_the_drag_cancels",
+        ) {
+            return;
+        }
+        let space = |name: &str, opened: u64| {
+            let mut space = Space::new(name.into(), std::env::temp_dir());
+            space.opened = opened;
+            space
+        };
+        // Saved A, B, C, D; Recently opened draws D, C, B, A.
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Opened)));
+        let (ws, mut cx) = drawn_workspaces(
+            cx,
+            vec![
+                space("A", 100),
+                space("B", 200),
+                space("C", 300),
+                space("D", 400),
+            ],
+            0,
+            1000.,
+            1.,
+        );
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        };
+        cx.update(|_, cx| ws.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx)));
+        draw(&mut cx);
+        // B's row, saved index 1, is dragged.
+        let b = cx
+            .debug_bounds("accordion-space-1")
+            .expect("B's row draws")
+            .center();
+        cx.simulate_mouse_down(b, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(
+            point(b.x, b.y + px(4.)),
+            Some(MouseButton::Left),
+            Modifiers::default(),
+        );
+        cx.run_until_parked();
+        // Behind the drag, B itself is removed: the saved list becomes
+        // A, C, D and the sidebar redraws D, C, A.
+        cx.update(|window, cx| ws.update(cx, |ws, cx| ws.delete_workspace(1, window, cx)));
+        draw(&mut cx);
+        // The drop lands on D's row: the dragged workspace is gone, so
+        // the drop cancels.
+        let d = cx
+            .debug_bounds("accordion-space-2")
+            .expect("D's row draws after the deletion")
+            .center();
+        cx.simulate_mouse_move(d, Some(MouseButton::Left), Modifiers::default());
+        cx.simulate_mouse_up(d, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        ws.read_with(&cx, |ws, cx| {
+            let names: Vec<&str> = ws.spaces.iter().map(|s| s.name.as_str()).collect();
+            assert_eq!(
+                names,
+                ["A", "C", "D"],
+                "the drop of a deleted workspace moves nothing"
+            );
+            assert_eq!(
+                workspace_order::choice(cx),
+                WorkspaceOrder::Opened,
+                "a cancelled drop keeps the sorted order"
+            );
+        });
     }
 }

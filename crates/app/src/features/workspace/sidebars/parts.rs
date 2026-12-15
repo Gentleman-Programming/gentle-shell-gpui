@@ -367,9 +367,14 @@ impl Workspace {
         let tip = space.tooltip(cx);
         let index = space.index;
         let name = space.name.clone();
+        // The drag carries the workspace's id, not its index: the list can
+        // change while the drag runs, and the index it began with may
+        // belong to another workspace by the drop.
+        let drag_id = self.spaces[index].id;
         h_flex()
             .id((id, space.index))
             .relative()
+            .debug_selector(move || format!("{id}-{index}"))
             .flex_none()
             .w_full()
             .h(rems(ROW / 16.))
@@ -500,7 +505,7 @@ impl Workspace {
             )
             .on_drag(
                 WorkspaceDrag {
-                    index,
+                    id: drag_id,
                     name: name.clone(),
                 },
                 |drag, _, _, cx| cx.new(|_| DragChip(drag.name.clone())),
@@ -515,7 +520,19 @@ impl Workspace {
             }))
             .drag_over::<WorkspaceDrag>(|style, _, _, _| style.bg(ui::petal().opacity(0.18)))
             .on_drop(cx.listener(move |this, drag: &WorkspaceDrag, window, cx| {
-                this.move_workspace(drag.index, index, window, cx);
+                // Resolve the dragged workspace by its id against the live
+                // list: workspaces may have changed while the drag ran (one
+                // removed through the CLI behind it), and the dragged one
+                // may be gone — the drop cancels rather than move whatever
+                // its old index points at now.
+                let Some(from) = this
+                    .spaces
+                    .iter()
+                    .position(|candidate| candidate.id == drag.id)
+                else {
+                    return;
+                };
+                this.move_workspace(from, index, window, cx);
             }))
     }
 }

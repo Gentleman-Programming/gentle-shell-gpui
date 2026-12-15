@@ -23,7 +23,12 @@
 //! pending — through a handover to another occluder (the menu's Badge…
 //! to the picker, Delete to the confirm dialog) included — and settled
 //! against where the pointer really is, again each frame while it stays
-//! held. Manual never freezes: nothing can move a row
+//! held. A pointer that left the window is remembered until a mouse
+//! move within it says it is back: a repaint hit-testing the last
+//! in-window position never re-freezes behind it, the held leave
+//! settles as outside, and the move over the panel on return engages
+//! the freeze itself — the repaint already told gpui the panel is
+//! hovered, so no hover reports the entry. Manual never freezes: nothing can move a row
 //! there on its own. A run of Next / Previous walks one order, the one
 //! drawn when the run began ([`Workspace::step_workspace`]).
 
@@ -144,6 +149,18 @@ impl Workspace {
     /// menu to the badge picker, to the delete dialog), and the hover
     /// it consumed may never report again.
     pub(super) fn workspace_order_hover(&mut self, over: bool, cx: &mut Context<Self>) {
+        if over && self.workspace_order_pointer_left_window {
+            // A repaint hit-tested the last in-window position — still
+            // inside the panel — while the pointer is really in another
+            // window: the freeze must not come back behind it. gpui's own
+            // hover state flipped with the report, so the pointer's return
+            // may never report an entry again: a mouse move over the panel
+            // engages the freeze itself
+            // ([`Self::workspace_order_pointer_moved`]).
+            self.workspace_order_hover_swallowed = true;
+            return;
+        }
+        self.workspace_order_hover_swallowed = false;
         if over {
             self.workspace_order_leave_pending = false;
         } else if self.popups_open() && !cx.has_active_drag() {
@@ -244,6 +261,44 @@ impl Workspace {
         self.workspace_order_settled_leave(window.mouse_position(), cx);
     }
 
+    /// The pointer left the window: gpui keeps the last in-window
+    /// position after the exit and re-hit-tests it at every paint, so
+    /// until the next mouse move within the window reports the pointer
+    /// back ([`Self::workspace_order_pointer_moved`]), a repaint's
+    /// hover(true) is ignored and a held leave settles as outside
+    /// ([`Self::workspace_order_settled_leave`]).
+    pub(super) fn workspace_order_pointer_left(&mut self) {
+        self.workspace_order_pointer_left_window = true;
+    }
+
+    /// A mouse move arrived within the window: the pointer is really
+    /// back — its position is fresh, not the stale one gpui keeps after
+    /// the pointer left the window ([`Self::workspace_order_pointer_left`])
+    /// — so the left-window flag goes. A move over the panel then
+    /// re-engages the freeze when the flag's exit or a repaint's ignored
+    /// stale hover swallowed the entry gpui would otherwise report for
+    /// the return: gpui's own hover state already says the panel is
+    /// hovered, so no hover may ever arrive for it. A popup still open
+    /// owns the pointer's leave instead
+    /// ([`Self::workspace_order_settled_leave`]).
+    pub(super) fn workspace_order_pointer_moved(
+        &mut self,
+        position: gpui_kit::Point<gpui_kit::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let returned = self.workspace_order_pointer_left_window;
+        self.workspace_order_pointer_left_window = false;
+        let swallowed = self.workspace_order_hover_swallowed;
+        if (returned || swallowed)
+            && self
+                .tab_panel_bounds
+                .is_some_and(|bounds| bounds.contains(&position))
+            && !self.popups_open()
+        {
+            self.workspace_order_hover(true, cx);
+        }
+    }
+
     /// Settle a leave an occluder swallowed against where the pointer
     /// really is — the panel's painted bounds against `position`.
     /// Outside them it applies at once: no hover arrives for a pointer
@@ -254,15 +309,18 @@ impl Workspace {
     /// (gpui reporting the panel hovered once the occluder is gone) or
     /// leave withdraws it, and until one arrives every frame settles it
     /// again from the bounds the panel just painted, so the pointer
-    /// turning up outside releases the freeze without any event.
+    /// turning up outside releases the freeze without any event. A
+    /// pointer that left the window is outside wherever the stale
+    /// position sits ([`Self::workspace_order_pointer_left`]).
     pub(super) fn workspace_order_settled_leave(
         &mut self,
         position: gpui_kit::Point<gpui_kit::Pixels>,
         cx: &mut Context<Self>,
     ) {
-        let over = self
-            .tab_panel_bounds
-            .is_some_and(|bounds| bounds.contains(&position));
+        let over = !self.workspace_order_pointer_left_window
+            && self
+                .tab_panel_bounds
+                .is_some_and(|bounds| bounds.contains(&position));
         if !over {
             self.workspace_order_leave_pending = false;
             self.workspace_order_hover(false, cx);

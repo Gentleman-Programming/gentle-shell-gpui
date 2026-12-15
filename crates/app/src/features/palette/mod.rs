@@ -551,16 +551,25 @@ impl PaletteView {
         }
     }
 
-    /// Give the keyboard back to the search field: a change behind the
-    /// switcher cancelled an inline rename whose field held it, or the
-    /// switch to a workspace created behind it took it. Deferred to the
-    /// end of the turn, so it is safe from a render that consumes
+    /// Give the keyboard back to the switcher's active input: a change
+    /// behind it cancelled an inline rename whose field held it (then the
+    /// search field takes it, on the next render when no Window is at
+    /// hand where the change that owes it arrived), or a workspace was
+    /// created or deleted behind it and the switch moved the keyboard to
+    /// a pane. An inline rename still running keeps it — restoring the
+    /// search field instead would send the typing there while Enter still
+    /// committed the half-edited name. Deferred to the end of the
+    /// turn, so it is safe from a render that consumes
     /// [`Self::refocus_pending`] too.
     pub fn refocus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refocus_pending = false;
-        let query = self.query.clone();
+        let input = self
+            .renaming
+            .as_ref()
+            .map(|(_, state)| state.clone())
+            .unwrap_or_else(|| self.query.clone());
         window.defer(cx, move |window, cx| {
-            query.update(cx, |state, cx| state.focus(window, cx));
+            input.update(cx, |state, cx| state.focus(window, cx));
         });
         cx.notify();
     }

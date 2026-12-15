@@ -523,10 +523,14 @@ struct TabDrag {
 }
 
 /// Dragged by a workspace row in the vertical sidebar: dropped on another
-/// workspace row it reorders the workspaces.
+/// workspace row it reorders the workspaces. It carries the workspace's
+/// id, not its index: workspaces can change while the drag runs (one
+/// removed through the CLI behind it), and the index the drag began
+/// with can belong to another workspace by the drop — the drop resolves
+/// the id against the live list and cancels when it is gone.
 #[derive(Clone)]
 struct WorkspaceDrag {
-    index: usize,
+    id: WorkspaceId,
     name: SharedString,
 }
 
@@ -734,6 +738,21 @@ pub struct Workspace {
     /// closes ([`Workspace::workspace_order_popups_closed`]) or the
     /// panel stops being drawn.
     workspace_order_leave_pending: bool,
+    /// The pointer left the window while the panel still drew under it:
+    /// gpui keeps the last in-window position after the exit and
+    /// re-hit-tests it at every paint, so the panel would report itself
+    /// hovered — and a held leave settle as inside — while the pointer
+    /// is really in another window. Cleared by the next mouse move
+    /// within the window
+    /// ([`Workspace::workspace_order_pointer_moved`]).
+    workspace_order_pointer_left_window: bool,
+    /// A repaint reported the panel hovered while the pointer was really
+    /// outside the window and the report was ignored
+    /// ([`Workspace::workspace_order_hover`]): gpui's own hover state
+    /// flipped with it, so the pointer's return may never report an
+    /// entry. A mouse move over the panel engages the freeze itself, as
+    /// that swallowed entry would have.
+    workspace_order_hover_swallowed: bool,
     /// Where the vertical tab panel last drew, so a popup's close can
     /// settle a held leave against where the pointer really is (fresh
     /// from the panel's canvas each frame it draws; stale and unused
@@ -901,6 +920,8 @@ impl Workspace {
             workspace_order_view: Default::default(),
             workspace_order_drawn: Vec::new(),
             workspace_order_leave_pending: false,
+            workspace_order_pointer_left_window: false,
+            workspace_order_hover_swallowed: false,
             tab_panel_bounds: None,
             workspace_cycle: None,
             overlay: None,

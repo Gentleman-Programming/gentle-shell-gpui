@@ -584,10 +584,14 @@ impl Workspace {
                         // No `.occlude()`: it would stop the panel from
                         // counting as hovered, ending the sidebar's freeze
                         // while the pointer is still inside it and re-sorting
-                        // the rows under it. The stopped mouse-down keeps the
-                        // click from the row below, as the tab rows' close
-                        // buttons do.
+                        // the rows under it. The stopped mouse-down (either
+                        // button) keeps the click from the row below, as the
+                        // tab rows' close buttons do: the row counts as
+                        // hovered under the button, so a right press would
+                        // otherwise open Remote access on the row's own
+                        // right-click.
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                         .child(
                             ActionButton::new(("sidebar-machine-new-session", ix))
                                 .ghost()
@@ -2832,6 +2836,80 @@ pub(super) mod launcher_tests {
         assert_eq!(drawn(&cx), vec![0, 1, 2]);
         move_to(&mut cx, outside);
         assert_eq!(drawn(&cx), vec![2, 0, 1]);
+    }
+
+    /// The machine row's new-session button keeps a right press to
+    /// itself too: the row counts as hovered under the button, so a
+    /// right press there would open Configuration on Remote access on
+    /// the row's own right-click. The stopped mouse-down (either
+    /// button) keeps the press from the row below, as the tab rows'
+    /// close buttons do.
+    #[gpui_kit::test]
+    fn a_right_press_on_the_machine_rows_new_session_button_stays_on_the_button(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::{Modifiers, MouseButton};
+
+        use super::super::super::render::tests::drawn_workspace;
+        use super::super::super::{Overlay, Space, TabLayout};
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-launcher-right-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let (ws, mut cx) =
+            drawn_workspace(cx, Space::new("app".into(), scratch.0.clone()), 1280., 1.);
+        // A connected machine, so its row shows the new-session button.
+        cx.update(|_, cx| {
+            remote::load(
+                Some(scratch.0.join("settings.json")),
+                Some(scratch.0.join("remote")),
+                false,
+                cx,
+            )
+        });
+        let saved = SavedMachine::over_ssh(&SshAddress::parse("ssh://me@box").unwrap());
+        let (follower, _peer) = relay_pair();
+        cx.update(|_, cx| {
+            remote::serve_machine(saved, follower, &pi_rpc::remote::plain::hello(), vec![], cx)
+        });
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        };
+        cx.update(|_, cx| ws.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx)));
+        draw(&mut cx);
+        let button = cx
+            .debug_bounds("machine-launcher")
+            .expect("the machine row's new-session button draws")
+            .center();
+        let row = cx
+            .debug_bounds("sidebar-machine-0")
+            .expect("the machine's row draws")
+            .center();
+
+        // A right press on the row's + stays on the button: the row
+        // counts as hovered under it, but the press never reaches the
+        // row's own right-click below.
+        cx.simulate_mouse_down(button, MouseButton::Right, Modifiers::default());
+        cx.run_until_parked();
+        ws.read_with(&cx, |ws, _| {
+            assert!(ws.overlay.is_none(), "a right press on the + opens nothing");
+        });
+        // A right press on the row itself still opens Configuration on
+        // Remote access, as it always has.
+        cx.simulate_mouse_down(row, MouseButton::Right, Modifiers::default());
+        cx.run_until_parked();
+        ws.read_with(&cx, |ws, _| {
+            assert!(
+                matches!(ws.overlay, Some((Overlay::Settings(_), _))),
+                "a right press on the machine row opens Remote access"
+            );
+        });
     }
 }
 

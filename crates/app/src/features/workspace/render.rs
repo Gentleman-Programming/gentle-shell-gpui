@@ -959,6 +959,56 @@ impl Render for Workspace {
                                                     .update(cx, |this, _| {
                                                         this.tab_panel_bounds = Some(bounds)
                                                     });
+                                                // The pointer left the window: remember it,
+                                                // because gpui keeps the last in-window
+                                                // position after the exit and re-hit-tests
+                                                // it at every paint, so the panel would
+                                                // report itself hovered — and a held leave
+                                                // settle as inside — while the pointer is
+                                                // really in another window. The next mouse
+                                                // move within the window clears it (and
+                                                // re-engages the freeze a repaint's
+                                                // swallowed entry owed). Both in the capture
+                                                // phase, so the pointer's state settles
+                                                // before this event's hover handlers read it.
+                                                let exited = workspace_for_bounds.clone();
+                                                window.on_mouse_event(
+                                                    move |_: &MouseExitEvent, phase, _, cx| {
+                                                        if phase == DispatchPhase::Capture {
+                                                            let _ = exited.update(cx, |this, _| {
+                                                                this.workspace_order_pointer_left()
+                                                            });
+                                                        }
+                                                    },
+                                                );
+                                                let moved = workspace_for_bounds.clone();
+                                                window.on_mouse_event(
+                                                    move |event: &MouseMoveEvent,
+                                                          phase,
+                                                          window,
+                                                          cx| {
+                                                        if phase != DispatchPhase::Capture {
+                                                            return;
+                                                        }
+                                                        let viewport = window.viewport_size();
+                                                        if Bounds::new(
+                                                            point(px(0.), px(0.)),
+                                                            viewport,
+                                                        )
+                                                        .contains(&event.position)
+                                                        {
+                                                            let position = event.position;
+                                                            let _ = moved.update(
+                                                                cx,
+                                                                |this, cx| {
+                                                                    this.workspace_order_pointer_moved(
+                                                                        position, cx,
+                                                                    )
+                                                                },
+                                                            );
+                                                        }
+                                                    },
+                                                );
                                                 let settle = workspace_for_bounds
                                                     .update(cx, |this, _| {
                                                         this.workspace_order_leave_pending
