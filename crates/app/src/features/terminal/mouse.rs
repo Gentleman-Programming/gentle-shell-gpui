@@ -48,8 +48,11 @@ pub(crate) fn encode(
     if !pressed && mode.contains(Mode::MOUSE_REPORT_X10) {
         return None;
     }
-    // A release is its button 3 up.
-    let button = button + modifiers + if pressed { 0 } else { 3 };
+    // The older encodings have no letter for a release: it is button 3 up.
+    // SGR has one (`m`), and keeps the button, as iTerm2 does: a program
+    // that reads the release's button then still knows which one it was.
+    let released = !pressed && !mode.contains(Mode::SGR_MOUSE);
+    let button = button + modifiers + if released { 3 } else { 0 };
     // Cells are told 1-based.
     let column = column as u32 + 1;
     let row = row as u32 + 1;
@@ -118,7 +121,7 @@ mod tests {
         );
         assert_eq!(
             encode(sgr, 2, 0, 4, 2, false),
-            Some(b"\x1b[<5;5;3m".to_vec())
+            Some(b"\x1b[<2;5;3m".to_vec())
         );
         assert_eq!(
             encode(sgr, WHEEL_UP, 0, 4, 2, true),
