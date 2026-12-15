@@ -96,6 +96,10 @@ into a link that opens that file.
   `links.rs` (a word ending at a space, a row directly below starting without one, chained over rows),
   with the unit tests and the pane test rebuilt as the screenshot's rows. Route: `gentle-ai-worker`.
 
+- **T11** (S13) The link menu in the Windows menu style: `terminal/link_menu.rs`'s own `Menu`
+  (rounded `island` surface at the theme's radius, a 1 px border, roomy rows led by their label,
+  no icons) in place of the kit's `PopupMenu`, the current entry in `ui::petal()` with `on_accent`
+  text; `mod.rs` wires it with the S12 placement and close rule. Route: `gentle-ai-worker`, after T10.
 ## Log
 
 - **L1** "investigate how to create a hyperlink for every file in rio terminal to open correctley each file"
@@ -255,6 +259,18 @@ into a link that opens that file.
   ("Open file" / "Abrir archivo") and `terminal.link_menu.open_with` ("Open with default app" / "Abrir
   con la app predeterminada"). The system opener and reveal choices are asserted at the entries'
   level: the test platform's `open_with_system`/`reveal_path` are `unimplemented!()`.
+- **L34** T11 (S13) implemented, uncommitted: `link_menu.rs` now holds its own `Menu` (a `Focusable` view
+  with `MenuEvent::{Choose, Dismiss}`) in place of the kit's `PopupMenu`: the `ui::island(cx)` surface
+  (opaque `popover_bg`, 1 px `border_strong().opacity(0.8)`, its shadow) at `cx.theme().radius` (8 px at
+  100 %), rows 1.625 rem tall, `px_2`, `text_sm`, label only, no icons; the current entry (arrows or
+  pointer) is filled with `ui::petal()` and its text is `palette(|p| p.on_accent)` (`entry_background`,
+  `entry_foreground`). The menu root `.occlude()`s the pane as the kit's menu did, so the close rule
+  stays by pointer position; `mod.rs` builds the entries in `cx.new` and routes `Choose` to
+  `choose_link` + close and `Dismiss` to `close_link_menu`. The S12 pane tests pass unchanged except the
+  keys test, which now checks that nothing is highlighted before a key and that the arrow's highlight is
+  drawn in `ui::petal()`; unit tests `a_highlighted_entry_takes_the_brand_rose` and
+  `the_text_of_the_highlighted_entry_reads_on_the_rose_in_every_theme` (AA in every catalog theme).
+  `ui.rs` untouched. Not run: the app (no window opened).
 
 ## Specs (continued)
 
@@ -282,3 +298,15 @@ into a link that opens that file.
   on a link with no mouse reporting still opens the file as before (S6); with mouse reporting on,
   a click is the program's (S1). The tooltip keys `terminal.link_tip.*` go, with their locale
   entries. A folder's menu offers the reveal entry and "Open with default app".
+- **S13** "for popup menu use default windows style" (screenshot: a dark rounded surface with a
+  rose accent) "also change color of current selection to rose": the link menu takes the Windows
+  menu look (rounded corners, the theme's menu surface and border, generous row padding, no icons
+  unless the style has them), using the design tokens and the theme's menu styles rather than
+  one-off values (AGENTS.md), and the highlighted entry uses the brand rose (`ui::petal()`), for
+  the keyboard highlight and the pointer hover alike. Light themes keep a readable contrast.
+- **S14** "lot a bash tool call, some path as a param of a command" (approved, "Continue
+  (Recommended)"): a relative path in a link resolves against the folder of the program that owns
+  the terminal (its foreground process), and, when it is not found there, against the pane's
+  starting folder, before it is no link. With only the shell running, the shell's folder comes
+  first, as today. The disk's answers are kept per folder. On Windows, where the foreground
+  process cannot be asked, the order is the shell's folder, then the pane's starting folder.

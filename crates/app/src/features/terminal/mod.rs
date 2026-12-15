@@ -17,7 +17,7 @@ pub(crate) use keys::{CONTEXT as KEY_CONTEXT, SendKeystroke, shortcut_catalog};
 
 use card::{Hovered, PastedPaths, PathBounds, PathPaint, PathSpans, hovered_path, paint_card};
 use images::{ImageLayer, ImagePaint, ImageStore, convert, image_paints, paint_images};
-use link_menu::{Choice, System, choices, labels};
+use link_menu::{Choice, Menu, MenuEvent, System, choices, labels};
 use links::Links;
 use paste::{
     ClipboardPaste, MAX_PASTED_IMAGES, PastedImage, SavedImages, TempImages, clipboard_paste,
@@ -37,7 +37,7 @@ use gentle_core::box_drawing::{self, Corner, Piece};
 use gentle_core::double_interrupt::{self, DoubleInterrupt, Outcome};
 use gentle_core::paths::ShellKind;
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{WindowExt as _, notification::Notification};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -1657,36 +1657,35 @@ impl TerminalView {
         // What the entries open, as the link was when its menu opened: the
         // rows may change under an open menu.
         let (path, line, dir) = (span.path, span.line, span.dir);
-        let view = cx.entity().downgrade();
         let system = System::here();
-        let entries = choices(dir)
-            .iter()
-            .copied()
-            .zip(labels(dir, system, cx))
-            .collect::<Vec<_>>();
-        let menu = PopupMenu::build(window, cx, move |menu, _, _| {
-            entries.into_iter().fold(menu, |menu, (choice, label)| {
-                let view = view.clone();
-                let path = path.clone();
-                menu.item(PopupMenuItem::new(label).icon(choice.icon()).on_click(
-                    move |_, _, cx| {
-                        let _ =
-                            view.update(cx, |this, cx| this.choose_link(choice, &path, line, cx));
-                    },
-                ))
-            })
+        let menu = cx.new(|cx| {
+            let entries = choices(dir)
+                .iter()
+                .copied()
+                .zip(labels(dir, system, cx))
+                .map(|(choice, label)| (choice, SharedString::from(label)))
+                .collect();
+            Menu::new(entries, cx)
         });
         menu.focus_handle(cx).focus(window, cx);
-        let dismiss = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, window, cx| {
-            this.close_link_menu(window, cx)
-        });
+        let events = cx.subscribe_in(
+            &menu,
+            window,
+            move |this, _, event: &MenuEvent, window, cx| match event {
+                MenuEvent::Choose(choice) => {
+                    this.choose_link(*choice, &path, line, cx);
+                    this.close_link_menu(window, cx);
+                }
+                MenuEvent::Dismiss => this.close_link_menu(window, cx),
+            },
+        );
         self.link_menu = Some(LinkMenu {
             menu,
             link,
             position: point(bounds.left(), bounds.bottom()),
             frame: Rc::new(RefCell::new(None)),
             reach: self.geometry.borrow().cell.height,
-            _dismiss: dismiss,
+            _events: events,
         });
         cx.notify();
     }
@@ -1733,7 +1732,8 @@ impl TerminalView {
         let Some(open) = self.link_menu.take() else {
             return;
         };
-        if open.menu.focus_handle(cx).is_focused(window) {
+        let focused = open.menu.focus_handle(cx).is_focused(window);
+        if focused {
             self.focus_handle.focus(window, cx);
         }
         cx.notify();
@@ -2541,7 +2541,7 @@ fn paint_boxes(frame: &Frame, font_size: Pixels, window: &mut Window) {
 /// S12: the menu over a link: its items, the link they are for, where it
 /// opened, where it was last drawn and the focus to give back.
 struct LinkMenu {
-    menu: Entity<PopupMenu>,
+    menu: Entity<Menu>,
     link: usize,
     position: Point<Pixels>,
     /// The menu's bounds in the window, as the last frame drew it.
@@ -2549,7 +2549,7 @@ struct LinkMenu {
     /// A row's height: the pointer's reach around the menu, so traveling
     /// from the link to an entry crosses no gap that closes it.
     reach: Pixels,
-    _dismiss: Subscription,
+    _events: Subscription,
 }
 
 impl LinkMenu {
@@ -2567,7 +2567,7 @@ impl LinkMenu {
 /// hover's end reaches the pane. While the menu holds the focus, a key the
 /// menu leaves unconsumed ends here too, so none of it reaches the program.
 fn link_menu_frame(
-    menu: Entity<PopupMenu>,
+    menu: Entity<Menu>,
     position: Point<Pixels>,
     frame: Rc<RefCell<Option<Bounds<Pixels>>>>,
     view: WeakEntity<TerminalView>,
@@ -6763,11 +6763,29 @@ bind '"\C-v": "handed\n"'
         let at = on("src/main.rs", &cx, &view);
         let closed =
             |cx: &VisualTestContext| view.read_with(cx, |view, _| view.link_menu.is_none());
+        // S13: the current entry is drawn in the brand rose.
+        let rose_on = |cx: &VisualTestContext| {
+            view.read_with(cx, |view, cx| {
+                view.link_menu
+                    .as_ref()
+                    .and_then(|open| open.menu.read(cx).highlighted())
+                    .is_some_and(|_| {
+                        super::link_menu::entry_background(true) == Some(crate::shared::ui::petal())
+                    })
+            })
+        };
         // From nothing highlighted, four Down go round the three entries.
         cx.simulate_mouse_move(at, None, Modifiers::none());
         cx.run_until_parked();
         assert!(link_menu_focused(&view, &mut cx));
-        cx.simulate_keystrokes("down down down down enter");
+        assert!(!rose_on(&cx), "no entry is highlighted before a key");
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+        assert!(
+            rose_on(&cx),
+            "the arrow's highlight is drawn in the brand rose"
+        );
+        cx.simulate_keystrokes("down down down enter");
         cx.run_until_parked();
         assert_eq!(
             *events.borrow(),
