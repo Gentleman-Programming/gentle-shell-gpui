@@ -1656,9 +1656,14 @@ impl TerminalView {
     /// occupies plus the row beyond it at each soft-wrap boundary the
     /// token touches (the `first`..`last` rows of the `link_at` result,
     /// which keep the token's own first row in `token_first`): a
-    /// press opens only the link the frame on screen shows — whatever
-    /// the shell has written elsewhere since that frame doesn't matter,
-    /// and output that changed a row the token sits on before the pane
+    /// press opens only the link the frame on screen shows. The frame
+    /// records the absolute line its top row showed, and once the view
+    /// no longer sits there — output or a scroll moved the grid since
+    /// the paint, before the pane repainted — the rows it recorded line
+    /// up with grid lines it never painted, so the whole check rejects
+    /// until the repaint; whatever the shell has written elsewhere since
+    /// that frame doesn't matter, and output that changed a row the
+    /// token sits on before the pane
     /// repainted it — by re-wrapping it onto another line, or by giving
     /// a cell a hyperlink destination the frame didn't paint — leaves
     /// the link it painted gone. The cells that delimit the token
@@ -1669,12 +1674,7 @@ impl TerminalView {
     /// too, save for one case: a leading delimiter row that has scrolled
     /// out above the view sits in history, which nothing rewrites, so
     /// the token's own painted rows still vouch for the link without
-    /// it — and only while the viewport still sits where the frame
-    /// painted it: the frame records the absolute line its top row
-    /// showed, and output or a scroll that moved the grid since (before
-    /// the pane repainted) lines another line's history row up above
-    /// the view, one the painted frame never delimited the token with,
-    /// so the exception rejects until the repaint. A trailing delimiter
+    /// it. A trailing delimiter
     /// row below the view is the live screen and rejects like any row
     /// the frame never painted. Rows of the
     /// wrapped line outside the token's own and its delimiters' don't
@@ -1725,6 +1725,13 @@ impl TerminalView {
         let scrolled = term.lines_evicted() as i64 + term.history_size() as i64
             - term.display_offset() as i64
             != painted.top;
+        // The frame vouches only for the view it painted: once the grid
+        // has scrolled under it — output, or a scroll, before the pane
+        // repainted — the rows it recorded line up with grid lines it
+        // never painted, so nothing opens from it until the repaint.
+        if scrolled {
+            return None;
+        }
         // The frame's own rows for the token's span, each keyed by the
         // absolute grid line it sits on — the stable place a release
         // finds them by, whatever scrollback has since done.
@@ -1739,13 +1746,10 @@ impl TerminalView {
                 // widened leading delimiter row is the exception: history
                 // above the view is immutable, so the token's own painted
                 // rows vouch for the link without it, and a URL whole on
-                // the view's top row opens — as long as the grid has not
-                // scrolled since the frame painted it: the history row
-                // above the view is the frame's only while the viewport
-                // sits where the frame painted it, and output that moved
-                // the grid lined another line's row up there, one the
-                // painted frame never delimited the token with.
-                return line < token_first.0 && !scrolled;
+                // the view's top row opens — any grid that moved since
+                // the frame painted it the scrolled check above already
+                // rejected.
+                return line < token_first.0;
             }
             let (Some(cells), Some(styles)) = (
                 painted.rows.get(viewport as usize),
@@ -5142,6 +5146,109 @@ mod tests {
             cx.opened_url(),
             None,
             "a scroll that aligned another row under the click opens nothing"
+        );
+    }
+
+    /// Two consecutive hard-newline rows with the same URL, and one line
+    /// of output that scrolls the grid before the pane repaints: the row
+    /// under the pointer holds the same URL the frame painted there, but
+    /// the view has scrolled since the redraw — the frame no longer
+    /// describes what sits where — so nothing opens until the pane
+    /// repaints, and the same click opens once it has.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_click_on_a_url_aligned_by_output_since_the_paint_opens_nothing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use rio_vt::crosswords::pos::{Column, Line};
+
+        let (view, mut cx, origin, cell) = link_pane(cx, "");
+        let columns = cx.update(|_, cx| view.read(cx).geometry.borrow().columns);
+        assert!(
+            columns > 23,
+            "the pane is wide enough to keep the URL whole on one row"
+        );
+        let url = "https://example.test/x";
+        // Two hard-newline rows with the same URL, with a screen of
+        // lines below to scroll them up to the view's top.
+        cx.update(|_, cx| {
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(
+                &mut *term,
+                format!("filler line\r\n{url}\r\n{url}\r\n").as_bytes(),
+            );
+        });
+        // Fill below until the upper URL row is the view's first row.
+        while cx.update(|_, cx| {
+            let term = view.read(cx).term.clone();
+            let term = term.lock();
+            term.grid[Line(0)][Column(0)].c() != 'h'
+        }) {
+            cx.update(|_, cx| {
+                let term = view.read(cx).term.clone();
+                let mut term = term.lock();
+                let mut parser = Processor::default();
+                parser.advance(&mut *term, b"tail line\r\n");
+            });
+        }
+        // The pane paints this screen: the frame a click lands on.
+        cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let layout = cx.update(|_, cx| {
+            let term = view.read(cx).term.clone();
+            let term = term.lock();
+            (
+                term.grid[Line(0)][Column(0)].c(),
+                term.grid[Line(0)][Column(columns - 1)].wrapline(),
+                term.grid[Line(1)][Column(0)].c(),
+            )
+        });
+        assert_eq!(layout.0, 'h', "the view's first row holds the URL");
+        assert!(!layout.1, "that row ends in a hard newline");
+        assert_eq!(layout.2, 'h', "the row under it holds the same URL");
+        // One line of output scrolls the grid by one row, without a
+        // repaint: the user still sees the frame with the upper URL row
+        // on top, while the grid now holds the lower one there.
+        let before = cx.update(|_, cx| view.read(cx).term.lock().history_size());
+        cx.update(|_, cx| {
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(&mut *term, b"one more line\r\n");
+            drop(term);
+            view.update(cx, |view, cx| {
+                view.on_term_event(RioEvent::TerminalDamaged(0), cx)
+            });
+        });
+        let after = cx.update(|_, cx| view.read(cx).term.lock().history_size());
+        assert_eq!(after - before, 1, "the grid scrolled one row");
+        // The click lands where the frame still shows the URL, on the
+        // same text the grid now holds there.
+        let at = cell_center(origin, cell, 3.);
+        let modifier = link_modifier(&mut cx);
+        cx.simulate_click(at, modifier);
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url(),
+            None,
+            "a click on a view that scrolled since the paint opens nothing"
+        );
+        // The pane repaints what it now holds: the frame describes the
+        // view again, and the same click opens the URL under it.
+        cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        cx.simulate_click(at, modifier);
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some(url),
+            "the same click opens once the pane has repainted"
         );
     }
 
