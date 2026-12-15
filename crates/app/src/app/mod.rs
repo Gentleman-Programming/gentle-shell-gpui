@@ -153,6 +153,7 @@ pub fn run(
         crate::shared::language::init(cx);
         crate::features::session::todo_style::init(cx);
         crate::features::session::thinking_view::init(cx);
+        crate::shared::copy_on_select::init(cx);
         crate::shared::vim_keys::init(cx);
         crate::shared::command_key::init(cx);
         crate::features::backend::init(cx);
@@ -222,13 +223,15 @@ pub fn run(
             // It holds still while that tab's agent works.
             let shown = workspace.clone();
             let working = workspace.clone();
-            cx.new(|_| {
+            let shell = cx.new(|_| {
                 crate::shared::backdrop::Shell::new(
                     workspace,
                     move |cx| shown.read(cx).scene_app(cx),
                     move |cx| working.read(cx).scene_working(cx),
                 )
-            })
+            });
+            // Copy on select listens in every view of this window.
+            cx.new(|_| crate::shared::copy_on_select::Watched::new(shell))
         })
         .expect("failed to open the Gentle Shell window");
         let workspace = built.expect("open_window ran its build closure");

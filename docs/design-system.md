@@ -371,6 +371,7 @@ Presentation utilities in the same module: `split_path` (prefix `~/a/b/` and lea
 | --- | --- | --- | --- | --- |
 | `appear(id, el)` | 220 ms | `ease_out_quint` | Opacity 0→1 and relative `top` from 6 px to 0 | First appearance: rows, Settings content, usage cards. |
 | Workspace sidebar slide | 220 ms | Ease-out quint | Clips a full-width sidebar while animating its allocated width and adjacent gap; reverses from the current fraction. | Tab and Files sidebar visibility, immediate with reduced motion. Resizing an open sidebar follows the pointer directly. |
+| `fade_out(id, hold, fade, el)` | `hold` + `fade` | linear | Opacity stays 1 for `hold`, then falls to 0 over `fade`; dims only, removes nothing (the caller drops the element after `hold + fade`) | A notice that leaves by itself: the "Copied" chip by the pointer (`copy_on_select`, 800 ms + 160 ms, over `appear`; with reduced motion no animation, it just disappears). |
 | `appear_after(id, delay, rise, el)` | `delay` + 420 ms | ease-out-quint computed by hand (the wait stays linear) | Opacity and relative `top` from `rise` px | Staggered entrances (welcome, onboarding steps). |
 | `pop_in(id, el)` | 340 ms | `spring` | Opacity and relative `top` from 12 px | Screens, dialogs, palette. |
 | `popover_in(id, el)` | 300 ms | `spring` | Opacity only, without changing the measured size | Content inside an `island` or a popover. |

@@ -8,11 +8,11 @@ use gpui_kit::*;
 
 use super::super::{
     SettingsView,
-    layout::{Tone, note, or_dash, row, section},
+    layout::{Tone, note, or_dash, row, section, setting, switch},
     navigation::SettingsPage,
     snapshot::Snapshot,
 };
-use crate::shared::{language, ui};
+use crate::shared::{copy_on_select, language, ui};
 
 /// Every section but Terminal draws without the configuration snapshot.
 pub(super) fn render(
@@ -46,8 +46,30 @@ pub(super) fn render(
             .child(view.layout_section(cx))
             .child(view.input_style_section(cx))
             .child(view.todo_style_section(cx))
+            .child(selection_section(cx))
             .child(view.language_section(cx)),
     })
+}
+
+fn selection_section(cx: &mut Context<SettingsView>) -> Div {
+    let title = language::text(cx, "settings.appearance.selection.copy_on_select");
+    let hint = language::text(cx, "settings.appearance.selection.copy_on_select_hint");
+    section(
+        IconName::Copy,
+        language::text(cx, "settings.appearance.selection.section"),
+    )
+    .child(setting(
+        title,
+        Some(hint.into()),
+        switch(
+            "copy-on-select",
+            copy_on_select::enabled(cx),
+            cx.listener(|_, on: &bool, _, cx| {
+                copy_on_select::set(*on, cx);
+                cx.notify();
+            }),
+        ),
+    ))
 }
 
 fn terminal(snapshot: &Snapshot, cx: &mut Context<SettingsView>) -> Div {
