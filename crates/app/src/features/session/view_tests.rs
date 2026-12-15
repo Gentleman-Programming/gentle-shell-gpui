@@ -4739,6 +4739,45 @@ fn running_tab_with_escape(
     (view, cx)
 }
 
+#[gpui::test]
+fn send_now_interrupts_the_turn_with_the_queued_text(cx: &mut TestAppContext) {
+    let (view, cx) = running_tab_with_escape(cx);
+    assert!(!drawn(cx, "send-queued-now"));
+    #[cfg(unix)]
+    let backend = {
+        let backend = Backend::start(&view, cx);
+        let queue = json!({"steering": ["change course"], "followUp": ["then sum up"]});
+        std::fs::write(backend.dir.join("queue.json"), queue.to_string()).unwrap();
+        backend
+    };
+    view.update(cx, |view, cx| {
+        view.activity.queued = 2;
+        cx.notify();
+    });
+    assert!(drawn(cx, "send-queued-now"));
+    click(cx, "send-queued-now");
+    assert!(!drawn(cx, "send-queued-now"), "already stopping");
+    assert!(view.read_with(cx, |view, _| view.live.stopping.is_some()));
+    #[cfg(unix)]
+    {
+        backend.settle(&view, cx, |read| read.iter().any(|kind| kind == "abort"));
+        backend.settle(&view, cx, |_| true);
+        let commands = read_commands(&backend);
+        backend.stop(&view, cx);
+        let sent: Vec<_> = commands
+            .iter()
+            .filter(|c| matches!(c["type"].as_str(), Some("clear_queue" | "abort" | "prompt")))
+            .collect();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[0]["type"], "clear_queue");
+        assert_eq!(sent[1]["type"], "abort");
+        assert_eq!(sent[2]["type"], "prompt");
+        assert_eq!(sent[2]["message"], "change course\n\nthen sum up");
+        assert!(sent[2].get("streamingBehavior").is_none());
+    }
+    assert_eq!(composer_text(&view, cx), "draft");
+}
+
 /// Lets go of Esc: the next press is a new one, not a key repeat.
 fn release_escape(cx: &mut VisualTestContext) {
     cx.simulate_event(gpui_kit::KeyUpEvent {
@@ -6374,15 +6413,20 @@ fn extension_select_long_consent_scrolls_and_returns_original_option(cx: &mut Te
     let options = [
         "1. Review this change\nEffect: Reviews only this change; later medium- or high-risk changes ask again, and delivery needs separate approval.",
         "2. Skip this time\nEffect: Skips only this change; no review record is created, and future reviews stay enabled.",
-        "3. Review and allow this session\nEffect: Reviews this change and allows later reviews in this session and repository; revoke anytime.",
+        "3. Always allow (this session and repository)\nEffect: Reviews this change and allows later reviews in this session and repository; revoke anytime.",
     ];
     let title = format!(
         "Review this candidate?\n\nReason: Shared access policy changed\nValue: Independent review before delivery\nRisk: Medium\nTarget: sha256:{}\nProjection: Current candidate only\n\nRisk evidence:\n- Changes a shared policy\n- Affects later reviews\n- Needs separate delivery approval\n\nOwnership: {}\nOff-path note: Check the projection before continuing\nCommand: git diff --stat",
         "a".repeat(64),
-        "The candidate belongs to this repository; session consent does not authorize delivery. "
+        "The first two actions are provider-owned and apply only to this candidate. The third action is owned by the Pi host. "
             .repeat(7)
     );
     show_select(&view, cx, title, &options);
+    cx.update(|_, cx| {
+        crate::shared::language::use_for_test("es", cx);
+        cx.refresh_windows();
+    });
+    cx.run_until_parked();
     let pane = cx.debug_bounds(super::view::DROP_TARGET).unwrap();
     let card = cx.debug_bounds("extension-dialog").unwrap();
     let cancel = cx.debug_bounds("dialog-cancel").unwrap();
