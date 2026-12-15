@@ -272,11 +272,11 @@ pub struct TerminalView {
     cell: Option<(Pixels, SharedString, CellMetrics)>,
     selecting: bool,
     /// A modifier-press on a link, waiting for its release: the gesture,
-    /// the pressed cell (terminal-relative), the side pressed, the URL looked
-    /// up, and the pressed row in the grid's absolute row space — its stable
-    /// place across scrolling (the emulator's `lines_evicted`), to tell when
-    /// scrollback has evicted it.
-    link_press: Option<(LinkGesture, Pos, Side, String, i64)>,
+    /// the side pressed, the URL looked up, and the pressed row in the grid's
+    /// absolute row space — its stable place across scrolling (the emulator's
+    /// `lines_evicted`), to compare the release with, to anchor the drag on
+    /// the line the user pressed, and to tell when scrollback has evicted it.
+    link_press: Option<(LinkGesture, Side, String, i64)>,
     /// The text each viewport row showed in the pane's last painted frame,
     /// with each character's starting column: a link press opens only
     /// what the frame on screen painted, so it compares this with the
@@ -1421,13 +1421,14 @@ impl TerminalView {
             links::link_at(&term, point)
                 .filter(|_| self.painted_link(&mut term, row, col))
                 .map(|url| {
-                    // The pressed row in the grid's absolute row space, which
-                    // scrolling keeps stable: to tell at drag time whether
+                    // The pressed row in the grid's absolute row space,
+                    // which scrolling keeps stable: to tell, at release and
+                    // drag time, which line was pressed and whether
                     // scrollback has since evicted it.
                     let absolute = term.lines_evicted() as i64
                         + term.history_size() as i64
                         + i64::from(point.row.0);
-                    (LinkGesture::new((row, col)), point, side, url, absolute)
+                    (LinkGesture::new((row, col)), side, url, absolute)
                 })
         } else {
             None
@@ -1467,26 +1468,35 @@ impl TerminalView {
         if let Some((gesture, ..)) = self.link_press.as_mut() {
             gesture.track(cell);
         }
-        // A drag out of a link press anchors the selection at the pressed
-        // cell as the grid is when the drag begins: output since the press
-        // can have scrolled the grid under the pane, so the
-        // terminal-relative place the press recorded can by then point at
-        // other text. Scrollback can even have evicted the pressed row; the
-        // drag is cancelled then, rather than anchored on text the user
-        // never pressed.
+        // A drag out of a link press anchors the selection on the line the
+        // press recorded, where the grid holds it now: output since the
+        // press can have scrolled the grid under the pane — pinned to the
+        // pressed line, or up past it at the live bottom — so the pressed
+        // viewport row can by then show other text. The recorded absolute
+        // row says which line the user pressed; scrollback can even have
+        // evicted it, and the drag is cancelled then, rather than anchored
+        // on text the user never pressed.
         let press = self
             .link_press
             .as_ref()
             .filter(|(gesture, ..)| gesture.moved)
             .filter(|_| event.pressed_button == Some(MouseButton::Left) && !self.selecting)
-            .map(|(gesture, _, side, _, absolute)| (gesture.cell, *side, *absolute));
-        if let Some(((row, col), side, absolute)) = press {
+            .map(|(gesture, side, _, absolute)| (gesture.cell, *side, *absolute));
+        if let Some(((_, col), side, absolute)) = press {
             let evicted = {
                 let mut term = self.term.lock();
+                // The pressed line's terminal-relative row now that output
+                // has scrolled the grid: the absolute row minus what
+                // scrollback has since evicted and what sits in history.
+                // The eviction check keeps it a row the grid still holds —
+                // the oldest row of history at the least.
+                let anchor = Line(
+                    (absolute - term.lines_evicted() as i64 - term.history_size() as i64) as i32,
+                );
                 if term.lines_evicted() as i64 <= absolute {
                     term.selection = Some(Selection::new(
                         SelectionType::Simple,
-                        Pos::new(Line(row as i32 - term.display_offset() as i32), Column(col)),
+                        Pos::new(anchor, Column(col)),
                         side,
                     ));
                     false
@@ -1538,22 +1548,31 @@ impl TerminalView {
     }
 
     fn on_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some((gesture, point, _, url, _)) = self.link_press.take() {
-            // The release compares the cell it lands on, looks the link up
-            // and re-runs the painted check over one lock, so a scrollback
-            // clear or output in between can't leave the lookup a point the
-            // grid no longer has, or open a token the pane never painted.
+        if let Some((gesture, _, url, absolute)) = self.link_press.take() {
+            // The release compares the cell it lands on and the absolute
+            // grid line the press recorded — output while the pointer is
+            // down can grow the display offset under a pinned viewport, so
+            // the pressed line keeps its place on screen while its
+            // terminal-relative row moves — then looks the link up at the
+            // released position and re-runs the painted check over one
+            // lock, so a scrollback clear or output in between can't leave
+            // the lookup a point the grid no longer has, or open a token
+            // the pane never painted.
             let geometry = self.geometry.borrow();
             let inside = geometry.contains(event.position);
             let (row, col, _) = geometry.cell_at(event.position);
             drop(geometry);
             let mut term = self.term.lock();
             let released = Pos::new(Line(row as i32 - term.display_offset() as i32), Column(col));
+            let released_absolute = term.lines_evicted() as i64
+                + term.history_size() as i64
+                + i64::from(released.row.0);
             let opens = gesture.release(
                 event.modifiers.secondary(cx) && !event.modifiers.shift && !event.modifiers.alt,
             ) && inside
-                && released == point
-                && links::link_at(&term, point).as_deref() == Some(url.as_str())
+                && (row, col) == gesture.cell
+                && released_absolute == absolute
+                && links::link_at(&term, released).as_deref() == Some(url.as_str())
                 && self.painted_link(&mut term, row, col);
             drop(term);
             if opens {
@@ -3167,6 +3186,141 @@ mod tests {
                 !text.contains('\n') && "see https://example.test/x end".contains(text)
             }),
             "the drag selects from the pressed cell on the URL's row, got {selected:?}"
+        );
+    }
+
+    /// A drag out of a link press at the live bottom anchors the selection
+    /// on the URL's own line, not on the viewport row the pointer pressed:
+    /// output since the press scrolled the view by a row, so the pressed
+    /// row now shows other text, and only the recorded absolute row says
+    /// where the line the user pressed now sits.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_drag_from_a_link_press_at_the_live_bottom_anchors_on_the_pressed_line(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, mut cx, origin, cell) = link_pane(cx, "see https://example.test/x end");
+        let lines = cx.update(|_, cx| view.read(cx).geometry.borrow().lines);
+        // Fill the screen below the URL, so one more line scrolls the view
+        // by a row, as live output does while the pointer is down.
+        let filler = format!("\r\n{}", "filler line here\r\n".repeat(lines - 2));
+        cx.update(|_, cx| {
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(&mut *term, filler.as_bytes());
+        });
+        let at = cell_center(origin, cell, 6.);
+        let along = cell_center(origin, cell, 10.);
+        let modifier = link_modifier(&mut cx);
+        cx.simulate_mouse_down(at, gpui_kit::MouseButton::Left, modifier);
+        // One more line scrolls the view by a row: the URL moves up, into
+        // history, and the pressed viewport row shows the filler below it.
+        cx.update(|_, cx| {
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(&mut *term, b"\r\nnewest line here");
+            drop(term);
+            view.update(cx, |view, cx| {
+                view.on_term_event(RioEvent::TerminalDamaged(0), cx)
+            });
+        });
+        cx.simulate_mouse_move(along, gpui_kit::MouseButton::Left, modifier);
+        cx.simulate_mouse_up(along, gpui_kit::MouseButton::Left, modifier);
+        assert_eq!(cx.opened_url(), None, "a drag opens nothing");
+        let selected = cx.update(|_, cx| view.read(cx).term.lock().selection_to_string());
+        assert!(
+            selected
+                .as_deref()
+                .is_some_and(|text| text.contains("example.test/x")),
+            "the drag anchors on the URL's own line, got {selected:?}"
+        );
+    }
+
+    /// A stationary release on a pinned history link opens it: output while
+    /// the pointer is down keeps the viewport pinned to the pressed line, so
+    /// the URL stays under the pointer while the display offset grows — the
+    /// release must compare the absolute grid line, which scrolling keeps
+    /// stable, not the terminal-relative row, which the grown offset moves.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_stationary_release_on_a_pinned_history_link_opens_it(cx: &mut gpui::TestAppContext) {
+        let screen = format!(
+            "see https://example.test/x end\r\n{}",
+            "filler line here\r\n".repeat(100)
+        );
+        let (view, mut cx, origin, cell) = link_pane(cx, &screen);
+        // Scroll to the top of history: the URL row shows as the pane's
+        // first row.
+        cx.update(|_, cx| {
+            view.read(cx).term.lock().scroll_display(Scroll::Top);
+        });
+        // The scrolled view is painted before the press lands on it.
+        cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let before = cx.update(|_, cx| view.read(cx).term.lock().display_offset());
+        let at = cell_center(origin, cell, 4.);
+        let modifier = link_modifier(&mut cx);
+        cx.simulate_mouse_down(at, gpui_kit::MouseButton::Left, modifier);
+        // Output scrolls three lines into history while the pointer is
+        // down; the emulator keeps the viewport pinned, so the display
+        // offset grows and the URL stays under the pointer.
+        cx.update(|_, cx| {
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(&mut *term, b"one\r\ntwo\r\nthree\r\n");
+            drop(term);
+            view.update(cx, |view, cx| {
+                view.on_term_event(RioEvent::TerminalDamaged(0), cx)
+            });
+        });
+        let after = cx.update(|_, cx| view.read(cx).term.lock().display_offset());
+        assert!(
+            after > before,
+            "the viewport stays pinned: the display offset grows"
+        );
+        cx.simulate_mouse_up(at, gpui_kit::MouseButton::Left, modifier);
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://example.test/x"),
+            "the release on the pinned line the press recorded opens it"
+        );
+    }
+
+    /// Output that rewrites the pressed cell between the press and its
+    /// stationary release opens nothing: the release still re-checks the
+    /// link at the released position, so the press's line now showing other
+    /// content leaves the press's URL unopened.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_stationary_release_where_the_pressed_line_now_shows_other_content_opens_nothing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, mut cx, origin, cell) = link_pane(cx, "see https://example.test/x end");
+        let at = cell_center(origin, cell, 6.);
+        let modifier = link_modifier(&mut cx);
+        cx.simulate_mouse_down(at, gpui_kit::MouseButton::Left, modifier);
+        // The shell rewrites the pressed cell with another URL while the
+        // pointer is down; the release lands where the press did.
+        cx.update(|_, cx| {
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(&mut *term, b"\rhttps://other.test/yyy     ");
+            drop(term);
+            view.update(cx, |view, cx| {
+                view.on_term_event(RioEvent::TerminalDamaged(0), cx)
+            });
+        });
+        cx.simulate_mouse_up(at, gpui_kit::MouseButton::Left, modifier);
+        assert_eq!(
+            cx.opened_url(),
+            None,
+            "the release re-check opens nothing when the pressed line shows other content"
         );
     }
 
