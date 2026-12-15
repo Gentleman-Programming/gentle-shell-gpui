@@ -2,11 +2,15 @@
 //! agents, local tabs included: the app runs the `gentle-shell-server` it
 //! ships with as `stdio`, which joins the server (starting it when none
 //! runs) and passes bytes both ways, as over SSH but without it. A server
-//! older than the app is stopped and started again from the app's own
-//! program: its sessions come back with their conversations.
+//! older than the app is asked to retire itself when it can
+//! (`stops_when_idle`, from its `hello`) and keeps serving this connection
+//! meanwhile; one from before that is never stopped by the app, which says
+//! the update of this machine's server is pending instead. Its sessions
+//! come back with their conversations in the server this app ships, which
+//! the next connection starts once none runs.
 
 use super::connection::Stream;
-use super::plain::{check_hello, first_message, hello};
+use super::plain::{check_hello, first_message, hello, stops_when_idle};
 use super::{Connection, Unreachable};
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
@@ -15,43 +19,106 @@ use std::io::Read as _;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long starting the server and its `hello` may take.
 const HELLO_DEADLINE: Duration = Duration::from_secs(30);
 
-/// How long an older server has to stop its agents and exit.
-const STOP_DEADLINE: Duration = Duration::from_secs(60);
+/// How long an older server has to say it will retire when idle
+/// (`stop_server` with `"when":"idle"`).
+const RETIRE_DEADLINE: Duration = Duration::from_secs(30);
 
 /// The most of the bridge's stderr kept to say why it failed.
 const STDERR_LIMIT: usize = 8 * 1024;
 
+/// What reaching this machine's server got: the connection past its
+/// `hello`, the server's `hello`, and whether an update of this machine's
+/// server is pending. An older server still runs this machine's agents and
+/// is never stopped by the app: it was asked to retire once it is idle
+/// when it can retire itself, and the update goes through when it goes,
+/// the next connection starting the version this app ships.
+pub struct Reached {
+    pub connection: Connection,
+    pub hello: Value,
+    /// The server running here is older than the app and this app doesn't
+    /// stop it: an update of this machine's server is pending for its owner
+    /// to make, until a server that isn't older answers.
+    pub update_pending: bool,
+}
+
 /// Connect to this machine's server through `program stdio`, with `env`
 /// added to its environment (its state folder, for an isolated app), with
-/// the server's `hello`. A server older than `version` is replaced first.
-pub fn connect(
+/// the server's `hello`. A server older than `version` is asked to retire
+/// itself when it can, and is never stopped by the app.
+pub fn connect(program: &Path, env: &[(String, OsString)], version: &str) -> Result<Reached> {
+    connect_with(program, env, version, RETIRE_DEADLINE)
+}
+
+/// [`connect`], with `retire` the time an older server has to say it will
+/// retire when idle (a test shortens it).
+pub(super) fn connect_with(
     program: &Path,
     env: &[(String, OsString)],
     version: &str,
-) -> Result<(Connection, Value)> {
+    retire: Duration,
+) -> Result<Reached> {
     let (connection, hello) = attempt(program, env)?;
     let running = hello["server"].as_str().unwrap_or_default();
     if !older(running, version) {
-        return Ok((connection, hello));
+        return Ok(Reached {
+            connection,
+            hello,
+            update_pending: false,
+        });
     }
-    // Its agents stop and the next one brings them back (`sessions.json`).
-    connection.send(&json!({"type": "stop_server"}))?;
-    while first_message(&connection, STOP_DEADLINE).is_some() {}
-    drop(connection);
-    let mut last = None;
-    for _ in 0..5 {
-        match attempt(program, env) {
-            Ok(reached) => return Ok(reached),
-            Err(error) => last = Some(error),
+    // It decides when it is done, under the lock that admits commands. One
+    // from before that is left as it is, running: no `stop_server` of this
+    // app's own ever reaches it. Either way it keeps serving this
+    // connection, and the update is its owner's to make.
+    if stops_when_idle(&hello) && !ask_to_retire(&connection, retire) {
+        // That wait ended with a reader still on this connection, which
+        // would take the next message the app waits for: drop it and reach
+        // the server again, asking it nothing, for one the app owns alone.
+        drop(connection);
+        let (connection, hello) = attempt(program, env)?;
+        // The old server may have exited while the answer was awaited, and
+        // this one be the version the app ships: whether an update is still
+        // pending is the fresh `hello`'s to say.
+        let update_pending = older(hello["server"].as_str().unwrap_or_default(), version);
+        return Ok(Reached {
+            connection,
+            hello,
+            update_pending,
+        });
+    }
+    Ok(Reached {
+        connection,
+        hello,
+        update_pending: true,
+    })
+}
+
+/// Ask `connection`'s server to retire once it is idle and wait up to
+/// `retire` for it to say it will (`{"type":"retiring"}`); whether it
+/// did. Anything that comes first is dropped: the server announces what
+/// changes there to every client, so a session list can arrive before that
+/// answer.
+fn ask_to_retire(connection: &Connection, retire: Duration) -> bool {
+    if connection
+        .send(&json!({"type": "stop_server", "when": "idle"}))
+        .is_err()
+    {
+        return false;
+    }
+    let until = Instant::now() + retire;
+    while let Some(left) = until.checked_duration_since(Instant::now()) {
+        match first_message(connection, left) {
+            Some(message) if message["type"] == "retiring" => return true,
+            Some(_) => {}
+            None => return false,
         }
-        std::thread::sleep(Duration::from_secs(1));
     }
-    Err(last.unwrap_or_else(|| anyhow!("the server did not start again")))
+    false
 }
 
 /// Whether version `running` comes before `ours` (dotted numbers; one that

@@ -65,7 +65,7 @@ pub use machines::{
     start_here, terminal_folder, this_machine,
 };
 #[cfg(test)]
-pub(crate) use machines::{reconnect, serve_machine};
+pub(crate) use machines::{reconnect, reconnect_pending, serve_machine};
 #[cfg(all(test, unix))]
 pub(crate) use machines::{run_over, serve_this_machine, set_this_machine};
 pub use runner::Runner;
@@ -269,6 +269,10 @@ pub struct Remote {
     devices_error: Option<String>,
     /// The machines this computer reaches.
     machines: machines::Machines,
+    /// Whether Configuration › App waits for the person to confirm
+    /// restarting this machine's server. It only shows while its update is
+    /// pending ([`Remote::restart_server_asking`]).
+    restart_asking: bool,
 }
 
 impl Global for Remote {}
@@ -353,6 +357,7 @@ pub(crate) fn load(store: Option<PathBuf>, dir: Option<PathBuf>, this_machine: b
         devices: Vec::new(),
         devices_error: None,
         machines,
+        restart_asking: false,
     });
 }
 
@@ -460,6 +465,37 @@ impl Remote {
         &self.machines.list
     }
 
+    /// Whether an update of this machine's server is pending: the one
+    /// running is older than the app and the app doesn't stop it, so it
+    /// serves until its owner replaces it. Configuration › App says so, and
+    /// a server that isn't older clears it.
+    pub fn server_update_pending(&self) -> bool {
+        self.machines
+            .list
+            .iter()
+            .find(|machine| machine.saved.is_this_machine())
+            .is_some_and(|machine| machine.update_pending)
+    }
+
+    /// Whether Configuration › App is asking to confirm restarting this
+    /// machine's server: it only asks while an update is pending, so a server
+    /// that isn't older takes the question away with the status.
+    pub fn restart_server_asking(&self) -> bool {
+        self.restart_asking && self.server_update_pending()
+    }
+
+    /// Whether this machine's older server updates by itself once nothing
+    /// runs (its `hello` said it retires itself when idle), or keeps running
+    /// the previous version until it is restarted (`stopWhenIdle` in its
+    /// `hello` is what tells them apart).
+    pub fn server_retires_when_idle(&self) -> bool {
+        self.machines
+            .list
+            .iter()
+            .find(|machine| machine.saved.is_this_machine())
+            .is_some_and(|machine| machine.retires_when_idle)
+    }
+
     /// Why the machine list could not be read or saved.
     pub fn machines_error(&self) -> Option<&str> {
         self.machines.error.as_deref()
@@ -562,6 +598,53 @@ pub fn test_notify(channel: wire::NotifyChannel, cx: &mut App) {
     }
     let sent = machines::tell_this_machine(&wire::notify_test(channel), cx);
     cx.global_mut::<Remote>().notify_test = Some((channel, sent.err().map(Err)));
+    cx.refresh_windows();
+}
+
+/// Ask to restart this machine's server, which updates it: Configuration ›
+/// App shows what a restart interrupts, and nothing happens until it is
+/// confirmed ([`restart_server`]). Nothing while no update is pending.
+pub fn ask_restart_server(cx: &mut App) {
+    let Some(remote) = cx.try_global::<Remote>() else {
+        return;
+    };
+    if !remote.server_update_pending() || remote.restart_asking {
+        return;
+    }
+    cx.global_mut::<Remote>().restart_asking = true;
+    cx.refresh_windows();
+}
+
+/// Leave this machine's server as it is: the question goes and nothing is
+/// sent.
+pub fn cancel_restart_server(cx: &mut App) {
+    let Some(remote) = cx.try_global::<Remote>() else {
+        return;
+    };
+    if !remote.restart_asking {
+        return;
+    }
+    cx.global_mut::<Remote>().restart_asking = false;
+    cx.refresh_windows();
+}
+
+/// Restart this machine's server once the person confirmed it: a plain
+/// `stop_server` over its own connection, which updates it, and the app's
+/// reconnect starts the server it ships with every tab attached again. Only
+/// after the question ([`ask_restart_server`]) and only while its update is
+/// pending: anywhere else, and for another machine's server, nothing.
+pub fn restart_server(cx: &mut App) {
+    let Some(remote) = cx.try_global::<Remote>() else {
+        return;
+    };
+    if !remote.restart_server_asking() {
+        return;
+    }
+    cx.global_mut::<Remote>().restart_asking = false;
+    // Its sessions come back with their conversations from the server the
+    // app ships; this connection drops and this machine's own loop reaches
+    // it again.
+    let _ = machines::tell_this_machine(&serde_json::json!({ "type": "stop_server" }), cx);
     cx.refresh_windows();
 }
 

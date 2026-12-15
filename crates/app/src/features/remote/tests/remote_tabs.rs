@@ -543,3 +543,28 @@ fn a_reconnect_still_attaches_when_the_peer_never_answers_list(cx: &mut TestAppC
     });
     assert_eq!(server.seen("attach", cx), vec![wire::attach(SESSION)]);
 }
+
+#[gpui_kit::test]
+fn connecting_to_another_machine_never_asks_its_server_to_stop(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("tabs-no-stop");
+    let (machine, _other, server, cx) = paired(&scratch, vec![session(SESSION, "agent")], cx);
+    let tab = remote_tab(&scratch, &machine, cx);
+    until(cx, "the snapshot", |cx| named(&tab, cx).is_some());
+
+    // Whatever the app tells another machine's server as it follows a
+    // session there: replacing a server is this machine's business alone.
+    let mut heard = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        while let Ok(message) = server.heard.try_recv() {
+            heard.push(message);
+        }
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        heard.iter().all(|message| message["type"] != "stop_server"),
+        "{heard:?}"
+    );
+}
