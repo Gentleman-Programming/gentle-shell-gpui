@@ -121,10 +121,11 @@ pub struct Machine {
     /// ([`Self::list`]): the order a frozen view appends its newcomers
     /// in, recorded as each list arrives — so a list that re-serves
     /// before the next draw cannot reorder an earlier arrival — and
-    /// never pruned: a session that leaves the list keeps its place
-    /// while it is gone, so one that comes back draws where it first
-    /// drew, its id being the session itself rather than a name a new
-    /// row could reuse.
+    /// pruned to the ids its lists still show whenever no sidebar
+    /// freeze holds its rows ([`Self::list`]): while one does, a session
+    /// that leaves the list keeps its place while it is gone, so one
+    /// that comes back draws where it first drew, its id being the
+    /// session itself rather than a name a new row could reuse.
     session_arrivals: Vec<String>,
     /// Live shells reported by the relay since the machine attached.
     pub(crate) terminals: Option<Vec<TerminalInfo>>,

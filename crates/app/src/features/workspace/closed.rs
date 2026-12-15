@@ -504,6 +504,7 @@ mod tests {
                     workspace_order_view: Default::default(),
                     workspace_order_drawn: Vec::new(),
                     machine_order_views: HashMap::new(),
+                    machine_order_drawn: HashMap::new(),
                     workspace_order_leave_pending: false,
                     workspace_order_pointer_left_window: false,
                     workspace_order_hover_swallowed: false,
