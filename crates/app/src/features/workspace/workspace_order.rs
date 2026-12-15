@@ -234,6 +234,7 @@ impl Workspace {
                 self.machine_order_views = HashMap::new();
             }
         }
+        self.note_machine_freezes(cx);
         if moved {
             cx.notify();
         }
@@ -291,6 +292,7 @@ impl Workspace {
         } else {
             self.machine_order_views = HashMap::new();
         }
+        self.note_machine_freezes(cx);
         if changed {
             cx.notify();
         }
@@ -319,6 +321,7 @@ impl Workspace {
         if !over {
             self.machine_order_views = HashMap::new();
         }
+        self.note_machine_freezes(cx);
         if moved {
             cx.notify();
         }
@@ -444,6 +447,7 @@ impl Workspace {
         }
         self.workspace_order_view.release();
         self.machine_order_views = HashMap::new();
+        self.note_machine_freezes(cx);
         cx.notify();
     }
 
@@ -487,6 +491,7 @@ impl Workspace {
         if !sorted {
             self.machine_order_views = HashMap::new();
         }
+        self.note_machine_freezes(cx);
         cx.notify();
     }
 
@@ -500,7 +505,9 @@ impl Workspace {
     /// the machine's lists first brought them
     /// ([`Machine::session_arrivals`], recorded as each list arrives,
     /// so a list that lands before the next draw cannot reorder an
-    /// earlier arrival — the keys the freeze reads are that arrival
+    /// earlier arrival — and bounded to the sessions its lists still
+    /// show while no freeze holds the machine's rows, so the record
+    /// never grows with every session it has ever listed — the keys the freeze reads are that arrival
     /// order, so a later list's own order never decides where a new
     /// session draws). Manual keeps the server's order without
     /// freezing and without walking the sessions' stamps: its rows move
@@ -526,6 +533,7 @@ impl Workspace {
                 MachineOrderView::new(&keys, &fresh),
             );
         }
+        self.note_machine_freezes(cx);
         match self.machine_order_views.get_mut(&machine.saved.fingerprint) {
             Some(view) => view
                 .drawn(&keys, &fresh)
@@ -536,10 +544,31 @@ impl Workspace {
         }
     }
 
+    /// Tell the remote state which machines' session rows this
+    /// workspace's sidebar freeze holds, as [`Self::machine_order_views`]
+    /// gives it ([`remote::Remote::frozen_machines`]): a machine's
+    /// session lists keep every session they have seen in its arrival
+    /// order while one holds its rows, so a session that leaves its list
+    /// and returns before the freeze lifts keeps its first-seen place,
+    /// and prune the record to its live sessions while none does, so it
+    /// never grows with every session the machine has ever listed.
+    /// Called as the freeze engages and lifts — and as the sidebar
+    /// draws, a machine that connected under the pointer getting its
+    /// frozen view there, on its first draw — so the set the lists read
+    /// is the set of machines a freeze really holds.
+    fn note_machine_freezes(&self, cx: &App) {
+        let Some(remote) = remote::get(cx) else {
+            return;
+        };
+        *remote.frozen_machines().borrow_mut() = self.machine_order_views.keys().cloned().collect();
+    }
+
     /// Every other machine's sessions, as the freeze reads them: its
     /// fingerprint, its sessions' freeze keys in the order its lists
-    /// first brought them, and the fresh order they are drawn in as
-    /// positions into those keys.
+    /// first brought them — the arrival record, bounded to the sessions
+    /// its lists still show while no freeze holds its rows
+    /// ([`Self::note_machine_freezes`]) — and the fresh order they are
+    /// drawn in as positions into those keys.
     fn fresh_machines(&self, cx: &App) -> Vec<(String, Vec<String>, Vec<usize>)> {
         let order = choice(cx);
         remote::get(cx)

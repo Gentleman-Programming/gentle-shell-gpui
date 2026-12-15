@@ -7237,4 +7237,261 @@ mod tests {
             "the session that came back takes its frozen place, not a new one"
         );
     }
+
+    /// Serve `fingerprint`'s machine `sessions` as a fresh list and wait
+    /// for it: each re-serve reconnects the machine, and `listed` counts
+    /// the lists it has taken, the counter surviving the connection's
+    /// loss. The message is read on the connection's own thread.
+    fn re_serve(
+        fingerprint: &str,
+        cx: &mut gpui_kit::TestAppContext,
+        sessions: &[SessionInfo],
+        listed: u64,
+    ) {
+        let (ours, server) = server_side();
+        cx.update(|cx| {
+            remote::reconnect(fingerprint, Some(ours), &pi_rpc::remote::plain::hello(), cx)
+        });
+        server
+            .send(&pi_rpc::remote::relay::sessions(sessions))
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while cx.update(|cx| {
+            remote::get(cx)
+                .unwrap()
+                .machines()
+                .iter()
+                .find(|machine| machine.saved.fingerprint == fingerprint)
+                .unwrap()
+                .sessions_listed()
+        }) < listed
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the new sessions message never arrived"
+            );
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// A session that leaves its machine's list while the sidebar's
+    /// freeze holds its rows and comes back before it lifts keeps the
+    /// place it first drew — its first-seen arrival rank — whether a
+    /// draw separates the two server lists or none does: the freeze
+    /// keeps the record's every arrival, so the returning session is
+    /// no new arrival at the end. (Like the module, the test is
+    /// `cfg(all(test, unix))`: its relay harness, `recorded` and
+    /// `server_side`, talks over UnixStream pairs.)
+    #[gpui_kit::test]
+    fn a_returning_session_keeps_its_first_arrival_under_a_frozen_machine(cx: &mut TestAppContext) {
+        use crate::features::workspace::{TabLayout, workspace_order};
+        use gentle_core::remote_machines::TailnetAddress;
+        use gentle_core::workspaces::WorkspaceOrder;
+        use gpui_kit::VisualTestContext;
+        use pi_rpc::remote::relay::Activity;
+
+        // The re-served lists arrive on the machine connection's own
+        // reader thread.
+        cx.executor().allow_parking();
+
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-session-rank-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let space = Space::new("app".into(), scratch.0.clone());
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        // The freeze the test engages is the vertical sidebar's, and a
+        // panel that stops being drawn releases it — a workspace in
+        // horizontal tabs never draws one: the test shows the sidebar
+        // the freeze lives in, as the app does when it hovers it.
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx))
+        });
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        let saved =
+            SavedMachine::over_tailnet(&TailnetAddress::parse("tailscale://127.0.0.1").unwrap());
+        let fingerprint = saved.fingerprint.clone();
+        let doing = |id: &str, state: Activity, since: u64| SessionInfo {
+            activity: Some(state),
+            since: Some(since),
+            ..SessionInfo::named(id, id)
+        };
+        cx.update(|_, cx| {
+            remote::load(Some(store), Some(dir), false, cx);
+            let (connection, _) = recorded();
+            remote::serve_machine(
+                saved,
+                connection,
+                &pi_rpc::remote::plain::hello(),
+                vec![
+                    doing("old", Activity::Working, 900),
+                    doing("base", Activity::Working, 50),
+                ],
+                cx,
+            );
+            cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity));
+        });
+        let order = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |ws, cx| {
+                let machine = &remote::get(cx).unwrap().machines()[0];
+                ws.machine_session_order(machine, cx)
+            })
+        };
+        let arrivals = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |_, cx| {
+                remote::get(cx).unwrap().machines()[0]
+                    .session_arrivals()
+                    .to_vec()
+            })
+        };
+        // The pointer over the sidebar freezes the rows as drawn.
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(true, cx));
+        assert_eq!(order(&mut cx), vec![0, 1]);
+        // `old` leaves the list and returns, no draw between the two
+        // lists: the freeze keeps its arrival in the record, and it
+        // draws at the place it first drew.
+        re_serve(
+            &fingerprint,
+            &mut cx,
+            &[doing("base", Activity::Working, 50)],
+            2,
+        );
+        assert_eq!(
+            arrivals(&mut cx),
+            ["old", "base"],
+            "the freeze keeps the departed session's arrival"
+        );
+        re_serve(
+            &fingerprint,
+            &mut cx,
+            &[
+                doing("old", Activity::Working, 900),
+                doing("base", Activity::Working, 50),
+            ],
+            3,
+        );
+        assert_eq!(
+            order(&mut cx),
+            vec![0, 1],
+            "no draw between the lists: the returning session keeps its rank"
+        );
+        // A draw between the two lists gives the same: the gone
+        // session's row drops from the drawn ones, and the one that
+        // comes back takes the place it first drew.
+        re_serve(
+            &fingerprint,
+            &mut cx,
+            &[doing("base", Activity::Working, 50)],
+            4,
+        );
+        assert_eq!(order(&mut cx), vec![0], "the gone session's row drops");
+        re_serve(
+            &fingerprint,
+            &mut cx,
+            &[
+                doing("old", Activity::Working, 900),
+                doing("base", Activity::Working, 50),
+            ],
+            5,
+        );
+        assert_eq!(
+            order(&mut cx),
+            vec![0, 1],
+            "a draw between the lists changes nothing"
+        );
+        assert_eq!(
+            arrivals(&mut cx),
+            ["old", "base"],
+            "the record keeps the session's first arrival through it all"
+        );
+    }
+
+    /// With no freeze over its rows, a machine's arrival record stays as
+    /// long as its list: a session the list no longer shows leaves the
+    /// record with it, so the record never grows past the sessions its
+    /// server still lists, and one that comes back is a new arrival at
+    /// the end. (Like the module, the test is `cfg(all(test, unix))`:
+    /// its relay harness, `recorded` and `server_side`, talks over
+    /// UnixStream pairs.)
+    #[gpui_kit::test]
+    fn no_freeze_prunes_a_departed_session_from_the_arrivals(cx: &mut TestAppContext) {
+        use gentle_core::remote_machines::TailnetAddress;
+        use pi_rpc::remote::relay::Activity;
+
+        // The re-served lists arrive on the machine connection's own
+        // reader thread.
+        cx.executor().allow_parking();
+
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-session-prune-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        let saved =
+            SavedMachine::over_tailnet(&TailnetAddress::parse("tailscale://127.0.0.1").unwrap());
+        let fingerprint = saved.fingerprint.clone();
+        let doing = |id: &str, state: Activity, since: u64| SessionInfo {
+            activity: Some(state),
+            since: Some(since),
+            ..SessionInfo::named(id, id)
+        };
+        let arrivals = |cx: &mut gpui_kit::TestAppContext| {
+            cx.update(|cx| {
+                remote::get(cx).unwrap().machines()[0]
+                    .session_arrivals()
+                    .to_vec()
+            })
+        };
+        cx.update(|cx| {
+            remote::load(Some(store), Some(dir), false, cx);
+            let (connection, _) = recorded();
+            remote::serve_machine(
+                saved,
+                connection,
+                &pi_rpc::remote::plain::hello(),
+                vec![
+                    doing("old", Activity::Working, 900),
+                    doing("base", Activity::Working, 50),
+                ],
+                cx,
+            );
+        });
+        assert_eq!(
+            arrivals(&mut *cx),
+            ["old", "base"],
+            "the record starts as the sessions the machine listed"
+        );
+        // No pointer over any sidebar of this app: no freeze ever
+        // holds the machine's rows, so its list alone bounds the record.
+        re_serve(
+            &fingerprint,
+            &mut *cx,
+            &[doing("base", Activity::Working, 50)],
+            2,
+        );
+        assert_eq!(
+            arrivals(&mut *cx),
+            ["base"],
+            "no freeze holds its rows: the departed session leaves the record"
+        );
+        re_serve(
+            &fingerprint,
+            &mut *cx,
+            &[
+                doing("old", Activity::Working, 900),
+                doing("base", Activity::Working, 50),
+            ],
+            3,
+        );
+        assert_eq!(
+            arrivals(&mut *cx),
+            ["base", "old"],
+            "the session that comes back appends as a new arrival"
+        );
+    }
 }
