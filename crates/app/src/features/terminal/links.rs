@@ -12,6 +12,7 @@ use rio_vt::crosswords::Crosswords;
 use rio_vt::crosswords::grid::Dimensions as _;
 use rio_vt::crosswords::pos::{Column, Line, Pos};
 use rio_vt::crosswords::square::Wide;
+use rio_vt::crosswords::style::StyleFlags;
 
 /// An absolute HTTP(S) URL with a well-formed authority. A host outside
 /// ASCII never opens: the authority parser rejects it. Its punycode form,
@@ -149,6 +150,11 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<String>
     // becomes `\0`, which keeps a token touching it from opening. A cell the
     // pane paints as blank — never written (`\0`), a tab, or one carrying
     // only a background — shows a space, so it reads as the space it shows.
+    // A concealed cell (SGR 8, drawn transparent) becomes `\0` as well: the
+    // characters it holds are invisible, so they never join a token — a
+    // visible URL followed by concealed ones would otherwise open a
+    // destination the user can't see — and never separate tokens either,
+    // because the gap it stands for is invisible too.
     let mut text = String::new();
     let mut clicked = None;
     let mut previous = 0;
@@ -176,7 +182,9 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<String>
             } else {
                 c
             };
-            if square.has_hyperlink() {
+            if grid.style_of(&square).flags.contains(StyleFlags::HIDDEN) {
+                text.push('\0');
+            } else if square.has_hyperlink() {
                 text.push(if c.is_whitespace() { c } else { '\0' });
             } else {
                 text.push(c);
@@ -409,6 +417,22 @@ mod tests {
         }
         never_opens("see https://españa.test/ end");
         never_opens("https://café.test/x");
+    }
+
+    /// Concealed characters (SGR 8, which the renderer draws transparent)
+    /// never join a plain-text token: a visible URL followed by concealed
+    /// ones would open a destination the user can't see, and a concealed
+    /// cell never separates tokens either — the gap it stands for is
+    /// invisible, so the token the user sees is the one that counts.
+    #[test]
+    fn concealed_cells_never_join_a_token() {
+        never_opens("https://example.test/a\x1b[8mevil\x1b[28m");
+        never_opens("see https://example.test/a\x1b[8mevil\x1b[28m end");
+        // Concealment inside the token, and a concealed run before a URL
+        // standing where the eye sees nothing: both glue the token to
+        // what the user sees around it.
+        never_opens("https://ex\x1b[8mample.test/x\x1b[28m");
+        never_opens("one\x1b[8m two\x1b[28mhttps://example.test/x");
     }
 
     #[test]

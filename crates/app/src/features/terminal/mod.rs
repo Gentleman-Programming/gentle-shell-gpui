@@ -1550,13 +1550,25 @@ impl TerminalView {
                 // the other way, on lines never pressed) or reflowed past
                 // the pressed cell's column — drops the press, as an
                 // evicted row does.
-                pressed_line(&term, &press).map(|anchor| {
-                    term.selection = Some(Selection::new(
-                        SelectionType::Simple,
-                        Pos::new(anchor, Column(press.gesture.cell.1)),
-                        press.side,
-                    ));
-                })
+                pressed_line(&term, &press)
+                    .filter(|&anchor| {
+                        // The link the press recorded still resolves where
+                        // the pressed line now sits: a rewrite of that row in
+                        // place — no scroll, no resize — leaves the anchor's
+                        // coordinates valid but its text another's, so the
+                        // drag is cancelled rather than anchored on text
+                        // the user never pressed, as the release is.
+                        links::link_at(&term, Pos::new(anchor, Column(press.gesture.cell.1)))
+                            .as_deref()
+                            == Some(press.url.as_str())
+                    })
+                    .map(|anchor| {
+                        term.selection = Some(Selection::new(
+                            SelectionType::Simple,
+                            Pos::new(anchor, Column(press.gesture.cell.1)),
+                            press.side,
+                        ));
+                    })
             };
             if anchored.is_some() {
                 self.selecting = true;
@@ -2024,11 +2036,33 @@ struct ShapePaint {
 /// carries (`None` for a plain cell): a painted link and the same
 /// characters painted plain read alike, so the destination tells a press
 /// which of them the frame showed.
-#[derive(PartialEq)]
 struct PaintedRow {
     text: Vec<char>,
     cols: Vec<usize>,
     links: Vec<Option<Hyperlink>>,
+}
+
+/// Rows read alike when their text, columns and link destinations match.
+/// A link's identity does not: an OSC 8 sent without an `id=` is re-parsed
+/// into a fresh id each time the shell writes it, so comparing
+/// [`Hyperlink`] by value would call the same link redrawn unchanged a
+/// different one — a busy TUI reprinting it would fail clicks at random.
+/// The destination is what a press opens, so that is what compares.
+impl PartialEq for PaintedRow {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+            && self.cols == other.cols
+            && self.links.len() == other.links.len()
+            && self
+                .links
+                .iter()
+                .zip(other.links.iter())
+                .all(|(painted, live)| match (painted, live) {
+                    (Some(painted), Some(live)) => painted.uri() == live.uri(),
+                    (None, None) => true,
+                    _ => false,
+                })
+    }
 }
 
 /// The text each viewport row of `rows` paints, character by character with
@@ -2036,9 +2070,10 @@ struct PaintedRow {
 /// the cells the frame paints, so a link press can compare what the pane
 /// shows with what the grid holds. A wide character's second cell paints
 /// nothing; a cell the pane paints blank — never written, a tab, one
-/// carrying only a background, an image placeholder — shows the space it
-/// paints; combining marks follow their character, naming its column, so
-/// `cols` stays index-aligned with `text`.
+/// carrying only a background, an image placeholder, a concealed one
+/// (SGR 8) — shows the space it paints; combining marks follow their
+/// character, naming its column, so `cols` stays index-aligned with
+/// `text`.
 fn painted_rows(term: &Crosswords<Listener>, rows: &[Row<Square>]) -> Vec<PaintedRow> {
     rows.iter()
         .map(|cells| {
@@ -2053,7 +2088,21 @@ fn painted_rows(term: &Crosswords<Listener>, rows: &[Row<Square>]) -> Vec<Painte
                     _ => {}
                 }
                 let c = square.c();
-                let c = if square.is_bg_only() || c == '\0' || c == '\t' || c == KITTY_PLACEHOLDER {
+                // A concealed cell (SGR 8) paints the blank it draws, like
+                // the other blank-painting cells: the characters it holds
+                // are invisible, and a visibility change since the frame
+                // must show up here to disarm the press.
+                let hidden = term
+                    .grid
+                    .style_of(square)
+                    .flags
+                    .contains(StyleFlags::HIDDEN);
+                let c = if hidden
+                    || square.is_bg_only()
+                    || c == '\0'
+                    || c == '\t'
+                    || c == KITTY_PLACEHOLDER
+                {
                     ' '
                 } else {
                     c
@@ -2065,6 +2114,11 @@ fn painted_rows(term: &Crosswords<Listener>, rows: &[Row<Square>]) -> Vec<Painte
                 painted.cols.push(col);
                 painted.text.push(c);
                 painted.links.push(link.clone());
+                if hidden {
+                    // Nothing else of a concealed cell paints, not even its
+                    // combining marks.
+                    continue;
+                }
                 if let Some(extra) = extras {
                     // Each mark follows its character in `text` and names
                     // the character's cell in `cols`, so a column's index
@@ -3289,7 +3343,8 @@ mod tests {
 
     /// An OSC 8 link opens its destination when the label the pane painted
     /// is still what the grid holds: the painted check compares the label
-    /// the frame painted, never the destination the cells carry.
+    /// the frame painted and the destination its cells carried, so a label
+    /// that keeps its characters but changes where it points opens nothing.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[gpui::test]
     fn a_modifier_click_on_an_osc_8_link_opens_its_destination(cx: &mut gpui::TestAppContext) {
@@ -3443,6 +3498,135 @@ mod tests {
             cx.opened_url(),
             None,
             "a destination the frame never painted opens nothing"
+        );
+    }
+
+    /// Concealed characters after a URL (SGR 8, drawn transparent) never
+    /// join its token: the user sees one destination while the grid holds
+    /// another, so the click opens nothing rather than guess.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_click_on_a_url_with_concealed_characters_after_it_opens_nothing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_, mut cx, origin, cell) = link_pane(cx, "https://example.test/a\x1b[8mevil\x1b[28m");
+        let at = cell_center(origin, cell, 3.);
+        let modifier = link_modifier(&mut cx);
+        cx.simulate_click(at, modifier);
+        assert_eq!(
+            cx.opened_url(),
+            None,
+            "concealed characters after a URL never open"
+        );
+    }
+
+    /// A visibility change the frame hasn't painted disarms the press: the
+    /// frame painted the concealed run transparent, and the shell rewrote
+    /// the same cells revealed — the pane still shows that frame, so the
+    /// revealed text is one it never painted, and nothing opens.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_click_on_a_row_revealed_since_the_frame_opens_nothing(cx: &mut gpui::TestAppContext) {
+        use gpui_kit::InputEvent as _;
+
+        let (view, mut cx, origin, cell) =
+            link_pane(cx, "https://example.test/a\x1b[8mevil\x1b[28m");
+        let at = cell_center(origin, cell, 3.);
+        let modifier = link_modifier(&mut cx);
+        cx.update(|window, cx| {
+            // The shell rewrites the concealed cells revealed, in place;
+            // the damage event arrives, all before the repaint.
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(&mut *term, b"\rhttps://example.test/aevil");
+            drop(term);
+            view.update(cx, |view, cx| {
+                view.on_term_event(RioEvent::TerminalDamaged(0), cx)
+            });
+            window.dispatch_event(
+                gpui_kit::MouseDownEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::MouseUpEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url(),
+            None,
+            "text the frame painted concealed, since revealed, opens nothing"
+        );
+    }
+
+    /// An OSC 8 link sent without an `id=` is re-parsed into a fresh id each
+    /// time the shell writes it, so a busy TUI reprinting the same link
+    /// must not count as a change: the painted check compares the
+    /// destination, not the link's identity, and the click still opens.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_click_on_an_id_less_osc_8_link_the_shell_reprinted_opens_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::InputEvent as _;
+
+        let screen = "see \x1b]8;;https://dest.test/it\x1b\\click here\x1b]8;;\x1b\\ end";
+        let (view, mut cx, origin, cell) = link_pane(cx, screen);
+        let at = cell_center(origin, cell, 6.);
+        let modifier = link_modifier(&mut cx);
+        cx.update(|window, cx| {
+            // The same id-less link, reprinted in place before the repaint:
+            // the pane still shows the frame that painted the first copy.
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(&mut *term, format!("\r{screen}").as_bytes());
+            drop(term);
+            view.update(cx, |view, cx| {
+                view.on_term_event(RioEvent::TerminalDamaged(0), cx)
+            });
+            window.dispatch_event(
+                gpui_kit::MouseDownEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::MouseUpEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://dest.test/it"),
+            "a reprint of the same id-less link still opens it"
         );
     }
 
@@ -3702,6 +3886,47 @@ mod tests {
             cx.opened_url(),
             None,
             "the release re-check opens nothing when the pressed line shows other content"
+        );
+    }
+
+    /// A rewrite of the pressed row in place — no scroll, no resize, so the
+    /// recorded coordinates still name a line the grid holds — must not let
+    /// the drag anchor its selection on the replacement text: the drag
+    /// re-resolves the link at the recovered anchor and cancels when it no
+    /// longer matches the press's URL, as the stationary release does.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_drag_from_a_link_press_whose_row_was_rewritten_in_place_selects_nothing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, mut cx, origin, cell) = link_pane(cx, "see https://example.test/x end");
+        let at = cell_center(origin, cell, 6.);
+        let along = cell_center(origin, cell, 12.);
+        let modifier = link_modifier(&mut cx);
+        cx.simulate_mouse_down(at, gpui_kit::MouseButton::Left, modifier);
+        // The shell rewrites the pressed row with unrelated text while the
+        // button is down; nothing scrolls or resizes, so the anchor's
+        // coordinates stay valid and only its text changed.
+        cx.update(|_, cx| {
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(
+                &mut *term,
+                format!("\rother content here{}", " ".repeat(30)).as_bytes(),
+            );
+            drop(term);
+            view.update(cx, |view, cx| {
+                view.on_term_event(RioEvent::TerminalDamaged(0), cx)
+            });
+        });
+        cx.simulate_mouse_move(along, gpui_kit::MouseButton::Left, modifier);
+        cx.simulate_mouse_up(along, gpui_kit::MouseButton::Left, modifier);
+        assert_eq!(cx.opened_url(), None, "a drag opens nothing");
+        let selected = cx.update(|_, cx| view.read(cx).term.lock().selection_to_string());
+        assert_eq!(
+            selected, None,
+            "a drag whose row was rewritten in place anchors no selection"
         );
     }
 
