@@ -91,6 +91,9 @@ fn plain_url(token: &str) -> bool {
             '】', '．', '，', '；', '：', '！', '？', '。', '、', '｡', '､',
         ])
         && !token.contains(['<', '>', '"', '`', '{', '}', '|', '\\', '\0'])
+        && !token
+            .chars()
+            .any(|c| ('\u{2500}'..='\u{259F}').contains(&c))
         && valid_http(token)
 }
 
@@ -139,14 +142,21 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<String>
     });
     if let Some(link) = link {
         // A concealed label (SGR 8 inside the OSC 8) paints nothing where
-        // it sits: the user presses a cell that shows blank, so the
-        // destination it carries never opens — the same rule that keeps
-        // a concealed cell from joining a plain-text token.
+        // it sits, and so does a label of only blank cells (spaces): the
+        // user presses a cell that shows nothing, so the destination it
+        // carries never opens — the same rule that keeps such a cell
+        // from joining a plain-text token.
         let concealed = |pos: Pos| grid.style_of(&grid[pos]).flags.contains(StyleFlags::HIDDEN);
+        let blank = |pos: Pos| {
+            let square = grid[pos];
+            square.is_bg_only() || matches!(square.c(), ' ' | '\0' | '\t')
+        };
         let wide_lead = square.wide() == Wide::Spacer && point.col.0 > 0;
-        if concealed(point)
-            || (wide_lead && concealed(Pos::new(point.row, Column(point.col.0 - 1))))
-        {
+        // A wide spacer paints as half of its lead cell, so the lead is
+        // the cell the user sees pressed there.
+        let lead = wide_lead.then(|| Pos::new(point.row, Column(point.col.0 - 1)));
+        let pressed = lead.unwrap_or(point);
+        if concealed(point) || blank(pressed) || lead.is_some_and(|l| concealed(l) || blank(l)) {
             return None;
         }
         return valid_http(link.uri()).then(|| link.uri().to_string());
@@ -342,6 +352,8 @@ mod tests {
             "https://[::1/x",
             "https://[::1]foo/x",
             "https://example.test/a|b",
+            "https://example.test/pa│user@host:~$",
+            "https://example.test/a▎b",
             "http://",
             "file:///etc/hosts",
             "javascript:alert(1)",
@@ -444,6 +456,19 @@ mod tests {
         // what the user sees around it.
         never_opens("https://ex\x1b[8mample.test/x\x1b[28m");
         never_opens("one\x1b[8m two\x1b[28mhttps://example.test/x");
+    }
+
+    /// An OSC 8 label made only of blank cells paints nothing a click
+    /// can point at, so it opens nothing; a label the user can see keeps
+    /// opening its destination.
+    #[test]
+    fn a_blank_only_osc_8_label_opens_nothing() {
+        let term = terminal(&osc("https://dest.test/x", "   "), 120);
+        for col in 0..3 {
+            assert_eq!(at(&term, 0, col), None, "{col}");
+        }
+        let term = terminal(&osc("https://dest.test/x", "click"), 120);
+        assert_eq!(at(&term, 0, 0).as_deref(), Some("https://dest.test/x"));
     }
 
     /// A concealed OSC 8 label (SGR 8 inside the link) paints nothing
