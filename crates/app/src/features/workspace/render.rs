@@ -231,7 +231,8 @@ impl Render for Workspace {
         // are noted as their rows render below
         // ([`Self::note_machine_order_drawn`]); a frame that draws no
         // machine rows — the compact rail, horizontal tabs, a hidden
-        // navigator — clears them, so an entry after it seeds from the
+        // navigator, a search that leaves none matching — clears them
+        // or never notes them, so an entry after it seeds from the
         // fresh order, which is what would draw: never an order an
         // earlier frame painted that a list since has made stale, or a
         // machine the sidebar no longer draws.

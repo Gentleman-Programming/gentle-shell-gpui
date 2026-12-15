@@ -279,7 +279,7 @@ pub struct Remote {
     /// does — as each unfrozen list arrives
     /// ([`machines::Machine::list`]) and as a machine leaves the set
     /// ([`machines::frozen_machines_replaced`]).
-    frozen_machines: Rc<RefCell<HashSet<String>>>,
+    frozen_machines: RefCell<HashSet<String>>,
     /// The machines this computer reaches.
     machines: machines::Machines,
 }
@@ -365,7 +365,7 @@ pub(crate) fn load(store: Option<PathBuf>, dir: Option<PathBuf>, this_machine: b
         pairings: 0,
         devices: Vec::new(),
         devices_error: None,
-        frozen_machines: Rc::default(),
+        frozen_machines: RefCell::default(),
         machines,
     });
 }
@@ -402,17 +402,6 @@ impl Remote {
 
     pub fn save_error(&self) -> Option<&str> {
         self.save_error.as_deref()
-    }
-
-    /// The machines whose session rows a sidebar freeze holds, shared
-    /// between the workspace that freezes them — it rewrites the set as
-    /// its freeze engages and lifts ([`machines::frozen_machines_replaced`],
-    /// [`machines::machine_rows_froze`]) — and this feature's session
-    /// lists, which read it as each one arrives to keep the machines'
-    /// arrival records bounded to their live sessions while no freeze
-    /// holds.
-    pub(crate) fn frozen_machines(&self) -> Rc<RefCell<HashSet<String>>> {
-        self.frozen_machines.clone()
     }
 
     pub fn pairing(&self) -> Option<&Result<Pairing, String>> {

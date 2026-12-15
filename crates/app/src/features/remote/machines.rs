@@ -779,10 +779,12 @@ impl Machine {
     /// ([`frozen_machines_replaced`])): the freeze that held its rows
     /// gone, a session that left under it is a new arrival at the end
     /// when it comes back, and the record never carries an id no list
-    /// still shows.
+    /// still shows. The live ids are collected once, not scanned per
+    /// arrival: a machine's list can be long.
     fn prune_departed_arrivals(&mut self) {
+        let live: HashSet<&str> = self.sessions.iter().map(|info| info.id.as_str()).collect();
         self.session_arrivals
-            .retain(|id| self.sessions.iter().any(|session| &session.id == id));
+            .retain(|id| live.contains(id.as_str()));
     }
 
     /// Reattach only followers waiting for the list. A sleeping session
@@ -858,7 +860,7 @@ fn machine<'a>(fingerprint: &str, cx: &'a mut App) -> Option<&'a mut Machine> {
 /// back, and is pruned to its live sessions while none does.
 fn rows_frozen(fingerprint: &str, cx: &App) -> bool {
     cx.try_global::<Remote>()
-        .is_some_and(|remote| remote.frozen_machines().borrow().contains(fingerprint))
+        .is_some_and(|remote| remote.frozen_machines.borrow().contains(fingerprint))
 }
 
 /// The workspace rewrote the set of machines whose session rows its
@@ -869,7 +871,10 @@ fn rows_frozen(fingerprint: &str, cx: &App) -> bool {
 /// ([`Machine::list`]): the freeze that held a departed session's
 /// place is over, so one that left under it and comes back later is a
 /// new arrival at the end, and no rank it left behind can decide
-/// where rows drawn without it sort. A machine that stayed keeps
+/// where rows drawn without it sort. Only a machine the previous set
+/// held and the replacement no longer does can carry a departed
+/// arrival — one never frozen has its record bounded by its own
+/// unfrozen lists — so no other is walked. A machine that stayed keeps
 /// every arrival it recorded, so a session that leaves its list and
 /// returns before the freeze lifts still takes its first-seen place.
 pub(crate) fn frozen_machines_replaced(frozen: HashSet<String>, cx: &mut App) {
@@ -878,7 +883,12 @@ pub(crate) fn frozen_machines_replaced(frozen: HashSet<String>, cx: &mut App) {
     }
     let remote = cx.global_mut::<Remote>();
     for machine in remote.machines.list.iter_mut() {
-        if !frozen.contains(&machine.saved.fingerprint) {
+        if !frozen.contains(&machine.saved.fingerprint)
+            && remote
+                .frozen_machines
+                .borrow()
+                .contains(&machine.saved.fingerprint)
+        {
             machine.prune_departed_arrivals();
         }
     }
@@ -893,7 +903,7 @@ pub(crate) fn frozen_machines_replaced(frozen: HashSet<String>, cx: &mut App) {
 pub(crate) fn machine_rows_froze(fingerprint: &str, cx: &App) {
     if let Some(remote) = cx.try_global::<Remote>() {
         remote
-            .frozen_machines()
+            .frozen_machines
             .borrow_mut()
             .insert(fingerprint.to_string());
     }

@@ -750,8 +750,10 @@ pub struct Workspace {
     /// ([`workspace_order::Workspace::note_machine_order_drawn`]),
     /// never on a read outside that render (the chip's machine lists)
     /// — and dropped by every frame that draws no machine rows (the
-    /// compact rail, horizontal tabs, a hidden navigator), by a
-    /// machine the sidebar no longer draws, and by every order setting
+    /// compact rail, horizontal tabs, a hidden navigator), by every
+    /// machine whose session rows that frame drew none of — one the
+    /// sidebar no longer lists, one a search hides, one whose sessions
+    /// a search leaves unmatched — and by every order setting
     /// change — so the freeze on entry holds what is on screen, not a
     /// fresh order a session list that arrived after the last paint
     /// has already moved ([`workspace_order`]); a leave and a re-entry
