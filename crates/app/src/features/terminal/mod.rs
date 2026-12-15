@@ -1603,7 +1603,11 @@ impl TerminalView {
     /// pane repainted it — on any row of its wrap, by re-wrapping it onto
     /// another line, or by giving a cell a hyperlink destination the
     /// frame didn't paint — leaves the link it painted gone. The frame's
-    /// rows are derived here, lazily, for the span's rows alone.
+    /// rows are derived here, lazily, for the span's rows alone — and the
+    /// wrap coming into a plain-text span's first row compares too: when
+    /// the frame painted the row above, its wrap flag must still match,
+    /// so a program clearing that row unglues the token before the pane
+    /// repaints and the press disarms.
     ///
     /// An OSC 8 hyperlink is the exception: its destination lives in the
     /// pressed cell's extras, not in the text a wrap rebuilds, so when the
@@ -1633,7 +1637,7 @@ impl TerminalView {
         let painted = Arc::clone(&self.painted_frame.borrow());
         let grid = &term.grid;
         let offset = term.display_offset() as i32;
-        (first.0..=last.0).all(|line| {
+        let span_matches = (first.0..=last.0).all(|line| {
             let viewport = line + offset;
             if viewport < 0 {
                 // A row above a scrolled-back view is history the frame
@@ -1674,7 +1678,29 @@ impl TerminalView {
                         .and_then(|id| grid.extras_table.get(id))
                 },
             )
-        })
+        });
+        span_matches
+            && (carries_hyperlink || {
+                // The incoming soft-wrap boundary is part of the line a
+                // plain-text token rebuilds from: when the frame painted
+                // the row just above the span's first row, its wrap flag
+                // must still match the grid's — clearing that row removes
+                // the wrap that glued a non-URL token onto the URL the
+                // press now rebuilds, so the press disarms before the
+                // repaint, the same re-wrapped-line rule the span's own
+                // rows enforce.
+                let above = first.0 - 1;
+                let viewport = above + offset;
+                // The row above the frame's viewport is one it never
+                // painted, so its boundary vouches for nothing either
+                // way — the span's own rows already rejected any wrap the
+                // frame missed.
+                viewport < 0
+                    || painted
+                        .rows
+                        .get(viewport as usize)
+                        .is_none_or(|cells| row_wraps(cells) == row_wraps(&grid[Line(above)]))
+            })
     }
 
     fn on_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -2136,6 +2162,14 @@ struct PaintedFrame {
     extras: HashMap<u16, Extras>,
 }
 
+/// Whether `cells` soft-wraps into the next row: the wrap flag its last
+/// cell carries, the boundary that makes two rows one logical line.
+/// [`PaintedRow::wraps`] and the painted-frame boundary check read it
+/// through this, so the two cannot drift apart.
+fn row_wraps(cells: &Row<Square>) -> bool {
+    cells.inner.last().is_some_and(|square| square.wrapline())
+}
+
 /// The text one row of `cells` paints, character by character with each
 /// character's starting column and its cell's hyperlink destination, and
 /// whether the row soft-wraps into the next — the cells a frame paints,
@@ -2157,7 +2191,7 @@ fn painted_row<'extras>(
         text: Vec::new(),
         cols: Vec::new(),
         links: Vec::new(),
-        wraps: cells.inner.last().is_some_and(|square| square.wrapline()),
+        wraps: row_wraps(cells),
     };
     for (col, square) in cells.inner.iter().enumerate() {
         match square.wide() {
@@ -3937,6 +3971,89 @@ mod tests {
             cx.opened_url(),
             None,
             "the same characters re-wrapped into a hard newline open nothing"
+        );
+    }
+
+    /// The wrap coming into a plain-text span's first row compares too:
+    /// a full row of non-space text wrapping into a row that starts with
+    /// the URL keeps the token glued, so a press on the URL row opens
+    /// nothing — but a program clearing the row above before the pane
+    /// repaints unglues the token, turning it into a standalone URL the
+    /// frame never painted, so the press disarms instead of opening. The
+    /// unchanged pane stays as today: the glued token opens nothing there.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_press_on_a_url_unwrapped_by_a_cleared_row_above_opens_nothing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::InputEvent as _;
+
+        let (view, mut cx, origin, cell) = link_pane(cx, "");
+        let columns = cx.update(|_, cx| view.read(cx).geometry.borrow().columns);
+        assert!(columns > 24, "the pane is wide enough to split the URL");
+        // A full row of non-space text soft-wrapping into a row that
+        // begins with the URL: the frame paints one glued token, which is
+        // not a standalone URL.
+        let glued = format!("{}https://example.test/x", "a".repeat(columns));
+        cx.update(|_, cx| {
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(&mut *term, glued.as_bytes());
+        });
+        cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        // A press on the second row, over the URL, while the pane still
+        // shows what it painted.
+        let at = cell_center(origin, cell, 3.) + point(px(0.), cell.height);
+        let modifier = link_modifier(&mut cx);
+        cx.simulate_click(at, modifier);
+        assert_eq!(
+            cx.opened_url(),
+            None,
+            "the glued token the frame painted opens nothing"
+        );
+        cx.update(|window, cx| {
+            // The row above is cleared before the repaint, erasing the
+            // wrap into the URL row: the token stands alone in the grid
+            // now, but the frame on screen still paints it glued.
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(&mut *term, b"\x1b[1;1H\x1b[2K");
+            drop(term);
+            view.update(cx, |view, cx| {
+                view.on_term_event(RioEvent::TerminalDamaged(0), cx)
+            });
+            window.dispatch_event(
+                gpui_kit::MouseDownEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::MouseUpEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url(),
+            None,
+            "a wrap the frame painted but the grid removed opens nothing"
         );
     }
 
