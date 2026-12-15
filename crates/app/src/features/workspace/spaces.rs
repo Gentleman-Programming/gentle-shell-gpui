@@ -1740,6 +1740,52 @@ mod tests {
         });
     }
 
+    /// A setting change drops the order the last frame painted: the
+    /// user asked for a new order, so a pointer entering the sidebar
+    /// before the next paint freezes the new setting's fresh order,
+    /// not the previous setting's the painted seed still holds.
+    #[gpui::test]
+    fn a_setting_change_leaves_no_painted_seed_for_the_next_entry(cx: &mut TestAppContext) {
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        use crate::features::workspace::workspace_order;
+        let space = |name: &str, last_active: u64, opened: u64| {
+            let mut space = Space::new(name.into(), std::env::temp_dir());
+            space.last_active = last_active;
+            space.opened = opened;
+            space
+        };
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        with_workspace(
+            cx,
+            vec![
+                space("A", 30, 100),
+                space("B", 20, 300),
+                space("C", 10, 200),
+            ],
+            0,
+            |ws, _window, cx| {
+                // The sidebar paints under Last activity: A, B, C.
+                assert_eq!(ws.drawn_workspace_order(cx), vec![0, 1, 2]);
+                ws.note_workspace_order_drawn(cx);
+                // The setting changes to Recently opened and applies at
+                // once: B, C, A — before any frame paints it.
+                cx.set_global(workspace_order::Choice(WorkspaceOrder::Opened));
+                ws.workspace_order_changed(cx);
+                assert_eq!(ws.drawn_workspace_order(cx), vec![1, 2, 0]);
+                // The pointer enters the sidebar before the next paint:
+                // the freeze holds the new setting's order, not the
+                // previous one's painted seed.
+                ws.workspace_order_hover(true, cx);
+                assert_eq!(
+                    ws.drawn_workspace_order(cx),
+                    vec![1, 2, 0],
+                    "the entry freezes the new setting's order"
+                );
+            },
+        );
+    }
+
     /// A menu opened from the sidebar (a right-click, a row's +) occludes
     /// the panel, so the pointer reports gone: the freeze holds while
     /// the menu is open — the rows stay where the click found them —

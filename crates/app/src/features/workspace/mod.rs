@@ -769,7 +769,11 @@ pub struct Workspace {
     /// already moved ([`workspace_order`]); a leave and a re-entry
     /// between frames freezes the painted order, and the leave's own
     /// repaint records the fresh one. Empty until the first paint: entry
-    /// then freezes the fresh order, which is what would draw.
+    /// then freezes the fresh order, which is what would draw — and from
+    /// a setting change until the paint after it, which drops the seed
+    /// the previous setting painted ([
+    /// `Workspace::workspace_order_changed`]), so an entry before that
+    /// paint freezes the new setting's order.
     workspace_order_drawn: Vec<WorkspaceId>,
     /// A leave a sidebar popup's occlusion reported and the hover handler
     /// held back instead of ending the freeze ([

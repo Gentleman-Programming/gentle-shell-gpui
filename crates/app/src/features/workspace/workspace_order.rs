@@ -23,7 +23,8 @@
 //! first drew, seeds on entry from the order the last frame drew — not
 //! the fresh one a change since that paint has already moved; it is
 //! noted as the sidebar renders it, never on a pointer transition
-//! between paints — and outlives the `hover(false)` gpui reports when a
+//! between paints — a setting change drops it, so the entry before the
+//! next paint freezes the new setting's order — and outlives the `hover(false)` gpui reports when a
 //! drag starts — and the one a drag that started elsewhere never
 //! reports, engaged as its move brings it over the panel — until the
 //! drag ends; the one a popup's occlusion reports is held pending —
@@ -518,13 +519,19 @@ impl Workspace {
     /// the pointer. Manual drops any freeze a sorted order had engaged:
     /// its drawn order is the saved one and only the user's own actions
     /// move rows — a machine's sessions follow their server's list, which
-    /// is the order Manual asks for there. A keyboard cycle's captured
+    /// is the order Manual asks for there. The order the last frame
+    /// painted goes with the setting it describes: the user asked for a
+    /// new one, so a pointer entering the sidebar before the next paint
+    /// freezes the fresh order, not the previous setting's no frame has
+    /// drawn under the new one ([`Self::note_workspace_order_drawn`]
+    /// records it again at that paint). A keyboard cycle's captured
     /// order describes the setting it began under, so the change ends
     /// the run. The Workspace always repaints: unfrozen, the frozen view
     /// compares the new order against itself and so cannot report the
     /// change it must draw.
     pub(super) fn workspace_order_changed(&mut self, cx: &mut Context<Self>) {
         self.workspace_cycle = None;
+        self.workspace_order_drawn.clear();
         let keys = self.workspace_order_keys();
         let fresh = self.fresh_workspace_order(cx);
         let sorted = choice(cx) != WorkspaceOrder::Manual;
