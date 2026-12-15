@@ -36,11 +36,9 @@ pub fn load() -> SavedState {
 /// reused, so the first of the duplicates keeps hers — and so does one
 /// at or past the ceiling, which no real stamp reaches before the year
 /// 2262: only a hand-edited file writes one, and it was never a real id.
-/// Every real id the file holds below the counter's ceiling is reserved
-/// before any is made, so a fresh one never lands on one of them
-/// either; the ones above it sit past the whole half range the counter
-/// would have to climb through to reach them. The next save writes
-/// them.
+/// Every real id the file already holds is reserved before any is
+/// made, so a fresh one never lands on one of them either. The next
+/// save writes them.
 pub(super) fn backfill_ids(state: &mut SavedState) {
     backfill_ids_in(state, &super::LAST_ID, super::wall_clock);
 }

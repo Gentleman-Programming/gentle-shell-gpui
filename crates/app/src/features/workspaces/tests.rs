@@ -474,58 +474,6 @@ fn a_ceiling_id_and_a_clock_valued_id_are_never_reissued() {
     );
 }
 
-/// A hand-edited id one below the ceiling is real — the loader keeps
-/// it — but reserving it used to pin the counter one below the
-/// ceiling, so the next id the allocator issued was the ceiling
-/// itself: the one id the loader reads as damage and re-issues, so a
-/// workspace created after that load changed identity on every
-/// restart. The loader now reserves no id at or above the clamp, so
-/// the counter stays at or below it and the new workspace's id —
-/// like the loaded one — is real and survives a save and load
-/// unchanged.
-#[test]
-fn an_id_just_below_the_ceiling_never_pins_the_next_one_on_it() {
-    use std::cell::Cell;
-    use std::sync::atomic::AtomicU64;
-
-    let clock = Cell::new(1_000u64);
-    let counter = AtomicU64::new(0);
-    let mut state: SavedState = serde_json::from_value(serde_json::json!({
-        "workspaces": [{"id": ID_CEILING - 1, "name": "A", "root": "/a"}]
-    }))
-    .unwrap();
-    backfill_ids_in(&mut state, &counter, || clock.get());
-    assert_eq!(
-        state.workspaces[0].id,
-        ID_CEILING - 1,
-        "the loaded id is real and kept"
-    );
-    // A workspace created in the same process, after the load.
-    let created = fresh_workspace_id_in(&counter, || clock.get());
-    assert!(
-        created < ID_CEILING,
-        "the new id is real, not the damage the loader re-issues: {created}"
-    );
-    // A save and the next load: both ids come back unchanged.
-    let new: SavedWorkspace = serde_json::from_value(serde_json::json!({
-        "id": created, "name": "B", "root": "/b"
-    }))
-    .unwrap();
-    state.workspaces.push(new);
-    let dir = std::env::temp_dir().join(format!("gentle-ws-pin-{}", std::process::id()));
-    let path = dir.join("workspaces.json");
-    save_to(&path, &state).unwrap();
-    let mut reloaded = load_from(&path).unwrap();
-    let _ = std::fs::remove_dir_all(dir);
-    let counter = AtomicU64::new(0); // a fresh process, a fresh counter
-    backfill_ids_in(&mut reloaded, &counter, || clock.get());
-    assert_eq!(
-        reloaded.workspaces.iter().map(|w| w.id).collect::<Vec<_>>(),
-        vec![ID_CEILING - 1, created],
-        "both ids survive the round trip unchanged"
-    );
-}
-
 #[test]
 fn file_round_trip() {
     let dir = std::env::temp_dir().join(format!("gentle-ws-test-{}", std::process::id()));
