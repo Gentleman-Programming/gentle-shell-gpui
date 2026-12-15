@@ -129,6 +129,17 @@ impl ReportedButtons {
         (0..3).filter(|bit| held & (1 << bit) != 0).collect()
     }
 
+    /// A move with no button down where the platform reliably reports no
+    /// button when none is held: the pane's own gestures are over — their
+    /// releases may never arrive under a name the pane could reconcile
+    /// (macOS delivers a Left release as the right button's once Ctrl was
+    /// added, and outside the pane no renaming is guessed), so the stale
+    /// local bits end with the move, never waiting for a release that
+    /// never comes. The program's presses are not the pane's, and stay.
+    pub fn end_local_gestures(&mut self) {
+        self.local = 0;
+    }
+
     /// The program stopped taking mouse reports: the session's held
     /// buttons end with it, so a later session never hears their
     /// releases as phantoms of presses it never saw. The pane's own
@@ -325,6 +336,26 @@ mod tests {
         assert_eq!(buttons.release_out(0).reported, [0]);
         buttons.local_press(0);
         assert!(buttons.release_out(0).local_left);
+    }
+
+    #[test]
+    fn a_buttonless_move_ends_the_panes_own_stale_gestures() {
+        // The release that ends a local gesture may never arrive — let
+        // go outside the pane under the name the platform renames the
+        // pair into, which no outside release reconciles — so a move
+        // with no button down ends it: the stale local bits go with the
+        // gesture, never waiting for their release. The program's
+        // presses are not the pane's, and stay held.
+        let mut buttons = ReportedButtons::new(true);
+        buttons.local_press(0);
+        buttons.local_press(2);
+        buttons.end_local_gestures();
+        assert!(!buttons.release(0).local_left);
+        assert!(buttons.release(2).reported.is_empty());
+        buttons.press(0);
+        buttons.end_local_gestures();
+        assert_eq!(buttons.motion_code(Some(0)), 32);
+        assert_eq!(buttons.release(0).reported, [0]);
     }
 
     #[test]
