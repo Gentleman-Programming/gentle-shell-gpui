@@ -39,8 +39,10 @@ into a link that opens that file.
   `file://` URL, or the system-open path the session answers use); any other file opens
   in the app's own editor/viewer at its line (`path:42`, `path:42:7`), the way
   `session/view/paths.rs` `open_path` does (`SessionEvent::OpenFile`); a folder is
-  revealed in the file manager (`cx.reveal_path`). While the program has mouse
-  reporting on the click goes to the program (S1). A drag over a link still selects
+  revealed in the file manager (`cx.reveal_path`). With Cmd (or Ctrl) held, a click on a
+  link opens it here even while the program has mouse reporting on, and nothing is
+  sent to the program. Otherwise, while the program has mouse reporting on, the click
+  goes to the program (S1). A drag over a link still selects
   text.
 - **S7** Links are visible: a link is underlined, and under the pointer it uses the
   accent color. No new user-facing strings (no tooltip, no context menu, no locale keys).
@@ -107,3 +109,6 @@ into a link that opens that file.
   button (`pi-tui/dist/tui-alt-screen.js:626-636`, `:742`), so it saw no left click;
   iTerm2 sends the release with the press's button. Rewrote S1's release rule; the
   UTF-8 and normal encodings keep button 3 up.
+- **L14** "now click works. clicking over a hyperlink pressing cmd or ctrl does not work",
+  "hover works": S6 rewritten; a Cmd/Ctrl press on a link is the pane's, not the
+  program's. Test `a_cmd_or_ctrl_click_on_a_link_opens_it_with_mouse_reporting_on`.

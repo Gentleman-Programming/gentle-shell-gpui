@@ -1489,7 +1489,12 @@ impl TerminalView {
     ) {
         window.focus(&self.focus_handle, cx);
         let reports = self.modes().intersects(Mode::MOUSE_MODE);
-        let selecting = event.button == MouseButton::Left && (!reports || event.modifiers.shift);
+        // Cmd or Ctrl on a link opens it here, even where the program has
+        // the mouse: the convention for following a link in a terminal.
+        let follows = (event.modifiers.platform || event.modifiers.control)
+            && hovered_path(&self.link_bounds.borrow(), event.position).is_some();
+        let selecting =
+            event.button == MouseButton::Left && (!reports || event.modifiers.shift || follows);
         if selecting {
             let (point, side) = self.grid_point(event.position);
             // A plain press on a link may open it: released on the same
@@ -6486,6 +6491,36 @@ bind '"\C-v": "handed\n"'
         );
         assert!(events.borrow().is_empty(), "nothing opened");
         assert_eq!(selection(&view, &cx), (None, false));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S6, S1: with mouse reporting on, a press on a link with Cmd or Ctrl
+    /// held opens the link and is not the program's.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_cmd_or_ctrl_click_on_a_link_opens_it_with_mouse_reporting_on(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = linked_folder();
+        for modifier in [Modifiers::command(), Modifiers::control()] {
+            let (view, mut cx, rx, events) = linked_pane(cx, &dir);
+            program_wrote(&view, &mut cx, b"\x1b[?1000h\x1b[?1006h");
+            in_folder(&view, &mut cx, &dir);
+            let at = on("src/main.rs", &cx, &view);
+            cx.simulate_mouse_down(at, MouseButton::Left, modifier);
+            cx.simulate_mouse_up(at, MouseButton::Left, modifier);
+            cx.run_until_parked();
+            assert_eq!(
+                *events.borrow(),
+                [super::TerminalEvent::OpenPath {
+                    path: dir.join("src/main.rs"),
+                    line: Some(12),
+                }],
+                "the link opened with {modifier:?}"
+            );
+            assert!(reports(&rx).is_empty(), "nothing went to the program");
+            assert_eq!(selection(&view, &cx), (None, false));
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
