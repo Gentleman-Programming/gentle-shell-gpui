@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 
-use super::store::{backfill_ids, backfill_ids_with, load_from, save_to};
+use super::store::{backfill_ids, backfill_ids_in, backfill_ids_with, load_from, save_to};
 use super::{
-    Badge, BadgeColor, BadgeIcon, SavedPane, SavedState, SavedTab, SavedWorkspace, TabLayout,
-    TabStamps, VERSION, fresh_workspace_id, fresh_workspace_id_with,
+    Badge, BadgeColor, BadgeIcon, ID_CEILING, SavedPane, SavedState, SavedTab, SavedWorkspace,
+    TabLayout, TabStamps, VERSION, fresh_workspace_id, fresh_workspace_id_in,
 };
 use crate::shared::pane::{PaneKind, PaneTree, SplitAxis};
 
@@ -304,28 +304,54 @@ fn backfilled_ids_outgrow_collisions_with_the_file() {
     );
 }
 
+/// An id past the ceiling (`u64::MAX` in a hand-edited file) is read
+/// like a missing one: re-issued on load and never reserved. Before, the
+/// backfill kept and reserved it, and every id after saturated to it,
+/// so every workspace created after the load shared one id; the
+/// re-issued id and two fresh ones are three distinct ids now.
+#[test]
+fn an_id_past_the_ceiling_is_reissued_not_reserved() {
+    let mut state: SavedState = serde_json::from_value(serde_json::json!({
+        "workspaces": [{"id": u64::MAX, "name": "A", "root": "/a"}]
+    }))
+    .unwrap();
+    backfill_ids(&mut state);
+    let mut ids: Vec<_> = state.workspaces.iter().map(|w| w.id).collect();
+    assert!(
+        ids.iter().all(|id| *id != u64::MAX),
+        "the hand-edited id is re-issued"
+    );
+    // Two workspaces created after the load.
+    ids.push(fresh_workspace_id());
+    ids.push(fresh_workspace_id());
+    let distinct: std::collections::HashSet<_> = ids.iter().collect();
+    assert_eq!(distinct.len(), ids.len(), "no two workspaces share an id");
+}
+
 /// The clock stepping back never makes the allocator reuse an id (a
 /// counter added to wall-clock nanoseconds: 1000 + 0 and 999 + 1 are
 /// both 1000), and never lands a fresh one on an id the loaded file
-/// holds — a live workspace's or a deleted one's. Every id is past the
-/// last one this process issued, and the loader lifts that last one
-/// past every id it reads. The clock is injected here, as the generator
-/// is in [`backfill_ids_with`].
+/// holds. Every id is past the last one the counter issued, and the
+/// loader lifts that last one past every id it reads. The counter and
+/// the clock are the test's own, so none of this depends on the ids
+/// other tests issue or the order they run in.
 #[test]
 fn fresh_ids_survive_a_clock_rolling_back() {
     use std::cell::Cell;
+    use std::sync::atomic::AtomicU64;
 
-    // Far ahead of anything issued in this process so far, so the test
-    // owns the range it rolls back over.
-    let base = super::LAST_ID.load(std::sync::atomic::Ordering::Relaxed) + 1_000_000_000;
+    // Past the rollback below, so nothing underflows; far below the
+    // ceiling, where a real clock sits.
+    let base = 3_000_000_000u64;
+    let counter = AtomicU64::new(0);
     let clock = Cell::new(base);
     let mut ids = Vec::new();
     for _ in 0..3 {
-        ids.push(fresh_workspace_id_with(|| clock.get()));
+        ids.push(fresh_workspace_id_in(&counter, || clock.get()));
     }
     clock.set(base - 1); // the clock steps back over every id above
     for _ in 0..3 {
-        ids.push(fresh_workspace_id_with(|| clock.get()));
+        ids.push(fresh_workspace_id_in(&counter, || clock.get()));
     }
     for pair in ids.windows(2) {
         assert!(pair[0] < pair[1], "ids keep increasing: {ids:?}");
@@ -335,18 +361,34 @@ fn fresh_ids_survive_a_clock_rolling_back() {
 
     // A loaded file's id, ahead of everything issued, and a clock that
     // then rolls back over it: the loader keeps the next fresh id past
-    // it, so a new workspace never takes a loaded one's place — not
-    // even a deleted workspace's, whose frozen slot stays hers.
+    // it, so a new workspace never takes a loaded one's place.
     let loaded = base + 5_000_000_000;
     let mut state: SavedState = serde_json::from_value(serde_json::json!({
         "workspaces": [{"id": loaded, "name": "A", "root": "/a"}]
     }))
     .unwrap();
-    backfill_ids(&mut state); // the loader reads the saved ids
+    backfill_ids_in(&mut state, &counter, || clock.get()); // the loader reads the saved ids
     clock.set(base - 2_000_000_000);
-    let after = fresh_workspace_id_with(|| clock.get());
+    let after = fresh_workspace_id_in(&counter, || clock.get());
     assert!(after > loaded, "a fresh id never lands on a loaded one");
     assert!(ids.last().unwrap() < &after, "ids keep increasing");
+}
+
+/// A counter the ceiling has exhausted (a hand-edited file's id at the
+/// top of the range) can't count one higher without handing out the
+/// last id again: the allocator wraps back to the clock's id, and
+/// counting resumes from there.
+#[test]
+fn an_exhausted_counter_wraps_to_the_clock_instead_of_repeating() {
+    use std::cell::Cell;
+    use std::sync::atomic::AtomicU64;
+
+    let counter = AtomicU64::new(ID_CEILING);
+    let clock = Cell::new(1_000u64);
+    let first = fresh_workspace_id_in(&counter, || clock.get());
+    let second = fresh_workspace_id_in(&counter, || clock.get());
+    assert_eq!(first, 1_000, "the wrap lands on the clock's id");
+    assert_eq!(second, 1_001, "counting resumes from the wrap");
 }
 
 #[test]
