@@ -196,6 +196,7 @@ pub(super) fn spans(
     // over further rows, `heads`); only a join that exists on disk is a
     // link, so two lines that merely touch make none.
     let heads = heads(lines, &cuts);
+    let joined_from = spans.len();
     for (at, line) in lines.iter().enumerate() {
         let Some((next, head)) = lines.get(at + 1).zip(heads.get(at + 1).cloned().flatten()) else {
             continue;
@@ -204,10 +205,13 @@ pub(super) fn spans(
             continue;
         }
         for &(from, to) in &cuts[at] {
-            if !(to == line.text.len() || line.text[to].is_whitespace()) {
+            // A colon the cut left off is the start of a line suffix that
+            // the lower row completes (`links.rs:` then `176-310`).
+            let colon = line.text.get(to) == Some(&':');
+            if !(colon || to == line.text.len() || line.text[to].is_whitespace()) {
                 continue;
             }
-            let word: String = line.text[from..to].iter().collect();
+            let word: String = line.text[from..to + usize::from(colon)].iter().collect();
             let joined = format!("{word}{}", head.text);
             let found = seen
                 .entry(joined.clone())
@@ -216,7 +220,7 @@ pub(super) fn spans(
             let Some((path, number, dir)) = found else {
                 continue;
             };
-            let mut cells = line.cells[from..to].to_vec();
+            let mut cells = line.cells[from..to + usize::from(colon)].to_vec();
             for &(index, from, to) in &head.pieces {
                 cells.extend_from_slice(&lines[index].cells[from..to]);
             }
@@ -228,6 +232,26 @@ pub(super) fn spans(
             });
         }
     }
+    // A joined link replaces the link of its upper part alone (`links.rs`
+    // with no line, under `links.rs:176-310`).
+    let joined: Vec<(usize, usize)> = spans
+        .iter()
+        .skip(joined_from)
+        .flat_map(|span| span.parts.iter())
+        .flat_map(|&(row, col, count)| (col..col + count).map(move |col| (row, col)))
+        .collect();
+    let covered = |span: &LinkSpan| {
+        span.parts
+            .iter()
+            .flat_map(|&(row, col, count)| (col..col + count).map(move |col| (row, col)))
+            .all(|cell| joined.contains(&cell))
+    };
+    let mut at = 0;
+    spans.retain(|span| {
+        let keep = at >= joined_from || !covered(span);
+        at += 1;
+        keep
+    });
     spans
 }
 
@@ -274,12 +298,12 @@ fn heads(lines: &[LogicalLine], cuts: &[Vec<(usize, usize)>]) -> Vec<Option<Head
     let mut heads: Vec<Option<Head>> = vec![None; lines.len()];
     for at in (0..lines.len()).rev() {
         let line = &lines[at];
-        if line.text.first().is_none_or(|c| c.is_whitespace()) {
-            continue;
-        }
         let shared = at > 0 && gutter(line).is_some() && gutter(&lines[at - 1]) == gutter(line);
         // Behind a shared gutter, its cell is no word to join.
-        let Some(&(from, to)) = cuts[at].iter().find(|&&(from, _)| !shared || from > 0) else {
+        let Some(&(from, to)) = cuts[at]
+            .iter()
+            .find(|&&(from, _)| !shared || lead(line).is_none_or(|at| from > at))
+        else {
             continue;
         };
         let mut head = Head {
@@ -301,10 +325,12 @@ fn heads(lines: &[LogicalLine], cuts: &[Vec<(usize, usize)>]) -> Vec<Option<Head
     heads
 }
 
-/// The gutter a row starts with: one character that is no letter or digit,
-/// then a space (`' `, `> `).
+/// The gutter a row shows after the margin it starts with: one character
+/// that is no letter or digit, then a space (a quote bar or `>`). A card's
+/// rows start with a space before the gutter.
 fn gutter(line: &LogicalLine) -> Option<char> {
-    match line.text.first_chunk() {
+    let at = lead(line)?;
+    match line.text.get(at..at + 2) {
         Some(&[c, after])
             if !c.is_whitespace() && !c.is_alphanumeric() && after.is_whitespace() =>
         {
@@ -312,6 +338,11 @@ fn gutter(line: &LogicalLine) -> Option<char> {
         }
         _ => None,
     }
+}
+
+/// Where a row's first character that is no space stands.
+fn lead(line: &LogicalLine) -> Option<usize> {
+    line.text.iter().position(|c| !c.is_whitespace())
 }
 /// Whether `next` is the row directly below the last row `line` draws on.
 fn follows(next: &LogicalLine, line: &LogicalLine) -> bool {
@@ -504,10 +535,10 @@ mod tests {
             "tuwrapped",
             &["Dev/github/gentle-shell-gpui/crates/app/src/features/terminal/mod.rs"],
         );
-        let first = "▎ ~/Dev/github/gentle-shell-gpui/crates/app/src/features/termin";
+        let first = " ▎ ~/Dev/github/gentle-shell-gpui/crates/app/src/features/termin";
         let tail = "al/mod.rs";
         for at in [668, 6356] {
-            let rest = format!("▎ {tail}:{at}-{}", at + 29);
+            let rest = format!(" ▎ {tail}:{at}-{}", at + 29);
             let mut seen = HashMap::new();
             let spans = spans(
                 &[row(&format!("{first}  ctrl+o to expand"), 0), row(&rest, 1)],
@@ -524,12 +555,47 @@ mod tests {
             assert_eq!(
                 spans[0].parts,
                 [
-                    (0, 2, first.chars().count() - 2),
-                    (1, 2, rest.chars().count() - 2)
+                    (0, 3, first.chars().count() - 3),
+                    (1, 3, rest.chars().count() - 3)
                 ],
                 "the path's parts, from after the gutter of each row"
             );
         }
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// S5: the wrap falls after the colon of a line suffix (`links.rs:` then
+    /// `176-310`): the colon is no separator there, the suffix completes on
+    /// the lower row and the link is one over both rows.
+    #[test]
+    fn a_line_suffix_split_after_its_colon_is_one_link() {
+        let home = folder(
+            "tucolon",
+            &["Dev/github/gentle-shell-gpui/crates/app/src/features/terminal/links.rs"],
+        );
+        let first = " ▎ ~/Dev/github/gentle-shell-gpui/crates/app/src/features/terminal/links.rs:";
+        let rest = " ▎ 176-310";
+        let mut seen = HashMap::new();
+        let spans = spans(
+            &[row(first, 0), row(rest, 1)],
+            Path::new("/nowhere"),
+            Some(&home),
+            &mut seen,
+        );
+        assert_eq!(spans.len(), 1, "the path over two rows is one link");
+        assert_eq!(
+            spans[0].path,
+            home.join("Dev/github/gentle-shell-gpui/crates/app/src/features/terminal/links.rs")
+        );
+        assert_eq!(spans[0].line, Some(176));
+        assert_eq!(
+            spans[0].parts,
+            [
+                (0, 3, first.chars().count() - 3),
+                (1, 3, rest.chars().count() - 3)
+            ],
+            "the colon belongs to the upper part"
+        );
         std::fs::remove_dir_all(&home).unwrap();
     }
 
@@ -544,9 +610,9 @@ mod tests {
         let path = "~/Dev/github/gentle-shell-gpui/crates/app/src/features/terminal/mod.rs";
         let (a, b, c) = (&path[..25], &path[25..50], &path[50..]);
         let lines = [
-            row(&format!("▎ {a}"), 0),
-            row(&format!("▎ {b}"), 1),
-            row(&format!("▎ {c}"), 2),
+            row(&format!(" ▎ {a}"), 0),
+            row(&format!(" ▎ {b}"), 1),
+            row(&format!(" ▎ {c}"), 2),
         ];
         let mut seen = HashMap::new();
         let spans = spans(&lines, Path::new("/nowhere"), Some(&home), &mut seen);
@@ -554,7 +620,7 @@ mod tests {
         assert_eq!(spans[0].path, home.join(&path[2..]));
         assert_eq!(
             spans[0].parts,
-            [(0, 2, 25), (1, 2, 25), (2, 2, path.len() - 50)],
+            [(0, 3, 25), (1, 3, 25), (2, 3, path.len() - 50)],
             "a run per row, from after its gutter"
         );
         std::fs::remove_dir_all(&home).unwrap();
