@@ -1008,16 +1008,17 @@ impl TerminalView {
     fn send(&self, bytes: Cow<'static, [u8]>) -> bool {
         if let Some(pty) = &self.pty {
             // corcovado queues the message before waking the PTY machine's
-            // poll (its `Sender::send` is the queue's push, then a readiness
-            // toggle), and a toggle that fails still leaves the bytes
-            // queued: the machine drains them on its next wake — its own
-            // output, a timer, a resize — so they do reach the program,
-            // late. A press sent that way counts as delivered, so the
-            // view holds it and reports the release the program waits
-            // for; treating it as undelivered would start a local
-            // selection over a press the program holds, with no held
-            // button to release. Only a disconnect never queued the
-            // bytes at all.
+            // poll (its `Sender::send` is the queue's push, then a
+            // readiness toggle), and a toggle that fails still leaves
+            // the bytes queued: the machine drains them on its next wake
+            // — the PTY's own output, a child exit, or a synchronized-
+            // update deadline — and until then later sends don't wake it
+            // either, so they do reach the program, late. A press sent
+            // that way counts as delivered, so the view holds it and
+            // reports the release the program waits for; treating it as
+            // undelivered would start a local selection over a press
+            // the program holds, with no held button to release. Only
+            // a disconnect never queued the bytes at all.
             matches!(pty.send(Msg::Input(bytes)), Ok(()) | Err(SendError::Io(_)))
         } else {
             self.relay
@@ -1529,8 +1530,15 @@ impl TerminalView {
             // A press the program received clears a selection the pane
             // finished, but never one its own gesture is still making:
             // the next move of a Shift drag in progress still has it to
-            // extend — a Right press meanwhile, Shift let go of first,
-            // is the program's, never the end of the pane's gesture.
+            // extend. A reported Left press, though, proves the pane's
+            // own Left gesture is over — its release was missed, the pane
+            // not rendered to hear it — so the selecting it left is stale:
+            // it ends, the old selection clears like one a reported click
+            // always cleared, and the drag that follows reports to the
+            // program instead of extending it.
+            if button == Some(0) && self.selecting {
+                self.end_selecting(cx);
+            }
             if !self.selecting && self.term.lock().selection.take().is_some() {
                 cx.notify();
             }
@@ -4491,7 +4499,7 @@ mod tests {
             "the reported press erased the selection its drag was still making"
         );
         // The drag's next move still extends its selection.
-        let end = cell_center(&view, &cx, 1, 8);
+        let end = cell_center(&view, &cx, 1, 8) + point(px(2.), px(0.));
         cx.simulate_mouse_move(end, Some(MouseButton::Left), shift);
         assert!(
             view.read_with(&cx, |view, _| {
@@ -4520,6 +4528,48 @@ mod tests {
             !has_selection(&view, &cx),
             "the reported click kept the completed selection"
         );
+    }
+
+    /// A reported Left press proves the pane's own Left gesture is over:
+    /// a second one can't arrive before the first's release, which the
+    /// pane missed (it wasn't rendered) — the selecting it left is stale.
+    /// The press ends it, the old selection clears like one a reported
+    /// click always cleared, and the drag that follows reports to the
+    /// program instead of extending it. A reported Right press keeps the
+    /// pane's own gesture (the test above).
+    #[gpui::test]
+    fn a_reported_left_press_ends_a_stale_selecting_and_its_drag_reports(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, mut cx, peer) = relay_pane(cx);
+        program_enables(&view, &mut cx, &peer, b"\x1b[?1002;1006h");
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        let start = cell_center(&view, &cx, 1, 2);
+        let middle = cell_center(&view, &cx, 1, 6);
+        cx.simulate_mouse_down(start, MouseButton::Left, shift);
+        cx.simulate_mouse_move(middle, Some(MouseButton::Left), shift);
+        assert!(
+            has_selection(&view, &cx),
+            "the Shift gesture did not select"
+        );
+        // No buttonless move between them, so nothing ends the stale
+        // selecting first: the Left press with Shift let go of is the
+        // program's, and its own Left release was missed.
+        cx.simulate_mouse_down(middle, MouseButton::Left, Modifiers::none());
+        writes(&peer, b"\x1b[<0;7;2M");
+        assert!(
+            !has_selection(&view, &cx),
+            "the reported Left press kept the stale selection"
+        );
+        // The drag that follows is the program's, not the dead
+        // selection's to extend.
+        let end = cell_center(&view, &cx, 1, 8);
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+        writes(&peer, b"\x1b[<32;9;2M\x1b[<0;9;2m");
     }
 
     /// A renamed release of the pane's own Left gesture — a Shift+Left
