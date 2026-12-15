@@ -68,8 +68,13 @@ pub fn register(cx: &mut App) {
                 kind: PaneKind::File,
                 view: view.into(),
                 focus,
+                // "Edit here" holds the file's buffer: closing the pane or
+                // quitting asks first while it has unsaved edits.
+                unsaved: {
+                    let view = title_view.clone();
+                    Some(Rc::new(move |cx: &App| view.read(cx).has_unsaved()))
+                },
                 title: Rc::new(move |cx: &App| title_view.read(cx).title()),
-                unsaved: None,
             }
         });
     let commit_diff: crate::shared::pane::CommitDiffFactory =
