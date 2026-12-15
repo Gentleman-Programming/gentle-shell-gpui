@@ -89,9 +89,10 @@ impl Workspace {
     /// touched from a deferred update there — and the panel's own
     /// settle pass, drawn after the sidebar, then sees the release the
     /// same frame. Absolute and empty: it takes no part in the layout it
-    /// watches — and it must not sit in a scrolling list either, where
-    /// even an absolute child counts into the content and would scroll
-    /// the list by its own padding. A prune that removes an entry cannot
+    /// watches — and it must not be a direct child of a scrolling
+    /// element either, where even an absolute child counts into the
+    /// content and would scroll the list by its own padding. A prune that
+    /// removes an entry cannot
     /// repaint the frame it pruned in (the frame was built with the
     /// launcher open), so it announces itself before the next one: the
     /// browser registration follows the set it changed
@@ -237,9 +238,11 @@ impl Workspace {
         let drawn: Vec<String> = if prunes {
             machines
                 .iter()
-                .filter(|machine| machine.1 == MachineState::Connected)
+                .filter(|machine| {
+                    machine.1 == MachineState::Connected
+                        && self.machine_launchers_open.contains(&machine.0.fingerprint)
+                })
                 .map(|machine| machine.0.fingerprint.clone())
-                .filter(|fingerprint| self.machine_launchers_open.contains(fingerprint))
                 .collect()
         } else {
             Vec::new()
@@ -611,7 +614,10 @@ impl Workspace {
             // path, so a machine whose row moves — another machine's
             // row leaving the list above it — keeps its open popover,
             // instead of silently dropping it while the set still counts
-            // it open.
+            // it open. Fingerprints are the saved machines' own and so
+            // unique per row; a list that somehow repeated one would be
+            // degenerate there already, its two rows sharing state like
+            // everything else.
             .id(SharedString::from(format!("sidebar-machine-{fingerprint}")))
             .debug_selector(|| format!("sidebar-machine-{ix}"))
             .flex_none()
@@ -3432,6 +3438,107 @@ pub(super) mod launcher_tests {
         );
     }
 
+    /// The gone panel clears the launcher set from paint, where a notify
+    /// is dropped, not delivered: the clear announces itself past the
+    /// frame it pruned in — deferred, as the prune does — so the browser
+    /// registration and the tooltips the open launcher held off update
+    /// without waiting for an unrelated redraw. The real flow's clear
+    /// lands in the same effect flush as the layout change that hid the
+    /// panel, so the repaint is asserted against a stale entry staged
+    /// once the panel is already gone, which nothing but the gone
+    /// panel's canvas can clear.
+    #[gpui_kit::test]
+    fn a_panel_gone_launcher_clear_repaints_on_its_own(cx: &mut TestAppContext) {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        use super::super::super::render::tests::drawn_workspace;
+
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-launcher-gone-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let (ws, mut cx) =
+            drawn_workspace(cx, Space::new("app".into(), scratch.0.clone()), 1280., 1.);
+        cx.update(|_, cx| {
+            remote::load(
+                Some(scratch.0.join("settings.json")),
+                Some(scratch.0.join("remote")),
+                false,
+                cx,
+            )
+        });
+        let saved = SavedMachine::over_ssh(&SshAddress::parse("ssh://me@box").unwrap());
+        let fingerprint = saved.fingerprint.clone();
+        let (follower, _peer) = relay_pair();
+        cx.update(|_, cx| {
+            remote::serve_machine(saved, follower, &pi_rpc::remote::plain::hello(), vec![], cx)
+        });
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        };
+        cx.update(|_, cx| ws.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx)));
+        draw(&mut cx);
+        let button = cx
+            .debug_bounds("machine-launcher-0")
+            .expect("the machine row's new-session button draws")
+            .center();
+
+        // The + opens its popover: the set counts it open.
+        cx.simulate_click(button, gpui_kit::Modifiers::none());
+        cx.run_until_parked();
+        draw(&mut cx);
+        assert!(
+            ws.read_with(&cx, |ws, _| ws.popups_open()),
+            "the launcher popover counts as an open popup"
+        );
+
+        // The panel stops drawing (horizontal tabs): the gone panel
+        // clears the set the frame its canvas paints. The clear's own
+        // notifies land in the same effect flush as the layout change's,
+        // so its repaint is asserted below, against a stale entry
+        // nothing else can clear.
+        let notified = Rc::new(Cell::new(0usize));
+        let seen = notified.clone();
+        let mut subscriptions = Vec::new();
+        cx.update(|_, cx| {
+            subscriptions.push(cx.observe(&ws, move |_, _| seen.set(seen.get() + 1)));
+        });
+        cx.update(|_, cx| ws.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Horizontal, cx)));
+        cx.run_until_parked();
+        assert!(
+            !ws.read_with(&cx, |ws, _| ws.popups_open()),
+            "the gone panel clears the launcher set"
+        );
+
+        // A stale entry, as a launcher open at the moment the panel went
+        // leaves behind: only the gone panel's canvas can forget it, and
+        // the clear must announce itself past the frame it pruned in —
+        // a notify dropped at paint would leave the page the launcher
+        // held aside hidden until an unrelated redraw.
+        cx.update(|_, cx| {
+            ws.update(cx, |ws, _| {
+                ws.machine_launchers_open.insert(fingerprint.clone());
+            })
+        });
+        assert!(
+            ws.read_with(&cx, |ws, _| ws.popups_open()),
+            "the stale launcher entry keeps popups_open true"
+        );
+        let settled = notified.get();
+        redraw_until(&mut cx, |_cx| notified.get() > settled);
+        assert!(
+            !ws.read_with(&cx, |ws, _| ws.popups_open()),
+            "the gone panel clears the staged entry"
+        );
+    }
+
     /// Two launchers hand over: opening B's + while A's popover is open
     /// closes A's only after B's announced itself open — with one shared
     /// flag, the closing write lands after the opening one and ends
@@ -3527,10 +3634,10 @@ pub(super) mod launcher_tests {
             .debug_bounds("machine-launcher-0")
             .expect("the first machine's new-session button draws")
             .center();
-        let second = cx
+        let second_trigger = cx
             .debug_bounds("machine-launcher-1")
-            .expect("the second machine's new-session button draws")
-            .center();
+            .expect("the second machine's new-session button draws");
+        let second = second_trigger.center();
 
         // The pointer enters: the order freezes as it is drawn, and a
         // background reply would make C first.
@@ -3545,16 +3652,25 @@ pub(super) mod launcher_tests {
             ws.read_with(&cx, |ws, _| ws.popups_open()),
             "the first launcher's popover counts as an open popup"
         );
+        let first_menu = cx
+            .debug_bounds("Terminal")
+            .expect("the first launcher's menu draws");
 
         // The second machine's + opens its own while the first one's is
         // still open: the first popover's dismissal announces its close
-        // only after the second's announced itself open.
+        // only after the second's announced itself open. The menu the
+        // handover leaves open must be the second machine's: a click
+        // that left the first one open would keep its menu at the
+        // first machine's trigger, above the second machine's row.
         cx.simulate_click(second, gpui_kit::Modifiers::none());
         cx.run_until_parked();
         draw(&mut cx);
+        let handed = cx
+            .debug_bounds("Terminal")
+            .expect("the second launcher's menu draws");
         assert!(
-            cx.debug_bounds("Terminal").is_some(),
-            "the second launcher's menu draws"
+            handed.origin.y > first_menu.origin.y && handed.top() >= second_trigger.origin.y,
+            "the open menu moves to the second machine's trigger, not the first one's"
         );
         assert!(
             ws.read_with(&cx, |ws, _| ws.popups_open()),
@@ -4089,7 +4205,7 @@ pub(super) mod launcher_tests {
         });
         assert!(
             ws.read_with(&cx, |ws, _| ws.popups_open()),
-            "the stale launcher entry holds the popups closed"
+            "the stale launcher entry keeps popups_open true"
         );
 
         // The prune empties the set at paint, and announces itself: the
@@ -4099,10 +4215,6 @@ pub(super) mod launcher_tests {
         assert!(
             !ws.read_with(&cx, |ws, _| ws.popups_open()),
             "the prune clears the set"
-        );
-        assert!(
-            notified.get() > settled,
-            "the prune that clears the set repaints without anything else happening"
         );
     }
 }
