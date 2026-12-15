@@ -1389,13 +1389,17 @@ impl TerminalView {
 
     /// Report `button` at `position` to the shell's program when it asked
     /// for mouse reporting, through [`Self::write`]'s path so a relay pane
-    /// reports too. The program's screen cell it heard (the pane's view of
-    /// it, offset by the scrollback it shows), or `None` when it heard
-    /// nothing: it asked for no mouse reporting — or none any more, the
-    /// pane's paint not yet telling so — its shell exited, the pointer is
-    /// over the scrollback (a press there isn't the program's), or nothing
-    /// was left to receive the bytes — while a release still reaches it,
-    /// at its screen's top row.
+    /// reports too. `motion` tells whether `button` is a motion code, whose
+    /// drag and motion bits are re-checked on the mode as it is now: a
+    /// program that switched, say, from all-motion (1003) to click-only
+    /// (1000) before the pane's next paint must not hear the motion its
+    /// stale paint promised. The program's screen cell it heard (the pane's
+    /// view of it, offset by the scrollback it shows), or `None` when it
+    /// heard nothing: it asked for no mouse reporting — or none any more,
+    /// the pane's paint not yet telling so — its shell exited, the pointer
+    /// is over the scrollback (a press there isn't the program's), a motion
+    /// its live mode no longer takes, or nothing was left to receive the
+    /// bytes — while a release still reaches it, at its screen's top row.
     fn report_mouse(
         &self,
         mode: Mode,
@@ -1403,6 +1407,7 @@ impl TerminalView {
         modifiers: Modifiers,
         button: u8,
         release: bool,
+        motion: bool,
     ) -> Option<(usize, usize)> {
         if self.exited || !mode.intersects(Mode::MOUSE_MODE) {
             return None;
@@ -1412,6 +1417,20 @@ impl TerminalView {
         // have turned reporting off since, before the pane repainted.
         let mode = term.mode();
         if !mode.intersects(Mode::MOUSE_MODE) {
+            return None;
+        }
+        // A motion's drag and motion bits on that mode too, with a
+        // cell that changed (the caller saw to that) and a held drag
+        // in `button` (35: none): a click-only program never hears
+        // motion, however its stale paint promised it.
+        if motion
+            && !gentle_core::terminal_mouse::report_motion(
+                mode.contains(Mode::MOUSE_DRAG),
+                mode.contains(Mode::MOUSE_MOTION),
+                button != 35,
+                true,
+            )
+        {
             return None;
         }
         let (row, col, _) = self.geometry.borrow().cell_at(position);
@@ -1450,7 +1469,8 @@ impl TerminalView {
             && mode.intersects(Mode::MOUSE_MODE)
             && !event.modifiers.shift
         {
-            reported = self.report_mouse(mode, event.position, event.modifiers, button, false);
+            reported =
+                self.report_mouse(mode, event.position, event.modifiers, button, false, false);
             if let Some(cell) = reported {
                 self.reported_buttons.press(button);
                 self.geometry.borrow_mut().last_mouse_cell = Some(cell);
@@ -1507,13 +1527,15 @@ impl TerminalView {
         // the terminal's lock would make each wait for the shell's output.
         let mode = self.geometry.borrow().mode;
         if !self.selecting && !event.modifiers.shift && mode.intersects(Mode::MOUSE_MODE) {
-            // A detached relay pane has nothing left to receive reports:
-            // none is worth the terminal's lock.
-            if self
-                .relay
-                .as_ref()
-                .is_some_and(|relay| relay.connection.is_none())
-            {
+            // A relay pane with nothing left to receive reports — its
+            // connection gone, or closing while its user ends the
+            // terminal — has none worth the terminal's lock either.
+            if self.relay.as_ref().is_some_and(|relay| {
+                relay
+                    .connection
+                    .as_ref()
+                    .is_none_or(|connection| connection.closing())
+            }) {
                 return;
             }
             let button = event.pressed_button.and_then(Self::mouse_button);
@@ -1538,9 +1560,14 @@ impl TerminalView {
                 mode.contains(Mode::MOUSE_MOTION),
                 motion_code != 35,
                 Some(cell) != last,
-            ) && let Some(reported) =
-                self.report_mouse(mode, event.position, event.modifiers, motion_code, false)
-            {
+            ) && let Some(reported) = self.report_mouse(
+                mode,
+                event.position,
+                event.modifiers,
+                motion_code,
+                false,
+                true,
+            ) {
                 // Only a motion the program received counts: one it
                 // couldn't (the scrollback under the pointer, its mode
                 // since turned off) leaves the cell eligible again.
@@ -1592,7 +1619,15 @@ impl TerminalView {
         if !released.reported.is_empty() {
             let mode = self.term.lock().mode();
             for button in released.reported {
-                self.report_mouse(mode, event.position, event.modifiers, button, true);
+                // The release told the program where the pointer is: a
+                // move within its cell isn't one it hasn't heard, and
+                // the first move into the cell an earlier press was at
+                // is.
+                if let Some(cell) =
+                    self.report_mouse(mode, event.position, event.modifiers, button, true, false)
+                {
+                    self.geometry.borrow_mut().last_mouse_cell = Some(cell);
+                }
             }
         }
         if event.button != MouseButton::Left && !released.local_left {
@@ -3935,6 +3970,23 @@ mod tests {
         writes(&peer, b"\x1b[<0;3;2M\x1b[<32;7;2M");
     }
 
+    /// macOS renames a Ctrl+drag's buttons: the press arrives as the
+    /// right one, its moves as the left one — a name the press never
+    /// had. The drag the program holds decides, as its release does, so
+    /// the motion it hears carries the right button: without that, a
+    /// drag-only program (1002) would hear no motion of the drag at all.
+    #[gpui::test]
+    fn a_renamed_drag_moves_as_the_button_the_program_holds(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, peer) = relay_pane(cx);
+        program_enables(&view, &mut cx, &peer, b"\x1b[?1002;1006h");
+        let start = cell_center(&view, &cx, 1, 2);
+        let end = cell_center(&view, &cx, 1, 6);
+        cx.simulate_mouse_down(start, MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(end, MouseButton::Right, Modifiers::none());
+        writes(&peer, b"\x1b[<2;3;2M\x1b[<34;7;2M\x1b[<2;7;2m");
+    }
+
     /// A remote pane whose program owns the mouse receives its right-clicks,
     /// so the pane's menu stays closed; Shift+right-click keeps the press
     /// the pane's own, and the menu opens — and takes focus — with nothing
@@ -3984,7 +4036,8 @@ mod tests {
     /// A Shift gesture over a reported right press still held ends
     /// cleanly: its left release is the end of the local gesture, not a
     /// misnamed release of the right button's, and it ends the pane's
-    /// selecting, so hover motion reaches the program again.
+    /// selecting, so motion reaches the program again — as the right
+    /// drag the program still holds.
     #[gpui::test]
     fn a_shift_gesture_over_a_held_reported_press_ends_cleanly(cx: &mut gpui::TestAppContext) {
         let (view, mut cx, peer) = relay_pane(cx);
@@ -4004,7 +4057,7 @@ mod tests {
             "the Shift gesture did not select"
         );
         cx.simulate_mouse_move(cell_center(&view, &cx, 1, 4), None, Modifiers::none());
-        writes(&peer, b"\x1b[<2;3;2M\x1b[<35;5;2M");
+        writes(&peer, b"\x1b[<2;3;2M\x1b[<34;5;2M");
     }
 
     /// A renamed release of the pane's own Left gesture — a Shift+Left
@@ -4181,6 +4234,32 @@ mod tests {
         );
     }
 
+    /// A relay pane whose connection is closing — its user chose End
+    /// terminal — has nothing left to receive reports either, like a
+    /// detached one: its moves must not take the terminal's lock, which
+    /// the shell's output may hold, for motion at the display's rate.
+    #[gpui::test]
+    fn a_move_on_a_closing_relay_does_not_wait_for_the_terminal(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, peer) = relay_pane(cx);
+        program_enables(&view, &mut cx, &peer, b"\x1b[?1003;1006h");
+        view.read_with(&cx, |view, _| {
+            view.relay
+                .as_ref()
+                .and_then(|relay| relay.connection.as_ref())
+                .expect("the pane is attached")
+                .end()
+                .unwrap();
+        });
+        let waited = {
+            let at = cell_center(&view, &cx, 5, 2);
+            move_without_term_lock(&view, &mut cx, at)
+        };
+        assert!(
+            waited < std::time::Duration::from_millis(500),
+            "the move on the closing relay waited {waited:?} for the terminal"
+        );
+    }
+
     /// The user ends the relay: while its connection is closing it takes
     /// input silently (remote's `input` returns Ok without sending), so a
     /// press delivers to nothing — it falls back to the pane's own
@@ -4290,6 +4369,74 @@ mod tests {
         writes_nothing(&peer);
     }
 
+    /// The mode a move reads is the one painted, for pace; the drag and
+    /// motion bits its report obeys are the ones live: a program that
+    /// switched from all-motion (1003) to click-only (1000) before the
+    /// pane's next paint must never hear the motion its stale paint
+    /// promised — the same instant its engine would tell the pane.
+    #[gpui::test]
+    fn a_motion_after_the_program_dropped_to_click_only_reporting_is_not_sent(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, mut cx, peer) = relay_pane(cx);
+        program_enables(&view, &mut cx, &peer, b"\x1b[?1003;1006h");
+        cx.simulate_mouse_move(cell_center(&view, &cx, 1, 2), None, Modifiers::none());
+        writes(&peer, b"\x1b[<35;3;2M");
+        // Click-only (1000), applied to the term by hand: told only
+        // later, as its engine would.
+        view.read_with(&cx, |view, _| {
+            Processor::default().advance(&mut *view.term.lock(), b"\x1b[?1000h");
+        });
+        view.read_with(&cx, |view, _| {
+            use rio_vt::crosswords::Mode;
+            assert!(
+                view.geometry.borrow().mode.contains(Mode::MOUSE_MOTION),
+                "the pane's paint no longer promises motion"
+            );
+            assert!(
+                !view.term.lock().mode().contains(Mode::MOUSE_MOTION),
+                "the program never dropped motion reporting"
+            );
+        });
+        cx.simulate_mouse_move(cell_center(&view, &cx, 1, 4), None, Modifiers::none());
+        writes_nothing(&peer);
+    }
+
+    /// The same live re-check keeps a drag the program received moving:
+    /// switching from all-motion (1003) to drag-only (1002) before the
+    /// pane's next paint must not drop the held drag's motion with the
+    /// stale motion bit.
+    #[gpui::test]
+    fn a_held_drag_keeps_reporting_after_the_program_dropped_to_drag_only_reporting(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, mut cx, peer) = relay_pane(cx);
+        program_enables(&view, &mut cx, &peer, b"\x1b[?1003;1006h");
+        let start = cell_center(&view, &cx, 1, 2);
+        let end = cell_center(&view, &cx, 1, 6);
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        writes(&peer, b"\x1b[<0;3;2M");
+        // Drag-only (1002), applied to the term by hand: told only
+        // later, as its engine would.
+        view.read_with(&cx, |view, _| {
+            Processor::default().advance(&mut *view.term.lock(), b"\x1b[?1002h");
+        });
+        view.read_with(&cx, |view, _| {
+            use rio_vt::crosswords::Mode;
+            assert!(
+                view.geometry.borrow().mode.contains(Mode::MOUSE_MOTION),
+                "the pane's paint no longer promises motion"
+            );
+            assert!(
+                view.term.lock().mode().contains(Mode::MOUSE_DRAG),
+                "the program never asked for drags"
+            );
+        });
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+        writes(&peer, b"\x1b[<32;7;2M\x1b[<0;7;2m");
+    }
+
     /// A program that turns reporting off and on again within one record
     /// (nothing the pane could paint in between sees it off) starts a
     /// mode session that hasn't heard any cell: the motion within the
@@ -4314,6 +4461,39 @@ mod tests {
             view.osc_title.as_deref() == Some("again")
         });
         cx.simulate_mouse_move(cell_center(&view, &cx, 1, 2), None, Modifiers::none());
+        writes(&peer, b"\x1b[<35;3;2M");
+    }
+
+    /// A release the program receives tells it where the pointer is: the
+    /// motion dedup follows it there, so a move within the released cell
+    /// isn't reported as one the program hasn't heard — and the first
+    /// move into the cell an earlier press was at is.
+    #[gpui::test]
+    fn a_delivered_release_tells_the_motion_dedup_where_the_pointer_is(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, mut cx, peer) = relay_pane(cx);
+        program_enables(&view, &mut cx, &peer, b"\x1b[?1003;1006h");
+        let start = cell_center(&view, &cx, 1, 2);
+        let end = cell_center(&view, &cx, 1, 6);
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        writes(&peer, b"\x1b[<0;3;2M");
+        // The Shift gesture moves the pointer without the program hearing
+        // motion of it; its release reaches the program at the new cell.
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), shift);
+        cx.simulate_mouse_up(end, MouseButton::Left, shift);
+        writes(&peer, b"\x1b[<0;7;2m");
+        // A move within the released cell is the repeat the release
+        // already told the program about.
+        cx.simulate_mouse_move(end + point(px(1.), px(1.)), None, Modifiers::none());
+        writes_nothing(&peer);
+        // The cell the press was at is one the program hasn't heard since:
+        // the move into it reports.
+        cx.simulate_mouse_move(start, None, Modifiers::none());
         writes(&peer, b"\x1b[<35;3;2M");
     }
 

@@ -107,6 +107,12 @@ impl ReportedButtons {
     pub fn motion_code(&self, button: Option<u8>) -> u8 {
         match button {
             Some(button) if button < 3 && self.reported & (1 << button) != 0 => button | 32,
+            // The gesture the program holds decides, not the name the
+            // move arrived under: macOS renames a Ctrl+drag's press to
+            // the right button and its moves to the left one, so a held
+            // reported button — the lowest one — moves the drag, a
+            // release's rule followed by its motion.
+            _ if self.reported != 0 => (self.reported.trailing_zeros() | 32) as u8,
             _ => 35,
         }
     }
@@ -189,8 +195,30 @@ mod tests {
         assert_eq!(buttons.motion_code(Some(2)), 35);
         buttons.press(0);
         assert_eq!(buttons.motion_code(Some(0)), 32);
-        assert_eq!(buttons.motion_code(Some(2)), 35);
+        // The held left drag moves even under the right button's name.
+        assert_eq!(buttons.motion_code(Some(2)), 32);
         assert_eq!(buttons.release(0).reported, [0]);
+    }
+
+    #[test]
+    fn a_renamed_drag_moves_as_the_button_the_program_holds() {
+        // macOS renames a Ctrl+drag's buttons: the press arrives as the
+        // right one, its moves as the left one — a name the press never
+        // had. The gesture the program holds decides, as its release
+        // does, so the motion it hears carries the held reported
+        // button, whatever name the move arrived under.
+        let mut buttons = ReportedButtons::default();
+        buttons.press(2);
+        assert_eq!(buttons.motion_code(Some(0)), 34);
+        assert_eq!(buttons.motion_code(None), 34);
+        // A button named and held moves it; another held one does too.
+        buttons.press(0);
+        assert_eq!(buttons.motion_code(Some(0)), 32);
+        assert_eq!(buttons.motion_code(Some(2)), 34);
+        // Nothing held: the move is the hover it is.
+        assert_eq!(buttons.release(0).reported, [0]);
+        assert_eq!(buttons.release(2).reported, [2]);
+        assert_eq!(buttons.motion_code(Some(0)), 35);
     }
 
     #[test]
