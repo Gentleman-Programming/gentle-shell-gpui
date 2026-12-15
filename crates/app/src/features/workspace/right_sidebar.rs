@@ -547,13 +547,16 @@ impl Workspace {
         if let Some((_, view)) = &self.sidebar_history {
             view.update(cx, |view, cx| view.set_integrated_git(integrated, cx));
         }
-        self.tab_layout = p.tab_layout;
-        // The preset flips the compact state itself, without the
-        // compact toggle — the two presentations walk different orders,
-        // so the flip ends a keyboard run
+        // The preset switches the tab placement and flips the compact
+        // state itself, without `set_tab_layout` or the compact
+        // toggle — while grouped, the two presentations walk different
+        // orders, so either switch ends a keyboard run
         // ([`Workspace::workspace_cycle`]) here too, before the preset's
         // first repaint, not at it.
-        if self.sidebar_compact != p.navigation_compact() {
+        let placement_switched = self.tab_layout != p.tab_layout;
+        let compact_switched = self.sidebar_compact != p.navigation_compact();
+        self.tab_layout = p.tab_layout;
+        if placement_switched || compact_switched {
             self.workspace_cycle = None;
         }
         self.sidebar_compact = p.navigation_compact();

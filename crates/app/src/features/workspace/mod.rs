@@ -74,6 +74,7 @@ mod spaces;
 mod stages;
 pub(crate) mod tab_order;
 mod tab_panel;
+use tab_panel::NavigatorPresentation;
 mod tabs;
 mod view;
 mod which_key;
@@ -820,15 +821,17 @@ pub struct Workspace {
     /// the moment it stops, which releases the freeze anyway).
     tab_panel_bounds: Option<Bounds<Pixels>>,
     /// The order a run of Next / Previous workspace is walking, with
-    /// the sidebar query it began under: a visit updates the stamps the
-    /// sorted orders read, so each step would otherwise re-sort the
-    /// list under itself ([`Workspace::step_workspace`]). Any other
-    /// switch, a change in the workspace list, in the order setting or
-    /// in any tab's activity (a message sent or a reply finishing
-    /// anywhere) ends the run — and so does a change in the sidebar
-    /// query, decided at the step from the live query
-    /// ([`Workspace::step_workspace`]). `None` outside a run.
-    workspace_cycle: Option<(Vec<usize>, String)>,
+    /// the sidebar query and the navigator presentation it began
+    /// under: a visit updates the stamps the sorted orders read, so
+    /// each step would otherwise re-sort the list under itself
+    /// ([`Workspace::step_workspace`]). Any other switch, a change in
+    /// the workspace list, in the order setting or in any tab's
+    /// activity (a message sent or a reply finishing anywhere) ends
+    /// the run — and so does a change in the sidebar query or in the
+    /// navigator presentation, decided at the step from the live query
+    /// and the live presentation ([`Workspace::step_workspace`]).
+    /// `None` outside a run.
+    workspace_cycle: Option<(Vec<usize>, String, NavigatorPresentation)>,
 }
 
 impl EventEmitter<WorkspaceEvent> for Workspace {}

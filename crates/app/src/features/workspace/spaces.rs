@@ -206,10 +206,13 @@ impl Workspace {
     /// is drawn: a fold or a compact switch (the toggle, a layout
     /// preset, or the window crossing the width that swaps the panel
     /// for the rail), and a switch between the horizontal strip and
-    /// the vertical sidebar. A change in the sidebar query ends the run at the
-    /// step, from the live query — the search filters the rows the
-    /// grouped walk holds (and its lifting folds sections again), and
-    /// the step can arrive before the frame that paints the change.
+    /// the vertical sidebar. A change in the sidebar query or in the
+    /// navigator presentation ends the run at the step, from the live
+    /// query and the live presentation — the search filters the rows
+    /// the grouped walk holds (and its lifting folds sections again),
+    /// a placement or width switch changes the order the run holds,
+    /// and the step can arrive before the frame that paints the
+    /// change.
     /// A workspace the walk doesn't hold — its section folded, its rows
     /// not on screen — is still left: the step nearest in the direction
     /// asked is taken ([`Workspace::step_from_folded`]).
@@ -219,12 +222,16 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // The run ends when the live query differs from the one it
-        // began under — decided here, not at the paint of the change:
-        // a step can arrive before the frame that paints it.
+        // The run ends when the live query or the live navigator
+        // presentation differs from the one it began under — decided
+        // here, not at the paint of the change: a step can arrive
+        // before the frame that paints it.
         let query = self.sidebar_query(cx);
+        let presentation = self.navigator_presentation(window, cx);
         let drawn = match self.workspace_cycle.take() {
-            Some((walked, began)) if began == query => walked,
+            Some((walked, began, began_under)) if began == query && began_under == presentation => {
+                walked
+            }
             _ => self.keyboard_workspace_order(window, cx),
         };
         let Some(at) = drawn.iter().position(|&index| index == self.current) else {
@@ -234,7 +241,7 @@ impl Workspace {
             // ends the run; this step keeps it going.
             if let Some(index) = self.step_from_folded(&drawn, forward, cx) {
                 self.switch_workspace(index, window, cx);
-                self.workspace_cycle = Some((drawn, query));
+                self.workspace_cycle = Some((drawn, query, presentation));
             }
             return;
         };
@@ -244,7 +251,7 @@ impl Workspace {
         {
             self.switch_workspace(index, window, cx);
             // The switch above ends the run; this step keeps it going.
-            self.workspace_cycle = Some((drawn, query));
+            self.workspace_cycle = Some((drawn, query, presentation));
         }
     }
 
@@ -1678,6 +1685,89 @@ mod tests {
         });
     }
 
+    /// The width ends the run at the step, not only at the paint of
+    /// the rail it swaps in: the resize alone changes the
+    /// presentation the next frame would draw, and a step can arrive
+    /// before that frame — the run began under the expanded panel,
+    /// and the step must walk the rail the width draws, not the
+    /// sections it took off the screen.
+    #[gpui::test]
+    fn the_width_compacting_the_rail_ends_the_run_before_its_paint(cx: &mut TestAppContext) {
+        use crate::features::workspaces::TabLayout;
+        use gentle_core::workspace_groups::{GroupStatus, WorkspaceGroupBy};
+
+        use super::super::render::tests::drawn_workspaces;
+        use crate::features::workspace::workspace_group;
+        use gpui_kit::{px, size};
+        // As the compact-toggle test: "needs" waits, "works" runs and
+        // "idle" rests, with Idle folded — the sections walk needs
+        // then works, while the rail walks every row in the flat
+        // drawn order.
+        cx.update(|cx| {
+            cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status));
+            cx.set_global(workspace_group::Folded(vec![GroupStatus::Idle]));
+        });
+        let (ws, mut cx) = drawn_workspaces(cx, spaces(&["needs", "works", "idle"]), 0, 1000., 1.);
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                for (at, needs_you, running) in [(0, true, false), (1, false, true)] {
+                    ws.switch_workspace(at, window, cx);
+                    ws.open_tab(
+                        PaneKind::Terminal,
+                        std::env::temp_dir(),
+                        None,
+                        None,
+                        window,
+                        cx,
+                    );
+                    let panes: Vec<_> = ws.spaces[at].tabs.iter().flat_map(Tab::leaves).collect();
+                    let pane = ws.panes.get_mut(&panes[0]).unwrap();
+                    pane.needs_you = needs_you;
+                    pane.running = running;
+                }
+                ws.switch_workspace(0, window, cx);
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+            })
+        });
+        draw(&mut cx);
+        // The run begins in the expanded panel: Next reaches "works".
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.on_next_workspace(&NextWorkspace, window, cx)
+            })
+        });
+        ws.read_with(&cx, |ws, _| assert_eq!(ws.current, 1));
+        // The window narrows and the step arrives in the same update,
+        // before the frame that would paint the rail: the run ends at
+        // the step, from the live presentation — the harness paints
+        // the window only at an update's end, so the last paint still
+        // records the expanded panel. The rail's flat order reaches
+        // "idle"; the captured sections' walk would wrap to "needs".
+        cx.update(|window, cx| {
+            window.resize(size(px(600.), px(600.)));
+            window.bounds_changed(cx);
+            ws.update(cx, |ws, cx| {
+                assert!(
+                    !ws.tab_list.rail_shown.get(),
+                    "no repaint drew the rail yet"
+                );
+                ws.on_next_workspace(&NextWorkspace, window, cx);
+            })
+        });
+        ws.read_with(&cx, |ws, _| {
+            assert_eq!(
+                ws.current, 2,
+                "the rail the width draws is walked, not the sections'"
+            )
+        });
+    }
+
     /// A layout preset that swaps the expanded panel for the rail ends
     /// a run too: apply_presentation flips the compact state itself,
     /// without the compact toggle, so the run ends there — before the
@@ -1760,6 +1850,92 @@ mod tests {
         });
     }
 
+    /// A preset that only switches the tab placement ends a run too:
+    /// `apply_presentation` changes the placement itself, without
+    /// `set_tab_layout`, and with the compact state the same on both
+    /// sides — so the run ends there, before the preset's first
+    /// repaint, not at it.
+    #[gpui::test]
+    fn a_preset_switching_to_horizontal_tabs_mid_run_ends_the_keyboard_run(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::features::workspaces::TabLayout;
+        use gentle_core::workspace_groups::{GroupStatus, WorkspaceGroupBy};
+
+        use super::super::render::tests::drawn_workspaces;
+        use crate::features::workspace::workspace_group;
+        // As the compact-toggle test: "needs" waits, "works" runs and
+        // "idle" rests, with Idle folded.
+        cx.update(|cx| {
+            cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status));
+            cx.set_global(workspace_group::Folded(vec![GroupStatus::Idle]));
+        });
+        let (ws, mut cx) = drawn_workspaces(cx, spaces(&["needs", "works", "idle"]), 0, 1000., 1.);
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                for (at, needs_you, running) in [(0, true, false), (1, false, true)] {
+                    ws.switch_workspace(at, window, cx);
+                    ws.open_tab(
+                        PaneKind::Terminal,
+                        std::env::temp_dir(),
+                        None,
+                        None,
+                        window,
+                        cx,
+                    );
+                    let panes: Vec<_> = ws.spaces[at].tabs.iter().flat_map(Tab::leaves).collect();
+                    let pane = ws.panes.get_mut(&panes[0]).unwrap();
+                    pane.needs_you = needs_you;
+                    pane.running = running;
+                }
+                ws.switch_workspace(0, window, cx);
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+            })
+        });
+        draw(&mut cx);
+        // The run begins in the expanded panel: Next reaches "works".
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.on_next_workspace(&NextWorkspace, window, cx)
+            })
+        });
+        ws.read_with(&cx, |ws, _| assert_eq!(ws.current, 1));
+        // The preset switches to the horizontal strip with the compact
+        // state unchanged on both sides — the placement switch alone
+        // must end the run before the repaint.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                let mut profiles = ws.presentation_snapshot(cx);
+                profiles.current_mut().tab_layout = TabLayout::Horizontal;
+                ws.apply_presentation(profiles, window, cx);
+            })
+        });
+        ws.read_with(&cx, |ws, _| {
+            assert!(!ws.sidebar_compact, "the compact state is unchanged");
+            assert!(
+                ws.workspace_cycle.is_none(),
+                "the placement switch ends the run before its repaint"
+            )
+        });
+        draw(&mut cx);
+        // The next step walks the strip's flat order and reaches
+        // "idle", not the wrap to "needs" the captured run would take.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.on_next_workspace(&NextWorkspace, window, cx)
+            })
+        });
+        ws.read_with(&cx, |ws, _| {
+            assert_eq!(ws.current, 2, "the strip's order is walked, not the run's")
+        });
+    }
+
     /// Switching between the vertical sidebar and the horizontal strip
     /// mid-run ends the run too, as a fold does: the two placements
     /// walk different orders — the sections' own, skipping the folded
@@ -1839,6 +2015,12 @@ mod tests {
         // and "idle", its section folded, steps to the drawn row
         // nearest forward — "needs".
         cx.update(|_, cx| ws.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx)));
+        ws.read_with(&cx, |ws, _| {
+            assert!(
+                ws.workspace_cycle.is_none(),
+                "switching back ends the run before its repaint"
+            )
+        });
         draw(&mut cx);
         cx.update(|window, cx| {
             ws.update(cx, |ws, cx| {

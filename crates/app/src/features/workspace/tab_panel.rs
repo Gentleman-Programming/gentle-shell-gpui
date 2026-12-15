@@ -119,11 +119,11 @@ impl Workspace {
             return;
         }
         self.cancel_workspace_rename_state(cx);
-        // The horizontal strip and the vertical sidebar walk different
-        // orders — the flat drawn one and the grouped sections' own —
-        // so a keyboard run ([`Workspace::workspace_cycle`]) ends with
-        // the switch, as a fold does: a step would otherwise keep
-        // walking the order the switch took off the screen.
+        // While grouped, the horizontal strip and the vertical sidebar
+        // walk different orders — the flat drawn one and the sections'
+        // own — so a keyboard run ([`Workspace::workspace_cycle`])
+        // ends with the switch, as a fold does: a step would otherwise
+        // keep walking the order the switch took off the screen.
         self.workspace_cycle = None;
         let was_open = self.navigation_visible();
         // The existing command to switch to vertical tabs opens the full
