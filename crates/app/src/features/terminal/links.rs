@@ -138,6 +138,17 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<String>
             .flatten()
     });
     if let Some(link) = link {
+        // A concealed label (SGR 8 inside the OSC 8) paints nothing where
+        // it sits: the user presses a cell that shows blank, so the
+        // destination it carries never opens — the same rule that keeps
+        // a concealed cell from joining a plain-text token.
+        let concealed = |pos: Pos| grid.style_of(&grid[pos]).flags.contains(StyleFlags::HIDDEN);
+        let wide_lead = square.wide() == Wide::Spacer && point.col.0 > 0;
+        if concealed(point)
+            || (wide_lead && concealed(Pos::new(point.row, Column(point.col.0 - 1))))
+        {
+            return None;
+        }
         return valid_http(link.uri()).then(|| link.uri().to_string());
     }
     let columns = term.columns();
@@ -433,6 +444,31 @@ mod tests {
         // what the user sees around it.
         never_opens("https://ex\x1b[8mample.test/x\x1b[28m");
         never_opens("one\x1b[8m two\x1b[28mhttps://example.test/x");
+    }
+
+    /// A concealed OSC 8 label (SGR 8 inside the link) paints nothing
+    /// where it sits: the user presses a cell that shows blank, so its
+    /// destination never opens — the rule the plain-text side already
+    /// follows, where a concealed cell never joins a token. The visible
+    /// cells of a partly concealed label still open: the user sees what
+    /// they press there.
+    #[test]
+    fn a_concealed_osc_8_label_opens_nothing() {
+        let term = terminal(
+            "\x1b]8;;https://dest.test/x\x1b\\\x1b[8mhidden\x1b[28m\x1b]8;;\x1b\\",
+            120,
+        );
+        for col in 0..6 {
+            assert_eq!(at(&term, 0, col), None, "{col}");
+        }
+        let term = terminal(
+            "\x1b]8;;https://dest.test/x\x1b\\vi\x1b[8msible\x1b[28m\x1b]8;;\x1b\\",
+            120,
+        );
+        for col in 0..7 {
+            let expected = (col < 2).then_some("https://dest.test/x");
+            assert_eq!(at(&term, 0, col).as_deref(), expected, "{col}");
+        }
     }
 
     #[test]

@@ -45,8 +45,8 @@ use rio_vt::corcovado::channel::Sender as MachineSender;
 use rio_vt::crosswords::grid::Scroll;
 use rio_vt::crosswords::grid::row::Row;
 use rio_vt::crosswords::pos::{Column, Line, Pos, Side};
-use rio_vt::crosswords::square::{Hyperlink, Square, Wide};
-use rio_vt::crosswords::style::StyleFlags;
+use rio_vt::crosswords::square::{Extras, Hyperlink, Square, Wide};
+use rio_vt::crosswords::style::{Style, StyleFlags};
 use rio_vt::crosswords::{Crosswords, CrosswordsSize, Mode};
 use rio_vt::event::sync::FairMutex;
 use rio_vt::event::{EventListener, Msg, RioEvent, TerminalDamage, WindowId, WindowSize};
@@ -321,12 +321,13 @@ pub struct TerminalView {
     selecting: bool,
     /// A modifier-press on a link, waiting for its release.
     link_press: Option<LinkPress>,
-    /// The text each viewport row showed in the pane's last painted frame,
-    /// with each character's starting column and the hyperlink destination
-    /// its cell carried: a link press opens only what the frame on screen
-    /// painted, so it compares this with the grid, over every row the
-    /// pressed line wraps on.
-    painted_rows: Rc<RefCell<Vec<PaintedRow>>>,
+    /// What the pane's last painted frame showed: the visible rows it
+    /// snapshotted, with their resolved styles and extras. A link press
+    /// opens only what the frame on screen painted, so it compares this
+    /// with the grid, over every row the pressed line wraps on — deriving
+    /// the rows it compares lazily, at press time, rather than paying for
+    /// a per-row copy on every frame the pane paints.
+    painted_frame: Rc<RefCell<Arc<PaintedFrame>>>,
     scroll_accum: f32,
     /// Dead-key / IME composition in progress.
     marked: Option<String>,
@@ -739,7 +740,7 @@ impl TerminalView {
             cell: Some((font_size, ui::terminal_mono(), metrics)),
             selecting: false,
             link_press: None,
-            painted_rows: Rc::new(RefCell::new(Vec::new())),
+            painted_frame: Rc::new(RefCell::new(Arc::new(PaintedFrame::default()))),
             scroll_accum: 0.,
             marked: None,
             shell_idle,
@@ -1464,7 +1465,7 @@ impl TerminalView {
             && event.click_count == 1
         {
             links::link_at(&term, point)
-                .filter(|_| self.painted_link(&mut term, point))
+                .filter(|_| self.painted_link(&term, point))
                 .map(|url| {
                     // The pressed row in the grid's absolute row space,
                     // which scrolling keeps stable: to tell, at release and
@@ -1599,34 +1600,58 @@ impl TerminalView {
     /// the line wraps over: a press opens only the link the frame on
     /// screen shows — whatever the shell has written elsewhere since that
     /// frame doesn't matter, and output that changed this line before the
-    /// pane repainted it — on any row of its wrap, or by giving a cell a
-    /// hyperlink destination the frame didn't paint — leaves the link it
-    /// painted gone.
-    fn painted_link(&self, term: &mut Crosswords<Listener>, point: Pos) -> bool {
+    /// pane repainted it — on any row of its wrap, by re-wrapping it onto
+    /// another line, or by giving a cell a hyperlink destination the
+    /// frame didn't paint — leaves the link it painted gone. The frame's
+    /// rows are derived here, lazily, for the span's rows alone.
+    fn painted_link(&self, term: &Crosswords<Listener>, point: Pos) -> bool {
         let Some((first, last)) = links::wrapped_span(term, point) else {
             return false;
         };
-        let mut rows = Vec::new();
-        let mut styles = Vec::new();
-        let mut extras = Default::default();
-        term.snapshot_visible(&TerminalDamage::Full, &mut rows, &mut styles, &mut extras);
-        let live = painted_rows(term, &rows);
-        let painted = self.painted_rows.borrow();
+        let painted = Arc::clone(&self.painted_frame.borrow());
+        let grid = &term.grid;
         let offset = term.display_offset() as i32;
         (first.0..=last.0).all(|line| {
-            // Each grid row of the line's span, as the viewport row that
-            // paints it. A row outside the viewport — the line's start in
-            // history above a scrolled-back view, its continuation below
-            // one — no frame paints: history can't have changed under the
-            // frame, and the pressed row is always a painted one, so the
-            // rows the frame painted are the ones that compare.
             let viewport = line + offset;
-            if !(0..live.len() as i32).contains(&viewport) {
+            if viewport < 0 {
+                // History above the view: the shell never rewrites it —
+                // only a resize reflows it, and a resize repaints before
+                // any press can land — so the frame's word isn't needed
+                // there. The pressed row itself is always in the view.
                 return true;
             }
-            painted
-                .get(viewport as usize)
-                .is_some_and(|painted| *painted == live[viewport as usize])
+            let (Some(cells), Some(styles)) = (
+                painted.rows.get(viewport as usize),
+                painted.styles.get(viewport as usize),
+            ) else {
+                // A row below a scrolled-back view is still the live
+                // screen, which the program rewrites freely: no frame
+                // paints it, so the press cannot vouch for the link it
+                // would open — it rejects instead of trusting rows it
+                // never painted.
+                return false;
+            };
+            painted_row(
+                cells,
+                |col, _| {
+                    styles
+                        .get(col)
+                        .is_some_and(|style| style.flags.contains(StyleFlags::HIDDEN))
+                },
+                |square| {
+                    square
+                        .extras_id_checked()
+                        .and_then(|id| painted.extras.get(&id))
+                },
+            ) == painted_row(
+                &grid[Line(line)],
+                |_, square| grid.style_of(square).flags.contains(StyleFlags::HIDDEN),
+                |square| {
+                    square
+                        .extras_id_checked()
+                        .and_then(|id| grid.extras_table.get(id))
+                },
+            )
         })
     }
 
@@ -1647,7 +1672,7 @@ impl TerminalView {
             let inside = geometry.contains(event.position);
             let (row, col, _) = geometry.cell_at(event.position);
             drop(geometry);
-            let mut term = self.term.lock();
+            let term = self.term.lock();
             let released = Pos::new(Line(row as i32 - term.display_offset() as i32), Column(col));
             let released_absolute = term.lines_evicted() as i64
                 + term.history_size() as i64
@@ -1659,7 +1684,7 @@ impl TerminalView {
                 && released_absolute == press.absolute
                 && pressed_line(&term, &press).is_some()
                 && links::link_at(&term, released).as_deref() == Some(press.url.as_str())
-                && self.painted_link(&mut term, released);
+                && self.painted_link(&term, released);
             drop(term);
             if opens {
                 external::open(&press.url, cx);
@@ -1913,8 +1938,10 @@ struct Frame {
     paths: Vec<PathPaint>,
     /// Where the frame painted each pasted path, with its image.
     path_bounds: PathBounds,
-    /// The text each viewport row painted, for the pointer's link presses.
-    painted: Vec<PaintedRow>,
+    /// What the pane's last frame painted, for the pointer's link presses:
+    /// the visible rows that frame snapshotted, kept behind an `Arc` so a
+    /// press can compare against them lazily, per row.
+    painted: Arc<PaintedFrame>,
     /// The pasted image whose path the pointer is on, and the rectangle.
     hovered: Option<Hovered>,
     /// Images the engine dropped since the last repaint; their textures
@@ -2032,25 +2059,32 @@ struct ShapePaint {
 }
 
 /// The text a viewport row paints, character by character, with each
-/// character's starting grid column and the hyperlink destination its cell
-/// carries (`None` for a plain cell): a painted link and the same
-/// characters painted plain read alike, so the destination tells a press
-/// which of them the frame showed.
+/// character's starting grid column, the hyperlink destination its cell
+/// carries (`None` for a plain cell) and whether the row soft-wraps into
+/// the next: a painted link and the same characters painted plain read
+/// alike, so the destination tells a press which of them the frame
+/// showed, and the same characters re-printed with another wrap — a hard
+/// newline where the frame auto-wrapped, or the other way — rebuild
+/// another logical line, so the boundary disarms a press the text alone
+/// would arm.
 struct PaintedRow {
     text: Vec<char>,
     cols: Vec<usize>,
     links: Vec<Option<Hyperlink>>,
+    wraps: bool,
 }
 
-/// Rows read alike when their text, columns and link destinations match.
-/// A link's identity does not: an OSC 8 sent without an `id=` is re-parsed
-/// into a fresh id each time the shell writes it, so comparing
-/// [`Hyperlink`] by value would call the same link redrawn unchanged a
-/// different one — a busy TUI reprinting it would fail clicks at random.
-/// The destination is what a press opens, so that is what compares.
+/// Rows read alike when their text, columns, link destinations and wrap
+/// boundary match. A link's identity does not: an OSC 8 sent without an
+/// `id=` is re-parsed into a fresh id each time the shell writes it, so
+/// comparing [`Hyperlink`] by value would call the same link redrawn
+/// unchanged a different one — a busy TUI reprinting it would fail clicks
+/// at random. The destination is what a press opens, so that is what
+/// compares.
 impl PartialEq for PaintedRow {
     fn eq(&self, other: &Self) -> bool {
-        self.text == other.text
+        self.wraps == other.wraps
+            && self.text == other.text
             && self.cols == other.cols
             && self.links.len() == other.links.len()
             && self
@@ -2065,77 +2099,86 @@ impl PartialEq for PaintedRow {
     }
 }
 
-/// The text each viewport row of `rows` paints, character by character with
-/// each character's starting column and its cell's hyperlink destination —
-/// the cells the frame paints, so a link press can compare what the pane
-/// shows with what the grid holds. A wide character's second cell paints
-/// nothing; a cell the pane paints blank — never written, a tab, one
-/// carrying only a background, an image placeholder, a concealed one
-/// (SGR 8) — shows the space it paints; combining marks follow their
-/// character, naming its column, so `cols` stays index-aligned with
-/// `text`.
-fn painted_rows(term: &Crosswords<Listener>, rows: &[Row<Square>]) -> Vec<PaintedRow> {
-    rows.iter()
-        .map(|cells| {
-            let mut painted = PaintedRow {
-                text: Vec::new(),
-                cols: Vec::new(),
-                links: Vec::new(),
-            };
-            for (col, square) in cells.inner.iter().enumerate() {
-                match square.wide() {
-                    Wide::Spacer | Wide::LeadingSpacer => continue,
-                    _ => {}
-                }
-                let c = square.c();
-                // A concealed cell (SGR 8) paints the blank it draws, like
-                // the other blank-painting cells: the characters it holds
-                // are invisible, and a visibility change since the frame
-                // must show up here to disarm the press.
-                let hidden = term
-                    .grid
-                    .style_of(square)
-                    .flags
-                    .contains(StyleFlags::HIDDEN);
-                let c = if hidden
-                    || square.is_bg_only()
-                    || c == '\0'
-                    || c == '\t'
-                    || c == KITTY_PLACEHOLDER
-                {
-                    ' '
-                } else {
-                    c
-                };
-                let extras = square
-                    .extras_id_checked()
-                    .and_then(|id| term.grid.extras_table.get(id));
-                let link = extras.as_ref().and_then(|extras| extras.hyperlink.clone());
-                painted.cols.push(col);
-                painted.text.push(c);
-                painted.links.push(link.clone());
-                if hidden {
-                    // Nothing else of a concealed cell paints, not even its
-                    // combining marks.
-                    continue;
-                }
-                if let Some(extra) = extras {
-                    // Each mark follows its character in `text` and names
-                    // the character's cell in `cols`, so a column's index
-                    // finds the token around the character at that
-                    // column, not one as many marks further left.
-                    painted
-                        .cols
-                        .resize(painted.cols.len() + extra.zerowidth.len(), col);
-                    painted.text.extend(extra.zerowidth.iter().copied());
-                    painted
-                        .links
-                        .resize(painted.links.len() + extra.zerowidth.len(), link);
-                }
-            }
+/// What the pane's last frame painted: the visible rows that frame
+/// snapshotted, each row's resolved styles and the extras its cells
+/// referenced, exactly as the frame took them. The frame builds no
+/// second copy of the viewport for presses that never come; a press
+/// derives the rows it compares from this, lazily, for its span's rows
+/// alone — and reads the painted side through the frame's own snapshot,
+/// so a style or extras id the grid has since swept or re-used cannot
+/// change what the frame painted.
+#[derive(Default)]
+struct PaintedFrame {
+    rows: Vec<Row<Square>>,
+    styles: Vec<Vec<Style>>,
+    extras: HashMap<u16, Extras>,
+}
+
+/// The text one row of `cells` paints, character by character with each
+/// character's starting column and its cell's hyperlink destination, and
+/// whether the row soft-wraps into the next — the cells a frame paints,
+/// so a link press can compare what the pane shows with what the grid
+/// holds. A wide character's second cell paints nothing; a cell the pane
+/// paints blank — never written, a tab, one carrying only a background,
+/// an image placeholder, a concealed one (SGR 8) — shows the space it
+/// paints; combining marks follow their character, naming its column, so
+/// `cols` stays index-aligned with `text`. The `hidden` lookup gives the
+/// cell's concealment and `extras` its per-cell data — the frame's own
+/// resolved styles and extras table for a row the frame painted, the
+/// grid's for a live one.
+fn painted_row<'extras>(
+    cells: &Row<Square>,
+    hidden: impl Fn(usize, &Square) -> bool,
+    extras: impl Fn(&Square) -> Option<&'extras Extras>,
+) -> PaintedRow {
+    let mut painted = PaintedRow {
+        text: Vec::new(),
+        cols: Vec::new(),
+        links: Vec::new(),
+        wraps: cells.inner.last().is_some_and(|square| square.wrapline()),
+    };
+    for (col, square) in cells.inner.iter().enumerate() {
+        match square.wide() {
+            Wide::Spacer | Wide::LeadingSpacer => continue,
+            _ => {}
+        }
+        let c = square.c();
+        // A concealed cell (SGR 8) paints the blank it draws, like the
+        // other blank-painting cells: the characters it holds are
+        // invisible, and a visibility change since the frame must show up
+        // here to disarm the press.
+        let hidden = hidden(col, square);
+        let c = if hidden || square.is_bg_only() || c == '\0' || c == '\t' || c == KITTY_PLACEHOLDER
+        {
+            ' '
+        } else {
+            c
+        };
+        let extras = extras(square);
+        let link = extras.and_then(|extras| extras.hyperlink.clone());
+        painted.cols.push(col);
+        painted.text.push(c);
+        painted.links.push(link.clone());
+        if hidden {
+            // Nothing else of a concealed cell paints, not even its
+            // combining marks.
+            continue;
+        }
+        if let Some(extra) = extras {
+            // Each mark follows its character in `text` and names the
+            // character's cell in `cols`, so a column's index finds the
+            // token around the character at that column, not one as many
+            // marks further left.
             painted
-        })
-        .collect()
+                .cols
+                .resize(painted.cols.len() + extra.zerowidth.len(), col);
+            painted.text.extend(extra.zerowidth.iter().copied());
+            painted
+                .links
+                .resize(painted.links.len() + extra.zerowidth.len(), link);
+        }
+    }
+    painted
 }
 
 fn build_frame(
@@ -2163,6 +2206,18 @@ fn build_frame(
     // The PTY thread holds its next wake-up back until the renderer has
     // taken the damage; this snapshot is that.
     term.damage_event_in_flight = false;
+    // What this frame paints, kept whole for the pointer's link presses:
+    // they compare against it lazily, per row, so the frame doesn't also
+    // build a row-by-row copy of the viewport for presses that never
+    // come.
+    let painted = Arc::new(PaintedFrame {
+        rows,
+        styles: row_styles,
+        extras: extras.into_iter().collect(),
+    });
+    let rows = painted.rows.as_slice();
+    let row_styles = painted.styles.as_slice();
+    let extras = &painted.extras;
     let offset = term.display_offset() as i32;
     let selection = term.selection.as_ref().and_then(|s| s.to_range(term));
     let cursor = term.cursor();
@@ -2188,10 +2243,8 @@ fn build_frame(
         path_bounds: Vec::new(),
         hovered,
         freed: std::mem::take(&mut images.dropped),
-        painted: Vec::new(),
+        painted: Arc::clone(&painted),
     };
-    // The frame's own text, kept for the pointer's link presses.
-    frame.painted = painted_rows(term, &rows);
     // Each pasted path's cells, for the pointer and its card; the path's
     // glyphs stay as they are.
     let path_fg = palette.foreground(AnsiColor::Named(NamedColor::Foreground), false);
@@ -2203,7 +2256,7 @@ fn build_frame(
         undercurl: false,
         strike: false,
     };
-    for span in path_spans(&rows, pasted) {
+    for span in path_spans(rows, pasted) {
         let Some(picture) = pasted.get(span.image) else {
             continue;
         };
@@ -2393,7 +2446,7 @@ fn build_frame(
             .and_then(|id| extras.get(&id))
             .map_or_else(Vec::new, |extra| extra.zerowidth.clone())
     };
-    frame.images = image_paints(term, images, &rows, &row_styles, combining, &viewport);
+    frame.images = image_paints(term, images, rows, row_styles, combining, &viewport);
     frame
 }
 
@@ -2566,7 +2619,7 @@ impl Render for TerminalView {
         let pasted = self.pasted.clone();
         let hovered = self.hovered.clone();
         let path_bounds = self.path_bounds.clone();
-        let painted_rows = self.painted_rows.clone();
+        let painted_frame = self.painted_frame.clone();
         let focus_handle = self.focus_handle.clone();
         let entity = cx.entity();
 
@@ -2592,7 +2645,7 @@ impl Render for TerminalView {
                     let _ = connection.resize(size.rows, size.cols);
                 }
                 let mut images = images.borrow_mut();
-                let mut frame = build_frame(
+                let frame = build_frame(
                     &mut term,
                     &mut images,
                     &pasted.borrow(),
@@ -2602,9 +2655,9 @@ impl Render for TerminalView {
                     focused,
                 );
                 *path_bounds.borrow_mut() = frame.path_bounds.clone();
-                // This frame's text is what the pane now shows: a link press
+                // This frame is what the pane now shows: a link press
                 // opens only what this paint painted.
-                *painted_rows.borrow_mut() = std::mem::take(&mut frame.painted);
+                *painted_frame.borrow_mut() = Arc::clone(&frame.painted);
                 frame
             },
             move |bounds, frame, window, cx| {
@@ -3627,6 +3680,268 @@ mod tests {
             cx.opened_url().as_deref(),
             Some("https://dest.test/it"),
             "a reprint of the same id-less link still opens it"
+        );
+    }
+
+    /// A concealed OSC 8 label shows nothing to click: SGR 8 inside the
+    /// link paints its cells transparent, so the user presses a blank —
+    /// a destination they can't see never opens, exactly like the
+    /// plain-text token a concealed cell touches.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_click_on_a_concealed_osc_8_label_opens_nothing(cx: &mut gpui::TestAppContext) {
+        let screen =
+            "see \x1b]8;;https://dest.test/it\x1b\\\x1b[8mhidden\x1b[28m\x1b]8;;\x1b\\ end";
+        let (_, mut cx, origin, cell) = link_pane(cx, screen);
+        let at = cell_center(origin, cell, 6.);
+        let modifier = link_modifier(&mut cx);
+        cx.simulate_click(at, modifier);
+        assert_eq!(cx.opened_url(), None, "a concealed label opens nothing");
+    }
+
+    /// The same characters re-printed with a different wrap — a hard
+    /// newline where the frame auto-wrapped — rebuild another logical
+    /// line, so the press must disarm even though every row still shows
+    /// the characters the frame painted: the wrap boundary itself is
+    /// part of what compares.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_press_on_a_url_re_wrapped_from_a_hard_newline_opens_nothing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::InputEvent as _;
+
+        let (view, mut cx, origin, cell) = link_pane(cx, "");
+        let columns = cx.update(|_, cx| view.read(cx).geometry.borrow().columns);
+        assert!(columns > 24, "the pane is wide enough to split the URL");
+        // A URL split at exactly the pane's column count: its head fills
+        // the first row, its tail the second, however wide the pane is.
+        let url = format!("https://example.test/{}end", "a".repeat(columns));
+        let (head, tail) = url.split_at(columns);
+        // The frame paints the rows separated by a hard newline.
+        cx.update(|_, cx| {
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(&mut *term, format!("{head}\r\n{tail}").as_bytes());
+        });
+        cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let at = cell_center(origin, cell, 3.);
+        let modifier = link_modifier(&mut cx);
+        cx.update(|window, cx| {
+            // Rewritten in place with auto-wrap, before the repaint: the
+            // same characters land on the same rows, the boundary alone
+            // changed, and the token now rebuilds across both rows.
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(&mut *term, format!("\x1b[1;1H{url}").as_bytes());
+            drop(term);
+            view.update(cx, |view, cx| {
+                view.on_term_event(RioEvent::TerminalDamaged(0), cx)
+            });
+            window.dispatch_event(
+                gpui_kit::MouseDownEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::MouseUpEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url(),
+            None,
+            "the same characters re-wrapped onto another line open nothing"
+        );
+    }
+
+    /// The other way round — auto-wrap where the frame painted a hard
+    /// newline — disarms the press too: the line the token rebuilds from
+    /// ends at the hard newline now, which is another line than the one
+    /// the frame painted, even on rows whose text is unchanged.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_press_on_a_url_re_wrapped_into_a_hard_newline_opens_nothing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::InputEvent as _;
+
+        let (view, mut cx, origin, cell) = link_pane(cx, "");
+        let columns = cx.update(|_, cx| view.read(cx).geometry.borrow().columns);
+        assert!(columns > 24, "the pane is wide enough to split the URL");
+        let url = format!("https://example.test/{}end", "a".repeat(columns));
+        let (head, tail) = url.split_at(columns);
+        // The frame paints the URL auto-wrapped over the two rows.
+        cx.update(|_, cx| {
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(&mut *term, url.as_bytes());
+        });
+        cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let at = cell_center(origin, cell, 3.);
+        let modifier = link_modifier(&mut cx);
+        cx.update(|window, cx| {
+            // Rewritten in place with a hard newline between the rows,
+            // before the repaint: the same characters on the same rows,
+            // the boundary alone changed, and the token now ends at the
+            // first row.
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(&mut *term, format!("\x1b[1;1H{head}\r\n{tail}").as_bytes());
+            drop(term);
+            view.update(cx, |view, cx| {
+                view.on_term_event(RioEvent::TerminalDamaged(0), cx)
+            });
+            window.dispatch_event(
+                gpui_kit::MouseDownEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::MouseUpEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url(),
+            None,
+            "the same characters re-wrapped into a hard newline open nothing"
+        );
+    }
+
+    /// A wrapped link whose continuation sits below a scrolled-back view
+    /// is not one the frame vouches for: the continuation is still the
+    /// live screen, which the program rewrites freely, so a press on the
+    /// visible part opens nothing — no frame painted the row below the
+    /// view, so nothing the pane shows can be compared against it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_press_on_a_url_whose_continuation_left_the_view_opens_nothing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::InputEvent as _;
+
+        let (view, mut cx, origin, cell) = link_pane(cx, "");
+        let lines = cx.update(|_, cx| view.read(cx).geometry.borrow().lines);
+        let url = format!("https://example.test/{}a/x", "a".repeat(400));
+        // The URL starts on the screen's second-to-last row and wraps onto
+        // its last; one filler line has scrolled into history above, so
+        // the view can scroll back a row.
+        cx.update(|_, cx| {
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(
+                &mut *term,
+                format!(
+                    "{}\x1b[{};1H{}",
+                    "filler line here\r\n".repeat(lines),
+                    lines - 1,
+                    url
+                )
+                .as_bytes(),
+            );
+        });
+        cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        // Scroll back one row: the URL's start stays visible as the view's
+        // last row, its continuation now below the view — and the frame
+        // paints the scrolled view before the press lands on it.
+        cx.update(|_, cx| {
+            view.read(cx).term.lock().scroll_display(Scroll::Delta(1));
+        });
+        cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        // The program rewrites the off-screen continuation before the
+        // click: the pane still shows the frame painted above.
+        cx.update(|_, cx| {
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(
+                &mut *term,
+                format!("\x1b[{};1Htotally different text", lines).as_bytes(),
+            );
+            drop(term);
+            view.update(cx, |view, cx| {
+                view.on_term_event(RioEvent::TerminalDamaged(0), cx)
+            });
+        });
+        // The press lands on the URL's visible start, the view's last row.
+        let at = origin
+            + point(
+                cell.width * 3. + cell.width / 2.,
+                cell.height * (lines - 1) as f32 + cell.height / 2.,
+            );
+        let modifier = link_modifier(&mut cx);
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                gpui_kit::MouseDownEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::MouseUpEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url(),
+            None,
+            "a link continuing below the view opens nothing"
         );
     }
 
