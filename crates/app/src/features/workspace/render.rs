@@ -1050,9 +1050,9 @@ impl Render for Workspace {
                             row.child(
                                 canvas(
                                     |_, _, _| {},
-                                    move |_, _, _, cx| {
+                                    move |_, _, window, cx| {
                                         let _ = workspace_for_release.update(cx, |this, cx| {
-                                            this.workspace_order_panel_gone(cx)
+                                            this.workspace_order_panel_gone(window, cx)
                                         });
                                     },
                                 )
