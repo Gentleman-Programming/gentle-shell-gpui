@@ -865,10 +865,17 @@ impl Render for Workspace {
                                 // starting reports hover(false): the freeze
                                 // holds through it, and its end — over the
                                 // panel or outside — decides whether the
-                                // fresh order applies.
+                                // fresh order applies. Keys suppress hover
+                                // (the redraw a keypress causes would
+                                // report the pointer as gone), so the
+                                // listener ignores the input modality and
+                                // follows the pointer alone.
                                 .on_hover(cx.listener(|this, &over: &bool, _, cx| {
                                     this.workspace_order_hover(over, cx);
                                 }))
+                                .hover_listener_mode(
+                                    gpui::HoverListenerMode::InputModalityIndependent,
+                                )
                                 .capture_any_mouse_up(cx.listener(|this, _, _, cx| {
                                     this.workspace_order_drag_ended(true, cx);
                                 }))
@@ -1188,8 +1195,8 @@ pub(super) mod tests {
     };
 
     use super::super::{
-        Category, OpenWorkspaces, Overlay, Space, Tab, TabLayout, TabState, Workspace,
-        tab_panel::tests::with_workspace,
+        Category, NextWorkspace, OpenWorkspaces, Overlay, Space, Tab, TabLayout, TabState,
+        Workspace, tab_panel::tests::with_workspace,
     };
     use crate::features::remote;
     use crate::features::workspaces::{SavedPane, SavedTab};
@@ -1598,5 +1605,114 @@ pub(super) mod tests {
         cx.simulate_click(at, Modifiers::none());
         cx.run_until_parked();
         assert_workspaces(&workspace, &mut cx);
+    }
+
+    /// A vertical workspace with `spaces`, drawn under the workspace order
+    /// `order` — like [`probed_vertical_workspace`], whose probe it shares.
+    fn sorted_vertical_workspace(
+        cx: &mut TestAppContext,
+        spaces: Vec<Space>,
+        order: gentle_core::workspaces::WorkspaceOrder,
+    ) -> (Entity<Workspace>, VisualTestContext) {
+        let slot: Rc<RefCell<Option<Entity<Workspace>>>> = Rc::default();
+        let found = slot.clone();
+        cx.update(|cx| {
+            cx.set_global(crate::features::workspace::workspace_order::Choice(order));
+        });
+        with_workspace(cx, spaces, 0, move |_, _, cx| {
+            *found.borrow_mut() = Some(cx.entity());
+        });
+        let workspace = slot.borrow_mut().take().unwrap();
+        cx.update(|cx| {
+            crate::shared::themes::init(cx);
+            crate::shared::backdrop::init(cx);
+            crate::features::browser::init(cx);
+            crate::features::app_update::init(cx);
+            crate::features::hydration::init(cx);
+            cx.bind_keys([KeyBinding::new("ctrl-alt-]", NextWorkspace, None)]);
+        });
+        let downs = Rc::new(Cell::new(0usize));
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(0.), px(0.)),
+                size(px(1000.), px(600.)),
+            ))),
+            ..Default::default()
+        };
+        let (window, _) = cx
+            .update(|cx| {
+                let probe = DragProbe {
+                    workspace: workspace.clone(),
+                    downs: downs.clone(),
+                };
+                gpui_kit::open_window(options, cx, move |_, cx| cx.new(|_| probe))
+            })
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window, cx);
+        cx.update(|window, cx| {
+            cx.set_reduce_motion(true);
+            window.activate_window();
+            workspace.update(cx, |ws, cx| {
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+                ws.activate(0, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        (workspace, cx)
+    }
+
+    /// #867: pressing a key while the pointer rests on the sidebar must not
+    /// end the freeze. gpui's default hover listener reports the pointer as
+    /// gone once the last input was a keystroke (keyboard navigation
+    /// suppresses hover), so the redraw a keypress causes would report
+    /// hover(false) and let a background reorder move the rows under a
+    /// pointer that never moved. The panel's listener is
+    /// input-modality-independent, so the freeze holds until the pointer
+    /// really leaves.
+    #[gpui_kit::test]
+    fn a_keypress_over_the_sidebar_keeps_the_rows_frozen(cx: &mut TestAppContext) {
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        let (workspace, mut cx) = sorted_vertical_workspace(
+            cx,
+            vec![
+                Space::new("A".into(), std::env::temp_dir()),
+                Space::new("B".into(), std::env::temp_dir()),
+            ],
+            WorkspaceOrder::Activity,
+        );
+        // The pointer moves onto the tab sidebar: the drawn order freezes.
+        let panel = cx
+            .debug_bounds("tabs-slide-row")
+            .expect("the vertical tab panel")
+            .center();
+        cx.simulate_mouse_move(panel, None, Modifiers::none());
+        cx.run_until_parked();
+        // Next workspace is pressed: keyboard input, behind a pointer that
+        // stays on the sidebar.
+        cx.simulate_keystrokes("ctrl-alt-]");
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        // A background reply makes B the most active workspace: the freeze
+        // holds the rows as drawn, A before B.
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.spaces[1].last_active += 10;
+                cx.notify();
+            });
+        });
+        workspace.read_with(&cx, |ws, cx| {
+            assert_eq!(
+                ws.drawn_workspace_order(cx),
+                vec![0, 1],
+                "the freeze holds through the keypress"
+            );
+        });
     }
 }

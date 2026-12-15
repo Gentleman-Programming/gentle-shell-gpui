@@ -452,7 +452,11 @@ impl PaletteView {
     /// rows in the order the switcher shows them — a background reorder
     /// must not move the highlight to another workspace — with their
     /// details updated; workspaces that came append at the end, ones that
-    /// are gone drop.
+    /// are gone drop. A row is matched by its workspace's name — its
+    /// identity, unique among them and stable when a workspace closing
+    /// behind the switcher compacts the saved indices — not by that index,
+    /// so the survivors keep their places and the highlight stays on the
+    /// workspace the arrows picked.
     pub fn set_workspaces(&mut self, workspaces: Vec<WorkspaceRow>, cx: &mut Context<Self>) {
         let mut merged: Vec<WorkspaceRow> = self
             .workspaces
@@ -460,13 +464,13 @@ impl PaletteView {
             .filter_map(|shown| {
                 workspaces
                     .iter()
-                    .find(|row| row.index == shown.index)
+                    .find(|row| row.name == shown.name)
                     .cloned()
             })
             .collect();
         let came: Vec<WorkspaceRow> = workspaces
             .into_iter()
-            .filter(|row| !merged.iter().any(|shown| shown.index == row.index))
+            .filter(|row| !merged.iter().any(|shown| shown.name == row.name))
             .collect();
         merged.extend(came);
         self.workspaces = merged;

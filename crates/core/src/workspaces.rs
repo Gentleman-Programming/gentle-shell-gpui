@@ -459,11 +459,12 @@ pub fn drag_while_sorted(drawn: &[usize], from: usize, to: usize) -> Vec<usize> 
 /// reply in a background workspace doesn't reorder the list under the
 /// pointer. Rows are frozen by identity, not position: while frozen,
 /// keys that are gone are dropped, keys that came are appended at the
-/// end, everything else keeps its frozen place — so the list's
+/// end in arrival order ([`Self::arrived`]), everything else keeps its
+/// frozen place — so the list's
 /// composition may change under the freeze without a frozen position
 /// ever pointing at a different row. `K` is the row's stable identity: a
-/// workspace's name for the sidebar, a session's id for a machine's
-/// list. A renamed key is re-keyed in place ([`Self::rename`]), so the
+/// workspace's name for the sidebar. A renamed key is re-keyed in place
+/// ([`Self::rename`]), so the
 /// renamed row keeps its frozen place.
 ///
 /// The fresh order applies when the pointer leaves, when the setting
@@ -504,7 +505,8 @@ impl<K: Eq + Clone> FrozenOrder<K> {
     /// The order to draw now, as positions into `keys` (each row's key,
     /// in the list's own order): the frozen one while the pointer is over
     /// the list — frozen keys that are gone dropped, keys that came
-    /// appended at the end, in the fresh order among themselves — else
+    /// (recorded by [`Self::arrived`], in arrival order) appended at the
+    /// end — else
     /// `fresh` (the order the setting and the stamps give, in the same
     /// positions).
     pub fn drawn(&self, keys: &[K], fresh: &[usize]) -> Vec<usize> {
@@ -535,7 +537,10 @@ impl<K: Eq + Clone> FrozenOrder<K> {
     }
 
     /// The pointer entered or left the list: entering freezes the rows as
-    /// they are drawn, leaving applies the fresh order again — unless a
+    /// they are drawn — a genuine entry, with no freeze retained, so the
+    /// hover gpui reports after a drag's mouse-up doesn't recapture and
+    /// the freeze the drag retained keeps holding — leaving applies the
+    /// fresh order again — unless a
     /// drag is in progress (`dragging`, gpui's `hover(false)` when one
     /// starts): the freeze outlives the drag. `freezable` is false for
     /// Manual, which never freezes: nothing moves a row there on its own,
@@ -555,7 +560,7 @@ impl<K: Eq + Clone> FrozenOrder<K> {
         }
         if over {
             self.pointer_over = true;
-            if freezable {
+            if freezable && self.frozen.is_none() {
                 self.frozen = Some(freeze(keys, fresh));
             }
         } else if dragging {
@@ -568,7 +573,8 @@ impl<K: Eq + Clone> FrozenOrder<K> {
     }
 
     /// The drag ended — `over` is whether the pointer went up over the
-    /// list: over it the freeze holds (the next hover re-freezes anyway);
+    /// list: over it the freeze holds, and the hover gpui reports after
+    /// the mouse-up is no pointer entry, so it changes nothing;
     /// outside it the fresh order applies, the leave the drag had
     /// reported. Whether what is drawn changed.
     pub fn drag_ended(&mut self, over: bool, keys: &[K], fresh: &[usize]) -> bool {
@@ -613,6 +619,21 @@ impl<K: Eq + Clone> FrozenOrder<K> {
         };
         if let Some(at) = frozen.iter().position(|key| key == old) {
             frozen[at] = new.clone();
+        }
+    }
+
+    /// A row came while the freeze holds (a workspace created behind the
+    /// pointer): it appends at the end of the frozen sequence, in arrival
+    /// order — every draw re-sorts the fresh order, which would otherwise
+    /// move a row already drawn under the pointer when a later arrival
+    /// sorts ahead of it. Outside a freeze there is nothing to append to:
+    /// the fresh order draws the row where it belongs.
+    pub fn arrived(&mut self, key: &K) {
+        let Some(frozen) = &mut self.frozen else {
+            return;
+        };
+        if !frozen.contains(key) {
+            frozen.push(key.clone());
         }
     }
 }
@@ -1436,6 +1457,32 @@ mod workspace_order_tests {
         assert_eq!(view.drawn(&keys, &[1, 0]), &[1, 0]);
     }
 
+    /// gpui reports hover(true) again after a drag ends over the list:
+    /// the pointer never left, so the freeze the drag retained keeps
+    /// holding — recapturing there would apply the fresh order under the
+    /// stationary pointer. A genuine entry, with no freeze retained,
+    /// captures one as before.
+    #[test]
+    fn a_drag_ending_over_the_list_keeps_the_retained_freeze() {
+        let keys = ["a", "b"];
+        let mut view = FrozenOrder::default();
+        assert!(!view.pointer(true, false, true, &keys, &[0, 1]));
+        // The drag starts behind a fresh order that turned (B first).
+        assert!(!view.pointer(false, true, true, &keys, &[1, 0]));
+        assert!(!view.drag_ended(true, &keys, &[1, 0]));
+        assert_eq!(view.drawn(&keys, &[1, 0]), &[0, 1]);
+        // gpui reports hover(true) after the mouse-up: not an entry, the
+        // retained freeze keeps holding.
+        assert!(!view.pointer(true, false, true, &keys, &[1, 0]));
+        assert_eq!(view.drawn(&keys, &[1, 0]), &[0, 1]);
+        // The pointer leaves: the fresh order applies, then entering
+        // again captures a freeze of it.
+        assert!(view.pointer(false, false, true, &keys, &[1, 0]));
+        assert_eq!(view.drawn(&keys, &[1, 0]), &[1, 0]);
+        assert!(!view.pointer(true, false, true, &keys, &[1, 0]));
+        assert_eq!(view.drawn(&keys, &[0, 1]), &[1, 0]);
+    }
+
     /// A change of the order setting applies at once, even under the
     /// pointer, and stays frozen there.
     #[test]
@@ -1469,6 +1516,30 @@ mod workspace_order_tests {
         let mut loose = FrozenOrder::default();
         loose.rename(&"a", &"z");
         assert_eq!(loose.drawn(&["z", "b"], &[0, 1]), &[0, 1]);
+    }
+
+    /// A row that comes during a freeze appends at the end of the frozen
+    /// sequence in arrival order — every draw re-sorts the fresh order, so
+    /// an arrival sorted ahead of an earlier one must not move it — and
+    /// without a freeze there is nothing to append to.
+    #[test]
+    fn a_row_coming_during_a_freeze_appends_in_arrival_order() {
+        let mut view = FrozenOrder::default();
+        // Not frozen: nothing to append to.
+        view.arrived(&"a");
+        assert_eq!(view.drawn(&["a"], &[0]), &[0]);
+        assert!(!view.pointer(true, false, true, &["a"], &[0]));
+        view.arrived(&"b");
+        view.arrived(&"c");
+        // The fresh order would sort C first (the newest): the arrivals
+        // keep the order they came in, after the frozen rows.
+        assert_eq!(view.drawn(&["a", "b", "c"], &[2, 1, 0]), &[0, 1, 2]);
+        // The same key twice appends once.
+        view.arrived(&"b");
+        assert_eq!(view.drawn(&["a", "b", "c"], &[2, 1, 0]), &[0, 1, 2]);
+        // Leaving applies the fresh order.
+        assert!(view.pointer(false, false, true, &["a", "b", "c"], &[2, 1, 0]));
+        assert_eq!(view.drawn(&["a", "b", "c"], &[2, 1, 0]), &[2, 1, 0]);
     }
 
     /// Manual has nothing to freeze — nothing moves a row there on its

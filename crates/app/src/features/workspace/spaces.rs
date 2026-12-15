@@ -34,6 +34,9 @@ impl Workspace {
     pub(super) fn push_space(&mut self, name: Option<String>, root: PathBuf) -> usize {
         let base = name.unwrap_or_else(|| ui::split_path(&root).1);
         let name = workspaces::unique_name(self.spaces.iter().map(|s| s.name.as_str()), &base);
+        // A workspace that comes while the sidebar's order is frozen
+        // appends at the end of the frozen rows, in arrival order.
+        self.workspace_order_view.arrived(&name);
         self.spaces.push(Space::new(name, root));
         self.spaces.len() - 1
     }
@@ -1107,6 +1110,44 @@ mod tests {
                 assert_eq!(ws.spaces[1].name, "Y");
             },
         );
+    }
+
+    /// Workspaces that come while the sidebar is frozen append at the end
+    /// of the frozen rows, in arrival order: every draw re-sorts what came
+    /// during the freeze by the fresh order, which would move a row
+    /// already drawn under the pointer when a later one sorts ahead of it.
+    #[gpui::test]
+    fn workspaces_coming_under_a_frozen_sidebar_append_in_arrival_order(cx: &mut TestAppContext) {
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        use crate::features::workspace::workspace_order;
+        let space = |name: &str, opened: u64| {
+            let mut space = Space::new(name.into(), std::env::temp_dir());
+            space.opened = opened;
+            space
+        };
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Opened)));
+        with_workspace(cx, vec![space("A", 100)], 0, |ws, _window, cx| {
+            assert_eq!(ws.drawn_workspace_order(cx), vec![0]);
+            // The pointer over the sidebar freezes the rows as drawn.
+            ws.workspace_order_hover(true, cx);
+            // B comes: it appends after A. C comes next: it appends after
+            // B — the fresh order (C, B, A under Recently opened) would
+            // otherwise move B, already drawn, under the pointer.
+            ws.push_space(Some("B".into()), std::env::temp_dir());
+            ws.spaces[1].opened = 200;
+            assert_eq!(ws.drawn_workspace_order(cx), vec![0, 1], "A, then B");
+            ws.push_space(Some("C".into()), std::env::temp_dir());
+            ws.spaces[2].opened = 300;
+            assert_eq!(
+                ws.drawn_workspace_order(cx),
+                vec![0, 1, 2],
+                "arrival order: A, B, then C"
+            );
+            // The pointer leaves: the fresh order applies.
+            ws.workspace_order_hover(false, cx);
+            assert_eq!(ws.drawn_workspace_order(cx), vec![2, 1, 0]);
+        });
     }
 
     /// Dragging a workspace while the list is sorted first makes the shown
