@@ -21,8 +21,11 @@ impl Workspace {
     /// and count; while searching every section opens — its header
     /// showing the matches it leaves instead of the fold — so no match
     /// can hide behind a fold and a click never changes the saved one.
+    /// The drawn sections are noted as painted here
+    /// ([`Workspace::note_group_sections_drawn`]): the grouped freeze
+    /// seeds on entry from them, so it holds what is on screen.
     pub(super) fn status_groups(
-        &self,
+        &mut self,
         detached: &[Detached],
         cx: &mut Context<Self>,
     ) -> (Vec<Div>, usize) {
@@ -33,6 +36,7 @@ impl Workspace {
         let products = self.fresh_workspace_products(cx);
         let spaces = self.sidebar_spaces_in(&products.order, cx);
         let sections = self.drawn_group_sections(&products, cx);
+        self.note_group_sections_drawn(&sections);
         let folded = workspace_group::folded(cx);
         let mut matches = 0;
         let mut drawn: Vec<Div> = Vec::new();
@@ -111,11 +115,16 @@ impl Workspace {
     /// the app's settings — unless a search is on: every section opens
     /// for a search and the header shows the matches it leaves, so a
     /// fold toggled behind one would apply invisibly when the search
-    /// closes; the click leaves the saved fold alone then.
+    /// closes; the click leaves the saved fold alone then. The fold
+    /// ends a Next / Previous run
+    /// ([`Workspace::workspace_cycle`]): a run walks one order, the one
+    /// drawn when it began, and the fold changes what is drawn — a
+    /// step would otherwise open a row the fold took off the screen.
     pub(super) fn toggle_section_fold(&mut self, status: GroupStatus, cx: &mut Context<Self>) {
         if self.searching(cx) {
             return;
         }
+        self.workspace_cycle = None;
         workspace_group::toggle_folded(status, cx);
         cx.notify();
     }
@@ -1090,6 +1099,213 @@ mod tests {
             ],
             "the new \"gone\" appends after \"stays\", once"
         );
+    }
+
+    /// Entering the sidebar freezes the sections on screen, not the
+    /// freshly computed ones: a status change between the last paint and
+    /// the pointer's entry has already moved the fresh sections, but no
+    /// frame has painted them — the entry must not move a row under the
+    /// pointer. The fresh sections apply when the pointer leaves.
+    #[gpui_kit::test]
+    fn entering_freezes_the_sections_the_last_frame_painted(cx: &mut TestAppContext) {
+        use crate::features::workspaces::TabLayout;
+
+        use super::super::super::render::tests::drawn_workspaces;
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-status-groups-enter-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let root = scratch.0.clone();
+        let spaces = vec![
+            Space::new("runs".into(), root.clone()),
+            Space::new("calm".into(), root.clone()),
+        ];
+        cx.update(|cx| cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status)));
+        let (workspace, mut cx) = drawn_workspaces(cx, spaces, 0, 1000., 1.);
+        // A running pane in "runs"; "calm" has none, so the sections
+        // paint Working ["runs"], Idle ["calm"].
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.open_tab(PaneKind::Terminal, root.clone(), None, None, window, cx);
+                let panes: Vec<_> = ws.spaces[0].tabs.iter().flat_map(Tab::leaves).collect();
+                ws.panes.get_mut(&panes[0]).unwrap().running = true;
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+            })
+        });
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        };
+        draw(&mut cx);
+        // The pane stops running behind a repaint that has not happened:
+        // the fresh sections draw both idle, but the screen still shows
+        // Working ["runs"], Idle ["calm"]. The pointer enters before the
+        // repaint — the race the freeze guards.
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                let panes: Vec<_> = ws.spaces[0].tabs.iter().flat_map(Tab::leaves).collect();
+                ws.panes.get_mut(&panes[0]).unwrap().running = false;
+                cx.notify();
+                ws.workspace_order_hover(true, cx);
+            })
+        });
+        assert_eq!(
+            drawn(&workspace, &cx),
+            vec![
+                (GroupStatus::Working, vec![0]),
+                (GroupStatus::Idle, vec![1]),
+            ],
+            "the entry freezes the sections on screen, not the fresh ones"
+        );
+        // The repaint the change asked for draws the frozen sections too.
+        draw(&mut cx);
+        assert_eq!(
+            drawn(&workspace, &cx),
+            vec![
+                (GroupStatus::Working, vec![0]),
+                (GroupStatus::Idle, vec![1]),
+            ]
+        );
+        // The pointer leaves: the fresh sections apply at last.
+        cx.update(|_, cx| workspace.update(cx, |ws, cx| ws.workspace_order_hover(false, cx)));
+        assert_eq!(
+            drawn(&workspace, &cx),
+            vec![(GroupStatus::Idle, vec![0, 1])],
+            "leaving applies the fresh sections"
+        );
+    }
+
+    /// The vertical tab panel's removal — here by switching to
+    /// horizontal tabs; hiding the navigator does the same — releases
+    /// the grouped sections' freeze with the flat order's: no hover or
+    /// mouse-up can ever arrive from an undrawn panel to end it, so a
+    /// status change that happened behind the freeze applies as soon
+    /// as the panel is gone.
+    #[gpui_kit::test]
+    fn switching_to_horizontal_tabs_releases_the_grouped_freeze(cx: &mut TestAppContext) {
+        use crate::features::workspaces::TabLayout;
+
+        use super::super::super::render::tests::drawn_workspaces;
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-status-groups-gone-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let root = scratch.0.clone();
+        let spaces = vec![
+            Space::new("runs".into(), root.clone()),
+            Space::new("calm".into(), root.clone()),
+        ];
+        cx.update(|cx| cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status)));
+        let (workspace, mut cx) = drawn_workspaces(cx, spaces, 0, 1000., 1.);
+        // A running pane in "runs"; "calm" has none, so the sections
+        // paint Working ["runs"], Idle ["calm"].
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.open_tab(PaneKind::Terminal, root.clone(), None, None, window, cx);
+                let panes: Vec<_> = ws.spaces[0].tabs.iter().flat_map(Tab::leaves).collect();
+                ws.panes.get_mut(&panes[0]).unwrap().running = true;
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+            })
+        });
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        };
+        draw(&mut cx);
+        // The pointer over the panel freezes the drawn sections.
+        cx.update(|_, cx| workspace.update(cx, |ws, cx| ws.workspace_order_hover(true, cx)));
+        // The pane stops running behind the freeze.
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, _| {
+                let panes: Vec<_> = ws.spaces[0].tabs.iter().flat_map(Tab::leaves).collect();
+                ws.panes.get_mut(&panes[0]).unwrap().running = false;
+            })
+        });
+        assert_eq!(
+            drawn(&workspace, &cx),
+            vec![
+                (GroupStatus::Working, vec![0]),
+                (GroupStatus::Idle, vec![1]),
+            ],
+            "the freeze holds the rows while the pointer is over the panel"
+        );
+        // Horizontal tabs: the panel stops being drawn, and the next
+        // draw releases the grouped freeze with the flat one.
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Horizontal, cx))
+        });
+        draw(&mut cx);
+        assert_eq!(
+            drawn(&workspace, &cx),
+            vec![(GroupStatus::Idle, vec![0, 1])],
+            "the sections draw fresh once the panel is gone"
+        );
+    }
+
+    /// Folding a section mid-run ends the Next / Previous run: the run
+    /// walks one order, the one drawn when it began, and the fold
+    /// changes what is drawn — a step would otherwise open a row the
+    /// fold took off the screen. Unfolding ends the run too, and the
+    /// next one walks the rows the fold had hidden, back on screen
+    /// (isolated: the fold toggle saves the data dir).
+    #[gpui_kit::test]
+    fn folding_a_section_mid_run_ends_the_keyboard_run(cx: &mut TestAppContext) {
+        use super::super::super::NextWorkspace;
+        if crate::features::workspace::isolate_test_homes(
+            "features::workspace::sidebars::status_groups::tests::folding_a_section_mid_run_ends_the_keyboard_run",
+        ) {
+            return;
+        }
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-status-groups-run-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let root = scratch.0.clone();
+        // "needs" waits, "one" and "two" rest: the sections draw
+        // Needs you [needs], Idle [one, two].
+        let spaces = vec![
+            Space::new("needs".into(), root.clone()),
+            Space::new("one".into(), root.clone()),
+            Space::new("two".into(), root.clone()),
+        ];
+        cx.update(|cx| cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status)));
+        with_workspace(cx, spaces, 0, move |ws, window, cx| {
+            ws.open_tab(PaneKind::Terminal, root.clone(), None, None, window, cx);
+            let panes: Vec<_> = ws.spaces[0].tabs.iter().flat_map(Tab::leaves).collect();
+            ws.panes.get_mut(&panes[0]).unwrap().needs_you = true;
+            // The run begins: Next walks the drawn sections — needs,
+            // one, two — and reaches "one".
+            ws.on_next_workspace(&NextWorkspace, window, cx);
+            assert_eq!(ws.current, 1);
+            // Idle folds mid-run: the run ends, so the next step walks
+            // what is drawn now and never opens "two", which the fold
+            // hid — it wraps to "needs" instead.
+            ws.toggle_section_fold(GroupStatus::Idle, cx);
+            ws.on_next_workspace(&NextWorkspace, window, cx);
+            assert_eq!(
+                ws.current, 0,
+                "the fold ends the run: the step never opens the folded row"
+            );
+            // Unfolding ends the run again, and the next one walks
+            // "one" and "two" back on screen.
+            ws.toggle_section_fold(GroupStatus::Idle, cx);
+            ws.on_next_workspace(&NextWorkspace, window, cx);
+            assert_eq!(ws.current, 1);
+            ws.on_next_workspace(&NextWorkspace, window, cx);
+            assert_eq!(ws.current, 2, "the unfolded rows are back in the walk");
+        });
     }
 
     /// This machine's server, connected over a socket whose other end

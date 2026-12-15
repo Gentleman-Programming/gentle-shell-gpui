@@ -748,6 +748,20 @@ pub struct Workspace {
     /// The grouped sections the sidebar draws while Group by is Status,
     /// frozen by workspace id the same way ([`workspace_group`]).
     grouped_view: gentle_core::workspace_groups::FrozenSections,
+    /// The sections the sidebar last painted, as each workspace's id
+    /// beside the section it painted in — noted only as the sidebar
+    /// renders the grouped sections
+    /// ([`workspace_group::Workspace::note_group_sections_drawn`]),
+    /// never on a read outside that render, and dropped by every frame
+    /// that draws none (the compact rail, horizontal tabs, a hidden
+    /// navigator, Group by: None) — so the grouped freeze on entry holds
+    /// what is on screen, not the fresh sections a status change after
+    /// the last paint has already moved ([`workspace_group`]); a leave
+    /// and a re-entry between frames freezes the painted sections, and
+    /// the leave's own repaint records the fresh ones. Empty until the
+    /// first paint: entry then freezes the fresh sections, which is
+    /// what would draw.
+    group_sections_drawn: Vec<gentle_core::workspace_groups::FrozenSpace>,
     /// The order each other machine's session rows last painted, as
     /// their session ids, by machine fingerprint — noted only as the
     /// sidebar renders their machine rows
@@ -972,6 +986,7 @@ impl Workspace {
             workspace_order_drawn: Vec::new(),
             machine_order_views: HashMap::new(),
             grouped_view: Default::default(),
+            group_sections_drawn: Vec::new(),
             machine_order_drawn: HashMap::new(),
             workspace_order_leave_pending: false,
             workspace_order_pointer_left_window: false,

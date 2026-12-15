@@ -45,7 +45,9 @@
 //! machine's lists first brought them, so a list that lands before the
 //! next draw never reorders an earlier arrival. While grouped, the
 //! sections freeze the same way ([`workspace_group`]): each section
-//! keeps the workspaces it froze with, by id — under every order,
+//! keeps the workspaces it froze with, by id — seeded on entry from
+//! the sections the last frame painted, noted as the sidebar renders
+//! them — under every order,
 //! Manual included, because an agent's state moves a row between
 //! sections on its own, whatever orders the rows inside them. A run
 //! of Next / Previous walks one order, the one drawn when the run
@@ -207,7 +209,10 @@ impl Workspace {
     /// through a rename. The grouped sections freeze under every
     /// order, Manual included ([`workspace_group`]): an agent's state
     /// moves a row between sections on its own, whatever orders the
-    /// rows inside them. A leave gpui reports because a drag starts
+    /// rows inside them, and their entry seeds from the sections the
+    /// last frame painted
+    /// ([`Self::note_group_sections_drawn`]) the same way. A leave gpui
+    /// reports because a drag starts
     /// doesn't end the freeze ([`FrozenOrder::drag_ended`]), and neither
     /// does the one a popup opened from the sidebar reports (a
     /// right-click menu, the badge picker): the popup occludes the
@@ -266,7 +271,13 @@ impl Workspace {
         if workspace_group::choice(cx) == gentle_core::workspace_groups::WorkspaceGroupBy::Status {
             let keys = self.group_keys(cx);
             let fresh = self.fresh_group_sections(&keys, &products, cx);
-            moved |= self.grouped_view.pointer(over, dragging, &keys, &fresh);
+            moved |= self.grouped_view.pointer(
+                over,
+                dragging,
+                &keys,
+                &self.group_sections_drawn,
+                &fresh,
+            );
         }
         let machines = self.fresh_machines(cx);
         if over {
@@ -318,7 +329,9 @@ impl Workspace {
     /// — an entry followed by the drag-start's leave — so the freeze
     /// holds exactly as a drag that started over the panel does, and
     /// the same mouse-up paths decide its end. The grouped sections
-    /// freeze engages the same moment, as an entry over the sidebar
+    /// freeze engages the same moment, seeded from the sections the
+    /// last frame painted
+    /// ([`Self::note_group_sections_drawn`]), as an entry over the sidebar
     /// engages it ([`Self::workspace_order_hover`]): the same drag
     /// would otherwise move a section's rows under the pointer while
     /// the flat order holds its own still. Every other machine's
@@ -353,8 +366,12 @@ impl Workspace {
         if workspace_group::choice(cx) == gentle_core::workspace_groups::WorkspaceGroupBy::Status {
             let keys = self.group_keys(cx);
             let fresh = self.fresh_group_sections(&keys, &products, cx);
-            changed |= self.grouped_view.pointer(true, false, &keys, &fresh);
-            changed |= self.grouped_view.pointer(false, true, &keys, &fresh);
+            changed |=
+                self.grouped_view
+                    .pointer(true, false, &keys, &self.group_sections_drawn, &fresh);
+            changed |=
+                self.grouped_view
+                    .pointer(false, true, &keys, &self.group_sections_drawn, &fresh);
         }
         let machines = self.fresh_machines(cx);
         if sorted {
@@ -510,7 +527,8 @@ impl Workspace {
     /// The tab panel stopped being drawn (horizontal tabs, the navigator
     /// hidden, a window too narrow for it): no hover or mouse-up can
     /// arrive from it again, so a freeze — or a leave a popup swallowed —
-    /// would hold forever. Release it all; the drawn order draws fresh
+    /// would hold forever. Release it all — the flat order's, the
+    /// machines' and the grouped sections' — the drawn order draws fresh
     /// from now on. A launcher popover the panel held open goes with it
     /// the same way: its trigger stopped drawing with the panel, so its
     /// close can never be announced — the set must not keep counting it
@@ -538,11 +556,15 @@ impl Workspace {
                 let _ = workspace.update(cx, |_, cx| cx.notify());
             });
         }
-        if self.workspace_order_view.holds_nothing() && self.machine_order_views.is_empty() {
+        if self.workspace_order_view.holds_nothing()
+            && self.machine_order_views.is_empty()
+            && self.grouped_view.holds_nothing()
+        {
             return;
         }
         self.workspace_order_view.release();
         self.machine_order_views = HashMap::new();
+        self.grouped_view.release();
         self.note_machine_freezes(cx);
         cx.notify();
     }

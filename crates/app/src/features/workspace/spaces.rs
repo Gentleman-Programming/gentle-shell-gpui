@@ -1410,6 +1410,90 @@ mod tests {
         });
     }
 
+    /// Switching between the expanded panel and the compact rail mid-run
+    /// ends the run too, as a fold does: the two presentations walk
+    /// different orders — the sections' own, skipping the folded ones,
+    /// and the flat drawn one — so a step would otherwise keep walking
+    /// the order the switch took off the screen.
+    #[gpui::test]
+    fn compacting_the_rail_mid_run_ends_the_keyboard_run(cx: &mut TestAppContext) {
+        use crate::features::workspaces::TabLayout;
+        use gentle_core::workspace_groups::{GroupStatus, WorkspaceGroupBy};
+
+        use super::super::render::tests::drawn_workspaces;
+        use crate::features::workspace::workspace_group;
+        // "needs" waits, "works" runs and "idle" rests: with Idle
+        // folded, the sections walk needs then works, while the rail
+        // walks every row in the flat drawn order.
+        cx.update(|cx| {
+            cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status));
+            cx.set_global(workspace_group::Folded(vec![GroupStatus::Idle]));
+        });
+        let (ws, mut cx) = drawn_workspaces(cx, spaces(&["needs", "works", "idle"]), 0, 1000., 1.);
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                for (at, needs_you, running) in [(0, true, false), (1, false, true)] {
+                    ws.switch_workspace(at, window, cx);
+                    ws.open_tab(
+                        PaneKind::Terminal,
+                        std::env::temp_dir(),
+                        None,
+                        None,
+                        window,
+                        cx,
+                    );
+                    let panes: Vec<_> = ws.spaces[at].tabs.iter().flat_map(Tab::leaves).collect();
+                    let pane = ws.panes.get_mut(&panes[0]).unwrap();
+                    pane.needs_you = needs_you;
+                    pane.running = running;
+                }
+                ws.switch_workspace(0, window, cx);
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+            })
+        });
+        draw(&mut cx);
+        // The run begins in the expanded panel: Next walks the drawn
+        // sections — needs, works — and reaches "works".
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.on_next_workspace(&NextWorkspace, window, cx)
+            })
+        });
+        ws.read_with(&cx, |ws, _| assert_eq!(ws.current, 1));
+        // The rail takes the panel's place mid-run: the run ends, so the
+        // next step walks the rail's flat order and reaches "idle", not
+        // the wrap to "needs" the captured run would take.
+        cx.update(|_, cx| ws.update(cx, |ws, cx| ws.set_sidebar_compact(true, cx)));
+        draw(&mut cx);
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.on_next_workspace(&NextWorkspace, window, cx)
+            })
+        });
+        ws.read_with(&cx, |ws, _| {
+            assert_eq!(ws.current, 2, "the rail's order is walked, not the run's")
+        });
+        // Expanding back ends the run as well: the sections walk again,
+        // and "idle", its section folded, steps to the drawn row
+        // nearest forward — "needs".
+        cx.update(|_, cx| ws.update(cx, |ws, cx| ws.set_sidebar_compact(false, cx)));
+        draw(&mut cx);
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.on_next_workspace(&NextWorkspace, window, cx)
+            })
+        });
+        ws.read_with(&cx, |ws, _| {
+            assert_eq!(ws.current, 0, "expanding ends the run too")
+        });
+    }
+
     /// Renaming a workspace keeps its row where it was drawn, frozen or
     /// not: the freeze keys rows by the workspace's id, which a rename
     /// never touches, so the row stays frozen in its place under a

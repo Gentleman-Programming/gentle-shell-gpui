@@ -22,6 +22,12 @@ impl Workspace {
             return;
         }
         self.cancel_workspace_rename_state(cx);
+        // The expanded panel and the rail walk different orders — the
+        // grouped sections' own and the flat drawn one — so a keyboard
+        // run ([`Workspace::workspace_cycle`]) ends with the switch, as
+        // a fold does: a step would otherwise keep walking the order
+        // the switch took off the screen.
+        self.workspace_cycle = None;
         self.sidebar_compact = compact;
         self.tabs_sidebar_motion.revision += 1;
         self.layout_profiles.current_mut().workspace_visible = !compact;
@@ -1429,6 +1435,7 @@ pub(super) mod tests {
                         workspace_order_drawn: Vec::new(),
                         machine_order_views: HashMap::new(),
                         grouped_view: Default::default(),
+                        group_sections_drawn: Vec::new(),
                         machine_order_drawn: HashMap::new(),
                         workspace_order_leave_pending: false,
                         workspace_order_pointer_left_window: false,

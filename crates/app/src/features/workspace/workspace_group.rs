@@ -218,6 +218,34 @@ impl Workspace {
             .drawn(&keys, &self.fresh_group_sections(&keys, products, cx))
     }
 
+    /// Note the sections the sidebar paints now, as each workspace's id
+    /// beside the section it painted in: the grouped freeze on entry
+    /// seeds from them
+    /// ([`gentle_core::workspace_groups::FrozenSections::pointer`]), so
+    /// they always hold what is on screen — not the fresh sections a
+    /// status change after the last paint has already moved, which an
+    /// entry before that change's repaint would otherwise freeze rows
+    /// by. Called as the sidebar renders the sections (`status_groups`)
+    /// — only there, never on a pointer transition between paints — and
+    /// dropped by every frame that draws none
+    /// ([`Workspace::render`]), so an entry after such a frame seeds
+    /// from the fresh sections, which is what would draw.
+    pub(super) fn note_group_sections_drawn(
+        &mut self,
+        sections: &[workspace_groups::GroupedSection],
+    ) {
+        let drawn: Vec<FrozenSpace> = sections
+            .iter()
+            .flat_map(|section| {
+                section.spaces.iter().map(|&index| FrozenSpace {
+                    status: section.status,
+                    id: self.spaces[index].id,
+                })
+            })
+            .collect();
+        self.group_sections_drawn = drawn;
+    }
+
     /// What section workspace `index` belongs to: an agent waiting for
     /// an answer or approval, or failed, needs you; one working works;
     /// the rest is idle. `failed` is this machine's failing sessions and

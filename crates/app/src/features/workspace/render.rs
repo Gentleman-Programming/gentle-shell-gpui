@@ -235,8 +235,16 @@ impl Render for Workspace {
         // or never notes them, so an entry after it seeds from the
         // fresh order, which is what would draw: never an order an
         // earlier frame painted that a list since has made stale, or a
-        // machine the sidebar no longer draws.
+        // machine the sidebar no longer draws. The grouped sections'
+        // painted rows clear with them for the same reason: the sidebar
+        // notes them as it renders the sections
+        // ([`Self::note_group_sections_drawn`]), so a frame that draws
+        // none leaves the grouped freeze's seed empty and an entry
+        // after it freezes the fresh sections, which is what would
+        // draw: never sections an earlier frame painted that a status
+        // change since has made stale.
         self.machine_order_drawn.clear();
+        self.group_sections_drawn.clear();
         // Follow keyboard focus into panes (a terminal focused by its own click).
         let inside = self.tab().and_then(|tab| {
             // The native page can own the keyboard while GPUI remembers the previous handle.

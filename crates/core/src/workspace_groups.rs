@@ -227,7 +227,11 @@ impl std::hash::Hash for FrozenSpace {
 /// thin extension of [`FrozenOrder`] — the same identity-keyed freeze,
 /// held through the `hover(false)` gpui reports when a drag starts and
 /// applied when the pointer leaves, when a drag ends outside the list
-/// or when a setting changes — holding each section's workspaces by
+/// or when a setting changes — seeded on entry from the sections the
+/// last frame painted ([`Self::pointer`]'s `drawn`), not the fresh ones
+/// a change since that paint has already moved, so a row never moves
+/// under the pointer entering between the change and its repaint —
+/// holding each section's workspaces by
 /// their ids instead of a flat order's rows. While frozen, each section
 /// keeps the workspaces (by id) it froze with: a workspace that's gone
 /// is dropped, a workspace that came appends to the section its
@@ -291,27 +295,68 @@ impl FrozenSections {
         self.view.drag_active()
     }
 
+    /// Whether anything is held at all — no snapshot, no pointer, no
+    /// drag — so [`Self::release`] would change nothing
+    /// ([`FrozenOrder::holds_nothing`]).
+    pub fn holds_nothing(&self) -> bool {
+        self.view.holds_nothing()
+    }
+
+    /// Forget the pointer, any drag and the snapshot
+    /// ([`FrozenOrder::release`]): for when the sections stop being
+    /// drawn at all — no hover, mouse-up or drag-end can ever arrive
+    /// to end a freeze, so one left held would hold forever.
+    pub fn release(&mut self) {
+        self.view.release();
+    }
+
     /// The pointer entered or left the list
-    /// ([`FrozenOrder::pointer`]). The sections freeze under every order:
-    /// `freezable` is always true here — an agent's state moves a row
-    /// between sections on its own whatever orders the rows inside
-    /// them, so there is no order whose sections can be left unfrozen
-    /// (the flat order Manual never freezes: its rows move only by the
-    /// user's own drag). Whether what is drawn changed.
+    /// ([`FrozenOrder::pointer`]). Entering seeds the freeze from
+    /// `drawn` — the sections the last frame painted, each workspace's
+    /// id beside the section it painted in, noted as the sidebar
+    /// renders them — not the fresh ones a status change since that
+    /// paint has already moved, so a row never moves under the pointer
+    /// entering between the change and its repaint; nothing painted
+    /// yet seeds from the fresh sections, which is what would draw.
+    /// The sections freeze under every order: `freezable` is always
+    /// true here — an agent's state moves a row between sections on
+    /// its own whatever orders the rows inside them, so there is no
+    /// order whose sections can be left unfrozen (the flat order
+    /// Manual never freezes: its rows move only by the user's own
+    /// drag). Whether what is drawn changed.
     pub fn pointer(
         &mut self,
         over: bool,
         dragging: bool,
         keys: &[FrozenSpace],
+        drawn: &[FrozenSpace],
         fresh: &[GroupedSection],
     ) -> bool {
         let before = self.drawn(keys, fresh);
-        // No last-painted sections to seed from (the render caches the
-        // flat order's drawn ids alone, `Workspace::workspace_order_drawn`):
-        // entering freezes the fresh sections as they draw — the rule the
-        // grouped sections always froze by.
-        self.view
-            .pointer(over, dragging, true, keys, &[], &section_rows(fresh));
+        let flat = section_rows(fresh);
+        // An entry — the pointer arriving, or a drag's move bringing it
+        // over — seeds the freeze from the sections the last frame
+        // painted: the painted keys carry the section each workspace
+        // painted in, the very payload the seed builds keys from, and
+        // seeding from the current keys instead would lose it to a
+        // status change since that paint. Nothing painted yet (an
+        // unpainted list, a frame that drew no sections) falls through
+        // to the plain call, which seeds from the fresh sections,
+        // which is what would draw.
+        if over && !self.view.engaged() && !drawn.is_empty() {
+            let painted: Vec<FrozenSpace> = keys
+                .iter()
+                .map(|key| FrozenSpace {
+                    status: drawn
+                        .iter()
+                        .find(|painted| painted.id == key.id)
+                        .map_or(key.status, |painted| painted.status),
+                    id: key.id,
+                })
+                .collect();
+            self.view.pointer(true, false, true, &painted, drawn, &flat);
+        }
+        self.view.pointer(over, dragging, true, keys, drawn, &flat);
         let after = self.drawn(keys, fresh);
         before != after
     }
@@ -515,16 +560,16 @@ mod tests {
         // their saved order.
         let keys = [key(1, GroupStatus::Working), key(2, GroupStatus::Idle)];
         let fresh = sections(&[(GroupStatus::Working, &[0]), (GroupStatus::Idle, &[1])]);
-        assert!(!view.pointer(true, false, &keys, &fresh));
+        assert!(!view.pointer(true, false, &keys, &[], &fresh));
         // A status change doesn't move the rows under the pointer: the
         // workspace of id 1 now needs you, but it froze in Working.
         let keys = [key(1, GroupStatus::NeedsYou), key(2, GroupStatus::Idle)];
         let changed = sections(&[(GroupStatus::NeedsYou, &[0]), (GroupStatus::Idle, &[1])]);
         assert_eq!(view.drawn(&keys, &changed), fresh);
         // Leaving applies the fresh sections again.
-        assert!(view.pointer(false, false, &keys, &changed));
+        assert!(view.pointer(false, false, &keys, &[], &changed));
         assert_eq!(view.drawn(&keys, &changed), changed);
-        assert!(!view.pointer(false, false, &keys, &changed));
+        assert!(!view.pointer(false, false, &keys, &[], &changed));
     }
 
     /// The sections freeze under Manual too, not only under a sorted
@@ -539,7 +584,7 @@ mod tests {
         // Manual draws, which never freezes its own rows.
         let keys = [key(1, GroupStatus::Idle), key(2, GroupStatus::Working)];
         let fresh = sections(&[(GroupStatus::Working, &[1]), (GroupStatus::Idle, &[0])]);
-        assert!(!view.pointer(true, false, &keys, &fresh));
+        assert!(!view.pointer(true, false, &keys, &[], &fresh));
         // The workspace of id 2 stops working behind the freeze: it
         // stays in Working.
         let keys = [key(1, GroupStatus::Idle), key(2, GroupStatus::Idle)];
@@ -549,7 +594,7 @@ mod tests {
             fresh,
             "the frozen sections hold under Manual"
         );
-        assert!(view.pointer(false, false, &keys, &changed));
+        assert!(view.pointer(false, false, &keys, &[], &changed));
         assert_eq!(view.drawn(&keys, &changed), changed);
     }
 
@@ -563,7 +608,7 @@ mod tests {
         // Saved order ids 1, 2: Idle draws them in that order.
         let keys = [key(1, GroupStatus::Idle), key(2, GroupStatus::Idle)];
         let drawn = sections(&[(GroupStatus::Idle, &[0, 1])]);
-        view.pointer(true, false, &keys, &drawn);
+        view.pointer(true, false, &keys, &[], &drawn);
         // Id 1 is deleted: id 2 keeps its row, at the front now, and a
         // new workspace — id 3, reusing the name — appends after it,
         // not to the deleted row's frozen place.
@@ -594,7 +639,7 @@ mod tests {
             key(3, GroupStatus::Idle),
         ];
         let fresh = sections(&[(GroupStatus::NeedsYou, &[0]), (GroupStatus::Idle, &[2, 1])]);
-        assert!(!view.pointer(true, false, &keys, &fresh));
+        assert!(!view.pointer(true, false, &keys, &[], &fresh));
         // Id 2 is deleted and id 4 created, idle: the same count. The
         // survivors keep their rows — id 4 appends to the Idle section.
         let keys = [
@@ -643,7 +688,7 @@ mod tests {
             sections(&[(GroupStatus::NeedsYou, &[0]), (GroupStatus::Idle, &[1, 2]),]),
             "a survivor keeps the section it froze in"
         );
-        assert!(view.pointer(false, false, &keys, &fresh));
+        assert!(view.pointer(false, false, &keys, &[], &fresh));
         assert_eq!(view.drawn(&keys, &fresh), fresh);
     }
 
@@ -657,7 +702,7 @@ mod tests {
         // second.
         let keys = [key(1, GroupStatus::Idle), key(2, GroupStatus::Idle)];
         let fresh = sections(&[(GroupStatus::Idle, &[0, 1])]);
-        view.pointer(true, false, &keys, &fresh);
+        view.pointer(true, false, &keys, &[], &fresh);
         // The order setting changes, so the fresh sections draw B first:
         // the new order applies at once, under the pointer, and stays
         // frozen there.
@@ -683,22 +728,84 @@ mod tests {
         // second.
         let keys = [key(1, Idle), key(2, Idle)];
         let drawn = sections(&[(Idle, &[0, 1])]);
-        assert!(!view.pointer(true, false, &keys, &drawn));
+        assert!(!view.pointer(true, false, &keys, &[], &drawn));
         // The drag starts behind a fresh order that turned (B first):
         // the freeze holds.
         let turned = sections(&[(Idle, &[1, 0])]);
-        assert!(!view.pointer(false, true, &keys, &turned));
+        assert!(!view.pointer(false, true, &keys, &[], &turned));
         assert!(!view.drag_ended(true, &keys, &turned));
         assert_eq!(view.drawn(&keys, &turned), drawn);
         // gpui reports hover(true) after the mouse-up: not an entry, the
         // retained freeze keeps holding.
-        assert!(!view.pointer(true, false, &keys, &turned));
+        assert!(!view.pointer(true, false, &keys, &[], &turned));
         assert_eq!(view.drawn(&keys, &turned), drawn);
         // The pointer leaves: the fresh sections apply, then entering
         // again captures a freeze of them.
-        assert!(view.pointer(false, false, &keys, &turned));
+        assert!(view.pointer(false, false, &keys, &[], &turned));
         assert_eq!(view.drawn(&keys, &turned), turned);
-        assert!(!view.pointer(true, false, &keys, &turned));
+        assert!(!view.pointer(true, false, &keys, &[], &turned));
         assert_eq!(view.drawn(&keys, &turned), turned);
+    }
+
+    /// Entering seeds the freeze from the sections the last frame
+    /// painted, not the fresh ones a status change since that paint has
+    /// already moved: a row never moves under the pointer entering
+    /// between the change and its repaint. A workspace that came since
+    /// the paint appends to the section its agents put it in now, and a
+    /// gone one's frozen place waits for no one, as ever.
+    #[test]
+    fn entering_seeds_the_freeze_from_the_painted_sections() {
+        let mut view = FrozenSections::default();
+        // The last frame painted id 1 working, id 2 idle.
+        let painted = [
+            FrozenSpace {
+                status: GroupStatus::Working,
+                id: 1,
+            },
+            FrozenSpace {
+                status: GroupStatus::Idle,
+                id: 2,
+            },
+        ];
+        // Since that paint, id 1 stopped working: the fresh sections
+        // draw both idle, in the saved order.
+        let keys = [key(1, GroupStatus::Idle), key(2, GroupStatus::Idle)];
+        let fresh = sections(&[(GroupStatus::Idle, &[0, 1])]);
+        // The entry reports a change — the fresh sections no frame has
+        // painted give way to the painted ones — but the screen itself
+        // never moves: what drew is what froze.
+        assert!(view.pointer(true, false, &keys, &painted, &fresh));
+        assert_eq!(
+            view.drawn(&keys, &fresh),
+            sections(&[(GroupStatus::Working, &[0]), (GroupStatus::Idle, &[1])]),
+            "the entry freezes the sections on screen, not the fresh ones"
+        );
+        // Leaving applies the fresh sections.
+        assert!(view.pointer(false, false, &keys, &[], &fresh));
+        assert_eq!(view.drawn(&keys, &fresh), fresh);
+    }
+
+    /// Release forgets the freeze entirely — the panel the sections
+    /// drew in stopping leaves no hover or mouse-up to end one, so a
+    /// freeze left held would hold forever: after it the fresh
+    /// sections draw again, and a later entry freezes them afresh,
+    /// from what the next frame paints.
+    #[test]
+    fn release_forgets_the_freeze_whatever_holds_it() {
+        let mut view = FrozenSections::default();
+        let keys = [key(1, GroupStatus::Idle), key(2, GroupStatus::Working)];
+        let fresh = sections(&[(GroupStatus::Working, &[1]), (GroupStatus::Idle, &[0])]);
+        // The pointer entered, and a drag holds the freeze open: gpui
+        // reports hover(false) when one starts.
+        view.pointer(true, false, &keys, &[], &fresh);
+        view.pointer(false, true, &keys, &[], &fresh);
+        assert!(view.drag_active());
+        assert!(!view.holds_nothing());
+        view.release();
+        assert!(view.holds_nothing());
+        assert_eq!(view.drawn(&keys, &fresh), fresh, "release draws fresh");
+        // A later entry freezes afresh.
+        assert!(!view.pointer(true, false, &keys, &[], &fresh));
+        assert_eq!(view.drawn(&keys, &fresh), fresh);
     }
 }
