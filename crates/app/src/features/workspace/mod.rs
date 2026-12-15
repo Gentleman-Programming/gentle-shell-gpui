@@ -831,7 +831,8 @@ pub struct Workspace {
     /// the moment it stops, which releases the freeze anyway).
     tab_panel_bounds: Option<Bounds<Pixels>>,
     /// The order a run of Next / Previous workspace is walking, with
-    /// the drawn section each of its rows sat in when it began, and
+    /// the drawn section each of its rows sits in — as each step's own
+    /// switch leaves them — and
     /// the sidebar query and the navigator presentation it began
     /// under: a visit updates the stamps the sorted orders read, so
     /// each step would otherwise re-sort the list under itself
@@ -844,7 +845,11 @@ pub struct Workspace {
     /// anywhere) ends the run — and so does a change in the sidebar
     /// query or in the navigator presentation, decided at the step
     /// from the live query and the live presentation
-    /// ([`Workspace::step_workspace`]). `None` outside a run.
+    /// ([`Workspace::step_workspace`]), or at the paint of a
+    /// different presentation — a run born under a panel ends at the
+    /// panel-less frame too
+    /// ([`Workspace::workspace_order_panel_gone`]). `None` outside a
+    /// run.
     workspace_cycle: Option<(
         Vec<usize>,
         workspace_group::CapturedSections,

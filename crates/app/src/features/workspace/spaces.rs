@@ -227,11 +227,14 @@ impl Workspace {
     /// rebuilt when its rows changed, keeping the captured order
     /// when they are the same rows. The same recheck covers the
     /// grouped order beyond the rows: the run captures the drawn
-    /// section each of its rows sat in, and a row whose agents moved
-    /// it between sections rebuilds the walk too — the sections'
-    /// order changed though the rows did not — while a visit's
-    /// stamps, which only re-sort a section's rows, leave the
-    /// captured order holding.
+    /// section each of its rows sits in — as each step's own switch
+    /// leaves them, so a section change the visit itself makes (its
+    /// restored tab building, the visited workspace dropping out of
+    /// Working until its session's snapshot lands) never reads as an
+    /// outside one — and a row whose agents moved it between sections
+    /// rebuilds the walk too — the sections' order changed though the
+    /// rows did not — while a visit's stamps, which only re-sort a
+    /// section's rows, leave the captured order holding.
     /// A workspace the walk doesn't hold — its section folded, its rows
     /// not on screen — is still left: the step nearest in the direction
     /// asked is taken ([`Workspace::step_from_folded`]).
@@ -248,7 +251,7 @@ impl Workspace {
         let query = self.sidebar_query(cx);
         let presentation = self.navigator_presentation(window, cx);
         let (live, live_sections) = self.keyboard_workspace_walk(window, cx);
-        let (drawn, sections) = match self.workspace_cycle.take() {
+        let drawn = match self.workspace_cycle.take() {
             Some((walked, began_sections, began, began_under))
                 if began == query && began_under == presentation =>
             {
@@ -280,12 +283,12 @@ impl Workspace {
                     held == rows
                 };
                 if same_rows && same_sections {
-                    (walked, began_sections)
+                    walked
                 } else {
-                    (live, live_sections)
+                    live
                 }
             }
-            _ => (live, live_sections),
+            _ => live,
         };
         let Some(at) = drawn.iter().position(|&index| index == self.current) else {
             // The current workspace sits in a folded section, its rows
@@ -294,7 +297,18 @@ impl Workspace {
             // ends the run; this step keeps it going.
             if let Some(index) = self.step_from_folded(&drawn, forward, cx) {
                 self.switch_workspace(index, window, cx);
-                self.workspace_cycle = Some((drawn, sections, query, presentation));
+                // The switch above ends the run; this step keeps it
+                // going — with the sections the switch itself left
+                // behind: a visit can move the visited row's section
+                // in the same update (its restored tab builds, and
+                // the working session it follows drops to Idle until
+                // the attach's first snapshot lands), and a change
+                // the step made itself must not read as an outside
+                // one on the next step, which would rebuild the walk
+                // and bounce a rapid run back to the workspace it
+                // left. The rows keep the captured order.
+                let (_, switched) = self.keyboard_workspace_walk(window, cx);
+                self.workspace_cycle = Some((drawn, switched, query, presentation));
             }
             return;
         };
@@ -303,8 +317,18 @@ impl Workspace {
             && let Some(&index) = drawn.get(next)
         {
             self.switch_workspace(index, window, cx);
-            // The switch above ends the run; this step keeps it going.
-            self.workspace_cycle = Some((drawn, sections, query, presentation));
+            // The switch above ends the run; this step keeps it going —
+            // with the sections the switch itself left behind: a
+            // visit can move the visited row's section in the same
+            // update (its restored tab builds, and the working
+            // session it follows drops to Idle until the attach's
+            // first snapshot lands), and a change the step made
+            // itself must not read as an outside one on the next
+            // step, which would rebuild the walk and bounce a rapid
+            // run back to the workspace it left. The rows keep the
+            // captured order.
+            let (_, switched) = self.keyboard_workspace_walk(window, cx);
+            self.workspace_cycle = Some((drawn, switched, query, presentation));
         }
     }
 
@@ -2259,6 +2283,204 @@ mod tests {
             assert_eq!(
                 ws.current, 1,
                 "the round trip through the rail ends the run the expanded panel began"
+            )
+        });
+    }
+
+    /// A round trip through no panel at all — the window narrowed past
+    /// the width that leaves the panel no room, then widened back, with
+    /// no step between — ends a run that began under a panel: the
+    /// panel-less frame flips no `rail_shown`, so the expanded panel
+    /// painting again is no flip either, and only the frame that took
+    /// the panel away can end the run — otherwise it would keep walking
+    /// an order no frame painted in between. A run that began under no
+    /// panel keeps going: the shortcuts work without a navigator.
+    #[gpui::test]
+    fn a_width_round_trip_through_no_panel_ends_the_run_between_steps(cx: &mut TestAppContext) {
+        use crate::features::workspaces::TabLayout;
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        use super::super::render::tests::drawn_workspaces;
+        use super::super::tab_panel::NavigatorPresentation;
+        use crate::features::workspace::workspace_order;
+        use gpui_kit::{px, size};
+
+        let space = |name: &str, last_active: u64| {
+            let mut space = Space::new(name.into(), std::env::temp_dir());
+            space.last_active = last_active;
+            space
+        };
+        // Under Last activity the fresh order is "b", "c", "a".
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        let (ws, mut cx) = drawn_workspaces(
+            cx,
+            vec![space("a", 10), space("b", 30), space("c", 20)],
+            1,
+            1000.,
+            1.,
+        );
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        cx.update(|_, cx| ws.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx)));
+        draw(&mut cx);
+        // The run begins under the expanded panel: Next reaches "c",
+        // and the visit stamps it — the live order is "c", "b", "a".
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.on_next_workspace(&NextWorkspace, window, cx)
+            })
+        });
+        ws.read_with(&cx, |ws, _| assert_eq!(ws.current, 2));
+        // The window narrows past the width that leaves the panel no
+        // room at all: the panel-less frame paints, and it ends the
+        // run — the expanded panel that paints on the way back flips
+        // no `rail_shown`, so this is the only frame that can.
+        cx.update(|window, cx| {
+            window.resize(size(px(16.), px(600.)));
+            window.bounds_changed(cx);
+            ws.update(cx, |ws, cx| {
+                assert_eq!(
+                    ws.navigator_presentation(window, cx),
+                    NavigatorPresentation::None,
+                    "the narrow window draws no panel at all"
+                );
+            })
+        });
+        draw(&mut cx);
+        ws.read_with(&cx, |ws, _| {
+            assert!(
+                ws.workspace_cycle.is_none(),
+                "the panel-less frame ends the run the panel began"
+            )
+        });
+        // The window widens back: the expanded panel paints again —
+        // `rail_shown` never flipped, so the paint alone would keep
+        // the gone run unnoticed.
+        cx.update(|window, cx| {
+            window.resize(size(px(1000.), px(600.)));
+            window.bounds_changed(cx);
+        });
+        draw(&mut cx);
+        ws.read_with(&cx, |ws, _| {
+            assert!(
+                !ws.tab_list.rail_shown.get(),
+                "the expanded panel painted again"
+            )
+        });
+        // The next step walks the live order — "c", "b", "a" — and
+        // reaches "b", not the wrap to "a" the captured run would
+        // hold from before the panel ever went away.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.on_next_workspace(&NextWorkspace, window, cx)
+            })
+        });
+        ws.read_with(&cx, |ws, _| {
+            assert_eq!(
+                ws.current, 1,
+                "the round trip through no panel ends the run between steps"
+            )
+        });
+    }
+
+    /// A run born under the rail the width draws, before any frame
+    /// painted it, ends at the expanded panel's paint when the window
+    /// widens back before the rail ever painted: that paint is of a
+    /// presentation the run did not begin under, and only a paint that
+    /// matches the run's own presentation keeps it — the flip alone
+    /// would never report this one, `rail_shown` having never turned.
+    /// Narrowing again does not bring the run back: the next step walks
+    /// the live order, not the one the gone run captured.
+    #[gpui::test]
+    fn an_expanded_paint_ends_a_run_born_under_the_unpainted_rail(cx: &mut TestAppContext) {
+        use crate::features::workspaces::TabLayout;
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        use super::super::render::tests::drawn_workspaces;
+        use crate::features::workspace::workspace_order;
+        use gpui_kit::{px, size};
+
+        let space = |name: &str, last_active: u64| {
+            let mut space = Space::new(name.into(), std::env::temp_dir());
+            space.last_active = last_active;
+            space
+        };
+        // Under Last activity the fresh order is "b", "c", "a".
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        let (ws, mut cx) = drawn_workspaces(
+            cx,
+            vec![space("a", 10), space("b", 30), space("c", 20)],
+            1,
+            1000.,
+            1.,
+        );
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        cx.update(|_, cx| ws.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx)));
+        draw(&mut cx);
+        // The window narrows past the width that compacts the
+        // navigator, the run begins in the same update — born under
+        // the rail, before any frame painted it — and the window
+        // widens back before the update ends: the way two queued
+        // resizes and a key event with a slow frame between them
+        // would land. Next reaches "c", stamping it — the live order
+        // is "c", "b", "a".
+        cx.update(|window, cx| {
+            window.resize(size(px(600.), px(600.)));
+            window.bounds_changed(cx);
+            ws.update(cx, |ws, cx| {
+                assert!(
+                    !ws.tab_list.rail_shown.get(),
+                    "no repaint drew the rail yet"
+                );
+                ws.on_next_workspace(&NextWorkspace, window, cx)
+            });
+            window.resize(size(px(1000.), px(600.)));
+            window.bounds_changed(cx);
+        });
+        ws.read_with(&cx, |ws, _| assert_eq!(ws.current, 2));
+        // The frame the update's end paints is the expanded panel's —
+        // a presentation the run did not begin under, though
+        // `rail_shown` never flipped: the rail never painted, so the
+        // flip alone would never report this paint.
+        draw(&mut cx);
+        ws.read_with(&cx, |ws, _| {
+            assert!(
+                !ws.tab_list.rail_shown.get(),
+                "no rail frame ever painted — the expanded panel did"
+            );
+            assert!(
+                ws.workspace_cycle.is_none(),
+                "the expanded paint ends the run born under the rail"
+            )
+        });
+        // Narrowing again brings the rail's presentation back, so the
+        // step's own live-presentation check alone would keep the
+        // gone run — but the next step walks the live order —
+        // "c", "b", "a" — and reaches "b", not the captured wrap
+        // to "a".
+        cx.update(|window, cx| {
+            window.resize(size(px(600.), px(600.)));
+            window.bounds_changed(cx);
+        });
+        draw(&mut cx);
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.on_next_workspace(&NextWorkspace, window, cx)
+            })
+        });
+        ws.read_with(&cx, |ws, _| {
+            assert_eq!(
+                ws.current, 1,
+                "the expanded paint ended the run the unpainted rail began"
             )
         });
     }

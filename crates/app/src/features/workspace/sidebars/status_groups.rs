@@ -2171,6 +2171,114 @@ mod tests {
         );
     }
 
+    /// A visit can change the visited row's own section in the same
+    /// update it switches: its restored tab builds in the switch, and
+    /// the working session the tab followed only counts through the
+    /// server's tone while the tab is not built — so the workspace
+    /// drops out of Working until the attach's first snapshot lands.
+    /// The run stores the sections as the switch leaves them, so a
+    /// change the step made itself is never read as an outside one on
+    /// the next step: rapid Next presses before any snapshot lands
+    /// keep walking the order the run captured, instead of rebuilding
+    /// the walk and bouncing back to the workspace just left. (The
+    /// socket carries no traffic, so no snapshot ever lands here.)
+    #[cfg(all(test, unix))]
+    #[gpui_kit::test]
+    fn a_visit_building_a_restored_tab_keeps_the_walk(cx: &mut TestAppContext) {
+        use pi_rpc::remote::relay::Activity as Wire;
+        use pi_rpc::remote::relay::SessionInfo;
+
+        use super::super::super::NextWorkspace;
+        use super::super::super::render::tests::drawn_workspaces;
+        use crate::features::workspaces::{SavedPane, SavedTab, TabLayout};
+        use crate::shared::pane::PaneTree;
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-status-groups-steps-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        // The saved order is B, C, A, and B and C each hold one
+        // restored tab following a session this machine's server
+        // reports working; the current workspace A is idle. The
+        // grouped walk is B, C, A — Working above Idle.
+        let tab = |id: usize, session: &str, root: std::path::PathBuf| Tab {
+            id,
+            pinned: false,
+            state: super::super::super::TabState::Unbuilt(SavedTab {
+                layout: PaneTree::Leaf(SavedPane {
+                    kind: PaneKind::Agent,
+                    cwd: root,
+                    path: None,
+                    session: None,
+                    title: Some(session.into()),
+                    served: Some(session.into()),
+                }),
+                pinned: false,
+                focused: 0,
+                stamps: Default::default(),
+            }),
+        };
+        let space = |name: &str, tab: Option<Tab>| {
+            std::fs::create_dir_all(scratch.0.join(name)).unwrap();
+            let mut space = Space::new(name.into(), scratch.0.join(name));
+            if let Some(tab) = tab {
+                space.tabs.push(tab);
+            }
+            space
+        };
+        let spaces = vec![
+            space("B", Some(tab(1, "b", scratch.0.join("B")))),
+            space("C", Some(tab(2, "c", scratch.0.join("C")))),
+            space("A", None),
+        ];
+        let session = |id: &str, root: &std::path::Path| SessionInfo {
+            cwd: Some(root.to_string_lossy().into_owned()),
+            ..SessionInfo::named(id, id)
+        };
+        let mut working_b = session("b", &scratch.0.join("B"));
+        working_b.activity = Some(Wire::Working);
+        let mut working_c = session("c", &scratch.0.join("C"));
+        working_c.activity = Some(Wire::Working);
+        serve_here(cx, &scratch.0, vec![working_b, working_c]);
+        cx.update(|cx| cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status)));
+        let (ws, mut cx) = drawn_workspaces(cx, spaces, 2, 1000., 1.);
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        cx.update(|_, cx| ws.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx)));
+        draw(&mut cx);
+        // Next reaches B, and the visit itself builds B's restored
+        // tab — its session's snapshot has not landed, so B drops out
+        // of Working the same update.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.on_next_workspace(&NextWorkspace, window, cx)
+            })
+        });
+        ws.read_with(&cx, |ws, _| {
+            assert_eq!(ws.current, 0);
+            assert!(ws.spaces[0].tabs[0].is_built(), "the visit built B's tab");
+        });
+        // The next step, still before any snapshot: the section
+        // change the visit made itself is no outside change, so the
+        // run keeps its captured walk and reaches C — not the
+        // rebuild that lands back on A.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.on_next_workspace(&NextWorkspace, window, cx)
+            })
+        });
+        ws.read_with(&cx, |ws, _| {
+            assert_eq!(
+                ws.current, 1,
+                "a visit's own section change never rebuilds the walk"
+            )
+        });
+    }
+
     /// A failed canvas agent — the conversation floating over a canvas
     /// pane, not a session of the pane's own — puts its workspace under
     /// Needs you too: the failure lookup finds the pane's agent the same

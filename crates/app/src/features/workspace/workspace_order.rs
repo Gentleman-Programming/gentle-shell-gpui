@@ -556,7 +556,14 @@ impl Workspace {
     /// arrive from it again, so a freeze — or a leave a popup swallowed —
     /// would hold forever. Release it all — the flat order's, the
     /// machines' and the grouped sections' — the drawn order draws fresh
-    /// from now on. A launcher popover the panel held open goes with it
+    /// from now on. A keyboard run
+    /// ([`Workspace::workspace_cycle`]) ends here too, unless it began
+    /// under no panel: the shortcuts work without a navigator, so a
+    /// run can be born while no panel draws and the panel-less frames
+    /// it lives through keep it — but a run that began under a panel
+    /// describes an order this frame does not draw, and the panel
+    /// coming back flips no `rail_shown` it ever set, so this is the
+    /// frame that has to end it. A launcher popover the panel held open goes with it
     /// the same way: its trigger stopped drawing with the panel, so its
     /// close can never be announced — the set must not keep counting it
     /// open, with every tooltip and leave held after the panel is gone.
@@ -567,6 +574,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .workspace_cycle
+            .as_ref()
+            .is_some_and(|(_, _, _, began_under)| *began_under != NavigatorPresentation::None)
+        {
+            self.workspace_cycle = None;
+        }
         self.workspace_order_leave_pending = false;
         let stale = self.retain_machine_launchers(&[]);
         if stale {

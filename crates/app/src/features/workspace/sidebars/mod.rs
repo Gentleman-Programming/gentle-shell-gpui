@@ -226,31 +226,29 @@ impl Workspace {
     ) -> AnyElement {
         // Compact here is the effective one (also when the window is too
         // narrow), which the scroll anchor needs to pick the right list.
-        // The flip itself ends no keyboard run
-        // ([`Workspace::workspace_cycle`]): the steps decide against
-        // the live presentation ([`Workspace::navigator_presentation`]),
-        // so a run can be born under the rail the width draws before
-        // this first rail paint recorded it — and the paint confirming
-        // what such a run already walks must not clear it. A flip ends
-        // only a run that began under the presentation it took off the
-        // screen: one that began under the other presentation has not
-        // walked what this paint draws, and the flip going unnoticed —
-        // a round trip through the rail between two steps leaves the
-        // live presentation equal to the one the run began under —
-        // would keep it walking an order no frame painted since.
-        if self.tab_list.rail_shown.replace(compact) != compact {
-            let painted = if compact {
-                NavigatorPresentation::Rail
-            } else {
-                NavigatorPresentation::Expanded
-            };
-            if self
-                .workspace_cycle
-                .as_ref()
-                .is_some_and(|(_, _, _, began_under)| *began_under != painted)
-            {
-                self.workspace_cycle = None;
-            }
+        // The paint ends a keyboard run
+        // ([`Workspace::workspace_cycle`]) that began under a different
+        // presentation — decided against the paint itself, not only
+        // when the last paint's kind flips: a run can be born under
+        // the rail the width draws before this first rail paint
+        // recorded it, and a paint confirming what such a run already
+        // walks must not clear it — while a paint of a different
+        // presentation took the one the run began with off the screen,
+        // and the flip alone would miss the paint that never flips
+        // `rail_shown` — the expanded panel painting while the rail
+        // never did, a round trip landing within one frame.
+        let painted = if compact {
+            NavigatorPresentation::Rail
+        } else {
+            NavigatorPresentation::Expanded
+        };
+        self.tab_list.rail_shown.set(compact);
+        if self
+            .workspace_cycle
+            .as_ref()
+            .is_some_and(|(_, _, _, began_under)| *began_under != painted)
+        {
+            self.workspace_cycle = None;
         }
         if compact {
             self.render_compact_sidebar(self.sidebar_compact, cx)
