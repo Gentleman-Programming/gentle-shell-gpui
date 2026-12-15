@@ -970,8 +970,9 @@ mod tests {
         let (desktop, server) = relay_pair();
         let agent = cx.update(|window, cx| {
             workspace.update(cx, |ws, cx| {
-                let view =
-                    cx.new(|cx| SessionView::new_served(dir.0.clone(), "s1".into(), window, cx));
+                let view = cx.new(|cx| {
+                    SessionView::new_served(dir.0.clone(), "s1".into(), None, window, cx)
+                });
                 let agent = ws.agent_pane(view, dir.0.clone(), None, window, cx);
                 ws.push_pane_tab(agent, window, cx);
                 agent

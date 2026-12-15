@@ -6,6 +6,7 @@ mod conversation_only;
 mod remote_profiles;
 mod remote_resume;
 mod sleep;
+mod voice;
 
 // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
 use std::cell::RefCell;
@@ -74,6 +75,27 @@ fn tab_in(
     })
 }
 
+/// [`tab`] as the workspace draws a pane: its live layer over it, where the
+/// conversation's indicators are painted.
+fn pane_tab(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTestContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let cwd = std::env::temp_dir();
+    let (pane, cx) = cx.add_window_view(|window, cx| {
+        Pane(cx.new(|cx| {
+            let mut view = SessionView::new(cwd, None, window, cx, false);
+            view.backend.started = true;
+            view.usage.context_test_ready = true;
+            view.usage.context_stats_received = true;
+            view
+        }))
+    });
+    let view = pane.read_with(cx, |pane, _| pane.0.clone());
+    (view, cx)
+}
+
 /// The same tab in a window with the app's root, so a warning it raises is
 /// shown (and can be counted): [`warnings`].
 fn rooted_tab(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTestContext) {
@@ -98,6 +120,148 @@ fn rooted_tab(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTestC
 /// The warnings the window is showing: what a refusal raises.
 fn warnings(cx: &mut VisualTestContext) -> usize {
     cx.update(|window, cx| window.notifications(cx).len())
+}
+
+impl SessionView {
+    /// Enable the composer without starting a process or connecting to a host.
+    pub(crate) fn enable_test_composer(&mut self, cx: &mut Context<Self>) {
+        use super::state::{BackendStatus, Link};
+
+        let (session, _) = pi_rpc::remote::RemoteSession::new("typing");
+        self.backend.status = BackendStatus::Ready(Link::Remote(session));
+        cx.notify();
+    }
+}
+
+#[gpui::test]
+fn dismissing_the_last_question_returns_typing_to_the_composer(cx: &mut TestAppContext) {
+    use pi_rpc::Incoming;
+
+    let (view, cx) = rooted_tab(cx);
+    let composer = view.update_in(cx, |view, window, cx| {
+        view.enable_test_composer(cx);
+        view.focus_composer(window, cx);
+        view.composer()
+    });
+    cx.run_until_parked();
+    cx.simulate_input("before");
+    assert_eq!(
+        composer.read_with(cx, |c, _| c.value().to_string()),
+        "before"
+    );
+
+    // The editor takes focus but is resolved before its first frame.
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            [
+                Incoming::Ui(UiRequest {
+                    id: "edit".into(),
+                    timeout: None,
+                    method: UiMethod::Editor {
+                        title: "Edit".into(),
+                        prefill: None,
+                    },
+                }),
+                Incoming::Event(json!({"type": pi_rpc::remote::RESOLVED, "id": "edit"})),
+            ],
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(!view.read_with(cx, |view, _| view.needs_you()));
+    cx.simulate_input(" resolved");
+    assert_eq!(
+        composer.read_with(cx, |c, _| c.value().to_string()),
+        "before resolved"
+    );
+
+    show_select(&view, cx, "Pick one".into(), &["First", "Second"]);
+    assert!(view.read_with(cx, |view, _| view.needs_you()));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(!view.read_with(cx, |view, _| view.needs_you()));
+    cx.simulate_input(" answered");
+    assert_eq!(
+        composer.read_with(cx, |c, _| c.value().to_string()),
+        "before resolved answered"
+    );
+}
+
+#[gpui::test]
+fn resolving_a_queued_question_while_typing_elsewhere(cx: &mut TestAppContext) {
+    let (view, cx) = rooted_tab(cx);
+    view.update_in(cx, |view, window, cx| view.focus_composer(window, cx));
+    cx.run_until_parked();
+    view.update_in(cx, |view, window, cx| {
+        view.receive_ui(
+            UiRequest {
+                id: "first".into(),
+                timeout: None,
+                method: UiMethod::Confirm {
+                    title: "Continue?".into(),
+                    message: String::new(),
+                },
+            },
+            window,
+            cx,
+        );
+        assert!(view.keyboard_target(cx).is_focused(window));
+    });
+    let elsewhere = cx.update(|window, cx| {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        focus
+    });
+    view.update_in(cx, |view, window, cx| {
+        view.receive_ui(
+            UiRequest {
+                id: "second".into(),
+                timeout: None,
+                method: UiMethod::Editor {
+                    title: "Edit".into(),
+                    prefill: Some("draft".into()),
+                },
+            },
+            window,
+            cx,
+        );
+        for id in ["first", "second"] {
+            view.handle_batch(
+                [pi_rpc::Incoming::Event(json!({
+                    "type": pi_rpc::remote::RESOLVED, "id": id
+                }))],
+                window,
+                cx,
+            );
+            assert!(elsewhere.is_focused(window), "resolved {id}");
+            assert_eq!(view.needs_you(), id == "first");
+            if id == "first" {
+                assert_eq!(view.dialog_text(cx), "draft");
+            }
+        }
+    });
+    assert_eq!(warnings(cx), 0);
+}
+
+#[gpui::test]
+fn blocked_tasks_stay_in_the_list_without_a_notice(cx: &mut TestAppContext) {
+    let (view, cx) = rooted_tab(cx);
+    cx.update(|_, cx| super::todo_style::set_test_toasts(true, cx));
+    let task = |status: &str| gentle_core::tools::TodoTask {
+        title: "Preview".into(),
+        status: status.into(),
+        note: Some("Waiting on a helper".into()),
+    };
+    for (status, count) in [("pending", 0), ("blocked", 0), ("done", 1)] {
+        view.update_in(cx, |view, _, cx| view.apply_todo(vec![task(status)], cx));
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |view, _| view.todo.tasks[0].status.clone()),
+            status
+        );
+        assert_eq!(warnings(cx), count, "{status}");
+    }
 }
 
 /// What the composer holds.
@@ -724,6 +888,88 @@ fn the_dock_and_the_agents_window_never_draw_two_threads_at_once(cx: &mut TestAp
     assert_eq!(blocks(&view, cx), ("t2".into(), vec![(0, 0), (1, 0)]));
 }
 
+/// Opening a helper's thread in the docked panel pins its end; new output
+/// keeps the panel's view there while it is, a scroll up holds the view
+/// where the user left it, and going back to the end follows again
+/// (issue #622).
+#[gpui::test]
+fn the_dock_thread_follows_the_end_until_the_user_scrolls_up(cx: &mut TestAppContext) {
+    let (view, dock, cx) = dock_host(cx);
+    // A thread of many short answers: taller than the panel's pane.
+    let thread = |count: usize| {
+        json!({
+            "schema": gentle_core::activity::SCHEMA,
+            "tasks": [{"summary": {"id": "t1", "agent": "scout", "status": "running"},
+                       "thread": {"dropped": 0, "items": (0..count)
+                           .map(|ix| json!({"kind": "text",
+                               "text": format!("Answer {ix}: some prose to keep the pane scrolling.")}))
+                           .collect::<Vec<_>>()}}],
+        })
+    };
+    view.update(cx, |view, _| {
+        view.activity.agents = gentle_core::activity::parse(&[thread(120).to_string()]);
+    });
+    dock.update(cx, |dock, cx| dock.follow(Some(view.clone()), cx));
+    view.update(cx, |view, cx| {
+        view.show_dock_activity(Some("t1".into()), cx)
+    });
+    assert!(drawn(cx, "agents-dock-thread"));
+    let scroll = |view: &Entity<SessionView>, cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            let scroll = &view.agents_dock.follow.scroll;
+            (
+                -f32::from(scroll.offset().y),
+                f32::from(scroll.max_offset().y),
+            )
+        })
+    };
+
+    // The pane opens at the thread's end.
+    let (offset, max) = scroll(&view, cx);
+    assert!(max > 120., "the thread is taller than the pane: {max}");
+    assert!(offset >= max - 48., "opened at the end: {offset} of {max}");
+
+    // New output while the view sits at the end: it keeps it there.
+    view.update(cx, |view, cx| {
+        view.activity.agents = gentle_core::activity::parse(&[thread(200).to_string()]);
+        cx.notify();
+    });
+    assert!(drawn(cx, "agents-dock-thread"));
+    let (offset, max) = scroll(&view, cx);
+    assert!(offset >= max - 48., "followed the end: {offset} of {max}");
+
+    // The user scrolls up: new content arrives above, the view holds.
+    view.update(cx, |view, _| {
+        view.agents_dock
+            .follow
+            .scroll
+            .set_offset(point(px(0.), px(0.)));
+    });
+    view.update(cx, |view, cx| {
+        view.activity.agents = gentle_core::activity::parse(&[thread(260).to_string()]);
+        cx.notify();
+    });
+    assert!(drawn(cx, "agents-dock-thread"));
+    let (offset, _) = scroll(&view, cx);
+    assert_eq!(offset, 0., "scrolled up: arriving output moved nothing");
+
+    // Back at the end: the pin reaches it, and following picks up again.
+    view.update(cx, |view, cx| {
+        view.agents_dock.follow.scroll.scroll_to_bottom();
+        cx.notify();
+    });
+    assert!(drawn(cx, "agents-dock-thread"));
+    let (offset, max) = scroll(&view, cx);
+    assert!(offset >= max - 48., "back at the end: {offset} of {max}");
+    view.update(cx, |view, cx| {
+        view.activity.agents = gentle_core::activity::parse(&[thread(320).to_string()]);
+        cx.notify();
+    });
+    assert!(drawn(cx, "agents-dock-thread"));
+    let (offset, max) = scroll(&view, cx);
+    assert!(offset >= max - 48., "follows again: {offset} of {max}");
+}
+
 /// A row of the composer's Helpers card asks the window for that helper's
 /// activity, and the card closes.
 #[gpui::test]
@@ -767,6 +1013,62 @@ fn three_jobs(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTestC
     // The seeded list reaches the composer on its next draw.
     view.update(cx, |_, cx| cx.notify());
     (view, cx)
+}
+
+/// The Agents window's Activity pane follows the same end: it opens at it,
+/// keeps it with new output, and holds when the user scrolls away.
+#[gpui::test]
+fn the_agents_window_thread_follows_the_end(cx: &mut TestAppContext) {
+    let (view, cx) = agents_host(cx);
+    let thread = |count: usize| {
+        json!({
+            "schema": gentle_core::activity::SCHEMA,
+            "tasks": [{"summary": {"id": "t1", "agent": "scout", "status": "running"},
+                       "thread": {"dropped": 0, "items": (0..count)
+                           .map(|ix| json!({"kind": "text",
+                               "text": format!("Answer {ix}: some prose to keep the pane scrolling.")}))
+                           .collect::<Vec<_>>()}}],
+        })
+    };
+    view.update(cx, |view, _| {
+        view.activity.agents = gentle_core::activity::parse(&[thread(120).to_string()]);
+    });
+    view.update(cx, |view, cx| {
+        view.agents_panel.tab = AgentsTab::Activity;
+        view.open_agents(Some("t1".into()), cx)
+    });
+    assert!(drawn(cx, "agents-overlay"));
+    let scroll = |view: &Entity<SessionView>, cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            let scroll = &view.agents_panel.follow.scroll;
+            (
+                -f32::from(scroll.offset().y),
+                f32::from(scroll.max_offset().y),
+            )
+        })
+    };
+    let (offset, max) = scroll(&view, cx);
+    assert!(max > 120., "the thread is taller than the pane: {max}");
+    assert!(offset >= max - 48., "opened at the end: {offset} of {max}");
+    view.update(cx, |view, cx| {
+        view.activity.agents = gentle_core::activity::parse(&[thread(200).to_string()]);
+        cx.notify();
+    });
+    let (offset, max) = scroll(&view, cx);
+    assert!(offset >= max - 48., "followed the end: {offset} of {max}");
+    // The user scrolls up: new content arrives below, the view holds.
+    view.update(cx, |view, _| {
+        view.agents_panel
+            .follow
+            .scroll
+            .set_offset(point(px(0.), px(0.)));
+    });
+    view.update(cx, |view, cx| {
+        view.activity.agents = gentle_core::activity::parse(&[thread(260).to_string()]);
+        cx.notify();
+    });
+    let (offset, _) = scroll(&view, cx);
+    assert_eq!(offset, 0., "scrolled up: arriving output moved nothing");
 }
 
 /// The composer's Jobs chip sits right after Helpers while the session has
@@ -4397,6 +4699,45 @@ fn running_tab_with_escape(
     (view, cx)
 }
 
+#[gpui::test]
+fn send_now_interrupts_the_turn_with_the_queued_text(cx: &mut TestAppContext) {
+    let (view, cx) = running_tab_with_escape(cx);
+    assert!(!drawn(cx, "send-queued-now"));
+    #[cfg(unix)]
+    let backend = {
+        let backend = Backend::start(&view, cx);
+        let queue = json!({"steering": ["change course"], "followUp": ["then sum up"]});
+        std::fs::write(backend.dir.join("queue.json"), queue.to_string()).unwrap();
+        backend
+    };
+    view.update(cx, |view, cx| {
+        view.activity.queued = 2;
+        cx.notify();
+    });
+    assert!(drawn(cx, "send-queued-now"));
+    click(cx, "send-queued-now");
+    assert!(!drawn(cx, "send-queued-now"), "already stopping");
+    assert!(view.read_with(cx, |view, _| view.live.stopping.is_some()));
+    #[cfg(unix)]
+    {
+        backend.settle(&view, cx, |read| read.iter().any(|kind| kind == "abort"));
+        backend.settle(&view, cx, |_| true);
+        let commands = read_commands(&backend);
+        backend.stop(&view, cx);
+        let sent: Vec<_> = commands
+            .iter()
+            .filter(|c| matches!(c["type"].as_str(), Some("clear_queue" | "abort" | "prompt")))
+            .collect();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[0]["type"], "clear_queue");
+        assert_eq!(sent[1]["type"], "abort");
+        assert_eq!(sent[2]["type"], "prompt");
+        assert_eq!(sent[2]["message"], "change course\n\nthen sum up");
+        assert!(sent[2].get("streamingBehavior").is_none());
+    }
+    assert_eq!(composer_text(&view, cx), "draft");
+}
+
 /// Lets go of Esc: the next press is a new one, not a key repeat.
 fn release_escape(cx: &mut VisualTestContext) {
     cx.simulate_event(gpui_kit::KeyUpEvent {
@@ -4675,7 +5016,8 @@ fn release_ctrl_c(cx: &mut VisualTestContext) {
 
 /// Two Ctrl+C on the idle agent ask the window to close its pane, sending
 /// nothing and leaving the draft alone; a held key or any other key between
-/// the presses starts over.
+/// the presses starts over. With a draft typed, the first press clears it
+/// instead (see `view::editor_keys`), so the presses start from an empty one.
 #[gpui::test]
 fn double_ctrl_c_on_the_idle_agent_closes_its_pane(cx: &mut TestAppContext) {
     let (view, cx) = tab(cx);
@@ -4683,7 +5025,16 @@ fn double_ctrl_c_on_the_idle_agent_closes_its_pane(cx: &mut TestAppContext) {
     let armed = |cx: &mut VisualTestContext| {
         view.read_with(cx, |view, _| view.live.double_interrupt.armed().is_some())
     };
+    // A typed draft: Ctrl+C clears it and shows no hint yet.
     type_in_composer(&view, cx, "exit");
+    cx.simulate_keystrokes("ctrl-c");
+    assert_eq!(
+        composer_text(&view, cx),
+        "",
+        "the first press clears the draft"
+    );
+    assert!(!armed(cx), "and shows no close hint");
+    release_ctrl_c(cx);
 
     cx.simulate_keystrokes("ctrl-c");
     assert!(armed(cx), "the first press shows the hint");
@@ -4702,7 +5053,11 @@ fn double_ctrl_c_on_the_idle_agent_closes_its_pane(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("ctrl-c");
     assert_eq!(*closes.borrow(), 1, "the second press closes");
     assert!(!armed(cx));
-    assert_eq!(composer_text(&view, cx), "exit");
+    assert_eq!(
+        composer_text(&view, cx),
+        "",
+        "the draft was cleared, never sent"
+    );
     assert_eq!(sent_prompts(&view, cx), 0);
 }
 
@@ -6018,15 +6373,20 @@ fn extension_select_long_consent_scrolls_and_returns_original_option(cx: &mut Te
     let options = [
         "1. Review this change\nEffect: Reviews only this change; later medium- or high-risk changes ask again, and delivery needs separate approval.",
         "2. Skip this time\nEffect: Skips only this change; no review record is created, and future reviews stay enabled.",
-        "3. Review and allow this session\nEffect: Reviews this change and allows later reviews in this session and repository; revoke anytime.",
+        "3. Always allow (this session and repository)\nEffect: Reviews this change and allows later reviews in this session and repository; revoke anytime.",
     ];
     let title = format!(
         "Review this candidate?\n\nReason: Shared access policy changed\nValue: Independent review before delivery\nRisk: Medium\nTarget: sha256:{}\nProjection: Current candidate only\n\nRisk evidence:\n- Changes a shared policy\n- Affects later reviews\n- Needs separate delivery approval\n\nOwnership: {}\nOff-path note: Check the projection before continuing\nCommand: git diff --stat",
         "a".repeat(64),
-        "The candidate belongs to this repository; session consent does not authorize delivery. "
+        "The first two actions are provider-owned and apply only to this candidate. The third action is owned by the Pi host. "
             .repeat(7)
     );
     show_select(&view, cx, title, &options);
+    cx.update(|_, cx| {
+        crate::shared::language::use_for_test("es", cx);
+        cx.refresh_windows();
+    });
+    cx.run_until_parked();
     let pane = cx.debug_bounds(super::view::DROP_TARGET).unwrap();
     let card = cx.debug_bounds("extension-dialog").unwrap();
     let cancel = cx.debug_bounds("dialog-cancel").unwrap();
@@ -6277,6 +6637,56 @@ fn an_answer_equal_to_the_session_file_keeps_the_conversation_shown(cx: &mut Tes
     let _ = std::fs::remove_file(&saved);
 }
 
+/// A server session's snapshot that brings the conversation the file already
+/// showed keeps it: the view is not started over while the agent wakes.
+#[gpui::test]
+fn a_snapshot_equal_to_the_session_file_keeps_the_conversation_shown(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let saved = std::env::temp_dir().join(format!(
+        "gs-served-same-{}-{}.jsonl",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let lines = [
+        json!({"type": "session", "version": 3, "id": "s1", "cwd": "/w",
+               "timestamp": "2026-01-01T00:00:00.000Z"}),
+        json!({"type": "message", "id": "a", "parentId": null,
+               "message": {"role": "user", "content": "hello"}}),
+    ];
+    let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    std::fs::write(&saved, text).unwrap();
+
+    view.update(cx, |view, cx| view.preload_session(saved.clone(), cx));
+    assert!(drawn(cx, "user-text-0"), "the file's conversation is drawn");
+    // A reset would clear this (it is keyed by item index).
+    view.update(cx, |view, _| {
+        view.expanded.insert(0);
+    });
+
+    let snapshot = json!({
+        "messages": [{"role": "user", "content": "hello"}],
+        "state": {"sessionId": "s1", "isStreaming": false},
+        "questions": [],
+    });
+    view.update(cx, |view, cx| view.apply_snapshot(&snapshot, cx));
+    assert!(drawn(cx, "user-text-0"), "the conversation is still drawn");
+    view.read_with(cx, |view, _| {
+        assert!(
+            view.expanded.contains(&0),
+            "the conversation shown was started over"
+        );
+        // Still the file's, for the `get_messages` answer to compare with.
+        assert!(matches!(
+            view.backend.preload,
+            super::state::Preload::Shown(_)
+        ));
+    });
+    let _ = std::fs::remove_file(&saved);
+}
+
 /// The file's conversation seeds the prompt history and the task list; a
 /// backend that answers with no conversation, or another one, gets neither:
 /// they go back to what they were before the file was shown.
@@ -6321,6 +6731,93 @@ fn an_answer_other_than_the_session_file_drops_what_the_file_seeded(cx: &mut Tes
         assert!(view.todo.tasks.is_empty());
         assert_eq!(view.prompt_history.older(""), Some("from the backend"));
         assert_eq!(view.prompt_history.older("from the backend"), None);
+    });
+}
+
+/// The file holds its large images inline, and the server sends them by
+/// reference: still the same conversation, kept as shown.
+#[gpui::test]
+fn a_snapshot_sending_the_file_images_by_reference_keeps_the_conversation(cx: &mut TestAppContext) {
+    use super::state::Preload;
+    let (view, cx) = tab(cx);
+    let big = "A".repeat(pi_rpc::remote::images::INLINE_LIMIT + 1);
+    let file = vec![json!({"role": "user", "content": [
+        {"type": "text", "text": "look"},
+        {"type": "image", "mimeType": "image/png", "data": big},
+    ]})];
+    let mut sent = file.clone();
+    pi_rpc::remote::images::by_reference(&mut sent[0], &mut |_, _, _| {});
+    view.update(cx, |view, cx| {
+        view.backend.preload = Preload::Reading;
+        view.show_preloaded(file, cx);
+        view.expanded.insert(0);
+        let snapshot = json!({"messages": sent, "state": {"sessionId": "s1"}, "questions": []});
+        view.apply_snapshot(&snapshot, cx);
+        assert!(
+            view.expanded.contains(&0),
+            "the conversation was started over"
+        );
+        assert!(matches!(view.backend.preload, Preload::Shown(_)));
+    });
+}
+
+/// A snapshot of more than the file showed starts over with its own prompt
+/// history, not the one the file seeded.
+#[gpui::test]
+fn a_snapshot_other_than_the_session_file_brings_its_own_prompt_history(cx: &mut TestAppContext) {
+    use super::state::Preload;
+    let (view, cx) = tab(cx);
+    view.update(cx, |view, cx| {
+        view.backend.preload = Preload::Reading;
+        view.show_preloaded(vec![json!({"role": "user", "content": "first"})], cx);
+        let snapshot = json!({"messages": [
+            {"role": "user", "content": "first"},
+            {"role": "user", "content": "second"},
+        ], "state": {"sessionId": "s1"}, "questions": []});
+        view.apply_snapshot(&snapshot, cx);
+        assert_eq!(view.prompt_history.older(""), Some("second"));
+    });
+}
+
+/// The backend's `get_messages` answer that lands before a server session's
+/// first snapshot, with the file's conversation, leaves the file shown for
+/// that snapshot to continue.
+#[gpui::test]
+fn an_answer_before_the_first_snapshot_leaves_the_file_for_it(cx: &mut TestAppContext) {
+    use super::state::Preload;
+    let (view, cx) = tab(cx);
+    view.update(cx, |view, cx| {
+        view.served = Some("s1".into());
+        view.backend.preload = Preload::Reading;
+        let file = vec![json!({"role": "user", "content": "first"})];
+        view.show_preloaded(file.clone(), cx);
+        view.expanded.insert(0);
+        view.messages_answered(Ok(json!({"messages": file.clone()})));
+        let snapshot = json!({"messages": file, "state": {"sessionId": "s1"}, "questions": []});
+        view.apply_snapshot(&snapshot, cx);
+        assert!(
+            view.expanded.contains(&0),
+            "the conversation was started over"
+        );
+    });
+}
+
+/// A prompt sent while the snapshot was on its way stays in the history,
+/// though the snapshot is another conversation than the file's.
+#[gpui::test]
+fn a_prompt_recorded_after_the_preload_stays_in_the_history(cx: &mut TestAppContext) {
+    use super::state::Preload;
+    let (view, cx) = tab(cx);
+    view.update(cx, |view, cx| {
+        view.backend.preload = Preload::Reading;
+        view.show_preloaded(vec![json!({"role": "user", "content": "first"})], cx);
+        view.prompt_history.record("/settings");
+        let snapshot = json!({"messages": [
+            {"role": "user", "content": "first"},
+            {"role": "user", "content": "second"},
+        ], "state": {"sessionId": "s1"}, "questions": []});
+        view.apply_snapshot(&snapshot, cx);
+        assert_eq!(view.prompt_history.older(""), Some("/settings"));
     });
 }
 
@@ -6390,10 +6887,8 @@ fn only_another_session_replaces_the_conversation(cx: &mut TestAppContext) {
 
 /// A tab as the workspace pane draws it: the agent's view, cached, with its
 /// live layer over it.
-#[cfg(unix)]
 struct Pane(Entity<SessionView>);
 
-#[cfg(unix)]
 impl gpui_kit::Render for Pane {
     fn render(
         &mut self,
@@ -6485,13 +6980,17 @@ fn a_typed_kiss_rises_from_the_caret_and_lands(cx: &mut TestAppContext) {
     backend.stop(&view, cx);
 }
 
-/// With reduced motion the composer blows no kiss and asks for no frame.
+/// With reduced motion the composer blows no kiss and asks for no frame
+/// beyond the keystroke's own redraw.
 #[cfg(unix)]
 #[gpui::test]
 fn reduced_motion_blows_no_kiss(cx: &mut TestAppContext) {
     let (view, cx, backend) = typing_pane(cx, true);
     cx.simulate_keystrokes("a");
     assert!(view.read_with(cx, |view, _| view.kisses.is_empty()));
+    // The keystroke itself may redraw the composer once; a kiss would keep
+    // asking for frames after that.
+    assert!(cx.update(|window, cx| window.simulate_next_frame(cx)) <= 1);
     assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 0);
     backend.stop(&view, cx);
 }
@@ -6858,6 +7357,168 @@ fn task_panel_warning_is_below_its_title(cx: &mut TestAppContext) {
     );
 }
 
+/// #909: the drawer rises from behind the composer over the end of the
+/// conversation, where the Working indicator sits. The sheet covers the
+/// indicator instead of the indicator painting on top of it.
+#[gpui::test]
+fn the_task_drawer_covers_the_working_indicator(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Block, Item};
+
+    let (view, cx) = pane_tab(cx);
+    cx.update(|_, cx| {
+        super::todo_style::set_test_style(gentle_core::todo_view::TodoStyle::Drawer, cx)
+    });
+    view.update(cx, |view, cx| {
+        for i in 0..12 {
+            view.transcript.items.push(Item::Assistant {
+                blocks: vec![Block::Text(format!("Answer {i}."))],
+                streaming: false,
+                error: None,
+            });
+        }
+        // Between tool calls: the pulse at the end of the conversation.
+        view.transcript.running = true;
+        view.sync_view(cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| view.list.scroll_to_end());
+    cx.run_until_parked();
+    let indicator = cx
+        .debug_bounds("working-indicator")
+        .expect("the Working indicator is drawn");
+
+    // Tasks arrive; the drawer's ring opens the sheet over that place.
+    let task = |title: &str, status: &str| gentle_core::tools::TodoTask {
+        title: title.into(),
+        status: status.into(),
+        note: None,
+    };
+    view.update(cx, |view, cx| {
+        view.apply_todo(
+            vec![
+                task("Read the code", "done"),
+                task("Write the fix", "in_progress"),
+                task("Run the tests", "pending"),
+            ],
+            cx,
+        );
+        view.todo.open = true;
+        view.todo.motion_from = 1.;
+        view.todo.motion_to = 1.;
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    let sheet = cx
+        .debug_bounds("todo-drawer-sheet")
+        .expect("the drawer is open");
+    assert!(
+        sheet.contains(&indicator.center()),
+        "the open drawer lies over the Working indicator: sheet {sheet:?}, indicator {indicator:?}"
+    );
+    assert!(
+        !drawn(cx, "working-indicator"),
+        "the drawer covers the Working indicator"
+    );
+
+    // Shut, the indicator is back where it was.
+    view.update(cx, |view, cx| {
+        view.todo.open = false;
+        view.todo.motion_from = 0.;
+        view.todo.motion_to = 0.;
+        cx.notify();
+    });
+    assert_eq!(cx.debug_bounds("working-indicator"), Some(indicator));
+}
+
+/// The drawer's sheet tucks under the top of the composer, which paints
+/// over that strip: the light round Pill's Stop button, near the top, stays
+/// lit while the sheet is open and while it slides out from under the box.
+#[gpui::test]
+fn the_task_drawer_leaves_the_composers_action_ring_lit(cx: &mut TestAppContext) {
+    let (view, cx) = pane_tab(cx);
+    cx.update(|_, cx| {
+        super::todo_style::set_test_style(gentle_core::todo_view::TodoStyle::Drawer, cx);
+        super::input_style::set_test_style(gentle_core::input_style::InputStyle::Pill, cx);
+    });
+    view.update(cx, |view, cx| {
+        view.transcript.running = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let ring = cx
+        .debug_bounds("action-ring")
+        .expect("the agent works: the ring runs round Stop");
+
+    let task = |title: &str, status: &str| gentle_core::tools::TodoTask {
+        title: title.into(),
+        status: status.into(),
+        note: None,
+    };
+    view.update(cx, |view, cx| {
+        view.apply_todo(
+            vec![
+                task("Write the fix", "in_progress"),
+                task("Run the tests", "pending"),
+            ],
+            cx,
+        );
+        view.todo.open = true;
+    });
+    // Open, then early in the rise, when the sheet is still mostly under
+    // the composer.
+    for morph in [1., 0.1] {
+        view.update(cx, |view, cx| {
+            view.todo.motion_from = morph;
+            view.todo.motion_to = morph;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let sheet = cx
+            .debug_bounds("todo-drawer-sheet")
+            .expect("the drawer is out");
+        let composer = cx.debug_bounds("composer-box").expect("the composer");
+        assert_eq!(
+            cx.debug_bounds("action-ring"),
+            Some(ring),
+            "at {morph}: the ring stays lit; sheet {sheet:?}, composer {composer:?}, ring {ring:?}"
+        );
+    }
+}
+
+#[gpui::test]
+fn task_board_packs_agents_beside_activity_without_todos(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    seed(&view, &[], cx);
+    cx.update(|_, cx| {
+        super::todo_style::set_test_style(gentle_core::todo_view::TodoStyle::Board, cx)
+    });
+    view.update(cx, |view, cx| {
+        view.transcript
+            .apply(&json!({"type": "tool_execution_start", "toolCallId": "r1",
+            "toolName": "read", "args": {"path": "README.md"}}));
+        cx.notify();
+    });
+
+    for (width, wide) in [(1000., true), (460., false)] {
+        cx.simulate_resize(gpui_kit::size(px(width), px(900.)));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let agent = cx.debug_bounds("todo-board-agent").expect("agent row");
+        let step = cx.debug_bounds("todo-board-step").expect("activity row");
+        if wide {
+            assert!(agent.left() < step.left(), "agents on the left");
+            assert_eq!(agent.top(), step.top(), "no empty to-do slot above agents");
+        } else {
+            assert_eq!(agent.left(), step.left(), "one column");
+            assert!(step.top() < agent.top(), "activity precedes agents");
+        }
+    }
+}
+
 #[gpui::test]
 fn the_task_panel_opens_a_helpers_activity_and_a_jobs_output(cx: &mut TestAppContext) {
     let (view, cx) = open(&[], cx);
@@ -6998,6 +7659,72 @@ fn full_width_gives_the_conversation_the_pane(cx: &mut TestAppContext) {
 
     cx.update(|_, cx| super::chat_width::set_test_width(ChatWidth::Reading, cx));
     assert_eq!(widths(cx).0, reading);
+}
+
+/// The task Panel floats in the Reading column's margin; at full width the
+/// conversation's rows run the pane's width, so the panel takes its own
+/// column beside them instead of covering them.
+#[gpui::test]
+fn the_task_panel_floats_only_beside_the_reading_column(cx: &mut TestAppContext) {
+    use gentle_core::chat_width::ChatWidth;
+    use gentle_core::transcript::{Block, Item};
+
+    let (view, cx) = rooted_tab(cx);
+    cx.update(|_, cx| {
+        super::todo_style::set_test_style(gentle_core::todo_view::TodoStyle::Panel, cx);
+        super::chat_width::set_test_width(ChatWidth::Full, cx);
+    });
+    cx.simulate_resize(gpui_kit::size(px(1800.), px(900.)));
+    view.update_in(cx, |view, _, cx| {
+        view.transcript.items.push(Item::Assistant {
+            blocks: vec![Block::Text("a long answer ".repeat(120))],
+            streaming: false,
+            error: None,
+        });
+        view.transcript.touch_all();
+        view.sync_view(cx);
+        view.apply_todo(
+            vec![gentle_core::tools::TodoTask {
+                title: "A task".into(),
+                status: "in_progress".into(),
+                note: None,
+            }],
+            cx,
+        );
+    });
+    let bounds = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let answer = cx.debug_bounds("answer-0-0").expect("the answer");
+        let panel = cx.debug_bounds("todo-panel").expect("the panel");
+        let pane = cx
+            .debug_bounds(super::view::DROP_TARGET)
+            .expect("the conversation");
+        (answer, panel, pane)
+    };
+
+    let (answer, panel, pane) = bounds(cx);
+    assert!(
+        panel.left() >= pane.right(),
+        "at full width the panel is a column beside the conversation: {panel:?} {pane:?}"
+    );
+    assert!(
+        answer.right() <= panel.left(),
+        "no row runs under the panel: {answer:?} {panel:?}"
+    );
+
+    cx.update(|_, cx| super::chat_width::set_test_width(ChatWidth::Reading, cx));
+    let (answer, panel, pane) = bounds(cx);
+    assert!(
+        panel.left() < pane.right(),
+        "beside the reading column the panel floats in its margin: {panel:?} {pane:?}"
+    );
+    assert!(
+        answer.right() <= panel.left(),
+        "the reading column ends before the panel: {answer:?} {panel:?}"
+    );
 }
 
 /// Hidden, thinking leaves no header in the conversation, the answer stays,
@@ -7511,4 +8238,147 @@ fn an_extension_notify_toasts_and_lights_the_bell_only_when_it_failed(cx: &mut T
         vec![NoticeLevel::Error],
         "and leaves one row behind the bell"
     );
+}
+
+/// A plain click in the transcript (not a drag, not a link or button, no
+/// text selection) hands focus back to the composer, so typing after
+/// clicking the conversation keeps going where the person writes. Selecting
+/// text keeps the selection's focus: a copy follows.
+#[gpui::test]
+fn a_plain_transcript_click_refocuses_the_composer(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Block, Item};
+    use gpui_kit::{MouseButton, point, px};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (view, cx) = rooted_tab(cx);
+    view.update_in(cx, |view, window, cx| {
+        view.transcript.items.push(Item::Assistant {
+            blocks: vec![Block::Text("the parser is fixed".into())],
+            streaming: false,
+            error: None,
+        });
+        view.sync_view(cx);
+        view.focus_composer(window, cx);
+    });
+    cx.run_until_parked();
+    let bounds = cx.debug_bounds("answer-0-0").expect("the answer is drawn");
+    let inside = point(bounds.left() + px(4.), bounds.top() + px(8.));
+
+    // A plain click in the answer's text: the composer keeps the focus.
+    cx.simulate_mouse_down(inside, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(inside, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        use gpui_kit::Focusable as _;
+        let focused = view.read(cx).composer().read(cx).focus_handle(cx);
+        assert!(
+            focused.is_focused(window),
+            "a plain click in the transcript must leave focus in the composer"
+        );
+    });
+
+    // Selecting text with a drag keeps the text's focus: the copy that
+    // follows needs it.
+    let (start, end) = (
+        point(bounds.left() + px(1.), bounds.top() + px(8.)),
+        point(bounds.right() - px(1.), bounds.top() + px(8.)),
+    );
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        use gpui_kit::Focusable as _;
+        let focused = view.read(cx).composer().read(cx).focus_handle(cx);
+        assert!(
+            !focused.is_focused(window),
+            "a drag selection in the transcript must keep the text's focus"
+        );
+    });
+}
+
+/// With a question waiting (a select, answered with ↓ and Enter), a plain
+/// click on the conversation's text gives the keyboard back to the
+/// question, not to the composer.
+#[gpui::test]
+fn a_plain_transcript_click_returns_the_keyboard_to_a_waiting_question(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Block, Item};
+    use gpui_kit::{MouseButton, point, px};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (view, cx) = rooted_tab(cx);
+    view.update_in(cx, |view, _, cx| {
+        view.transcript.items.push(Item::Assistant {
+            blocks: vec![Block::Text("the parser is fixed".into())],
+            streaming: false,
+            error: None,
+        });
+        view.sync_view(cx);
+    });
+    show_select(&view, cx, "Pick one".into(), &["First", "Second"]);
+    let bounds = cx.debug_bounds("answer-0-0").expect("the answer is drawn");
+    let inside = point(bounds.left() + px(4.), bounds.top() + px(8.));
+    cx.simulate_mouse_down(inside, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(inside, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let target = view.read(cx).keyboard_target(cx);
+        assert!(
+            target.is_focused(window),
+            "the waiting question has the keyboard"
+        );
+        use gpui_kit::Focusable as _;
+        assert!(
+            !view
+                .read(cx)
+                .composer()
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+    });
+}
+
+/// Z.AI's balance error (code 1113) is explained once: not under each
+/// attempt that is retried, only under the failure that stays.
+#[gpui::test]
+fn the_zai_balance_hint_shows_once_under_the_last_failure(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let error = "429: {\"code\":\"1113\",\"message\":\"余额不足或可用资源包,请充值。\"}";
+    let failed = |view: &mut SessionView| {
+        view.transcript.apply(
+            &json!({"type": "message_start", "message": {"role": "assistant", "content": []}}),
+        );
+        view.transcript
+            .apply(&json!({"type": "message_end", "message": {
+            "role": "assistant", "stopReason": "error", "errorMessage": error, "content": []}}));
+    };
+    view.update(cx, |view, cx| {
+        failed(view);
+        cx.notify();
+    });
+    // A lone failure carries it.
+    assert!(drawn(cx, "balance-hint-0"));
+
+    view.update(cx, |view, cx| {
+        view.transcript
+            .apply(&json!({"type": "auto_retry_start", "attempt": 1,
+            "maxAttempts": 1, "errorMessage": error}));
+        failed(view);
+        view.transcript
+            .apply(&json!({"type": "auto_retry_end", "success": false, "finalError": error}));
+        cx.notify();
+    });
+    // Items: the failed attempt, its retry banner, the retried attempt, and
+    // the notice that closes the retries: only the last explains.
+    for retried in ["balance-hint-0", "balance-hint-1", "balance-hint-2"] {
+        assert!(!drawn(cx, retried), "{retried}");
+    }
+    assert!(drawn(cx, "balance-hint-3"));
 }
