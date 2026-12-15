@@ -62,11 +62,12 @@ impl PaletteView {
         let pending = row.pending;
         let selected = i == self.selected && !pending;
         let action = row.action.clone();
-        let renaming = self
-            .renaming
-            .as_ref()
-            .filter(|(index, _)| Some(*index) == row.workspace)
-            .map(|(_, state)| state.clone());
+        let renaming = self.renaming.as_ref().and_then(|(id, state)| {
+            row.workspace
+                .and_then(|index| self.workspaces.iter().find(|w| w.index == index))
+                .filter(|w| w.id == *id)
+                .map(|_| state.clone())
+        });
         let activity = row
             .workspace
             .and_then(|index| self.workspaces.iter().find(|w| w.index == index))

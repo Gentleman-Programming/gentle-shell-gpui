@@ -392,9 +392,8 @@ impl WorkspaceStamps {
 
 /// The order rows are drawn in by one optional stamp (0: none), newest
 /// first: rows without a stamp come after the stamped ones, ties keep the
-/// order they were given in. What [`WorkspaceOrder::Activity`] draws a
-/// machine's remote sessions in ([`remote_session_display_order`]), and
-/// what both sorted workspace orders draw through their keys.
+/// order they were given in. What both sorted workspace orders draw
+/// through their keys.
 pub fn stamped_display_order(stamps: &[u64]) -> Vec<usize> {
     let mut indices: Vec<usize> = (0..stamps.len()).collect();
     indices.sort_by(|&a, &b| {
@@ -405,18 +404,6 @@ pub fn stamped_display_order(stamps: &[u64]) -> Vec<usize> {
             .then(a.cmp(&b))
     });
     indices
-}
-
-/// The order a machine's remote sessions are drawn in, as indices into
-/// `since` (in its server's order): Last activity draws the session that
-/// began working newest first, sessions without a `since` (0) after them
-/// in the server's order; Manual and Recently opened keep the server's
-/// order (a remote session has no opening stamp).
-pub fn remote_session_display_order(since: &[u64], order: WorkspaceOrder) -> Vec<usize> {
-    match order {
-        WorkspaceOrder::Activity => stamped_display_order(since),
-        WorkspaceOrder::Manual | WorkspaceOrder::Opened => (0..since.len()).collect(),
-    }
 }
 
 /// The order the workspaces are drawn in, as indices into `stamps` (in
@@ -458,13 +445,11 @@ pub fn drag_while_sorted(drawn: &[usize], from: usize, to: usize) -> Vec<usize> 
 /// a row never jumps out from under a click, so an agent finishing a
 /// reply in a background workspace doesn't reorder the list under the
 /// pointer. Rows are frozen by identity, not position: while frozen,
-/// keys that are gone are dropped — for good when their row left in a
-/// deletion ([`Self::removed`]), so a row that later reuses the key
-/// doesn't take the gone row's place — keys that came are appended at
-/// the end, in the order they were recorded ([`Self::arrived`]) or, when
-/// nothing recorded them, in the list's own order, which a later stamp
-/// never re-sorts, so a row already drawn keeps its place — and
-/// everything else keeps its frozen place, so the list's
+/// keys that are gone are skipped — for good, since a key never comes
+/// back once its row left (the workspaces' ids are unique and never
+/// reused) — keys that came append at the end in the list's own order,
+/// which a later stamp never re-sorts, so a row already drawn keeps its
+/// place — and everything else keeps its frozen place, so the list's
 /// composition may change under the freeze without a frozen position
 /// ever pointing at a different row. `K` is the row's stable identity:
 /// the workspaces pass each one's saved id, which no rename or
@@ -485,16 +470,6 @@ pub struct FrozenOrder<K: Eq + Clone> {
     frozen: Option<Vec<K>>,
 }
 
-impl<K: Eq + Clone> Clone for FrozenOrder<K> {
-    fn clone(&self) -> Self {
-        Self {
-            pointer_over: self.pointer_over,
-            dragging: self.dragging,
-            frozen: self.frozen.clone(),
-        }
-    }
-}
-
 impl<K: Eq + Clone> Default for FrozenOrder<K> {
     fn default() -> Self {
         Self {
@@ -507,22 +482,40 @@ impl<K: Eq + Clone> Default for FrozenOrder<K> {
 
 impl<K: Eq + Clone> FrozenOrder<K> {
     /// The order to draw now, as positions into `keys` (each row's key,
-    /// in the list's own order): the frozen one while the pointer is over
-    /// the list — frozen keys that are gone dropped, keys that came
-    /// (recorded by [`Self::arrived`], in arrival order) appended at the
-    /// end, unrecorded ones in the list's own order, so a later stamp
-    /// never re-sorts what a freeze already drew — else
-    /// `fresh` (the order the setting and the stamps give, in the same
-    /// positions). Two rows can share a key (a hand-edited
+    /// in the list's own order): the frozen one while it holds
+    /// ([`Self::holds`], [`Self::replay`]) — frozen keys that are gone
+    /// skipped, keys that came appended at the end in the list's own
+    /// order, so a later stamp never re-sorts what a freeze already
+    /// drew — else `fresh` (the order the setting and the stamps give,
+    /// in the same positions). Two rows can share a key (a hand-edited
     /// `workspaces.json` with two workspaces of the same name): each
-    /// position is matched once, so every row draws and none draws twice.
+    /// position is matched once, so every row draws and none draws
+    /// twice.
     pub fn drawn(&self, keys: &[K], fresh: &[usize]) -> Vec<usize> {
-        let Some(frozen) = &self.frozen else {
-            return fresh.to_vec();
-        };
-        if !self.pointer_over && !self.dragging {
+        if !self.holds() {
             return fresh.to_vec();
         }
+        self.replay(keys)
+    }
+
+    /// Whether the frozen order is in force right now: a snapshot is
+    /// held and the pointer is over the list, or the drag that started
+    /// over it still runs. While this holds, [`Self::replay`] draws the
+    /// rows and no fresh order is needed; a caller can skip computing
+    /// one.
+    pub fn holds(&self) -> bool {
+        self.frozen.is_some() && (self.pointer_over || self.dragging)
+    }
+
+    /// The frozen rows as they draw now, as positions into `keys` (each
+    /// row's key, in the list's own order): each frozen key matched to a
+    /// row of its own, used once, keys that are gone skipped, keys that
+    /// came appended at the end in the list's own order. Only meaningful
+    /// while [`Self::holds`]; outside a freeze the fresh order draws.
+    pub fn replay(&self, keys: &[K]) -> Vec<usize> {
+        let Some(frozen) = &self.frozen else {
+            return (0..keys.len()).collect();
+        };
         let mut used = vec![false; keys.len()];
         let mut drawn: Vec<usize> = Vec::with_capacity(keys.len());
         for key in frozen {
@@ -621,35 +614,6 @@ impl<K: Eq + Clone> FrozenOrder<K> {
             self.frozen = None;
         }
         before != self.drawn(keys, fresh)
-    }
-
-    /// A row is gone (a workspace deleted): its key leaves the frozen
-    /// sequence, so a row that later reuses the key — a new workspace
-    /// named like the deleted one — appends at the end instead of taking
-    /// the gone row's frozen place, and a rename onto the key never
-    /// draws one row twice. Not frozen: nothing to drop.
-    pub fn removed(&mut self, key: &K) {
-        if let Some(frozen) = &mut self.frozen {
-            frozen.retain(|known| known != key);
-        }
-    }
-
-    /// A row came while the freeze holds (a workspace created behind the
-    /// pointer): it appends at the end of the frozen sequence, in arrival
-    /// order — every draw re-sorts the fresh order, which would otherwise
-    /// move a row already drawn under the pointer when a later arrival
-    /// sorts ahead of it. Rows that come unrecorded draw after the frozen
-    /// ones anyway, in the list's own order ([`Self::drawn`]); this
-    /// records the order they came in, for lists whose own order is not
-    /// it. Outside a freeze there is nothing to append to: the fresh order
-    /// draws the row where it belongs.
-    pub fn arrived(&mut self, key: &K) {
-        let Some(frozen) = &mut self.frozen else {
-            return;
-        };
-        if !frozen.contains(key) {
-            frozen.push(key.clone());
-        }
     }
 }
 
@@ -1513,30 +1477,6 @@ mod workspace_order_tests {
         assert_eq!(loose.drawn(&keys, &[0, 1]), &[0, 1]);
     }
 
-    /// A row that comes during a freeze appends at the end of the frozen
-    /// sequence in arrival order — every draw re-sorts the fresh order, so
-    /// an arrival sorted ahead of an earlier one must not move it — and
-    /// without a freeze there is nothing to append to.
-    #[test]
-    fn a_row_coming_during_a_freeze_appends_in_arrival_order() {
-        let mut view = FrozenOrder::default();
-        // Not frozen: nothing to append to.
-        view.arrived(&"a");
-        assert_eq!(view.drawn(&["a"], &[0]), &[0]);
-        assert!(!view.pointer(true, false, true, &["a"], &[0]));
-        view.arrived(&"b");
-        view.arrived(&"c");
-        // The fresh order would sort C first (the newest): the arrivals
-        // keep the order they came in, after the frozen rows.
-        assert_eq!(view.drawn(&["a", "b", "c"], &[2, 1, 0]), &[0, 1, 2]);
-        // The same key twice appends once.
-        view.arrived(&"b");
-        assert_eq!(view.drawn(&["a", "b", "c"], &[2, 1, 0]), &[0, 1, 2]);
-        // Leaving applies the fresh order.
-        assert!(view.pointer(false, false, true, &["a", "b", "c"], &[2, 1, 0]));
-        assert_eq!(view.drawn(&["a", "b", "c"], &[2, 1, 0]), &[2, 1, 0]);
-    }
-
     /// Manual has nothing to freeze — nothing moves a row there on its
     /// own — so the freeze never engages, a freeze a sorted order
     /// engaged is dropped when Manual comes back, and the pointer
@@ -1580,30 +1520,6 @@ mod workspace_order_tests {
         assert_eq!(view.drawn(&keys, &[2, 1, 0]), &[2, 1, 0]);
     }
 
-    /// A row that leaves the freeze on a deletion takes its key with it:
-    /// a row that later reuses the key (a new workspace named like the
-    /// deleted one) appends at the end instead of taking the gone row's
-    /// frozen place.
-    #[test]
-    fn a_deleted_row_leaves_its_frozen_key() {
-        let mut view = FrozenOrder::default();
-        // Drawn a, b, c.
-        assert!(!view.pointer(true, false, true, &["a", "b", "c"], &[0, 1, 2]));
-        // B is deleted.
-        view.removed(&"b");
-        // A new b comes: it appends after c, not between a and c — and
-        // keeps that place once its stamp would sort it elsewhere.
-        assert_eq!(view.drawn(&["a", "c", "b"], &[0, 1, 2]), &[0, 1, 2]);
-        assert_eq!(view.drawn(&["a", "c", "b"], &[2, 0, 1]), &[0, 1, 2]);
-        // Leaving applies the fresh order again.
-        assert!(view.pointer(false, false, true, &["a", "c", "b"], &[2, 0, 1]));
-        assert_eq!(view.drawn(&["a", "c", "b"], &[2, 0, 1]), &[2, 0, 1]);
-        // Not frozen: nothing to drop.
-        let mut loose = FrozenOrder::default();
-        loose.removed(&"a");
-        assert_eq!(loose.drawn(&["b"], &[0]), &[0]);
-    }
-
     /// Keys that come during a freeze keep the place they first drew in,
     /// even when nothing recorded their arrival: they append at the end
     /// in the list's own order, which a later stamp never re-sorts —
@@ -1623,50 +1539,5 @@ mod workspace_order_tests {
         // Leaving applies the fresh order.
         assert!(view.pointer(false, false, true, &["a", "b", "c"], &[1, 2, 0]));
         assert_eq!(view.drawn(&["a", "b", "c"], &[1, 2, 0]), &[1, 2, 0]);
-    }
-}
-
-#[cfg(test)]
-mod remote_order_tests {
-    use super::*;
-
-    fn sessions(since: &[u64]) -> Vec<usize> {
-        stamped_display_order(since)
-    }
-
-    /// One optional stamp orders rows newest first; rows without one (0)
-    /// come after the stamped ones, ties keep the order they were given in.
-    #[test]
-    fn one_stamp_orders_newest_first_and_missing_last() {
-        // A machine's sessions in its server's order: idle, working since
-        // 900, working since 50.
-        assert_eq!(sessions(&[0, 900, 50]), vec![1, 2, 0]);
-        // All idle: the server's order stays.
-        assert_eq!(sessions(&[0, 0, 0]), vec![0, 1, 2]);
-        // Ties keep the server's order.
-        assert_eq!(sessions(&[70, 70, 900]), vec![2, 0, 1]);
-        assert_eq!(sessions(&[]), Vec::<usize>::new());
-    }
-
-    /// A machine's remote sessions: Last activity draws the session that
-    /// began working newest first, sessions without a `since` after them in
-    /// the server's order; Manual and Recently opened keep the server's
-    /// order (a remote session has no opening stamp).
-    #[test]
-    fn remote_sessions_follow_the_workspace_order() {
-        let since = [0, 900, 50];
-        assert_eq!(
-            remote_session_display_order(&since, WorkspaceOrder::Manual),
-            vec![0, 1, 2]
-        );
-        assert_eq!(
-            remote_session_display_order(&since, WorkspaceOrder::Activity),
-            vec![1, 2, 0]
-        );
-        assert_eq!(
-            remote_session_display_order(&since, WorkspaceOrder::Opened),
-            vec![0, 1, 2],
-            "no opening stamp exists for a remote session"
-        );
     }
 }

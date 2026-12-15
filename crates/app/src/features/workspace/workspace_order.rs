@@ -11,12 +11,15 @@
 //! never changes and no other workspace shares, so a hand-edited
 //! `workspaces.json` that repeats a name still keys each row of its own —
 //! and stable across a drag's reorder, which indices are not — the freeze
-//! follows identities, not positions, drops a deleted workspace's id with
-//! its row, keeps a workspace that arrives at the place it first drew, and
-//! outlives the `hover(false)` gpui reports when a drag starts, until the
-//! drag ends. Manual never freezes: nothing can move a row there on its
-//! own. A run of Next / Previous walks one order, the one drawn when the
-//! run began ([`Workspace::step_workspace`]).
+//! follows identities, not positions, skips a deleted workspace's id with
+//! its row (ids are never reused, so a new workspace of the same name
+//! appends instead of taking the gone row's place), keeps a workspace that
+//! arrives at the place it first drew, and outlives the `hover(false)`
+//! gpui reports when a drag starts — and the one a drag that started
+//! elsewhere never reports, engaged as its move brings it over the panel
+//! — until the drag ends. Manual never freezes: nothing can move a row
+//! there on its own. A run of Next / Previous walks one order, the one
+//! drawn when the run began ([`Workspace::step_workspace`]).
 
 use gentle_core::workspaces::{TabOrder, WorkspaceOrder, WorkspaceStamps, workspace_display_order};
 
@@ -58,36 +61,50 @@ impl Workspace {
     /// The order the workspaces are drawn in — the sidebar's rows, the
     /// switcher's rows, Next / Previous workspace and workspace N — as the
     /// setting and the stamps give it, frozen while the pointer is over
-    /// the sidebar.
+    /// the sidebar. A held freeze draws without consulting the fresh
+    /// order at all ([`FrozenOrder::replay`]); without one — under Manual
+    /// included — the fresh order draws.
     pub(super) fn drawn_workspace_order(&self, cx: &App) -> Vec<usize> {
-        let fresh = self.fresh_workspace_order(cx);
-        self.workspace_order_view
-            .drawn(&self.workspace_order_keys(), &fresh)
+        if self.workspace_order_view.holds() {
+            return self
+                .workspace_order_view
+                .replay(&self.workspace_order_keys());
+        }
+        self.fresh_workspace_order(cx)
     }
 
     /// The order the setting and the stamps give right now: the newest
     /// activity stamp of each workspace's tabs (falling back to when it
     /// was last opened), or each workspace's creation, newest first.
-    /// Manual keeps the saved order, without walking every tab's stamps.
+    /// Manual keeps the saved order, without walking every tab's stamps;
+    /// Opened reads only the creation stamps, without walking them either.
     fn fresh_workspace_order(&self, cx: &App) -> Vec<usize> {
-        if choice(cx) == WorkspaceOrder::Manual {
+        let order = choice(cx);
+        if order == WorkspaceOrder::Manual {
             return (0..self.spaces.len()).collect();
         }
         let stamps: Vec<WorkspaceStamps> = self
             .spaces
             .iter()
-            .map(|space| WorkspaceStamps {
-                activity: space
-                    .tabs
-                    .iter()
-                    .map(|tab| self.tab_stamps(tab.id).key(TabOrder::Activity))
-                    .max()
-                    .unwrap_or(0),
-                last_opened: space.last_active.saturating_mul(1000),
-                opened: space.opened,
+            .map(|space| match order {
+                WorkspaceOrder::Activity => WorkspaceStamps {
+                    activity: space
+                        .tabs
+                        .iter()
+                        .map(|tab| self.tab_stamps(tab.id).key(TabOrder::Activity))
+                        .max()
+                        .unwrap_or(0),
+                    last_opened: space.last_active.saturating_mul(1000),
+                    opened: space.opened,
+                },
+                WorkspaceOrder::Manual | WorkspaceOrder::Opened => WorkspaceStamps {
+                    activity: 0,
+                    last_opened: 0,
+                    opened: space.opened,
+                },
             })
             .collect();
-        workspace_display_order(&stamps, choice(cx))
+        workspace_display_order(&stamps, order)
     }
 
     /// The workspaces' keys for the freeze ([`FrozenOrder`]): their saved
@@ -103,8 +120,15 @@ impl Workspace {
     /// freezes — nothing can move a row there on its own — so there the
     /// drawn order is always the saved one, even through a rename. A
     /// leave gpui reports because a drag starts doesn't end the freeze
-    /// ([`FrozenOrder::drag_ended`]).
+    /// ([`FrozenOrder::drag_ended`]), and neither does the one a popup
+    /// opened from the sidebar reports (a right-click menu, the badge
+    /// picker): the popup occludes the panel, the pointer never really
+    /// left, and the freeze holds until a genuine leave applies the
+    /// fresh order again.
     pub(super) fn workspace_order_hover(&mut self, over: bool, cx: &mut Context<Self>) {
+        if !over && self.popups_open() && !cx.has_active_drag() {
+            return;
+        }
         let keys = self.workspace_order_keys();
         let fresh = self.fresh_workspace_order(cx);
         let dragging = !over && cx.has_active_drag();
@@ -113,6 +137,33 @@ impl Workspace {
             .workspace_order_view
             .pointer(over, dragging, sorted, &keys, &fresh)
         {
+            cx.notify();
+        }
+    }
+
+    /// A drag moved over the tab panel — `inside` whether the pointer is
+    /// within its bounds. gpui reports no hover while a drag runs, so a
+    /// drag that starts outside the sidebar (a pane's grip in the body)
+    /// can never engage the freeze through [`Self::workspace_order_hover`],
+    /// and the rows would re-sort under the pointer that is about to drop
+    /// on one of them. The move over the panel engages the freeze itself
+    /// — an entry followed by the drag-start's leave — so the freeze
+    /// holds exactly as a drag that started over the panel does, and the
+    /// same mouse-up paths decide its end.
+    pub(super) fn workspace_order_drag_over_panel(&mut self, inside: bool, cx: &mut Context<Self>) {
+        if !inside {
+            return;
+        }
+        let keys = self.workspace_order_keys();
+        let fresh = self.fresh_workspace_order(cx);
+        let sorted = choice(cx) != WorkspaceOrder::Manual;
+        let mut changed = self
+            .workspace_order_view
+            .pointer(true, false, sorted, &keys, &fresh);
+        changed |= self
+            .workspace_order_view
+            .pointer(false, true, sorted, &keys, &fresh);
+        if changed {
             cx.notify();
         }
     }

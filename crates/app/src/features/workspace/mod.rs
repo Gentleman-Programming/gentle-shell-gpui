@@ -716,13 +716,17 @@ pub struct Workspace {
     tab_stamps: HashMap<usize, workspaces::TabStamps>,
     /// The latest stamp given, so the next is always later.
     last_stamp: u64,
-    /// The order the workspaces are drawn in, frozen by name while the
-    /// pointer is over the sidebar ([`workspace_order`]).
+    /// The order the workspaces are drawn in, frozen by each workspace's
+    /// saved id while the pointer is over the sidebar
+    /// ([`workspace_order`]).
     workspace_order_view: gentle_core::workspaces::FrozenOrder<WorkspaceId>,
     /// The order a run of Next / Previous workspace is walking, captured
     /// when the run began: a visit updates the stamps the sorted orders
     /// read, so each step would otherwise re-sort the list under itself
-    /// ([`Workspace::step_workspace`]). `None` outside a run.
+    /// ([`Workspace::step_workspace`]). Any other switch, a change in
+    /// the workspace list, in the order setting or in any tab's activity
+    /// (a message sent or a reply finishing anywhere) ends the run.
+    /// `None` outside a run.
     workspace_cycle: Option<Vec<usize>>,
 }
 

@@ -1,5 +1,6 @@
 //! Reading and writing `workspaces.json` under the user's data dir.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -27,13 +28,18 @@ pub fn load() -> SavedState {
 }
 
 /// A workspace saved without an id (a file from before they existed)
-/// gets a fresh one; the next save writes them. One already saved keeps
-/// it, whatever its name does since.
+/// gets a fresh one; so does one that repeats another's id (a
+/// copy-pasted entry in a hand-edited file) — ids are unique and never
+/// reused, so the first of the duplicates keeps hers. The next save
+/// writes them.
 pub(super) fn backfill_ids(state: &mut SavedState) {
+    let mut seen = HashSet::new();
     for workspace in &mut state.workspaces {
-        if workspace.id == 0 {
-            workspace.id = fresh_workspace_id();
+        if workspace.id != 0 && seen.insert(workspace.id) {
+            continue;
         }
+        workspace.id = fresh_workspace_id();
+        seen.insert(workspace.id);
     }
 }
 

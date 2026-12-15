@@ -320,7 +320,11 @@ pub struct PaletteView {
     root: PathBuf,
     files: Option<Vec<FileEntry>>,
     branches: Option<Vec<Branch>>,
-    renaming: Option<(usize, Entity<InputState>)>,
+    /// The workspace being renamed inline, keyed by its id — a deletion
+    /// behind the switcher may compact the indices before the edit
+    /// commits, and Enter names the workspace the pencil clicked,
+    /// wherever its live index now sits — and the field's state.
+    renaming: Option<(WorkspaceId, Entity<InputState>)>,
     /// The query as last matched.
     needle: Needle,
     /// Matched rows and their display lines, recomputed by
@@ -480,6 +484,14 @@ impl PaletteView {
             .collect();
         merged.extend(came);
         self.workspaces = merged;
+        // A rename in progress whose workspace is gone (deleted behind
+        // the switcher) cancels: its field drew on a row that no longer
+        // exists, and a commit would name whatever row holds the index
+        // the edit began with.
+        self.renaming = self
+            .renaming
+            .take()
+            .filter(|(id, _)| self.workspaces.iter().any(|w| w.id == *id));
         self.refresh_rows(cx);
         self.restore_picked(picked);
         cx.notify();
@@ -488,15 +500,14 @@ impl PaletteView {
     /// The workspace committed `name` — from wherever the rename came:
     /// the switcher's own, the CLI (`gsd workspace rename`), the sidebar's
     /// rename field. The workspace makes the name unique itself (renaming
-    /// `beta` to `alpha` when another workspace has it commits `alpha 2`), so
-    /// the row takes the committed name — keeping its place — instead of the
-    /// typed one, which no refresh will ever carry: the merge would drop the
-    /// row and append the renamed workspace as new. The row is matched by
-    /// the workspace's id — its identity, which a deletion behind the
+    /// `beta` to `alpha` when another workspace has it commits `alpha 2`),
+    /// so the row takes the committed name at once — the typed one may
+    /// never be what the workspace committed, and the query may no longer
+    /// match the new name, shifting the rows after it. The row is matched
+    /// by the workspace's id — its identity, which a deletion behind the
     /// switcher, a duplicate name or the rename itself never confuses. The
-    /// highlight follows the workspace it sat on, wherever the rebuilt rows
-    /// draw it: the new name may no longer match the query, shifting the
-    /// rows after it, and a position kept as a number would land on another
+    /// highlight follows the workspace it sat on, wherever the rebuilt
+    /// rows draw it: a position kept as a number would land on another
     /// workspace.
     pub fn workspace_renamed(&mut self, id: WorkspaceId, name: String, cx: &mut Context<Self>) {
         let picked = self.picked_workspace();
@@ -535,6 +546,16 @@ impl PaletteView {
         {
             self.selected = at;
         }
+    }
+
+    /// The workspace the highlight sits on, as its live index and the
+    /// name its row shows. For the app's integration tests, which
+    /// cannot reach the rows: what the switcher shows is what they
+    /// assert on.
+    #[cfg(test)]
+    pub(crate) fn picked(&self) -> Option<(usize, String)> {
+        let row = self.rows.get(self.selected)?;
+        row.workspace.map(|index| (index, row.title.clone()))
     }
 }
 

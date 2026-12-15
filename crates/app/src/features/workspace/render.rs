@@ -876,6 +876,36 @@ impl Render for Workspace {
                                 .hover_listener_mode(
                                     gpui::HoverListenerMode::InputModalityIndependent,
                                 )
+                                // A drag that starts outside the sidebar
+                                // reports no hover at all (gpui computes
+                                // hover as no-active-drag): its move over
+                                // the panel engages the freeze instead, so
+                                // the existing mouse-up paths decide as
+                                // they do for a drag that began here.
+                                .on_drag_move(cx.listener(
+                                    |this, event: &DragMoveEvent<PaneDrag>, _, cx| {
+                                        this.workspace_order_drag_over_panel(
+                                            event.bounds.contains(&event.event.position),
+                                            cx,
+                                        );
+                                    },
+                                ))
+                                .on_drag_move(cx.listener(
+                                    |this, event: &DragMoveEvent<TabDrag>, _, cx| {
+                                        this.workspace_order_drag_over_panel(
+                                            event.bounds.contains(&event.event.position),
+                                            cx,
+                                        );
+                                    },
+                                ))
+                                .on_drag_move(cx.listener(
+                                    |this, event: &DragMoveEvent<WorkspaceDrag>, _, cx| {
+                                        this.workspace_order_drag_over_panel(
+                                            event.bounds.contains(&event.event.position),
+                                            cx,
+                                        );
+                                    },
+                                ))
                                 .capture_any_mouse_up(cx.listener(|this, _, _, cx| {
                                     this.workspace_order_drag_ended(true, cx);
                                 }))
@@ -1714,5 +1744,61 @@ pub(super) mod tests {
                 "the freeze holds through the keypress"
             );
         });
+    }
+
+    /// The compact rail gaps the drawn positions, not the saved indices:
+    /// under a sorted order the tiles keep the group gap between the
+    /// positions they draw in, wherever each was saved.
+    #[gpui::test]
+    fn the_compact_rail_gaps_the_drawn_positions(cx: &mut TestAppContext) {
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        use crate::features::workspace::workspace_order;
+        // Saved B, A, C; created B (100), A (200), C (300): Recently
+        // opened draws C, A, B. All closed, so the rail is tiles alone.
+        let closed = |name: &str, opened: u64| {
+            let mut space = Space::new(name.into(), std::env::temp_dir());
+            space.opened = opened;
+            space.sidebar_expanded = false;
+            space
+        };
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Opened)));
+        let (workspace, mut cx) = drawn_workspaces(
+            cx,
+            vec![closed("B", 100), closed("A", 200), closed("C", 300)],
+            2,
+            1000.,
+            1.,
+        );
+        // Vertical tabs on the compact rail.
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.tab_layout = TabLayout::Vertical;
+                ws.layout_profiles.current_mut().tab_layout = TabLayout::Vertical;
+                ws.set_sidebar_compact(true, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let tile = |selector: &'static str, cx: &mut VisualTestContext| {
+            cx.debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} is not drawn"))
+        };
+        // Drawn C (saved 2), A (saved 1), B (saved 0).
+        let c = tile("compact-workspace-2", &mut cx);
+        let a = tile("compact-workspace-1", &mut cx);
+        let b = tile("compact-workspace-0", &mut cx);
+        // The gap between two drawn positions is the list's own 4 px and
+        // the group gap's 6 — above B too, drawn last although it was
+        // saved first.
+        for (upper, lower, what) in [(&c, &a, "C and A"), (&a, &b, "A and B")] {
+            let gap = lower.top() - upper.bottom();
+            assert!(
+                (gap - px(10.)).abs() <= px(0.5),
+                "the gap between {what} is {gap:?}, drawn positions only"
+            );
+        }
     }
 }

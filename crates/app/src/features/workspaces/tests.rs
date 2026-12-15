@@ -250,6 +250,23 @@ fn workspace_ids_round_trip_and_backfill() {
     );
     // Two made one after the other never collide, a coarse clock included.
     assert_ne!(fresh_workspace_id(), fresh_workspace_id());
+    // A hand-edited file that repeats another workspace's id (a
+    // copy-pasted entry): the first keeps it, the duplicate gets a
+    // fresh one, and none stays shared.
+    let mut hand_edited: SavedState = serde_json::from_value(serde_json::json!({
+        "workspaces": [
+            {"id": 7, "name": "A", "root": "/a"},
+            {"id": 7, "name": "A", "root": "/b"},
+            {"id": 0, "name": "B", "root": "/c"}
+        ]
+    }))
+    .unwrap();
+    backfill_ids(&mut hand_edited);
+    let ids: Vec<_> = hand_edited.workspaces.iter().map(|w| w.id).collect();
+    assert_eq!(ids[0], 7, "the first of the duplicates keeps its id");
+    assert!(ids.iter().all(|id| *id != 0), "the id-less one gets one");
+    let distinct: std::collections::HashSet<_> = ids.iter().collect();
+    assert_eq!(distinct.len(), ids.len(), "no two workspaces share an id");
 }
 
 #[test]

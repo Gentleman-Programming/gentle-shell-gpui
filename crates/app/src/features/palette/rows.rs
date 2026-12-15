@@ -446,9 +446,10 @@ mod tests {
     use gpui_kit::{Entity, KeyBinding, TestAppContext, VisualTestContext};
 
     use std::path::PathBuf;
+    use std::{cell::RefCell, rc::Rc};
 
     use super::super::{
-        Category, PaletteAction, PaletteInput, PaletteView, WorkspaceId, WorkspaceRow,
+        Category, PaletteAction, PaletteEvent, PaletteInput, PaletteView, WorkspaceId, WorkspaceRow,
     };
     use crate::features::workspaces::TabLayout;
 
@@ -561,6 +562,126 @@ mod tests {
                 "query {query:?}"
             );
         }
+    }
+
+    /// An inline rename keys its edit by the workspace's id: a deletion
+    /// behind the switcher compacts the saved indices while the edit
+    /// runs, so committing names the workspace the pencil clicked —
+    /// wherever its live index moved — never the row that took the
+    /// stale index the edit began with.
+    #[gpui::test]
+    fn an_inline_rename_follows_its_workspace_through_a_deletion_behind_it(
+        cx: &mut TestAppContext,
+    ) {
+        let row = |id: WorkspaceId, index: usize, name: &str| WorkspaceRow {
+            id,
+            index,
+            name: name.into(),
+            tabs: 1,
+            current: index == 0,
+            activity: Default::default(),
+        };
+        let (view, cx) = open(
+            cx,
+            Category::Workspaces,
+            vec![
+                row(1, 0, "alpha"),
+                row(2, 1, "beta"),
+                row(3, 2, "gamma"),
+                row(4, 3, "delta"),
+            ],
+            Vec::new(),
+        );
+        let emitted: Rc<RefCell<Vec<PaletteAction>>> = Rc::default();
+        let seen = emitted.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event: &PaletteEvent, _| {
+                if let PaletteEvent::Run(action) = event {
+                    seen.borrow_mut().push(action.clone());
+                }
+            })
+            .detach();
+        });
+        // The pencil on gamma (saved index 2) starts the inline edit.
+        view.update_in(cx, |view, window, cx| view.start_rename(2, window, cx));
+        // Alpha is deleted behind the switcher: the survivors compact
+        // to beta 0, gamma 1, delta 2 — delta now holds the stale index.
+        view.update(cx, |view, cx| {
+            view.set_workspaces(
+                vec![row(2, 0, "beta"), row(3, 1, "gamma"), row(4, 2, "delta")],
+                cx,
+            );
+        });
+        view.update_in(cx, |view, window, cx| {
+            let (_, state) = view.renaming.as_ref().unwrap().clone();
+            state.update(cx, |state, cx| state.set_value("gamma 2", window, cx));
+            view.press_enter(window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            emitted.borrow().as_slice(),
+            &[PaletteAction::RenameWorkspace {
+                index: 1,
+                name: "gamma 2".into(),
+            }],
+            "the edit names gamma, at its live index — not delta, which took the stale one"
+        );
+    }
+
+    /// The workspace an inline rename edits can itself be deleted behind
+    /// the switcher: the edit cancels — nothing is renamed, the arrows
+    /// live again — instead of silently naming whatever row took the
+    /// stale index, or swallowing Enter on an edit that draws nowhere.
+    #[gpui::test]
+    fn an_inline_rename_cancels_when_its_workspace_goes(cx: &mut TestAppContext) {
+        let row = |id: WorkspaceId, index: usize, name: &str| WorkspaceRow {
+            id,
+            index,
+            name: name.into(),
+            tabs: 1,
+            current: index == 0,
+            activity: Default::default(),
+        };
+        let (view, cx) = open(
+            cx,
+            Category::Workspaces,
+            vec![row(1, 0, "alpha"), row(2, 1, "beta"), row(3, 2, "gamma")],
+            Vec::new(),
+        );
+        let emitted: Rc<RefCell<Vec<PaletteAction>>> = Rc::default();
+        let seen = emitted.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event: &PaletteEvent, _| {
+                if let PaletteEvent::Run(action) = event {
+                    seen.borrow_mut().push(action.clone());
+                }
+            })
+            .detach();
+        });
+        view.update_in(cx, |view, window, cx| view.start_rename(2, window, cx));
+        // Gamma is deleted behind the switcher: no row has its id.
+        view.update(cx, |view, cx| {
+            view.set_workspaces(vec![row(1, 0, "alpha"), row(2, 1, "beta")], cx);
+        });
+        assert!(
+            view.read_with(cx, |view, _| view.renaming.is_none()),
+            "the edit cancels with its workspace"
+        );
+        // Enter, with no edit in progress, runs the highlighted row.
+        view.update_in(cx, |view, window, cx| view.press_enter(window, cx));
+        cx.run_until_parked();
+        assert!(
+            emitted
+                .borrow()
+                .iter()
+                .all(|action| !matches!(action, PaletteAction::RenameWorkspace { .. })),
+            "no workspace is renamed"
+        );
+        assert_eq!(
+            emitted.borrow().as_slice(),
+            &[PaletteAction::SwitchWorkspace(0)],
+            "Enter runs the highlighted row, as it does without an edit"
+        );
     }
 
     fn titled(view: &Entity<PaletteView>, cx: &VisualTestContext) -> Vec<(String, PaletteAction)> {
@@ -684,10 +805,10 @@ mod tests {
 
     /// A workspace closing behind the switcher compacts the saved
     /// indices, so the index a row saved is not its identity: the merge
-    /// follows the workspace's name — unique among them, stable across
-    /// the compaction — so the survivors keep their places, their
-    /// indices refreshing, and the highlight stays on the workspace the
-    /// arrows picked.
+    /// follows the workspace's id — unique, stable across the
+    /// compaction — so the survivors keep their places, their indices
+    /// refreshing, and the highlight stays on the workspace the arrows
+    /// picked.
     #[gpui::test]
     fn a_workspace_closing_behind_the_switcher_keeps_the_rows(cx: &mut TestAppContext) {
         let row = |id: WorkspaceId, index: usize, name: &str| WorkspaceRow {
@@ -732,10 +853,10 @@ mod tests {
     }
 
     /// Renaming in the switcher to a name another workspace has commits a
-    /// unique one (`beta` → `alpha` becomes `alpha 2`), and a row's name is
-    /// its identity across refreshes: the merge consumes each refreshed
+    /// unique one (`beta` → `alpha` becomes `alpha 2`), and each row is
+    /// keyed by its workspace's id: the merge consumes each refreshed
     /// workspace once, so no two shown rows can claim one workspace, and
-    /// the renamed row follows the name the workspace actually committed,
+    /// the renamed row takes the name the workspace actually committed,
     /// keeping its place instead of dropping and appending as new.
     #[gpui::test]
     fn a_rename_colliding_with_another_workspace_keeps_one_row_each(cx: &mut TestAppContext) {
@@ -764,6 +885,23 @@ mod tests {
             // next background refresh: the row is named by the
             // workspace's id, not by the name it held.
             this.workspace_renamed(2, "alpha 2".into(), cx);
+            // The committed name is already in the row, keeping its
+            // place and the highlight, before any background refresh
+            // carries it — the switcher heard the commit itself.
+            let rows: Vec<(usize, String)> = this
+                .rows
+                .iter()
+                .filter_map(|row| row.workspace.map(|index| (index, row.title.clone())))
+                .collect();
+            assert_eq!(
+                rows,
+                [
+                    (0, "alpha".into()),
+                    (1, "alpha 2".into()),
+                    (2, "gamma".into()),
+                ],
+                "the committed name reached the row at once"
+            );
             // The background refresh, with the committed names.
             this.set_workspaces(
                 vec![row(0, "alpha"), row(1, "alpha 2"), row(2, "gamma")],
