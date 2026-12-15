@@ -101,7 +101,9 @@ fn plain_url(token: &str) -> bool {
 /// `point` sits on: a line wrapped over more than 64 grid rows (minified
 /// logs) is too long to rebuild safely, so `None`. A token the click
 /// opens is rebuilt across the whole span, but the pane's painted check
-/// compares only the rows the token itself ends up on.
+/// compares only the rows the token itself ends up on — and, at each
+/// soft-wrap boundary the token touches, the row beyond it whose cells
+/// delimit it.
 fn wrapped_span(term: &Crosswords<Listener>, point: Pos) -> Option<(Line, Line)> {
     let grid = &term.grid;
     let columns = term.columns();
@@ -127,9 +129,10 @@ fn wrapped_span(term: &Crosswords<Listener>, point: Pos) -> Option<(Line, Line)>
 }
 
 /// The destination a modifier-click at `point` opens, with the first and
-/// last grid row of the token it opens from — the pressed row for an
-/// OSC 8 label, the rows the rebuilt token occupies for plain text —
-/// `None` when the cell isn't a link. A plain-text URL is a whole
+/// last grid row the pane's painted check compares — the pressed row for
+/// an OSC 8 label; for plain text, the rows the rebuilt token occupies
+/// plus the row beyond it at each soft-wrap boundary the token touches,
+/// whose cells delimit it — `None` when the cell isn't a link. A plain-text URL is a whole
 /// whitespace-delimited token; a logical line wrapped over more than 64
 /// grid rows (minified logs), or one whose rebuilt text would exceed
 /// 16,384 cells (the cap that binds first on very wide panes), is too
@@ -151,7 +154,9 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<(String
         // inside a label that paints something, the space in `click
         // here`, is part of what the pane shows, so it opens like any
         // other cell of the label: the label is inert only when every
-        // cell of its contiguous run on the row is blank.
+        // cell of its contiguous run on the row paints nothing — blank
+        // or concealed alike, so a space beside concealed text stays
+        // inert too.
         let concealed = |pos: Pos| grid.style_of(&grid[pos]).flags.contains(StyleFlags::HIDDEN);
         let wide_lead = square.wide() == Wide::Spacer && point.col.0 > 0;
         let lead = wide_lead.then(|| Pos::new(point.row, Column(point.col.0 - 1)));
@@ -159,9 +164,14 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<(String
             return None;
         }
         // The run is the stretch of cells on the pressed row that carry
-        // this link's destination; a wide spacer resolves to the lead it
-        // completes, the cell the user sees pressed there, both for
-        // membership and for the blank it paints.
+        // this very link — its id and destination both, since two labels
+        // the program gave different ids are two links even when they
+        // point the same way, so a blank one beside a visible one never
+        // borrows its text. The painted check further out in the pane
+        // still matches destinations alone, because a reprint mints a
+        // fresh auto id for the same link. A wide spacer resolves to
+        // the lead it completes, the cell the user sees pressed there,
+        // both for membership and for the blank it paints.
         let destination = link.uri();
         let resolved = |col: usize| {
             let pos = Pos::new(point.row, Column(col));
@@ -174,7 +184,7 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<(String
         let in_run = |col: usize| {
             let pos = resolved(col);
             term.cell_hyperlink(pos.row, pos.col)
-                .is_some_and(|other| other.uri() == destination)
+                .is_some_and(|other| other == link)
         };
         let blank = |pos: Pos| {
             let square = grid[pos];
@@ -189,7 +199,10 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<(String
         while last + 1 < columns && in_run(last + 1) {
             last += 1;
         }
-        if (first..=last).all(|col| blank(resolved(col))) {
+        if (first..=last).all(|col| {
+            let pos = resolved(col);
+            blank(pos) || concealed(pos)
+        }) {
             return None;
         }
         return valid_http(destination).then(|| (destination.to_string(), point.row, point.row));
@@ -270,15 +283,35 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<(String
     if !plain_url(token) {
         return None;
     }
-    // The rows the token itself occupies: the row its first character
-    // was rebuilt from and the row its last one was, so the painted
-    // check compares only them — a URL whole on one row of a long
-    // wrapped line opens while that row shows what the frame painted,
-    // wherever the rest of the line has scrolled.
-    let token_first =
-        Line(first.0 + row_starts.partition_point(|offset| offset <= &start) as i32 - 1);
-    let token_last = Line(first.0 + row_starts.partition_point(|offset| offset < &end) as i32 - 1);
-    Some((token.to_owned(), token_first, token_last))
+    // The rows the painted check compares: the rows the token itself
+    // occupies — the row its first character was rebuilt from and the
+    // row its last one was, so a URL whole on one row of a long wrapped
+    // line opens while that row shows what the frame painted, wherever
+    // the rest of the line has scrolled — widened by one at each
+    // soft-wrap boundary the token touches, because the cells that
+    // delimit it sit there: the row above when the token starts at
+    // column 0 (that row wraps into it, or the span would have ended
+    // sooner), the row below when it ends at a wrapping row's right
+    // edge. A rewrite of those cells the pane hasn't painted moves the
+    // token's ends, so the press disarms instead of opening a shorter
+    // or longer URL than the one the pane shows.
+    let first_row = row_starts.partition_point(|offset| offset <= &start) - 1;
+    let last_row = row_starts.partition_point(|offset| offset < &end) - 1;
+    let token_first = if first_row > 0 && start == row_starts[first_row] {
+        first_row - 1
+    } else {
+        first_row
+    };
+    let token_last = if last_row + 1 < row_starts.len() && end == row_starts[last_row + 1] {
+        last_row + 1
+    } else {
+        last_row
+    };
+    Some((
+        token.to_owned(),
+        Line(first.0 + token_first as i32),
+        Line(first.0 + token_last as i32),
+    ))
 }
 
 #[cfg(test)]
@@ -550,6 +583,16 @@ mod tests {
         for col in 0..6 {
             assert_eq!(at(&term, 0, col), None, "{col}");
         }
+        // A space beside the concealed run paints nothing either: the
+        // whole label shows an empty stretch, so the space the user can
+        // press opens nothing, exactly like the concealed cells do.
+        let term = terminal(
+            "\x1b]8;;https://dest.test/x\x1b\\ \x1b[8mhidden\x1b[28m\x1b]8;;\x1b\\",
+            120,
+        );
+        for col in 0..7 {
+            assert_eq!(at(&term, 0, col), None, "{col}");
+        }
         let term = terminal(
             "\x1b]8;;https://dest.test/x\x1b\\vi\x1b[8msible\x1b[28m\x1b]8;;\x1b\\",
             120,
@@ -557,6 +600,27 @@ mod tests {
         for col in 0..7 {
             let expected = (col < 2).then_some("https://dest.test/x");
             assert_eq!(at(&term, 0, col).as_deref(), expected, "{col}");
+        }
+    }
+
+    /// Two adjacent labels with the same destination but different OSC 8
+    /// ids are two links, not one: the run a press scans is the stretch
+    /// of cells carrying this very link — its id and destination — so a
+    /// blank label beside a visible one never borrows its text, and only
+    /// the visible one opens.
+    #[test]
+    fn adjacent_labels_with_the_same_destination_and_other_ids_stay_separate() {
+        let destination = "https://dest.test/x";
+        let screen = format!(
+            "\x1b]8;id=one;{destination}\x1b\\Go\x1b]8;;\x1b\\\
+             \x1b]8;id=two;{destination}\x1b\\   \x1b]8;;\x1b\\"
+        );
+        let term = terminal(&screen, 120);
+        for col in 0..2 {
+            assert_eq!(at(&term, 0, col).as_deref(), Some(destination), "{col}");
+        }
+        for col in 2..5 {
+            assert_eq!(at(&term, 0, col), None, "{col}");
         }
     }
 
