@@ -525,9 +525,10 @@ struct TabDrag {
 /// Dragged by a workspace row in the vertical sidebar: dropped on another
 /// workspace row it reorders the workspaces. It carries the workspace's
 /// id, not its index: workspaces can change while the drag runs (one
-/// removed through the CLI behind it), and the index the drag began
-/// with can belong to another workspace by the drop — the drop resolves
-/// the id against the live list and cancels when it is gone.
+/// removed through the CLI behind it, without a repaint since), and the
+/// index the drag began with can belong to another workspace by the
+/// drop — the drop resolves both its own id and the target row's
+/// against the live list and cancels when either is gone.
 #[derive(Clone)]
 struct WorkspaceDrag {
     id: WorkspaceId,
@@ -724,13 +725,14 @@ pub struct Workspace {
     /// saved id while the pointer is over the sidebar
     /// ([`workspace_order`]).
     workspace_order_view: gentle_core::workspaces::FrozenOrder<WorkspaceId>,
-    /// The order the sidebar last drew, as each workspace's id — noted
-    /// at every render and wherever a hover or drag transition changes
-    /// the drawn order without one — so the freeze on entry holds what
-    /// is on screen, not a fresh order a change after the last paint
-    /// has already moved ([`workspace_order`]). Empty until the first
-    /// paint: entry then freezes the fresh order, which is what would
-    /// draw.
+    /// The order the sidebar last painted, as each workspace's id — noted
+    /// as the workspace renders it, never on a hover or drag transition
+    /// before its paint — so the freeze on entry holds what is on
+    /// screen, not a fresh order a change after the last paint has
+    /// already moved ([`workspace_order`]); a leave and a re-entry
+    /// between frames freezes the painted order, and the leave's own
+    /// repaint records the fresh one. Empty until the first paint: entry
+    /// then freezes the fresh order, which is what would draw.
     workspace_order_drawn: Vec<WorkspaceId>,
     /// A leave a sidebar popup's occlusion reported and the hover handler
     /// held back instead of ending the freeze ([

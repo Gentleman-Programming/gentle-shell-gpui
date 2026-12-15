@@ -2587,6 +2587,85 @@ mod tests {
         assert_eq!(drawn(&cx), vec![2, 0, 1]);
     }
 
+    /// The order the freeze seeds from on entry is the last one a frame
+    /// painted — never one a pointer transition recorded without a
+    /// paint. A leave applies the fresh order and a re-entry follows
+    /// before the repaint that would show it: both within one update,
+    /// the new freeze must hold the order on screen, not the fresh one
+    /// nothing has drawn yet, or the repaint would move the rows under
+    /// the stationary pointer the entry just froze them for.
+    #[gpui::test]
+    fn a_leave_and_re_entry_between_frames_freezes_the_last_painted_order(cx: &mut TestAppContext) {
+        use crate::features::workspaces::TabLayout;
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        use super::super::render::tests::drawn_workspaces;
+        use crate::features::workspace::workspace_order;
+        let space = |name: &str, last_active: u64| {
+            let mut space = Space::new(name.into(), std::env::temp_dir());
+            space.last_active = last_active;
+            space
+        };
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        let (ws, mut cx) = drawn_workspaces(
+            cx,
+            vec![space("A", 30), space("B", 20), space("C", 10)],
+            0,
+            1000.,
+            1.,
+        );
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        };
+        cx.update(|_, cx| ws.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx)));
+        draw(&mut cx);
+
+        // The pointer enters over the panel the last frame painted A,
+        // B, C on: the freeze holds that order.
+        cx.update(|_, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.workspace_order_hover(true, cx);
+                assert_eq!(ws.drawn_workspace_order(cx), vec![0, 1, 2]);
+                // B finishes a reply: the fresh order turns B first, but
+                // nothing has painted it — the screen still shows A, B, C.
+                ws.spaces[1].last_active = 40;
+                // The pointer leaves and re-enters within one update,
+                // before the leave's repaint: the new freeze seeds from
+                // the order the last frame painted, not the fresh one no
+                // frame has shown.
+                ws.workspace_order_hover(false, cx);
+                ws.workspace_order_hover(true, cx);
+                assert_eq!(
+                    ws.drawn_workspace_order(cx),
+                    vec![0, 1, 2],
+                    "a leave and re-entry between frames freezes the order on screen"
+                );
+            })
+        });
+        // The repaint draws the frozen order, and a genuine leave
+        // applies the fresh one at last.
+        draw(&mut cx);
+        cx.update(|_, cx| {
+            ws.update(cx, |ws, cx| {
+                assert_eq!(
+                    ws.drawn_workspace_order(cx),
+                    vec![0, 1, 2],
+                    "the repaint draws the order the freeze held"
+                );
+                ws.workspace_order_hover(false, cx);
+                assert_eq!(
+                    ws.drawn_workspace_order(cx),
+                    vec![1, 0, 2],
+                    "leaving applies the fresh order once painted"
+                );
+            })
+        });
+    }
+
     /// The pointer leaving the window through the panel ends the freeze
     /// on the exit itself, and no repaint may bring it back: gpui keeps
     /// the last in-window position after the exit and re-hit-tests it at
@@ -2785,6 +2864,105 @@ mod tests {
             drawn(&cx),
             vec![2, 0, 1],
             "dismissing the menu after the pointer left the window applies the held leave"
+        );
+    }
+
+    /// A pointer returning to the window over the panel engages the
+    /// freeze only to make up an entry a repaint reported and the
+    /// handler swallowed — never from raw bounds alone: under an
+    /// occluding screen (the switcher, Configuration, a dialog) or a
+    /// drag, gpui never reports the panel hovered, so no hover would
+    /// ever arrive to report the leave either, and a freeze engaged
+    /// there would hold with nothing left to release it. The screen
+    /// closing with the pointer elsewhere leaves the order free.
+    #[gpui::test]
+    fn a_pointer_returning_behind_an_open_screen_never_freezes(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, MouseExitEvent, MouseMoveEvent, point, px};
+
+        use crate::features::palette::Category;
+        use crate::features::workspaces::TabLayout;
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        use super::super::render::tests::drawn_workspaces;
+        use crate::features::workspace::workspace_order;
+        let space = |name: &str, last_active: u64| {
+            let mut space = Space::new(name.into(), std::env::temp_dir());
+            space.last_active = last_active;
+            space
+        };
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        let (ws, mut cx) = drawn_workspaces(
+            cx,
+            vec![space("A", 30), space("B", 20), space("C", 10)],
+            0,
+            1000.,
+            1.,
+        );
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        };
+        let drawn = |cx: &gpui_kit::VisualTestContext| {
+            ws.read_with(cx, |ws, cx| ws.drawn_workspace_order(cx))
+        };
+        let move_to = |cx: &mut gpui_kit::VisualTestContext,
+                       at: gpui_kit::Point<gpui_kit::Pixels>| {
+            cx.simulate_event(MouseMoveEvent {
+                position: at,
+                pressed_button: None,
+                modifiers: Modifiers::default(),
+            });
+            cx.run_until_parked();
+        };
+        cx.update(|_, cx| ws.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx)));
+        draw(&mut cx);
+        let panel = cx
+            .debug_bounds("tabs-slide-row")
+            .expect("the vertical tab panel draws");
+        let inside = panel.center();
+        let elsewhere = point(panel.right() + px(200.), panel.center().y);
+
+        // The pointer leaves the window through the panel: the exit is
+        // remembered, and the fresh order applies.
+        cx.simulate_event(MouseExitEvent {
+            position: inside,
+            pressed_button: None,
+            modifiers: Modifiers::default(),
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| ws.update(cx, |ws, _| ws.spaces[2].last_active = 40));
+        assert_eq!(
+            drawn(&cx),
+            vec![2, 0, 1],
+            "the exit applies the fresh order"
+        );
+
+        // The switcher opens over the panel — an occluder gpui's own
+        // hover knows — and the pointer returns over the panel behind
+        // it, then moves off the panel; the switcher closes there.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.open_palette(Category::Workspaces, window, cx)
+            })
+        });
+        draw(&mut cx);
+        move_to(&mut cx, inside);
+        move_to(&mut cx, elsewhere);
+        cx.update(|window, cx| ws.update(cx, |ws, cx| ws.close_overlay(window, cx)));
+        draw(&mut cx);
+
+        // A reply finishing elsewhere moves the rows: no freeze holds,
+        // although no hover ever reported the panel while the screen was
+        // open — one engaged on the return would have had nothing left
+        // to release it.
+        cx.update(|_, cx| ws.update(cx, |ws, _| ws.spaces[0].last_active = 90));
+        assert_eq!(
+            drawn(&cx),
+            vec![0, 2, 1],
+            "a pointer returning behind an open screen freezes nothing"
         );
     }
 
@@ -3082,6 +3260,123 @@ mod tests {
                 workspace_order::choice(cx),
                 WorkspaceOrder::Opened,
                 "a cancelled drop keeps the sorted order"
+            );
+        });
+    }
+
+    /// The drop target resolves by its id too, not by the index its row
+    /// was rendered with: a workspace removed behind the drag (the CLI)
+    /// compacts the live indices, and without a repaint since, the
+    /// index the target row captured still names the old list — the
+    /// drop would move onto whatever workspace took that index now.
+    /// Both ids resolve against the live list at the drop, and the
+    /// release lands on the rows the last frame painted, no redraw in
+    /// between.
+    #[gpui::test]
+    fn a_drop_after_a_deletion_behind_the_drag_without_a_redraw_targets_by_id(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::{InputEvent as _, Modifiers, MouseButton, point, px};
+
+        use crate::features::workspaces::TabLayout;
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        use super::super::render::tests::drawn_workspaces;
+        use crate::features::workspace::workspace_order;
+        if crate::features::workspace::isolate_test_homes(
+            "features::workspace::spaces::tests::a_drop_after_a_deletion_behind_the_drag_without_a_redraw_targets_by_id",
+        ) {
+            return;
+        }
+        let space = |name: &str, opened: u64| {
+            let mut space = Space::new(name.into(), std::env::temp_dir());
+            space.opened = opened;
+            space
+        };
+        // Saved A, B, C, D; Recently opened draws D, C, B, A.
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Opened)));
+        let (ws, mut cx) = drawn_workspaces(
+            cx,
+            vec![
+                space("A", 100),
+                space("B", 200),
+                space("C", 300),
+                space("D", 400),
+            ],
+            3,
+            1000.,
+            1.,
+        );
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        };
+        cx.update(|_, cx| ws.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx)));
+        draw(&mut cx);
+        // D's row, saved index 3, is dragged: the press, the move past
+        // gpui's drag threshold. B's row as this frame painted it is the
+        // drop target.
+        let d = cx
+            .debug_bounds("accordion-space-3")
+            .expect("D's row draws")
+            .center();
+        let b = cx
+            .debug_bounds("accordion-space-1")
+            .expect("B's row draws")
+            .center();
+        cx.simulate_mouse_down(d, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(
+            point(d.x, d.y + px(4.)),
+            Some(MouseButton::Left),
+            Modifiers::default(),
+        );
+        cx.run_until_parked();
+        // Behind the drag, A is removed — and the release lands before
+        // any repaint can hand the rows their new indices: the deletion
+        // and the drop in one update, so the live indices compact to
+        // B 0, C 1, D 2 while the painted rows (and the indices their
+        // handlers captured) still name A, B, C, D.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| ws.delete_workspace(0, window, cx));
+            window.dispatch_event(
+                gpui_kit::MouseMoveEvent {
+                    position: b,
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: Modifiers::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::MouseUpEvent {
+                    position: b,
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        ws.read_with(&cx, |ws, cx| {
+            let names: Vec<&str> = ws.spaces.iter().map(|s| s.name.as_str()).collect();
+            assert_eq!(
+                names,
+                ["C", "B", "D"],
+                "the drop moved D before B, the row it was released on — not before C, which took B's stale rendered index"
+            );
+            assert_eq!(
+                ws.spaces[ws.current].name, "D",
+                "the shown workspace followed its workspace"
+            );
+            assert_eq!(
+                workspace_order::choice(cx),
+                WorkspaceOrder::Manual,
+                "the move switched the setting back to Manual"
             );
         });
     }

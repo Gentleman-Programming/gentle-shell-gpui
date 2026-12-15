@@ -16,7 +16,8 @@
 //! appends instead of taking the gone row's place), keeps a workspace that
 //! arrives at the place it first drew, seeds on entry from the order the
 //! last frame drew — not the fresh one a change since that paint has
-//! already moved — and outlives the `hover(false)`
+//! already moved; it is noted as the sidebar renders it, never on a
+//! pointer transition between paints — and outlives the `hover(false)`
 //! gpui reports when a drag starts — and the one a drag that started
 //! elsewhere never reports, engaged as its move brings it over the panel
 //! — until the drag ends; the one a popup's occlusion reports is held
@@ -27,8 +28,10 @@
 //! move within it says it is back: a repaint hit-testing the last
 //! in-window position never re-freezes behind it, the held leave
 //! settles as outside, and the move over the panel on return engages
-//! the freeze itself — the repaint already told gpui the panel is
-//! hovered, so no hover reports the entry. Manual never freezes: nothing can move a row
+//! the freeze only to make up an entry a repaint reported and was
+//! ignored — never from raw bounds, which under an occluding screen
+//! (the switcher, Configuration, a dialog) or a drag would freeze the
+//! order with nothing left to release it. Manual never freezes: nothing can move a row
 //! there on its own. A run of Next / Previous walks one order, the one
 //! drawn when the run began ([`Workspace::step_workspace`]).
 
@@ -186,7 +189,6 @@ impl Workspace {
         ) {
             cx.notify();
         }
-        self.note_workspace_order_drawn(cx);
     }
 
     /// A drag moved over the tab panel — `inside` whether the pointer is
@@ -227,7 +229,6 @@ impl Workspace {
         if changed {
             cx.notify();
         }
-        self.note_workspace_order_drawn(cx);
     }
 
     /// The drag over the sidebar ended, the mouse going up `over` it or
@@ -242,7 +243,6 @@ impl Workspace {
         if self.workspace_order_view.drag_ended(over, &keys, &fresh) {
             cx.notify();
         }
-        self.note_workspace_order_drawn(cx);
     }
 
     /// The last popup opened from the sidebar (a right-click menu, the
@@ -274,22 +274,29 @@ impl Workspace {
     /// A mouse move arrived within the window: the pointer is really
     /// back — its position is fresh, not the stale one gpui keeps after
     /// the pointer left the window ([`Self::workspace_order_pointer_left`])
-    /// — so the left-window flag goes. A move over the panel then
-    /// re-engages the freeze when the flag's exit or a repaint's ignored
-    /// stale hover swallowed the entry gpui would otherwise report for
-    /// the return: gpui's own hover state already says the panel is
-    /// hovered, so no hover may ever arrive for it. A popup still open
-    /// owns the pointer's leave instead
-    /// ([`Self::workspace_order_settled_leave`]).
+    /// — so the left-window flag goes. The move then engages the freeze
+    /// only to make up an entry a repaint reported and the handler
+    /// swallowed: gpui's own hover state already says the panel is
+    /// hovered, so no hover may ever arrive for the return — and never
+    /// otherwise, because raw bounds say nothing about what gpui's own
+    /// hover checks: under an occluding screen (the switcher,
+    /// Configuration, a dialog) or an active drag it never reports the
+    /// panel hovered at all, so no hover would ever report the leave
+    /// either, and a freeze engaged from bounds alone would hold with
+    /// nothing left to release it. A pointer that returns outside the
+    /// panel needs nothing: gpui's hover reports the leave itself, and
+    /// one that returns over it with nothing swallowed gets its entry
+    /// the same way. A popup still open owns the pointer's leave
+    /// instead ([`Self::workspace_order_settled_leave`]).
     pub(super) fn workspace_order_pointer_moved(
         &mut self,
         position: gpui_kit::Point<gpui_kit::Pixels>,
         cx: &mut Context<Self>,
     ) {
-        let returned = self.workspace_order_pointer_left_window;
         self.workspace_order_pointer_left_window = false;
         let swallowed = self.workspace_order_hover_swallowed;
-        if (returned || swallowed)
+        if swallowed
+            && !cx.has_active_drag()
             && self
                 .tab_panel_bounds
                 .is_some_and(|bounds| bounds.contains(&position))
@@ -339,14 +346,15 @@ impl Workspace {
         }
         self.workspace_order_view.release();
         cx.notify();
-        self.note_workspace_order_drawn(cx);
     }
 
     /// Note the order the sidebar draws now, as each workspace's id: the
     /// freeze on entry seeds from it, so it always reflects what is on
-    /// screen — noted at every render, and here wherever a hover or drag
-    /// transition changes the drawn order before the paint that will
-    /// show it.
+    /// screen. Noted as the sidebar renders it — only there: a hover or
+    /// drag transition that changes the drawn order before its paint
+    /// never rewrites it, so a leave and a re-entry between frames
+    /// freezes the order the last frame painted, not the fresh one no
+    /// frame has shown yet ([`Self::workspace_order_hover`]).
     pub(super) fn note_workspace_order_drawn(&mut self, cx: &App) {
         let drawn: Vec<WorkspaceId> = self
             .drawn_workspace_order(cx)
@@ -371,6 +379,5 @@ impl Workspace {
         let sorted = choice(cx) != WorkspaceOrder::Manual;
         self.workspace_order_view.changed(sorted, &keys, &fresh);
         cx.notify();
-        self.note_workspace_order_drawn(cx);
     }
 }

@@ -369,8 +369,10 @@ impl Workspace {
         let name = space.name.clone();
         // The drag carries the workspace's id, not its index: the list can
         // change while the drag runs, and the index it began with may
-        // belong to another workspace by the drop.
+        // belong to another workspace by the drop. The same id names the
+        // row as a drop target, resolved the same way at the drop.
         let drag_id = self.spaces[index].id;
+        let target_id = drag_id;
         h_flex()
             .id((id, space.index))
             .relative()
@@ -520,11 +522,13 @@ impl Workspace {
             }))
             .drag_over::<WorkspaceDrag>(|style, _, _, _| style.bg(ui::petal().opacity(0.18)))
             .on_drop(cx.listener(move |this, drag: &WorkspaceDrag, window, cx| {
-                // Resolve the dragged workspace by its id against the live
-                // list: workspaces may have changed while the drag ran (one
-                // removed through the CLI behind it), and the dragged one
-                // may be gone — the drop cancels rather than move whatever
-                // its old index points at now.
+                // Resolve the dragged and the target workspace each by
+                // its id against the live list: workspaces may have
+                // changed while the drag ran — one removed through the
+                // CLI behind it, without a repaint since — and the
+                // indices their rows rendered with may belong to other
+                // workspaces by the drop. The drop cancels rather than
+                // move whatever a stale index points at now.
                 let Some(from) = this
                     .spaces
                     .iter()
@@ -532,7 +536,14 @@ impl Workspace {
                 else {
                     return;
                 };
-                this.move_workspace(from, index, window, cx);
+                let Some(to) = this
+                    .spaces
+                    .iter()
+                    .position(|candidate| candidate.id == target_id)
+                else {
+                    return;
+                };
+                this.move_workspace(from, to, window, cx);
             }))
     }
 }
