@@ -79,6 +79,9 @@ into a link that opens that file.
 - **T4** (S9) Link tooltip: a locale key in every `crates/core/locales/*.json`, the
   tooltip shown and cleared from the pane's hover tracking in `mod.rs`, a view-level test
   that the tooltip state follows the pointer on and off a link. Route: `gentle-ai-worker`.
+- **T5** (S5, L21) A path a TUI wraps itself: the row-continuation rule in `links.rs` cutting, with
+  a unit test reproducing the screenshot's two rows and a pane test that the wrapped path is a
+  link spanning both rows. Route: `gentle-ai-worker`.
 
 ## Log
 
@@ -154,3 +157,16 @@ into a link that opens that file.
   `Drop` never runs, its `sleep 30` shell exits at T+30 s and wakes a finished test scheduler. That test
   is the module's only live-shell test without `cx.executor().allow_parking()`. Reported to the user,
   not fixed here (outside the request). Evidence: tmp/t3-app-test.txt:1909-1957.
+- **L21** "path word wrapped are not identified as paths for hyperlinks" with a screenshot: in a TUI
+  (`read  ~/Dev/github/gentle-shell-gpui/crates/app/src/features/termin` then `al/mod.rs:668-697` on
+  the next row) the path is not a link. A TUI wraps by itself, so the row carries no wrap flag and
+  the two rows are cut as separate lines. S5 clarified: a row that ends on the last column, whose
+  first cell is not a space and whose next row starts without a space, continues onto that row for
+  cutting (the existence check keeps a false join from becoming a link). Reopens T2 as T5.
+- **L22** T5 (S5) implemented, uncommitted: `links.rs` cuts, besides each logical line, the lines
+  `self_wrapped` joins (a row full to its last column, ending without a space, followed by a row
+  starting without one), keeping only a candidate that crosses where the rows meet; `path_spans`
+  and the pasted path card are untouched. Tests `a_path_a_tui_wrapped_itself_is_one_link_over_both_rows`,
+  `two_full_rows_that_make_no_path_are_not_a_link` and the pane test
+  `a_path_the_program_wrapped_itself_is_a_link_over_both_rows` (tooltip and `OpenPath` from the
+  second row).

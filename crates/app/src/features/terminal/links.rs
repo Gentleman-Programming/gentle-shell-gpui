@@ -108,6 +108,7 @@ impl Links {
                 &cwd,
                 dirs::home_dir().as_deref(),
                 &mut self.seen,
+                rows.first().map_or(0, |row| row.inner.len()),
             )
         });
         self.key = Some(key);
@@ -179,27 +180,114 @@ pub(super) fn spans(
     cwd: &Path,
     home: Option<&Path>,
     seen: &mut HashMap<String, Option<Found>>,
+    columns: usize,
 ) -> Vec<LinkSpan> {
     let mut spans = Vec::new();
+    // S5: a row a TUI wrapped itself carries no wrap flag; the rows it
+    // touches are cut again as one line, and only a candidate that crosses
+    // where they meet is kept (the rest is cut below, once).
+    for line in self_wrapped(lines, columns) {
+        for (from, to) in cut(&line.text) {
+            if !line.joins.iter().any(|&at| from < at && at < to) {
+                continue;
+            }
+            link(
+                &mut spans,
+                (&line.text, &line.cells),
+                from,
+                to,
+                cwd,
+                home,
+                seen,
+            );
+        }
+    }
     for line in lines {
         for (from, to) in cut(&line.text) {
-            let text: String = line.text[from..to].iter().collect();
-            let found = seen
-                .entry(text.clone())
-                .or_insert_with(|| probe(&text, cwd, home))
-                .clone();
-            let Some((path, number, dir)) = found else {
-                continue;
-            };
-            spans.push(LinkSpan {
-                path,
-                line: number,
-                dir,
-                parts: runs(&line.cells[from..to]),
-            });
+            link(
+                &mut spans,
+                (&line.text, &line.cells),
+                from,
+                to,
+                cwd,
+                home,
+                seen,
+            );
         }
     }
     spans
+}
+
+/// A candidate `text[from..to]` of a line, as a link when it exists on disk.
+fn link(
+    spans: &mut Vec<LinkSpan>,
+    (text, cells): (&[char], &[(usize, usize, usize)]),
+    from: usize,
+    to: usize,
+    cwd: &Path,
+    home: Option<&Path>,
+    seen: &mut HashMap<String, Option<Found>>,
+) {
+    let candidate: String = text[from..to].iter().collect();
+    let found = seen
+        .entry(candidate.clone())
+        .or_insert_with(|| probe(&candidate, cwd, home))
+        .clone();
+    let Some((path, number, dir)) = found else {
+        return;
+    };
+    spans.push(LinkSpan {
+        path,
+        line: number,
+        dir,
+        parts: runs(&cells[from..to]),
+    });
+}
+
+/// Logical lines joined where a TUI wrapped a line itself: a row that is
+/// full to its last column, ends without a space and is followed by a row
+/// starting without one continues onto that row.
+struct SelfWrapped {
+    text: Vec<char>,
+    cells: Vec<(usize, usize, usize)>,
+    /// Where each joined row starts, in characters.
+    joins: Vec<usize>,
+}
+
+fn self_wrapped(lines: &[LogicalLine], columns: usize) -> Vec<SelfWrapped> {
+    let mut joined = Vec::new();
+    let mut open: Option<SelfWrapped> = None;
+    for pair in lines.windows(2) {
+        let (row, next) = (&pair[0], &pair[1]);
+        let full = row
+            .cells
+            .last()
+            .is_some_and(|&(_, col, width)| col + width == columns);
+        let touches = full
+            && row.text.last().is_some_and(|c| !c.is_whitespace())
+            && next.text.first().is_some_and(|c| !c.is_whitespace());
+        let mut line = match open.take() {
+            Some(line) => line,
+            None if !touches => continue,
+            None => SelfWrapped {
+                text: row.text.clone(),
+                cells: row.cells.clone(),
+                joins: Vec::new(),
+            },
+        };
+        if touches {
+            line.joins.push(line.text.len());
+            line.text.extend_from_slice(&next.text);
+            line.cells.extend_from_slice(&next.cells);
+            open = Some(line);
+        } else {
+            joined.push(line);
+        }
+    }
+    if let Some(line) = open.take() {
+        joined.push(line);
+    }
+    joined
 }
 
 /// Where `text` points under `cwd`, when that exists.
@@ -248,7 +336,7 @@ mod tests {
     /// What a line links: where each link points.
     fn linked(text: &str, cwd: &Path) -> Vec<PathBuf> {
         let mut seen = HashMap::new();
-        spans(&[line(text)], cwd, None, &mut seen)
+        spans(&[line(text)], cwd, None, &mut seen, 80)
             .iter()
             .map(|span| span.path.clone())
             .collect()
@@ -324,6 +412,7 @@ mod tests {
             Path::new("/nowhere"),
             Some(&home),
             &mut seen,
+            80,
         );
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].path, home.join("notes.txt"));
@@ -351,10 +440,84 @@ mod tests {
             ],
         };
         let mut seen = HashMap::new();
-        let spans = spans(&[folded], &dir, None, &mut seen);
+        let spans = spans(&[folded], &dir, None, &mut seen, 80);
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].path, dir.join("ab/cd.rs"));
         assert_eq!(spans[0].parts, [(0, 3, 3), (1, 0, 5)]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Two rows of single-cell characters, the first ending on its last
+    /// column: what a TUI leaves when it wraps a line itself.
+    fn two_rows(first: &str, rest: &str) -> [LogicalLine; 2] {
+        let mut cells: Vec<(usize, usize, usize)> = (0..first.len()).map(|i| (0, i, 1)).collect();
+        cells.extend((0..rest.len()).map(|i| (1, i, 1)));
+        let cut = first.len();
+        [
+            LogicalLine {
+                text: first.chars().collect(),
+                cells: cells[..cut].to_vec(),
+            },
+            LogicalLine {
+                text: rest.chars().collect(),
+                cells: cells[cut..].to_vec(),
+            },
+        ]
+    }
+
+    /// S5: a path a TUI wrapped itself, so with no wrap flag: the row ends
+    /// on the last column and the next starts without a space.
+    #[test]
+    fn a_path_a_tui_wrapped_itself_is_one_link_over_both_rows() {
+        let home = folder(
+            "tuwrapped",
+            &["Dev/github/gentle-shell-gpui/crates/app/src/features/terminal/mod.rs"],
+        );
+        let first = "read  ~/Dev/github/gentle-shell-gpui/crates/app/src/features/termin";
+        let rest = "al/mod.rs:668-697";
+        let mut seen = HashMap::new();
+        let spans = spans(
+            &two_rows(first, rest),
+            Path::new("/nowhere"),
+            Some(&home),
+            &mut seen,
+            first.len(),
+        );
+        assert_eq!(spans.len(), 1, "the path over two rows is one link");
+        assert_eq!(
+            spans[0].path,
+            home.join("Dev/github/gentle-shell-gpui/crates/app/src/features/terminal/mod.rs")
+        );
+        assert_eq!(spans[0].line, Some(668));
+        assert_eq!(
+            spans[0].parts,
+            [(0, 6, first.len() - 6), (1, 0, rest.len())]
+        );
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// S5: two full rows that touch but make no path on disk stay two lines:
+    /// the false join is not a link, and a path the first row really ends
+    /// with still is one.
+    #[test]
+    fn two_full_rows_that_make_no_path_are_not_a_link() {
+        let dir = folder("tworows", &["src/main.rs"]);
+        let over = |first: &str, rest: &str| {
+            let mut seen = HashMap::new();
+            spans(&two_rows(first, rest), &dir, None, &mut seen, first.len())
+        };
+        assert!(
+            over("x/nowhere/and/more.rs", "still/nowhere.rs").is_empty(),
+            "a false join is not a link"
+        );
+        let spans = over("see src/main.rs", "here and more");
+        assert_eq!(
+            spans
+                .iter()
+                .map(|span| span.path.clone())
+                .collect::<Vec<_>>(),
+            [dir.join("src/main.rs")]
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
