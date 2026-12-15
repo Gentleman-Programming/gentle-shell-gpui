@@ -52,9 +52,11 @@
 //!   answer an approval, or start or deliver work.
 //! - `{"type":"attach","session":"…"}`: the host sends `snapshot`, then an
 //!   `event` for each record the session's backend writes, in order. With
-//!   `"panes":true` the client says it controls the panes of the tab that
-//!   shows the session when its agent asks (`pane_request`); a desktop app
-//!   sends it, never a phone.
+//!   `"historyPaging":true` the client pages large histories (see
+//!   `snapshot`). With `"panes":true` the client says it controls the panes
+//!   of the tab that shows the session when its agent asks (`pane_request`).
+//!   A desktop app sends both ([`desktop_attach`]); a phone or the hub
+//!   sends neither.
 //! - `{"type":"detach","session":"…"}`: the host answers `detached`.
 //! - `{"type":"request","session":"…","id":"…","command":{…}}`: any RPC
 //!   command of an attached session; the host answers `response` with the
@@ -234,7 +236,12 @@
 //!   [`FOLDER_LIMIT`].
 //! - `{"type":"snapshot","session":"…","messages":[…],"state":{…},"questions":[…]}`:
 //!   the backend's `get_messages` and `get_state` data and the open
-//!   questions (`extension_ui_request` records). If the full history would
+//!   questions (`extension_ui_request` records). With `historyPaging:true` on
+//!   attach, large histories carry the newest page and `historyPage`
+//!   (generation, start, total, before/after cursors). Use host-only
+//!   `get_history_page` with a cursor, or `get_history_chunk` with a
+//!   placeholder's historyRef as ref and byte offset (initially 0).
+//!   A fresh history invalidates both. Without negotiation, if history would
 //!   exceed the line limit, the server sends a suffix of whole messages
 //!   and the count `omittedMessages` alongside `messages`. The same applies
 //!   inside `record.data` for a successful `get_messages` response. Other
@@ -557,9 +564,11 @@ pub enum DeviceMessage {
         bot_id: String,
         assignment_id: String,
     },
-    /// `panes`: it controls panes for the session's agent (`pane_request`).
+    /// `history_paging`: it pages large histories. `panes`: it controls
+    /// panes for the session's agent (`pane_request`).
     Attach {
         session: String,
+        history_paging: bool,
         panes: bool,
     },
     Detach {
@@ -2114,6 +2123,7 @@ impl DeviceMessage {
             }
             "attach" => Self::Attach {
                 session: id(message, "session")?,
+                history_paging: message["historyPaging"] == true,
                 panes: match message.get("panes") {
                     None | Some(Value::Null) => false,
                     Some(Value::Bool(panes)) => *panes,
@@ -2641,6 +2651,9 @@ pub fn desktop_record(mut record: Value, tag: u64) -> Option<Value> {
 /// Anything else goes as it is; an event that isn't a JSON object is
 /// refused.
 pub fn tagged_command(mut command: Value, tag: u64) -> Result<Value, String> {
+    if history_read(&command) {
+        return Err("history paging is unavailable".into());
+    }
     let Some(message) = command["message"].as_str() else {
         return Ok(command);
     };
@@ -3250,6 +3263,13 @@ impl std::io::Write for Budget {
     }
 }
 
+/// Exact JSON bytes when they fit; stop encoding as soon as the limit is exceeded.
+pub fn compact_len(value: &(impl serde::Serialize + ?Sized), limit: usize) -> Option<usize> {
+    let mut budget = Budget(limit);
+    serde_json::to_writer(&mut budget, value).ok()?;
+    Some(limit - budget.0)
+}
+
 /// Bound a server attachment's output before it reaches the shared socket.
 /// Only snapshots and successful history requests may lose older messages.
 pub fn bounded_session_message(mut message: Value, history: bool) -> Value {
@@ -3335,9 +3355,13 @@ pub fn attach(session: &str) -> Value {
     json!({"type": "attach", "session": session})
 }
 
-/// `attach` from a desktop app, which controls panes for the session's agent.
-pub fn attach_with_panes(session: &str) -> Value {
-    json!({"type": "attach", "session": session, "panes": true})
+/// `attach` from a desktop app: it pages large histories and controls panes
+/// for the session's agent. Older hosts ignore the extra fields.
+pub fn desktop_attach(session: &str) -> Value {
+    let mut message = attach(session);
+    message["historyPaging"] = Value::Bool(true);
+    message["panes"] = Value::Bool(true);
+    message
 }
 
 /// `pane`, from `gentle-pane` on the session's machine.
@@ -3362,6 +3386,14 @@ pub fn pane_result(id: &str, outcome: &Result<Value, String>) -> Value {
 /// `pane_done`, the host's answer to `pane` `id`: the client's `ok`.
 pub fn pane_done(id: &str, ok: &Value) -> Value {
     json!({"type": "pane_done", "id": id, "ok": ok})
+}
+
+/// These are host reads, never commands for the agent.
+pub fn history_read(command: &Value) -> bool {
+    matches!(
+        command["type"].as_str(),
+        Some("get_history_page" | "get_history_chunk")
+    )
 }
 
 /// `detach`, from a device.
@@ -3780,18 +3812,26 @@ mod tests {
     }
 
     #[test]
-    fn attach_says_whether_the_client_splits_panes() {
+    fn attach_says_whether_the_client_pages_history_and_splits_panes() {
+        assert_eq!(
+            desktop_attach("7"),
+            json!({"type": "attach", "session": "7", "historyPaging": true, "panes": true})
+        );
         for (message, expected) in [
-            (attach("7"), false),
-            (attach_with_panes("7"), true),
+            (attach("7"), (false, false)),
+            (desktop_attach("7"), (true, true)),
             (
                 json!({"type": "attach", "session": "7", "panes": null}),
-                false,
+                (false, false),
             ),
         ] {
             match DeviceMessage::parse(&message) {
-                Ok(DeviceMessage::Attach { session, panes }) => {
-                    assert_eq!((session.as_str(), panes), ("7", expected));
+                Ok(DeviceMessage::Attach {
+                    session,
+                    history_paging,
+                    panes,
+                }) => {
+                    assert_eq!((session.as_str(), (history_paging, panes)), ("7", expected));
                 }
                 other => panic!("{message} → {other:?}"),
             }

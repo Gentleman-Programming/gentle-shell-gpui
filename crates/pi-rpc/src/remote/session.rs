@@ -52,6 +52,7 @@ struct Link {
     following: bool,
     /// Only forward session records once this attachment has its snapshot.
     snapshot: bool,
+    history_paging: bool,
     attachment: u64,
     pending: HashMap<String, async_channel::Sender<Response>>,
 }
@@ -62,6 +63,7 @@ impl Link {
     fn disconnect(&mut self) -> Option<Arc<Connection>> {
         self.attachment = self.attachment.wrapping_add(1);
         self.snapshot = false;
+        self.history_paging = false;
         self.pending.clear();
         self.connection.take()
     }
@@ -115,9 +117,9 @@ impl RemoteSession {
             self.emit(link, Incoming::Event(json!({"type": RECONNECTING})));
         }
         if link.following {
-            // Only the desktop app follows sessions this way, and it splits
-            // panes for the session's agent.
-            match connection.send(&wire::attach_with_panes(&self.session)) {
+            // Only the desktop app follows sessions this way: it pages large
+            // histories and splits panes for the session's agent.
+            match connection.send(&wire::desktop_attach(&self.session)) {
                 Ok(()) => link.connection = Some(connection),
                 Err(error) if switching_connections => {
                     self.end_locked(link, format!("Could not reattach this session: {error}."));
@@ -147,11 +149,13 @@ impl RemoteSession {
         match kind {
             Some("snapshot") => {
                 link.snapshot = true;
+                link.history_paging = message["historyPage"].is_object();
                 let attachment = link.attachment;
                 self.emit(
                     &mut link,
                     Incoming::Event(json!({"type": SNAPSHOT, "attachment": attachment,
                         "messages": message["messages"], "state": message["state"],
+                        "historyPage": message["historyPage"], "historyError": message["historyError"],
                         "omittedMessages": message["omittedMessages"]})),
                 );
                 for question in message["questions"].as_array().into_iter().flatten() {
@@ -176,6 +180,12 @@ impl RemoteSession {
                 if let (Some(waiting), Ok(response)) =
                     (waiting, serde_json::from_value(message["record"].clone()))
                 {
+                    if message["record"]["command"] == "get_messages"
+                        && message["record"]["success"] == true
+                        && message["record"]["data"]["historyError"] != "paging_unavailable"
+                    {
+                        link.history_paging = message["record"]["data"]["historyPage"].is_object();
+                    }
                     let _ = waiting.try_send(response);
                 }
             }
@@ -273,7 +283,7 @@ impl RemoteSession {
         if let Some(connection) = link.disconnect()
             && connection.send(&wire::detach(&self.session)).is_ok()
             && connection
-                .send(&wire::attach_with_panes(&self.session))
+                .send(&wire::desktop_attach(&self.session))
                 .is_ok()
         {
             link.connection = Some(connection);
@@ -328,6 +338,9 @@ impl RemoteSession {
             .connection
             .clone()
             .ok_or_else(|| anyhow!("not connected to the other machine"))?;
+        if wire::history_read(&message["command"]) && !link.history_paging {
+            return Err(anyhow!("history paging is unavailable"));
+        }
         let (tx, rx) = async_channel::bounded(1);
         link.pending.insert(id.clone(), tx);
         if let Err(error) = connection.send(&message) {
