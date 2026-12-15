@@ -196,3 +196,18 @@ into a link that opens that file.
   `two_full_rows_that_make_no_path_are_not_a_link` and the pane test
   `a_path_the_program_wrapped_itself_is_a_link_over_both_rows` (label to the right, no wrap flag,
   hover, tooltip and `OpenPath` from the second row).
+- **L25** "this was not detected as a path for hyperlink:" followed by
+  ` edit … ctrl+o to expand` / ` ▎ ~/Dev/github/gentle-shell-gpui/crates/app/src/features/termin` /
+  ` ▎ al/mod.rs`. Each row starts with a gutter (`▎ `), so the row below does not start with the
+  rest of the path but with the gutter, and T6's head was `▎`. S5 completed: when two rows that
+  touch start with the same leading word (a gutter such as `▎`), the head of the lower row is its
+  first word after that shared gutter, and the link covers the path's parts on both rows, not the
+  gutter. Reopens T2 as T7.
+- **L26** "the card can also be changed to neon theme" (a bordered card whose header row holds the
+  path between spaces) and "do not base the detection if it is card or not. check if file name and
+  path are in 1 or ore lines. some paths ends with a collon ( : ) and numbers indicating lines":
+  detection stays generic; the pasted rows are fixtures only. T7 implemented: a leading word of one
+  non-alphanumeric character and a space is a gutter when the row above carries the same one; the
+  lower row's head is its first word after it. Tests: the two-row and three-row paths behind `▎ `
+  (with `:668-697` and `:6356-6403`), different gutters on the two rows, and the bordered-card
+  header row (passed unmodified: preservation).

@@ -6667,7 +6667,8 @@ bind '"\C-v": "handed\n"'
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// S5: a path the program wrapped itself, with no wrap flag, is a link
+    /// S5: a path the program wrapped itself, with no wrap flag and a gutter
+    /// on each row (one cell, then a space), is a link
     /// over both rows: the pointer on the second row is on it, with the
     /// tooltip, and a click there opens the file at its line.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -6677,12 +6678,13 @@ bind '"\C-v": "handed\n"'
         let (view, mut cx, rx, events) = linked_pane(cx, &dir);
         let columns = view.read_with(&cx, |view, _| view.term.lock().columns());
         // A file whose path, padded
-        // in folders of 16 letters, after "read  ", runs up to where a label
-        // to the right of the same row starts: the row ends well before its
-        // last column. It goes on the empty row below the linked one.
+        // in folders of 16 letters, after the gutter and "read  ", runs up to
+        // where a label to the right of the same row starts: the row ends well
+        // before its last column. It goes on the empty row below the linked
+        // one, behind the same gutter.
         let label = "ctrl+o to expand";
         let short = format!("{}/main.rs:12", dir.display()).len();
-        let shown = columns - label.len() - 12;
+        let shown = columns - label.len() - 14;
         assert!(shown > short + 32, "the pane is wide enough: {columns}");
         let mut file = dir.clone();
         for depth in 0..(shown - short).div_ceil(16) {
@@ -6691,13 +6693,13 @@ bind '"\C-v": "handed\n"'
         std::fs::create_dir_all(&file).unwrap();
         std::fs::write(file.join("main.rs"), b"fn main() {}\n").unwrap();
         let path = format!("{}/main.rs:12", file.display());
-        let first = format!("read  {}  {label}", &path[..shown]);
+        let first = format!("▎ read  {}  {label}", &path[..shown]);
         let rest = &path[shown..];
         assert!(
             first.len() < columns - 1,
             "the row ends before its last column"
         );
-        let wrote = format!("\r\n{first}\r\n{rest} here");
+        let wrote = format!("\r\n{first}\r\n▎ {rest} here");
         program_wrote(&view, &mut cx, wrote.as_bytes());
         in_folder(&view, &mut cx, &dir);
         view.read_with(&cx, |view, _| {
@@ -6716,7 +6718,15 @@ bind '"\C-v": "handed\n"'
                 "the wrapped path is a link over both rows"
             );
         });
-        let at = cell_point(&view, &cx, 2, rest.len() / 2);
+        // The gutter of the second row is no link: no hover, no tooltip.
+        let gutter = cell_point(&view, &cx, 2, 0);
+        cx.simulate_mouse_move(gutter, None, Modifiers::none());
+        cx.run_until_parked();
+        view.read_with(&cx, |view, _| {
+            assert_eq!(view.hovered_link.get(), None, "the gutter is no link");
+            assert!(view.link_tip.borrow().is_none(), "and shows no tooltip");
+        });
+        let at = cell_point(&view, &cx, 2, 2 + rest.len() / 2);
         cx.simulate_mouse_move(at, None, Modifiers::none());
         cx.run_until_parked();
         view.read_with(&cx, |view, _| {
