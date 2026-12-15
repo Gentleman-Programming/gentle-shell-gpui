@@ -307,6 +307,14 @@ enum Line {
     Row(usize),
 }
 
+/// What the highlight sits on, to follow it across a rebuild
+/// ([`PaletteView::restore_picked`]): the workspace's id on a workspace
+/// row, or the row's action on any other.
+enum Picked {
+    Workspace(WorkspaceId),
+    Action(PaletteAction),
+}
+
 pub(crate) const MAX_FILES: usize = 20_000;
 
 pub struct PaletteView {
@@ -478,7 +486,7 @@ impl PaletteView {
     /// The highlight follows the workspace it was on, wherever the merged
     /// rows draw it now — not the position it sat at.
     pub fn set_workspaces(&mut self, workspaces: Vec<WorkspaceRow>, cx: &mut Context<Self>) {
-        let picked = self.picked_workspace();
+        let picked = self.picked_identity();
         let mut came = workspaces;
         let mut merged: Vec<WorkspaceRow> = self
             .workspaces
@@ -513,7 +521,7 @@ impl PaletteView {
     /// rows draw it: a position kept as a number would land on another
     /// workspace.
     pub fn workspace_renamed(&mut self, id: WorkspaceId, name: String, cx: &mut Context<Self>) {
-        let picked = self.picked_workspace();
+        let picked = self.picked_identity();
         if let Some(row) = self.workspaces.iter_mut().find(|row| row.id == id) {
             row.name = name;
         }
@@ -574,32 +582,64 @@ impl PaletteView {
         cx.notify();
     }
 
-    /// The highlighted row's workspace, by its id — or `None` when the
-    /// highlight sits on a row that is not a workspace (a command, a
-    /// recent folder, the browse row).
-    fn picked_workspace(&self) -> Option<WorkspaceId> {
+    /// What the highlight sits on, to follow it across the rebuild a
+    /// refresh does: its workspace's id on a workspace row — or, on any
+    /// other row (a command, the browse row, a recent folder), the row's
+    /// action, which a rebuild that only shifts the rows around it never
+    /// changes, so a workspace created behind the switcher moves the
+    /// highlight with the command it picked instead of onto the new
+    /// workspace's row.
+    fn picked_identity(&self) -> Option<Picked> {
         let row = self.rows.get(self.selected)?;
-        row.workspace
-            .and_then(|index| self.workspaces.iter().find(|w| w.index == index))
-            .map(|w| w.id)
+        Some(match row.workspace {
+            Some(index) => {
+                let id = self
+                    .workspaces
+                    .iter()
+                    .find(|w| w.index == index)
+                    .map(|w| w.id)?;
+                Picked::Workspace(id)
+            }
+            None => Picked::Action(row.action.clone()),
+        })
     }
 
-    /// Put the highlight back on the workspace it was on, wherever the
-    /// rebuilt rows draw it now. A rebuild can drop or add rows and
-    /// shift every row after the gap, so a position kept as a number
-    /// would name another workspace; a workspace whose row is gone
-    /// leaves the highlight where the rebuild left it.
-    fn restore_picked(&mut self, picked: Option<WorkspaceId>) {
-        if let Some(id) = picked
-            && let Some(at) = self.rows.iter().position(|row| {
+    /// Put the highlight back on the row it was on, wherever the rebuilt
+    /// rows draw it now. A rebuild can drop or add rows and shift every
+    /// row after the gap, so a position kept as a number would name
+    /// another workspace — or land on a workspace's row when the row
+    /// the arrows picked was a command; a workspace whose row is gone
+    /// leaves the highlight where the rebuild left it. Whatever the
+    /// highlight followed, it is scrolled back into view, as the arrows
+    /// do: a row that moved (a rename that matches the query better)
+    /// can land far from where the list is scrolled.
+    fn restore_picked(&mut self, picked: Option<Picked>) {
+        let Some(picked) = picked else {
+            return;
+        };
+        let at = match picked {
+            Picked::Workspace(id) => self.rows.iter().position(|row| {
                 row.workspace.is_some_and(|index| {
                     self.workspaces
                         .iter()
                         .any(|w| w.index == index && w.id == id)
                 })
-            })
-        {
+            }),
+            Picked::Action(action) => self
+                .rows
+                .iter()
+                .position(|row| row.workspace.is_none() && row.action == action),
+        };
+        if let Some(at) = at {
             self.selected = at;
+            let line = self
+                .lines
+                .iter()
+                .position(|l| matches!(l, Line::Row(i) if *i == self.selected))
+                .unwrap_or(0);
+            // Keep the group header in view above the first row.
+            self.scroll
+                .scroll_to_item(if self.selected == 0 { 0 } else { line });
         }
     }
 

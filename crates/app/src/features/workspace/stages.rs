@@ -1683,6 +1683,7 @@ mod tests {
                     badge_picker: None,
                     bots: Default::default(),
                     open_menu: None,
+                    machine_launcher_open: false,
                     workspace_rename: None,
                     tab_selection: None,
                     tab_search: cx.new(|cx| InputState::new(window, cx)),

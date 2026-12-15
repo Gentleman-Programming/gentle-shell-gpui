@@ -578,6 +578,9 @@ impl Workspace {
             .when(can_start, |d| {
                 let fingerprint = saved.fingerprint.clone();
                 let weak = cx.entity().downgrade();
+                // The launcher's own popover: the menu closure moves
+                // `weak`, so the open-change watcher takes its own clone.
+                let launcher = weak.clone();
                 d.child(
                     div()
                         .flex_none()
@@ -667,13 +670,30 @@ impl Workspace {
                                             ),
                                         )
                                 })
-                                .on_open_change(|open, window, cx| {
+                                .on_open_change(move |open, window, cx| {
                                     crate::features::browser::popover_open(
                                         "machine-launcher",
                                         *open,
                                         window,
                                         cx,
                                     );
+                                    // The popover occludes the panel just
+                                    // as the sidebar's own popups do, so
+                                    // the workspace counts it as one: a
+                                    // leave its occlusion reports is held
+                                    // pending while it is open, keeping the
+                                    // freeze. Its close needs no settling
+                                    // of its own: with `popups_open()` false
+                                    // again, the panel's own settle path
+                                    // releases a leave it holds on the
+                                    // next frame it draws, against where
+                                    // the pointer really is — as the
+                                    // sidebar menu's and the badge
+                                    // picker's close do at once.
+                                    let _ = launcher.update(cx, |this, cx| {
+                                        this.machine_launcher_open = *open;
+                                        cx.notify();
+                                    });
                                 }),
                         ),
                 )
@@ -2836,6 +2856,121 @@ pub(super) mod launcher_tests {
         assert_eq!(drawn(&cx), vec![0, 1, 2]);
         move_to(&mut cx, outside);
         assert_eq!(drawn(&cx), vec![2, 0, 1]);
+    }
+
+    /// The machine row's launcher popover counts as an open popup: while
+    /// it is open, the pointer's move onto it leaves the panel — a leave
+    /// the popover's occlusion swallows — so the freeze holds until the
+    /// popover closes, and its close settles the leave against where the
+    /// pointer really is, as the sidebar menu's and the badge picker's
+    /// close do.
+    #[gpui_kit::test]
+    fn the_machine_rows_launcher_popover_holds_the_sidebar_freeze(cx: &mut TestAppContext) {
+        use gentle_core::workspaces::WorkspaceOrder;
+        use gpui_kit::{Modifiers, MouseMoveEvent, point, px};
+
+        use super::super::super::render::tests::drawn_workspaces;
+        use crate::features::workspace::workspace_order;
+
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-launcher-popover-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let space = |name: &str, last_active: u64| {
+            let mut space = Space::new(name.into(), std::env::temp_dir());
+            space.last_active = last_active;
+            space
+        };
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        let (ws, mut cx) = drawn_workspaces(
+            cx,
+            vec![space("A", 30), space("B", 20), space("C", 10)],
+            0,
+            1280.,
+            1.,
+        );
+        // A connected machine, so its row shows the new-session button.
+        cx.update(|_, cx| {
+            remote::load(
+                Some(scratch.0.join("settings.json")),
+                Some(scratch.0.join("remote")),
+                false,
+                cx,
+            )
+        });
+        let saved = SavedMachine::over_ssh(&SshAddress::parse("ssh://me@box").unwrap());
+        let (follower, _peer) = relay_pair();
+        cx.update(|_, cx| {
+            remote::serve_machine(saved, follower, &pi_rpc::remote::plain::hello(), vec![], cx)
+        });
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        };
+        let drawn = |cx: &gpui_kit::VisualTestContext| {
+            ws.read_with(cx, |ws, cx| ws.drawn_workspace_order(cx))
+        };
+        let move_to = |cx: &mut gpui_kit::VisualTestContext,
+                       at: gpui_kit::Point<gpui_kit::Pixels>| {
+            cx.simulate_event(MouseMoveEvent {
+                position: at,
+                pressed_button: None,
+                modifiers: Modifiers::default(),
+            });
+            cx.run_until_parked();
+        };
+        cx.update(|_, cx| ws.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx)));
+        draw(&mut cx);
+        let panel = cx
+            .debug_bounds("tabs-slide-row")
+            .expect("the vertical tab panel draws");
+        let inside = panel.center();
+        let button = cx
+            .debug_bounds("machine-launcher")
+            .expect("the machine row's new-session button draws")
+            .center();
+
+        // The pointer enters: the order freezes as it is drawn, and a
+        // background reply would make C first.
+        move_to(&mut cx, inside);
+        cx.update(|_, cx| ws.update(cx, |ws, _| ws.spaces[2].last_active = 40));
+
+        // The + opens its popover.
+        cx.simulate_click(button, gpui_kit::Modifiers::none());
+        cx.run_until_parked();
+        draw(&mut cx);
+        assert!(
+            ws.read_with(&cx, |ws, _| ws.popups_open()),
+            "the launcher popover counts as an open popup"
+        );
+
+        // The pointer moves onto the popover, off the panel: the leave
+        // its occlusion reports is held while it is open, so the freeze
+        // holds the rows under the popover.
+        let onto = point(panel.right() + px(60.), panel.center().y);
+        move_to(&mut cx, onto);
+        assert_eq!(
+            drawn(&cx),
+            vec![0, 1, 2],
+            "the launcher popover holds the freeze while it is open"
+        );
+
+        // The popover closes with the pointer outside the panel: the
+        // held leave settles there, and the fresh order applies.
+        let far = point(panel.right() + px(500.), panel.center().y);
+        cx.simulate_click(far, gpui_kit::Modifiers::none());
+        cx.run_until_parked();
+        draw(&mut cx);
+        assert_eq!(
+            drawn(&cx),
+            vec![2, 0, 1],
+            "closing the popover settles the leave its occlusion held"
+        );
     }
 
     /// The machine row's new-session button keeps a right press to

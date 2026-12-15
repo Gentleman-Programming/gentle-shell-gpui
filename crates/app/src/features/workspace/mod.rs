@@ -631,6 +631,11 @@ pub struct Workspace {
     /// A right-click context menu owned by the workspace so its open state
     /// can suppress tooltips and hide native web views under it.
     open_menu: Option<OpenMenu>,
+    /// The machine row's new-session launcher popover is open: owned by
+    /// its button, not the workspace — but it occludes the sidebar just
+    /// the same, so the freeze check counts it
+    /// ([`Workspace::workspace_order_hover`]) and tooltips wait for it.
+    machine_launcher_open: bool,
     /// Inline rename of a workspace, with the place it started (chip, header
     /// or sidebar row) so the text field draws there.
     workspace_rename: Option<WorkspaceRename>,
@@ -953,6 +958,7 @@ impl Workspace {
             badge_picker: None,
             bots: Default::default(),
             open_menu: None,
+            machine_launcher_open: false,
             workspace_rename: None,
             tab_selection: None,
             tab_search,

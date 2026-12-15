@@ -443,7 +443,7 @@ impl PaletteView {
 #[cfg(test)]
 mod tests {
     // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
-    use gpui_kit::{Entity, KeyBinding, TestAppContext, VisualTestContext};
+    use gpui_kit::{Entity, KeyBinding, TestAppContext, VisualTestContext, px};
 
     use std::path::PathBuf;
     use std::{cell::RefCell, rc::Rc};
@@ -1069,6 +1069,200 @@ mod tests {
                 "the highlight stays on the workspace the arrows picked"
             );
         });
+    }
+
+    /// A refresh that adds a workspace row (one created behind the
+    /// switcher) keeps the highlight on the command the arrows picked:
+    /// the rows after the workspaces shift down, so a position kept as
+    /// a number would land on the new workspace and Enter would open
+    /// it. Non-workspace rows are followed by their action — what a
+    /// refresh that only shifts rows never changes.
+    #[gpui::test]
+    fn an_inserted_workspace_row_keeps_the_highlighted_command(cx: &mut TestAppContext) {
+        let row = |id: WorkspaceId, index: usize, name: &str| WorkspaceRow {
+            id,
+            index,
+            name: name.into(),
+            tabs: 1,
+            current: index == 0,
+            activity: Default::default(),
+        };
+        let (view, cx) = open(
+            cx,
+            Category::All,
+            vec![row(1, 0, "alpha"), row(2, 1, "beta")],
+            Vec::new(),
+        );
+        let emitted: Rc<RefCell<Vec<PaletteAction>>> = Rc::default();
+        let seen = emitted.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event: &PaletteEvent, _| {
+                if let PaletteEvent::Run(action) = event {
+                    seen.borrow_mut().push(action.clone());
+                }
+            })
+            .detach();
+        });
+        // The highlight sits on the first command after the workspaces.
+        view.update(cx, |this, _| {
+            this.selected = 2;
+            assert!(this.rows[this.selected].workspace.is_none());
+        });
+        // A workspace is created behind the switcher: its row is
+        // inserted before the commands, shifting them down.
+        view.update(cx, |this, cx| {
+            this.set_workspaces(
+                vec![row(1, 0, "alpha"), row(2, 1, "beta"), row(3, 2, "gamma")],
+                cx,
+            );
+        });
+        view.update_in(cx, |this, window, cx| this.press_enter(window, cx));
+        assert_eq!(
+            emitted.borrow().as_slice(),
+            &[PaletteAction::Agents],
+            "Enter runs the command the arrows picked, not the new workspace"
+        );
+    }
+
+    /// The other non-workspace rows — the browse row, a recent folder —
+    /// are kept by their action through a refresh that inserts a
+    /// workspace row above them, for the same reason as the commands.
+    #[gpui::test]
+    fn an_inserted_workspace_row_keeps_the_browse_and_recent_rows(cx: &mut TestAppContext) {
+        let row = |id: WorkspaceId, index: usize, name: &str| WorkspaceRow {
+            id,
+            index,
+            name: name.into(),
+            tabs: 1,
+            current: index == 0,
+            activity: Default::default(),
+        };
+        let notes = PathBuf::from("/x/notes-app");
+        let (view, cx) = open(
+            cx,
+            Category::Workspaces,
+            vec![row(1, 0, "alpha"), row(2, 1, "beta")],
+            vec![notes.clone()],
+        );
+        let emitted: Rc<RefCell<Vec<PaletteAction>>> = Rc::default();
+        let seen = emitted.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event: &PaletteEvent, _| {
+                if let PaletteEvent::Run(action) = event {
+                    seen.borrow_mut().push(action.clone());
+                }
+            })
+            .detach();
+        });
+        // The highlight sits on Browse folders…, under the workspaces.
+        view.update(cx, |this, _| {
+            this.selected = this
+                .rows
+                .iter()
+                .position(|row| row.action == PaletteAction::OpenExplorer)
+                .expect("the browse row draws");
+        });
+        view.update(cx, |this, cx| {
+            this.set_workspaces(
+                vec![row(1, 0, "alpha"), row(2, 1, "beta"), row(3, 2, "gamma")],
+                cx,
+            );
+        });
+        view.update_in(cx, |this, window, cx| this.press_enter(window, cx));
+        assert_eq!(
+            emitted.borrow().as_slice(),
+            &[PaletteAction::OpenExplorer],
+            "Enter runs the browse row the arrows picked"
+        );
+        // And then on a recent folder.
+        view.update(cx, |this, _| {
+            this.selected = this
+                .rows
+                .iter()
+                .position(|row| row.action == PaletteAction::OpenFolder(notes.clone()))
+                .expect("the recent folder draws");
+        });
+        view.update(cx, |this, cx| {
+            this.set_workspaces(
+                vec![
+                    row(1, 0, "alpha"),
+                    row(2, 1, "beta"),
+                    row(3, 2, "gamma"),
+                    row(4, 3, "delta"),
+                ],
+                cx,
+            );
+        });
+        view.update_in(cx, |this, window, cx| this.press_enter(window, cx));
+        assert_eq!(
+            emitted.borrow().as_slice(),
+            &[
+                PaletteAction::OpenExplorer,
+                PaletteAction::OpenFolder(notes)
+            ],
+            "Enter runs the recent folder the arrows picked"
+        );
+    }
+
+    /// A refresh that moves the highlighted row (a rename that matches
+    /// the query better) scrolls the highlight back into view, as the
+    /// arrows do: without it the highlight can sit scrolled out of
+    /// view, its row having moved to the top of the list.
+    #[gpui::test]
+    fn a_refresh_that_moves_the_highlighted_row_scrolls_it_into_view(cx: &mut TestAppContext) {
+        let row = |id: WorkspaceId, index: usize, name: &str| WorkspaceRow {
+            id,
+            index,
+            name: name.into(),
+            tabs: 1,
+            current: index == 0,
+            activity: Default::default(),
+        };
+        let (view, cx) = open(
+            cx,
+            Category::Workspaces,
+            (0..14)
+                .map(|ix| row(ix as WorkspaceId + 1, ix, &format!("xb{ix}")))
+                .collect(),
+            Vec::new(),
+        );
+        let draw = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        };
+        // "b" matches every workspace (and inserts the create row);
+        // the arrows walk to the last workspace, scrolling the list
+        // down to it.
+        search(&view, "b", cx);
+        draw(cx);
+        let at_last = |cx: &VisualTestContext| {
+            view.read_with(cx, |this, _| this.rows[this.selected].title == "xb13")
+        };
+        for _ in 0..20 {
+            if at_last(cx) {
+                break;
+            }
+            cx.simulate_keystrokes("down");
+            draw(cx);
+        }
+        assert!(at_last(cx), "the arrows reached the last workspace");
+        let scrolled = view.read_with(cx, |this, _| this.scroll.offset().y);
+        assert!(scrolled < px(0.), "the list scrolled down to the highlight");
+        // The CLI renames xb13 to "b": a better match, so its row moves
+        // to the top — and the highlight follows it there.
+        view.update(cx, |this, cx| this.workspace_renamed(14, "b".into(), cx));
+        draw(cx);
+        view.update(cx, |this, _| {
+            assert_eq!(this.selected, 0);
+            assert_eq!(this.rows[this.selected].title, "b");
+        });
+        assert_eq!(
+            view.read_with(cx, |this, _| this.scroll.offset().y),
+            px(0.),
+            "the restored highlight is scrolled back into view"
+        );
     }
 
     /// The details of the rows that run `action`.
