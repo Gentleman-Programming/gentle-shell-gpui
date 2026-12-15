@@ -353,10 +353,15 @@ impl Workspace {
             // No trigger of the set's launchers draws ever again, so none
             // can announce its own close: the browser registration
             // follows the now-empty set, and the cleared set repaints on
-            // its own — the tooltips its open launcher held off come
-            // back without waiting for an unrelated notify.
-            crate::features::browser::popover_open("machine-launcher", false, window, cx);
-            cx.notify();
+            // its own — deferred, because a notify during paint is
+            // dropped, as the prune does ([`Self::machine_launchers_prune`])
+            // — so the tooltips its open launcher held off come back
+            // without waiting for an unrelated redraw.
+            let workspace = cx.entity().downgrade();
+            window.defer(cx, move |window, cx| {
+                crate::features::browser::popover_open("machine-launcher", false, window, cx);
+                let _ = workspace.update(cx, |_, cx| cx.notify());
+            });
         }
         if self.workspace_order_view.holds_nothing() {
             return;
