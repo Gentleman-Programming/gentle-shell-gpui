@@ -128,10 +128,15 @@ pub enum PaletteAction {
         name: String,
     },
     DeleteWorkspace(usize),
-    /// A new workspace named `name`, rooted at the current folder. One in
-    /// another folder comes from the explorer ([`Self::OpenExplorer`]).
+    /// A new workspace named `name`, rooted at the folder its create row
+    /// shows — the current folder when the switcher opened, kept by the
+    /// row through a current-workspace change behind the switcher
+    /// (deleting the current one switches to another), so the row never
+    /// names one folder while Enter creates in another. One in another
+    /// folder comes from the explorer ([`Self::OpenExplorer`]).
     CreateWorkspace {
         name: String,
+        root: PathBuf,
     },
     /// Show the workspace at a recent folder, creating it when there is none.
     OpenFolder(PathBuf),

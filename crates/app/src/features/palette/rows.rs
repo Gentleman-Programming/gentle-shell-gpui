@@ -173,6 +173,7 @@ impl PaletteView {
                     group: language::text(cx, "palette.group.workspaces"),
                     action: PaletteAction::CreateWorkspace {
                         name: query.to_string(),
+                        root: self.root.clone(),
                     },
                     pending: false,
                     workspace: None,
@@ -450,6 +451,8 @@ mod tests {
 
     use std::path::PathBuf;
     use std::{cell::RefCell, rc::Rc};
+
+    use crate::shared::ui;
 
     use gentle_core::commands::Screen;
 
@@ -755,7 +758,8 @@ mod tests {
         assert_eq!(
             emitted.borrow().as_slice(),
             &[PaletteAction::CreateWorkspace {
-                name: "beta".into()
+                name: "beta".into(),
+                root: std::env::temp_dir(),
             }],
             "the cancelled edit leaves the keyboard in the search field, and Enter runs its row"
         );
@@ -768,6 +772,49 @@ mod tests {
                 .map(|row| (row.title.clone(), row.action.clone()))
                 .collect()
         })
+    }
+
+    /// The create row's action is bound to the folder it shows: both come
+    /// from the switcher's open-time root, so a current-workspace change
+    /// behind the switcher (deleting the current one switches to another)
+    /// can't leave the row naming one folder while Enter creates in
+    /// another.
+    #[gpui::test]
+    fn the_create_rows_action_carries_the_folder_it_shows(cx: &mut TestAppContext) {
+        let row = |id: WorkspaceId, index: usize, name: &str| WorkspaceRow {
+            id,
+            index,
+            name: name.into(),
+            tabs: 1,
+            current: index == 0,
+            activity: Default::default(),
+        };
+        let (view, cx) = open(
+            cx,
+            Category::Workspaces,
+            vec![row(1, 0, "alpha")],
+            Vec::new(),
+        );
+        search(&view, "beta", cx);
+        view.read_with(cx, |this, _| {
+            let create = &this.rows[0];
+            let root = this.root.clone();
+            assert!(
+                create
+                    .detail
+                    .ends_with(&ui::split_path(&root).1.to_string()),
+                "the create row shows the switcher's root: {}",
+                create.detail
+            );
+            assert_eq!(
+                create.action,
+                PaletteAction::CreateWorkspace {
+                    name: "beta".into(),
+                    root,
+                },
+                "the action creates in the folder the row shows"
+            );
+        });
     }
 
     /// The workspace rows keep the order they were given — the drawn order

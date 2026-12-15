@@ -1977,6 +1977,66 @@ mod tests {
         });
     }
 
+    /// The create row's action is bound to the folder it shows: the
+    /// switcher keeps its open-time root, so a current-workspace change
+    /// behind it (deleting the current one switches to another, another
+    /// folder) never leaves the row naming one folder while Enter creates
+    /// in another. The typed query and the highlight stay on the create
+    /// row through the deletion's refresh.
+    #[gpui::test]
+    fn enter_creates_the_workspace_in_the_folder_the_create_row_shows(cx: &mut TestAppContext) {
+        use crate::features::palette::Category;
+
+        use super::super::render::tests::drawn_workspaces;
+        let alpha_folder = Folder::new("create-row-alpha");
+        let beta_folder = Folder::new("create-row-beta");
+        let alpha = Space::new("alpha".into(), alpha_folder.0.clone());
+        let beta = Space::new("beta".into(), beta_folder.0.clone());
+        let (ws, mut cx) = drawn_workspaces(cx, vec![alpha, beta], 0, 1000., 1.);
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        // The switcher opens on Workspaces; a typed name no workspace has
+        // puts the create row, rooted at the current folder, on top.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.open_palette(Category::Workspaces, window, cx)
+            })
+        });
+        draw(&mut cx);
+        cx.simulate_input("delta");
+        draw(&mut cx);
+        // Behind the switcher: the current workspace is removed, so the
+        // app switches to the other one — another folder. The row the
+        // highlight sits on is still the create row (no workspace row),
+        // with the query it took.
+        cx.update(|window, cx| ws.update(cx, |ws, cx| ws.delete_workspace(0, window, cx)));
+        cx.run_until_parked();
+        draw(&mut cx);
+        cx.update(|_, cx| {
+            assert_eq!(picked(&ws, cx), None, "the highlight is on the create row");
+            assert_eq!(ws.read(cx).current, 0);
+            assert_eq!(ws.read(cx).root(), beta_folder.0);
+        });
+        // Enter runs the create row: the workspace it makes is rooted at
+        // the folder that row shows — the one the switcher opened on — not
+        // the one the deletion switched to.
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        draw(&mut cx);
+        ws.read_with(&cx, |ws, _| {
+            assert!(ws.overlay.is_none(), "Enter closed the switcher");
+            assert_eq!(ws.spaces[ws.current].name, "delta");
+            assert_eq!(
+                ws.spaces[ws.current].root, alpha_folder.0,
+                "the workspace is created in the folder the create row shows"
+            );
+        });
+    }
+
     /// An inline rename in the switcher keys its edit by the workspace's
     /// id: a workspace deleted behind the switcher (the CLI's
     /// `remove --force`) compacts the live indices while the edit runs,
