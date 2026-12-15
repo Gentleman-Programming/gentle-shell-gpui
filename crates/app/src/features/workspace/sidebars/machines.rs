@@ -5093,7 +5093,8 @@ mod tests {
     /// opened keep the server's order (a remote session has no opening
     /// stamp). The rows freeze by session id while the pointer is over the
     /// sidebar — a re-served list keeps each surviving session's row and
-    /// appends the ones that came — and a setting change applies at once.
+    /// appends the ones that came, in arrival order — and a setting
+    /// change applies at once.
     /// (Like the module, the test is `cfg(all(test, unix))`: the
     /// connections it serves a machine over — `recorded` and
     /// `server_side` — are UnixStream pairs.)
@@ -5372,6 +5373,158 @@ mod tests {
             order(&mut cx),
             vec![0, 1],
             "in Manual the server's order draws, freeze or none"
+        );
+    }
+
+    /// Sessions that come to a machine while the sidebar's freeze holds
+    /// its rows append at the end of them, one after another in arrival
+    /// order: every draw re-sorts the fresh order, which would otherwise
+    /// move a row already drawn under the pointer when a later arrival
+    /// sorts ahead of an earlier one. (Like the module, the test is
+    /// `cfg(all(test, unix))`: its relay harness, `recorded` and
+    /// `server_side`, talks over UnixStream pairs.)
+    #[gpui_kit::test]
+    fn sessions_coming_under_a_frozen_machine_append_in_arrival_order(cx: &mut TestAppContext) {
+        use crate::features::workspace::workspace_order;
+        use gentle_core::remote_machines::TailnetAddress;
+        use gentle_core::workspaces::WorkspaceOrder;
+        use gpui_kit::VisualTestContext;
+        use pi_rpc::remote::relay::Activity;
+
+        // The re-served lists arrive on the machine connection's own
+        // reader thread.
+        cx.executor().allow_parking();
+
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-session-arrivals-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let space = Space::new("app".into(), scratch.0.clone());
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        let saved =
+            SavedMachine::over_tailnet(&TailnetAddress::parse("tailscale://127.0.0.1").unwrap());
+        let fingerprint = saved.fingerprint.clone();
+        let doing = |id: &str, state: Activity, since: u64| SessionInfo {
+            activity: Some(state),
+            since: Some(since),
+            ..SessionInfo::named(id, id)
+        };
+        cx.update(|_, cx| {
+            remote::load(Some(store), Some(dir), false, cx);
+            let (connection, _) = recorded();
+            remote::serve_machine(
+                saved,
+                connection,
+                &pi_rpc::remote::plain::hello(),
+                vec![
+                    doing("old", Activity::Working, 900),
+                    doing("base", Activity::Working, 50),
+                ],
+                cx,
+            );
+            cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity));
+        });
+        let order = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |ws, cx| {
+                let machine = &remote::get(cx).unwrap().machines()[0];
+                ws.machine_session_order(machine, cx)
+            })
+        };
+        // The pointer over the sidebar freezes the rows as drawn.
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(true, cx));
+        assert_eq!(order(&mut cx), vec![0, 1]);
+        // A first session comes: it appends after the frozen rows.
+        let (ours, server) = server_side();
+        cx.update(|_, cx| {
+            remote::reconnect(
+                &fingerprint,
+                Some(ours),
+                &pi_rpc::remote::plain::hello(),
+                cx,
+            )
+        });
+        server
+            .send(&pi_rpc::remote::relay::sessions(&[
+                doing("old", Activity::Working, 900),
+                doing("base", Activity::Working, 50),
+                doing("first", Activity::Working, 100),
+            ]))
+            .unwrap();
+        // The message is read on the connection's own thread.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while cx.update(|_, cx| {
+            remote::get(cx)
+                .unwrap()
+                .machines()
+                .iter()
+                .find(|machine| machine.saved.fingerprint == fingerprint)
+                .unwrap()
+                .sessions_listed()
+        }) < 2
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the new sessions message never arrived"
+            );
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(order(&mut cx), vec![0, 1, 2], "the first arrival appends");
+        // A second session comes, one that sorts ahead of the first in
+        // the fresh order (`since` 200 over 100): the earlier arrival
+        // keeps the row it drew under the pointer — arrivals append, the
+        // freeze never re-sorts what it has already drawn.
+        let (ours, server) = server_side();
+        cx.update(|_, cx| {
+            remote::reconnect(
+                &fingerprint,
+                Some(ours),
+                &pi_rpc::remote::plain::hello(),
+                cx,
+            )
+        });
+        server
+            .send(&pi_rpc::remote::relay::sessions(&[
+                doing("old", Activity::Working, 900),
+                doing("base", Activity::Working, 50),
+                doing("first", Activity::Working, 100),
+                doing("second", Activity::Working, 200),
+            ]))
+            .unwrap();
+        // The message is read on the connection's own thread.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while cx.update(|_, cx| {
+            remote::get(cx)
+                .unwrap()
+                .machines()
+                .iter()
+                .find(|machine| machine.saved.fingerprint == fingerprint)
+                .unwrap()
+                .sessions_listed()
+        }) < 3
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the new sessions message never arrived"
+            );
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            order(&mut cx),
+            vec![0, 1, 2, 3],
+            "arrival order: the first stays, the second appends after it"
+        );
+        // Leaving applies the fresh order: the second, last changed
+        // most recently, moves ahead of the first.
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(false, cx));
+        assert_eq!(
+            order(&mut cx),
+            vec![0, 3, 2, 1],
+            "leaving applies the fresh order"
         );
     }
 }

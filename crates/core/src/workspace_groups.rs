@@ -218,7 +218,8 @@ impl Eq for FrozenSpace {}
 /// name instead of a flat order's rows. While frozen, each section
 /// keeps the workspaces (by name) it froze with: a workspace that's
 /// gone is dropped, a workspace that came appends to the section its
-/// status puts it in, at that section's end — the simplest rule that
+/// status puts it in, in arrival order ([`Self::arrived`]), at that
+/// section's end — the simplest rule that
 /// never moves a survivor — and everything else keeps its frozen
 /// section and its frozen place in it, through a rename too, which
 /// [`Self::rename`] re-keys in place. Unlike the flat order's freeze,
@@ -343,6 +344,22 @@ impl FrozenSections {
                 name: new.to_string(),
             },
         );
+    }
+
+    /// A workspace came while the freeze holds (created behind the
+    /// pointer): it appends to the end of the section its `status` puts
+    /// it in — the one its agents put it in as it comes, a fresh
+    /// workspace's Idle — in arrival order, so a later arrival never
+    /// moves an earlier one; every draw re-sorts the fresh order, which
+    /// would otherwise move a row already drawn under the pointer when a
+    /// later arrival sorts ahead of it. Outside a freeze there is
+    /// nothing to append to: the fresh sections draw the workspace
+    /// where it belongs.
+    pub fn arrived(&mut self, status: GroupStatus, name: &str) {
+        self.view.arrived(&FrozenSpace {
+            status,
+            name: name.to_string(),
+        });
     }
 }
 
@@ -643,5 +660,36 @@ mod tests {
         let mut loose = FrozenSections::default();
         assert!(!loose.changed(&keys, &next));
         assert_eq!(loose.drawn(&keys, &fresh), fresh);
+    }
+
+    /// gpui reports hover(true) again after a drag ends over the list:
+    /// the pointer never left, so the freeze the drag retained keeps
+    /// holding — recapturing there would apply the fresh sections under
+    /// the stationary pointer. A genuine entry, with no freeze
+    /// retained, captures one as before.
+    #[test]
+    fn a_drag_ending_over_the_sections_keeps_the_retained_freeze() {
+        use GroupStatus::*;
+        let mut view = FrozenSections::default();
+        // Two idle workspaces; the saved order draws A then B.
+        let keys = [key("a", Idle), key("b", Idle)];
+        let drawn = sections(&[(Idle, &[0, 1])]);
+        assert!(!view.pointer(true, false, &keys, &drawn));
+        // The drag starts behind a fresh order that turned (B first):
+        // the freeze holds.
+        let turned = sections(&[(Idle, &[1, 0])]);
+        assert!(!view.pointer(false, true, &keys, &turned));
+        assert!(!view.drag_ended(true, &keys, &turned));
+        assert_eq!(view.drawn(&keys, &turned), drawn);
+        // gpui reports hover(true) after the mouse-up: not an entry, the
+        // retained freeze keeps holding.
+        assert!(!view.pointer(true, false, &keys, &turned));
+        assert_eq!(view.drawn(&keys, &turned), drawn);
+        // The pointer leaves: the fresh sections apply, then entering
+        // again captures a freeze of them.
+        assert!(view.pointer(false, false, &keys, &turned));
+        assert_eq!(view.drawn(&keys, &turned), turned);
+        assert!(!view.pointer(true, false, &keys, &turned));
+        assert_eq!(view.drawn(&keys, &turned), turned);
     }
 }

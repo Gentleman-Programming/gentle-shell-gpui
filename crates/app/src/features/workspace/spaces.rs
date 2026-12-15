@@ -34,6 +34,13 @@ impl Workspace {
     pub(super) fn push_space(&mut self, name: Option<String>, root: PathBuf) -> usize {
         let base = name.unwrap_or_else(|| ui::split_path(&root).1);
         let name = workspaces::unique_name(self.spaces.iter().map(|s| s.name.as_str()), &base);
+        // A workspace that comes while the sidebar's order is frozen
+        // appends at the end of the frozen rows, in arrival order — the
+        // grouped sections freeze the same way: it appends to the end of
+        // the section its status puts it in, a fresh workspace's Idle.
+        self.workspace_order_view.arrived(&name);
+        self.grouped_view
+            .arrived(gentle_core::workspace_groups::GroupStatus::Idle, &name);
         self.spaces.push(Space::new(name, root));
         self.spaces.len() - 1
     }
@@ -1237,6 +1244,106 @@ mod tests {
                 assert_eq!(ws.spaces[1].name, "Y");
             },
         );
+    }
+
+    /// Workspaces that come while the sidebar is frozen append at the end
+    /// of the frozen rows, in arrival order: every draw re-sorts what came
+    /// during the freeze by the fresh order, which would move a row
+    /// already drawn under the pointer when a later one sorts ahead of it.
+    #[gpui::test]
+    fn workspaces_coming_under_a_frozen_sidebar_append_in_arrival_order(cx: &mut TestAppContext) {
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        use crate::features::workspace::workspace_order;
+        let space = |name: &str, opened: u64| {
+            let mut space = Space::new(name.into(), std::env::temp_dir());
+            space.opened = opened;
+            space
+        };
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Opened)));
+        with_workspace(cx, vec![space("A", 100)], 0, |ws, _window, cx| {
+            assert_eq!(ws.drawn_workspace_order(cx), vec![0]);
+            // The pointer over the sidebar freezes the rows as drawn.
+            ws.workspace_order_hover(true, cx);
+            // B comes: it appends after A. C comes next: it appends after
+            // B — the fresh order (C, B, A under Recently opened) would
+            // otherwise move B, already drawn, under the pointer.
+            ws.push_space(Some("B".into()), std::env::temp_dir());
+            ws.spaces[1].opened = 200;
+            assert_eq!(ws.drawn_workspace_order(cx), vec![0, 1], "A, then B");
+            ws.push_space(Some("C".into()), std::env::temp_dir());
+            ws.spaces[2].opened = 300;
+            assert_eq!(
+                ws.drawn_workspace_order(cx),
+                vec![0, 1, 2],
+                "arrival order: A, B, then C"
+            );
+            // The pointer leaves: the fresh order applies.
+            ws.workspace_order_hover(false, cx);
+            assert_eq!(ws.drawn_workspace_order(cx), vec![2, 1, 0]);
+        });
+    }
+
+    /// While the sections are grouped and frozen, a workspace created
+    /// appends at the end of the section its status puts it in, in
+    /// arrival order — a later arrival never moves an earlier one —
+    /// the same rule the flat order's freeze follows
+    /// ([`Self::push_space`],
+    /// [`gentle_core::workspace_groups::FrozenSections`]).
+    #[gpui::test]
+    fn workspaces_coming_under_frozen_sections_append_in_arrival_order(cx: &mut TestAppContext) {
+        use gentle_core::workspace_groups::{GroupStatus, GroupedSection, WorkspaceGroupBy};
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        use crate::features::workspace::{workspace_group, workspace_order};
+        let space = |name: &str, opened: u64| {
+            let mut space = Space::new(name.into(), std::env::temp_dir());
+            space.opened = opened;
+            space
+        };
+        cx.update(|cx| {
+            cx.set_global(workspace_order::Choice(WorkspaceOrder::Opened));
+            cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status));
+        });
+        with_workspace(cx, vec![space("A", 100)], 0, |ws, _window, cx| {
+            let idle = |spaces: &[usize]| {
+                vec![GroupedSection {
+                    status: GroupStatus::Idle,
+                    spaces: spaces.to_vec(),
+                }]
+            };
+            // One idle workspace: one Idle section.
+            assert_eq!(
+                ws.drawn_group_sections(&ws.fresh_workspace_products(cx), cx),
+                idle(&[0])
+            );
+            // The pointer over the sidebar freezes the sections as drawn.
+            ws.workspace_order_hover(true, cx);
+            // B comes, idle: it appends after A, in Idle. C comes next,
+            // idle: it appends after B — the fresh order (C, B, A under
+            // Recently opened) would otherwise move B, already drawn,
+            // under the pointer.
+            ws.push_space(Some("B".into()), std::env::temp_dir());
+            ws.spaces[1].opened = 200;
+            assert_eq!(
+                ws.drawn_group_sections(&ws.fresh_workspace_products(cx), cx),
+                idle(&[0, 1]),
+                "A, then B in Idle"
+            );
+            ws.push_space(Some("C".into()), std::env::temp_dir());
+            ws.spaces[2].opened = 300;
+            assert_eq!(
+                ws.drawn_group_sections(&ws.fresh_workspace_products(cx), cx),
+                idle(&[0, 1, 2]),
+                "arrival order: A, B, then C, all in Idle"
+            );
+            // The pointer leaves: the fresh sections apply.
+            ws.workspace_order_hover(false, cx);
+            assert_eq!(
+                ws.drawn_group_sections(&ws.fresh_workspace_products(cx), cx),
+                idle(&[2, 1, 0])
+            );
+        });
     }
 
     /// Dragging a workspace while the list is sorted first makes the shown
