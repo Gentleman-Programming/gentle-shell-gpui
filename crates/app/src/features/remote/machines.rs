@@ -121,7 +121,10 @@ pub struct Machine {
     /// ([`Self::list`]): the order a frozen view appends its newcomers
     /// in, recorded as each list arrives — so a list that re-serves
     /// before the next draw cannot reorder an earlier arrival — and
-    /// pruned of the ids the latest list no longer has.
+    /// never pruned: a session that leaves the list keeps its place
+    /// while it is gone, so one that comes back draws where it first
+    /// drew, its id being the session itself rather than a name a new
+    /// row could reuse.
     session_arrivals: Vec<String>,
     /// Live shells reported by the relay since the machine attached.
     pub(crate) terminals: Option<Vec<TerminalInfo>>,
@@ -728,16 +731,15 @@ impl Machine {
     }
 
     /// Take `sessions` as its list: the closed ones apart, never shown.
-    /// The ids the list still has keep the place they first drew in its
-    /// arrival order and the ids that are new to it append at the end
-    /// ([`Self::session_arrivals`]).
+    /// The ids keep the place they first drew in its arrival order — one
+    /// that leaves the list keeps its place while it is gone, so one
+    /// that comes back takes it again — and the ids that are new to it
+    /// append at the end ([`Self::session_arrivals`]).
     fn list(&mut self, sessions: Vec<SessionInfo>) {
         let (closed, shown) = sessions
             .into_iter()
             .partition::<Vec<_>, _>(|session| session.closed);
         self.sessions = shown;
-        self.session_arrivals
-            .retain(|id| self.sessions.iter().any(|session| &session.id == id));
         for session in &self.sessions {
             if !self.session_arrivals.contains(&session.id) {
                 self.session_arrivals.push(session.id.clone());

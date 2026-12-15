@@ -322,6 +322,7 @@ impl Workspace {
                     }
                 }
                 SavedWorkspace {
+                    id: space.id,
                     name: space.name.clone(),
                     root: space.root.clone(),
                     tabs,

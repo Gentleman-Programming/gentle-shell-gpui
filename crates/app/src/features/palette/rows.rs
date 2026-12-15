@@ -446,8 +446,11 @@ mod tests {
     use gpui_kit::{Entity, KeyBinding, TestAppContext, VisualTestContext};
 
     use std::path::PathBuf;
+    use std::{cell::RefCell, rc::Rc};
 
-    use super::super::{Category, PaletteAction, PaletteInput, PaletteView, WorkspaceRow};
+    use super::super::{
+        Category, PaletteAction, PaletteEvent, PaletteInput, PaletteView, WorkspaceId, WorkspaceRow,
+    };
     use crate::features::workspaces::TabLayout;
 
     fn workspaces(cx: &mut TestAppContext) -> (Entity<PaletteView>, &mut VisualTestContext) {
@@ -494,6 +497,7 @@ mod tests {
     #[gpui::test]
     fn recent_folders_follow_the_workspaces(cx: &mut TestAppContext) {
         let alpha = WorkspaceRow {
+            id: 1,
             index: 0,
             name: "alpha".into(),
             tabs: 1,
@@ -560,6 +564,197 @@ mod tests {
         }
     }
 
+    /// An inline rename keys its edit by the workspace's id: a deletion
+    /// behind the switcher compacts the saved indices while the edit
+    /// runs, so committing names the workspace the pencil clicked —
+    /// wherever its live index moved — never the row that took the
+    /// stale index the edit began with.
+    #[gpui::test]
+    fn an_inline_rename_follows_its_workspace_through_a_deletion_behind_it(
+        cx: &mut TestAppContext,
+    ) {
+        let row = |id: WorkspaceId, index: usize, name: &str| WorkspaceRow {
+            id,
+            index,
+            name: name.into(),
+            tabs: 1,
+            current: index == 0,
+            activity: Default::default(),
+        };
+        let (view, cx) = open(
+            cx,
+            Category::Workspaces,
+            vec![
+                row(1, 0, "alpha"),
+                row(2, 1, "beta"),
+                row(3, 2, "gamma"),
+                row(4, 3, "delta"),
+            ],
+            Vec::new(),
+        );
+        let emitted: Rc<RefCell<Vec<PaletteAction>>> = Rc::default();
+        let seen = emitted.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event: &PaletteEvent, _| {
+                if let PaletteEvent::Run(action) = event {
+                    seen.borrow_mut().push(action.clone());
+                }
+            })
+            .detach();
+        });
+        // The pencil on gamma (saved index 2) starts the inline edit.
+        view.update_in(cx, |view, window, cx| view.start_rename(2, window, cx));
+        // Alpha is deleted behind the switcher: the survivors compact
+        // to beta 0, gamma 1, delta 2 — delta now holds the stale index.
+        view.update(cx, |view, cx| {
+            view.set_workspaces(
+                vec![row(2, 0, "beta"), row(3, 1, "gamma"), row(4, 2, "delta")],
+                cx,
+            );
+        });
+        view.update_in(cx, |view, window, cx| {
+            let (_, state) = view.renaming.as_ref().unwrap().clone();
+            state.update(cx, |state, cx| state.set_value("gamma 2", window, cx));
+            view.press_enter(window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            emitted.borrow().as_slice(),
+            &[PaletteAction::RenameWorkspace {
+                index: 1,
+                name: "gamma 2".into(),
+            }],
+            "the edit names gamma, at its live index — not delta, which took the stale one"
+        );
+    }
+
+    /// The workspace an inline rename edits can itself be deleted behind
+    /// the switcher: the edit cancels — nothing is renamed, the arrows
+    /// live again — instead of silently naming whatever row took the
+    /// stale index, or swallowing Enter on an edit that draws nowhere.
+    #[gpui::test]
+    fn an_inline_rename_cancels_when_its_workspace_goes(cx: &mut TestAppContext) {
+        let row = |id: WorkspaceId, index: usize, name: &str| WorkspaceRow {
+            id,
+            index,
+            name: name.into(),
+            tabs: 1,
+            current: index == 0,
+            activity: Default::default(),
+        };
+        let (view, cx) = open(
+            cx,
+            Category::Workspaces,
+            vec![row(1, 0, "alpha"), row(2, 1, "beta"), row(3, 2, "gamma")],
+            Vec::new(),
+        );
+        let emitted: Rc<RefCell<Vec<PaletteAction>>> = Rc::default();
+        let seen = emitted.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event: &PaletteEvent, _| {
+                if let PaletteEvent::Run(action) = event {
+                    seen.borrow_mut().push(action.clone());
+                }
+            })
+            .detach();
+        });
+        view.update_in(cx, |view, window, cx| view.start_rename(2, window, cx));
+        // Gamma is deleted behind the switcher: no row has its id.
+        view.update(cx, |view, cx| {
+            view.set_workspaces(vec![row(1, 0, "alpha"), row(2, 1, "beta")], cx);
+        });
+        assert!(
+            view.read_with(cx, |view, _| view.renaming.is_none()),
+            "the edit cancels with its workspace"
+        );
+        // The cancelled edit's field held the keyboard and its drop
+        // blurred the window: the search field takes the keyboard back
+        // on the next render, and Enter — through the real keyboard, not
+        // a method call — runs the highlighted row, as it does without
+        // an edit.
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(
+            emitted
+                .borrow()
+                .iter()
+                .all(|action| !matches!(action, PaletteAction::RenameWorkspace { .. })),
+            "no workspace is renamed"
+        );
+        assert_eq!(
+            emitted.borrow().as_slice(),
+            &[PaletteAction::SwitchWorkspace(0)],
+            "Enter runs the highlighted row, as it does without an edit"
+        );
+    }
+
+    /// A rename from elsewhere (the CLI's `gsd workspace rename`) can take
+    /// the edited workspace out of the rows the search draws — the new
+    /// name no longer matches the query: an edit that draws nowhere
+    /// cancels instead of waiting to overwrite the rename with the
+    /// value its invisible field still holds, and the keyboard goes
+    /// back to the search field through the same focus-aware path.
+    #[gpui::test]
+    fn an_external_rename_that_hides_the_edited_row_cancels_the_edit(cx: &mut TestAppContext) {
+        let row = |id: WorkspaceId, index: usize, name: &str| WorkspaceRow {
+            id,
+            index,
+            name: name.into(),
+            tabs: 1,
+            current: index == 0,
+            activity: Default::default(),
+        };
+        let (view, cx) = open(
+            cx,
+            Category::Workspaces,
+            vec![row(1, 0, "alpha"), row(2, 1, "beta"), row(3, 2, "gamma")],
+            Vec::new(),
+        );
+        let emitted: Rc<RefCell<Vec<PaletteAction>>> = Rc::default();
+        let seen = emitted.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event: &PaletteEvent, _| {
+                if let PaletteEvent::Run(action) = event {
+                    seen.borrow_mut().push(action.clone());
+                }
+            })
+            .detach();
+        });
+        // The search leaves beta alone among the rows; its pencil starts
+        // the inline edit.
+        search(&view, "beta", cx);
+        view.update_in(cx, |view, window, cx| view.start_rename(1, window, cx));
+        // The CLI renames beta to delta behind the switcher: the row
+        // disappears from the filtered rows.
+        view.update(cx, |view, cx| {
+            view.workspace_renamed(2, "delta".into(), cx);
+        });
+        assert!(
+            view.read_with(cx, |view, _| view.renaming.is_none()),
+            "the edit cancels when its workspace leaves the drawn rows"
+        );
+        // Enter — through the real keyboard — runs the highlighted row
+        // (the search's create row now), not a rename that would
+        // overwrite the CLI's with the field's stale value.
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(
+            emitted.borrow().as_slice(),
+            &[PaletteAction::CreateWorkspace {
+                name: "beta".into()
+            }],
+            "the cancelled edit leaves the keyboard in the search field, and Enter runs its row"
+        );
+    }
+
     fn titled(view: &Entity<PaletteView>, cx: &VisualTestContext) -> Vec<(String, PaletteAction)> {
         view.read_with(cx, |this, _| {
             this.rows
@@ -576,6 +771,7 @@ mod tests {
     #[gpui::test]
     fn workspace_rows_keep_the_order_they_were_given(cx: &mut TestAppContext) {
         let row = |index: usize, name: &str| WorkspaceRow {
+            id: index as WorkspaceId + 1,
             index,
             name: name.into(),
             tabs: 1,
@@ -624,6 +820,7 @@ mod tests {
     #[gpui::test]
     fn an_open_switcher_keeps_its_highlight_through_a_reorder(cx: &mut TestAppContext) {
         let row = |index: usize, name: &str, tabs: usize| WorkspaceRow {
+            id: index as WorkspaceId + 1,
             index,
             name: name.into(),
             tabs,
@@ -679,32 +876,34 @@ mod tests {
 
     /// A workspace closing behind the switcher compacts the saved
     /// indices, so the index a row saved is not its identity: the merge
-    /// follows the workspace's name — unique among them, stable across
-    /// the compaction — so the survivors keep their places, their
-    /// indices refreshing, and the highlight stays on the workspace the
-    /// arrows picked.
+    /// follows the workspace's id — unique, stable across the
+    /// compaction — so the survivors keep their places, their indices
+    /// refreshing, and the highlight stays on the workspace the arrows
+    /// picked.
     #[gpui::test]
     fn a_workspace_closing_behind_the_switcher_keeps_the_rows(cx: &mut TestAppContext) {
-        let row = |index: usize, name: &str| WorkspaceRow {
+        let row = |id: WorkspaceId, index: usize, name: &str| WorkspaceRow {
+            id,
             index,
             name: name.into(),
             tabs: 1,
             current: index == 0,
             activity: Default::default(),
         };
-        // The switcher drew gamma (saved 2) first, then alpha (0, current)
-        // and beta (1); the highlight sits on gamma.
+        // The switcher drew gamma (id 3, saved 2) first, then alpha (1,
+        // 0, current) and beta (2, 1); the highlight sits on gamma.
         let (view, cx) = open(
             cx,
             Category::Workspaces,
-            vec![row(2, "gamma"), row(0, "alpha"), row(1, "beta")],
+            vec![row(3, 2, "gamma"), row(1, 0, "alpha"), row(2, 1, "beta")],
             Vec::new(),
         );
         view.update(cx, |this, cx| {
             assert_eq!(this.selected, 0);
             // Alpha's last tab exits: it closes behind the switcher and
-            // the saved indices compact — beta is 0 now, gamma 1.
-            this.set_workspaces(vec![row(1, "gamma"), row(0, "beta")], cx);
+            // the saved indices compact — beta is 0 now, gamma 1 — while
+            // each survivor keeps its id.
+            this.set_workspaces(vec![row(3, 1, "gamma"), row(2, 0, "beta")], cx);
             let switched: Vec<(usize, &str)> = this
                 .rows
                 .iter()
@@ -725,14 +924,15 @@ mod tests {
     }
 
     /// Renaming in the switcher to a name another workspace has commits a
-    /// unique one (`beta` → `alpha` becomes `alpha 2`), and a row's name is
-    /// its identity across refreshes: the merge consumes each refreshed
+    /// unique one (`beta` → `alpha` becomes `alpha 2`), and each row is
+    /// keyed by its workspace's id: the merge consumes each refreshed
     /// workspace once, so no two shown rows can claim one workspace, and
-    /// the renamed row follows the name the workspace actually committed,
+    /// the renamed row takes the name the workspace actually committed,
     /// keeping its place instead of dropping and appending as new.
     #[gpui::test]
     fn a_rename_colliding_with_another_workspace_keeps_one_row_each(cx: &mut TestAppContext) {
         let row = |index: usize, name: &str| WorkspaceRow {
+            id: index as WorkspaceId + 1,
             index,
             name: name.into(),
             tabs: 1,
@@ -753,8 +953,26 @@ mod tests {
             state.update(cx, |state, cx| state.set_value("alpha", window, cx));
             this.press_enter(window, cx);
             // What the workspace does with the committed name, before the
-            // next background refresh.
-            this.workspace_renamed(1, "alpha 2".into(), cx);
+            // next background refresh: the row is named by the
+            // workspace's id, not by the name it held.
+            this.workspace_renamed(2, "alpha 2".into(), cx);
+            // The committed name is already in the row, keeping its
+            // place and the highlight, before any background refresh
+            // carries it — the switcher heard the commit itself.
+            let rows: Vec<(usize, String)> = this
+                .rows
+                .iter()
+                .filter_map(|row| row.workspace.map(|index| (index, row.title.clone())))
+                .collect();
+            assert_eq!(
+                rows,
+                [
+                    (0, "alpha".into()),
+                    (1, "alpha 2".into()),
+                    (2, "gamma".into()),
+                ],
+                "the committed name reached the row at once"
+            );
             // The background refresh, with the committed names.
             this.set_workspaces(
                 vec![row(0, "alpha"), row(1, "alpha 2"), row(2, "gamma")],
@@ -773,6 +991,82 @@ mod tests {
                     (2, "gamma".into()),
                 ],
                 "one row per workspace, the renamed one keeping its place"
+            );
+        });
+    }
+
+    /// A rename behind a search keeps the highlight on the workspace it
+    /// was on: the new name may no longer match the query, so the rows
+    /// after it shift up — a position kept as a number would land on
+    /// another workspace and Enter would open it.
+    #[gpui::test]
+    fn a_rename_behind_a_search_keeps_the_highlighted_workspace(cx: &mut TestAppContext) {
+        let row = |index: usize, name: &str| WorkspaceRow {
+            id: index as WorkspaceId + 1,
+            index,
+            name: name.into(),
+            tabs: 1,
+            current: index == 0,
+            activity: Default::default(),
+        };
+        let (view, cx) = open(
+            cx,
+            Category::Workspaces,
+            vec![row(0, "oak"), row(1, "tar"), row(2, "beta")],
+            Vec::new(),
+        );
+        // The search matches all three; the arrows highlight tar.
+        search(&view, "a", cx);
+        view.update(cx, |this, cx| {
+            let at = this
+                .rows
+                .iter()
+                .position(|row| row.title == "tar")
+                .expect("tar matches the search");
+            this.selected = at;
+            // The CLI renames oak behind the switcher: its new name no
+            // longer matches, so the rows after it shift up.
+            this.workspace_renamed(1, "zz".into(), cx);
+            assert_eq!(this.rows[this.selected].title, "tar");
+            assert_eq!(
+                this.rows[this.selected].action,
+                PaletteAction::SwitchWorkspace(1),
+                "the highlight stays on the workspace the arrows picked"
+            );
+        });
+    }
+
+    /// A refresh that drops a row (a workspace deleted behind the
+    /// switcher) keeps the highlight on the workspace it was on: the rows
+    /// after the gap shift up, so a position kept as a number would land
+    /// on another workspace and Enter would open it.
+    #[gpui::test]
+    fn a_refresh_dropping_a_row_keeps_the_highlighted_workspace(cx: &mut TestAppContext) {
+        let row = |id: WorkspaceId, index: usize, name: &str| WorkspaceRow {
+            id,
+            index,
+            name: name.into(),
+            tabs: 1,
+            current: index == 0,
+            activity: Default::default(),
+        };
+        let (view, cx) = open(
+            cx,
+            Category::Workspaces,
+            vec![row(1, 0, "alpha"), row(2, 1, "beta"), row(3, 2, "gamma")],
+            Vec::new(),
+        );
+        view.update(cx, |this, cx| {
+            // The highlight sits on beta.
+            this.selected = 1;
+            // Alpha is deleted behind the switcher: its row drops and
+            // the saved indices compact, the survivors keeping their ids.
+            this.set_workspaces(vec![row(2, 0, "beta"), row(3, 1, "gamma")], cx);
+            assert_eq!(this.rows[this.selected].title, "beta");
+            assert_eq!(
+                this.rows[this.selected].action,
+                PaletteAction::SwitchWorkspace(0),
+                "the highlight stays on the workspace the arrows picked"
             );
         });
     }

@@ -13,7 +13,7 @@ use gentle_core::command_key;
 use gentle_core::commands::Screen;
 use gentle_core::fuzzy::{FileEntry, Needle};
 
-use crate::features::workspaces::{LayoutPreset, TabLayout};
+use crate::features::workspaces::{LayoutPreset, TabLayout, WorkspaceId};
 use crate::shared::language;
 
 mod commands;
@@ -234,6 +234,11 @@ impl Category {
 /// A workspace as the switcher lists it.
 #[derive(Clone, Debug)]
 pub struct WorkspaceRow {
+    /// The workspace's stable identity: what a row is matched by across
+    /// refreshes — a name changes (a rename) and can repeat (a hand-edited
+    /// `workspaces.json`), an index shifts (a deletion behind the
+    /// switcher), the id never does.
+    pub id: WorkspaceId,
     /// Index in the window's workspace list.
     pub index: usize,
     pub name: String,
@@ -315,7 +320,16 @@ pub struct PaletteView {
     root: PathBuf,
     files: Option<Vec<FileEntry>>,
     branches: Option<Vec<Branch>>,
-    renaming: Option<(usize, Entity<InputState>)>,
+    /// The workspace being renamed inline, keyed by its id — a deletion
+    /// behind the switcher may compact the indices before the edit
+    /// commits, and Enter names the workspace the pencil clicked,
+    /// wherever its live index now sits — and the field's state.
+    renaming: Option<(WorkspaceId, Entity<InputState>)>,
+    /// The search field needs the keyboard back but no Window is at hand
+    /// where the change that owes it arrived (a cancelled inline rename
+    /// dropped the field that held it): taken by the next render
+    /// ([`Self::refocus`]).
+    refocus_pending: bool,
     /// The query as last matched.
     needle: Needle,
     /// Matched rows and their display lines, recomputed by
@@ -398,6 +412,7 @@ impl PaletteView {
             files: None,
             branches: None,
             renaming: None,
+            refocus_pending: false,
             needle: Needle::default(),
             rows: Vec::new(),
             lines: Vec::new(),
@@ -452,46 +467,150 @@ impl PaletteView {
     /// rows in the order the switcher shows them — a background reorder
     /// must not move the highlight to another workspace — with their
     /// details updated; workspaces that came append at the end, ones that
-    /// are gone drop. A row is matched by its workspace's name — its
-    /// identity, unique among them and stable when a workspace closing
-    /// behind the switcher compacts the saved indices — not by that index,
-    /// so the survivors keep their places and the highlight stays on the
-    /// workspace the arrows picked. Each refreshed workspace is matched
-    /// once, so a name two rows share (a typed rename that collides, a
-    /// hand-edited `workspaces.json`) can't claim one workspace for two
-    /// rows; a rename follows the name the workspace committed
+    /// are gone drop. A row is matched by its workspace's id — its
+    /// identity, which a rename or a duplicate name never confuses and
+    /// which stays put when a workspace closing behind the switcher
+    /// compacts the saved indices — not by that index, so the survivors
+    /// keep their places and the highlight stays on the workspace the
+    /// arrows picked. Each refreshed workspace is matched once; a rename
+    /// follows the id the workspace keeps
     /// ([`Self::workspace_renamed`]), so the renamed row keeps its place.
+    /// The highlight follows the workspace it was on, wherever the merged
+    /// rows draw it now — not the position it sat at.
     pub fn set_workspaces(&mut self, workspaces: Vec<WorkspaceRow>, cx: &mut Context<Self>) {
+        let picked = self.picked_workspace();
         let mut came = workspaces;
         let mut merged: Vec<WorkspaceRow> = self
             .workspaces
             .iter()
             .filter_map(|shown| {
-                let at = came.iter().position(|row| row.name == shown.name)?;
+                let at = came.iter().position(|row| row.id == shown.id)?;
                 Some(came.remove(at))
             })
             .collect();
         merged.extend(came);
         self.workspaces = merged;
         self.refresh_rows(cx);
+        // A rename in progress whose workspace shows no row — deleted
+        // behind the switcher, or its edit still held while the rows the
+        // new state draws don't include it — cancels through the same
+        // focus-aware path.
+        self.cancel_unshown_rename();
+        self.restore_picked(picked);
         cx.notify();
     }
 
-    /// The workspace committed `name` for the workspace at `index` —
-    /// from wherever the rename came: the switcher's own, the CLI (`gsd
-    /// workspace rename`), the sidebar's rename field. The workspace makes
-    /// the name unique itself (renaming `beta` to `alpha` when another
-    /// workspace has it commits `alpha 2`), and a row's name is its
-    /// identity across refreshes, so the row takes the committed name —
-    /// keeping its place — instead of the typed one (a rename behind the
-    /// switcher: the old name), which no refresh will ever carry: the
-    /// merge would drop the row and append the renamed workspace as new.
-    pub fn workspace_renamed(&mut self, index: usize, name: String, cx: &mut Context<Self>) {
-        if let Some(row) = self.workspaces.iter_mut().find(|row| row.index == index) {
+    /// The workspace committed `name` — from wherever the rename came:
+    /// the switcher's own, the CLI (`gsd workspace rename`), the sidebar's
+    /// rename field. The workspace makes the name unique itself (renaming
+    /// `beta` to `alpha` when another workspace has it commits `alpha 2`),
+    /// so the row takes the committed name at once — the typed one may
+    /// never be what the workspace committed, and the query may no longer
+    /// match the new name, shifting the rows after it. The row is matched
+    /// by the workspace's id — its identity, which a deletion behind the
+    /// switcher, a duplicate name or the rename itself never confuses. The
+    /// highlight follows the workspace it sat on, wherever the rebuilt
+    /// rows draw it: a position kept as a number would land on another
+    /// workspace.
+    pub fn workspace_renamed(&mut self, id: WorkspaceId, name: String, cx: &mut Context<Self>) {
+        let picked = self.picked_workspace();
+        if let Some(row) = self.workspaces.iter_mut().find(|row| row.id == id) {
             row.name = name;
         }
         self.refresh_rows(cx);
+        // A rename from elsewhere may take the edited workspace out of
+        // the rows the search draws (the new name no longer matches): an
+        // edit that draws nowhere cancels, or its commit would overwrite
+        // the rename with the value the invisible field still holds.
+        self.cancel_unshown_rename();
+        self.restore_picked(picked);
         cx.notify();
+    }
+
+    /// Cancel an inline rename whose workspace draws no row among the
+    /// rows just rebuilt: deleted behind the switcher, or its name no
+    /// longer matched by the search. Its field may well hold the
+    /// keyboard — dropping it blurs the window — so the search field asks
+    /// for it back on the next render ([`Self::refocus_pending`]); with
+    /// a Window at hand ([`Self::refocus`]) it takes it at once.
+    fn cancel_unshown_rename(&mut self) {
+        let Some((id, _)) = &self.renaming else {
+            return;
+        };
+        let id = *id;
+        let shown = self.rows.iter().any(|row| {
+            row.workspace.is_some_and(|index| {
+                self.workspaces
+                    .iter()
+                    .any(|w| w.index == index && w.id == id)
+            })
+        });
+        if !shown {
+            self.renaming = None;
+            self.refocus_pending = true;
+        }
+    }
+
+    /// Give the keyboard back to the switcher's active input: a change
+    /// behind it cancelled an inline rename whose field held it (then the
+    /// search field takes it, on the next render when no Window is at
+    /// hand where the change that owes it arrived), or a workspace was
+    /// created or deleted behind it and the switch moved the keyboard to
+    /// a pane. An inline rename still running keeps it — restoring the
+    /// search field instead would send the typing there while Enter still
+    /// committed the half-edited name. Deferred to the end of the
+    /// turn, so it is safe from a render that consumes
+    /// [`Self::refocus_pending`] too.
+    pub fn refocus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refocus_pending = false;
+        let input = self
+            .renaming
+            .as_ref()
+            .map(|(_, state)| state.clone())
+            .unwrap_or_else(|| self.query.clone());
+        window.defer(cx, move |window, cx| {
+            input.update(cx, |state, cx| state.focus(window, cx));
+        });
+        cx.notify();
+    }
+
+    /// The highlighted row's workspace, by its id — or `None` when the
+    /// highlight sits on a row that is not a workspace (a command, a
+    /// recent folder, the browse row).
+    fn picked_workspace(&self) -> Option<WorkspaceId> {
+        let row = self.rows.get(self.selected)?;
+        row.workspace
+            .and_then(|index| self.workspaces.iter().find(|w| w.index == index))
+            .map(|w| w.id)
+    }
+
+    /// Put the highlight back on the workspace it was on, wherever the
+    /// rebuilt rows draw it now. A rebuild can drop or add rows and
+    /// shift every row after the gap, so a position kept as a number
+    /// would name another workspace; a workspace whose row is gone
+    /// leaves the highlight where the rebuild left it.
+    fn restore_picked(&mut self, picked: Option<WorkspaceId>) {
+        if let Some(id) = picked
+            && let Some(at) = self.rows.iter().position(|row| {
+                row.workspace.is_some_and(|index| {
+                    self.workspaces
+                        .iter()
+                        .any(|w| w.index == index && w.id == id)
+                })
+            })
+        {
+            self.selected = at;
+        }
+    }
+
+    /// The workspace the highlight sits on, as its live index and the
+    /// name its row shows. For the app's integration tests, which
+    /// cannot reach the rows: what the switcher shows is what they
+    /// assert on.
+    #[cfg(test)]
+    pub(crate) fn picked(&self) -> Option<(usize, String)> {
+        let row = self.rows.get(self.selected)?;
+        row.workspace.map(|index| (index, row.title.clone()))
     }
 }
 

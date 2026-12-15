@@ -99,6 +99,7 @@ impl Workspace {
             .map(|index| {
                 let space = &self.spaces[index];
                 WorkspaceRow {
+                    id: space.id,
                     index,
                     name: space.name.clone(),
                     tabs: space.tabs.len(),
@@ -107,6 +108,19 @@ impl Workspace {
                 }
             })
             .collect()
+    }
+
+    /// An open switcher re-lists the workspaces as they are now: whatever
+    /// changed them behind the switcher — a workspace created or deleted
+    /// (the CLI's `gsd workspace create` / `remove --force`, a last tab
+    /// closing its workspace) or an agent's activity — merges by each
+    /// workspace's id, so the rows keep their places and the highlight
+    /// its workspace.
+    pub(super) fn refresh_open_switcher(&mut self, cx: &mut Context<Self>) {
+        if let Some((Overlay::Palette(view), _)) = &self.overlay {
+            let (view, rows) = (view.clone(), self.workspace_rows(cx));
+            view.update(cx, |view, cx| view.set_workspaces(rows, cx));
+        }
     }
 
     /// Lists keymap file problems (one line each) among the notifications and
