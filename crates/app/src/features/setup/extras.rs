@@ -305,23 +305,58 @@ fn engram_bin() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// The Engram a self-contained Gentle Shell keeps in `<prefix>/runtime`,
-/// beside `<prefix>/bin/gentle-shell`. It isn't on the PATH, so without this
-/// Setup offered to install a second copy (issue #1058).
-fn runtime_engram() -> Option<PathBuf> {
-    let prefix = pi_rpc::bundled_launcher()?
-        .parent()?
-        .parent()?
-        .to_path_buf();
-    gentle_core::engram::runtime_engram(&prefix.join("runtime"))
+/// Where the Engram Setup checks and runs comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EngramSource {
+    /// `ENGRAM_BIN`.
+    Override,
+    /// The PATH, the app's toolchain first.
+    Path,
+    /// The self-contained Gentle Shell's own copy, which its installer
+    /// updates (issue #1058).
+    GentleShell,
 }
 
-/// `ENGRAM_BIN`, else the PATH (the app's toolchain first), else the
-/// self-contained Gentle Shell's own copy.
+/// `bin` (`ENGRAM_BIN`), else what `on_path` finds, else the copy a
+/// self-contained Gentle Shell keeps in `<prefix>/runtime`, beside the
+/// `<prefix>/bin/gentle-shell` that `launcher` returns. That copy isn't on
+/// the PATH, so without it Setup offered to install a second one.
+fn locate_engram(
+    bin: Option<PathBuf>,
+    on_path: impl FnOnce() -> Option<PathBuf>,
+    launcher: impl FnOnce() -> Option<PathBuf>,
+) -> Option<(PathBuf, EngramSource)> {
+    if let Some(bin) = bin {
+        return Some((bin, EngramSource::Override));
+    }
+    if let Some(found) = on_path() {
+        return Some((found, EngramSource::Path));
+    }
+    let launcher = launcher()?;
+    let prefix = launcher.parent()?.parent()?;
+    gentle_core::engram::runtime_engram(&prefix.join("runtime"))
+        .map(|found| (found, EngramSource::GentleShell))
+}
+
+fn located_engram() -> Option<(PathBuf, EngramSource)> {
+    locate_engram(
+        engram_bin(),
+        || pi_rpc::find_program("engram"),
+        pi_rpc::bundled_launcher,
+    )
+}
+
 fn engram() -> Option<PathBuf> {
-    engram_bin()
-        .or_else(|| pi_rpc::find_program("engram"))
-        .or_else(runtime_engram)
+    located_engram().map(|(found, _)| found)
+}
+
+/// Whether the Engram on this computer is the self-contained Gentle Shell's
+/// own copy. Its installer updates it, so neither Setup nor Configuration
+/// installs or updates another: a second copy in the app's toolchain would win
+/// on the PATH and leave Gentle Shell's behind.
+pub fn engram_from_gentle_shell() -> bool {
+    super::remote::backend().is_none()
+        && matches!(located_engram(), Some((_, EngramSource::GentleShell)))
 }
 
 /// Why an `ENGRAM_BIN` override can't run: nothing it names can be executed.
@@ -353,9 +388,19 @@ pub fn check_engram(words: &Words) -> (Status, Fix) {
     if let Some(why) = engram_bin_problem(words) {
         return (Status::Failed(why), Fix::None);
     }
-    match engram().and_then(|e| output_of(&e, &["version"])) {
-        Some(text) => engram_status(&text, words),
+    match located_engram().and_then(|(e, source)| Some((output_of(&e, &["version"])?, source))) {
+        Some((text, source)) => engram_check(&text, source, words),
         None => (Status::Missing(words.not_installed.clone()), Fix::Auto),
+    }
+}
+
+/// [`engram_status`] for an Engram from `source`: never offers to install
+/// over the copy Gentle Shell keeps, even when it is outdated.
+pub(super) fn engram_check(text: &str, source: EngramSource, words: &Words) -> (Status, Fix) {
+    let (status, fix) = engram_status(text, words);
+    match source {
+        EngramSource::GentleShell => (status, Fix::None),
+        _ => (status, fix),
     }
 }
 
@@ -719,6 +764,60 @@ mod tests {
         assert_eq!(status("engram 3.0.0"), Status::Ok("engram 3.0.0".into()));
         assert_eq!(status("engram v3.7.0"), Status::Ok("engram v3.7.0".into()));
         assert_eq!(status("engram dev"), Status::Ok("engram dev".into()));
+    }
+
+    /// Issue #1058: with no `ENGRAM_BIN` and nothing on the PATH, the Engram a
+    /// self-contained Gentle Shell keeps in `<prefix>/runtime` (beside its
+    /// `<prefix>/bin/gentle-shell`) is the one Setup checks; `ENGRAM_BIN` and
+    /// the PATH still come first.
+    #[test]
+    fn gentle_shells_own_engram_is_found_off_the_path() {
+        let prefix = std::env::temp_dir().join(format!("gsg-1058-prefix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&prefix);
+        let exe = if cfg!(windows) {
+            "engram.exe"
+        } else {
+            "engram"
+        };
+        let runtime = prefix.join("runtime").join("engram-3.7.2");
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::create_dir_all(prefix.join("bin")).unwrap();
+        std::fs::write(runtime.join(exe), "").unwrap();
+        let launcher = || Some(prefix.join("bin").join("gentle-shell"));
+
+        assert_eq!(
+            locate_engram(None, || None, launcher),
+            Some((runtime.join(exe), EngramSource::GentleShell))
+        );
+        let on_path = PathBuf::from("/usr/local/bin/engram");
+        assert_eq!(
+            locate_engram(None, || Some(on_path.clone()), launcher),
+            Some((on_path, EngramSource::Path))
+        );
+        let bin = PathBuf::from("/opt/engram");
+        assert_eq!(
+            locate_engram(Some(bin.clone()), || None, launcher),
+            Some((bin, EngramSource::Override))
+        );
+        assert_eq!(locate_engram(None, || None, || None), None);
+        std::fs::remove_dir_all(&prefix).unwrap();
+    }
+
+    /// Gentle Shell's own Engram is never installed or updated over, even when
+    /// it is outdated: its installer updates it, and a second copy in the
+    /// app's toolchain would win on the PATH.
+    #[test]
+    fn gentle_shells_own_engram_is_never_installed_over() {
+        let words = Words::english();
+        let check = |text: &str, source| engram_check(text, source, &words);
+        assert_eq!(
+            check("engram 3.7.2", EngramSource::GentleShell),
+            (Status::Ok("engram 3.7.2".into()), Fix::None)
+        );
+        let (status, fix) = check("engram 2.0.0", EngramSource::GentleShell);
+        assert!(matches!(status, Status::Outdated(_)));
+        assert_eq!(fix, Fix::None);
+        assert_eq!(check("engram 2.0.0", EngramSource::Path).1, Fix::Auto);
     }
 
     #[test]

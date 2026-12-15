@@ -800,6 +800,12 @@ pub fn engram_version() -> Option<String> {
     extras::engram_version()
 }
 
+/// Whether this computer's Engram is the self-contained Gentle Shell's own
+/// copy, which its installer updates (no update is offered for it here).
+pub fn engram_from_gentle_shell() -> bool {
+    extras::engram_from_gentle_shell()
+}
+
 /// Ask Engram's version again next time (Configuration opened or refreshed).
 pub fn forget_engram_version() {
     extras::forget_engram_version();
