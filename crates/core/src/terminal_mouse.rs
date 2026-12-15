@@ -11,6 +11,11 @@ const RENAMED_PAIR: u8 = 1 | 4;
 pub struct ReportedButtons {
     reported: u8,
     local: u8,
+    /// The presses the window delivered outside the pane, per button:
+    /// another pane's or the window's own gesture, whose press this
+    /// pane's listeners never saw. Their releases, even over this pane,
+    /// are that gesture's end, never a misnamed one of this pane's.
+    outside: u8,
     /// Whether the platform delivers a release under another button's
     /// name — macOS swaps Left and Right while Ctrl is held — so only
     /// such a platform's release over the pane reconciles a misnamed
@@ -56,6 +61,20 @@ impl ReportedButtons {
         }
     }
 
+    /// A press the window delivered outside the pane — another pane's,
+    /// or the window's own chrome — a gesture this pane's press listener
+    /// never saw, recorded per button so its release, wherever it lands,
+    /// is known as that gesture's end: it must not be reconciled as the
+    /// misnamed release of a drag this pane holds (macOS swaps Left and
+    /// Right once Ctrl is added, and a foreign Right released over the
+    /// pane would otherwise end this pane's Left drag mid-gesture). The
+    /// record ends with that button's release.
+    pub fn press_out(&mut self, button: u8) {
+        if button < 3 {
+            self.outside |= 1 << button;
+        }
+    }
+
     /// A release over the pane: `button` when its press was reported
     /// lets go of itself, none when its press was the pane's own (a
     /// Shift gesture ends as itself), and otherwise the misnamed
@@ -65,11 +84,14 @@ impl ReportedButtons {
     /// go of first, as the left one, or the other way round), a button
     /// the program holds must not stay stuck waiting for a release its
     /// name never delivers: the renaming's pair decides, and its
-    /// stale local bits end with the gesture. Where nothing renames,
-    /// the misnamed release is a foreign gesture's — its press this
-    /// pane never saw — and lets go of nothing. The middle button is
-    /// never renamed: a middle release lets go of middle alone, and
-    /// nothing but a middle release lets go of a held middle press.
+    /// stale local bits end with the gesture. A press the window
+    /// delivered outside the pane is excluded: its release is that
+    /// foreign gesture's, whatever name it lands under. Where nothing
+    /// renames, the misnamed release is a foreign gesture's — its
+    /// press this pane never saw — and lets go of nothing. The middle
+    /// button is never renamed: a middle release lets go of middle
+    /// alone, and nothing but a middle release lets go of a held
+    /// middle press.
     pub fn release(&mut self, button: u8) -> Release {
         self.release_button(button, self.renamed)
     }
@@ -95,13 +117,19 @@ impl ReportedButtons {
             return released;
         }
         let bit = 1 << button;
+        // This button's press was delivered outside the pane, so its
+        // release — wherever it landed — is that foreign gesture's
+        // end, never a misnamed one of this pane's; the record ends
+        // with the release.
+        let outside = self.outside & bit != 0;
+        self.outside &= !bit;
         let own = self.reported & bit;
         let local = self.local & bit;
         self.local &= !bit;
         released.local_left = button == 0 && local != 0;
         let mask = if own != 0 {
             own
-        } else if local != 0 || button == 1 || !renamed {
+        } else if local != 0 || button == 1 || !renamed || outside {
             0
         } else {
             // The misnamed release ends the renaming pair's open
@@ -336,6 +364,43 @@ mod tests {
         assert_eq!(buttons.release_out(0).reported, [0]);
         buttons.local_press(0);
         assert!(buttons.release_out(0).local_left);
+    }
+
+    #[test]
+    fn a_foreign_press_released_over_the_pane_holds_its_drag() {
+        // The pane holds a left drag the program received, and the window
+        // delivers a right press elsewhere — another pane's gesture, whose
+        // press this pane never saw, only the window's down-out listener
+        // recording it. Its release, once the pointer comes back over this
+        // pane, arrives where a misnamed release reconciles the renaming's
+        // pair (macOS swaps Left and Right once Ctrl is added): it must
+        // not pass as the left drag's, or the program's drag ends
+        // mid-gesture, waiting on a release that never comes.
+        let mut buttons = ReportedButtons::new(true);
+        buttons.press(0);
+        buttons.press_out(2);
+        let released = buttons.release(2);
+        assert!(released.reported.is_empty());
+        assert!(!released.local_left);
+        // The drag the program holds keeps moving under the right
+        // button's name, and its own release still lets go of it.
+        assert_eq!(buttons.motion_code(Some(2)), 32);
+        assert_eq!(buttons.release(0).reported, [0]);
+    }
+
+    #[test]
+    fn a_foreign_presses_record_ends_with_its_release() {
+        // The record of an outside press lasts until that button's
+        // release, wherever it lands: after it, a release over the pane
+        // under a name the pane never saw reconciles again — the
+        // misnamed release of the drag this pane holds, not another
+        // pane's gesture.
+        let mut buttons = ReportedButtons::new(true);
+        buttons.press(0);
+        buttons.press_out(2);
+        assert!(buttons.release_out(2).reported.is_empty());
+        assert_eq!(buttons.release(2).reported, [0]);
+        assert_eq!(buttons.motion_code(Some(0)), 35);
     }
 
     #[test]

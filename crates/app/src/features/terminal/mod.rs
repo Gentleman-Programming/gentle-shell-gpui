@@ -250,6 +250,14 @@ pub struct TerminalView {
     cell: Option<(Pixels, SharedString, CellMetrics)>,
     selecting: bool,
     reported_buttons: gentle_core::terminal_mouse::ReportedButtons,
+    /// Whether the window's pointer leave ends what the program holds:
+    /// Linux's compositors deliver a button's release only to the
+    /// surface the pointer is on — Wayland takes that focus with the
+    /// leave, and an X11 leave a held drag could still have heard
+    /// never arrives, its grab keeps the pointer's events — while
+    /// macOS keeps a drag's moves and release coming after the leave,
+    /// and Windows never reports one at all.
+    leave_releases_held: bool,
     scroll_accum: f32,
     /// Dead-key / IME composition in progress.
     marked: Option<String>,
@@ -670,6 +678,9 @@ impl TerminalView {
             reported_buttons: gentle_core::terminal_mouse::ReportedButtons::new(cfg!(
                 target_os = "macos"
             )),
+            // The window's leave ends what the program holds only where
+            // no release follows it, as Linux's compositors deliver one.
+            leave_releases_held: cfg!(target_os = "linux"),
             scroll_accum: 0.,
             marked: None,
             shell_idle,
@@ -1529,6 +1540,24 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// A press the window delivered outside the pane — another pane's
+    /// or the window chrome's own gesture, whose press this pane's own
+    /// listener never saw: recorded per button, so its release,
+    /// wherever it lands, is known as that gesture's end, never
+    /// reconciled as the misnamed release of a drag this pane holds
+    /// (on macOS, a Right pressed elsewhere and released over the
+    /// pane would otherwise end this pane's Left drag mid-gesture).
+    fn on_mouse_down_out(
+        &mut self,
+        event: &MouseDownEvent,
+        _: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        if let Some(button) = Self::mouse_button(event.button) {
+            self.reported_buttons.press_out(button);
+        }
+    }
+
     /// A move with no button down, where the platform reliably reports
     /// no button when none is held (Wayland reports none after the first
     /// release of a chord, which is still held): the pane's own gestures
@@ -1588,6 +1617,28 @@ impl TerminalView {
         }
     }
 
+    /// The releases of presses whose releases never reached the pane —
+    /// let go outside it under a name it couldn't reconcile, while it
+    /// wasn't rendered to hear them, or with the window's pointer
+    /// focus, which their platform never hands back: the program hears
+    /// them released at `position`, and the cell the last one leaves
+    /// the pointer at is the one it heard, so a move within it isn't
+    /// one it hasn't.
+    fn report_missed_releases(&mut self, position: Point<Pixels>, modifiers: Modifiers) {
+        let missed = self.reported_buttons.missed_releases();
+        if missed.is_empty() {
+            return;
+        }
+        let mode = self.term.lock().mode();
+        for button in missed {
+            // The missed release tells the program where the pointer
+            // is, as a delivered one does.
+            if let Some(cell) = self.report_mouse(mode, position, modifiers, button, true, false) {
+                self.geometry.borrow_mut().last_mouse_cell = Some(cell);
+            }
+        }
+    }
+
     /// Report a pointer move to the program when it asked for mouse
     /// reporting: the drag motion of a press it holds — with the releases
     /// of presses whose releases never reached the pane — or the hover
@@ -1636,24 +1687,7 @@ impl TerminalView {
         // button after the first of two releases of a chord, which
         // is still a held drag.
         if event.pressed_button.is_none() && cfg!(any(target_os = "macos", target_os = "windows")) {
-            let missed = self.reported_buttons.missed_releases();
-            if !missed.is_empty() {
-                let mode = self.term.lock().mode();
-                for button in missed {
-                    // The missed release tells the program where the
-                    // pointer is, as a delivered one does.
-                    if let Some(cell) = self.report_mouse(
-                        mode,
-                        event.position,
-                        event.modifiers,
-                        button,
-                        true,
-                        false,
-                    ) {
-                        self.geometry.borrow_mut().last_mouse_cell = Some(cell);
-                    }
-                }
-            }
+            self.report_missed_releases(event.position, event.modifiers);
         }
         let motion_code = self.reported_buttons.motion_code(button);
         let (row, col, _) = self.geometry.borrow().cell_at(event.position);
@@ -1730,6 +1764,24 @@ impl TerminalView {
     /// renaming is reconciled on another pane's word.
     fn on_mouse_up_out(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.release_buttons(event, false, cx);
+    }
+
+    /// The window reports the pointer left it. Where the platform's
+    /// leave ends what the program holds — Linux: Wayland delivers a
+    /// button's release only to the surface the pointer is on, and it
+    /// takes that focus with the leave (an overview or a workspace
+    /// switch grabbing the pointer mid-drag), while an X11 leave a
+    /// held drag could still have heard never arrives, its grab keeps
+    /// the pointer's events — no release ever follows, so the presses
+    /// the program holds are let go of, at the cell the pointer left
+    /// at: without that the program sees its drag on every hover
+    /// until its next click. Elsewhere the leave leaves the drag
+    /// live — macOS keeps a drag's moves and its release coming after
+    /// it — so nothing is let go of.
+    fn on_mouse_exited(&mut self, event: &MouseExitEvent, _cx: &mut Context<Self>) {
+        if self.leave_releases_held {
+            self.report_missed_releases(event.position, event.modifiers);
+        }
     }
 
     /// The release of `event`, over the pane (`hovered`) or outside it.
@@ -2585,6 +2637,19 @@ impl Render for TerminalView {
                         }
                     }
                 });
+                // The window's own pointer leave, for the platforms whose
+                // leave ends what the program holds (Linux, where no
+                // release follows it): the pane's handlers can't be there
+                // for it, so the window's listener — this frame's,
+                // registered while painting — carries it to them.
+                window.on_mouse_event({
+                    let view = entity.clone();
+                    move |event: &MouseExitEvent, phase, _, cx| {
+                        if phase == DispatchPhase::Bubble {
+                            view.update(cx, |view, cx| view.on_mouse_exited(event, cx));
+                        }
+                    }
+                });
                 window.handle_input(&focus_handle, ElementInputHandler::new(bounds, entity), cx);
                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
                     paint_frame(frame, bounds, font_size, window, cx)
@@ -2615,6 +2680,7 @@ impl Render for TerminalView {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
+            .on_mouse_down_out(cx.listener(Self::on_mouse_down_out))
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::on_mouse_up_out))
             .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
@@ -2713,7 +2779,7 @@ mod tests {
     use gpui_kit::component::h_flex;
     use gpui_kit::{
         AppContext as _, Bounds, InteractiveElement as _, IntoElement, Modifiers, MouseButton,
-        ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
+        MouseExitEvent, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
         VisualTestContext, Window, div, point, px, size,
     };
     use rio_vt::ansi::CursorShape;
@@ -4206,6 +4272,44 @@ mod tests {
         writes(&peer, b"\x1b[<32;7;2M\x1b[<0;7;2m");
     }
 
+    /// The renaming half of the same window: where GPUI renames buttons
+    /// (macOS's Ctrl+click), a release over the pane under a name it never
+    /// saw is reconciled as the misnamed release of the drag it holds —
+    /// except when its press was delivered outside the pane, another
+    /// pane's gesture the pane recorded: then it is that gesture's
+    /// release, and the drag the program holds keeps dragging.
+    #[gpui::test]
+    fn a_foreign_press_released_over_the_pane_does_not_end_its_renamed_drag(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, mut cx, peer) = relay_pane(cx);
+        // The release arrives renamed, as macOS delivers it: the pane
+        // keeps the renaming platform's flag, whatever runs the test.
+        view.update(&mut cx, |view, _| {
+            view.reported_buttons = gentle_core::terminal_mouse::ReportedButtons::new(true);
+        });
+        program_enables(&view, &mut cx, &peer, b"\x1b[?1002;1006h");
+        let at = cell_center(&view, &cx, 1, 2);
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        writes(&peer, b"\x1b[<0;3;2M");
+        // A right press elsewhere in the window — this pane records it
+        // through its down-out listener — released over the pane: its
+        // name lets go of nothing, not even by the renaming.
+        cx.simulate_mouse_down(
+            outside_the_window(&cx),
+            MouseButton::Right,
+            Modifiers::none(),
+        );
+        cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+        writes(&peer, b"");
+        // The left drag the program holds keeps moving, and its own
+        // release still lets go of it.
+        let end = cell_center(&view, &cx, 1, 6);
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+        writes(&peer, b"\x1b[<32;7;2M\x1b[<0;7;2m");
+    }
+
     /// The mirror chord: a reported left drag is held, and a Shift+right
     /// press the program never received is let go — its release is the end
     /// of the pane's own gesture, so it must not let go of the left drag
@@ -5018,6 +5122,48 @@ mod tests {
         // program about — and the next cell is the hover it always was.
         cx.simulate_mouse_move(cell_center(&view, &cx, 1, 4), None, Modifiers::none());
         writes(&peer, b"\x1b[<2;5;2m");
+        cx.simulate_mouse_move(cell_center(&view, &cx, 1, 6), None, Modifiers::none());
+        writes(&peer, b"\x1b[<35;7;2M");
+    }
+
+    /// Where the window's leave ends what's held — Linux, whose
+    /// compositors deliver a button's release only to the surface the
+    /// pointer is on, and take that focus with the leave: an overview or
+    /// a workspace switch grabs the pointer mid-drag and its release
+    /// never arrives, and an X11 leave a held drag could still have
+    /// heard never comes (its grab keeps the pointer's events) — the
+    /// presses the program holds are let go of when the window reports
+    /// the pointer left it, at the cell it left at. Without that, and
+    /// without a buttonless move to recover by (Wayland reports no
+    /// button after the first release of a chord, which is still
+    /// held), the program sees its drag on every hover until its next
+    /// click.
+    #[gpui::test]
+    fn a_window_leave_releases_the_presses_whose_releases_it_took(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, peer) = relay_pane(cx);
+        // The window's leave ends what's held, as Linux builds the
+        // pane: the pane keeps the platform's flag, whatever runs it.
+        view.update(&mut cx, |view, _| view.leave_releases_held = true);
+        program_enables(&view, &mut cx, &peer, b"\x1b[?1003;1006h");
+        pane_holds(
+            &view,
+            &cx,
+            "the pane's paint never saw the program's mode",
+            painted_mouse_reporting,
+        );
+        let at = cell_center(&view, &cx, 1, 2);
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        writes(&peer, b"\x1b[<0;3;2M");
+        // The compositor takes the pointer mid-drag: the window reports
+        // the pointer left it, and no release follows.
+        cx.simulate_event(MouseExitEvent {
+            position: at,
+            pressed_button: Some(MouseButton::Left),
+            ..Default::default()
+        });
+        writes(&peer, b"\x1b[<0;3;2m");
+        // The pointer comes back over the pane: the hover it always
+        // was, not the drag of a press the program no longer holds.
         cx.simulate_mouse_move(cell_center(&view, &cx, 1, 6), None, Modifiers::none());
         writes(&peer, b"\x1b[<35;7;2M");
     }
