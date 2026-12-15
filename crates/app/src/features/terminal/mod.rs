@@ -1604,9 +1604,31 @@ impl TerminalView {
     /// another line, or by giving a cell a hyperlink destination the
     /// frame didn't paint — leaves the link it painted gone. The frame's
     /// rows are derived here, lazily, for the span's rows alone.
+    ///
+    /// An OSC 8 hyperlink is the exception: its destination lives in the
+    /// pressed cell's extras, not in the text a wrap rebuilds, so when the
+    /// pressed cell (or the wide lead it completes) carries one, the check
+    /// compares the pressed row alone — a link on a line that continues
+    /// outside the view, or whose other wrapped rows changed since the
+    /// frame, still opens while its own row shows what the frame painted.
+    /// A plain-text token, rebuilt across the whole wrap, keeps the
+    /// whole-span comparison.
     fn painted_link(&self, term: &Crosswords<Listener>, point: Pos) -> bool {
-        let Some((first, last)) = links::wrapped_span(term, point) else {
-            return false;
+        let carries_hyperlink = term
+            .cell_hyperlink(point.row, point.col)
+            .or_else(|| {
+                (term.grid[point].wide() == Wide::Spacer && point.col.0 > 0)
+                    .then(|| term.cell_hyperlink(point.row, Column(point.col.0 - 1)))
+                    .flatten()
+            })
+            .is_some();
+        let (first, last) = if carries_hyperlink {
+            (point.row, point.row)
+        } else {
+            let Some((first, last)) = links::wrapped_span(term, point) else {
+                return false;
+            };
+            (first, last)
         };
         let painted = Arc::clone(&self.painted_frame.borrow());
         let grid = &term.grid;
@@ -3492,6 +3514,79 @@ mod tests {
         let modifier = link_modifier(&mut cx);
         cx.simulate_click(at, modifier);
         assert_eq!(cx.opened_url().as_deref(), Some(url.as_str()));
+    }
+
+    /// An OSC 8 link on the first row of a wrapped line whose next row the
+    /// shell rewrote before the repaint still opens: the destination the
+    /// pressed cells carry doesn't depend on the wrap, so the painted
+    /// check compares the pressed row alone — a plain-text token, rebuilt
+    /// across the whole wrap, keeps the whole-span rule.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_click_on_an_osc_8_link_whose_continuation_row_changed_opens_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::InputEvent as _;
+
+        // Long enough to wrap over several rows at any pane width.
+        let screen = format!(
+            "see \x1b]8;;https://dest.test/wrapped\x1b\\{}\x1b]8;;\x1b\\ end",
+            "l".repeat(400)
+        );
+        let (view, mut cx, origin, cell) = link_pane(cx, &screen);
+        let columns = cx.update(|_, cx| view.read(cx).geometry.borrow().columns);
+        let wraps = cx.update(|_, cx| {
+            use rio_vt::crosswords::pos::{Column, Line};
+            let term = view.read(cx).term.lock();
+            term.grid[Line(0)][Column(columns - 1)].wrapline()
+        });
+        assert!(wraps, "the link's label wraps onto a second row");
+        let at = cell_center(origin, cell, 6.);
+        let modifier = link_modifier(&mut cx);
+        cx.update(|window, cx| {
+            // The shell rewrites only the second row of the wrap before the
+            // repaint: the pressed row still shows the label the frame
+            // painted, and the destination it opens lives in that row's
+            // cells, not in the text the rewrite touched.
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(
+                &mut *term,
+                format!("\x1b[2;1H{}{}", "b".repeat(40), " end").as_bytes(),
+            );
+            drop(term);
+            view.update(cx, |view, cx| {
+                view.on_term_event(RioEvent::TerminalDamaged(0), cx)
+            });
+            window.dispatch_event(
+                gpui_kit::MouseDownEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::MouseUpEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://dest.test/wrapped"),
+            "an OSC 8 link whose own row is unchanged opens despite the rewrite"
+        );
     }
 
     /// Plain URL text the shell replaced with an OSC 8 link of the same
