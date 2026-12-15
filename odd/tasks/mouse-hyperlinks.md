@@ -86,6 +86,12 @@ into a link that opens that file.
 - **T5** (S5, L21) A path a TUI wraps itself: the row-continuation rule in `links.rs` cutting, with
   a unit test reproducing the screenshot's two rows and a pane test that the wrapped path is a
   link spanning both rows. Route: `gentle-ai-worker`.
+- **T9** (S11) The regex detector in `links.rs` in place of `cut`: root, body, line suffix, bare
+  name, trimming, scheme guard, quick exit; the row joins fed by its matches; tests with the reported
+  rows as fixtures. Route: `gentle-ai-worker`.
+- **T10** (S12) The link menu: hover shows a three-entry menu (arrows + Enter, or click), platform
+  names, wired to the viewer, the system opener and the file manager; tooltip and modifier click
+  removed; locale keys removed from every language file. Route: `gentle-ai-worker`, after T9.
 - **T6** (S5, L23) A path a TUI wraps itself with a label to its right: the join at a word end in
   `links.rs` (a word ending at a space, a row directly below starting without one, chained over rows),
   with the unit tests and the pane test rebuilt as the screenshot's rows. Route: `gentle-ai-worker`.
@@ -211,6 +217,10 @@ into a link that opens that file.
   lower row's head is its first word after it. Tests: the two-row and three-row paths behind `▎ `
   (with `:668-697` and `:6356-6403`), different gutters on the two rows, and the bordered-card
   header row (passed unmodified: preservation).
+- **L30** T8 committed as 9da8469.
+- **L31** "- or maybe a regex that detects files and files with path": the Orca exploration (L28) was
+  presented; the user chose "Continue (Recommended)": commit the pending fix, then replace the cutter
+  with a regex detector modeled on Orca's, a bare name needing a dot.
 - **L27** Trace of the real rows (tmp/link-trace.log, temporary, always on in the debug build
   until removed): each row starts with a space before the gutter (` ▎ ~/…termin`, ` ▎ al/mod.rs:6118-6139`),
   so no row offered a head. T8 (parent, uncommitted): the row's first non-space character is where
@@ -221,11 +231,40 @@ into a link that opens that file.
 - **L29** Requirements for detection: "- must check for / in mac and linux and for \\ in windows",
   "- must detect partials in the samen command like \"> tmp/readme.txt\"", "- also must check for
   extensions". Drafted as S11; the extension rule waits for the user's answer.
+- **L32** T9 (S11) implemented, uncommitted: `links.rs` `cut` is now the regex detector (a `LazyLock` port of
+  Orca's roots and body: `~`, a separator, `.`/`..`, a drive letter with the word guard in code, or a word,
+  then a separator; path characters; `:line` and `:column`), both separators on every system, with the
+  trimming, the scheme guard and the quick exit; a bare name is a candidate with a dot and 2 to 100
+  characters. The row joins keep their own word cutter (`words`, the former `cut`), so the fixtures with
+  the gutter, the leading space, the colon join and the three-row chain pass unchanged. The two cutter
+  tests now expect no plain word (`see`, `x`, `tail`): S11 makes a bare name a candidate only with a dot.
+  Tests `a_path_is_detected_from_its_root_on_both_separators`,
+  `a_match_inside_a_url_scheme_is_no_path_and_wrappers_are_trimmed`, `a_bare_name_needs_a_dot`,
+  `a_bare_name_that_exists_is_a_link_on_a_row_without_a_separator`. `card.rs` untouched.
 
 ## Specs (continued)
 
-- **S11** What counts as a path candidate (draft, L29): a word cut from a row is tried as a path
-  when it contains the system's separator (`/` on macOS and Linux, `\\` or a drive letter on Windows),
-  wherever it stands in a command (`> tmp/readme.txt` yields `tmp/readme.txt`), or when it has a
-  file extension; in every case it is a link only if it exists on disk. Open: whether a bare name
-  without a separator needs an extension, and whether a folder without either is ever a link.
+- **S11** What counts as a path candidate, detected as Orca does (L28, L29, L31; a regex, not a
+  hand-written cutter): a path starts at `~` followed by a separator, at a separator (`/` everywhere,
+  `\\` too on Windows), at `.` or `..` followed by one, at a drive letter and one, or at a word of
+  letters, digits, `_ . -` followed by one (`> tmp/readme.txt` yields `tmp/readme.txt`); it continues
+  through path characters (letters, digits, `_ . ~ - / % + @ ( ) [ ]` and `\\`) and may end with
+  `:line` and `:column`. A bare name (`readme.txt`) is a candidate only with a dot and 2 to 100
+  characters of `[A-Za-z0-9._+-]`. Leading `( [ { " '`, trailing `) ] } " ' , ; . :` are trimmed, a
+  match inside a URL scheme (`psql:/a.sql`) is not a path, and a row with no separator is not
+  scanned for paths with one. In every case a candidate is a link only if it exists on disk. The
+  row joins of T5 to T8 stay and are fed by the regex's matches.
+- **S12** "remove cmd+click and ctrl+click also whenwhen hover over a hyperlink", "insted add a window
+  with 3 options to select using arrows and enter or mouse click", entries "Open file", "Open with
+  default app", "Reveal in Finder", "wire them and consider is crossplatfrom so adapt it to each
+  OS": hovering a link no longer shows a tooltip and Cmd/Ctrl-click no longer opens it. Hovering a
+  link shows a small menu of three entries, chosen with the arrow keys and Enter or with a click:
+  - "Open file": in the app's viewer at its line (a folder: no entry or reveals);
+  - "Open with default app": the system's own opener for that file;
+  - "Reveal in Finder" on macOS, "Reveal in File Explorer" on Windows, "Reveal in File Manager"
+    on Linux: the system's file manager with the file selected.
+  The menu follows the repo's existing menu component and design tokens, closes when the pointer
+  leaves both the link and the menu or on Escape, and sends nothing to the program. A plain click
+  on a link with no mouse reporting still opens the file as before (S6); with mouse reporting on,
+  a click is the program's (S1). The tooltip keys `terminal.link_tip.*` go, with their locale
+  entries. A folder's menu offers the reveal entry and "Open with default app".

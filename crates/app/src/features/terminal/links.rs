@@ -4,7 +4,10 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
+
+use regex::Regex;
 
 use gentle_core::markdown::paths;
 use rio_vt::crosswords::grid::row::Row;
@@ -119,10 +122,72 @@ impl Links {
     }
 }
 
-/// The candidates of a logical line, as ranges of its characters: a
-/// candidate is what stands between whitespace and the punctuation around
-/// a path, without a trailing `:`, `.` or `;`.
+/// The candidates of a logical line, as ranges of its characters (S11):
+/// the paths a regex finds from their root (Orca's port of VS Code's
+/// detector), and the bare names with a dot. A match inside a URL scheme
+/// is no path.
 pub(super) fn cut(text: &[char]) -> Vec<(usize, usize)> {
+    let mut candidates = Vec::new();
+    let string: String = text.iter().collect();
+    if string.contains(['/', '\\']) {
+        candidates.extend(PATH.find_iter(&string).filter_map(|found| {
+            let mut from = string[..found.start()].chars().count();
+            let path = found.as_str();
+            let mut to = from + path.chars().count();
+            // 'psql:/a.sql': a word's last letter is no drive, and a match
+            // inside a URL scheme is no path.
+            let drive =
+                path.starts_with(|c: char| c.is_ascii_alphabetic()) && path[1..].starts_with(':');
+            let word =
+                from > 0 && (text[from - 1] == '_' || text[from - 1].is_ascii_alphanumeric());
+            if (drive && word) || SCHEME.is_match(&string[..found.start()]) {
+                return None;
+            }
+            while from < to && LEADS.contains(&text[from]) {
+                from += 1;
+            }
+            while to > from && TRAILS.contains(&text[to - 1]) {
+                to -= 1;
+            }
+            (from < to).then_some((from, to))
+        }));
+    }
+    // A bare name needs a dot; one inside a path's range is none.
+    for (from, to) in words(text) {
+        let word: String = text[from..to].iter().collect();
+        let name = word.split_once(':').map_or(word.as_str(), |(name, _)| name);
+        let bare =
+            (2..=100).contains(&name.chars().count()) && name.contains('.') && BARE.is_match(&word);
+        let inside = candidates.iter().any(|&(a, b)| a < to && from < b);
+        if bare && !inside {
+            candidates.push((from, to));
+        }
+    }
+    candidates
+}
+
+/// A path from its root: '~', a separator, '.' or '..', a drive letter or a
+/// word, then a separator; path characters; a line and a column.
+static PATH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:~[\\/]|[\\/]|\.{1,2}[\\/]|[A-Za-z]:[\\/]|[\p{L}\p{N}\p{M}._-]+[\\/])[\p{L}\p{N}\p{M}._~\-/%+@\\()\[\]\u{30FB}\u{FF65}\u{301C}\u{FF5E}]*(?::\d+)?(?::\d+)?",
+    )
+    .unwrap()
+});
+/// A bare name, with its line and column.
+static BARE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\.?[A-Za-z0-9_][A-Za-z0-9._+-]*(:\d+)?(:\d+)?$").unwrap());
+/// The scheme a match sits in.
+static SCHEME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z][A-Za-z0-9+.-]*:").unwrap());
+/// What only leads or trails a path.
+const LEADS: [char; 5] = ['(', '[', '{', '"', '\''];
+const TRAILS: [char; 9] = [')', ']', '}', '"', '\'', ',', ';', '.', ':'];
+
+/// The words of a logical line, as ranges of its characters: what stands
+/// between whitespace and the punctuation around a path, without a
+/// trailing ':', '.' or ';'. The row joins are made of them.
+fn words(text: &[char]) -> Vec<(usize, usize)> {
     let mut candidates = Vec::new();
     let mut start = None;
     for (at, &c) in text.iter().enumerate() {
@@ -140,7 +205,7 @@ pub(super) fn cut(text: &[char]) -> Vec<(usize, usize)> {
     candidates
 }
 
-/// What ends a candidate wherever it is.
+/// What ends a word wherever it is.
 fn splits(c: char) -> bool {
     c.is_whitespace()
         || matches!(
@@ -149,12 +214,12 @@ fn splits(c: char) -> bool {
         )
 }
 
-/// What ends a candidate only at its end.
+/// What ends a word only at its end.
 fn trailing(c: char) -> bool {
     matches!(c, ':' | '.' | ';')
 }
 
-/// `text[from..to]` as a candidate, once what only trails is off it.
+/// `text[from..to]` as a word, once what only trails is off it.
 fn push(candidates: &mut Vec<(usize, usize)>, text: &[char], from: usize, mut to: usize) {
     while to > from && trailing(text[to - 1]) {
         to -= 1;
@@ -163,7 +228,6 @@ fn push(candidates: &mut Vec<(usize, usize)>, text: &[char], from: usize, mut to
         candidates.push((from, to));
     }
 }
-
 /// Whether the file is a web page.
 fn is_web_page(path: &Path) -> bool {
     path.extension()
@@ -181,9 +245,9 @@ pub(super) fn spans(
     seen: &mut HashMap<String, Option<Found>>,
 ) -> Vec<LinkSpan> {
     let mut spans = Vec::new();
-    // Each line is cut once; the cuts serve the row's own links and the
-    // joins below.
+    // Each line is cut once for its own links; the joins are made of its words.
     let cuts: Vec<Vec<(usize, usize)>> = lines.iter().map(|line| cut(&line.text)).collect();
+    let row_words: Vec<Vec<(usize, usize)>> = lines.iter().map(|line| words(&line.text)).collect();
     for (line, cuts) in lines.iter().zip(&cuts) {
         for &(from, to) in cuts {
             link(&mut spans, line, from, to, cwd, home, seen);
@@ -195,7 +259,7 @@ pub(super) fn spans(
     // without one, is tried joined with that row's first word (and so on
     // over further rows, `heads`); only a join that exists on disk is a
     // link, so two lines that merely touch make none.
-    let heads = heads(lines, &cuts);
+    let heads = heads(lines, &row_words);
     let joined_from = spans.len();
     for (at, line) in lines.iter().enumerate() {
         let Some((next, head)) = lines.get(at + 1).zip(heads.get(at + 1).cloned().flatten()) else {
@@ -204,8 +268,8 @@ pub(super) fn spans(
         if !follows(next, line) {
             continue;
         }
-        for &(from, to) in &cuts[at] {
-            // A colon the cut left off is the start of a line suffix that
+        for &(from, to) in &row_words[at] {
+            // A colon the words left off is the start of a line suffix that
             // the lower row completes (`links.rs:` then `176-310`).
             let colon = line.text.get(to) == Some(&':');
             if !(colon || to == line.text.len() || line.text[to].is_whitespace()) {
@@ -417,8 +481,7 @@ mod tests {
         assert_eq!(
             shown,
             [
-                "see", "src/a.rs", "src/b.rs", "src/c.rs", "d.rs", "e.rs", "x", "f.rs", "g.rs",
-                "h.rs"
+                "src/a.rs", "src/b.rs", "src/c.rs", "d.rs", "e.rs", "f.rs", "g.rs", "h.rs"
             ]
         );
     }
@@ -432,10 +495,62 @@ mod tests {
             .iter()
             .map(|(s, e)| text[*s..*e].iter().collect())
             .collect();
-        assert_eq!(
-            shown,
-            ["done", "see", "a.rs:42", "b.rs:7:9", "c.rs", "tail", "d.rs"]
-        );
+        assert_eq!(shown, ["a.rs:42", "b.rs:7:9", "c.rs", "d.rs"]);
+    }
+
+    /// What a line's candidates say.
+    fn shown(text: &str) -> Vec<String> {
+        let chars: Vec<char> = text.chars().collect();
+        cut(&chars)
+            .iter()
+            .map(|(s, e)| chars[*s..*e].iter().collect())
+            .collect()
+    }
+
+    /// S11: a path after a word (`> tmp/readme.txt`), with every root Orca
+    /// knows, on both separators, with a line and a column.
+    #[test]
+    fn a_path_is_detected_from_its_root_on_both_separators() {
+        assert_eq!(shown("> tmp/readme.txt"), ["tmp/readme.txt"]);
+        for path in [
+            "./src/a.rs",
+            "../x/y.rs",
+            "~/a/b.rs",
+            "C:\\Users\\a\\b.rs",
+            "\\\\host\\share\\a.txt",
+            "a/b.rs:12:5",
+        ] {
+            assert_eq!(shown(&format!("at {path} now")), [path], "{path}");
+        }
+    }
+
+    /// S11: a match inside a URL scheme is no path (`psql:/a.sql:12` is not
+    /// a drive `l:` either), and what only wraps or trails is trimmed.
+    #[test]
+    fn a_match_inside_a_url_scheme_is_no_path_and_wrappers_are_trimmed() {
+        assert_eq!(shown("psql:/a.sql:12"), Vec::<String>::new());
+        assert_eq!(shown("https://x/y.rs"), Vec::<String>::new());
+        assert_eq!(shown("see (src/a.rs),"), ["src/a.rs"]);
+    }
+
+    /// S11: a bare name is a candidate only with a dot, 2 to 100 characters.
+    #[test]
+    fn a_bare_name_needs_a_dot() {
+        assert_eq!(shown("readme.txt"), ["readme.txt"]);
+        assert_eq!(shown("Makefile"), Vec::<String>::new());
+        assert_eq!(shown("a"), Vec::<String>::new());
+        assert_eq!(shown("see notes.md:3 now"), ["notes.md:3"]);
+    }
+
+    /// S11: a bare name is a link when it exists, also on a row with no
+    /// separator (which is not scanned for paths with one).
+    #[test]
+    fn a_bare_name_that_exists_is_a_link_on_a_row_without_a_separator() {
+        let dir = folder("bare", &["readme.txt", "Makefile"]);
+        assert_eq!(linked("readme.txt", &dir), [dir.join("readme.txt")]);
+        assert_eq!(linked("Makefile", &dir), Vec::<PathBuf>::new());
+        assert_eq!(linked("see readme.txt", &dir), [dir.join("readme.txt")]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
