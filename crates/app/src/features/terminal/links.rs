@@ -99,10 +99,10 @@ fn plain_url(token: &str) -> bool {
 
 /// The first and last grid row of the soft-wrapped logical line that
 /// `point` sits on: a line wrapped over more than 64 grid rows (minified
-/// logs) is too long to rebuild safely, so `None`. The pane's painted
-/// check compares the same span, so a link opens only while every row
-/// of its wrap still shows what the frame painted.
-pub(super) fn wrapped_span(term: &Crosswords<Listener>, point: Pos) -> Option<(Line, Line)> {
+/// logs) is too long to rebuild safely, so `None`. A token the click
+/// opens is rebuilt across the whole span, but the pane's painted check
+/// compares only the rows the token itself ends up on.
+fn wrapped_span(term: &Crosswords<Listener>, point: Pos) -> Option<(Line, Line)> {
     let grid = &term.grid;
     let columns = term.columns();
     let mut first = point.row.0;
@@ -126,13 +126,15 @@ pub(super) fn wrapped_span(term: &Crosswords<Listener>, point: Pos) -> Option<(L
     Some((Line(first), Line(last)))
 }
 
-/// The destination a modifier-click at `point` opens, `None` when the cell
-/// isn't a link. A plain-text URL is a whole whitespace-delimited token; a
-/// logical line wrapped over more than 64 grid rows (minified logs), or one
-/// whose rebuilt text would exceed 16,384 cells (the cap that binds first
-/// on very wide panes), is too long to rebuild safely, so nothing anywhere
-/// inside it opens.
-pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<String> {
+/// The destination a modifier-click at `point` opens, with the first and
+/// last grid row of the token it opens from — the pressed row for an
+/// OSC 8 label, the rows the rebuilt token occupies for plain text —
+/// `None` when the cell isn't a link. A plain-text URL is a whole
+/// whitespace-delimited token; a logical line wrapped over more than 64
+/// grid rows (minified logs), or one whose rebuilt text would exceed
+/// 16,384 cells (the cap that binds first on very wide panes), is too
+/// long to rebuild safely, so nothing anywhere inside it opens.
+pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<(String, Line, Line)> {
     let grid = &term.grid;
     let square = grid[point];
     let link = term.cell_hyperlink(point.row, point.col).or_else(|| {
@@ -142,24 +144,55 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<String>
     });
     if let Some(link) = link {
         // A concealed label (SGR 8 inside the OSC 8) paints nothing where
-        // it sits, and so does a label of only blank cells (spaces): the
-        // user presses a cell that shows nothing, so the destination it
-        // carries never opens — the same rule that keeps such a cell
-        // from joining a plain-text token.
+        // it sits: the user presses a cell that shows nothing, so the
+        // destination it carries never opens — the same rule that keeps
+        // such a cell from joining a plain-text token. A label of only
+        // blank cells (spaces) paints nothing either — but a blank cell
+        // inside a label that paints something, the space in `click
+        // here`, is part of what the pane shows, so it opens like any
+        // other cell of the label: the label is inert only when every
+        // cell of its contiguous run on the row is blank.
         let concealed = |pos: Pos| grid.style_of(&grid[pos]).flags.contains(StyleFlags::HIDDEN);
+        let wide_lead = square.wide() == Wide::Spacer && point.col.0 > 0;
+        let lead = wide_lead.then(|| Pos::new(point.row, Column(point.col.0 - 1)));
+        if concealed(point) || lead.is_some_and(concealed) {
+            return None;
+        }
+        // The run is the stretch of cells on the pressed row that carry
+        // this link's destination; a wide spacer resolves to the lead it
+        // completes, the cell the user sees pressed there, both for
+        // membership and for the blank it paints.
+        let destination = link.uri();
+        let resolved = |col: usize| {
+            let pos = Pos::new(point.row, Column(col));
+            if grid[pos].wide() == Wide::Spacer && col > 0 {
+                Pos::new(point.row, Column(col - 1))
+            } else {
+                pos
+            }
+        };
+        let in_run = |col: usize| {
+            let pos = resolved(col);
+            term.cell_hyperlink(pos.row, pos.col)
+                .is_some_and(|other| other.uri() == destination)
+        };
         let blank = |pos: Pos| {
             let square = grid[pos];
             square.is_bg_only() || matches!(square.c(), ' ' | '\0' | '\t')
         };
-        let wide_lead = square.wide() == Wide::Spacer && point.col.0 > 0;
-        // A wide spacer paints as half of its lead cell, so the lead is
-        // the cell the user sees pressed there.
-        let lead = wide_lead.then(|| Pos::new(point.row, Column(point.col.0 - 1)));
-        let pressed = lead.unwrap_or(point);
-        if concealed(point) || blank(pressed) || lead.is_some_and(|l| concealed(l) || blank(l)) {
+        let columns = term.columns();
+        let mut first = point.col.0;
+        while first > 0 && in_run(first - 1) {
+            first -= 1;
+        }
+        let mut last = point.col.0;
+        while last + 1 < columns && in_run(last + 1) {
+            last += 1;
+        }
+        if (first..=last).all(|col| blank(resolved(col))) {
             return None;
         }
-        return valid_http(link.uri()).then(|| link.uri().to_string());
+        return valid_http(destination).then(|| (destination.to_string(), point.row, point.row));
     }
     let columns = term.columns();
     let (first, last) = wrapped_span(term, point)?;
@@ -179,7 +212,11 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<String>
     let mut text = String::new();
     let mut clicked = None;
     let mut previous = 0;
+    // The byte offset each row of the span starts at, so the token the
+    // click opens maps back to the rows it occupies.
+    let mut row_starts = Vec::with_capacity((last.0 - first.0 + 1) as usize);
     for row in first.0..=last.0 {
+        row_starts.push(text.len());
         for col in 0..columns {
             let p = Pos::new(Line(row), Column(col));
             let square = grid[p];
@@ -230,7 +267,18 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<String>
         .find(char::is_whitespace)
         .map_or(text.len(), |i| clicked + i);
     let token = &text[start..end];
-    plain_url(token).then(|| token.to_owned())
+    if !plain_url(token) {
+        return None;
+    }
+    // The rows the token itself occupies: the row its first character
+    // was rebuilt from and the row its last one was, so the painted
+    // check compares only them — a URL whole on one row of a long
+    // wrapped line opens while that row shows what the frame painted,
+    // wherever the rest of the line has scrolled.
+    let token_first =
+        Line(first.0 + row_starts.partition_point(|offset| offset <= &start) as i32 - 1);
+    let token_last = Line(first.0 + row_starts.partition_point(|offset| offset < &end) as i32 - 1);
+    Some((token.to_owned(), token_first, token_last))
 }
 
 #[cfg(test)]
@@ -259,7 +307,7 @@ mod tests {
         term
     }
     fn at(term: &Crosswords<Listener>, row: i32, col: usize) -> Option<String> {
-        link_at(term, Pos::new(Line(row), Column(col)))
+        link_at(term, Pos::new(Line(row), Column(col))).map(|(url, _, _)| url)
     }
     fn osc(destination: &str, label: &str) -> String {
         format!("\x1b]8;;{destination}\x1b\\{label}\x1b]8;;\x1b\\")
@@ -469,6 +517,22 @@ mod tests {
         }
         let term = terminal(&osc("https://dest.test/x", "click"), 120);
         assert_eq!(at(&term, 0, 0).as_deref(), Some("https://dest.test/x"));
+    }
+
+    /// A blank cell inside an OSC 8 label the user can see is part of
+    /// what the pane paints — the space in `click here` — so it opens
+    /// the destination like the characters around it: only a label whose
+    /// whole run of cells on the row is blank paints nothing to click.
+    #[test]
+    fn a_blank_cell_inside_an_osc_8_label_opens_it() {
+        let term = terminal(&osc("https://dest.test/x", "click here"), 120);
+        for col in 0..10 {
+            assert_eq!(
+                at(&term, 0, col).as_deref(),
+                Some("https://dest.test/x"),
+                "{col}"
+            );
+        }
     }
 
     /// A concealed OSC 8 label (SGR 8 inside the link) paints nothing

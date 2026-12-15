@@ -1454,10 +1454,11 @@ impl TerminalView {
         let mut term = self.term.lock();
         let point = Pos::new(Line(row as i32 - term.display_offset() as i32), Column(col));
         // The press arms only when the link it looks up was painted: the
-        // line the pane's last frame painted at this cell must still be
-        // what the grid holds, on every row it wraps on. Output elsewhere
-        // in the pane doesn't matter; output that changed this line —
-        // before the pane has repainted it — leaves the press unarmed.
+        // rows the pane's last frame painted at this cell — the rows the
+        // link's own token occupies — must still be what the grid holds.
+        // Output elsewhere in the pane doesn't matter; output that
+        // changed those rows — before the pane has repainted them —
+        // leaves the press unarmed.
         self.link_press = if inside
             && event.modifiers.secondary(cx)
             && !event.modifiers.shift
@@ -1465,8 +1466,8 @@ impl TerminalView {
             && event.click_count == 1
         {
             links::link_at(&term, point)
-                .filter(|_| self.painted_link(&term, point))
-                .map(|url| {
+                .filter(|(_, first, last)| self.painted_link(&term, point, *first, *last))
+                .map(|(url, _, _)| {
                     // The pressed row in the grid's absolute row space,
                     // which scrolling keeps stable: to tell, at release and
                     // drag time, which line was pressed and whether
@@ -1560,8 +1561,7 @@ impl TerminalView {
                         // drag is cancelled rather than anchored on text
                         // the user never pressed, as the release is.
                         links::link_at(&term, Pos::new(anchor, Column(press.gesture.cell.1)))
-                            .as_deref()
-                            == Some(press.url.as_str())
+                            .is_some_and(|(url, _, _)| url == press.url)
                     })
                     .map(|anchor| {
                         term.selection = Some(Selection::new(
@@ -1595,29 +1595,39 @@ impl TerminalView {
         cx.notify();
     }
 
-    /// Whether the logical line a press on `point` lands on is the same in
-    /// the pane's painted frame as in the grid now, on every viewport row
-    /// the line wraps over: a press opens only the link the frame on
-    /// screen shows — whatever the shell has written elsewhere since that
-    /// frame doesn't matter, and output that changed this line before the
-    /// pane repainted it — on any row of its wrap, by re-wrapping it onto
-    /// another line, or by giving a cell a hyperlink destination the
-    /// frame didn't paint — leaves the link it painted gone. The frame's
-    /// rows are derived here, lazily, for the span's rows alone — and the
-    /// wrap coming into a plain-text span's first row compares too: when
+    /// Whether the link a press on `point` opens is the same in the pane's
+    /// painted frame as in the grid now, on every viewport row its token
+    /// occupies (`first`..`last`, the rows `link_at` rebuilt the token
+    /// from): a press opens only the link the frame on screen shows —
+    /// whatever the shell has written elsewhere since that frame doesn't
+    /// matter, and output that changed a row the token sits on before
+    /// the pane repainted it — by re-wrapping it onto another line, or
+    /// by giving a cell a hyperlink destination the frame didn't paint
+    /// — leaves the link it painted gone. Rows of the wrapped line
+    /// outside the token's own don't matter: a URL whole on one row of
+    /// a long wrapped line opens while that row shows what the frame
+    /// painted, wherever the rest of the line has scrolled. The frame's
+    /// rows are derived here, lazily, for the token's rows alone — and
+    /// the wrap coming into the token's first row compares too: when
     /// the frame painted the row above, its wrap flag must still match,
     /// so a program clearing that row unglues the token before the pane
     /// repaints and the press disarms.
     ///
     /// An OSC 8 hyperlink is the exception: its destination lives in the
-    /// pressed cell's extras, not in the text a wrap rebuilds, so when the
-    /// pressed cell (or the wide lead it completes) carries one, the check
-    /// compares the pressed row alone — a link on a line that continues
-    /// outside the view, or whose other wrapped rows changed since the
-    /// frame, still opens while its own row shows what the frame painted.
-    /// A plain-text token, rebuilt across the whole wrap, keeps the
-    /// whole-span comparison.
-    fn painted_link(&self, term: &Crosswords<Listener>, point: Pos) -> bool {
+    /// pressed cell's extras, not in the text a wrap rebuilds, so when
+    /// the pressed cell (or the wide lead it completes) carries one, the
+    /// span it gets is the pressed row alone — a link on a line that
+    /// continues outside the view, or whose other wrapped rows changed
+    /// since the frame, still opens while its own row shows what the
+    /// frame painted. A plain-text token, rebuilt across the wrap,
+    /// compares every row it occupies.
+    fn painted_link(
+        &self,
+        term: &Crosswords<Listener>,
+        point: Pos,
+        first: Line,
+        last: Line,
+    ) -> bool {
         let carries_hyperlink = term
             .cell_hyperlink(point.row, point.col)
             .or_else(|| {
@@ -1626,14 +1636,6 @@ impl TerminalView {
                     .flatten()
             })
             .is_some();
-        let (first, last) = if carries_hyperlink {
-            (point.row, point.row)
-        } else {
-            let Some((first, last)) = links::wrapped_span(term, point) else {
-                return false;
-            };
-            (first, last)
-        };
         let painted = Arc::clone(&self.painted_frame.borrow());
         let grid = &term.grid;
         let offset = term.display_offset() as i32;
@@ -1683,18 +1685,18 @@ impl TerminalView {
             && (carries_hyperlink || {
                 // The incoming soft-wrap boundary is part of the line a
                 // plain-text token rebuilds from: when the frame painted
-                // the row just above the span's first row, its wrap flag
+                // the row just above the token's first row, its wrap flag
                 // must still match the grid's — clearing that row removes
                 // the wrap that glued a non-URL token onto the URL the
                 // press now rebuilds, so the press disarms before the
-                // repaint, the same re-wrapped-line rule the span's own
+                // repaint, the same re-wrapped-line rule the token's own
                 // rows enforce.
                 let above = first.0 - 1;
                 let viewport = above + offset;
                 // The row above the frame's viewport is one it never
                 // painted, so its boundary vouches for nothing either
-                // way — the span's own rows already rejected any wrap the
-                // frame missed.
+                // way — the token's own rows already rejected any wrap
+                // the frame missed.
                 viewport < 0
                     || painted
                         .rows
@@ -1731,8 +1733,9 @@ impl TerminalView {
                 && (row, col) == press.gesture.cell
                 && released_absolute == press.absolute
                 && pressed_line(&term, &press).is_some()
-                && links::link_at(&term, released).as_deref() == Some(press.url.as_str())
-                && self.painted_link(&term, released);
+                && links::link_at(&term, released).is_some_and(|(url, first, last)| {
+                    url == press.url && self.painted_link(&term, released, first, last)
+                });
             drop(term);
             if opens {
                 external::open(&press.url, cx);
@@ -4254,6 +4257,92 @@ mod tests {
             cx.opened_url(),
             None,
             "a link starting above the view opens nothing"
+        );
+    }
+
+    /// A URL whole on one visible row of a wrapped line whose earlier
+    /// rows scrolled above the view opens: the painted check covers the
+    /// rows the token itself occupies, not the rest of its logical line
+    /// — the frame painted the row the URL sits on, so it vouches for
+    /// the link it shows there, wherever the rest of the wrap has gone.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_click_on_a_url_whole_on_a_visible_row_of_a_wrap_that_scrolled_above_opens_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, mut cx, origin, cell) = link_pane(cx, "");
+        let (lines, columns) = cx.update(|_, cx| {
+            let geometry = view.read(cx).geometry.borrow();
+            (geometry.lines, geometry.columns)
+        });
+        assert!(
+            columns > 24,
+            "the pane is wide enough to keep the URL whole"
+        );
+        // A logical line wrapping over exactly four rows — `prefix`, a
+        // space, then the URL fill the four rows to the cell, whatever
+        // the pane's width — with the URL whole on the wrap's last row.
+        let url = format!("https://e.test/{}x", "a".repeat(columns / 4));
+        assert!(url.len() < columns, "the URL stays whole on one row");
+        let line = format!("{} {url}", "l".repeat(4 * columns - 1 - url.len()));
+        // The wrapped line sits in history with a screen of lines below
+        // it, so the view can scroll back until the wrap's first row is
+        // above the view and its last three rows stay on screen.
+        cx.update(|_, cx| {
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(
+                &mut *term,
+                format!(
+                    "{}{line}\r\n{}",
+                    "filler line here\r\n".repeat(lines),
+                    "tail line here\r\n".repeat(lines),
+                )
+                .as_bytes(),
+            );
+        });
+        cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        cx.update(|_, cx| {
+            view.read(cx).term.lock().scroll_display(Scroll::Delta(4));
+        });
+        cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        // The wrap's first row sits one row above the view; the URL is
+        // whole on the wrap's last row, the view's third.
+        let offset = cx.update(|_, cx| view.read(cx).term.lock().display_offset());
+        assert_eq!(offset, 4, "the view scrolled back four rows");
+        let (wraps, ends, starts_url) = cx.update(|_, cx| {
+            use rio_vt::crosswords::pos::{Column, Line};
+            let term = view.read(cx).term.clone();
+            let term = term.lock();
+            (
+                term.grid[Line(-5)][Column(columns - 1)].wrapline(),
+                term.grid[Line(-2)][Column(columns - 1)].wrapline(),
+                term.grid[Line(-2)][Column(columns - url.len())].c() == 'h',
+            )
+        });
+        assert!(wraps, "the wrap's first row is above the view");
+        assert!(!ends, "the URL's row ends the wrap");
+        assert!(starts_url, "the URL is whole on the wrap's last row");
+        // The press lands on the URL, the view's third row.
+        let at = origin
+            + point(
+                cell.width * (columns as f32 - url.len() as f32 / 2.),
+                cell.height * 2. + cell.height / 2.,
+            );
+        let modifier = link_modifier(&mut cx);
+        cx.simulate_click(at, modifier);
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some(url.as_str()),
+            "a URL whole on a painted row opens despite the wrap above"
         );
     }
 
