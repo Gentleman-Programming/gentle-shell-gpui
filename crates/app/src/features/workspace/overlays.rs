@@ -99,6 +99,7 @@ impl Workspace {
             .map(|index| {
                 let space = &self.spaces[index];
                 WorkspaceRow {
+                    id: space.id,
                     index,
                     name: space.name.clone(),
                     tabs: space.tabs.len(),

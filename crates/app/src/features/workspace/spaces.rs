@@ -34,13 +34,14 @@ impl Workspace {
     pub(super) fn push_space(&mut self, name: Option<String>, root: PathBuf) -> usize {
         let base = name.unwrap_or_else(|| ui::split_path(&root).1);
         let name = workspaces::unique_name(self.spaces.iter().map(|s| s.name.as_str()), &base);
+        let space = Space::new(name, root);
         // A workspace that comes while the sidebar's order is frozen
         // appends at the end of the frozen rows, in arrival order.
-        self.workspace_order_view.arrived(&name);
+        self.workspace_order_view.arrived(&space.id);
         // The list changed: a keyboard cycle's captured order no longer
         // describes it.
         self.workspace_cycle = None;
-        self.spaces.push(Space::new(name, root));
+        self.spaces.push(space);
         self.spaces.len() - 1
     }
 
@@ -405,20 +406,21 @@ impl Workspace {
         let name = workspaces::unique_name(others, &name);
         let mut committed = None;
         if let Some(space) = self.spaces.get_mut(index) {
-            // The freeze keys rows by name: re-key it, so the renamed row
-            // keeps its frozen place instead of dropping to the end.
-            self.workspace_order_view.rename(&space.name, &name);
             space.name = name.clone();
-            committed = Some(name);
+            committed = Some((space.id, name));
         }
         // Every committed rename reaches an open switcher from here — the
         // switcher's own (which stays open), the CLI's (`gsd workspace
         // rename`) and the sidebar's rename field — so its row takes the
         // committed name, keeping its place on the next refresh instead of
-        // dropping and appending the renamed workspace as new.
-        if let (Some(name), Some((Overlay::Palette(view), _))) = (committed, &self.overlay) {
+        // dropping and appending the renamed workspace as new. The row is
+        // named by the workspace's id — its identity, which a deletion
+        // behind the switcher or a duplicate name never confuses — not by
+        // the index the rename was given, which a deletion may have
+        // compacted away from the rows' cached ones.
+        if let (Some((id, name)), Some((Overlay::Palette(view), _))) = (committed, &self.overlay) {
             let view = view.clone();
-            view.update(cx, |view, cx| view.workspace_renamed(index, name, cx));
+            view.update(cx, |view, cx| view.workspace_renamed(id, name, cx));
         }
         self.schedule_save(cx);
         cx.notify();
@@ -487,10 +489,10 @@ impl Workspace {
             self.switch_workspace(next, window, cx);
         }
         let space = self.spaces.remove(index);
-        // The freeze keys rows by name: the deleted workspace's name
-        // leaves it with the row, so a workspace that later reuses the
-        // name appends instead of taking the gone row's frozen place.
-        self.workspace_order_view.removed(&space.name);
+        // The freeze keys rows by the workspace's id: the deleted one's id
+        // leaves with the row, so a workspace that later reuses the name
+        // appends instead of taking the gone row's frozen place.
+        self.workspace_order_view.removed(&space.id);
         // The list changed: a keyboard cycle's captured order no longer
         // describes it.
         self.workspace_cycle = None;
@@ -517,6 +519,18 @@ impl Workspace {
                 gentle_core::workspaces::adjust_workspace_index_after_delete(sel.space, index);
             super::tab_panel::remap_selection_space(Some(sel), moved)
         });
+        // A workspace deleted behind an open switcher (the CLI's `remove
+        // --force`, or its own row's trash behind the confirm dialog)
+        // compacts the live indices while its cached rows still hold the
+        // ones it opened with: refresh them, so the deleted one's row
+        // drops, the survivors' rows take their live indices back, and a
+        // rename or Enter behind the switcher names the workspace it
+        // should — the merge keeps each surviving row's place and the
+        // highlight follows the workspace it was on.
+        if let Some((Overlay::Palette(view), _)) = &self.overlay {
+            let (view, rows) = (view.clone(), self.workspace_rows(cx));
+            view.update(cx, |view, cx| view.set_workspaces(rows, cx));
+        }
         self.schedule_save(cx);
         cx.notify();
     }
@@ -1096,10 +1110,10 @@ mod tests {
     }
 
     /// Renaming a workspace keeps its row where it was drawn, frozen or
-    /// not: the freeze keys rows by name, so a rename re-keys it in place
-    /// under a sorted order instead of dropping the row to the end, and
-    /// Manual never freezes at all — nothing moves a row there on its
-    /// own.
+    /// not: the freeze keys rows by the workspace's id, which a rename
+    /// never touches, so the row stays frozen in its place under a
+    /// sorted order instead of dropping to the end, and Manual never
+    /// freezes at all — nothing moves a row there on its own.
     #[gpui::test]
     fn a_renamed_workspace_keeps_its_row(cx: &mut TestAppContext) {
         use gentle_core::workspaces::WorkspaceOrder;
@@ -1210,6 +1224,74 @@ mod tests {
             assert_eq!(
                 ws.current, 1,
                 "Enter opens the renamed workspace, not the row that took its place"
+            );
+        });
+    }
+
+    /// A workspace deleted behind the switcher (the CLI's `remove
+    /// --force`) compacts the live indices, while the switcher's cached
+    /// rows still hold the ones it opened with; the rename that follows
+    /// (`gsd workspace rename gamma delta`) is given the live index, which
+    /// would name another workspace's cached row (beta's). The rename
+    /// matches the row by the workspace's id and the deletion refreshes
+    /// the switcher's rows, so the highlighted row stays the workspace the
+    /// arrows picked and Enter opens it.
+    #[gpui::test]
+    fn a_delete_then_rename_behind_the_switcher_keep_the_picked_row(cx: &mut TestAppContext) {
+        use crate::features::palette::Category;
+
+        use super::super::render::tests::drawn_workspaces;
+        let space = |name: &str| Space::new(name.into(), std::env::temp_dir());
+        let (ws, mut cx) = drawn_workspaces(
+            cx,
+            vec![space("alpha"), space("beta"), space("gamma")],
+            1,
+            1000.,
+            1.,
+        );
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        // The switcher opens on Workspaces; the arrows pick gamma.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.open_palette(Category::Workspaces, window, cx)
+            })
+        });
+        draw(&mut cx);
+        cx.simulate_keystrokes("down");
+        cx.simulate_keystrokes("down");
+        draw(&mut cx);
+        // Behind the switcher: alpha is removed (its live indices compact
+        // to beta 0, gamma 1) and gamma is renamed through the live index
+        // 1 — beta's cached one.
+        cx.update(|window, cx| ws.update(cx, |ws, cx| ws.delete_workspace(0, window, cx)));
+        cx.run_until_parked();
+        cx.update(|_, cx| ws.update(cx, |ws, cx| ws.rename_workspace(1, "delta".into(), cx)));
+        cx.run_until_parked();
+        // The next background refresh carries the committed names, as the
+        // activity listener does for an open switcher.
+        cx.update(|_, cx| {
+            ws.update(cx, |ws, cx| {
+                if let Some((Overlay::Palette(view), _)) = &ws.overlay {
+                    let (view, rows) = (view.clone(), ws.workspace_rows(cx));
+                    view.update(cx, |view, cx| view.set_workspaces(rows, cx));
+                }
+            })
+        });
+        draw(&mut cx);
+        // Enter opens the workspace the arrows picked: the renamed one,
+        // not the row that took its cached index.
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        ws.read_with(&cx, |ws, _| {
+            assert!(ws.overlay.is_none(), "Enter closed the switcher");
+            assert_eq!(
+                ws.spaces[ws.current].name, "delta",
+                "Enter opens the renamed workspace, not another row"
             );
         });
     }
@@ -1420,7 +1502,85 @@ mod tests {
         );
     }
 
-    /// A deleted workspace's name leaves the frozen order with it: a new
+    /// Two workspaces can share a name — a hand-edited `workspaces.json`;
+    /// the app itself never writes one. Each keeps its own frozen place:
+    /// the freeze keys rows by each workspace's stable id, so a replay
+    /// matches the same row again, never the first one with the same
+    /// name. A fresh order that is not the saved list's own shows it.
+    #[gpui::test]
+    fn duplicate_names_keep_their_own_frozen_places(cx: &mut TestAppContext) {
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        use crate::features::workspace::workspace_order;
+        let space = |name: &str, last_active: u64| {
+            let mut space = Space::new(name.into(), std::env::temp_dir());
+            space.last_active = last_active;
+            space
+        };
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        // A (20), A (30), B (10): Last activity draws the second A first.
+        with_workspace(
+            cx,
+            vec![space("A", 20), space("A", 30), space("B", 10)],
+            0,
+            |ws, _window, cx| {
+                assert_eq!(ws.drawn_workspace_order(cx), vec![1, 0, 2]);
+                // The pointer over the sidebar freezes the drawn order.
+                ws.workspace_order_hover(true, cx);
+                assert_eq!(
+                    ws.drawn_workspace_order(cx),
+                    vec![1, 0, 2],
+                    "the freeze holds the rows it froze, the two equal ones included"
+                );
+                // A later stamp doesn't swap the two equal rows under the
+                // pointer.
+                ws.spaces[0].last_active = 40;
+                assert_eq!(ws.drawn_workspace_order(cx), vec![1, 0, 2]);
+                // Leaving applies the fresh order again.
+                ws.workspace_order_hover(false, cx);
+                assert_eq!(ws.drawn_workspace_order(cx), vec![0, 1, 2]);
+            },
+        );
+    }
+
+    /// Deleting one of two workspaces that share a name takes only that
+    /// row's frozen place with it: the survivor keeps its own place,
+    /// instead of both leaving the freeze and the survivor drawing after
+    /// the rows it was frozen ahead of.
+    #[gpui::test]
+    fn deleting_one_of_two_equal_names_keeps_the_survivors_place(cx: &mut TestAppContext) {
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        use crate::features::workspace::workspace_order;
+        let space = |name: &str, last_active: u64| {
+            let mut space = Space::new(name.into(), std::env::temp_dir());
+            space.last_active = last_active;
+            space
+        };
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        // A (20), A (30), B (10), drawn as the second A, the first A, B.
+        with_workspace(
+            cx,
+            vec![space("A", 20), space("A", 30), space("B", 10)],
+            1,
+            |ws, window, cx| {
+                assert_eq!(ws.drawn_workspace_order(cx), vec![1, 0, 2]);
+                ws.workspace_order_hover(true, cx);
+                // The first A in the saved list is deleted — the row drawn
+                // second; the survivor — drawn first — keeps the first
+                // frozen place.
+                ws.delete_workspace(0, window, cx);
+                assert_eq!(
+                    ws.drawn_workspace_order(cx),
+                    vec![0, 1],
+                    "the surviving A keeps the first frozen place, B after it"
+                );
+                assert_eq!(ws.spaces[0].name, "A");
+            },
+        );
+    }
+
+    /// A deleted workspace's id leaves the frozen order with it: a new
     /// workspace that reuses the name appends at the end instead of taking
     /// the gone row's frozen place, and a rename onto the name keeps the
     /// renamed row's place without drawing any row twice.

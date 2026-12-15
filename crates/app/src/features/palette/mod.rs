@@ -13,7 +13,7 @@ use gentle_core::command_key;
 use gentle_core::commands::Screen;
 use gentle_core::fuzzy::{FileEntry, Needle};
 
-use crate::features::workspaces::{LayoutPreset, TabLayout};
+use crate::features::workspaces::{LayoutPreset, TabLayout, WorkspaceId};
 use crate::shared::language;
 
 mod commands;
@@ -234,6 +234,11 @@ impl Category {
 /// A workspace as the switcher lists it.
 #[derive(Clone, Debug)]
 pub struct WorkspaceRow {
+    /// The workspace's stable identity: what a row is matched by across
+    /// refreshes — a name changes (a rename) and can repeat (a hand-edited
+    /// `workspaces.json`), an index shifts (a deletion behind the
+    /// switcher), the id never does.
+    pub id: WorkspaceId,
     /// Index in the window's workspace list.
     pub index: usize,
     pub name: String,
@@ -452,46 +457,84 @@ impl PaletteView {
     /// rows in the order the switcher shows them — a background reorder
     /// must not move the highlight to another workspace — with their
     /// details updated; workspaces that came append at the end, ones that
-    /// are gone drop. A row is matched by its workspace's name — its
-    /// identity, unique among them and stable when a workspace closing
-    /// behind the switcher compacts the saved indices — not by that index,
-    /// so the survivors keep their places and the highlight stays on the
-    /// workspace the arrows picked. Each refreshed workspace is matched
-    /// once, so a name two rows share (a typed rename that collides, a
-    /// hand-edited `workspaces.json`) can't claim one workspace for two
-    /// rows; a rename follows the name the workspace committed
+    /// are gone drop. A row is matched by its workspace's id — its
+    /// identity, which a rename or a duplicate name never confuses and
+    /// which stays put when a workspace closing behind the switcher
+    /// compacts the saved indices — not by that index, so the survivors
+    /// keep their places and the highlight stays on the workspace the
+    /// arrows picked. Each refreshed workspace is matched once; a rename
+    /// follows the id the workspace keeps
     /// ([`Self::workspace_renamed`]), so the renamed row keeps its place.
+    /// The highlight follows the workspace it was on, wherever the merged
+    /// rows draw it now — not the position it sat at.
     pub fn set_workspaces(&mut self, workspaces: Vec<WorkspaceRow>, cx: &mut Context<Self>) {
+        let picked = self.picked_workspace();
         let mut came = workspaces;
         let mut merged: Vec<WorkspaceRow> = self
             .workspaces
             .iter()
             .filter_map(|shown| {
-                let at = came.iter().position(|row| row.name == shown.name)?;
+                let at = came.iter().position(|row| row.id == shown.id)?;
                 Some(came.remove(at))
             })
             .collect();
         merged.extend(came);
         self.workspaces = merged;
         self.refresh_rows(cx);
+        self.restore_picked(picked);
         cx.notify();
     }
 
-    /// The workspace committed `name` for the workspace at `index` —
-    /// from wherever the rename came: the switcher's own, the CLI (`gsd
-    /// workspace rename`), the sidebar's rename field. The workspace makes
-    /// the name unique itself (renaming `beta` to `alpha` when another
-    /// workspace has it commits `alpha 2`), and a row's name is its
-    /// identity across refreshes, so the row takes the committed name —
-    /// keeping its place — instead of the typed one (a rename behind the
-    /// switcher: the old name), which no refresh will ever carry: the
-    /// merge would drop the row and append the renamed workspace as new.
-    pub fn workspace_renamed(&mut self, index: usize, name: String, cx: &mut Context<Self>) {
-        if let Some(row) = self.workspaces.iter_mut().find(|row| row.index == index) {
+    /// The workspace committed `name` — from wherever the rename came:
+    /// the switcher's own, the CLI (`gsd workspace rename`), the sidebar's
+    /// rename field. The workspace makes the name unique itself (renaming
+    /// `beta` to `alpha` when another workspace has it commits `alpha 2`), so
+    /// the row takes the committed name — keeping its place — instead of the
+    /// typed one, which no refresh will ever carry: the merge would drop the
+    /// row and append the renamed workspace as new. The row is matched by
+    /// the workspace's id — its identity, which a deletion behind the
+    /// switcher, a duplicate name or the rename itself never confuses. The
+    /// highlight follows the workspace it sat on, wherever the rebuilt rows
+    /// draw it: the new name may no longer match the query, shifting the
+    /// rows after it, and a position kept as a number would land on another
+    /// workspace.
+    pub fn workspace_renamed(&mut self, id: WorkspaceId, name: String, cx: &mut Context<Self>) {
+        let picked = self.picked_workspace();
+        if let Some(row) = self.workspaces.iter_mut().find(|row| row.id == id) {
             row.name = name;
         }
         self.refresh_rows(cx);
+        self.restore_picked(picked);
         cx.notify();
+    }
+
+    /// The highlighted row's workspace, by its id — or `None` when the
+    /// highlight sits on a row that is not a workspace (a command, a
+    /// recent folder, the browse row).
+    fn picked_workspace(&self) -> Option<WorkspaceId> {
+        let row = self.rows.get(self.selected)?;
+        row.workspace
+            .and_then(|index| self.workspaces.iter().find(|w| w.index == index))
+            .map(|w| w.id)
+    }
+
+    /// Put the highlight back on the workspace it was on, wherever the
+    /// rebuilt rows draw it now. A rebuild can drop or add rows and
+    /// shift every row after the gap, so a position kept as a number
+    /// would name another workspace; a workspace whose row is gone
+    /// leaves the highlight where the rebuild left it.
+    fn restore_picked(&mut self, picked: Option<WorkspaceId>) {
+        if let Some(id) = picked
+            && let Some(at) = self.rows.iter().position(|row| {
+                row.workspace.is_some_and(|index| {
+                    self.workspaces
+                        .iter()
+                        .any(|w| w.index == index && w.id == id)
+                })
+            })
+        {
+            self.selected = at;
+        }
     }
 }
 

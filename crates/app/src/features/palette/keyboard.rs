@@ -74,10 +74,11 @@ impl PaletteView {
         };
         let name = state.read(cx).value().trim().to_string();
         if commit && !name.is_empty() {
-            if let Some(row) = self.workspaces.iter_mut().find(|w| w.index == index) {
-                row.name = name.clone();
-            }
-            self.refresh_rows(cx);
+            // The row keeps the name it had until the workspace reports the
+            // committed one ([`PaletteView::workspace_renamed`]): the commit
+            // can make the name unique (`beta` → `alpha` commits `alpha 2`),
+            // and the row must stay findable by the name the workspace
+            // knew.
             cx.emit(PaletteEvent::Run(PaletteAction::RenameWorkspace {
                 index,
                 name,

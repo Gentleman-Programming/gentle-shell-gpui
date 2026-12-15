@@ -7,15 +7,16 @@
 //! keep their own order; a drag while sorted first makes the shown order
 //! the manual one and moves in it. While the pointer is over the sidebar
 //! the drawn order is frozen, so no row moves under a click
-//! ([`FrozenOrder`]): frozen by each workspace's name — unique among them
-//! by the same rule that names them, and stable across a drag's reorder,
-//! which indices are not — the freeze follows identities, not positions,
-//! re-keys in place when a workspace is renamed, drops a deleted
-//! workspace's name with its row, keeps a workspace that arrives at the
-//! place it first drew, and outlives the `hover(false)` gpui reports when
-//! a drag starts, until the drag ends. Manual never freezes: nothing can
-//! move a row there on its own. A run of Next / Previous walks one order,
-//! the one drawn when the run began ([`Workspace::step_workspace`]).
+//! ([`FrozenOrder`]): frozen by each workspace's saved id — which a rename
+//! never changes and no other workspace shares, so a hand-edited
+//! `workspaces.json` that repeats a name still keys each row of its own —
+//! and stable across a drag's reorder, which indices are not — the freeze
+//! follows identities, not positions, drops a deleted workspace's id with
+//! its row, keeps a workspace that arrives at the place it first drew, and
+//! outlives the `hover(false)` gpui reports when a drag starts, until the
+//! drag ends. Manual never freezes: nothing can move a row there on its
+//! own. A run of Next / Previous walks one order, the one drawn when the
+//! run began ([`Workspace::step_workspace`]).
 
 use gentle_core::workspaces::{TabOrder, WorkspaceOrder, WorkspaceStamps, workspace_display_order};
 
@@ -89,11 +90,11 @@ impl Workspace {
         workspace_display_order(&stamps, choice(cx))
     }
 
-    /// The workspaces' keys for the freeze ([`FrozenOrder`]): their names,
-    /// unique among them by the same rule that picks a name nobody else
-    /// uses, and stable across a drag's reorder, which indices are not.
-    fn workspace_order_keys(&self) -> Vec<String> {
-        self.spaces.iter().map(|space| space.name.clone()).collect()
+    /// The workspaces' keys for the freeze ([`FrozenOrder`]): their saved
+    /// ids, which a rename never changes and no other workspace shares, so
+    /// each row keys its own place however the names repeat or change.
+    fn workspace_order_keys(&self) -> Vec<WorkspaceId> {
+        self.spaces.iter().map(|space| space.id).collect()
     }
 
     /// The pointer entered or left the tab sidebar: entering freezes the

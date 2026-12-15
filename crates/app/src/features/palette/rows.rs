@@ -447,7 +447,9 @@ mod tests {
 
     use std::path::PathBuf;
 
-    use super::super::{Category, PaletteAction, PaletteInput, PaletteView, WorkspaceRow};
+    use super::super::{
+        Category, PaletteAction, PaletteInput, PaletteView, WorkspaceId, WorkspaceRow,
+    };
     use crate::features::workspaces::TabLayout;
 
     fn workspaces(cx: &mut TestAppContext) -> (Entity<PaletteView>, &mut VisualTestContext) {
@@ -494,6 +496,7 @@ mod tests {
     #[gpui::test]
     fn recent_folders_follow_the_workspaces(cx: &mut TestAppContext) {
         let alpha = WorkspaceRow {
+            id: 1,
             index: 0,
             name: "alpha".into(),
             tabs: 1,
@@ -576,6 +579,7 @@ mod tests {
     #[gpui::test]
     fn workspace_rows_keep_the_order_they_were_given(cx: &mut TestAppContext) {
         let row = |index: usize, name: &str| WorkspaceRow {
+            id: index as WorkspaceId + 1,
             index,
             name: name.into(),
             tabs: 1,
@@ -624,6 +628,7 @@ mod tests {
     #[gpui::test]
     fn an_open_switcher_keeps_its_highlight_through_a_reorder(cx: &mut TestAppContext) {
         let row = |index: usize, name: &str, tabs: usize| WorkspaceRow {
+            id: index as WorkspaceId + 1,
             index,
             name: name.into(),
             tabs,
@@ -685,26 +690,28 @@ mod tests {
     /// arrows picked.
     #[gpui::test]
     fn a_workspace_closing_behind_the_switcher_keeps_the_rows(cx: &mut TestAppContext) {
-        let row = |index: usize, name: &str| WorkspaceRow {
+        let row = |id: WorkspaceId, index: usize, name: &str| WorkspaceRow {
+            id,
             index,
             name: name.into(),
             tabs: 1,
             current: index == 0,
             activity: Default::default(),
         };
-        // The switcher drew gamma (saved 2) first, then alpha (0, current)
-        // and beta (1); the highlight sits on gamma.
+        // The switcher drew gamma (id 3, saved 2) first, then alpha (1,
+        // 0, current) and beta (2, 1); the highlight sits on gamma.
         let (view, cx) = open(
             cx,
             Category::Workspaces,
-            vec![row(2, "gamma"), row(0, "alpha"), row(1, "beta")],
+            vec![row(3, 2, "gamma"), row(1, 0, "alpha"), row(2, 1, "beta")],
             Vec::new(),
         );
         view.update(cx, |this, cx| {
             assert_eq!(this.selected, 0);
             // Alpha's last tab exits: it closes behind the switcher and
-            // the saved indices compact — beta is 0 now, gamma 1.
-            this.set_workspaces(vec![row(1, "gamma"), row(0, "beta")], cx);
+            // the saved indices compact — beta is 0 now, gamma 1 — while
+            // each survivor keeps its id.
+            this.set_workspaces(vec![row(3, 1, "gamma"), row(2, 0, "beta")], cx);
             let switched: Vec<(usize, &str)> = this
                 .rows
                 .iter()
@@ -733,6 +740,7 @@ mod tests {
     #[gpui::test]
     fn a_rename_colliding_with_another_workspace_keeps_one_row_each(cx: &mut TestAppContext) {
         let row = |index: usize, name: &str| WorkspaceRow {
+            id: index as WorkspaceId + 1,
             index,
             name: name.into(),
             tabs: 1,
@@ -753,8 +761,9 @@ mod tests {
             state.update(cx, |state, cx| state.set_value("alpha", window, cx));
             this.press_enter(window, cx);
             // What the workspace does with the committed name, before the
-            // next background refresh.
-            this.workspace_renamed(1, "alpha 2".into(), cx);
+            // next background refresh: the row is named by the
+            // workspace's id, not by the name it held.
+            this.workspace_renamed(2, "alpha 2".into(), cx);
             // The background refresh, with the committed names.
             this.set_workspaces(
                 vec![row(0, "alpha"), row(1, "alpha 2"), row(2, "gamma")],
@@ -773,6 +782,82 @@ mod tests {
                     (2, "gamma".into()),
                 ],
                 "one row per workspace, the renamed one keeping its place"
+            );
+        });
+    }
+
+    /// A rename behind a search keeps the highlight on the workspace it
+    /// was on: the new name may no longer match the query, so the rows
+    /// after it shift up — a position kept as a number would land on
+    /// another workspace and Enter would open it.
+    #[gpui::test]
+    fn a_rename_behind_a_search_keeps_the_highlighted_workspace(cx: &mut TestAppContext) {
+        let row = |index: usize, name: &str| WorkspaceRow {
+            id: index as WorkspaceId + 1,
+            index,
+            name: name.into(),
+            tabs: 1,
+            current: index == 0,
+            activity: Default::default(),
+        };
+        let (view, cx) = open(
+            cx,
+            Category::Workspaces,
+            vec![row(0, "oak"), row(1, "tar"), row(2, "beta")],
+            Vec::new(),
+        );
+        // The search matches all three; the arrows highlight tar.
+        search(&view, "a", cx);
+        view.update(cx, |this, cx| {
+            let at = this
+                .rows
+                .iter()
+                .position(|row| row.title == "tar")
+                .expect("tar matches the search");
+            this.selected = at;
+            // The CLI renames oak behind the switcher: its new name no
+            // longer matches, so the rows after it shift up.
+            this.workspace_renamed(1, "zz".into(), cx);
+            assert_eq!(this.rows[this.selected].title, "tar");
+            assert_eq!(
+                this.rows[this.selected].action,
+                PaletteAction::SwitchWorkspace(1),
+                "the highlight stays on the workspace the arrows picked"
+            );
+        });
+    }
+
+    /// A refresh that drops a row (a workspace deleted behind the
+    /// switcher) keeps the highlight on the workspace it was on: the rows
+    /// after the gap shift up, so a position kept as a number would land
+    /// on another workspace and Enter would open it.
+    #[gpui::test]
+    fn a_refresh_dropping_a_row_keeps_the_highlighted_workspace(cx: &mut TestAppContext) {
+        let row = |id: WorkspaceId, index: usize, name: &str| WorkspaceRow {
+            id,
+            index,
+            name: name.into(),
+            tabs: 1,
+            current: index == 0,
+            activity: Default::default(),
+        };
+        let (view, cx) = open(
+            cx,
+            Category::Workspaces,
+            vec![row(1, 0, "alpha"), row(2, 1, "beta"), row(3, 2, "gamma")],
+            Vec::new(),
+        );
+        view.update(cx, |this, cx| {
+            // The highlight sits on beta.
+            this.selected = 1;
+            // Alpha is deleted behind the switcher: its row drops and
+            // the saved indices compact, the survivors keeping their ids.
+            this.set_workspaces(vec![row(2, 0, "beta"), row(3, 1, "gamma")], cx);
+            assert_eq!(this.rows[this.selected].title, "beta");
+            assert_eq!(
+                this.rows[this.selected].action,
+                PaletteAction::SwitchWorkspace(0),
+                "the highlight stays on the workspace the arrows picked"
             );
         });
     }

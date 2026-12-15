@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::{SavedPane, SavedState};
+use super::{SavedPane, SavedState, fresh_workspace_id};
 
 fn file_path() -> Option<PathBuf> {
     crate::shared::data_dir::app().map(|dir| dir.join("workspaces.json"))
@@ -13,7 +13,8 @@ fn file_path() -> Option<PathBuf> {
 /// The saved list; empty when there is none or it can't be read. Folders a
 /// build before #199 saved inside gentle-ai's managed install come back at
 /// the profile, where a launch inside the install opens now
-/// ([`super::heal_installed_roots`], `cli::default_cwd`).
+/// ([`super::heal_installed_roots`], `cli::default_cwd`). A file from before
+/// workspace ids existed gets one backfilled per workspace, each distinct.
 pub fn load() -> SavedState {
     let mut state = file_path()
         .and_then(|path| load_from(&path))
@@ -21,7 +22,19 @@ pub fn load() -> SavedState {
     if let (Some(install), Some(home)) = (pi_rpc::managed_install_root(), dirs::home_dir()) {
         super::heal_installed_roots(&mut state, &install, &home, cfg!(windows));
     }
+    backfill_ids(&mut state);
     state
+}
+
+/// A workspace saved without an id (a file from before they existed)
+/// gets a fresh one; the next save writes them. One already saved keeps
+/// it, whatever its name does since.
+pub(super) fn backfill_ids(state: &mut SavedState) {
+    for workspace in &mut state.workspaces {
+        if workspace.id == 0 {
+            workspace.id = fresh_workspace_id();
+        }
+    }
 }
 
 /// The saved list. Panes this build can't restore (a kind from a newer

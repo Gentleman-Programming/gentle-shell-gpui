@@ -466,10 +466,10 @@ pub fn drag_while_sorted(drawn: &[usize], from: usize, to: usize) -> Vec<usize> 
 /// never re-sorts, so a row already drawn keeps its place — and
 /// everything else keeps its frozen place, so the list's
 /// composition may change under the freeze without a frozen position
-/// ever pointing at a different row. `K` is the row's stable identity: a
-/// workspace's name for the sidebar. A renamed key is re-keyed in place
-/// ([`Self::rename`]), so the
-/// renamed row keeps its frozen place.
+/// ever pointing at a different row. `K` is the row's stable identity:
+/// the workspaces pass each one's saved id, which no rename or
+/// duplicate name ever changes, so a frozen entry always names the same
+/// row.
 ///
 /// The fresh order applies when the pointer leaves, when the setting
 /// changes ([`Self::changed`]) and — deferred past a drag, because gpui
@@ -621,18 +621,6 @@ impl<K: Eq + Clone> FrozenOrder<K> {
             self.frozen = None;
         }
         before != self.drawn(keys, fresh)
-    }
-
-    /// A row's key changed without the row moving (a workspace renamed):
-    /// the freeze is re-keyed in place, so the row keeps its frozen place
-    /// instead of dropping to the end. Not frozen: nothing to re-key.
-    pub fn rename(&mut self, old: &K, new: &K) {
-        let Some(frozen) = &mut self.frozen else {
-            return;
-        };
-        if let Some(at) = frozen.iter().position(|key| key == old) {
-            frozen[at] = new.clone();
-        }
     }
 
     /// A row is gone (a workspace deleted): its key leaves the frozen
@@ -1525,26 +1513,6 @@ mod workspace_order_tests {
         assert_eq!(loose.drawn(&keys, &[0, 1]), &[0, 1]);
     }
 
-    /// A renamed row keeps its frozen place: the freeze keys rows by
-    /// identity, so a rename re-keys it in place instead of dropping the
-    /// old key and appending the new one at the end.
-    #[test]
-    fn a_renamed_row_keeps_its_frozen_place() {
-        let mut view = FrozenOrder::default();
-        // Drawn b, a, c.
-        assert!(!view.pointer(true, false, true, &["a", "b", "c"], &[1, 0, 2]));
-        // B renamed to z: its row stays drawn first.
-        view.rename(&"b", &"z");
-        assert_eq!(view.drawn(&["a", "z", "c"], &[0, 1, 2]), &[1, 0, 2]);
-        // Leaving applies the fresh order again.
-        assert!(view.pointer(false, false, true, &["a", "z", "c"], &[0, 1, 2]));
-        assert_eq!(view.drawn(&["a", "z", "c"], &[0, 1, 2]), &[0, 1, 2]);
-        // Not frozen: nothing to re-key, and the fresh order draws anyway.
-        let mut loose = FrozenOrder::default();
-        loose.rename(&"a", &"z");
-        assert_eq!(loose.drawn(&["z", "b"], &[0, 1]), &[0, 1]);
-    }
-
     /// A row that comes during a freeze appends at the end of the frozen
     /// sequence in arrival order — every draw re-sorts the fresh order, so
     /// an arrival sorted ahead of an earlier one must not move it — and
@@ -1578,11 +1546,8 @@ mod workspace_order_tests {
     fn manual_never_freezes() {
         let keys = ["a", "b"];
         let mut view = FrozenOrder::default();
-        // Manual under the pointer: the fresh order always draws, through
-        // a rename too.
+        // Manual under the pointer: the fresh order always draws.
         assert!(!view.pointer(true, false, false, &keys, &[0, 1]));
-        view.rename(&"a", &"z");
-        assert_eq!(view.drawn(&["z", "b"], &[0, 1]), &[0, 1]);
         assert!(!view.pointer(false, false, false, &keys, &[0, 1]));
         // A sorted order freezes under the pointer again.
         assert!(!view.pointer(true, false, true, &keys, &[0, 1]));
@@ -1618,7 +1583,7 @@ mod workspace_order_tests {
     /// A row that leaves the freeze on a deletion takes its key with it:
     /// a row that later reuses the key (a new workspace named like the
     /// deleted one) appends at the end instead of taking the gone row's
-    /// frozen place, and a rename onto the key never draws one row twice.
+    /// frozen place.
     #[test]
     fn a_deleted_row_leaves_its_frozen_key() {
         let mut view = FrozenOrder::default();
@@ -1633,12 +1598,6 @@ mod workspace_order_tests {
         // Leaving applies the fresh order again.
         assert!(view.pointer(false, false, true, &["a", "c", "b"], &[2, 0, 1]));
         assert_eq!(view.drawn(&["a", "c", "b"], &[2, 0, 1]), &[2, 0, 1]);
-        // A rename onto a deleted key keeps the renamed row's place, once.
-        let mut view = FrozenOrder::default();
-        assert!(!view.pointer(true, false, true, &["a", "b", "c"], &[0, 1, 2]));
-        view.removed(&"b");
-        view.rename(&"a", &"b");
-        assert_eq!(view.drawn(&["b", "c"], &[0, 1]), &[0, 1]);
         // Not frozen: nothing to drop.
         let mut loose = FrozenOrder::default();
         loose.removed(&"a");

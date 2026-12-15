@@ -5,6 +5,7 @@
 //! This module holds the serialized model; `store` reads and writes the file.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::assets::IconName;
@@ -22,6 +23,29 @@ mod tests;
 
 pub use gentle_core::workspaces::{TabStamps, unique_name};
 pub use store::{load, save};
+
+/// A workspace's stable identity: made once when the workspace is created
+/// — or backfilled when a file saved before ids existed loads — kept
+/// unique and never reused, so two workspaces never share one, whatever
+/// their names do (a rename changes a name; a hand-edited
+/// `workspaces.json` can repeat one). The sidebar's freeze and the
+/// switcher's rows key a workspace by it.
+pub type WorkspaceId = u64;
+
+/// Ids made within the same nanosecond (a coarse clock) stay apart.
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+/// A fresh workspace id: nanoseconds since the epoch, with a counter for
+/// two made on the same tick of a coarse clock. Ids only need to be
+/// unique within one `workspaces.json`, which a single app instance
+/// writes; the nanoseconds keep two instances' ids apart anyway.
+pub fn fresh_workspace_id() -> WorkspaceId {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    nanos + NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 /// One pane as saved: enough to build it again.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -60,6 +84,10 @@ pub struct SavedTab {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SavedWorkspace {
+    /// The workspace's stable identity ([`WorkspaceId`]); 0 in files
+    /// saved before ids existed, which [`load`](store) backfills.
+    #[serde(default)]
+    pub id: WorkspaceId,
     pub name: String,
     pub root: PathBuf,
     #[serde(default)]

@@ -39,7 +39,7 @@ use crate::features::usage::{UsageEvent, UsageView};
 use crate::features::welcome::{WelcomeEvent, WelcomeView};
 use crate::features::workspaces::{
     self, Badge, LayoutPreset, LayoutProfiles, LayoutTool, SavedPane, SavedState, SavedTab,
-    SavedWorkspace, TabLayout, ToolPlacement,
+    SavedWorkspace, TabLayout, ToolPlacement, WorkspaceId,
 };
 use crate::shared::language;
 use crate::shared::pane::{
@@ -436,6 +436,10 @@ impl Tab {
 
 /// One named workspace.
 struct Space {
+    /// The workspace's stable identity ([`WorkspaceId`]): never changed by
+    /// a rename, never shared, so the freeze and the switcher's rows key a
+    /// workspace by it rather than by its name.
+    id: WorkspaceId,
     name: String,
     root: PathBuf,
     last_active: u64,
@@ -455,6 +459,7 @@ struct Space {
 impl Space {
     fn new(name: String, root: PathBuf) -> Self {
         Self {
+            id: workspaces::fresh_workspace_id(),
             name,
             root,
             last_active: workspaces::now(),
@@ -713,7 +718,7 @@ pub struct Workspace {
     last_stamp: u64,
     /// The order the workspaces are drawn in, frozen by name while the
     /// pointer is over the sidebar ([`workspace_order`]).
-    workspace_order_view: gentle_core::workspaces::FrozenOrder<String>,
+    workspace_order_view: gentle_core::workspaces::FrozenOrder<WorkspaceId>,
     /// The order a run of Next / Previous workspace is walking, captured
     /// when the run began: a visit updates the stamps the sorted orders
     /// read, so each step would otherwise re-sort the list under itself
@@ -756,6 +761,7 @@ impl Workspace {
             .map(|w| {
                 restored.push((w.tabs, w.active_tab));
                 Space {
+                    id: w.id,
                     name: w.name,
                     root: w.root,
                     last_active: w.last_active,

@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 
-use super::store::{load_from, save_to};
+use super::store::{backfill_ids, load_from, save_to};
 use super::{
     Badge, BadgeColor, BadgeIcon, SavedPane, SavedState, SavedTab, SavedWorkspace, TabLayout,
-    TabStamps, VERSION,
+    TabStamps, VERSION, fresh_workspace_id,
 };
 use crate::shared::pane::{PaneKind, PaneTree, SplitAxis};
 
@@ -37,6 +37,7 @@ fn sample() -> SavedState {
         current: 1,
         workspaces: vec![
             SavedWorkspace {
+                id: 1,
                 name: "Default".into(),
                 root: PathBuf::from("/tmp"),
                 tabs: vec![SavedTab {
@@ -52,6 +53,7 @@ fn sample() -> SavedState {
                 opened: 0,
             },
             SavedWorkspace {
+                id: 2,
                 name: "project".into(),
                 root: PathBuf::from("/tmp/project"),
                 tabs: vec![SavedTab {
@@ -171,6 +173,8 @@ fn json_round_trip() {
     assert!(!json.contains("\"path\":null"));
     let minimal: SavedState =
         serde_json::from_str(r#"{"workspaces":[{"name":"x","root":"/x"}]}"#).unwrap();
+    // A file from before ids existed loads, with none.
+    assert_eq!(minimal.workspaces[0].id, 0);
     assert_eq!(minimal.workspaces[0].tabs.len(), 0);
     assert_eq!(minimal.current, 0);
     // A file from before the sidebar was saved keeps it showing.
@@ -213,6 +217,39 @@ fn json_round_trip() {
     assert_eq!(old.tabs_sidebar_width, 260.);
     assert_eq!(old.files_sidebar_width, 260.);
     assert_eq!(SavedState::default().sidebar, minimal.sidebar);
+}
+
+/// Each workspace's id round-trips through the file, and a file from
+/// before ids existed — every workspace without one — gets them
+/// backfilled on load: each distinct, never 0, and kept from then on.
+#[test]
+fn workspace_ids_round_trip_and_backfill() {
+    let state = sample();
+    let json = serde_json::to_value(&state).unwrap();
+    assert_eq!(json["workspaces"][0]["id"], 1);
+    let back: SavedState = serde_json::from_value(json).unwrap();
+    assert_eq!(back, state, "the ids round-trip");
+    // A file saved before ids existed: none anywhere, duplicates included.
+    let mut legacy = serde_json::to_value(&state).unwrap();
+    for workspace in legacy["workspaces"].as_array_mut().unwrap() {
+        workspace.as_object_mut().unwrap().remove("id");
+    }
+    let mut loaded: SavedState = serde_json::from_value(legacy).unwrap();
+    assert!(loaded.workspaces.iter().all(|w| w.id == 0));
+    backfill_ids(&mut loaded);
+    let ids: Vec<_> = loaded.workspaces.iter().map(|w| w.id).collect();
+    assert!(ids.iter().all(|id| *id != 0), "each workspace gets one");
+    let distinct: std::collections::HashSet<_> = ids.iter().collect();
+    assert_eq!(distinct.len(), ids.len(), "no two workspaces share an id");
+    // A second load changes nothing: saved ids stay as they were.
+    let before = ids.clone();
+    backfill_ids(&mut loaded);
+    assert_eq!(
+        loaded.workspaces.iter().map(|w| w.id).collect::<Vec<_>>(),
+        before
+    );
+    // Two made one after the other never collide, a coarse clock included.
+    assert_ne!(fresh_workspace_id(), fresh_workspace_id());
 }
 
 #[test]
