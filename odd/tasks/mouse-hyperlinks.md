@@ -211,3 +211,21 @@ into a link that opens that file.
   lower row's head is its first word after it. Tests: the two-row and three-row paths behind `▎ `
   (with `:668-697` and `:6356-6403`), different gutters on the two rows, and the bordered-card
   header row (passed unmodified: preservation).
+- **L27** Trace of the real rows (tmp/link-trace.log, temporary, always on in the debug build
+  until removed): each row starts with a space before the gutter (` ▎ ~/…termin`, ` ▎ al/mod.rs:6118-6139`),
+  so no row offered a head. T8 (parent, uncommitted): the row's first non-space character is where
+  it starts, for the gutter and the word; a colon the cut leaves off is kept for a join (`links.rs:`
+  + `176-310`) and the joined link replaces its upper part's link. Fixtures carry the leading space.
+- **L28** "investigate how in this project are detected path to convert them in hyperlinks:
+  /Users/admin/Dev/github/orca": read-only exploration of that project, for comparison.
+- **L29** Requirements for detection: "- must check for / in mac and linux and for \\ in windows",
+  "- must detect partials in the samen command like \"> tmp/readme.txt\"", "- also must check for
+  extensions". Drafted as S11; the extension rule waits for the user's answer.
+
+## Specs (continued)
+
+- **S11** What counts as a path candidate (draft, L29): a word cut from a row is tried as a path
+  when it contains the system's separator (`/` on macOS and Linux, `\\` or a drive letter on Windows),
+  wherever it stands in a command (`> tmp/readme.txt` yields `tmp/readme.txt`), or when it has a
+  file extension; in every case it is a link only if it exists on disk. Open: whether a bare name
+  without a separator needs an extension, and whether a folder without either is ever a link.
