@@ -13,6 +13,8 @@ into a link that opens that file.
   32 offset). `MOUSE_MOTION` and `MOUSE_DRAG` decide whether a move with no button or
   with a button held is reported. Modifier bits follow the SGR/normal convention
   (Shift 4, Alt/Option 8, Ctrl 16). Columns and rows are 1-based screen positions.
+  An SGR release keeps the button of its press (`\x1b[<0;c;rm`, as iTerm2 sends it);
+  the older encodings, which have no letter for a release, use the button 3 up.
 - **S2** "gentle shell tui needs standards the mouse events. scrolling, when clicking over
   a card is like pressiong ctrl-o, etc": the wheel is forwarded for every mouse-report
   mode, not only with SGR (`\x1b[<64;…` / `\x1b[<65;…`, or the normal encoding), and a
@@ -97,3 +99,11 @@ into a link that opens that file.
   link nothing. 7 unit tests + 4 pane tests. The HTML and folder routes are checked at
   `LinkSpan::target()` level only: the test platform's `open_with_system`/`reveal_path` are
   `unimplemented!()`.
+- **L12** T2 committed as 7a7b1d9.
+- **L13** "mouse down is not working in pi tui running inside rio-vt", "fails. continue
+  with #3", "click works in iterm2". A live trace (temporary, removed) showed the pane
+  writing `\x1b[<0;38;18M` then `\x1b[<3;38;18m`; a mouse-echo script confirmed the cell
+  under the pointer. Pi builds its click from the release and decodes button 3 as no
+  button (`pi-tui/dist/tui-alt-screen.js:626-636`, `:742`), so it saw no left click;
+  iTerm2 sends the release with the press's button. Rewrote S1's release rule; the
+  UTF-8 and normal encodings keep button 3 up.

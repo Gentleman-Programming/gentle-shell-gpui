@@ -5918,7 +5918,7 @@ bind '"\C-v": "handed\n"'
             cx.simulate_mouse_up(to, button, Modifiers::none());
             expected.push(format!("\x1b[<{code};5;3M"));
             expected.push(format!("\x1b[<{};7;3M", code + 32));
-            expected.push(format!("\x1b[<{};7;3m", code + 3));
+            expected.push(format!("\x1b[<{};7;3m", code));
         }
         let at = cell_point(&view, &cx, 3, 9);
         let modifiers = Modifiers {
@@ -5929,7 +5929,7 @@ bind '"\C-v": "handed\n"'
         cx.simulate_mouse_down(at, MouseButton::Left, modifiers);
         cx.simulate_mouse_up(at, MouseButton::Left, modifiers);
         expected.push("\x1b[<24;10;4M".to_string());
-        expected.push("\x1b[<27;10;4m".to_string());
+        expected.push("\x1b[<24;10;4m".to_string());
         cx.run_until_parked();
         assert_eq!(reports(&rx), expected);
         assert_eq!(selection(&view, &cx), (None, false));
@@ -5983,7 +5983,7 @@ bind '"\C-v": "handed\n"'
                 "\x1b[<32;7;3M",
                 "\x1b[<32;8;3M",
                 "\x1b[<32;7;3M",
-                "\x1b[<3;8;3m",
+                "\x1b[<0;8;3m",
             ]
         );
     }
@@ -6131,7 +6131,7 @@ bind '"\C-v": "handed\n"'
             [
                 b"\x1b[<0;1;1M".as_slice(),
                 b"\x1b[<32;6;1M",
-                b"\x1b[<3;6;1m"
+                b"\x1b[<0;6;1m"
             ]
             .concat()
         );
@@ -6375,7 +6375,7 @@ bind '"\C-v": "handed\n"'
             reports(&rx),
             [
                 format!("\x1b[<0;{column};1M"),
-                format!("\x1b[<3;{column};1m"),
+                format!("\x1b[<0;{column};1m"),
             ]
         );
         assert!(events.borrow().is_empty(), "nothing opened");
