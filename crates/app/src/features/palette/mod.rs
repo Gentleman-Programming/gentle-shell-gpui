@@ -309,10 +309,14 @@ enum Line {
 
 /// What the highlight sits on, to follow it across a rebuild
 /// ([`PaletteView::restore_picked`]): the workspace's id on a workspace
-/// row, or the row's action on any other.
+/// row, or the row's action and which of the rows sharing that action
+/// it is on any other — actions repeat (the app lists two rows that run
+/// `NewTab`, and `/gentle:mode` and `/gentle:yolo` both open the
+/// permission screen), so the action alone would throw the highlight
+/// back to the first twin on every refresh.
 enum Picked {
     Workspace(WorkspaceId),
-    Action(PaletteAction),
+    Action(PaletteAction, usize),
 }
 
 pub(crate) const MAX_FILES: usize = 20_000;
@@ -585,10 +589,10 @@ impl PaletteView {
     /// What the highlight sits on, to follow it across the rebuild a
     /// refresh does: its workspace's id on a workspace row — or, on any
     /// other row (a command, the browse row, a recent folder), the row's
-    /// action, which a rebuild that only shifts the rows around it never
-    /// changes, so a workspace created behind the switcher moves the
-    /// highlight with the command it picked instead of onto the new
-    /// workspace's row.
+    /// action and its place among the rows sharing it, which a rebuild
+    /// that only shifts the rows around it never changes, so a workspace
+    /// created behind the switcher moves the highlight with the command
+    /// it picked instead of onto the new workspace's row.
     fn picked_identity(&self) -> Option<Picked> {
         let row = self.rows.get(self.selected)?;
         Some(match row.workspace {
@@ -600,7 +604,16 @@ impl PaletteView {
                     .map(|w| w.id)?;
                 Picked::Workspace(id)
             }
-            None => Picked::Action(row.action.clone()),
+            None => {
+                let action = row.action.clone();
+                // The n-th row sharing the action: which twin the
+                // highlight sits on.
+                let ordinal = self.rows[..self.selected]
+                    .iter()
+                    .filter(|row| row.workspace.is_none() && row.action == action)
+                    .count();
+                Picked::Action(action, ordinal)
+            }
         })
     }
 
@@ -609,10 +622,13 @@ impl PaletteView {
     /// row after the gap, so a position kept as a number would name
     /// another workspace — or land on a workspace's row when the row
     /// the arrows picked was a command; a workspace whose row is gone
-    /// leaves the highlight where the rebuild left it. Whatever the
-    /// highlight followed, it is scrolled back into view, as the arrows
-    /// do: a row that moved (a rename that matches the query better)
-    /// can land far from where the list is scrolled.
+    /// leaves the highlight where the rebuild left it. A row sharing its
+    /// action with others ([`Picked::Action`]) is followed to the twin
+    /// it sat on. The list scrolls only when the highlighted row moved
+    /// in the rebuild (a rename that matches the query better), as the
+    /// arrows do — a refresh that leaves it where it was never touches
+    /// the scroll: a list the wheel moved away from the highlight stays
+    /// where the user left it until the highlighted row itself moves.
     fn restore_picked(&mut self, picked: Option<Picked>) {
         let Some(picked) = picked else {
             return;
@@ -625,12 +641,26 @@ impl PaletteView {
                         .any(|w| w.index == index && w.id == id)
                 })
             }),
-            Picked::Action(action) => self
-                .rows
-                .iter()
-                .position(|row| row.workspace.is_none() && row.action == action),
+            // The n-th row sharing the action; when the rebuild dropped
+            // some of its twins, the last one left keeps the highlight.
+            Picked::Action(action, ordinal) => {
+                let mut found = None;
+                let mut seen = 0;
+                for (at, row) in self.rows.iter().enumerate() {
+                    if row.workspace.is_none() && row.action == action {
+                        found = Some(at);
+                        if seen == ordinal {
+                            break;
+                        }
+                        seen += 1;
+                    }
+                }
+                found
+            }
         };
-        if let Some(at) = at {
+        if let Some(at) = at
+            && at != self.selected
+        {
             self.selected = at;
             let line = self
                 .lines

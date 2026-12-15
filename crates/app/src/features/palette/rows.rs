@@ -443,13 +443,19 @@ impl PaletteView {
 #[cfg(test)]
 mod tests {
     // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
-    use gpui_kit::{Entity, KeyBinding, TestAppContext, VisualTestContext, px};
+    use gpui_kit::{
+        Entity, InputEvent, KeyBinding, ScrollDelta, ScrollEvent, ScrollSource, TestAppContext,
+        TouchPhase, VisualTestContext, point, px, size,
+    };
 
     use std::path::PathBuf;
     use std::{cell::RefCell, rc::Rc};
 
+    use gentle_core::commands::Screen;
+
     use super::super::{
-        Category, PaletteAction, PaletteEvent, PaletteInput, PaletteView, WorkspaceId, WorkspaceRow,
+        Activity, Category, PaletteAction, PaletteEvent, PaletteInput, PaletteView, WorkspaceId,
+        WorkspaceRow,
     };
     use crate::features::workspaces::TabLayout;
 
@@ -1337,5 +1343,161 @@ mod tests {
             details(&view, cx, &PaletteAction::OpenExplorer),
             [format!("{detail} ({keys})")]
         );
+    }
+
+    /// A background refresh that leaves the highlighted row where the
+    /// rebuild draws it must not touch the list's scroll: a list the
+    /// wheel scrolled away from the highlight stays where the user
+    /// left it, instead of snapping back on every agent activity — the
+    /// highlight is only scrolled back into view when its row moved
+    /// (the rename test above), as the arrows do.
+    #[gpui::test]
+    fn a_refresh_that_keeps_the_highlighted_row_leaves_the_scroll_alone(cx: &mut TestAppContext) {
+        let row = |ix: usize, working: usize| WorkspaceRow {
+            id: ix as WorkspaceId + 1,
+            index: ix,
+            name: format!("xb{ix}"),
+            tabs: 1,
+            current: ix == 0,
+            activity: Activity {
+                working,
+                needs_you: 0,
+            },
+        };
+        let (view, cx) = open(
+            cx,
+            Category::Workspaces,
+            (0..14).map(|ix| row(ix, 0)).collect(),
+            Vec::new(),
+        );
+        cx.simulate_resize(size(px(1024.), px(768.)));
+        let draw = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        };
+        draw(cx);
+        // "b" matches every workspace (and inserts the create row);
+        // the arrows walk to the last workspace, scrolling the list
+        // down to it.
+        search(&view, "b", cx);
+        draw(cx);
+        let at_last = |cx: &VisualTestContext| {
+            view.read_with(cx, |this, _| this.rows[this.selected].title == "xb13")
+        };
+        for _ in 0..20 {
+            if at_last(cx) {
+                break;
+            }
+            cx.simulate_keystrokes("down");
+            draw(cx);
+        }
+        assert!(at_last(cx), "the arrows reached the last workspace");
+        // The wheel scrolls the list back up, away from the highlight.
+        let before = view.read_with(cx, |this, _| this.scroll.offset().y);
+        assert!(
+            before < px(0.),
+            "the list is scrolled down to the highlight"
+        );
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                ScrollEvent {
+                    position: point(px(512.), px(384.)),
+                    delta: ScrollDelta::Pixels(point(px(0.), px(240.))),
+                    modifiers: Default::default(),
+                    touch_phase: TouchPhase::Moved,
+                    source: ScrollSource::Pointer,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        draw(cx);
+        let wheeled = view.read_with(cx, |this, _| this.scroll.offset().y);
+        assert!(
+            wheeled > before,
+            "the wheel scrolled the list up, away from the highlight"
+        );
+        // An agent in the highlighted workspace starts behind the
+        // switcher: the refresh changes the row's activity badge, not
+        // its place in the list.
+        view.update(cx, |this, cx| {
+            this.set_workspaces(
+                (0..14)
+                    .map(|ix| row(ix, if ix == 13 { 1 } else { 0 }))
+                    .collect(),
+                cx,
+            );
+        });
+        draw(cx);
+        view.update(cx, |this, _| {
+            assert_eq!(
+                this.rows[this.selected].title, "xb13",
+                "the highlight kept its workspace"
+            );
+        });
+        assert_eq!(
+            view.read_with(cx, |this, _| this.scroll.offset().y),
+            wheeled,
+            "the refresh left the wheel's scroll alone"
+        );
+    }
+
+    /// Actions repeat among the switcher's rows — `/gentle:mode` and
+    /// `/gentle:yolo` both open the permission screen, and the app's
+    /// own rows count their twins too — so a background refresh must
+    /// keep the highlight on the twin row the arrows picked instead of
+    /// throwing it back to the first row sharing the action.
+    #[gpui::test]
+    fn a_refresh_keeps_the_highlight_on_the_twin_row_it_picked(cx: &mut TestAppContext) {
+        let slash = |name: &str| gentle_core::commands::SlashCommand {
+            name: name.into(),
+            description: "Picker".into(),
+            terminal: true,
+            pending: false,
+            source: None,
+        };
+        cx.update(gpui_kit::init);
+        let input = PaletteInput {
+            tabs: Vec::new(),
+            commands: vec![slash("gentle:mode"), slash("gentle:yolo")],
+            workspaces: Vec::new(),
+            recent: Vec::new(),
+            root: std::env::temp_dir(),
+            category: Category::Commands,
+            tab_layout: TabLayout::Horizontal,
+            browser_card: None,
+        };
+        let (view, cx) = cx.add_window_view(|window, cx| PaletteView::new(input, window, cx));
+        search(&view, "gentle:", cx);
+        let at = |title: &str, cx: &VisualTestContext| {
+            view.read_with(cx, |this, _| {
+                this.rows.iter().position(|row| row.title == title)
+            })
+            .unwrap_or_else(|| panic!("{title} is drawn"))
+        };
+        let (mode, yolo) = (at("/gentle:mode", cx), at("/gentle:yolo", cx));
+        view.update(cx, |this, _| {
+            // The premise: two rows, one action.
+            assert_eq!(
+                this.rows[mode].action,
+                PaletteAction::Screen(Screen::Permission)
+            );
+            assert_eq!(this.rows[yolo].action, this.rows[mode].action);
+            assert!(mode < yolo);
+            this.selected = yolo;
+        });
+        // A background refresh (an agent's chrome changed) rebuilds the
+        // rows without moving them.
+        view.update(cx, |this, cx| this.set_workspaces(Vec::new(), cx));
+        view.update(cx, |this, _| {
+            assert_eq!(
+                this.selected, yolo,
+                "the highlight stayed on the twin row it picked"
+            );
+            assert_eq!(this.rows[this.selected].title, "/gentle:yolo");
+        });
     }
 }
