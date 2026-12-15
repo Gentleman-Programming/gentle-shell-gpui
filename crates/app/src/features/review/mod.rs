@@ -8,11 +8,10 @@ use crate::shared::button::ActionButton;
 use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::diff::DiffMode;
 use gpui_kit::component::{Icon, Sizable as _, v_flex};
 use gpui_kit::*;
 
-use crate::features::files::{ChangesEvent, ChangesView, FileView};
+use crate::features::files::{ChangesEvent, ChangesView, DiffChoices, FileView, FileViewEvent};
 use crate::shared::pane::CloseViewer;
 use crate::shared::{language, ui};
 
@@ -21,8 +20,9 @@ use crate::shared::{language, ui};
 pub enum ReviewEvent {
     /// The header's ✕.
     Close,
-    /// "Open file" from a change's menu (absolute path).
-    OpenFile(PathBuf),
+    /// "Open file" from a change's menu, or the diff's ✎ with the change's
+    /// 1-based line (absolute path).
+    OpenFile(PathBuf, Option<u32>),
 }
 
 pub struct ReviewView {
@@ -35,11 +35,15 @@ pub struct ReviewView {
     /// `None` until the repository's top level is known (see
     /// [`ReviewView::new`]).
     changes: Option<Entity<ChangesView>>,
+    /// The file to show first, instead of the list's first, until it is used.
+    select: Option<PathBuf>,
     diff: Option<Entity<FileView>>,
     /// The file `diff` shows; cleared to reload it when the changes move.
     shown: Option<PathBuf>,
     focus: FocusHandle,
     _changes: Option<Subscription>,
+    /// The shown diff's ✎, which opens the file like the list's menu does.
+    _diff_events: Option<Subscription>,
     /// Finds the top level; dropped (cancelled) with the review.
     _root: Task<()>,
 }
@@ -67,8 +71,14 @@ impl ReviewView {
     /// The review of the repository `cwd` is in, showing the first changed
     /// file's diff once its status is read. It opens at once: git names the
     /// repository's top level in the background, and the changes list comes
-    /// with it.
-    pub fn new(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// with it. `select`'s diff is shown first instead of the first file's,
+    /// when given.
+    pub fn new(
+        cwd: PathBuf,
+        select: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let folder = cwd.clone();
         let root = cx.spawn_in(window, async move |this, cx| {
             let root = cx
@@ -84,10 +94,12 @@ impl ReviewView {
             root: cwd.clone(),
             opened: cwd,
             changes: None,
+            select,
             diff: None,
             shown: None,
             focus: cx.focus_handle(),
             _changes: None,
+            _diff_events: None,
             _root: root,
         }
     }
@@ -99,8 +111,14 @@ impl ReviewView {
             &changes,
             window,
             |this, changes, event: &ChangesEvent, window, cx| match event {
-                ChangesEvent::OpenDiff(path) => this.show_diff(path.clone(), window, cx),
-                ChangesEvent::OpenFile(path) => cx.emit(ReviewEvent::OpenFile(path.clone())),
+                ChangesEvent::OpenDiff(path) => {
+                    // The first diff the list opens by itself gives way to
+                    // the file asked for.
+                    let path = this.select.take().unwrap_or_else(|| path.clone());
+                    changes.update(cx, |changes, cx| changes.select_path(&path, cx));
+                    this.show_diff(path, window, cx)
+                }
+                ChangesEvent::OpenFile(path) => cx.emit(ReviewEvent::OpenFile(path.clone(), None)),
                 // Files came or went (a commit, a discard, an edit): show
                 // the selected file's diff afresh, else the first one's.
                 ChangesEvent::Changed => {
@@ -117,7 +135,8 @@ impl ReviewView {
                 ChangesEvent::ShowStashes => {}
             },
         );
-        changes.update(cx, |changes, cx| changes.open_diff(cx));
+        // The initial status update emits Changed and opens its first diff.
+        // Pre-queueing another open here would replace a requested selection.
         self.root = root;
         self.changes = Some(changes);
         self._changes = Some(subscription);
@@ -131,13 +150,22 @@ impl ReviewView {
         if self.shown.as_ref() == Some(&path) {
             return;
         }
-        let mode = self
+        let choices = self
             .diff
             .as_ref()
-            .map_or(DiffMode::Unified, |diff| diff.read(cx).diff_mode());
+            .map_or_else(DiffChoices::default, |diff| diff.read(cx).choices());
         let root = self.root.clone();
-        let diff = cx.new(|cx| FileView::diff(root, path.clone(), window, cx));
-        diff.update(cx, |diff, cx| diff.set_diff_mode(mode, cx));
+        let diff = cx.new(|cx| {
+            let mut diff = FileView::diff_with(root, path.clone(), choices, window, cx);
+            // Another file's diff replaces this one when the list changes,
+            // without asking about edits: no "Edit here" in the review.
+            diff.set_edit_here(false);
+            diff
+        });
+        self._diff_events = Some(cx.subscribe(&diff, |_, _, event: &FileViewEvent, cx| {
+            let FileViewEvent::OpenAt { path, line } = event;
+            cx.emit(ReviewEvent::OpenFile(path.clone(), Some(*line)));
+        }));
         self.diff = Some(diff);
         self.shown = Some(path);
         cx.notify();
@@ -289,6 +317,77 @@ mod tests {
     use super::ReviewView;
     use gpui_kit::{AppContext as _, TestAppContext};
 
+    /// Reopening the review from a diff's pencil shows the file asked for,
+    /// not the list's first change.
+    #[gpui::test]
+    fn reopening_review_keeps_the_requested_second_file(cx: &mut TestAppContext) {
+        let Some(folder) = crate::features::git::tests::stat_dirty_repo("review-return") else {
+            return;
+        };
+        let dir = std::fs::canonicalize(folder.path()).unwrap();
+        let wanted = dir.join("new.txt");
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (root, selected) = (dir.clone(), wanted.clone());
+        let (view, window) =
+            cx.add_window_view(move |window, cx| ReviewView::new(root, Some(selected), window, cx));
+        window.update(|window, _| window.activate_window());
+        window.run_until_parked();
+        window.update(|_, cx| {
+            view.update(cx, |review, cx| {
+                let changes = review.changes.as_ref().expect("review list attached");
+                changes.update(cx, |changes, cx| {
+                    changes.show_worktree(crate::features::git::Folder::here(&dir), false, cx)
+                });
+            });
+        });
+        window.run_until_parked();
+        view.read_with(window, |review, cx| {
+            assert!(
+                review
+                    .changes
+                    .as_ref()
+                    .is_some_and(|list| list.read(cx).change_count() >= 2)
+            );
+            assert_eq!(review.shown.as_ref(), Some(&wanted));
+        });
+        drop(view);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Without a requested file, the review still opens on the first change.
+    #[gpui::test]
+    fn opening_review_without_selection_still_shows_first_change(cx: &mut TestAppContext) {
+        let Some(folder) = crate::features::git::tests::stat_dirty_repo("review-first") else {
+            return;
+        };
+        let dir = std::fs::canonicalize(folder.path()).unwrap();
+        let root = dir.clone();
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let (view, window) =
+            cx.add_window_view(move |window, cx| ReviewView::new(root, None, window, cx));
+        window.update(|window, _| window.activate_window());
+        window.run_until_parked();
+        window.update(|_, cx| {
+            view.update(cx, |review, cx| {
+                review.changes.as_ref().unwrap().update(cx, |changes, cx| {
+                    changes.show_worktree(crate::features::git::Folder::here(&dir), false, cx)
+                });
+            });
+        });
+        window.run_until_parked();
+        view.read_with(window, |review, cx| {
+            assert!(review.changes.as_ref().unwrap().read(cx).change_count() >= 2);
+            assert_eq!(review.shown.as_ref(), Some(&dir.join("edit.txt")));
+        });
+        drop(view);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// S8: opening the review asks git nothing on the UI thread: it opens on
     /// the folder at once and finds the repository's top level in the
     /// background, the changes list with it.
@@ -319,7 +418,8 @@ mod tests {
         let top = std::fs::canonicalize(&dir).unwrap();
 
         let cx = cx.add_empty_window();
-        let view = cx.update(|window, cx| cx.new(|cx| ReviewView::new(sub.clone(), window, cx)));
+        let view =
+            cx.update(|window, cx| cx.new(|cx| ReviewView::new(sub.clone(), None, window, cx)));
         view.read_with(cx, |view, _| {
             assert_eq!(view.opened(), &sub);
             assert_eq!(view.root, sub, "no git read before the UI thread returns");

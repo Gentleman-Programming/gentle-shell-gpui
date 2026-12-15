@@ -269,6 +269,8 @@ This is a composition pattern, not a new component API. Apply `min_w_0()` at eac
 
 The file viewer is a concrete case: Save, Open externally and Close take precedence over change counts, language chips, the path prefix and the mode selector ([#323](https://github.com/Gentleman-Programming/gentle-shell-gpui/issues/323)). The same principle applies to toolbars, footers, cards and overlays. A disabled action may remain visible when its operation is not available.
 
+The diff header (`render_header`, `HeaderBudget` in `features/files/viewer.rs`) follows the same order. Reserved: ↑ ↓ ✎, the ⌄⌃ fold button, *Edit here* when offered, and ⚙. Then, as space allows: the Split · Unified selector, the difference count right after it (it is what the viewer is about), the change counts and status chip, the saved note, the language chip, the facts and the path prefix, which yield first. The ⚙ menu's section titles are small muted labels that cannot be selected (`GearMenu::title`), apart from the items.
+
 ### Workspace space budget and breakpoints
 
 Compute a single effective layout from the available space, the current panes, requested docks and saved presentation. Reserve the primary workspace's usable minimum first, accounting for its split geometry; then allocate the remaining space to auxiliary surfaces. Count all visible rails, sidebars, docked browser/device panels, gaps and handles together. Independent per-panel width caps alone do not guarantee that the center fits.
