@@ -745,13 +745,18 @@ pub struct Workspace {
     /// ([`workspace_order`]).
     machine_order_views: HashMap<String, workspace_order::MachineOrderView>,
     /// The order each other machine's session rows last painted, as
-    /// their session ids, by machine fingerprint — noted as the sidebar
-    /// renders them, never on a hover or drag transition before their
-    /// paint — so the freeze on entry holds what is on screen, not a
+    /// their session ids, by machine fingerprint — noted only as the
+    /// sidebar renders their machine rows
+    /// ([`workspace_order::Workspace::note_machine_order_drawn`]),
+    /// never on a read outside that render (the chip's machine lists)
+    /// — and dropped by every frame that draws no machine rows (the
+    /// compact rail, horizontal tabs, a hidden navigator), by a
+    /// machine the sidebar no longer draws, and by every order setting
+    /// change — so the freeze on entry holds what is on screen, not a
     /// fresh order a session list that arrived after the last paint
     /// has already moved ([`workspace_order`]); a leave and a re-entry
     /// between frames freezes the painted order. Only a sorted order
-    /// notes it, and the note is dropped when the setting leaves one:
+    /// notes it, and Manual's paints are never a freeze's seed either:
     /// a machine's first paint under the pointer then seeds the freeze
     /// from the fresh order, which is what would draw.
     machine_order_drawn: HashMap<String, Vec<String>>,

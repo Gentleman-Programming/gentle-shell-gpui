@@ -227,6 +227,15 @@ impl Render for Workspace {
         // moves a row under a pointer entering between its stamp and
         // this repaint.
         self.note_workspace_order_drawn(cx);
+        // The machines' painted orders ([`Self::machine_order_drawn`])
+        // are noted as their rows render below
+        // ([`Self::note_machine_order_drawn`]); a frame that draws no
+        // machine rows — the compact rail, horizontal tabs, a hidden
+        // navigator — clears them, so an entry after it seeds from the
+        // fresh order, which is what would draw: never an order an
+        // earlier frame painted that a list since has made stale, or a
+        // machine the sidebar no longer draws.
+        self.machine_order_drawn.clear();
         // Follow keyboard focus into panes (a terminal focused by its own click).
         let inside = self.tab().and_then(|tab| {
             // The native page can own the keyboard while GPUI remembers the previous handle.

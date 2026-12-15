@@ -122,7 +122,9 @@ pub struct Machine {
     /// in, recorded as each list arrives — so a list that re-serves
     /// before the next draw cannot reorder an earlier arrival — and
     /// pruned to the ids its lists still show whenever no sidebar
-    /// freeze holds its rows ([`Self::list`]): while one does, a session
+    /// freeze holds its rows — as each unfrozen list arrives
+    /// ([`Self::list`]) and as the machine leaves the frozen set
+    /// ([`frozen_machines_replaced`]): while one does, a session
     /// that leaves the list keeps its place while it is gone, so one
     /// that comes back draws where it first drew, its id being the
     /// session itself rather than a name a new row could reuse.
@@ -536,9 +538,13 @@ impl Machine {
     /// holds its rows, recorded as each list arrives ([`Self::list`]) so
     /// drawing between two lists and not drawing until the second one
     /// append the same arrivals the same way. Bounded to the sessions
-    /// its lists still show while no sidebar freeze holds its rows
-    /// ([`super::Remote::frozen_machines`]), so the record never grows
-    /// with every session the machine has ever listed.
+    /// its lists still show while no sidebar freeze holds its rows — as
+    /// each unfrozen list arrives ([`Self::list`]) and as the machine
+    /// leaves the frozen set ([`frozen_machines_replaced`]), so the
+    /// record never grows with every session the machine has ever
+    /// listed — while one holds them, a session that leaves its list
+    /// keeps its arrival until the freeze lifts, so one that returns
+    /// before it takes its first-seen place back.
     pub(crate) fn session_arrivals(&self) -> &[String] {
         &self.session_arrivals
     }
@@ -739,11 +745,11 @@ impl Machine {
     /// that leaves the list keeps its place while it is gone, so one
     /// that comes back takes it again — and the ids that are new to it
     /// append at the end ([`Self::session_arrivals`]). While no sidebar
-    /// freeze holds its rows (`frozen`), the ids the list no longer shows
-    /// leave the record with it, so the record never grows past the
-    /// sessions the machine still has; under one every arrival stays,
-    /// so a session that returns before the freeze lifts takes its
-    /// first-seen place back.
+    /// freeze holds its rows (`frozen`), the ids the list no longer
+    /// shows leave the record with it, so the record never grows past
+    /// the sessions the machine still has; under one every arrival
+    /// stays, so a session that returns before the freeze lifts takes
+    /// its first-seen place back.
     fn list(&mut self, sessions: Vec<SessionInfo>, frozen: bool) {
         let (closed, shown) = sessions
             .into_iter()
@@ -755,8 +761,7 @@ impl Machine {
             }
         }
         if !frozen {
-            self.session_arrivals
-                .retain(|id| self.sessions.iter().any(|session| &session.id == id));
+            self.prune_departed_arrivals();
         }
         self.closed = closed
             .into_iter()
@@ -767,6 +772,17 @@ impl Machine {
         }
         self.listed = true;
         self.sessions_listed += 1;
+    }
+
+    /// Prune the arrival record to the sessions its lists still show
+    /// ([`Self::list`]'s unfrozen prune, and the freeze's release
+    /// ([`frozen_machines_replaced`])): the freeze that held its rows
+    /// gone, a session that left under it is a new arrival at the end
+    /// when it comes back, and the record never carries an id no list
+    /// still shows.
+    fn prune_departed_arrivals(&mut self) {
+        self.session_arrivals
+            .retain(|id| self.sessions.iter().any(|session| &session.id == id));
     }
 
     /// Reattach only followers waiting for the list. A sleeping session
@@ -843,6 +859,44 @@ fn machine<'a>(fingerprint: &str, cx: &'a mut App) -> Option<&'a mut Machine> {
 fn rows_frozen(fingerprint: &str, cx: &App) -> bool {
     cx.try_global::<Remote>()
         .is_some_and(|remote| remote.frozen_machines().borrow().contains(fingerprint))
+}
+
+/// The workspace rewrote the set of machines whose session rows its
+/// sidebar freeze holds ([`Remote::frozen_machines`]). A machine that
+/// left the set — its freeze released, or its rows gone with it — has
+/// its arrival record pruned to the sessions its lists still show
+/// right then, not only when its next unfrozen list arrives
+/// ([`Machine::list`]): the freeze that held a departed session's
+/// place is over, so one that left under it and comes back later is a
+/// new arrival at the end, and no rank it left behind can decide
+/// where rows drawn without it sort. A machine that stayed keeps
+/// every arrival it recorded, so a session that leaves its list and
+/// returns before the freeze lifts still takes its first-seen place.
+pub(crate) fn frozen_machines_replaced(frozen: HashSet<String>, cx: &mut App) {
+    if !cx.has_global::<Remote>() {
+        return;
+    }
+    let remote = cx.global_mut::<Remote>();
+    for machine in remote.machines.list.iter_mut() {
+        if !frozen.contains(&machine.saved.fingerprint) {
+            machine.prune_departed_arrivals();
+        }
+    }
+    *remote.frozen_machines.borrow_mut() = frozen;
+}
+
+/// A machine's session rows joined the sidebar's freeze after the
+/// hover that freezes them had already passed — the machine connected
+/// under the pointer, its frozen view created on its first draw
+/// ([`Remote::frozen_machines`]): its lists keep every arrival they
+/// see from now on, while the freeze holds.
+pub(crate) fn machine_rows_froze(fingerprint: &str, cx: &App) {
+    if let Some(remote) = cx.try_global::<Remote>() {
+        remote
+            .frozen_machines()
+            .borrow_mut()
+            .insert(fingerprint.to_string());
+    }
 }
 
 /// Whether another machine's server opens terminals for this computer, as
