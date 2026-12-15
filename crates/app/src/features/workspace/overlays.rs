@@ -925,17 +925,39 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let view = cx.new(|cx| ReviewView::new(cwd, window, cx));
+        self.open_review_at(cwd, None, window, cx);
+    }
+
+    /// [`Self::open_review`] with `select`'s diff shown first when given.
+    pub(super) fn open_review_at(
+        &mut self,
+        cwd: PathBuf,
+        select: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = cx.new(|cx| ReviewView::new(cwd, select, window, cx));
         let subscription = cx.subscribe_in(
             &view,
             window,
-            |this, _, event: &ReviewEvent, window, cx| match event {
+            |this, review, event: &ReviewEvent, window, cx| match event {
                 ReviewEvent::Close => this.close_overlay(window, cx),
                 // Opened like the Files sidebar opens it, once the review
                 // is out of the way.
-                ReviewEvent::OpenFile(path) => {
+                ReviewEvent::OpenFile(path, line) => {
+                    let cwd = review.read(cx).opened().clone();
                     this.close_overlay(window, cx);
-                    this.open_file(path.clone(), window, cx);
+                    match line {
+                        // The diff's ✎: closing the editor reopens the review.
+                        Some(line) => {
+                            let back = diff_return::ReturnTo::Review {
+                                cwd,
+                                path: path.clone(),
+                            };
+                            this.open_editor_from_diff(path.clone(), *line, back, window, cx);
+                        }
+                        None => this.open_file_at(path.clone(), None, window, cx),
+                    }
                 }
             },
         );
