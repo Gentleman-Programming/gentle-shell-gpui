@@ -626,6 +626,41 @@ fn tab_stamps_round_trip_and_are_optional() {
     assert!(back.workspaces[1].tabs[0].stamps.is_unset());
 }
 
+/// An explicit `null` in `id` or `opened` (a hand-edited file) reads
+/// like a missing key: serde's `default` covers only absence, so
+/// before it failed the whole file — copied aside as unreadable, the
+/// app starting empty. The null id goes through the backfill, the
+/// null opened comes back unset, and valid numbers stay.
+#[test]
+fn null_ids_and_opened_stamps_read_like_missing_ones() {
+    let dir = std::env::temp_dir().join(format!("gentle-ws-null-{}", std::process::id()));
+    let path = dir.join("workspaces.json");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        &path,
+        serde_json::json!({
+            "workspaces": [
+                {"id": null, "name": "A", "root": "/a", "opened": 7},
+                {"id": 5, "name": "B", "root": "/b", "opened": null}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut state = load_from(&path).expect("loads despite the null fields");
+    assert!(!dir.join("workspaces.json.unreadable").exists());
+    assert_eq!(state.workspaces[0].opened, 7, "a valid opened stays");
+    assert_eq!(
+        state.workspaces[1].opened, 0,
+        "a null opened comes back unset"
+    );
+    backfill_ids(&mut state);
+    assert_eq!(state.workspaces[1].id, 5, "a valid id stays");
+    assert_ne!(state.workspaces[0].id, 0, "the null id is backfilled");
+    assert_ne!(state.workspaces[0].id, 5, "the backfilled id is unique");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A file saved before a workspace's creation stamp existed loads without
 /// it, an `opened` stamp round-trips, and zero stays unwritten (an older
 /// binary writes the file as it read it).

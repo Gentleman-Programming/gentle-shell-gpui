@@ -23,7 +23,8 @@
 //! first drew, seeds on entry from the order the last frame drew — not
 //! the fresh one a change since that paint has already moved; it is
 //! noted as the sidebar renders it, never on a pointer transition
-//! between paints — and outlives the `hover(false)` gpui reports when a
+//! between paints — a setting change drops it, so the entry before the
+//! next paint freezes the new setting's order — and outlives the `hover(false)` gpui reports when a
 //! drag starts — and the one a drag that started elsewhere never
 //! reports, engaged as its move brings it over the panel — until the
 //! drag ends; the one a popup's occlusion reports is held pending —
@@ -617,7 +618,12 @@ impl Workspace {
     /// the pointer. Manual drops any freeze a sorted order had engaged:
     /// its drawn order is the saved one and only the user's own actions
     /// move rows — a machine's sessions follow their server's list, which
-    /// is the order Manual asks for there. The grouped sections keep
+    /// is the order Manual asks for there. The order the last frame
+    /// painted goes with the setting it describes: the user asked for a
+    /// new one, so a pointer entering the sidebar before the next paint
+    /// freezes the fresh order, not the previous setting's no frame has
+    /// drawn under the new one ([`Self::note_workspace_order_drawn`]
+    /// records it again at that paint). The grouped sections keep
     /// freezing under Manual ([`workspace_group`]): only the order
     /// inside them changed — the Group by setting reaches here too,
     /// through its own observer. A keyboard cycle's captured order
@@ -627,6 +633,7 @@ impl Workspace {
     /// change it must draw.
     pub(super) fn workspace_order_changed(&mut self, cx: &mut Context<Self>) {
         self.workspace_cycle = None;
+        self.workspace_order_drawn.clear();
         let keys = self.workspace_order_keys();
         let products = self.fresh_workspace_products(cx);
         let sorted = choice(cx) != WorkspaceOrder::Manual;
@@ -664,11 +671,13 @@ impl Workspace {
     /// frozen while the pointer is over the sidebar — a machine that
     /// connected while the pointer was already over gets its frozen view
     /// here, on its first draw, the hover that freezes having passed
-    /// before it connected, and a machine still connecting, no session
-    /// list of it ever arrived, gets none at all: a freeze over its
-    /// empty order would draw its first list in the order the server
-    /// brought its sessions instead of the setting's, so the view waits
-    /// for that first list and engages on the draw after it — and a
+    /// before it connected, and a machine with no rows to hold — one
+    /// still connecting, no session list of it ever arrived, or one
+    /// whose first list came in empty — gets none at all: a freeze over
+    /// its empty order would draw its first list with sessions in the
+    /// order the server brought them instead of the setting's, so the
+    /// view waits for the first list that has rows and engages on the
+    /// draw after it — and a
     /// list re-served while its view is
     /// frozen appends the sessions that came at the end, in the order
     /// the machine's lists first brought them
@@ -698,13 +707,14 @@ impl Workspace {
         // able to move a row there on its own; a sorted order while the
         // sidebar's freeze is not engaged, the state the workspaces'
         // view is in, its pointer tracking the same hover; a machine
-        // that has taken no session list yet, still connecting — so the
-        // fresh order draws, and the freeze's own work — the arrival
-        // ranks, the sort into them — is not done at all: nothing
-        // would read it while the fresh order draws, and a machine's
-        // list can be long, drawn every frame the sidebar is.
+        // with no rows to hold — one still connecting, or one whose
+        // list came in empty — so the fresh order draws, and the
+        // freeze's own work — the arrival ranks, the sort into them —
+        // is not done at all: nothing would read it while the fresh
+        // order draws, and a machine's list can be long, drawn every
+        // frame the sidebar is.
         if order == WorkspaceOrder::Manual
-            || machine.sessions_listed() == 0
+            || machine.sessions.is_empty()
             || (!self.workspace_order_view.engaged()
                 && !self.machine_order_views.contains_key(fingerprint))
         {
@@ -712,11 +722,12 @@ impl Workspace {
         }
         let (keys, fresh, places) = machine_order(machine, order);
         // Only a sorted order freezes, and only while the sidebar's
-        // freeze is engaged — and only a machine that has taken a
-        // session list: one still connecting has no rows to hold, and
-        // a freeze made over its empty order would show its first list
-        // in the order the server brought its sessions instead of the
-        // setting's; its first list arriving engages the freeze here,
+        // freeze is engaged — and only a machine with rows to hold:
+        // one still connecting, or one whose list came in empty, has
+        // none, and a freeze made over its empty order would show its
+        // first list with sessions in the order the server brought
+        // them instead of the setting's; its first list with rows
+        // arriving engages the freeze here,
         // on the machine's first draw, seeded from the order the last
         // frame painted — none, on that first draw: the fresh order,
         // which is what would draw. A machine whose view already holds
@@ -759,9 +770,10 @@ impl Workspace {
     }
 
     /// Every other machine's sessions, as the freeze reads them —
-    /// only a machine that has taken a session list: one still
-    /// connecting has no rows to hold, so an entry or a drag over the
-    /// panel makes it no frozen view, and its first list arriving
+    /// only a machine with rows to hold: one still connecting, or one
+    /// whose list came in empty, has none, so an entry or a drag over
+    /// the panel makes it no frozen view, and its first list with rows
+    /// arriving
     /// engages the freeze on its first draw instead
     /// ([`Self::machine_session_order`]). Its fingerprint, its sessions'
     /// freeze keys in the order its lists first brought them — the
@@ -777,7 +789,7 @@ impl Workspace {
                     .machines()
                     .iter()
                     .filter(|machine| remote_machines::in_machines(&machine.saved))
-                    .filter(|machine| machine.sessions_listed() > 0)
+                    .filter(|machine| !machine.sessions.is_empty())
                     .map(|machine| {
                         let (keys, fresh, _places) = machine_order(machine, order);
                         (machine.saved.fingerprint.clone(), keys, fresh)

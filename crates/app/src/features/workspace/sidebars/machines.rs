@@ -7006,6 +7006,101 @@ mod tests {
         workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(false, cx));
     }
 
+    /// A machine whose first list comes in under the pointer holding
+    /// no session at all gets no freeze over the zero rows it would
+    /// draw: one made there would show its first real list in the
+    /// order the list happened to bring its sessions in — arrival
+    /// order — until the pointer leaves, not the one the setting asks
+    /// for. The freeze waits for rows to hold, engaging on the draw
+    /// after the first list that has some. (Like the module, the test
+    /// is `cfg(all(test, unix))`: its relay harness, `recorded` and
+    /// `server_side`, talks over UnixStream pairs.)
+    #[gpui_kit::test]
+    fn a_machine_whose_first_list_comes_empty_freezes_only_once_rows_arrive(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::features::workspace::{TabLayout, workspace_order};
+        use gentle_core::remote_machines::TailnetAddress;
+        use gentle_core::workspaces::WorkspaceOrder;
+        use gpui_kit::VisualTestContext;
+        use pi_rpc::remote::relay::Activity;
+
+        // The lists arrive on the machine connection's own reader
+        // thread.
+        cx.executor().allow_parking();
+
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-session-empty-first-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let space = Space::new("app".into(), scratch.0.clone());
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        // The freeze the test engages is the vertical sidebar's, and a
+        // panel that stops being drawn releases it — a workspace in
+        // horizontal tabs never draws one: the test shows the sidebar
+        // the freeze lives in, as the app does when it hovers it.
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx))
+        });
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        // A saved machine on disk, the way the app starts knowing one:
+        // the sidebar lists it as connecting, no session list of it ever
+        // arrived. Its address reaches nowhere — nothing of it arrives
+        // but the lists the test serves below.
+        let saved =
+            SavedMachine::over_tailnet(&TailnetAddress::parse("tailscale://127.0.0.1:2").unwrap());
+        let fingerprint = saved.fingerprint.clone();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("machines.json"),
+            gentle_core::remote_machines::to_text(std::slice::from_ref(&saved)),
+        )
+        .unwrap();
+        let doing = |id: &str, state: Activity, since: u64| SessionInfo {
+            activity: Some(state),
+            since: Some(since),
+            ..SessionInfo::named(id, id)
+        };
+        cx.update(|_, cx| {
+            remote::load(Some(store), Some(dir), false, cx);
+            cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity));
+        });
+        let order = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |ws, cx| {
+                let machine = &remote::get(cx).unwrap().machines()[0];
+                ws.machine_session_order(machine, cx)
+            })
+        };
+        // The pointer enters while the machine still connects.
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(true, cx));
+        // Its first list arrives under the pointer holding no session:
+        // there are no rows to hold, so the freeze waits — a draw over
+        // the empty order makes no frozen view.
+        re_serve(&fingerprint, &mut cx, &[], 1);
+        assert!(order(&mut cx).is_empty());
+        // A list with sessions arrives, and Last activity orders it —
+        // the session working since 900 first — the freeze engaging
+        // only now, seeded from the fresh order, never in the order
+        // the list happened to bring them in.
+        re_serve(
+            &fingerprint,
+            &mut cx,
+            &[
+                doing("old", Activity::Working, 30),
+                doing("new", Activity::Working, 900),
+            ],
+            2,
+        );
+        assert_eq!(
+            order(&mut cx),
+            vec![1, 0],
+            "the first rows show in the setting's order, not the arrival order"
+        );
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(false, cx));
+    }
+
     /// A machine's freeze seeds from the order the last frame painted,
     /// not the fresh order a change since that paint has already moved:
     /// the sidebar's renders note the drawn session ids, and an entry
