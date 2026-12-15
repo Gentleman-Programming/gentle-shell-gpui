@@ -1,0 +1,813 @@
+//! transcribe.cpp, loaded at run time from the prebuilt native bundle the
+//! server downloads (`<state>/dictation/native-0.6.0-<lane>/`), through our
+//! own minimal view of its C API (`include/transcribe.h` of v0.6.0). Only
+//! the dictation worker loads it, so a crash in the engine or a GPU driver
+//! ends that child, never the server.
+//!
+//! The library is pre-1.0 and its layouts may change between releases, so
+//! [`Engine::open`] refuses any version but [`VERSION`] (the release the
+//! catalog downloads) and any struct whose
+//! size differs from ours, before it builds one. Every params struct is
+//! filled by the library's own `_init` function, then changed field by
+//! field.
+
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
+use std::sync::Mutex;
+
+use anyhow::{Context, Result, anyhow, bail};
+use libloading::Library;
+use pi_rpc::remote::dictation::Style;
+
+use super::catalog::NATIVE_VERSION as VERSION;
+use super::worker::{DeviceType, EngineDevice};
+
+/// The library's file name in the bundle.
+#[cfg(target_os = "windows")]
+const LIBRARY: &str = "transcribe.dll";
+#[cfg(target_os = "macos")]
+const LIBRARY: &str = "libtranscribe.dylib";
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+const LIBRARY: &str = "libtranscribe.so";
+
+// `transcribe_status`, `transcribe_abi_struct`, `transcribe_log_level`,
+// `transcribe_backend_request`, `transcribe_device_type`,
+// `transcribe_transcript_style` and `transcribe_feature` values used here,
+// as include/transcribe.h of v0.6.0 numbers them.
+const OK: c_int = 0;
+/// `TRANSCRIBE_ERR_BACKEND = 8` (include/transcribe.h v0.6.0, line 206):
+/// the backend or its driver failed, so another device may still work.
+const ERR_BACKEND: c_int = 8;
+const STYLE_DEFAULT: c_int = 0;
+const STYLE_VERBATIM: c_int = 1;
+const STYLE_CLEAN: c_int = 2;
+const FEATURE_TRANSCRIPT_STYLE: c_int = 11;
+const ABI_MODEL_LOAD_PARAMS: c_int = 0;
+const ABI_SESSION_PARAMS: c_int = 1;
+const ABI_RUN_PARAMS: c_int = 2;
+const ABI_DEVICE_INFO: c_int = 13;
+const ABI_BACKEND_INIT_PARAMS: c_int = 15;
+const LOG_WARN: c_int = 2;
+const LOG_ERROR: c_int = 3;
+const BACKEND_AUTO: c_int = 0;
+const BACKEND_CPU: c_int = 1;
+
+#[repr(C)]
+struct ModelLoadParams {
+    struct_size: u64,
+    backend: c_int,
+    device: *mut c_void,
+    no_mmap: bool,
+    metadata_only: bool,
+}
+
+#[repr(C)]
+struct SessionParams {
+    struct_size: u64,
+    n_threads: c_int,
+    kv_type: c_int,
+    n_ctx: i32,
+}
+
+#[repr(C)]
+struct RunParams {
+    struct_size: u64,
+    task: c_int,
+    timestamps: c_int,
+    pnc: c_int,
+    itn: c_int,
+    diarize: c_int,
+    language: *const c_char,
+    target_language: *const c_char,
+    keep_special_tags: bool,
+    family: *const c_void,
+    spec_k_drafts: i32,
+    vocabulary: *const *const c_char,
+    n_vocabulary: i32,
+    prompt: *const c_char,
+    prefix: *const c_char,
+    transcript_style: c_int,
+}
+
+#[repr(C)]
+struct DeviceInfo {
+    struct_size: u64,
+    name: *const c_char,
+    description: *const c_char,
+    kind: *const c_char,
+    device_id: *const c_char,
+    memory_total: u64,
+    memory_free: u64,
+    device_type: c_int,
+    device_uuid: *const c_char,
+}
+
+#[repr(C)]
+struct BackendInitParams {
+    struct_size: u64,
+    artifact_dir: *const c_char,
+    allowed_backends: u32,
+}
+
+type LogCallback = extern "C" fn(c_int, *const c_char, *mut c_void);
+
+/// The library's functions this module calls, copied out of it once. They
+/// stay valid because the library is never unloaded (see [`Engine::open`]).
+struct Api {
+    version: unsafe extern "C" fn() -> *const c_char,
+    abi_struct_size: unsafe extern "C" fn(c_int) -> usize,
+    status_string: unsafe extern "C" fn(c_int) -> *const c_char,
+    log_set: unsafe extern "C" fn(Option<LogCallback>, *mut c_void),
+    backend_init_params_init: unsafe extern "C" fn(*mut BackendInitParams),
+    init_backends_ex: unsafe extern "C" fn(*const BackendInitParams) -> c_int,
+    device_count: unsafe extern "C" fn() -> c_int,
+    device_get: unsafe extern "C" fn(c_int) -> *mut c_void,
+    device_info_init: unsafe extern "C" fn(*mut DeviceInfo),
+    device_get_info: unsafe extern "C" fn(*mut c_void, *mut DeviceInfo) -> c_int,
+    model_load_params_init: unsafe extern "C" fn(*mut ModelLoadParams),
+    session_params_init: unsafe extern "C" fn(*mut SessionParams),
+    run_params_init: unsafe extern "C" fn(*mut RunParams),
+    open: unsafe extern "C" fn(
+        *const c_char,
+        *const ModelLoadParams,
+        *const SessionParams,
+        *mut *mut c_void,
+    ) -> c_int,
+    get_model: unsafe extern "C" fn(*const c_void) -> *const c_void,
+    model_supports: unsafe extern "C" fn(*const c_void, c_int) -> bool,
+    model_backend: unsafe extern "C" fn(*const c_void) -> *const c_char,
+    model_device: unsafe extern "C" fn(*const c_void) -> *mut c_void,
+    run: unsafe extern "C" fn(*mut c_void, *const f32, c_int, *const RunParams) -> c_int,
+    full_text: unsafe extern "C" fn(*const c_void) -> *const c_char,
+    session_free: unsafe extern "C" fn(*mut c_void),
+}
+
+/// transcribe.cpp, loaded from one bundle folder with its backends
+/// registered.
+pub struct Engine {
+    api: Api,
+    dir: PathBuf,
+}
+
+/// The engine this process opened: transcribe.cpp registers its backends
+/// once per process.
+static OPENED: Mutex<Option<&'static Engine>> = Mutex::new(None);
+
+/// The last ERROR line the library logged, for the next failure's message.
+static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+impl Engine {
+    /// Load `libtranscribe` from the bundle in `dir`, check it is the
+    /// release this view matches, and register the backends shipped next
+    /// to it. Opening the same folder again gives the same engine; another
+    /// folder in the same process is refused.
+    pub fn open(dir: &Path) -> Result<&'static Engine> {
+        let dir = dunce::canonicalize(dir)
+            .with_context(|| format!("no transcribe.cpp bundle at {}", dir.display()))?;
+        let mut opened = OPENED.lock().unwrap_or_else(|poison| poison.into_inner());
+        if let Some(engine) = *opened {
+            if engine.dir == dir {
+                return Ok(engine);
+            }
+            bail!(
+                "transcribe.cpp is already loaded from {}",
+                engine.dir.display()
+            );
+        }
+        let path = dir.join(LIBRARY);
+        let library = load(&path)?;
+        let api = Api::resolve(&library, &path)?;
+        // The backends it registers can't be unloaded safely, and the
+        // functions in `api` point into it: it stays for the process.
+        std::mem::forget(library);
+        let engine: &'static Engine = Box::leak(Box::new(Engine { api, dir }));
+        engine.check()?;
+        engine.start()?;
+        *opened = Some(engine);
+        Ok(engine)
+    }
+
+    /// Refuse a library that isn't [`VERSION`] or whose structs differ in
+    /// size from ours.
+    fn check(&self) -> Result<()> {
+        // SAFETY: `transcribe_version` takes nothing and returns a pointer to
+        // a static NUL-terminated string (or, defensively, NULL).
+        let version = unsafe { text((self.api.version)()) }.unwrap_or_default();
+        if version != VERSION {
+            bail!(
+                "transcribe.cpp in {} is version {version:?}; this build needs {VERSION}",
+                self.dir.display()
+            );
+        }
+        for (which, name, ours) in [
+            (
+                ABI_MODEL_LOAD_PARAMS,
+                "transcribe_model_load_params",
+                size_of::<ModelLoadParams>(),
+            ),
+            (
+                ABI_SESSION_PARAMS,
+                "transcribe_session_params",
+                size_of::<SessionParams>(),
+            ),
+            (
+                ABI_RUN_PARAMS,
+                "transcribe_run_params",
+                size_of::<RunParams>(),
+            ),
+            (
+                ABI_DEVICE_INFO,
+                "transcribe_device_info",
+                size_of::<DeviceInfo>(),
+            ),
+            (
+                ABI_BACKEND_INIT_PARAMS,
+                "transcribe_backend_init_params",
+                size_of::<BackendInitParams>(),
+            ),
+        ] {
+            // SAFETY: `transcribe_abi_struct_size` only reads its integer
+            // argument; an unknown id returns 0.
+            let theirs = unsafe { (self.api.abi_struct_size)(which) };
+            if theirs != ours {
+                bail!(
+                    "transcribe.cpp {VERSION} in {} does not match this build: \
+                     struct {name} is {theirs} bytes there and {ours} here",
+                    self.dir.display()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Route the library's log to ours and register the backends in the
+    /// bundle folder.
+    fn start(&self) -> Result<()> {
+        // SAFETY: called once, before any backend or model exists, as the
+        // header asks; `on_log` never unwinds and ignores its userdata.
+        unsafe { (self.api.log_set)(Some(on_log), std::ptr::null_mut()) };
+        let dir = c_path(&self.dir)?;
+        // SAFETY: the struct's size was checked against the library's; its
+        // `_init` fills every field before we change one.
+        let mut params = unsafe {
+            let mut params = std::mem::MaybeUninit::<BackendInitParams>::zeroed();
+            (self.api.backend_init_params_init)(params.as_mut_ptr());
+            params.assume_init()
+        };
+        params.artifact_dir = dir.as_ptr();
+        take_error();
+        // SAFETY: `params` is initialized and `dir` outlives the call; the
+        // library copies the path. Same as `transcribe_init_backends(dir)`,
+        // with every backend allowed.
+        let status = unsafe { (self.api.init_backends_ex)(&params) };
+        self.ok(status, "could not start transcribe.cpp's backends")
+    }
+
+    /// The devices a model can run on, in the library's order. One the
+    /// library can't describe is left out (and logged), not the whole list.
+    pub fn devices(&self) -> Vec<EngineDevice> {
+        // SAFETY: takes nothing; the backends are registered.
+        let count = unsafe { (self.api.device_count)() };
+        list_devices(count, |index| self.device(index))
+    }
+
+    /// The device at `index`; `None` when the library has none there.
+    fn device(&self, index: c_int) -> Result<Option<EngineDevice>> {
+        // SAFETY: `index` is within the count the library gave.
+        let device = unsafe { (self.api.device_get)(index) };
+        if device.is_null() {
+            return Ok(None);
+        }
+        let info = self.device_info(device)?;
+        // SAFETY: the strings `info` points to are runtime-owned and live
+        // for the process.
+        let (name, description, kind, device_id, uuid) = unsafe {
+            (
+                text(info.name),
+                text(info.description),
+                text(info.kind),
+                text(info.device_id),
+                text(info.device_uuid),
+            )
+        };
+        let kind = kind.unwrap_or_else(|| "unknown".into());
+        Ok(Some(EngineDevice {
+            id: device_key(uuid, device_id, &kind, index),
+            index,
+            name: name.unwrap_or_default(),
+            description: description.unwrap_or_default(),
+            kind,
+            device_type: device_type(info.device_type),
+            memory_total: info.memory_total,
+        }))
+    }
+
+    fn device_info(&self, device: *mut c_void) -> Result<DeviceInfo> {
+        // SAFETY: the struct's size was checked against the library's; its
+        // `_init` fills every field, then the library fills it for a device
+        // handle it handed out.
+        let (status, info) = unsafe {
+            let mut info = std::mem::MaybeUninit::<DeviceInfo>::zeroed();
+            (self.api.device_info_init)(info.as_mut_ptr());
+            let status = (self.api.device_get_info)(device, info.as_mut_ptr());
+            (status, info.assume_init())
+        };
+        self.ok(status, "could not read a device")?;
+        Ok(info)
+    }
+
+    /// Load the model at `model` on the device at `gpu` (an index from
+    /// [`Engine::devices`]), or on the CPU when `None`, with at most
+    /// `threads` CPU threads (0: the library's choice).
+    pub fn load(
+        &'static self,
+        model: &Path,
+        gpu: Option<i32>,
+        threads: u16,
+    ) -> Result<Session, Failure> {
+        let path = c_path(model)?;
+        let device = match gpu {
+            // SAFETY: the library returns NULL for an index out of range.
+            Some(index) => match unsafe { (self.api.device_get)(index) } {
+                device if device.is_null() => {
+                    return Err(anyhow!("device {index} is gone").into());
+                }
+                device => device,
+            },
+            None => std::ptr::null_mut(),
+        };
+        // SAFETY: both structs' sizes were checked against the library's;
+        // their `_init` functions fill every field before we change one.
+        let (mut load, mut session) = unsafe {
+            let mut load = std::mem::MaybeUninit::<ModelLoadParams>::zeroed();
+            (self.api.model_load_params_init)(load.as_mut_ptr());
+            let mut session = std::mem::MaybeUninit::<SessionParams>::zeroed();
+            (self.api.session_params_init)(session.as_mut_ptr());
+            (load.assume_init(), session.assume_init())
+        };
+        // An exact device decides the backend under AUTO; no device under
+        // CPU is the strict CPU backend.
+        load.backend = if gpu.is_some() {
+            BACKEND_AUTO
+        } else {
+            BACKEND_CPU
+        };
+        load.device = device;
+        session.n_threads = c_int::from(threads);
+        let mut handle = std::ptr::null_mut();
+        take_error();
+        // SAFETY: the path and both params outlive the call; `handle` is
+        // only read when the library says it succeeded.
+        let status = unsafe { (self.api.open)(path.as_ptr(), &load, &session, &mut handle) };
+        self.ok(
+            status,
+            &format!("could not load the model {}", model.display()),
+        )
+        .map_err(|error| failure(status, error))?;
+        let handle =
+            NonNull::new(handle).ok_or_else(|| anyhow!("transcribe.cpp gave no session"))?;
+        Ok(Session {
+            engine: self,
+            handle,
+        })
+    }
+
+    /// `status` as a result, with the library's own words and its last
+    /// logged error.
+    fn ok(&self, status: c_int, what: &str) -> Result<()> {
+        if status == OK {
+            return Ok(());
+        }
+        // SAFETY: `transcribe_status_string` accepts any int and returns a
+        // static NUL-terminated string.
+        let said = unsafe { text((self.api.status_string)(status)) }
+            .unwrap_or_else(|| format!("status {status}"));
+        match take_error() {
+            Some(logged) => Err(anyhow!("{what}: {said} ({logged})")),
+            None => Err(anyhow!("{what}: {said}")),
+        }
+    }
+}
+
+/// Why a model did not load, or a run failed.
+#[derive(Debug)]
+pub struct Failure {
+    /// The backend or its driver failed (`TRANSCRIBE_ERR_BACKEND`), so
+    /// another device may still work.
+    pub backend: bool,
+    pub error: anyhow::Error,
+}
+
+/// A call that answered `status`, told by `error`.
+fn failure(status: c_int, error: anyhow::Error) -> Failure {
+    Failure {
+        backend: status == ERR_BACKEND,
+        error,
+    }
+}
+
+/// The `transcript_style` a run asks for: `style` where the model takes
+/// one (`supported`), else the model's own, which never draws a warning.
+fn transcript_style(style: Style, supported: bool) -> c_int {
+    match (style, supported) {
+        (_, false) => STYLE_DEFAULT,
+        (Style::Verbatim, true) => STYLE_VERBATIM,
+        (Style::Clean, true) => STYLE_CLEAN,
+    }
+}
+
+impl From<anyhow::Error> for Failure {
+    fn from(error: anyhow::Error) -> Self {
+        Self {
+            backend: false,
+            error,
+        }
+    }
+}
+
+/// The devices `read` gives for each index below `count`, in order. One it
+/// fails to read is skipped and logged, so one broken device doesn't hide
+/// the others.
+fn list_devices(
+    count: c_int,
+    mut read: impl FnMut(c_int) -> Result<Option<EngineDevice>>,
+) -> Vec<EngineDevice> {
+    (0..count)
+        .filter_map(|index| {
+            read(index).unwrap_or_else(|error| {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "dictation worker: skipped device {index}: {error:#}"
+                );
+                None
+            })
+        })
+        .collect()
+}
+
+/// A `transcribe_device_type`. One this view doesn't know is taken for a
+/// host accelerator, which is never chosen to run a model, rather than for
+/// a GPU it may not be.
+fn device_type(raw: c_int) -> DeviceType {
+    match raw {
+        0 => DeviceType::Cpu,
+        1 => DeviceType::Gpu,
+        2 => DeviceType::Igpu,
+        _ => DeviceType::Accel,
+    }
+}
+
+/// A loaded model with its session, freed on drop.
+pub struct Session {
+    engine: &'static Engine,
+    handle: NonNull<c_void>,
+}
+
+impl Session {
+    /// The backend the model landed on, as the engine names it, such as `Vulkan1` or `CPU`.
+    pub fn backend(&self) -> String {
+        let api = &self.engine.api;
+        // SAFETY: the session is live; the model it owns and the backend
+        // name live as long as it does, and the name is copied here.
+        unsafe { text((api.model_backend)((api.get_model)(self.handle.as_ptr()))) }
+            .unwrap_or_else(|| "unknown".into())
+    }
+
+    /// The device the model runs on, as people know it.
+    pub fn device(&self) -> String {
+        let api = &self.engine.api;
+        // SAFETY: the session is live and owns its model; the device handle
+        // is runtime-owned (or NULL, checked below).
+        let device = unsafe { (api.model_device)((api.get_model)(self.handle.as_ptr())) };
+        if device.is_null() {
+            return "unknown".into();
+        }
+        self.engine
+            .device_info(device)
+            .ok()
+            // SAFETY: the strings are runtime-owned and live for the process.
+            .and_then(|info| unsafe { text(info.description).or_else(|| text(info.name)) })
+            .unwrap_or_else(|| "unknown".into())
+    }
+
+    /// The text spoken in `pcm` (16 kHz mono, -1.0 to 1.0), in `language`
+    /// or the one the model detects, in `style` where the model supports
+    /// it.
+    pub fn run(
+        &mut self,
+        pcm: &[f32],
+        language: Option<&str>,
+        style: Style,
+    ) -> Result<String, Failure> {
+        let api = &self.engine.api;
+        let samples = c_int::try_from(pcm.len())
+            .ok()
+            .filter(|&samples| samples > 0)
+            .ok_or_else(|| anyhow!("no audio to transcribe"))?;
+        let language = language
+            .map(CString::new)
+            .transpose()
+            .context("the language has a NUL byte")?;
+        // SAFETY: the struct's size was checked against the library's; its
+        // `_init` fills every field before we change one.
+        let mut params = unsafe {
+            let mut params = std::mem::MaybeUninit::<RunParams>::zeroed();
+            (api.run_params_init)(params.as_mut_ptr());
+            params.assume_init()
+        };
+        if let Some(language) = &language {
+            params.language = language.as_ptr();
+        }
+        // SAFETY: the session is live and owns its model; the probe only
+        // reads it.
+        let supported = unsafe {
+            (api.model_supports)(
+                (api.get_model)(self.handle.as_ptr()),
+                FEATURE_TRANSCRIPT_STYLE,
+            )
+        };
+        params.transcript_style = transcript_style(style, supported);
+        take_error();
+        // SAFETY: the session is live and used by this thread only; `pcm`
+        // holds `samples` floats and, with `params` and the language, outlives
+        // the call, which copies what it keeps.
+        let status = unsafe { (api.run)(self.handle.as_ptr(), pcm.as_ptr(), samples, &params) };
+        self.engine
+            .ok(status, "transcription failed")
+            .map_err(|error| failure(status, error))?;
+        // SAFETY: the text belongs to the session and stays valid until the
+        // next run; it is copied here.
+        let text = unsafe { text((api.full_text)(self.handle.as_ptr())) };
+        Ok(text.unwrap_or_default().trim().to_string())
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // SAFETY: the session came from `transcribe_open`, so freeing it also
+        // frees its model; it is not used again.
+        unsafe { (self.engine.api.session_free)(self.handle.as_ptr()) };
+    }
+}
+
+impl Api {
+    /// The functions of `library`, opened from `path`.
+    fn resolve(library: &Library, path: &Path) -> Result<Self> {
+        Ok(Self {
+            version: symbol(library, path, b"transcribe_version\0")?,
+            abi_struct_size: symbol(library, path, b"transcribe_abi_struct_size\0")?,
+            status_string: symbol(library, path, b"transcribe_status_string\0")?,
+            log_set: symbol(library, path, b"transcribe_log_set\0")?,
+            backend_init_params_init: symbol(
+                library,
+                path,
+                b"transcribe_backend_init_params_init\0",
+            )?,
+            init_backends_ex: symbol(library, path, b"transcribe_init_backends_ex\0")?,
+            device_count: symbol(library, path, b"transcribe_device_count\0")?,
+            device_get: symbol(library, path, b"transcribe_device_get\0")?,
+            device_info_init: symbol(library, path, b"transcribe_device_info_init\0")?,
+            device_get_info: symbol(library, path, b"transcribe_device_get_info\0")?,
+            model_load_params_init: symbol(library, path, b"transcribe_model_load_params_init\0")?,
+            session_params_init: symbol(library, path, b"transcribe_session_params_init\0")?,
+            run_params_init: symbol(library, path, b"transcribe_run_params_init\0")?,
+            open: symbol(library, path, b"transcribe_open\0")?,
+            get_model: symbol(library, path, b"transcribe_get_model\0")?,
+            model_supports: symbol(library, path, b"transcribe_model_supports\0")?,
+            model_backend: symbol(library, path, b"transcribe_model_backend\0")?,
+            model_device: symbol(library, path, b"transcribe_model_device\0")?,
+            run: symbol(library, path, b"transcribe_run\0")?,
+            full_text: symbol(library, path, b"transcribe_full_text\0")?,
+            session_free: symbol(library, path, b"transcribe_session_free\0")?,
+        })
+    }
+}
+
+/// A function of `library` (opened from `path`) by its NUL-terminated
+/// `name`, typed as the field it is stored in, which mirrors the header's
+/// declaration. Its version is not known yet, so a missing one is told
+/// against the file, naming the function once; one found at NULL is
+/// refused rather than called.
+fn symbol<T: Copy>(library: &Library, path: &Path, name: &[u8]) -> Result<T> {
+    const { assert!(size_of::<T>() == size_of::<*mut c_void>()) };
+    let shown = || String::from_utf8_lossy(&name[..name.len() - 1]).into_owned();
+    // SAFETY: the symbol's address is read as a plain pointer, never called.
+    let address = unsafe { library.get::<*mut c_void>(name) }
+        .map(|address| *address)
+        .map_err(|_| anyhow!("{} has no function {}", path.display(), shown()))?;
+    if address.is_null() {
+        bail!("the library's function {} is NULL", shown());
+    }
+    // SAFETY: same size, checked above; every `T` asked for is the
+    // `unsafe extern "C" fn` type of the header's declaration of `name`, and
+    // the pointer is used only while the library stays loaded, which is for
+    // the process.
+    Ok(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&address) })
+}
+
+/// Open the library file. On Windows its dependent DLLs (`ggml*.dll`) are
+/// looked up in its own folder first.
+fn load(path: &Path) -> Result<Library> {
+    let missing = || format!("could not load {}", path.display());
+    #[cfg(windows)]
+    {
+        use libloading::os::windows;
+        // SAFETY: loading runs the DLL's initializers; this is the
+        // checksum-pinned transcribe.cpp bundle the server downloaded.
+        let library = unsafe {
+            windows::Library::load_with_flags(
+                path,
+                windows::LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
+                    | windows::LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+            )
+        }
+        .with_context(missing)?;
+        Ok(library.into())
+    }
+    #[cfg(not(windows))]
+    {
+        // SAFETY: loading runs the library's initializers; this is the
+        // checksum-pinned transcribe.cpp bundle the server downloaded. Its
+        // `$ORIGIN` / `@loader_path` run path finds the `libggml*` next to
+        // it.
+        unsafe { Library::new(path) }.with_context(missing)
+    }
+}
+
+/// The stable id of a device: its UUID, else its hardware id, else its
+/// kind and place in the list.
+fn device_key(uuid: Option<String>, device_id: Option<String>, kind: &str, index: i32) -> String {
+    uuid.or(device_id)
+        .unwrap_or_else(|| format!("{kind}:{index}"))
+}
+
+/// A path as the UTF-8 C string the library takes.
+fn c_path(path: &Path) -> Result<CString> {
+    let text = path
+        .to_str()
+        .with_context(|| format!("{} is not a UTF-8 path", path.display()))?;
+    CString::new(text).with_context(|| format!("{} has a NUL byte", path.display()))
+}
+
+/// A borrowed C string as an owned one; `None` for NULL or empty.
+///
+/// # Safety
+///
+/// `pointer` is NULL or points to a NUL-terminated string valid for the call.
+unsafe fn text(pointer: *const c_char) -> Option<String> {
+    if pointer.is_null() {
+        return None;
+    }
+    // SAFETY: not NULL, and NUL-terminated per the caller's promise.
+    let text = unsafe { CStr::from_ptr(pointer) }.to_string_lossy();
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// Forget the last logged error, before a call whose failure we report.
+fn take_error() -> Option<String> {
+    LAST_ERROR
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .take()
+}
+
+/// The library's log: warnings and errors go to the worker's stderr (the
+/// server's log); the last error is kept for the next failure's message.
+/// Called from any thread; never unwinds.
+extern "C" fn on_log(level: c_int, message: *const c_char, _userdata: *mut c_void) {
+    if level != LOG_WARN && level != LOG_ERROR {
+        return;
+    }
+    // SAFETY: the library passes a NUL-terminated message valid for the call.
+    let Some(message) = (unsafe { text(message) }) else {
+        return;
+    };
+    let _ = writeln!(std::io::stderr(), "transcribe.cpp: {message}");
+    if level == LOG_ERROR {
+        *LAST_ERROR
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(message);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_device_is_known_by_its_uuid_then_its_hardware_id_then_its_place() {
+        assert_eq!(
+            device_key(
+                Some("8f1c".into()),
+                Some("0000:03:00.0".into()),
+                "vulkan",
+                1
+            ),
+            "8f1c"
+        );
+        assert_eq!(
+            device_key(None, Some("0000:03:00.0".into()), "vulkan", 1),
+            "0000:03:00.0"
+        );
+        assert_eq!(device_key(None, None, "cpu", 0), "cpu:0");
+    }
+
+    /// Only `TRANSCRIBE_ERR_BACKEND` (8 in include/transcribe.h v0.6.0)
+    /// marks a failure as the backend's, the one a CPU retry may cure.
+    #[test]
+    fn only_the_backend_status_marks_a_failure_as_the_backends() {
+        assert_eq!(ERR_BACKEND, 8);
+        assert!(failure(8, anyhow!("vk lost")).backend);
+        // INVALID_ARG, FILE_NOT_FOUND, GGUF, OOM, SAMPLE_RATE, ABORTED.
+        for status in [1, 3, 4, 7, 9, 13] {
+            assert!(!failure(status, anyhow!("x")).backend, "{status}");
+        }
+        assert!(!Failure::from(anyhow!("no device")).backend);
+    }
+
+    #[test]
+    fn the_style_is_asked_only_of_a_model_that_takes_one() {
+        assert_eq!(transcript_style(Style::Clean, true), STYLE_CLEAN);
+        assert_eq!(transcript_style(Style::Verbatim, true), STYLE_VERBATIM);
+        assert_eq!(transcript_style(Style::Clean, false), STYLE_DEFAULT);
+        assert_eq!(transcript_style(Style::Verbatim, false), STYLE_DEFAULT);
+        assert_eq!(
+            (
+                STYLE_DEFAULT,
+                STYLE_VERBATIM,
+                STYLE_CLEAN,
+                FEATURE_TRANSCRIPT_STYLE
+            ),
+            (0, 1, 2, 11)
+        );
+    }
+
+    #[test]
+    fn device_types_unknown_to_this_view_are_never_taken_for_a_gpu() {
+        for (raw, expected) in [
+            (0, DeviceType::Cpu),
+            (1, DeviceType::Gpu),
+            (2, DeviceType::Igpu),
+            (3, DeviceType::Accel),
+            (4, DeviceType::Accel),
+            (-1, DeviceType::Accel),
+        ] {
+            assert_eq!(device_type(raw), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn a_device_that_cannot_be_read_is_skipped() {
+        let device = |index: c_int| EngineDevice {
+            id: format!("cpu:{index}"),
+            index,
+            name: "CPU".into(),
+            description: String::new(),
+            kind: "cpu".into(),
+            device_type: DeviceType::Cpu,
+            memory_total: 0,
+        };
+        let mut asked = Vec::new();
+        let devices = list_devices(4, |index| {
+            asked.push(index);
+            match index {
+                1 => Err(anyhow!("could not read a device: backend failure")),
+                2 => Ok(None),
+                _ => Ok(Some(device(index))),
+            }
+        });
+        assert_eq!(asked, vec![0, 1, 2, 3]);
+        assert_eq!(devices, vec![device(0), device(3)]);
+    }
+
+    /// A library without one of the functions is told by its path: its
+    /// version isn't known yet.
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_function_names_the_library_file() {
+        let this: Library = libloading::os::unix::Library::this().into();
+        let path = Path::new("/bundle/libtranscribe.so");
+        let Err(error) = Api::resolve(&this, path) else {
+            panic!("this test program has transcribe.cpp's functions");
+        };
+        // Named once, without the loader's own words after it.
+        assert_eq!(
+            format!("{error:#}"),
+            "/bundle/libtranscribe.so has no function transcribe_version"
+        );
+    }
+
+    #[test]
+    fn a_missing_bundle_is_refused() {
+        let dir = std::env::temp_dir().join(format!("gss-ffi-missing-{}", std::process::id()));
+        let error = Engine::open(&dir).err().expect("no bundle there");
+        assert!(
+            format!("{error:#}")
+                .starts_with(&format!("no transcribe.cpp bundle at {}", dir.display())),
+            "{error:#}"
+        );
+    }
+}

@@ -755,6 +755,15 @@ fn effective(defaults: &[DefaultKey], user: &[Binding]) -> Vec<(DefaultKey, Sour
     keys
 }
 
+/// Every binding that runs an action now, given the `defaults` the app
+/// binds and the `user` entries on top (what [`rows`] shows, as one list).
+pub fn bound_now(defaults: &[DefaultKey], user: &[Binding]) -> Vec<DefaultKey> {
+    effective(defaults, user)
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect()
+}
+
 /// The context a change to `action` is written in: the one its default keys
 /// all share, else none.
 fn change_context(action: &str, defaults: &[DefaultKey]) -> Option<String> {
@@ -822,11 +831,7 @@ pub fn conflict(
         action: Some(action.to_string()),
         context: context.map(String::from),
     };
-    let bound: Vec<DefaultKey> = effective(defaults, user)
-        .into_iter()
-        .map(|(k, _)| k)
-        .collect();
-    replaced_warning(&entry, &bound).map(|issue| issue.message)
+    replaced_warning(&entry, &bound_now(defaults, user)).map(|issue| issue.message)
 }
 
 /// The keys captured so far after one more keystroke: a new chord replaces
@@ -1668,6 +1673,28 @@ mod tests {
             action: action.into(),
             context: context.map(Into::into),
         }
+    }
+
+    /// What runs now: the defaults no entry took (an entry's keys, or an
+    /// unbind's), then the entries that run an action.
+    #[test]
+    fn bound_now_is_the_defaults_left_then_the_user_s_entries() {
+        let defaults = [
+            key("cmd-k", "gentle::OpenPalette", None),
+            key("cmd-e", "gentle::FocusFiles", None),
+            key("ctrl-a", "input::SelectAll", Some("Input")),
+        ];
+        let user = [
+            b(0, "cmd-k", Some("gentle::NewTab"), None),
+            b(1, "ctrl-a", None, Some("Input")),
+        ];
+        assert_eq!(
+            bound_now(&defaults, &user),
+            [
+                key("cmd-e", "gentle::FocusFiles", None),
+                key("cmd-k", "gentle::NewTab", None),
+            ]
+        );
     }
 
     #[test]

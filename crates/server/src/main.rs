@@ -36,6 +36,7 @@ mod activations;
 mod assignments;
 mod bots;
 mod bridge;
+mod dictation;
 mod engram;
 mod exec;
 mod files;
@@ -114,7 +115,11 @@ or tailscale://host with --tailnet.
 ";
 
 fn main() -> ExitCode {
-    let command = std::env::args().nth(1).unwrap_or_default();
+    // Its own arguments may not be UTF-8 (the worker's paths).
+    let command = std::env::args_os()
+        .nth(1)
+        .map(|command| command.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let result = match command.as_str() {
         "version" | "--version" | "-V" => {
             println!("gentle-shell-server {VERSION}");
@@ -124,6 +129,11 @@ fn main() -> ExitCode {
             print!("{USAGE}");
             Ok(())
         }
+        // Not in the help: the server starts it for dictation
+        // (`dictation/worker.rs`). Its stdout carries the protocol, so any
+        // failure, bad arguments included, is told there too as one error
+        // line before it exits 1; this line on stderr is for the log.
+        "dictation-worker" => dictation::worker::run_worker(&arguments_os()),
         other => run(other),
     };
     match result {
@@ -172,6 +182,12 @@ fn options() -> anyhow::Result<host::Options> {
 }
 
 /// What follows the command.
+/// The arguments after the command, as the system gave them: a path
+/// that isn't UTF-8 stays as it is.
+fn arguments_os() -> Vec<std::ffi::OsString> {
+    std::env::args_os().skip(2).collect()
+}
+
 fn arguments() -> Vec<String> {
     std::env::args().skip(2).collect()
 }

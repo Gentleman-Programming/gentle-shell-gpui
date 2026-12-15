@@ -40,6 +40,7 @@
 mod client;
 mod connection;
 mod devices;
+pub mod dictation;
 mod exec;
 mod host;
 mod identity;

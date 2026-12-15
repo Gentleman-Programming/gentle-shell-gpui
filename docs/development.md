@@ -11,7 +11,7 @@ How to build, run, test and release Gentle Shell GPUI, and how to work on the pr
 | C++ compiler | For `simdutf`, a dependency of the terminal engine (rio-vt): Xcode's command line tools on macOS, `g++` on Linux (`build-essential`), the C++ build tools of Visual Studio on Windows (which the MSVC toolchain needs anyway). |
 | Gentle Shell | Needed for agent tabs: `npm install -g gentle-pi --allow-scripts=gentle-pi` and `gentle-shell setup`, or the standalone install in `~/.gentle-shell/bin/gentle-shell`. Without it the app still opens and shows the setup screen. |
 | Node.js | On the PATH (or the one the app installs in `<data dir>/gentle-shell-gpui/toolchain`). |
-| Linux | GPUI, WebKitGTK and GStreamer libraries, the same ones CI installs (`.github/workflows/ci.yml`). |
+| Linux | GPUI, WebKitGTK, GStreamer and ALSA (the dictation microphone, through cpal) libraries, the same ones CI installs (`.github/workflows/ci.yml`). |
 | macOS (packaging) | `codesign`, `ditto`, `hdiutil`, `plutil` (ship with the system/Xcode CLT). Regenerating icons: `python3`, `swift`, `iconutil`. |
 | Windows (installer) | Inno Setup 6 (`ISCC.exe`). |
 
@@ -20,9 +20,11 @@ Linux packages (Debian/Ubuntu), copied from CI:
 ```bash
 sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
   libvulkan-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev \
-  libwebkit2gtk-4.1-dev libgtk-3-dev \
+  libwebkit2gtk-4.1-dev libgtk-3-dev libasound2-dev \
   libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
 ```
+
+`libasound2-dev` is ALSA's, for the composer's microphone (cpal); on Fedora it is `alsa-lib-devel`. Without it the app doesn't build (`alsa-sys` fails to find `alsa.pc`).
 
 ## Workspace
 

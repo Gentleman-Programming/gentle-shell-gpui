@@ -9,6 +9,10 @@
 
 use std::fmt;
 
+use serde_json::Value;
+
+use crate::dictation::Take;
+
 /// Every documented voice error code, on responses and in the status
 /// `error` field. Codes only, never raw messages: a code outside this set is
 /// a server change and is refused instead of shown.
@@ -268,6 +272,121 @@ impl VoiceMachine {
         if self.phase == VoicePhase::Recording {
             self.partial = Some(text);
         }
+    }
+}
+
+/// Key of the app's `settings.json` that holds which engine the composer's
+/// mic uses ([`ComposerEngine`]).
+pub const COMPOSER_ENGINE_SETTINGS_KEY: &str = "dictationComposerEngine";
+
+/// What turns the composer's voice into text. The mic, its key, the
+/// provisional draft and the [`VoiceMachine`] are the same for both; only
+/// where the audio goes differs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ComposerEngine {
+    /// Gentle Shell's own voice (`voice_*` over the tab's channel): it
+    /// records and transcribes on the CPU with its local model.
+    #[default]
+    Shell,
+    /// This machine's `gentle-shell-server`: the app records and the
+    /// server's dictation (transcribe.cpp, on the GPU when it has one)
+    /// transcribes with the model chosen in Configuration › Dictation.
+    HostGpu,
+}
+
+impl ComposerEngine {
+    pub const ALL: [Self; 2] = [Self::Shell, Self::HostGpu];
+
+    /// Its name in `settings.json`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Shell => "shell",
+            Self::HostGpu => "host-gpu",
+        }
+    }
+
+    /// The saved value: anything but `host-gpu` reads as the Shell, so a
+    /// missing or unknown value never changes what the mic does.
+    pub fn from_json(value: &Value) -> Self {
+        match value.as_str() {
+            Some("host-gpu") => Self::HostGpu,
+            _ => Self::Shell,
+        }
+    }
+
+    pub fn to_json(self) -> Value {
+        Value::from(self.as_str())
+    }
+}
+
+/// Why a take on this machine's server ended without text, without the
+/// free-text reason it may carry: only [`host_error`] reads it, and only
+/// its closed code reaches the composer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostFailure {
+    /// The system has no microphone.
+    NoMicrophone,
+    /// The system refused the microphone.
+    Denied,
+    /// The microphone failed.
+    MicFailed,
+    /// This machine's server isn't connected (or went).
+    NotSent,
+    /// The server refused the take, or could not transcribe it.
+    Refused,
+    /// It was stopped before the microphone heard anything.
+    NothingHeard,
+    /// It was transcribed, but no words were recognized.
+    NothingRecognized,
+}
+
+/// Whether this machine's dictation can transcribe: the model chosen there
+/// (`active`) is among the downloaded ones.
+pub fn host_installed(active: Option<&str>, installed: &[String]) -> bool {
+    active.is_some_and(|active| installed.iter().any(|id| id == active))
+}
+
+/// A take on this machine's server as the contract's snapshot: recording
+/// while the app's microphone is open, transcribing while the request is
+/// in flight. The host's models are downloaded in Configuration, never
+/// from the composer, so nothing installs here.
+pub fn host_snapshot(take: Take, installed: bool, error: Option<VoiceError>) -> VoiceSnapshot {
+    VoiceSnapshot {
+        installed,
+        installing: false,
+        download: None,
+        recording: take == Take::Recording,
+        transcribing: matches!(take, Take::Transcribing(_)),
+        error,
+    }
+}
+
+/// The server's text for a take as the one-shot transcript (never cut: the
+/// take's own limit stops the recording instead); blank text is
+/// [`VoiceError::NoSpeech`].
+pub fn host_text(text: &str) -> Result<VoiceTranscript, VoiceError> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(VoiceError::NoSpeech);
+    }
+    Ok(VoiceTranscript {
+        text: text.to_string(),
+        truncated: false,
+    })
+}
+
+/// The closed code a failed host take shows. A refusal is the missing
+/// model while the chosen one isn't downloaded (`installed`), else a
+/// failed decode.
+pub fn host_error(failure: HostFailure, installed: bool) -> VoiceError {
+    match failure {
+        HostFailure::NoMicrophone | HostFailure::Denied | HostFailure::MicFailed => {
+            VoiceError::CaptureFailed
+        }
+        HostFailure::NotSent => VoiceError::VoiceUnavailable,
+        HostFailure::Refused if !installed => VoiceError::NotInstalled,
+        HostFailure::Refused => VoiceError::DecodeFailed,
+        HostFailure::NothingHeard | HostFailure::NothingRecognized => VoiceError::NoSpeech,
     }
 }
 
@@ -563,6 +682,114 @@ mod tests {
         assert!(machine.stop_accepted());
         machine.apply_partial("transcribing".into());
         assert_eq!(machine.partial(), None);
+    }
+
+    #[test]
+    fn the_composer_engine_defaults_to_the_shell_and_round_trips() {
+        assert_eq!(COMPOSER_ENGINE_SETTINGS_KEY, "dictationComposerEngine");
+        assert_eq!(ComposerEngine::default(), ComposerEngine::Shell);
+        for engine in ComposerEngine::ALL {
+            assert_eq!(ComposerEngine::from_json(&engine.to_json()), engine);
+        }
+        assert_eq!(ComposerEngine::Shell.as_str(), "shell");
+        assert_eq!(ComposerEngine::HostGpu.as_str(), "host-gpu");
+        // Anything else (missing, a typo, another type) reads as the Shell.
+        for other in [
+            serde_json::Value::Null,
+            serde_json::json!("gpu"),
+            serde_json::json!(1),
+            serde_json::json!({"engine": "host-gpu"}),
+        ] {
+            assert_eq!(ComposerEngine::from_json(&other), ComposerEngine::Shell);
+        }
+    }
+
+    #[test]
+    fn the_host_model_is_installed_only_when_the_active_one_is_downloaded() {
+        let downloaded = vec!["parakeet".to_string(), "whisper".to_string()];
+        assert!(host_installed(Some("whisper"), &downloaded));
+        assert!(!host_installed(Some("qwen"), &downloaded));
+        assert!(!host_installed(None, &downloaded), "no model chosen");
+        assert!(!host_installed(Some("whisper"), &[]));
+    }
+
+    #[test]
+    fn a_host_take_maps_to_the_contract_s_snapshot() {
+        use crate::dictation::Take;
+        assert_eq!(
+            host_snapshot(Take::Recording, true, None),
+            VoiceSnapshot {
+                installed: true,
+                recording: true,
+                ..VoiceSnapshot::default()
+            }
+        );
+        assert_eq!(
+            host_snapshot(Take::Transcribing(7), true, None),
+            VoiceSnapshot {
+                installed: true,
+                transcribing: true,
+                ..VoiceSnapshot::default()
+            }
+        );
+        assert_eq!(
+            host_snapshot(Take::Idle, false, Some(VoiceError::NotInstalled)),
+            VoiceSnapshot {
+                error: Some(VoiceError::NotInstalled),
+                ..VoiceSnapshot::default()
+            }
+        );
+        // The host never installs from the composer: no download shows.
+        let snapshot = host_snapshot(Take::Idle, true, None);
+        assert!(!snapshot.installing);
+        assert_eq!(snapshot.download, None);
+    }
+
+    #[test]
+    fn a_host_text_is_a_one_shot_transcript_and_blank_is_no_speech() {
+        assert_eq!(
+            host_text("  hola mundo \n"),
+            Ok(VoiceTranscript {
+                text: "hola mundo".into(),
+                truncated: false,
+            })
+        );
+        for blank in ["", "   ", "\n\t"] {
+            assert_eq!(host_text(blank), Err(VoiceError::NoSpeech));
+        }
+    }
+
+    #[test]
+    fn a_host_failure_maps_to_a_closed_code_without_its_reason() {
+        let cases = [
+            (HostFailure::NoMicrophone, true, VoiceError::CaptureFailed),
+            (HostFailure::Denied, true, VoiceError::CaptureFailed),
+            (HostFailure::MicFailed, true, VoiceError::CaptureFailed),
+            (HostFailure::NotSent, true, VoiceError::VoiceUnavailable),
+            (HostFailure::NotSent, false, VoiceError::VoiceUnavailable),
+            (HostFailure::Refused, true, VoiceError::DecodeFailed),
+            (HostFailure::Refused, false, VoiceError::NotInstalled),
+            (HostFailure::NothingHeard, true, VoiceError::NoSpeech),
+            (HostFailure::NothingRecognized, true, VoiceError::NoSpeech),
+        ];
+        for (failure, installed, code) in cases {
+            assert_eq!(host_error(failure, installed), code, "{failure:?}");
+        }
+    }
+
+    #[test]
+    fn a_host_failure_ends_the_take_in_the_machine_with_its_code() {
+        use crate::dictation::Take;
+        let mut machine = VoiceMachine::default();
+        assert!(machine.start_accepted());
+        machine.apply_status(host_snapshot(Take::Recording, true, None), None);
+        assert_eq!(machine.phase(), VoicePhase::Recording);
+        assert!(machine.stop_accepted());
+        let code = host_error(HostFailure::Refused, false);
+        machine.apply_status(host_snapshot(Take::Idle, false, Some(code)), None);
+        assert_eq!(machine.phase(), VoicePhase::Idle);
+        assert_eq!(machine.error(), Some(VoiceError::NotInstalled));
+        assert!(!machine.installed());
     }
 
     #[test]

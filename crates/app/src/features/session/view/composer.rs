@@ -21,6 +21,8 @@ use super::activity::{ChipPopoverOptions, chip_popover};
 use super::dialogs::checkbox_box;
 use super::session_details::{DetailsText, context_metrics, render_session_details};
 use super::{COMPOSER_MAX, FileStrip, NARROW, TINY, file_tile, image_tile, number_badge};
+use crate::features::dictation::bubble::{self, Shown};
+use crate::features::dictation::{self, TakeShown};
 use crate::features::session::attachments::{self, PastedText};
 use crate::features::session::submit::{IMAGE_TOKEN_ID, SKILL_TOKEN_ID};
 use crate::features::session::{CONTEXT, SessionView, Stop};
@@ -29,6 +31,7 @@ use crate::shared::language;
 use crate::shared::ui;
 use gentle_core::input_style::InputStyle;
 use gentle_core::transcript::format_tokens;
+use gentle_core::voice::VoicePhase;
 
 impl SessionView {
     /// While the agent works a light runs round the composer's action
@@ -967,6 +970,7 @@ impl SessionView {
         };
 
         let main = v_flex()
+            .relative()
             .w_full()
             .min_w_0()
             .when(!self.extension.dialogs.is_empty(), |d| d.min_h_0())
@@ -995,8 +999,97 @@ impl SessionView {
                     )
                     .child(composer),
             )
-            .children(self.render_kisses());
+            .children(self.render_kisses())
+            .children(self.render_dictation_bubble(narrow, cx));
         (main.into_any_element(), strip)
+    }
+
+    /// The voice bubble's floating wave slot, which only its own bubble's
+    /// cover lets show.
+    const DICTATION_WAVE: &str = "dictation-wave";
+
+    /// The voice bubble floating over the conversation, above the composer,
+    /// while the voice toggle records or transcribes, on either engine: on
+    /// this machine's GPU its take's wave follows the microphone (on the
+    /// live layer); Gentle Shell's sends no levels, so its wave rests, as
+    /// with reduced motion, and its clock counts from the start.
+    fn render_dictation_bubble(&self, narrow: bool, cx: &mut Context<Self>) -> Option<Div> {
+        const ID: &str = "composer-dictation";
+        let style = dictation::look::current(cx);
+        let voice = self.desktop.voice();
+        let phase = if voice.available() {
+            voice.machine().phase()
+        } else {
+            VoicePhase::Idle
+        };
+        let take = self.dictation_take(cx);
+        if phase == VoicePhase::Idle || take.is_some() {
+            self.live.voice_since.set(None);
+        }
+        let (shown, wave) = match (&take, phase) {
+            (Some(shown), _) => {
+                let wave = match shown {
+                    TakeShown::Recording { levels, .. } => {
+                        let levels = levels.clone();
+                        let still = cx.reduce_motion();
+                        self.live_slots
+                            .floating(Self::DICTATION_WAVE, move || {
+                                bubble::wave(&levels.levels(), still, &style).into_any_element()
+                            })
+                            .into_any_element()
+                    }
+                    TakeShown::Transcribing => div().into_any_element(),
+                };
+                (shown.into(), wave)
+            }
+            (None, VoicePhase::Starting | VoicePhase::Recording) => {
+                let now = cx.background_executor().now();
+                let since = self.live.voice_since.get().unwrap_or(now);
+                self.live.voice_since.set(Some(since));
+                let elapsed_ms = now.saturating_duration_since(since).as_millis() as u64;
+                let wave = bubble::wave(&[], true, &style)
+                    .child(ui::each_second())
+                    .into_any_element();
+                (Shown::Recording { elapsed_ms }, wave)
+            }
+            (None, VoicePhase::Transcribing) => (Shown::Transcribing, div().into_any_element()),
+            (None, VoicePhase::Idle) => return None,
+        };
+        // Gentle Shell can't drop a decode: its transcribing bubble has no
+        // Cancel.
+        let cancellable = take.is_some() || voice.recording();
+        let on_cancel: Option<bubble::OnClick> = cancellable.then(|| {
+            Box::new(cx.listener(|this, _, _, cx| this.bubble_cancel(cx))) as bubble::OnClick
+        });
+        let card = bubble::bubble(
+            ID,
+            shown,
+            wave,
+            narrow,
+            self.dictation_stop_hint(cx).map(Into::into),
+            &style,
+            cx.listener(|this, _, _, cx| this.bubble_stop(cx)),
+            on_cancel,
+            cx,
+        );
+        Some(self.float_dictation(card))
+    }
+
+    /// `card` floating over the conversation, above the composer.
+    fn float_dictation(&self, card: Div) -> Div {
+        h_flex()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_full()
+            .mb_2()
+            .justify_center()
+            // The conversation's live indicators don't show through it;
+            // its own wave does, and every other cover hides that too.
+            .child(
+                card.max_w_full()
+                    .child(self.live_slots.island(Self::DICTATION_WAVE)),
+            )
     }
 
     /// Spine's keys: Stop as a framed button that names its key, send as a

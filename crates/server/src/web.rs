@@ -41,6 +41,10 @@
 //!   machine's server reports it.
 //! - `POST /api/bot-daily` `{machine,botId,daily}`: set that rule, or turn it
 //!   off with `null`; the same answer.
+//! - `POST /api/transcribe` `{audio,language?}`: `{text,ms,audioMs}`,
+//!   `POST /api/transcribe/preload` `{}` and `GET /api/transcribe/status`:
+//!   the host's dictation for the composer, in the voice contract's codes
+//!   and status, with limits of its own ([`dictation`]).
 //!
 //! Who gets in ([`admit`]): only connections from this machine, naming it
 //! (`127.0.0.1`, `localhost`, `::1`) or its own MagicDNS name as the host,
@@ -59,7 +63,9 @@
 //! Limits: [`CONNECTIONS`] at once (one more is closed at once), a request's
 //! head and body within [`READ_DEADLINE`] in all, its head read and let in
 //! before its body is, up to [`HEADERS`] headers (431 past them), and a body
-//! only with a `Content-Length` (411).
+//! only with a `Content-Length` (411). Only a message to the agent
+//! ([`COMMAND_LIMIT`]) and a dictation's audio ([`dictation::LIMIT`]) may
+//! be larger than [`BODY_LIMIT`], [`LARGE_BODIES`] such at once.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read as _, Write as _};
@@ -72,9 +78,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result};
 use serde_json::{Value, json};
 
+use crate::dictation::supervisor::Dictation;
 use crate::hub::{Failure, Hub};
 use crate::tailnet::Tailscale;
 use pi_rpc::remote::relay as wire;
+
+mod dictation;
 
 /// The port phone access listens on unless told another.
 pub const DEFAULT_PORT: u16 = 47472;
@@ -94,6 +103,10 @@ const COMMAND_DEADLINE: Duration = Duration::from_secs(120);
 /// another gets 503, so memory stays bounded.
 const LARGE_BODIES: usize = 2;
 static LARGE_READING: AtomicUsize = AtomicUsize::new(0);
+/// Held by each test that reads a body over [`BODY_LIMIT`]: they share
+/// [`LARGE_READING`], as every server in the process does.
+#[cfg(test)]
+static LARGE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The Desktop requests the phone may make of a session: what it reads, and
 /// the few changes the composer offers (cancel a subagent or a job, refresh
@@ -135,7 +148,7 @@ const MACHINE_FOR: Duration = Duration::from_secs(5 * 60);
 
 /// The client, by path: its type and its bytes, from `crates/server/web/`,
 /// which is committed with the server and built into it (no build step).
-const FILES: [(&str, &str, &[u8]); 12] = [
+const FILES: [(&str, &str, &[u8]); 14] = [
     (
         "/",
         "text/html; charset=utf-8",
@@ -160,6 +173,16 @@ const FILES: [(&str, &str, &[u8]); 12] = [
         "/surfaces.js",
         "text/javascript; charset=utf-8",
         include_bytes!("../web/surfaces.js"),
+    ),
+    (
+        "/voice.js",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../web/voice.js"),
+    ),
+    (
+        "/voice-worklet.js",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../web/voice-worklet.js"),
     ),
     (
         "/app.css",
@@ -248,6 +271,9 @@ pub struct Running {
     pub prefix: String,
     stop: Arc<AtomicBool>,
     threads: Vec<std::thread::JoinHandle<()>>,
+    /// Its dictation, for tests to see whether a transcription holds it.
+    #[cfg(test)]
+    voice: Arc<dictation::Voice>,
 }
 
 impl Running {
@@ -293,9 +319,10 @@ pub fn bind(port: u16, state: &Path) -> Result<Bound> {
 }
 
 impl Bound {
-    /// Serve `hub`'s machines; `local`: without `Tailscale-User-Login` too
-    /// (`--web-local`). Failing, nothing it started is left listening.
-    pub fn serve(self, hub: Arc<Hub>, local: bool) -> Result<Running> {
+    /// Serve `hub`'s machines, and `dictation` to the phone's composer;
+    /// `local`: without `Tailscale-User-Login` too (`--web-local`). Failing,
+    /// nothing it started is left listening.
+    pub fn serve(self, hub: Arc<Hub>, dictation: Arc<Dictation>, local: bool) -> Result<Running> {
         // Notifications: a phone that subscribed hears of what needs its
         // owner while phone access serves; one sender per hub, however
         // often serving starts again.
@@ -307,22 +334,25 @@ impl Bound {
             push,
         });
         let open = Arc::new(AtomicUsize::new(0));
+        let voice = dictation::Voice::new(dictation);
         let mut running = Running {
             port: self.port,
             prefix: self.prefix,
             stop: Arc::new(AtomicBool::new(false)),
             threads: Vec::new(),
+            #[cfg(test)]
+            voice: voice.clone(),
         };
         for listener in self.listeners {
-            let (hub, auth, stop, open) = (
-                hub.clone(),
-                auth.clone(),
-                running.stop.clone(),
-                open.clone(),
-            );
+            let served = Served {
+                hub: hub.clone(),
+                auth: auth.clone(),
+                voice: voice.clone(),
+            };
+            let (stop, open) = (running.stop.clone(), open.clone());
             let spawned = std::thread::Builder::new()
                 .name("web".into())
-                .spawn(move || accept(&listener, &hub, &auth, &stop, &open));
+                .spawn(move || accept(&listener, &served, &stop, &open));
             match spawned {
                 Ok(thread) => running.threads.push(thread),
                 Err(error) => {
@@ -345,10 +375,18 @@ impl Drop for Slot {
     }
 }
 
+/// What every request is served with.
+#[derive(Clone)]
+struct Served {
+    hub: Arc<Hub>,
+    auth: Arc<Auth>,
+    /// The phone's dictation (`/api/transcribe`).
+    voice: Arc<dictation::Voice>,
+}
+
 fn accept(
     listener: &TcpListener,
-    hub: &Arc<Hub>,
-    auth: &Arc<Auth>,
+    served: &Served,
     stop: &Arc<AtomicBool>,
     open: &Arc<AtomicUsize>,
 ) {
@@ -365,12 +403,12 @@ fn accept(
         if socket.set_nonblocking(false).is_err() {
             continue;
         }
-        let (hub, auth, stop) = (hub.clone(), auth.clone(), stop.clone());
+        let (served, stop) = (served.clone(), stop.clone());
         let _ = std::thread::Builder::new()
             .name("web-request".into())
             .spawn(move || {
                 let _slot = slot;
-                serve(socket, peer, &hub, &auth, &stop);
+                serve(socket, peer, &served, &stop);
             });
     }
 }
@@ -667,6 +705,8 @@ fn read_body(
     } else {
         None
     };
+    // Room for all of it at once, as its length was let in.
+    body.reserve_exact(length.saturating_sub(body.len()));
     let mut chunk = [0u8; 4096];
     while body.len() < length {
         let read = receive(stream, &mut chunk, deadline)?;
@@ -743,7 +783,8 @@ fn decode(text: &str) -> Option<String> {
 }
 
 /// Answer one request on `stream`.
-fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: &AtomicBool) {
+fn serve(mut stream: TcpStream, peer: SocketAddr, served: &Served, stop: &AtomicBool) {
+    let (hub, auth) = (served.hub.as_ref(), served.auth.as_ref());
     let _ = stream.set_write_timeout(Some(WRITE_DEADLINE));
     let deadline = Instant::now() + READ_DEADLINE;
     let failed = |stream: &mut TcpStream, (status, why): (u16, String)| {
@@ -780,9 +821,14 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
         let why = "a request body must be application/json".to_string();
         return failed(&mut stream, (415, why));
     }
-    // Only a message to the agent, which may carry images, may be large.
+    // Only a message to the agent, which may carry images, and a
+    // dictation's audio may be large.
     let (limit, deadline) = match (request.method.as_str(), path) {
         ("POST", "/api/command") => (COMMAND_LIMIT, Instant::now() + COMMAND_DEADLINE),
+        ("POST", "/api/transcribe") => (
+            dictation::LIMIT,
+            Instant::now() + served.voice.body_deadline(),
+        ),
         _ => (BODY_LIMIT, deadline),
     };
     match read_body(&mut stream, deadline, &request, rest, limit) {
@@ -830,6 +876,15 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
         ("GET", "/api/push") => push_state(auth, &request),
         ("POST", "/api/push") => push_change(auth, &request),
         ("POST", "/api/close") => close(hub, &request),
+        ("POST", "/api/transcribe") => {
+            served.voice.transcribe(&mut request, &mut stream);
+            return;
+        }
+        ("POST", "/api/transcribe/preload") => {
+            served.voice.preload(&request, &mut stream);
+            return;
+        }
+        ("GET", "/api/transcribe/status") => served.voice.status(),
         (
             _,
             "/api/events" | "/api/session" | "/api/browse" | "/api/bots" | "/api/bot-assignments",
@@ -843,7 +898,8 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
             | "/api/bot-create",
         )
         | (_, "/api/command" | "/api/answer" | "/api/open" | "/api/desktop")
-        | (_, "/api/approve" | "/api/push" | "/api/close") => {
+        | (_, "/api/approve" | "/api/push" | "/api/close")
+        | (_, "/api/transcribe" | "/api/transcribe/preload" | "/api/transcribe/status") => {
             Err((405, "that method is not served there".into()))
         }
         (_, path) if path.starts_with("/api/") => Err((404, "no such API".into())),
@@ -865,13 +921,18 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
         }
         _ => Err((405, "that method is not served there".into())),
     };
-    let _ = match answered {
-        Ok(body) => reply(&mut stream, 200, &body),
-        Err((status, why)) => reply(&mut stream, status, &json!({"error": why})),
-    };
+    let _ = write_answer(&mut stream, answered);
 }
 
 type Answer = Result<Value, (u16, String)>;
+
+/// Write `answered` on `stream`: its JSON, or `{error}` with its status.
+fn write_answer(stream: &mut TcpStream, answered: Answer) -> std::io::Result<()> {
+    match answered {
+        Ok(body) => reply(stream, 200, &body),
+        Err((status, why)) => reply(stream, status, &json!({"error": why})),
+    }
+}
 
 /// `request`'s body as a JSON object.
 fn body(request: &Request) -> Result<Value, (u16, String)> {
@@ -1358,6 +1419,8 @@ fn send(
         415 => "Unsupported Media Type",
         431 => "Request Header Fields Too Large",
         501 => "Not Implemented",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         _ => "Bad Gateway",
     };
     let cache = if no_store {
@@ -1559,7 +1622,16 @@ mod tests {
         assert!(index.contains("href=\"app.css\""), "{index}");
         // The modules app.js imports are served too.
         let app = String::from_utf8(FILES[1].2.to_vec()).unwrap();
-        for module in ["dom.js", "rich.js", "surfaces.js"] {
+        // Dictation's capture runs in an AudioWorklet module of its own.
+        let voice = FILES.iter().find(|(path, _, _)| *path == "/voice.js");
+        let voice = String::from_utf8(voice.unwrap().2.to_vec()).unwrap();
+        assert!(voice.contains("'voice-worklet.js'"));
+        assert!(
+            FILES
+                .iter()
+                .any(|(path, _, _)| *path == "/voice-worklet.js")
+        );
+        for module in ["dom.js", "rich.js", "surfaces.js", "voice.js"] {
             assert!(app.contains(&format!("'./{module}'")), "{module}");
             assert!(
                 FILES

@@ -7,6 +7,8 @@ mod remote_profiles;
 mod remote_resume;
 mod sleep;
 mod voice;
+mod voice_gpu;
+mod voice_keys;
 
 // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
 use std::cell::RefCell;
@@ -8210,6 +8212,590 @@ fn a_snapshot_of_another_conversation_resets_the_view(cx: &mut TestAppContext) {
     let finished: Vec<Value> = (0..12).flat_map(pair).collect();
     snapshot(cx, "d", &finished);
     assert!(kept(cx));
+}
+
+/// S6, S7: Enter while the composer's microphone records stops it and
+/// transcribes; the reply's text lands in the draft at the cursor, spaced
+/// from the word before it, and nothing is sent to the agent. Esc while the
+/// next take records drops it: nothing transcribed, the draft unchanged.
+/// (A composer's take is the GPU engine's: its text reaches the draft
+/// through the voice toggle's machine.)
+#[cfg(unix)]
+#[gpui::test]
+fn dictated_text_lands_in_the_draft_and_is_never_sent(cx: &mut TestAppContext) {
+    use std::time::Duration;
+
+    use crate::features::{dictation, remote};
+
+    cx.update(|cx| {
+        dictation::engine::set_for_test(gentle_core::voice::ComposerEngine::HostGpu, cx)
+    });
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    let received = this_machine(cx);
+    let next = || {
+        received
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a message to the server")
+    };
+
+    type_text(&view, cx, "please");
+    view.update_in(cx, |view, window, cx| {
+        view.composer.update(cx, |state, cx| {
+            state.focus(window, cx);
+            state.set_cursor_position(Position::new(0, 6), window, cx);
+        });
+        let deliver = view.dictation_inbox(cx);
+        assert!(dictation::start_heard(
+            cx.entity_id(),
+            dictation::Taker::Composer(deliver),
+            vec![0.1; 1_600],
+            cx,
+        ));
+    });
+    assert_eq!(next()["action"], "preload");
+    press_enter(&view, cx);
+    cx.run_until_parked();
+    let transcribe = next();
+    assert_eq!(transcribe["action"], "transcribe");
+    assert_eq!(transcribe["id"], "dictation:mic:1");
+    assert_eq!(composer_text(&view, cx), "please", "nothing yet");
+
+    cx.update(|_, cx| {
+        assert!(remote::heard_from_this_machine(
+            &pi_rpc::remote::relay::dictation_text(&pi_rpc::remote::dictation::DictationText {
+                id: Some("dictation:mic:1".into()),
+                text: " fix the login bug ".into(),
+                ms: 38,
+                audio_ms: 100,
+            }),
+            cx,
+        ));
+    });
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), "please fix the login bug");
+
+    // Esc drops the next take: nothing is transcribed.
+    view.update(cx, |view, cx| {
+        let deliver = view.dictation_inbox(cx);
+        assert!(dictation::start_heard(
+            cx.entity_id(),
+            dictation::Taker::Composer(deliver),
+            vec![0.1; 1_600],
+            cx,
+        ));
+    });
+    assert_eq!(next()["action"], "preload");
+    view.update_in(cx, |view, window, cx| view.abort(&super::Abort, window, cx));
+    let tab_id = view.entity_id();
+    cx.update(|_, cx| assert!(dictation::get(cx).unwrap().take_of(tab_id).is_none()));
+    assert!(
+        received.recv_timeout(Duration::from_millis(200)).is_err(),
+        "a cancelled take sends nothing"
+    );
+
+    let read = backend.settle(&view, cx, |_| true);
+    assert!(
+        !read.iter().any(|command| command == "prompt"),
+        "dictated text is never sent on its own: {read:?}"
+    );
+    assert_eq!(composer_text(&view, cx), "please fix the login bug");
+    backend.stop(&view, cx);
+}
+
+/// This machine's server, as a socket the test reads: what the app sends
+/// it arrives on the returned channel.
+#[cfg(unix)]
+fn this_machine(cx: &mut VisualTestContext) -> std::sync::mpsc::Receiver<Value> {
+    cx.update(|_, cx| crate::features::dictation::fake_server(cx))
+}
+
+/// S11: while the composer's microphone records, its bubble floats above
+/// the composer with the voice wave, the clock, Cancel and Stop, all inside
+/// the pane, narrow or wide, at 80, 100 and 150 % interface size.
+#[cfg(unix)]
+#[gpui::test]
+fn the_dictation_bubble_floats_above_the_composer_inside_narrow_and_wide_panes(
+    cx: &mut TestAppContext,
+) {
+    use crate::features::dictation;
+
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    let received = this_machine(cx);
+    view.update(cx, |view, cx| {
+        let deliver = view.dictation_inbox(cx);
+        assert!(dictation::start_heard(
+            cx.entity_id(),
+            dictation::Taker::Composer(deliver),
+            vec![0.3; 3_200],
+            cx,
+        ));
+    });
+    let _preload = received
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    for (width, height) in [(320., 560.), (1100., 760.)] {
+        for scale in [0.8, 1., 1.5] {
+            cx.update(|_, cx| {
+                gpui_kit::component::Theme::global_mut(cx).font_size = px(16. * scale)
+            });
+            cx.simulate_resize(gpui_kit::size(px(width), px(height)));
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            let bubble = cx
+                .debug_bounds("composer-dictation-bubble")
+                .unwrap_or_else(|| panic!("no bubble at {width} @ {scale}"));
+            let composer = cx.debug_bounds("composer-box").unwrap();
+            assert!(
+                bubble.bottom() <= composer.top(),
+                "the bubble floats above the composer at {width} @ {scale}: {bubble:?} {composer:?}"
+            );
+            for selector in [
+                "composer-dictation-bubble",
+                "composer-dictation-stop",
+                "composer-dictation-cancel",
+            ] {
+                let bounds = cx
+                    .debug_bounds(selector)
+                    .unwrap_or_else(|| panic!("{selector} missing at {width} @ {scale}"));
+                assert!(
+                    bounds.size.width > px(0.)
+                        && bounds.left() >= px(0.)
+                        && bounds.right() <= px(width)
+                        && bounds.top() >= px(0.),
+                    "{selector} leaves the pane at {width} @ {scale}: {bounds:?}"
+                );
+            }
+        }
+    }
+    // Stopped: the bubble waits for the text, with Cancel but no Stop.
+    view.update(cx, |view, cx| {
+        assert!(view.dictation_enter(cx));
+    });
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    assert!(cx.debug_bounds("composer-dictation-bubble").is_some());
+    assert!(cx.debug_bounds("composer-dictation-cancel").is_some());
+    assert!(cx.debug_bounds("composer-dictation-stop").is_none());
+    backend.stop(&view, cx);
+}
+
+/// S6 (B1): while this tab's take is transcribing, Enter (and Send, the
+/// same path) does nothing: the draft isn't sent and stays as it is, and
+/// the text that comes lands in that same draft.
+#[cfg(unix)]
+#[gpui::test]
+fn enter_while_transcribing_does_not_send(cx: &mut TestAppContext) {
+    use std::time::Duration;
+
+    use crate::features::{dictation, remote};
+
+    cx.update(|cx| {
+        dictation::engine::set_for_test(gentle_core::voice::ComposerEngine::HostGpu, cx)
+    });
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    let received = this_machine(cx);
+    let next = || {
+        received
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a message to the server")
+    };
+
+    type_text(&view, cx, "please");
+    view.update_in(cx, |view, window, cx| {
+        view.composer.update(cx, |state, cx| {
+            state.focus(window, cx);
+            state.set_cursor_position(Position::new(0, 6), window, cx);
+        });
+        let deliver = view.dictation_inbox(cx);
+        assert!(dictation::start_heard(
+            cx.entity_id(),
+            dictation::Taker::Composer(deliver),
+            vec![0.1; 1_600],
+            cx,
+        ));
+    });
+    assert_eq!(next()["action"], "preload");
+    press_enter(&view, cx);
+    cx.run_until_parked();
+    let transcribe = next();
+    assert_eq!(transcribe["action"], "transcribe");
+
+    press_enter(&view, cx);
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), "please", "the draft waits");
+    let read = backend.settle(&view, cx, |_| true);
+    assert!(
+        !read.iter().any(|command| command == "prompt"),
+        "Enter while transcribing sends nothing: {read:?}"
+    );
+
+    cx.update(|_, cx| {
+        assert!(remote::heard_from_this_machine(
+            &pi_rpc::remote::relay::dictation_text(&pi_rpc::remote::dictation::DictationText {
+                id: transcribe["id"].as_str().map(str::to_string),
+                text: "fix it".into(),
+                ms: 20,
+                audio_ms: 100,
+            }),
+            cx,
+        ));
+    });
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), "please fix it");
+    let read = backend.settle(&view, cx, |_| true);
+    assert!(
+        !read.iter().any(|command| command == "prompt"),
+        "dictated text is never sent on its own: {read:?}"
+    );
+    backend.stop(&view, cx);
+}
+
+/// Put the composer's cursor at the end of the draft, with the focus.
+#[cfg(unix)]
+fn focus_composer_end(view: &Entity<SessionView>, cx: &mut VisualTestContext) {
+    view.update_in(cx, |view, window, cx| {
+        view.composer.update(cx, |state, cx| {
+            let end = state.value().len() as u32;
+            state.focus(window, cx);
+            state.set_cursor_position(Position::new(0, end), window, cx);
+        });
+    });
+}
+
+/// S6 (voice-gpu): one shortcut. Ctrl+Shift+Space in the focused composer
+/// belongs to the voice toggle (`ToggleVoice`) alone: it no longer starts a
+/// take of the app's own dictation, asks this machine's server for nothing
+/// and types nothing into the draft.
+#[cfg(unix)]
+#[gpui::test]
+fn the_old_dictation_shortcut_no_longer_starts_a_take(cx: &mut TestAppContext) {
+    use std::time::Duration;
+
+    use crate::features::dictation;
+
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    let received = this_machine(cx);
+    cx.update(|_, cx| dictation::hear_in_tests(vec![0.1; 1_600], cx));
+    type_text(&view, cx, "please");
+    focus_composer_end(&view, cx);
+
+    cx.simulate_keystrokes("ctrl-shift-space");
+    cx.run_until_parked();
+    let tab_id = view.entity_id();
+    assert!(
+        cx.update(|_, cx| dictation::get(cx).and_then(|d| d.take_of(tab_id)))
+            .is_none(),
+        "the keys start no take of the app's dictation"
+    );
+    assert!(received.recv_timeout(Duration::from_millis(200)).is_err());
+    assert_eq!(composer_text(&view, cx), "please");
+    backend.stop(&view, cx);
+}
+
+/// A4: the voice wave floats over its own bubble but not over other covers:
+/// while files are dragged over the tab, the veil hides it too.
+#[cfg(unix)]
+#[gpui::test]
+fn the_drop_veil_hides_the_dictation_wave(cx: &mut TestAppContext) {
+    use crate::features::dictation;
+
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    let received = this_machine(cx);
+    view.update(cx, |view, cx| {
+        let deliver = view.dictation_inbox(cx);
+        assert!(dictation::start_heard(
+            cx.entity_id(),
+            dictation::Taker::Composer(deliver),
+            vec![0.3; 3_200],
+            cx,
+        ));
+    });
+    let _preload = received
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    let wave: gpui_kit::ElementId = "dictation-wave".into();
+    let drawn = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        view.read_with(cx, |view, _| view.live_slots.drawn_keys())
+    };
+    assert!(drawn(cx).contains(&wave), "the wave shows over its bubble");
+    // The slash menu opens in the composer's column, under the bubble: the
+    // two never overlap, and the wave stays.
+    type_text(&view, cx, "/");
+    assert!(drawn(cx).contains(&wave));
+    let menu = cx
+        .debug_bounds("slash-command-0")
+        .expect("the slash menu is open");
+    let bubble = cx.debug_bounds("composer-dictation-bubble").unwrap();
+    assert!(
+        bubble.bottom() <= menu.top(),
+        "the bubble floats above the slash menu: {bubble:?} {menu:?}"
+    );
+    type_text(&view, cx, "");
+
+    let scratch = crate::TestDir::new();
+    let report = scratch.0.join("report.pdf");
+    std::fs::write(&report, b"%PDF-1.7\n").unwrap();
+    let pane = bounds(cx, super::view::DROP_TARGET);
+    cx.simulate_event(FileDropEvent::Entered {
+        position: pane.center(),
+        paths: gpui_kit::ExternalPaths(vec![report.clone()].into()),
+    });
+    assert!(cx.debug_bounds(super::view::DROP_VEIL).is_some());
+    assert!(!drawn(cx).contains(&wave), "the veil hides the wave");
+    cx.simulate_event(FileDropEvent::Exited);
+    assert!(drawn(cx).contains(&wave), "back once the veil goes");
+    backend.stop(&view, cx);
+}
+
+/// S15: the bubble's default look is the bubble as it first came: the
+/// same size, and its Stop and Cancel where they were (measured on the
+/// commit before the look could change, in a 1100 px pane at 100 %).
+#[cfg(unix)]
+#[gpui::test]
+fn the_default_bubble_keeps_today_s_geometry(cx: &mut TestAppContext) {
+    use crate::features::dictation;
+
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    // The hint names the voice toggle's keys, as the keymap binds them.
+    voice_keys::bind(voice_keys::KEYS, cx);
+    let received = this_machine(cx);
+    view.update(cx, |view, cx| {
+        let deliver = view.dictation_inbox(cx);
+        assert!(dictation::start_heard(
+            cx.entity_id(),
+            dictation::Taker::Composer(deliver),
+            vec![0.3; 3_200],
+            cx,
+        ));
+    });
+    let _preload = received
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    cx.update(|_, cx| gpui_kit::component::Theme::global_mut(cx).font_size = px(16.));
+    cx.simulate_resize(gpui_kit::size(px(1100.), px(760.)));
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let bubble = cx.debug_bounds("composer-dictation-bubble").unwrap();
+    let stop = cx.debug_bounds("composer-dictation-stop").unwrap();
+    let cancel = cx.debug_bounds("composer-dictation-cancel").unwrap();
+    let hint = cx.debug_bounds("composer-dictation-hint").unwrap();
+    // Measured before the look could change. What no text decides holds
+    // everywhere: the height, Cancel's icon and the gaps.
+    assert_eq!(bubble.size.height, px(38.));
+    assert_eq!(stop.size.height, px(28.));
+    assert_eq!(cancel.size, gpui_kit::size(px(22.), px(22.)));
+    assert_eq!(bubble.right() - stop.right(), px(7.));
+    assert_eq!(stop.top() - bubble.top(), px(5.));
+    assert_eq!(stop.left() - cancel.right(), px(4.));
+    // The widths follow text (“Stop”, the clock, the hint naming the keys,
+    // which macOS writes as symbols), so they are pinned where they were
+    // measured.
+    if cfg!(not(target_os = "macos")) {
+        assert_eq!(bubble.size.width, px(471.));
+        assert_eq!(stop.size.width, px(69.));
+        assert_eq!(hint.left() - bubble.left(), px(101.));
+    }
+    // Today's wave: nine 3 px bars 2 px apart, 20 px tall.
+    let wave = cx
+        .debug_bounds("composer-dictation-wave")
+        .expect("the wave");
+    assert_eq!(wave.size, gpui_kit::size(px(43.), px(20.)));
+    backend.stop(&view, cx);
+}
+
+/// S15: every wave style, in every size and shape, keeps the bubble above
+/// the composer and inside the pane, narrow or wide, at 80, 100 and 150 %
+/// interface size, its wave inside the bubble.
+#[cfg(unix)]
+#[gpui::test]
+fn every_bubble_look_stays_above_the_composer_inside_narrow_and_wide_panes(
+    cx: &mut TestAppContext,
+) {
+    use gentle_core::dictation::{BubbleShape, BubbleSize, BubbleStyle, WaveStyle};
+
+    use crate::features::dictation;
+
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    let received = this_machine(cx);
+    view.update(cx, |view, cx| {
+        let deliver = view.dictation_inbox(cx);
+        assert!(dictation::start_heard(
+            cx.entity_id(),
+            dictation::Taker::Composer(deliver),
+            vec![0.3; 3_200],
+            cx,
+        ));
+    });
+    let _preload = received
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    for wave in WaveStyle::ALL {
+        for (size, shape) in [
+            (BubbleSize::Compact, BubbleShape::Pill),
+            (BubbleSize::Normal, BubbleShape::Rounded),
+            (BubbleSize::Large, BubbleShape::Pill),
+            (BubbleSize::Large, BubbleShape::Rounded),
+        ] {
+            let style = BubbleStyle {
+                wave,
+                size,
+                shape,
+                ..BubbleStyle::default()
+            };
+            cx.update(|_, cx| dictation::look::set_for_test(style, cx));
+            for (width, height) in [(320., 560.), (1100., 760.)] {
+                for scale in [0.8, 1., 1.5] {
+                    cx.update(|_, cx| {
+                        gpui_kit::component::Theme::global_mut(cx).font_size = px(16. * scale)
+                    });
+                    cx.simulate_resize(gpui_kit::size(px(width), px(height)));
+                    cx.update(|window, cx| {
+                        let _ = window.draw(cx);
+                    });
+                    let at = format!("{wave:?} {size:?} {shape:?} at {width} @ {scale}");
+                    let bubble = cx
+                        .debug_bounds("composer-dictation-bubble")
+                        .unwrap_or_else(|| panic!("no bubble: {at}"));
+                    let composer = cx.debug_bounds("composer-box").unwrap();
+                    assert!(
+                        bubble.bottom() <= composer.top(),
+                        "above the composer: {at}"
+                    );
+                    for selector in [
+                        "composer-dictation-bubble",
+                        "composer-dictation-stop",
+                        "composer-dictation-cancel",
+                    ] {
+                        let bounds = cx
+                            .debug_bounds(selector)
+                            .unwrap_or_else(|| panic!("{selector} missing: {at}"));
+                        assert!(
+                            bounds.size.width > px(0.)
+                                && bounds.left() >= px(0.)
+                                && bounds.right() <= px(width)
+                                && bounds.top() >= px(0.),
+                            "{selector} leaves the pane: {at}: {bounds:?}"
+                        );
+                    }
+                    let wave_at = cx.debug_bounds("composer-dictation-wave").unwrap();
+                    assert!(
+                        wave_at.left() >= bubble.left()
+                            && wave_at.right() <= bubble.right()
+                            && wave_at.top() >= bubble.top()
+                            && wave_at.bottom() <= bubble.bottom(),
+                        "the wave inside its bubble: {at}: {wave_at:?} {bubble:?}"
+                    );
+                }
+            }
+        }
+    }
+    backend.stop(&view, cx);
+}
+
+/// S15: waves only (no time, no buttons) shows the wave alone: no clock,
+/// no hint, no Stop or Cancel; the keys still stop it (Enter here). The
+/// time alone off keeps the buttons.
+#[cfg(unix)]
+#[gpui::test]
+fn waves_only_hides_the_time_and_the_buttons(cx: &mut TestAppContext) {
+    use gentle_core::dictation::BubbleStyle;
+
+    use crate::features::dictation;
+
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    // The hint names the voice toggle's keys, as the keymap binds them.
+    voice_keys::bind(voice_keys::KEYS, cx);
+    let received = this_machine(cx);
+    view.update(cx, |view, cx| {
+        let deliver = view.dictation_inbox(cx);
+        assert!(dictation::start_heard(
+            cx.entity_id(),
+            dictation::Taker::Composer(deliver),
+            vec![0.3; 3_200],
+            cx,
+        ));
+    });
+    let _preload = received
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    cx.simulate_resize(gpui_kit::size(px(1100.), px(760.)));
+    let draw = |style: BubbleStyle, cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            dictation::look::set_for_test(style, cx);
+            let _ = window.draw(cx);
+        });
+    };
+    fn shows(selector: &'static str, cx: &mut VisualTestContext) -> bool {
+        cx.debug_bounds(selector).is_some()
+    }
+
+    draw(BubbleStyle::default(), cx);
+    for selector in [
+        "composer-dictation-clock",
+        "composer-dictation-hint",
+        "composer-dictation-stop",
+        "composer-dictation-cancel",
+    ] {
+        assert!(shows(selector, cx), "{selector} by default");
+    }
+
+    draw(
+        BubbleStyle {
+            show_time: false,
+            ..BubbleStyle::default()
+        },
+        cx,
+    );
+    assert!(!shows("composer-dictation-clock", cx));
+    assert!(!shows("composer-dictation-hint", cx));
+    assert!(shows("composer-dictation-stop", cx));
+    assert!(shows("composer-dictation-cancel", cx));
+
+    draw(
+        BubbleStyle {
+            show_time: false,
+            show_buttons: false,
+            ..BubbleStyle::default()
+        },
+        cx,
+    );
+    assert!(shows("composer-dictation-wave", cx));
+    for selector in [
+        "composer-dictation-clock",
+        "composer-dictation-hint",
+        "composer-dictation-stop",
+        "composer-dictation-cancel",
+    ] {
+        assert!(!shows(selector, cx), "{selector} hidden with waves only");
+    }
+    let bubble = cx.debug_bounds("composer-dictation-bubble").unwrap();
+    let wave = cx.debug_bounds("composer-dictation-wave").unwrap();
+    assert!(
+        bubble.size.width < px(120.),
+        "the bubble hugs its wave: {bubble:?} {wave:?}"
+    );
+    // Enter still stops it: the take is sent.
+    view.update(cx, |view, cx| assert!(view.dictation_enter(cx)));
+    cx.run_until_parked();
+    let sent = received
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    assert_eq!(sent["action"], "transcribe");
+    backend.stop(&view, cx);
 }
 
 /// An extension's `notify` reach the user unasked only when it failed:

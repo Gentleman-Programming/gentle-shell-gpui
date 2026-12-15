@@ -15,13 +15,14 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::popover::PopoverState;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Animation, AnimationElement, AnimationExt as _, App, AsKeystroke as _, BoxShadow, Div,
+    Animation, AnimationElement, AnimationExt as _, App, AsKeystroke as _, Bounds, BoxShadow, Div,
     ElementId, EntityId, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyContext,
-    ParentElement as _, Pixels, Rems, SharedString, Stateful, StatefulInteractiveElement as _,
-    Styled, Window, canvas, div, ease_out_quint, point, px, rems, rgb,
+    Keystroke, ParentElement as _, Pixels, Rems, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled, Window, canvas, div, ease_out_quint, point, px, rems,
+    rgb,
 };
 
 use crate::shared::themes::{self, Glass, Theme, mix};
@@ -877,24 +878,10 @@ fn read_action_keys(
     context: Option<&str>,
     cx: &App,
 ) -> Option<SharedString> {
-    let stack: Vec<KeyContext> = context
-        .and_then(|c| KeyContext::parse(c).ok())
-        .into_iter()
-        .collect();
+    let stack = context_stack(context);
     let keymap = cx.key_bindings();
     let keymap = keymap.borrow();
-    // Only bindings that still run the action: not unbound, not taken by
-    // a later binding of the same keys.
-    let live: Vec<_> = keymap
-        .bindings_for_action(action)
-        .filter(|binding| {
-            keymap
-                .bindings_for_input(binding.keystrokes(), &stack)
-                .0
-                .first()
-                .is_some_and(|winner| winner.action().partial_eq(action))
-        })
-        .collect();
+    let live = live_bindings(&keymap, action, &stack);
     let shown = live
         .iter()
         .rev()
@@ -903,19 +890,86 @@ fn read_action_keys(
     let keys: Vec<String> = shown
         .keystrokes()
         .iter()
-        .map(|key| {
-            let key = key.as_keystroke();
-            let text = Kbd::format(key);
-            // The Kit names the platform key `Win` off macOS; Linux calls it
-            // Super (the command key setting can bind it).
-            if cfg!(target_os = "linux") && key.modifiers.platform {
-                text.replacen("Win", "Super", 1)
-            } else {
-                text
-            }
-        })
+        .map(|key| keystroke_text(key.as_keystroke()))
         .collect();
     Some(keys.join(" ").into())
+}
+
+/// `context` as the stack a binding is matched in.
+fn context_stack(context: Option<&str>) -> Vec<KeyContext> {
+    context
+        .and_then(|c| KeyContext::parse(c).ok())
+        .into_iter()
+        .collect()
+}
+
+/// The bindings of `action` that still run it in `stack`: not unbound, not
+/// taken by a later binding of the same keys.
+fn live_bindings<'k>(
+    keymap: &'k gpui_kit::Keymap,
+    action: &'k dyn gpui_kit::Action,
+    stack: &[KeyContext],
+) -> Vec<&'k gpui_kit::KeyBinding> {
+    keymap
+        .bindings_for_action(action)
+        .filter(|binding| {
+            keymap
+                .bindings_for_input(binding.keystrokes(), stack)
+                .0
+                .first()
+                .is_some_and(|winner| winner.action().partial_eq(action))
+        })
+        .collect()
+}
+
+/// Whether `key` coming up (its name alone: `space`) ends keys that run
+/// `action` in `context` now: the last key of one of its live bindings.
+/// Its modifiers may already be up.
+pub fn releases_action(
+    action: &dyn gpui_kit::Action,
+    context: Option<&str>,
+    key: &str,
+    cx: &App,
+) -> bool {
+    let stack = context_stack(context);
+    let keymap = cx.key_bindings();
+    let keymap = keymap.borrow();
+    live_bindings(&keymap, action, &stack)
+        .iter()
+        .any(|binding| {
+            binding
+                .keystrokes()
+                .last()
+                .is_some_and(|last| last.as_keystroke().key.eq_ignore_ascii_case(key))
+        })
+}
+
+/// One keystroke as a hint reads it: `⌃⇧Space` on a Mac, `Ctrl+Shift+Space`
+/// elsewhere.
+fn keystroke_text(key: &Keystroke) -> String {
+    let text = Kbd::format(key);
+    // The Kit names the platform key `Win` off macOS; Linux calls it
+    // Super (the command key setting can bind it).
+    if cfg!(target_os = "linux") && key.modifiers.platform {
+        text.replacen("Win", "Super", 1)
+    } else {
+        text
+    }
+}
+
+/// Keys a keymap spells (`ctrl-shift-space`, `cmd-` for ⌘ or Super) as
+/// [`action_keys`] shows them, for tests that check a hint names them; a
+/// stroke that doesn't parse stays as written.
+#[cfg(test)]
+pub fn keys_text(keys: &str) -> String {
+    keys.split_whitespace()
+        .map(|stroke| {
+            Keystroke::parse_with_os(stroke, gpui_kit::OperatingSystem::Mac)
+                .map(|key| keystroke_text(&key))
+                .unwrap_or_else(|_| stroke.to_string())
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// `text (keys)` with the keys from [`action_keys`], or `text` alone when
@@ -1774,6 +1828,177 @@ pub(crate) fn each_second() -> impl IntoElement {
 pub fn pulse(element: Div) -> Div {
     let breath = gpui_kit::pulsating_between(0.35, 1.0)(live_phase(1.4));
     element.opacity(breath).child(frames_every(SLOW_FRAME))
+}
+
+/// How strong a voice wave's quiet parts are (a mirrored bar's reflection,
+/// the ring's track) against its own color.
+pub const WAVE_ECHO: f32 = 0.35;
+
+/// A voice wave in preset `style` (`gentle_core::dictation::WaveStyle`)
+/// for the bars' `heights` (each 0 to 1 of the wave's box), in `color`,
+/// inside `size`'s box (px at 100 %, in rems here): bars centred on a line
+/// (`Bars`, the first wave), bars over their reflection, a swinging line,
+/// swelling dots or a widening ring (`gentle_core::dictation::wave_shape`).
+/// Every preset is as wide as the bars, so the bubble round it keeps its
+/// size. The heights come from a live level (`wave_heights` over the
+/// microphone's), read again on each draw: on screen it keeps its view
+/// redrawing at the live indicators' pace, so the wave follows the voice;
+/// held still with reduced motion, and when built [`still`].
+#[track_caller]
+pub fn voice_wave(
+    heights: &[f32],
+    color: Hsla,
+    style: gentle_core::dictation::WaveStyle,
+    size: gentle_core::dictation::WaveBox,
+) -> Div {
+    use gentle_core::dictation::{WaveShape, wave_shape};
+    let r = |px: f32| rems(px / 16.);
+    let width = r(size.width(heights.len()));
+    let height = r(size.height);
+    let bar = |share: f32| {
+        div()
+            .flex_none()
+            .w(r(size.bar))
+            .h(gpui_kit::relative(share.clamp(0., 1.)))
+            .rounded_full()
+            .bg(color)
+    };
+    let wave = match wave_shape(style, heights) {
+        WaveShape::Bars(heights) => h_flex()
+            .h(height)
+            .gap(r(size.gap))
+            .items_center()
+            .children(heights.into_iter().map(bar))
+            .into_any_element(),
+        WaveShape::Mirrored(pairs) => {
+            let half = |items_end: bool| {
+                h_flex()
+                    .h(r(size.height / 2. - 0.5))
+                    .gap(r(size.gap))
+                    .when(items_end, |row| row.items_end())
+                    .when(!items_end, |row| row.items_start())
+            };
+            v_flex()
+                .w(width)
+                .h(height)
+                .gap(px(1.))
+                .child(half(true).children(pairs.iter().map(|(up, _)| bar(*up))))
+                .child(
+                    half(false)
+                        .opacity(WAVE_ECHO)
+                        .children(pairs.iter().map(|(_, down)| bar(*down))),
+                )
+                .into_any_element()
+        }
+        WaveShape::Dots(sizes) => h_flex()
+            .w(width)
+            .h(height)
+            .items_center()
+            .justify_around()
+            .children(sizes.into_iter().map(|share| {
+                div()
+                    .flex_none()
+                    .size(r(size.height * share))
+                    .rounded_full()
+                    .bg(color)
+            }))
+            .into_any_element(),
+        shape @ (WaveShape::Line(_) | WaveShape::Ring { .. }) => {
+            let stroke = size.height / 20. * 1.5;
+            div()
+                .w(width)
+                .h(height)
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            paint_wave_shape(&shape, stroke, color, bounds, window)
+                        },
+                    )
+                    .size_full(),
+                )
+                .into_any_element()
+        }
+    };
+    div()
+        .flex_none()
+        .child(wave)
+        .child(frames_every(SLOW_FRAME))
+}
+
+/// Paints a voice wave's line or ring into `bounds` (shares of its box,
+/// `gentle_core::dictation::WaveShape`) with a `stroke` px wide at 100 %
+/// (scaled with the box, which is in rems).
+fn paint_wave_shape(
+    shape: &gentle_core::dictation::WaveShape,
+    stroke: f32,
+    color: Hsla,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+) {
+    use gentle_core::dictation::WaveShape;
+    let scale = window.rem_size() / px(16.);
+    let stroke = px(stroke * scale);
+    let at = |x: f32, y: f32| {
+        point(
+            bounds.origin.x + bounds.size.width * x,
+            bounds.origin.y + bounds.size.height * y,
+        )
+    };
+    match shape {
+        WaveShape::Line(points) => {
+            // A smooth line: through the middle of each pair of points, bent
+            // toward the point between.
+            let mut path = gpui_kit::PathBuilder::stroke(stroke);
+            let Some(&(x0, y0)) = points.first() else {
+                return;
+            };
+            path.move_to(at(x0, y0));
+            for pair in points.windows(2) {
+                let ((x, y), (nx, ny)) = (pair[0], pair[1]);
+                path.curve_to(at((x + nx) / 2., (y + ny) / 2.), at(x, y));
+            }
+            if let Some(&(x, y)) = points.last() {
+                path.line_to(at(x, y));
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+        }
+        WaveShape::Ring { ring, core } => {
+            let center = bounds.center();
+            let unit = bounds.size.height;
+            let circle = |radius: Pixels, mut path: gpui_kit::PathBuilder| {
+                const SEGMENTS: usize = 48;
+                for i in 0..=SEGMENTS {
+                    let angle = std::f32::consts::TAU * i as f32 / SEGMENTS as f32;
+                    let p = point(
+                        center.x + radius * angle.cos(),
+                        center.y + radius * angle.sin(),
+                    );
+                    if i == 0 {
+                        path.move_to(p);
+                    } else {
+                        path.line_to(p);
+                    }
+                }
+                path.build().ok()
+            };
+            let edge = unit * 0.5 - stroke / 2.;
+            if let Some(track) = circle(edge, gpui_kit::PathBuilder::stroke(stroke)) {
+                window.paint_path(track, color.opacity(WAVE_ECHO));
+            }
+            let ring = unit * *ring;
+            let ring = if ring < edge { ring } else { edge };
+            if let Some(ring) = circle(ring, gpui_kit::PathBuilder::stroke(stroke)) {
+                window.paint_path(ring, color);
+            }
+            if let Some(core) = circle(unit * *core, gpui_kit::PathBuilder::fill()) {
+                window.paint_path(core, color);
+            }
+        }
+        WaveShape::Bars(_) | WaveShape::Mirrored(_) | WaveShape::Dots(_) => {}
+    }
 }
 
 /// A loading spinner (the Loader icon turning), for rows that stay on screen

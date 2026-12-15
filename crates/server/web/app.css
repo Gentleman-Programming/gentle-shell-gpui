@@ -415,7 +415,7 @@ button.srow:hover:not(:disabled) { background: var(--hover) }
 @keyframes breathe { 50% { opacity: .45 } }
 .queued { flex: none; padding: 0 var(--section) var(--gutter); display: grid; gap: 2px }
 .queued li { font-size: var(--tab-size); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
-.composer { flex: none; padding: var(--gutter) max(var(--gap), calc((100% - var(--col)) / 2)) var(--gap) }
+.composer { position: relative; flex: none; padding: var(--gutter) max(var(--gap), calc((100% - var(--col)) / 2)) var(--gap) }
 /* The box: the message on top, then attach, the bar of options and the one action. */
 .box { display: flex; flex-direction: column; background: var(--surface); border: 1px solid var(--line); border-radius: var(--panel-radius) }
 .box:focus-within { outline: 2px solid var(--petal); outline-offset: -1px }
@@ -626,6 +626,27 @@ li.done > .ck-row .ck-label { color: var(--muted); text-decoration: line-through
 .bot-days .chip-btn { padding: 0 }
 .bot-days .chip-btn[aria-pressed=true] > span.pill { background: var(--raised); border-color: color-mix(in srgb, var(--petal) 45%, transparent); color: var(--petal) }
 
+/* Dictation: the mic in the composer's bar, by the one action, and while it
+   listens a bubble floating above the composer's box with the voice wave (the
+   bars follow the microphone's level), the time, Cancel and Stop. */
+.mic { width: 44px; height: 44px; display: grid; place-items: center; flex: none; color: var(--muted); border-radius: var(--row-radius) }
+.mic:hover:not(:disabled) { color: var(--fg); background: var(--hover) }
+.mic.on, .mic.on:hover:not(:disabled) { background: var(--petal); color: var(--bg) }
+.mic:disabled { opacity: .5 }
+.voice { position: absolute; z-index: 5; left: max(var(--gap), calc((100% - var(--col)) / 2)); right: max(var(--gap), calc((100% - var(--col)) / 2)); bottom: calc(100% + var(--gutter)); display: flex; align-items: center; gap: var(--gap); min-height: 56px; padding: 5px 5px 5px var(--section); border-radius: 999px; background: var(--raised); border: 1px solid var(--edge) }
+.voice .wave { flex: none; display: flex; align-items: center; gap: 3px; height: 28px }
+.voice .wave span { width: 3px; height: 28px; border-radius: 2px; background: var(--petal); transform: scaleY(var(--h, .12)); transition: transform 80ms linear }
+.voice .vt { flex: none; font: var(--tab-size) var(--mono); font-variant-numeric: tabular-nums }
+.voice .vs { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: var(--tab-size) }
+.voice .acts { margin-left: auto; display: flex; gap: 4px; flex: none }
+.voice .vx, .voice .vgo { width: 44px; height: 44px; border-radius: 999px; display: grid; place-items: center }
+.voice .vx { background: var(--surface); color: var(--fg) }
+.voice .vx:hover { background: var(--hover) }
+.voice .vgo { background: var(--petal); color: var(--bg) }
+.voice .vgo:hover { background: color-mix(in srgb, var(--petal) 86%, var(--fg)) }
+/* A take kept after a failure that may pass: why, with Retry and Cancel. */
+.voice.held { border-radius: var(--row-radius) }
+.voice.held .vs { white-space: normal; color: var(--fg) }
 /* Sheets: a grabber, an opaque surface, a short entrance. */
 .sheet-back { position: fixed; inset: 0; z-index: 20; background: rgb(0 0 0 / 55%); display: flex; align-items: flex-end; justify-content: center; overscroll-behavior: contain; animation: fade .18s ease-out }
 .sheet { width: 100%; max-width: 40rem; max-height: 85dvh; display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--edge); border-bottom: 0; border-radius: calc(var(--panel-radius) * 1.5) calc(var(--panel-radius) * 1.5) 0 0; padding-bottom: env(safe-area-inset-bottom); animation: rise .26s cubic-bezier(.2, .8, .2, 1) }

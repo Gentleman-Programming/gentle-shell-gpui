@@ -21,6 +21,9 @@ mod changelog;
 mod claude;
 mod devices;
 mod diagnostics;
+mod dictation;
+mod dictation_bubble;
+mod dictation_language;
 mod events;
 mod fonts;
 mod hydration;
@@ -165,6 +168,8 @@ pub struct SettingsView {
     runs_on: runs_on::RunsOn,
     /// Remote access: the fields typed into and why one was refused.
     remote: remote::RemoteUi,
+    /// Dictation: the shortcut being recorded and the bubble's color picker.
+    dictation: dictation::DictationUi,
     /// The anonymous-usage-telemetry consent (`get_telemetry`,
     /// `set_telemetry`), which gentle-ai owns.
     telemetry: telemetry::TelemetryUi,
@@ -339,6 +344,7 @@ impl SettingsView {
             sign_ins: sign_ins::SignIns::default(),
             runs_on: runs_on::RunsOn::new(window, cx),
             remote: remote::RemoteUi::new(window, cx),
+            dictation: dictation::DictationUi::new(window, cx),
             telemetry: telemetry::TelemetryUi::default(),
             previews: previews::Previews::default(),
         };
@@ -459,6 +465,12 @@ impl SettingsView {
         self.navigate_to(SettingsPage::AgentsGentleAi, cx);
     }
 
+    /// The composer's GPU dictation has no model: Dictation's Models, where
+    /// this machine's models are downloaded.
+    pub(crate) fn show_dictation(&mut self, cx: &mut Context<Self>) {
+        self.navigate_to(SettingsPage::DictationModels, cx);
+    }
+
     /// `/gentle:music` when the player is not installed or usable.
     pub(crate) fn show_music(&mut self, cx: &mut Context<Self>) {
         self.navigate_to(SettingsPage::IntegrationsMusic, cx);
@@ -469,6 +481,11 @@ impl SettingsView {
         self.compact_categories_open = false;
         self.keymap.cancel_capture();
         if self.page != page {
+            // A Test still recording on Dictation's Input ends as the page
+            // goes, so the microphone never records out of sight.
+            if self.page == SettingsPage::DictationInput {
+                crate::features::dictation::cancel_take(cx.entity_id(), cx);
+            }
             self.page = page;
             self.body_scroll.scroll_to_item(0);
             if page == SettingsPage::RemoteAccess {
@@ -477,6 +494,10 @@ impl SettingsView {
         }
         if page == SettingsPage::UpdatesNews && self.changelog.needs_load() {
             self.load_changelog(cx);
+        }
+        // Dictation's pages show what this machine's server says now.
+        if page.category() == navigation::Category::Dictation {
+            crate::features::dictation::refresh(cx);
         }
         self.page_opened(page, cx);
         cx.notify();

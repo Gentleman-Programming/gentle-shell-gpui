@@ -14,8 +14,18 @@
 //! local download) before `voice_install` is sent; progress arrives as
 //! download bytes in the event. A Shell without the domain shows no mic at
 //! all, and nothing shells out instead.
+//!
+//! The engine is the app's choice ([`ComposerEngine`]). On this machine's
+//! GPU (`HostGpu`) the same machine is driven by the app's own take
+//! (`features::dictation`): the user's action is handed to the tab
+//! ([`Voice::take_host`]) instead of the Shell's slot, and the take's
+//! progress comes back as contract snapshots ([`Voice::host_status`]),
+//! mapped by `gentle_core::voice`'s `host_*` rules. The mic shows without
+//! the Shell's domain, and nothing of the Shell's voice is read or moved.
 
-use gentle_core::voice::{VoiceError, VoiceMachine, VoicePhase, VoiceSnapshot, VoiceTranscript};
+use gentle_core::voice::{
+    ComposerEngine, VoiceError, VoiceMachine, VoicePhase, VoiceSnapshot, VoiceTranscript,
+};
 use gpui_kit::App;
 use pi_rpc::desktop_rpc::{
     Capabilities, DesktopEvent, DesktopMethod, DesktopRecord, DesktopResponse, DesktopRpcError,
@@ -92,11 +102,25 @@ enum Action {
     Cancel,
 }
 
+/// One user action for the GPU engine's take, which the tab runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::features::session) enum HostAction {
+    Start,
+    Stop,
+    Cancel,
+}
+
 /// The dictation state: the pure machine plus the one request this slice
 /// may have on the wire, the app-owned install confirmation and the seed
 /// read the probe owes.
 #[derive(Debug, Default)]
 pub(in crate::features::session) struct Voice {
+    /// Which engine the mic uses: the Shell's voice domain or this
+    /// machine's GPU.
+    engine: ComposerEngine,
+    /// The Shell was recording when the GPU engine was chosen: its
+    /// `voice_cancel` is still owed, the only Shell request sent meanwhile.
+    shell_cancel_due: bool,
     capabilities: Option<Capabilities>,
     machine: VoiceMachine,
     /// The first status arrived: the mic affordance shows from then.
@@ -110,6 +134,9 @@ pub(in crate::features::session) struct Voice {
     confirming: bool,
     /// The user action waiting for the slot.
     queued: Option<Action>,
+    /// Hold's keys came up while the start was on the wire: the stop is
+    /// asked as soon as it is accepted.
+    stop_owed: bool,
     /// The action on the wire, so a timeout reconciles the right intent.
     pending: Option<Action>,
     /// Bumped per request, so an old timer cannot drop a newer one.
@@ -132,10 +159,46 @@ impl Voice {
         })
     }
 
-    /// Whether the composer shows the mic: the domain is offered, the first
-    /// status arrived and the seed did not fail.
+    /// Whether the composer shows the mic: on the GPU engine always; on the
+    /// Shell's, once the domain is offered, the first status arrived and the
+    /// seed did not fail.
     pub(in crate::features::session) fn available(&self) -> bool {
-        self.supported() && self.seeded && !self.unavailable
+        match self.engine {
+            ComposerEngine::HostGpu => true,
+            ComposerEngine::Shell => self.supported() && self.seeded && !self.unavailable,
+        }
+    }
+
+    /// The engine the mic uses.
+    pub(in crate::features::session) fn engine(&self) -> ComposerEngine {
+        self.engine
+    }
+
+    /// Use `engine` from now on; whether it changed. What the other engine
+    /// said no longer applies: the machine starts over, and back on the
+    /// Shell its status is read again before the mic shows. A Shell
+    /// recording left behind is cancelled.
+    pub(in crate::features::session) fn set_engine(&mut self, engine: ComposerEngine) -> bool {
+        if engine == self.engine {
+            return false;
+        }
+        // A start still on the wire may open the Shell's mic too.
+        let shell_recording = self.engine == ComposerEngine::Shell
+            && (self.recording() || self.pending == Some(Action::Start));
+        self.engine = engine;
+        self.machine = VoiceMachine::default();
+        self.confirming = false;
+        self.queued = None;
+        self.stop_owed = false;
+        match engine {
+            ComposerEngine::HostGpu => self.shell_cancel_due |= shell_recording,
+            ComposerEngine::Shell => {
+                self.shell_cancel_due = false;
+                self.seeded = false;
+                self.read_due = self.supported() && !self.unavailable;
+            }
+        }
+        true
     }
 
     /// The recording/install machine, as the server last moved it.
@@ -172,11 +235,16 @@ impl Voice {
     }
 
     /// The human approved the install confirmation: queue the download.
+    /// The GPU engine downloads in Configuration, never here: the card just
+    /// closes and nothing is queued.
     pub(in crate::features::session) fn confirm_install(&mut self) -> bool {
         if !self.confirming {
             return false;
         }
         self.confirming = false;
+        if self.engine == ComposerEngine::HostGpu {
+            return false;
+        }
         self.queued = Some(Action::Install);
         true
     }
@@ -205,6 +273,25 @@ impl Voice {
         true
     }
 
+    /// Hold's keys came up: stop the recording now; a start still waiting
+    /// for the slot is dropped instead, and one on the wire is stopped as
+    /// soon as it is accepted. Whether anything was asked or owed.
+    pub(in crate::features::session) fn release(&mut self) -> bool {
+        if self.recording() {
+            self.queued = Some(Action::Stop);
+            return true;
+        }
+        if self.queued == Some(Action::Start) {
+            self.queued = None;
+            return true;
+        }
+        if self.pending == Some(Action::Start) {
+            self.stop_owed = true;
+            return true;
+        }
+        false
+    }
+
     /// Whether Esc cancels a recording right now.
     pub(in crate::features::session) fn recording(&self) -> bool {
         self.available()
@@ -219,6 +306,27 @@ impl Voice {
     pub(in crate::features::session) fn pump(&mut self, session: &mut DesktopSession) -> Applied {
         if session.pending().is_some() || !self.supported() {
             return Applied::default();
+        }
+        if self.engine == ComposerEngine::HostGpu {
+            // The GPU engine never uses the Shell's slot; only a recording
+            // the Shell was left with is cancelled.
+            if !std::mem::take(&mut self.shell_cancel_due) {
+                return Applied::default();
+            }
+            return match session.issue_voice_cancel() {
+                Ok(request) => {
+                    self.pending = Some(Action::Cancel);
+                    self.generation += 1;
+                    Applied {
+                        sends: vec![Send {
+                            request,
+                            generation: self.generation,
+                        }],
+                        ..Applied::default()
+                    }
+                }
+                Err(error) => report(Report::Failure(error)),
+            };
         }
         let request = if let Some(action) = self.queued.take() {
             self.pending = Some(action);
@@ -314,7 +422,21 @@ impl Voice {
         // The session clears the pending request while correlating, so the
         // method it answered is read first.
         let awaiting = session.pending().map(|(_, method)| method);
-        match session.accept_decoded(decoded) {
+        let accepted = session.accept_decoded(decoded);
+        if self.engine == ComposerEngine::HostGpu {
+            // The Shell's word about its own voice moves nothing on the GPU
+            // engine; a gap is still the channel's to resync.
+            if matches!(accepted, Ok(Some(DesktopRecord::Response(_)))) && awaiting.is_some() {
+                self.pending = None;
+            }
+            return match accepted {
+                Err(DesktopRpcError::OutOfOrderSequence { .. }) => {
+                    report(Report::OutOfOrderSequence)
+                }
+                _ => Applied::default(),
+            };
+        }
+        match accepted {
             Ok(Some(DesktopRecord::Response(response))) => match awaiting {
                 Some(DesktopMethod::VoiceStatus) => self.apply_status_response(response),
                 Some(DesktopMethod::VoiceInstall) => self.apply_action(Action::Install, response),
@@ -346,10 +468,79 @@ impl Voice {
     /// The backend was replaced or exited: nothing it said applies, and the
     /// next probe reads again.
     pub(in crate::features::session) fn reset(&mut self) {
+        let engine = self.engine;
+        // The GPU engine's take is the app's, not the backend's: it goes on.
+        let kept = (engine == ComposerEngine::HostGpu)
+            .then(|| (std::mem::take(&mut self.machine), self.confirming));
         *self = Self {
+            engine,
             generation: self.generation + 1,
             ..Self::default()
         };
+        if let Some((machine, confirming)) = kept {
+            self.machine = machine;
+            self.confirming = confirming;
+        }
+    }
+
+    /// The GPU engine's action the tab runs now (start, stop or cancel its
+    /// take), taken once. Nothing on the Shell's engine.
+    pub(in crate::features::session) fn take_host(&mut self) -> Option<HostAction> {
+        if self.engine != ComposerEngine::HostGpu {
+            return None;
+        }
+        match self.queued.take()? {
+            Action::Start => Some(HostAction::Start),
+            Action::Stop => Some(HostAction::Stop),
+            Action::Cancel => Some(HostAction::Cancel),
+            Action::Install => None,
+        }
+    }
+
+    /// The tab ran `action` on its take: the machine moves as an accepted
+    /// response would move it.
+    pub(in crate::features::session) fn host_accepted(&mut self, action: HostAction) {
+        if self.engine != ComposerEngine::HostGpu {
+            return;
+        }
+        match action {
+            HostAction::Start => self.machine.start_accepted(),
+            HostAction::Stop => self.machine.stop_accepted(),
+            HostAction::Cancel => self.machine.cancel_accepted(),
+        };
+    }
+
+    /// The take could not run `action` (another tab's take holds the
+    /// microphone): the code is notified, nothing moves.
+    pub(in crate::features::session) fn host_refused(&mut self, code: VoiceError) -> Applied {
+        if self.engine != ComposerEngine::HostGpu {
+            return Applied::default();
+        }
+        self.machine.refused(code);
+        Applied {
+            error: Some(code),
+            ..Applied::default()
+        }
+    }
+
+    /// How the GPU engine's take stands, as a contract snapshot, with its
+    /// one-shot transcript once the text came: the same reconciliation the
+    /// Shell's status gets. No live partials: the text comes whole.
+    pub(in crate::features::session) fn host_status(
+        &mut self,
+        snapshot: VoiceSnapshot,
+        transcript: Option<VoiceTranscript>,
+    ) -> Applied {
+        if self.engine != ComposerEngine::HostGpu {
+            return Applied::default();
+        }
+        let before = self.machine.error();
+        self.machine.apply_status(snapshot, transcript);
+        Applied {
+            transcript: self.machine.take_transcript(),
+            error: self.machine.error().filter(|code| Some(*code) != before),
+            ..Applied::default()
+        }
     }
 
     fn emits(&self, event: &str) -> bool {
@@ -378,6 +569,7 @@ impl Voice {
     /// One `voice_install`/`voice_start`/`voice_stop`/`voice_cancel` answer.
     fn apply_action(&mut self, action: Action, response: DesktopResponse) -> Applied {
         self.pending = None;
+        let stop_owed = std::mem::take(&mut self.stop_owed);
         let accepted = match action {
             Action::Install => response.voice_install().map(|_| ()),
             Action::Start => response.voice_start().map(|_| ()),
@@ -392,6 +584,10 @@ impl Voice {
                     Action::Stop => self.machine.stop_accepted(),
                     Action::Cancel => self.machine.cancel_accepted(),
                 };
+                // Hold's keys came up while the start was on its way.
+                if action == Action::Start && stop_owed && self.queued.is_none() {
+                    self.queued = Some(Action::Stop);
+                }
                 Applied::default()
             }
             Err(error) => self.refusal(error),
@@ -441,6 +637,14 @@ impl Voice {
                 truncated: transcript.truncated,
             }),
         );
+        // Hold's keys came up while a start whose outcome was lost was on
+        // its way: a recording it started stops now; none, nothing owed.
+        if self.stop_owed && self.pending.is_none() {
+            self.stop_owed = false;
+            if self.recording() && self.queued.is_none() {
+                self.queued = Some(Action::Stop);
+            }
+        }
         // The live text only applies while recording; the machine ignores
         // it in any other phase and clears it on every exit.
         if let Some(text) = partial.clone() {
@@ -488,10 +692,14 @@ impl Voice {
 
     /// Drop the request in flight. An action's outcome is unknown, so the
     /// status is read again; the generation moves, so a late timer is stale.
+    /// A stop Hold's keys owe a start stays owed until the status says
+    /// whether it started ([`Self::apply_snapshot`]).
     fn rollback(&mut self, session: &mut DesktopSession) {
         session.abandon();
         self.generation += 1;
-        if self.pending.take().is_some() {
+        let pending = self.pending.take();
+        self.stop_owed &= pending == Some(Action::Start);
+        if pending.is_some() {
             self.read_due = self.supported();
         }
     }
@@ -607,6 +815,67 @@ mod tests {
         let _ = voice.apply(&mut session, &ok(&id, status(true, false, false)));
         assert!(voice.available());
         (voice, session)
+    }
+
+    /// S4 Hold: letting go of the keys stops the recording; a start not
+    /// sent yet is dropped instead, and one on the wire is stopped as soon
+    /// as it is accepted (never when it is refused). Nothing to stop,
+    /// nothing asked.
+    #[test]
+    fn a_hold_release_stops_now_or_once_the_start_is_accepted() {
+        let (mut voice, mut session) = seeded();
+        assert!(!voice.release(), "nothing records");
+
+        // Released before the start left: it never does.
+        assert!(voice.toggle());
+        assert!(voice.release());
+        assert!(voice.pump(&mut session).sends.is_empty());
+        assert_eq!(voice.machine().phase(), VoicePhase::Idle);
+
+        // Released while the start is on the wire: the stop follows it.
+        assert!(voice.toggle());
+        let (id, method) = sent(&voice.pump(&mut session));
+        assert_eq!(method, "voice_start");
+        assert!(voice.release());
+        assert!(
+            voice.pump(&mut session).sends.is_empty(),
+            "the slot is busy"
+        );
+        let _ = voice.apply(&mut session, &ok(&id, json!({"ok": true})));
+        assert_eq!(voice.machine().phase(), VoicePhase::Starting);
+        let (id, method) = sent(&voice.pump(&mut session));
+        assert_eq!(method, "voice_stop");
+        let _ = voice.apply(&mut session, &ok(&id, json!({"ok": true})));
+        assert_eq!(voice.machine().phase(), VoicePhase::Transcribing);
+        let _ = voice.apply(
+            &mut session,
+            &event(1, VOICE_UPDATE, status(true, false, false)),
+        );
+
+        // Released while recording: stopped now.
+        assert!(voice.toggle());
+        let (id, _) = sent(&voice.pump(&mut session));
+        let _ = voice.apply(&mut session, &ok(&id, json!({"ok": true})));
+        let _ = voice.apply(
+            &mut session,
+            &event(2, VOICE_UPDATE, status(true, true, false)),
+        );
+        assert!(voice.release());
+        let (id, method) = sent(&voice.pump(&mut session));
+        assert_eq!(method, "voice_stop");
+        let _ = voice.apply(&mut session, &ok(&id, json!({"ok": true})));
+        let _ = voice.apply(
+            &mut session,
+            &event(3, VOICE_UPDATE, status(true, false, false)),
+        );
+
+        // A refused start owes no stop.
+        assert!(voice.toggle());
+        let (id, _) = sent(&voice.pump(&mut session));
+        assert!(voice.release());
+        let _ = voice.apply(&mut session, &error(&id, "already_recording"));
+        let (_, method) = sent(&voice.pump(&mut session));
+        assert_eq!(method, "voice_status", "the truth is read, nothing stopped");
     }
 
     #[test]
@@ -886,6 +1155,73 @@ mod tests {
         assert_eq!(method, "voice_stop");
         let _ = voice.apply(&mut session, &ok(&id, json!({"ok": true})));
         assert!(!voice.stop(), "already transcribing");
+    }
+
+    /// S2: the GPU engine chosen while the Shell's start is still on the
+    /// wire: once the Shell answers it, the recording it may have started
+    /// is cancelled, as one already recording is.
+    #[test]
+    fn choosing_the_gpu_while_a_shell_start_is_on_the_wire_cancels_it() {
+        let (mut voice, mut session) = seeded();
+        assert!(voice.toggle());
+        let (id, method) = sent(&voice.pump(&mut session));
+        assert_eq!(method, "voice_start");
+        assert!(voice.set_engine(gentle_core::voice::ComposerEngine::HostGpu));
+        assert!(
+            voice.pump(&mut session).sends.is_empty(),
+            "the slot is busy"
+        );
+        let _ = voice.apply(&mut session, &ok(&id, json!({"ok": true})));
+        let (_, method) = sent(&voice.pump(&mut session));
+        assert_eq!(method, "voice_cancel");
+    }
+
+    /// S4 Hold: the keys came up while a start timed out: what it came to
+    /// is read, a recording it started is stopped, and one it didn't start
+    /// owes nothing to the next one.
+    #[test]
+    fn a_hold_release_outlives_a_start_that_timed_out() {
+        let (mut voice, mut session) = seeded();
+        assert!(voice.toggle());
+        let generation = voice.pump(&mut session).sends[0].generation;
+        assert!(voice.release());
+        assert_eq!(
+            voice.expire(&mut session, generation).report,
+            Some(Report::Timeout)
+        );
+        let (id, method) = sent(&voice.pump(&mut session));
+        assert_eq!(method, "voice_status");
+        let _ = voice.apply(&mut session, &ok(&id, status(true, true, false)));
+        assert_eq!(voice.machine().phase(), VoicePhase::Recording);
+        let (id, method) = sent(&voice.pump(&mut session));
+        assert_eq!(method, "voice_stop", "the released start is stopped");
+        let _ = voice.apply(&mut session, &ok(&id, json!({"ok": true})));
+        let _ = voice.apply(
+            &mut session,
+            &event(1, VOICE_UPDATE, status(true, false, false)),
+        );
+        assert_eq!(voice.machine().phase(), VoicePhase::Idle);
+
+        // The start that timed out never started: nothing is owed.
+        assert!(voice.toggle());
+        let generation = voice.pump(&mut session).sends[0].generation;
+        assert!(voice.release());
+        let _ = voice.expire(&mut session, generation);
+        let (id, _) = sent(&voice.pump(&mut session));
+        let _ = voice.apply(&mut session, &ok(&id, status(true, false, false)));
+        assert!(voice.pump(&mut session).sends.is_empty());
+        assert!(voice.toggle());
+        let (id, _) = sent(&voice.pump(&mut session));
+        let _ = voice.apply(&mut session, &ok(&id, json!({"ok": true})));
+        let _ = voice.apply(
+            &mut session,
+            &event(2, VOICE_UPDATE, status(true, true, false)),
+        );
+        assert!(
+            voice.pump(&mut session).sends.is_empty(),
+            "a later recording is not stopped for it"
+        );
+        assert_eq!(voice.machine().phase(), VoicePhase::Recording);
     }
 
     #[test]

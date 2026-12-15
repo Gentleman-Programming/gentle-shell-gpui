@@ -26,6 +26,7 @@ mod fork;
 mod history;
 pub mod input_style;
 mod lifecycle;
+mod mic;
 
 // A UI test can keep a real session view without launching an RPC process.
 #[cfg(test)]
@@ -49,6 +50,7 @@ mod view_tests;
 
 pub use agents::{AgentsPanel, AgentsTab};
 pub(crate) use fork::{ForkEvent, ForkView};
+pub(crate) use mic::voice_stop_hint;
 pub(crate) use reads::READ_DECIDE_WAIT;
 pub(crate) use state::desktop::reads::{
     ReadFailure, ReadOutcome, ReadRequest, ReadSupport, ReadTicket,
@@ -106,6 +108,9 @@ pub enum SessionEvent {
     OpenMemory(gentle_core::engram::MemoryTarget),
     /// Configuration on Where agents run (a WSL distro's Engram port).
     OpenRunsOn,
+    /// Configuration on Dictation's models: the mic's GPU engine has no
+    /// model downloaded on this machine.
+    OpenDictation,
     /// The thinking level was set (and the backend took it): the window
     /// plays that level's surge.
     Effort(String),
@@ -442,6 +447,12 @@ impl SessionView {
             }
         })
         .detach();
+        // A take of this tab's microphone ends with the tab.
+        let tab = cx.entity_id();
+        cx.on_release(move |_, cx| {
+            crate::features::dictation::cancel_take(tab, cx);
+        })
+        .detach();
         let weak = cx.entity().downgrade();
         crate::features::diagnostics::watch_tab(weak.clone());
         let subscriptions = vec![
@@ -460,6 +471,11 @@ impl SessionView {
                         this.composer_focused = matches!(event, InputEvent::Focus);
                         if this.composer_focused {
                             this.start_composer_pulse(cx);
+                        } else {
+                            // The voice toggle's keys may come up where the
+                            // composer can't see them: a recording they hold
+                            // stops now, and the next press counts.
+                            this.voice_keys_lost(cx);
                         }
                         cx.notify();
                     }
@@ -546,6 +562,10 @@ impl SessionView {
             cx.observe_global_in::<language::InterfaceLanguage>(window, |this, window, cx| {
                 this.refresh_placeholders(window, cx)
             }),
+            // Configuration › Dictation chose the mic's engine.
+            cx.observe_global::<crate::features::dictation::engine::ComposerEngineChoice>(
+                |this, cx| this.voice_engine_changed(cx),
+            ),
         ];
         let live_slots = crate::shared::overlay::LiveSlots::default();
         let live_layer = cx.new(|_| crate::shared::overlay::LiveLayer::new(live_slots.clone()));
@@ -652,6 +672,9 @@ impl SessionView {
             local_offset: std::cell::OnceCell::new(),
             plan_seed_asked: std::cell::Cell::new(None),
         };
+        // The mic's engine, as Configuration › Dictation chose it.
+        this.desktop
+            .voice_set_engine(crate::features::dictation::engine::current(cx));
         if start_now {
             this.ensure_started(window, cx);
         }
@@ -1269,7 +1292,8 @@ impl SessionView {
         }
     }
 
-    /// Esc: close what's open (the session information card, the effort
+    /// Esc: drop this tab's microphone take, recording or awaiting its
+    /// text; else close what's open (the session information card, the effort
     /// picker, the Agents panel, then a dialog, then an
     /// expanded generative UI surface that doesn't have the keyboard; the
     /// `/` menu and the model picker close earlier, from the composer), and
@@ -1283,7 +1307,10 @@ impl SessionView {
     fn abort(&mut self, _: &Abort, window: &mut Window, cx: &mut Context<Self>) {
         let now = std::time::Instant::now();
         let held = std::mem::replace(&mut self.live.escape_down, true);
-        let closed = if self.usage.context_details_open {
+        // A take of this tab's microphone goes first: Esc drops it.
+        let closed = if !held && self.dictation_escape(cx) {
+            true
+        } else if self.usage.context_details_open {
             self.usage.context_details_open = false;
             self.usage.session_details_expanded = false;
             self.focus_composer(window, cx);
@@ -1467,10 +1494,11 @@ impl SessionView {
     }
 
     /// A key came up: a Ctrl+C or Esc after it is a new press, not a key
-    /// repeat.
-    fn on_key_up(&mut self, _: &KeyUpEvent, _: &mut Window, _: &mut Context<Self>) {
+    /// repeat; the voice toggle's, in Hold, stops the recording.
+    fn on_key_up(&mut self, event: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.live.interrupt_held = false;
         self.live.escape_down = false;
+        self.voice_key_up(event, cx);
     }
 }
 

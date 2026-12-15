@@ -24,7 +24,7 @@ use gpui_kit::*;
 use crate::shared::ui;
 
 /// The row line between settings.
-fn row_line() -> Hsla {
+pub(super) fn row_line() -> Hsla {
     ui::border().opacity(0.5)
 }
 

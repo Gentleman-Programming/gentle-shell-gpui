@@ -35,16 +35,19 @@
 //! (`make_host`), it keeps the owner's machine list ([`crate::role`]),
 //! keeps those machines connected ([`crate::hub`]) and, switched on
 //! (`--web`, or `web` from this machine), serves the phone on loopback
-//! ([`crate::web`]).
+//! ([`crate::web`]). It keeps one [`Dictation`] for this machine's
+//! clients: its settings, its model's worker and its downloads, every
+//! change of which this machine's clients are told (`dictation`).
 
 use std::collections::HashMap;
 use std::net::TcpListener;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
+use pi_rpc::remote::dictation::{DictationRequest, DictationText};
 use pi_rpc::remote::relay::{self as wire, Activity, DeviceMessage, Launch, SessionInfo};
 use pi_rpc::remote::{Connection, Stream, plain};
 use pi_rpc::{Incoming, LaunchSpec, PiProcess, UiAnswer, UiRequest};
@@ -52,6 +55,7 @@ use serde_json::{Value, json};
 
 use crate::activations;
 use crate::assignments::{self, Outcome, Run};
+use crate::dictation::supervisor::{self, Dictation};
 use crate::hub::Hub;
 use crate::images::{FileIndex, Images};
 use crate::local;
@@ -286,6 +290,14 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
             error: None,
             retry: None,
         }),
+        dictation: Dictation::new(paths.dir.clone(), supervisor::Parts::real()),
+    });
+    // Every change of dictation's state reaches this machine's clients.
+    let told = Arc::downgrade(&server);
+    server.dictation.listen(move |status| {
+        if let Some(server) = told.upgrade() {
+            server.tell_local(&wire::dictation_status(status));
+        }
     });
     server.restore();
     // Recover due intake before admitting clients, after the restore so a
@@ -443,6 +455,10 @@ struct Server {
     hub: Mutex<Option<Arc<Hub>>>,
     /// Phone access.
     web: Mutex<Web>,
+    /// Dictation, for this machine's clients. Its lock comes before
+    /// `state`'s (a waiting transcription checks its client under it): never
+    /// call it while holding `state`.
+    dictation: Arc<Dictation>,
     /// Terminals ([`crate::terminal`]), for whoever may run a program here;
     /// `None` when they couldn't start.
     #[cfg(unix)]
@@ -1592,6 +1608,9 @@ impl Server {
             .unwrap()
             .clients
             .retain(|client| client.number != number);
+        // Its transcriptions still waiting leave at once (with the state
+        // lock released: dictation's comes first).
+        self.dictation.client_left();
     }
 
     /// Listen for paired devices as `setting` says (saved), or as the saved
@@ -1721,7 +1740,7 @@ impl Server {
                     let hub = self
                         .apply_role(true)
                         .ok_or_else(|| anyhow::anyhow!(NOT_HOST))?;
-                    bound.serve(hub, local)
+                    bound.serve(hub, self.dictation.clone(), local)
                 });
                 match started {
                     Ok(running) => {
@@ -1845,6 +1864,7 @@ impl Server {
         // Before the local endpoint closes and `stop` (the command) returns,
         // so a server started next can listen on the same port.
         self.pairing.lock().unwrap().close();
+        self.dictation.shutdown();
         let serving = {
             let mut web = self.web.lock().unwrap();
             web.retry = None;
@@ -1980,9 +2000,13 @@ impl Server {
         if self.state.lock().unwrap().client(number).is_none() {
             return false;
         }
-        let reply = match DeviceMessage::parse(message) {
-            Ok(parsed) => self.act(number, parsed),
-            Err(reason) => Err(reason),
+        let reply = if message.get("type").and_then(Value::as_str) == Some("dictation") {
+            self.dictation_message(number, message)
+        } else {
+            match DeviceMessage::parse(message) {
+                Ok(parsed) => self.act(number, parsed),
+                Err(reason) => Err(reason),
+            }
         };
         let reply = match reply {
             Ok(None) => return true,
@@ -2570,6 +2594,11 @@ impl Server {
                 let phones = crate::push::Store::load(dir).list().len();
                 Ok(Some(wire::notify_status(&channels.status(phones))))
             }
+            // `handle` takes them first, to refuse before reading them.
+            DeviceMessage::Dictation { request } => {
+                only_here("use this machine's dictation")?;
+                self.dictation(number, request, Value::Null)
+            }
             // Running a program here is the owner's (`Via::runs_programs`).
             DeviceMessage::Exec { id, exec } => {
                 if via().is_some_and(Via::runs_programs) {
@@ -2669,6 +2698,151 @@ impl Server {
                     .map_err(|error| format!("could not send a test: {error}"))?;
                 Ok(None)
             }
+        }
+    }
+
+    /// Client `number`'s `dictation` message: refused before it is read
+    /// (so a refusal wins over audio that can't be decoded) unless the
+    /// client is on this machine, then acted on. Every error it gets
+    /// carries the message's `id`, when it had one.
+    fn dictation_message(
+        self: &Arc<Self>,
+        number: u64,
+        message: &Value,
+    ) -> Result<Option<Value>, String> {
+        let via = self.state.lock().unwrap().client(number).map(|c| c.via);
+        if via != Some(Via::Local) {
+            return Err("only a client on this machine may use this machine's dictation".into());
+        }
+        let request = DictationRequest::parse(message)?;
+        let echo = match message.get("id").filter(|id| id.is_string()) {
+            Some(id) => json!({ "id": id }),
+            None => Value::Null,
+        };
+        self.dictation(number, request, echo)
+    }
+
+    /// Act on client `number`'s `dictation` request; an error told later
+    /// is [`wire::error`] of `echo` (the request's `id`). Every change of
+    /// state also reaches every local client, this one included: a change
+    /// of the settings, an unload or a delete is answered that way alone. A
+    /// transcription, a delete and a new list of devices take their time on
+    /// a thread of their own, so they hold up nothing else this client
+    /// asked for (a delete waits for a download to stop).
+    fn dictation(
+        self: &Arc<Self>,
+        number: u64,
+        request: DictationRequest,
+        echo: Value,
+    ) -> Result<Option<Value>, String> {
+        let dictation = &self.dictation;
+        let status = || Ok(Some(wire::dictation_status(&dictation.status())));
+        match request {
+            DictationRequest::Status => status(),
+            DictationRequest::Change(change) => dictation.change(&change).map(|()| None),
+            DictationRequest::Preload => dictation.preload().and_then(|()| status()),
+            DictationRequest::Unload => {
+                dictation.unload();
+                Ok(None)
+            }
+            // Marked as being deleted before this returns, so what the
+            // client asks next (a download, the status) sees it; the file
+            // goes on a thread of its own.
+            DictationRequest::Delete(model) => {
+                let model = dictation.begin_delete(&model)?;
+                let server = self.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("dictation-delete".into())
+                    .spawn(move || {
+                        if let Err(reason) = server.dictation.finish_delete(model) {
+                            server.send_to(number, &wire::error(&echo, &reason));
+                        }
+                    });
+                if let Err(error) = spawned {
+                    dictation.abandon_delete(model);
+                    return Err(format!("could not delete the model: {error}"));
+                }
+                Ok(None)
+            }
+            DictationRequest::Cancel => {
+                dictation.cancel();
+                status()
+            }
+            DictationRequest::Catalog => Ok(Some(wire::dictation_catalog(&supervisor::catalog()))),
+            // How it goes is told to all; why it failed (the model's
+            // download or the engine's), to who asked.
+            DictationRequest::Download(model) => {
+                let server = Arc::downgrade(self);
+                dictation.download(&model, move |ended| {
+                    if let (Err(reason), Some(server)) = (ended, server.upgrade()) {
+                        server.send_to(number, &wire::error(&echo, &reason));
+                    }
+                })?;
+                status()
+            }
+            // Dropped while waiting its turn if the client goes.
+            DictationRequest::Transcribe { id, pcm, language } => {
+                let server = self.clone();
+                std::thread::Builder::new()
+                    .name("dictation-run".into())
+                    .spawn(move || {
+                        // Called under dictation's lock, which comes before
+                        // the state's: this never calls dictation while it
+                        // holds the state, and a poisoned state still says.
+                        let gone = || {
+                            server
+                                .state
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .client(number)
+                                .is_none()
+                        };
+                        let ran =
+                            server
+                                .dictation
+                                .transcribe_for(&pcm, language.as_deref(), &gone, None);
+                        let reply = match ran {
+                            Ok(text) => wire::dictation_text(&DictationText {
+                                id: id.clone(),
+                                ..text
+                            }),
+                            Err(reason) => wire::error(&echo, &reason),
+                        };
+                        server.send_to(number, &reply);
+                    })
+                    .map_err(|error| format!("could not transcribe: {error}"))?;
+                Ok(None)
+            }
+            // Put off until a load ends (its worker lists them), a listing
+            // after a load that failed tells this client why it failed.
+            DictationRequest::Devices => {
+                let server = self.clone();
+                std::thread::Builder::new()
+                    .name("dictation-devices".into())
+                    .spawn(move || {
+                        let later = (Arc::downgrade(&server), echo.clone());
+                        let listed = server.dictation.list_devices_for(move |reason| {
+                            let (server, echo) = later;
+                            if let Some(server) = server.upgrade() {
+                                server.send_to(number, &wire::error(&echo, &reason));
+                            }
+                        });
+                        let reply = match listed {
+                            Ok(()) => wire::dictation_status(&server.dictation.status()),
+                            Err(reason) => wire::error(&echo, &reason),
+                        };
+                        server.send_to(number, &reply);
+                    })
+                    .map_err(|error| format!("could not list the devices: {error}"))?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Send client `number` `message`, if it is still there.
+    fn send_to(&self, number: u64, message: &Value) {
+        if let Some(client) = self.state.lock().unwrap().client(number) {
+            let _ = client.connection.send(message);
         }
     }
 
@@ -3988,13 +4162,23 @@ impl Server {
             return;
         }
         let attachment = client.attached.remove(at);
-        match end {
+        let left = match end {
             End::Stopped => {
                 let detached = wire::detached(&attachment.session, "the session's agent stopped");
                 let _ = client.connection.send(&detached);
+                false
             }
-            End::Behind => state.clients.retain(|client| client.number != number),
-            End::Detached | End::Parked => {}
+            End::Behind => {
+                state.clients.retain(|client| client.number != number);
+                true
+            }
+            End::Detached | End::Parked => false,
+        };
+        drop(state);
+        // Its transcriptions still waiting leave at once (with the state
+        // lock released: dictation's comes first).
+        if left {
+            self.dictation.client_left();
         }
     }
 }
@@ -4372,6 +4556,7 @@ mod tests {
                 error: None,
                 retry: None,
             }),
+            dictation: Dictation::new(paths.dir.clone(), supervisor::Parts::real()),
             paths,
         })
     }

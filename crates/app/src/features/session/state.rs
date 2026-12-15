@@ -1668,6 +1668,52 @@ pub(in crate::features::session) mod desktop {
             self.voice.stop()
         }
 
+        /// Hold's keys came up: stop the recording, now or once its start
+        /// is accepted.
+        pub(in crate::features::session) fn voice_release(&mut self) -> bool {
+            self.voice.release()
+        }
+
+        /// Use the mic's `engine` from now on; whether it changed.
+        pub(in crate::features::session) fn voice_set_engine(
+            &mut self,
+            engine: gentle_core::voice::ComposerEngine,
+        ) -> bool {
+            self.voice.set_engine(engine)
+        }
+
+        /// The GPU engine's action the tab runs now, taken once.
+        pub(in crate::features::session) fn voice_take_host(
+            &mut self,
+        ) -> Option<voice::HostAction> {
+            self.voice.take_host()
+        }
+
+        /// The tab ran the GPU engine's `action` on its take.
+        pub(in crate::features::session) fn voice_host_accepted(
+            &mut self,
+            action: voice::HostAction,
+        ) {
+            self.voice.host_accepted(action);
+        }
+
+        /// The GPU engine's take could not run the action.
+        pub(in crate::features::session) fn voice_host_refused(
+            &mut self,
+            code: gentle_core::voice::VoiceError,
+        ) -> voice::Applied {
+            self.voice.host_refused(code)
+        }
+
+        /// How the GPU engine's take stands, with its transcript once.
+        pub(in crate::features::session) fn voice_host_status(
+            &mut self,
+            snapshot: gentle_core::voice::VoiceSnapshot,
+            transcript: Option<gentle_core::voice::VoiceTranscript>,
+        ) -> voice::Applied {
+            self.voice.host_status(snapshot, transcript)
+        }
+
         /// Send what the voice slice owes once the probe has landed, no
         /// resync is owed and no other request is in flight.
         pub(in crate::features::session) fn voice_pump(&mut self) -> voice::Applied {

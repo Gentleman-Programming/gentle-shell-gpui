@@ -183,7 +183,17 @@ gpui_kit::assets::icon_assets!(
         Atom,
         Bug,
         Puzzle,
-        Cat
+        Cat,
+        // Configuration → Dictation: section headers and the engine's state.
+        AudioLines,
+        Languages,
+        Speech,
+        HardDriveDownload,
+        CirclePower,
+        // Configuration → Dictation → Bubble.
+        MessageCircle,
+        // The microphone's take ended without text (`dictation::bubble`).
+        MicOff
     ]
 );
 
@@ -426,5 +436,46 @@ mod tests {
             .unwrap()
             .expect("Agent UI icon is bundled");
         assert!(std::str::from_utf8(&svg).unwrap().contains("<svg"));
+    }
+
+    /// Every icon Configuration › Dictation draws resolves to an embedded
+    /// SVG: one missing from both GPUI Kit's default bundle and
+    /// `ExtraIcons` draws blank.
+    #[test]
+    fn the_dictation_page_s_icons_resolve_to_embedded_assets() {
+        for icon in [
+            gpui_kit::assets::IconName::AudioLines,
+            gpui_kit::assets::IconName::Languages,
+            gpui_kit::assets::IconName::Speech,
+            gpui_kit::assets::IconName::HardDriveDownload,
+            gpui_kit::assets::IconName::CirclePower,
+            gpui_kit::assets::IconName::MessageCircle,
+            gpui_kit::assets::IconName::Maximize2,
+            gpui_kit::assets::IconName::Star,
+            gpui_kit::assets::IconName::ChevronDown,
+            gpui_kit::assets::IconName::Cpu,
+            gpui_kit::assets::IconName::Gauge,
+            gpui_kit::assets::IconName::Download,
+            gpui_kit::assets::IconName::Trash,
+            gpui_kit::assets::IconName::RefreshCw,
+            gpui_kit::assets::IconName::CircleCheck,
+            gpui_kit::assets::IconName::CircleAlert,
+            gpui_kit::assets::IconName::TriangleAlert,
+            gpui_kit::assets::IconName::Minus,
+            gpui_kit::assets::IconName::Plus,
+            gpui_kit::assets::IconName::X,
+            // The composer's microphone, its bubble and the Test.
+            gpui_kit::assets::IconName::Mic,
+            gpui_kit::assets::IconName::MicOff,
+            gpui_kit::assets::IconName::Square,
+        ] {
+            let path = icon.path();
+            let bytes = AppAssets
+                .load(&path)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| panic!("{path} is not embedded"));
+            assert!(bytes.starts_with(b"<svg"), "{path} is not an SVG");
+        }
     }
 }
