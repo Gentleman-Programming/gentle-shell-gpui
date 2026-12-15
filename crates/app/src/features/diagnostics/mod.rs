@@ -61,6 +61,10 @@ pub struct StartupClock {
     messages: Option<Instant>,
     /// The resumed conversation shown from its session file.
     file: Option<Instant>,
+    /// Cached model choices shown before `get_available_models` answered.
+    models_cached: Option<Instant>,
+    /// `get_available_models` answered (the first time since the start).
+    models: Option<Instant>,
 }
 
 impl StartupClock {
@@ -97,6 +101,16 @@ impl StartupClock {
         self.file.get_or_insert_with(Instant::now);
     }
 
+    /// Cached model choices showed while the backend started.
+    pub fn models_cached(&mut self) {
+        self.models_cached.get_or_insert_with(Instant::now);
+    }
+
+    /// `get_available_models` answered (the first time since the start).
+    pub fn models_answered(&mut self) {
+        self.models.get_or_insert_with(Instant::now);
+    }
+
     /// The steps so far, with the running backend's first record at
     /// `first_record`; `None` before the first start.
     pub fn sample(&self, first_record: Option<Instant>) -> Option<Startup> {
@@ -112,6 +126,8 @@ impl StartupClock {
             state_ms: ms(self.state),
             messages_ms: ms(self.messages),
             file_ms: ms(self.file),
+            models_cached_ms: ms(self.models_cached),
+            models_ms: ms(self.models),
         })
     }
 }

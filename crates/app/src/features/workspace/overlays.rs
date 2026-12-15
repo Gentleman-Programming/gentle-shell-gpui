@@ -1106,7 +1106,9 @@ impl Workspace {
             let tab = this.active_session();
             match event {
                 ProfilesEvent::Close => this.close_overlay(window, cx),
-                ProfilesEvent::Changed => {}
+                ProfilesEvent::Changed => {
+                    crate::features::session::invalidate_all_model_caches(cx);
+                }
                 // The tab's machine's Sign in, or this computer's.
                 ProfilesEvent::SignIn => this.open_providers(window, cx),
                 ProfilesEvent::RunCommand(text) => {
@@ -1217,6 +1219,7 @@ impl Workspace {
                 SettingsEvent::OpenKeymap => this.open_keymap_file(window, cx),
                 SettingsEvent::ReloadKeymap => this.reload_keymap(window, cx),
                 SettingsEvent::Changed => {
+                    crate::features::session::invalidate_all_model_caches(cx);
                     for tab in this.sessions() {
                         tab.update(cx, |session, cx| session.reload_models(window, cx));
                     }
@@ -1235,6 +1238,7 @@ impl Workspace {
                     this.music.update(cx, |music, cx| music.refresh(cx));
                 }
                 SettingsEvent::BackendUpdated => {
+                    crate::features::session::invalidate_all_model_caches(cx);
                     for tab in this.sessions() {
                         tab.update(cx, |session, cx| session.restart_for_update(window, cx));
                     }
@@ -1420,6 +1424,18 @@ impl Workspace {
                 // another machine only the tabs following its sessions,
                 // which ask their agent there (`reload_credentials`).
                 ProvidersEvent::Changed(machine) => {
+                    match machine.as_deref() {
+                        Some(id) => {
+                            crate::features::session::invalidate_machine_model_cache(cx, id);
+                        }
+                        None => {
+                            crate::features::session::invalidate_local_model_cache(cx);
+                            crate::features::session::invalidate_machine_model_cache(
+                                cx,
+                                gentle_core::remote_machines::THIS_MACHINE,
+                            );
+                        }
+                    }
                     for tab in this.sessions() {
                         let on = tab.read(cx).remote_session().map(|at| at.machine.clone());
                         if machine.is_none() || on == *machine {

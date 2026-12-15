@@ -1165,6 +1165,7 @@
   "session.activity.waiting.prefix": "waiting for",
   "session.activity.waiting_answer.prefix": "Waiting for an answer:",
   "session.activity.working": "working…",
+  "session.picker.cached_models_waiting": "Last known models · waiting for the agent",
   "session.picker.choose_model": "Choose model",
   "session.picker.default_model_waiting": "Default model · waiting for the agent",
   "session.picker.effort": "Effort",

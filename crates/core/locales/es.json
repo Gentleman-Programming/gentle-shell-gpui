@@ -1165,6 +1165,7 @@
   "session.activity.waiting.prefix": "esperando a",
   "session.activity.waiting_answer.prefix": "Esperando una respuesta:",
   "session.activity.working": "trabajando…",
+  "session.picker.cached_models_waiting": "Últimos modelos conocidos · esperando al agente",
   "session.picker.choose_model": "Elegir modelo",
   "session.picker.default_model_waiting": "Modelo predeterminado · esperando al agente",
   "session.picker.effort": "Esfuerzo",

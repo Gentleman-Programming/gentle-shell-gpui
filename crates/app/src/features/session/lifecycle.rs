@@ -91,6 +91,7 @@ impl SessionView {
     /// picks them up when it starts. Packages and the Claude bridge's plan
     /// always need this restart.
     pub fn reload_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.invalidate_model_cache(cx);
         // A session asleep has no agent to reload: the one its next wake
         // starts reads the settings as they are then.
         if !self.backend.started || self.asleep {
@@ -109,6 +110,7 @@ impl SessionView {
     /// place (offline, mid-turn too) and the tab keeps running; otherwise,
     /// or if that reload fails, the tab restarts as before.
     pub fn reload_credentials(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.invalidate_model_cache(cx);
         if self.backend.started
             && self.read_support(DesktopMethod::ReloadCredentials) == ReadSupport::Rpc
             && let Ok(ticket) = self.read(ReadRequest::ReloadCredentials, cx)
@@ -131,7 +133,10 @@ impl SessionView {
         };
         self.credentials_reload = None;
         match credentials_settled(&outcome) {
-            Settled::Reloaded => self.refresh_models(cx),
+            Settled::Reloaded => {
+                self.invalidate_model_cache(cx);
+                self.refresh_models(cx);
+            }
             Settled::Restarted => {}
             Settled::Restart => {
                 self.in_window(cx, |this, window, cx| this.reload_models(window, cx))
@@ -467,6 +472,7 @@ impl SessionView {
         self.backend.version = None;
         self.backend.startup = crate::features::diagnostics::StartupClock::start();
         self.models.loaded = false;
+        self.models.cached_available.clear();
         // This tab now has a backend of its own to ask: the previous one's
         // Desktop answers and event numbering are gone.
         self.desktop.reset();
@@ -492,6 +498,7 @@ impl SessionView {
         self.fork_pending = false;
         self.set_model_default(None, cx);
         if self.remote.is_some() {
+            self.preload_cached_models(cx);
             self.follow_remote(window, cx);
             return;
         }
@@ -508,6 +515,7 @@ impl SessionView {
             cx.notify();
             return;
         }
+        self.preload_cached_models(cx);
         self.refresh_git(cx);
         self.read_provisional_model(cx);
         let cwd = self.cwd.clone();
@@ -775,6 +783,21 @@ impl SessionView {
         }
         self.sync_chrome(cx);
         cx.notify();
+    }
+
+    /// Preload the last-known model catalog for this tab's runtime context
+    /// into `models.cached_available` while the backend starts. Preview only:
+    /// `models.available` and `models.loaded` stay untouched until
+    /// `get_available_models` answers authoritatively.
+    pub(super) fn preload_cached_models(&mut self, cx: &App) {
+        self.models.cached_available.clear();
+        let Some(key) = self.catalog_context_key() else {
+            return;
+        };
+        if let Some(cached) = super::model_cache::get(cx, &key) {
+            self.models.cached_available = cached;
+            self.backend.startup.models_cached();
+        }
     }
 
     /// Show the agent home's default model (`settings.json`) in the model

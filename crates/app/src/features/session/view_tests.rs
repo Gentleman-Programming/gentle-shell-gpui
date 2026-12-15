@@ -3,6 +3,7 @@
 //! send, driven by simulated clicks.
 
 mod conversation_only;
+mod model_catalog_cache;
 mod remote_profiles;
 mod remote_resume;
 mod sleep;

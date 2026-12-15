@@ -260,6 +260,9 @@ pub(super) struct Models {
     /// Agent-home default reported by this backend's Desktop channel.
     pub(super) default: Option<String>,
     pub(super) available: Vec<ModelInfo>,
+    /// Last-known catalog preloaded from the in-memory cache while waiting for
+    /// `get_available_models`. Preview only; never authoritative.
+    pub(crate) cached_available: Vec<ModelInfo>,
     /// `get_available_models` answered since the backend started.
     pub(super) loaded: bool,
     /// Bumped whenever `available` is replaced or the default changes.
@@ -277,6 +280,7 @@ impl Default for Models {
             provisional: Provisional::Off,
             default: None,
             available: Vec::new(),
+            cached_available: Vec::new(),
             loaded: false,
             rev: 0,
             thinking: "off".into(),
