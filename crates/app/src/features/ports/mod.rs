@@ -86,7 +86,16 @@ impl PortsView {
                             .retain(|pid, _| ports::still_listening(*pid, &snapshot.rows));
                         State::Loaded(snapshot)
                     }
-                    Err(error) => State::Failed(error.to_string()),
+                    Err(error) => State::Failed(
+                        if error
+                            .get_ref()
+                            .is_some_and(|e| e.is::<system_ports::TableKeptChanging>())
+                        {
+                            language::text(cx, "ports.table_changing")
+                        } else {
+                            error.to_string()
+                        },
+                    ),
                 };
                 cx.notify();
             });

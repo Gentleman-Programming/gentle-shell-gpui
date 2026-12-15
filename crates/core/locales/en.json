@@ -4095,6 +4095,7 @@
   "ports.unsupported": "Listing local ports is only available on Windows for now.",
   "ports.loading": "Reading listening ports…",
   "ports.failed": "Couldn't read the listening ports: {}",
+  "ports.table_changing": "the list kept changing while it was read. Try Reload.",
   "ports.empty": "No process of yours is listening on a TCP port.",
   "ports.status.one": "{} port",
   "ports.status.other": "{} ports",

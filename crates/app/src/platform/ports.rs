@@ -12,6 +12,19 @@ use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 /// Whether this system can list its listening ports.
 pub const SUPPORTED: bool = cfg!(windows);
 
+/// The listener table kept growing between reads; the view words it from
+/// the catalogs, apart from native OS errors.
+#[derive(Debug)]
+pub struct TableKeptChanging;
+
+impl std::fmt::Display for TableKeptChanging {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the TCP table kept changing size")
+    }
+}
+
+impl std::error::Error for TableKeptChanging {}
+
 /// The panel's rows: every listening socket, named by its process. Blocking;
 /// call it off the main thread.
 #[cfg(windows)]
@@ -218,7 +231,7 @@ fn table<Row: Copy>(family: u16) -> std::io::Result<Vec<Row>> {
             .map(|i| unsafe { rows.add(i).read() })
             .collect());
     }
-    Err(std::io::Error::other("the TCP table kept changing size"))
+    Err(std::io::Error::other(TableKeptChanging))
 }
 
 #[cfg(windows)]

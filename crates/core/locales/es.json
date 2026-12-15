@@ -4095,6 +4095,7 @@
   "ports.unsupported": "Por ahora, la lista de puertos locales solo está disponible en Windows.",
   "ports.loading": "Leyendo los puertos en escucha…",
   "ports.failed": "No se pudieron leer los puertos en escucha: {}",
+  "ports.table_changing": "la lista cambió mientras se leía. Prueba Recargar.",
   "ports.empty": "Ningún proceso tuyo está escuchando en un puerto TCP.",
   "ports.status.one": "{} puerto",
   "ports.status.other": "{} puertos",
