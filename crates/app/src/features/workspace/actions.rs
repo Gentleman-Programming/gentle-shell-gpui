@@ -67,9 +67,10 @@ impl Workspace {
 
     /// Remote access opened one of another machine's sessions: a tab of the
     /// shown workspace follows it, until it is closed. It is never saved.
-    /// One of this machine's opens as a local tab on its agent, in the
-    /// workspace whose folder holds the session's (where the sidebar lists
-    /// it), else in a new workspace on its folder.
+    /// One of this machine's or a WSL distro's server opens as a local tab
+    /// on its agent, in the workspace whose folder (as this computer reads
+    /// it) holds the session's (where the sidebar lists it), else in a new
+    /// workspace on its folder.
     pub(super) fn on_open_remote_session(
         &mut self,
         action: &crate::features::remote::OpenSession,
@@ -93,18 +94,25 @@ impl Workspace {
             self.reveal_pane(pane, window, cx);
             return;
         }
-        let here = at.machine == gentle_core::remote_machines::THIS_MACHINE;
-        let listed = here
-            .then(|| {
-                let remote = crate::features::remote::get(cx)?;
-                let machine = remote
-                    .machines()
-                    .iter()
-                    .find(|m| m.saved.is_this_machine())?;
-                let listed = machine.sessions.iter().find(|s| s.id == at.session)?;
-                Some((listed.cwd.clone(), listed.session_file.clone()))
-            })
-            .flatten();
+        let implicit = crate::features::remote::get(cx).and_then(|remote| {
+            remote
+                .machines()
+                .iter()
+                .find(|m| m.saved.fingerprint == at.machine && m.saved.is_implicit())
+        });
+        let here = implicit.is_some();
+        let distro = implicit.and_then(|m| m.saved.wsl()).map(str::to_string);
+        // A distro's server reports its own paths: the tab needs the ones
+        // this computer reaches.
+        let listed = implicit.and_then(|machine| {
+            let listed = machine.sessions.iter().find(|s| s.id == at.session)?;
+            let here =
+                |path: &String| gentle_core::remote_machines::host_folder(&machine.saved, path);
+            Some((
+                listed.cwd.as_ref().map(here),
+                listed.session_file.as_ref().map(here),
+            ))
+        });
         let (listed_cwd, listed_file) = listed.unwrap_or_default();
         match self.workspace_holding(listed_cwd.as_deref()) {
             Some(index) if index != self.current => self.switch_workspace(index, window, cx),
@@ -121,7 +129,16 @@ impl Workspace {
         let cwd = listed_cwd.map_or_else(|| self.root(), PathBuf::from);
         let session = if here && !attach_only {
             let file = listed_file.map(PathBuf::from);
-            cx.new(|cx| SessionView::new_served(cwd.clone(), at.session, file, window, cx))
+            cx.new(|cx| {
+                let mut session =
+                    SessionView::new_served(cwd.clone(), at.session, file, window, cx);
+                // Its agent stays the distro's server's whatever backend
+                // new tabs use (a session in `/mnt/c/…`).
+                if let Some(distro) = distro {
+                    session.set_fork_backend(gentle_core::backend::Backend::Wsl { distro });
+                }
+                session
+            })
         } else {
             // An assignment is already bound to this exact server session.
             // Use the ordinary attach path even on this machine: a local

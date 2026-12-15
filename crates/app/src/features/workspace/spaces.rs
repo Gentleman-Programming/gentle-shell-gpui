@@ -42,7 +42,8 @@ impl Workspace {
     /// else the one shown last; `prompt` opens in a new agent tab there.
     /// With neither a saved workspace nor a folder none is created: the
     /// explorer opens to choose one (a prompt opens in the launch folder,
-    /// which becomes the first workspace).
+    /// which becomes the first workspace). Then the servers of the WSL
+    /// distros in use connect ([`Self::connect_wsl_servers`]).
     pub(super) fn show_launch(
         &mut self,
         folder: Option<PathBuf>,
@@ -63,6 +64,7 @@ impl Workspace {
                     }
                     None => self.open_explorer(window, cx),
                 }
+                self.connect_wsl_servers(cx);
                 return;
             }
             None => self.current,
@@ -77,6 +79,8 @@ impl Workspace {
         }
         self.spaces[target].last_active = workspaces::now();
         self.remember_folder(self.spaces[target].root.clone());
+        // The restored workspaces' and the launch folder's WSL distros.
+        self.connect_wsl_servers(cx);
     }
 
     /// `root` was opened or closed as a workspace: it heads the recent
