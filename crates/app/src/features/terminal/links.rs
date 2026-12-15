@@ -80,16 +80,28 @@ fn authority(uri: &str) -> &str {
 /// A whole plain-text token that can only mean one destination. Trailing
 /// punctuation and wrapper characters could belong to the surrounding prose
 /// and a second scheme could start a competing link, so any of them leaves
-/// the token inactive.
+/// the token inactive — save for a `]` the token ends in that closes its own
+/// bracketed IPv6 host (`http://[::1]`, validated with the rest): that one
+/// belongs to the address, not the prose around it.
 fn plain_url(token: &str) -> bool {
     let lower = token.to_ascii_lowercase();
     let schemes = lower.matches("http://").count() + lower.matches("https://").count();
+    // The `]` closes the host only when the host is the token's whole
+    // tail: `valid_http` below then validates it as an IPv6 address. A
+    // `]` after the path (`http://[::1]/x]`), doubled
+    // (`http://[::1]]`, which `valid_http` rejects anyway) or wrapped
+    // around the URL stays the prose it reads as.
+    let closes_ipv6 = token.ends_with(']') && {
+        let host = authority(token);
+        host.starts_with('[') && token.ends_with(host)
+    };
     (lower.starts_with("http://") || lower.starts_with("https://"))
         && schemes == 1
-        && !token.ends_with([
-            '.', ',', ';', ':', '!', '?', '\'', ')', ']', '…', '”', '’', '»', '」', '』', '）',
-            '】', '．', '，', '；', '：', '！', '？', '。', '、', '｡', '､',
-        ])
+        && (closes_ipv6
+            || !token.ends_with([
+                '.', ',', ';', ':', '!', '?', '\'', ')', ']', '…', '”', '’', '»', '」', '』', '）',
+                '】', '．', '，', '；', '：', '！', '？', '。', '、', '｡', '､',
+            ]))
         && !token.contains(['<', '>', '"', '`', '{', '}', '|', '\\', '\0'])
         && !token
             .chars()
@@ -404,6 +416,32 @@ mod tests {
         let term = terminal(&osc("HTTP://example.test/", "click"), 120);
         for col in 0..5 {
             assert_eq!(at(&term, 0, col), None, "{col}");
+        }
+    }
+
+    /// A `]` the token ends in is the closing bracket of its own IPv6
+    /// host when the address is the token's whole tail — `http://[::1]`
+    /// opens. The same bracket wrapped around the URL, doubled, or
+    /// dangling after its path belongs to the prose and stays inert.
+    #[test]
+    fn a_closing_bracket_that_ends_an_ipv6_host_opens() {
+        for (text, start) in [("http://[::1]", 0), ("see http://[::1] end", 4)] {
+            let term = terminal(text, 120);
+            for col in 0..text.len() {
+                let expected = (start..start + "http://[::1]".len())
+                    .contains(&col)
+                    .then_some("http://[::1]");
+                assert_eq!(at(&term, 0, col).as_deref(), expected, "{text:?} at {col}");
+            }
+        }
+        for text in [
+            "[http://[::1]]",
+            "http://[::1]]",
+            "http://[::1]/x]",
+            "http://[::1]foo/x",
+            "(http://[::1])",
+        ] {
+            never_opens(text);
         }
     }
 

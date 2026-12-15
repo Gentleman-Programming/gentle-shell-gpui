@@ -297,6 +297,10 @@ pub struct TerminalView {
     /// Its folder as last read ([`Self::shell_cwd`]).
     shell_folder: Option<PathBuf>,
     _focused: Subscription,
+    /// Clears a link press when the pane loses focus (the floating
+    /// terminal hides, another pane takes the keyboard): the release a
+    /// press interrupted that way must not open.
+    _blurred: Subscription,
     /// When [`TerminalEvent::ShellWrote`] was last told, and whether a
     /// write waits to be told once [`SHELL_WROTE_EVERY`] is up.
     shell_told: Option<Instant>,
@@ -723,6 +727,7 @@ impl TerminalView {
             relay,
             error,
             _focused: cx.on_focus(&focus_handle, window, |this, _, cx| this.on_focused(cx)),
+            _blurred: cx.on_blur(&focus_handle, window, |this, _, _| this.on_blurred()),
             focus_handle,
             cwd,
             shell,
@@ -966,6 +971,14 @@ impl TerminalView {
         } else if self.read_shell_cwd() {
             cx.notify();
         }
+    }
+
+    /// The pane lost the keyboard: whatever took it (the floating
+    /// terminal hiding, another pane) interrupted a link press the pane
+    /// still held, so a release once the pane is back must not open a
+    /// link for a press that ended when the pane left.
+    fn on_blurred(&mut self) {
+        self.link_press = None;
     }
 
     /// This computer's shell wrote: tell [`TerminalEvent::ShellWrote`] now,
@@ -1614,8 +1627,14 @@ impl TerminalView {
     /// too, save for one case: a leading delimiter row that has scrolled
     /// out above the view sits in history, which nothing rewrites, so
     /// the token's own painted rows still vouch for the link without
-    /// it — a trailing delimiter row below the view is the live screen
-    /// and rejects like any row the frame never painted. Rows of the
+    /// it — and only while the viewport still sits where the frame
+    /// painted it: the frame records the absolute line its top row
+    /// showed, and output or a scroll that moved the grid since (before
+    /// the pane repainted) lines another line's history row up above
+    /// the view, one the painted frame never delimited the token with,
+    /// so the exception rejects until the repaint. A trailing delimiter
+    /// row below the view is the live screen and rejects like any row
+    /// the frame never painted. Rows of the
     /// wrapped line outside the token's own and its delimiters' don't
     /// matter: a URL whole on one row of a long wrapped line opens
     /// while that row shows what the frame painted, wherever the rest
@@ -1653,6 +1672,11 @@ impl TerminalView {
         let painted = Arc::clone(&self.painted_frame.borrow());
         let grid = &term.grid;
         let offset = term.display_offset() as i32;
+        // Whether the viewport moved between the paint and the press:
+        // the live top line against the one the frame recorded at paint.
+        let scrolled = term.lines_evicted() as i64 + term.history_size() as i64
+            - term.display_offset() as i64
+            != painted.top;
         let span_matches = (first.0..=last.0).all(|line| {
             let viewport = line + offset;
             if viewport < 0 {
@@ -1663,8 +1687,13 @@ impl TerminalView {
                 // widened leading delimiter row is the exception: history
                 // above the view is immutable, so the token's own painted
                 // rows vouch for the link without it, and a URL whole on
-                // the view's top row opens.
-                return line < token_first.0;
+                // the view's top row opens — as long as the grid has not
+                // scrolled since the frame painted it: the history row
+                // above the view is the frame's only while the viewport
+                // sits where the frame painted it, and output that moved
+                // the grid lined another line's row up there, one the
+                // painted frame never delimited the token with.
+                return line < token_first.0 && !scrolled;
             }
             let (Some(cells), Some(styles)) = (
                 painted.rows.get(viewport as usize),
@@ -2172,7 +2201,11 @@ impl PartialEq for PaintedRow {
 
 /// What the pane's last frame painted: the visible rows that frame
 /// snapshotted, each row's resolved styles and the extras its cells
-/// referenced, exactly as the frame took them. The frame builds no
+/// referenced, exactly as the frame took them, and the absolute grid
+/// line its first viewport row sat on (the lines evicted plus the
+/// history above it, minus the display offset, at paint) — a press
+/// compares that with the grid's own to tell whether the viewport
+/// scrolled between the paint and the press. The frame builds no
 /// second copy of the viewport for presses that never come; a press
 /// derives the rows it compares from this, lazily, for its span's rows
 /// alone — and reads the painted side through the frame's own snapshot,
@@ -2180,6 +2213,7 @@ impl PartialEq for PaintedRow {
 /// change what the frame painted.
 #[derive(Default)]
 struct PaintedFrame {
+    top: i64,
     rows: Vec<Row<Square>>,
     styles: Vec<Vec<Style>>,
     extras: HashMap<u16, Extras>,
@@ -2290,6 +2324,11 @@ fn build_frame(
     // build a row-by-row copy of the viewport for presses that never
     // come.
     let painted = Arc::new(PaintedFrame {
+        // The absolute grid line this frame's first viewport row shows:
+        // what a press compares the live top line against to tell
+        // whether the grid scrolled since the frame painted it.
+        top: term.lines_evicted() as i64 + term.history_size() as i64
+            - term.display_offset() as i64,
         rows,
         styles: row_styles,
         extras: extras.into_iter().collect(),
@@ -3175,6 +3214,58 @@ mod tests {
         assert!(
             selected.is_none(),
             "a left press outside the pane must disarm the link press"
+        );
+    }
+
+    /// A link press interrupted by the pane leaving the screen — the
+    /// floating terminal hides, taking the keyboard with it, while the
+    /// button is still held — opens nothing when the pane is back and the
+    /// release lands on the same cell: the press ended when the pane did,
+    /// so a release after the pane is shown again opens no link for it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_release_after_the_pane_left_the_screen_opens_nothing(cx: &mut gpui::TestAppContext) {
+        use gpui_kit::Focusable as _;
+        use gpui_kit::InputEvent as _;
+
+        let (view, mut cx, origin, cell) = link_pane(cx, "see https://example.test/x end");
+        let at = cell_center(origin, cell, 6.);
+        let modifier = link_modifier(&mut cx);
+        // Focus events reach the pane in the window the user works in.
+        cx.update(|window, _| window.activate_window());
+        cx.simulate_mouse_down(at, gpui_kit::MouseButton::Left, modifier);
+        // The floating terminal hides while the button is held: the pane
+        // leaves the screen and the keyboard, and it is shown again (with
+        // focus back) before the button goes up.
+        cx.update(|window, cx| window.blur(cx));
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            view.focus_handle(cx).focus(window, cx);
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                gpui_kit::MouseUpEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url(),
+            None,
+            "a release after the pane left the screen opens nothing"
         );
     }
 
@@ -4653,6 +4744,165 @@ mod tests {
             cx.opened_url().as_deref(),
             Some(url),
             "a URL whose leading delimiter sits in history above opens"
+        );
+    }
+
+    /// A pane whose painted frame shows two identical URL rows with
+    /// different rows wrapping into them: the view's first row is the
+    /// URL glued to the `a`s wrapping into it (part of a longer token,
+    /// inert), and two rows under it the same URL delimited by the
+    /// space wrapping into it (its own token, open).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn two_identical_url_rows(
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        gpui_kit::Entity<super::TerminalView>,
+        gpui_kit::VisualTestContext,
+        gpui_kit::Point<gpui_kit::Pixels>,
+        gpui_kit::Size<gpui_kit::Pixels>,
+    ) {
+        use rio_vt::crosswords::pos::{Column, Line};
+
+        let (view, mut cx, origin, cell) = link_pane(cx, "");
+        let columns = cx.update(|_, cx| view.read(cx).geometry.borrow().columns);
+        assert!(columns > 25, "the pane keeps the URL row whole on one row");
+        let url = "https://example.test/x";
+        // One full row of `a`s wrapping into the URL row above, and a row
+        // of `b`s ending in the space that delimits the same URL under
+        // it: identical rows, different tokens.
+        let core = format!(
+            "{}{url} end\r\n{} {url} end\r\n",
+            "a".repeat(columns),
+            "b".repeat(columns - 1),
+        );
+        cx.update(|_, cx| {
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(&mut *term, core.as_bytes());
+        });
+        // Fill below until the glued URL is the view's first row.
+        while cx.update(|_, cx| {
+            let term = view.read(cx).term.clone();
+            let term = term.lock();
+            term.grid[Line(0)][Column(0)].c() != 'h'
+        }) {
+            cx.update(|_, cx| {
+                let term = view.read(cx).term.clone();
+                let mut term = term.lock();
+                let mut parser = Processor::default();
+                parser.advance(&mut *term, b"tail line\r\n");
+            });
+        }
+        // The pane paints this screen: the frame a click lands on.
+        cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let layout = cx.update(|_, cx| {
+            let term = view.read(cx).term.clone();
+            let term = term.lock();
+            (
+                term.grid[Line(-1)][Column(columns - 1)].c(),
+                term.grid[Line(1)][Column(columns - 1)].c(),
+                term.grid[Line(2)][Column(0)].c(),
+                term.grid[Line(-1)][Column(columns - 1)].wrapline(),
+                term.grid[Line(1)][Column(columns - 1)].wrapline(),
+            )
+        });
+        assert!(layout.3, "the glued URL's row above wraps into it");
+        assert_ne!(layout.0, ' ', "the row above ends in a character");
+        assert!(layout.4, "the delimited URL's row above wraps into it");
+        assert_eq!(layout.1, ' ', "that row ends in the space");
+        assert_eq!(layout.2, 'h', "the second URL row is the same URL");
+        (view, cx, origin, cell)
+    }
+
+    /// The frame a click lands on is the one the pane painted, not the
+    /// grid as it stands: two identical URL rows with different
+    /// delimiters above them, and output that scrolls the grid two rows
+    /// between the paint and the press, line the open URL up under the
+    /// pointer where the frame still shows the glued one — and nothing
+    /// opens until the pane repaints what it now holds.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_click_on_a_url_aligned_by_a_scroll_since_the_paint_opens_nothing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::InputEvent as _;
+
+        let (view, mut cx, origin, cell) = two_identical_url_rows(cx);
+        // Output scrolls the grid two rows up — without a repaint, so the
+        // user still sees the frame that painted the glued URL on top —
+        // putting the delimited URL under the same pointer position.
+        let before = cx.update(|_, cx| view.read(cx).term.lock().history_size());
+        let at = cell_center(origin, cell, 3.);
+        let modifier = link_modifier(&mut cx);
+        cx.update(|window, cx| {
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(&mut *term, b"one\r\ntwo\r\n");
+            drop(term);
+            view.update(cx, |view, cx| {
+                view.on_term_event(RioEvent::TerminalDamaged(0), cx)
+            });
+            window.dispatch_event(
+                gpui_kit::MouseDownEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::MouseUpEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        let after = cx.update(|_, cx| view.read(cx).term.lock().history_size());
+        assert_eq!(after - before, 2, "the grid scrolled two rows");
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url(),
+            None,
+            "a scroll that aligned another row under the click opens nothing"
+        );
+    }
+
+    /// The same two identical URL rows, clicked with no scroll since the
+    /// paint: the glued one stays inert exactly as the frame painted it,
+    /// and the delimited one under it opens — the frame the pane painted
+    /// vouches for the link it shows.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_click_on_the_delimited_url_of_two_identical_rows_opens_it(cx: &mut gpui::TestAppContext) {
+        let (_, mut cx, origin, cell) = two_identical_url_rows(cx);
+        let url = "https://example.test/x";
+        let modifier = link_modifier(&mut cx);
+        // The glued URL on the view's first row opens nothing.
+        cx.simulate_click(cell_center(origin, cell, 3.), modifier);
+        assert_eq!(cx.opened_url(), None, "the glued URL stays inert");
+        // The same URL, delimited by the row wrapping into it, opens.
+        let delimited = origin
+            + point(
+                cell.width * 3. + cell.width / 2.,
+                cell.height * 2. + cell.height / 2.,
+            );
+        cx.simulate_click(delimited, modifier);
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some(url),
+            "the delimited URL the frame painted opens"
         );
     }
 
