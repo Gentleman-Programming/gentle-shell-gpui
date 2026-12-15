@@ -34,14 +34,14 @@ impl Workspace {
     pub(super) fn push_space(&mut self, name: Option<String>, root: PathBuf) -> usize {
         let base = name.unwrap_or_else(|| ui::split_path(&root).1);
         let name = workspaces::unique_name(self.spaces.iter().map(|s| s.name.as_str()), &base);
+        let space = Space::new(name, root);
         // The id-keyed order freeze needs no call: a key that comes is
         // appended at the end of the frozen rows, in arrival order, by
-        // the replay itself. The grouped sections freeze the same way,
-        // keyed by name: it appends to the end of the section its status
-        // puts it in, a fresh workspace's Idle.
+        // the replay itself. The grouped sections freeze, keyed by the
+        // workspace's id the same way: it appends to the end of the
+        // section its status puts it in, a fresh workspace's Idle.
         self.grouped_view
-            .arrived(gentle_core::workspace_groups::GroupStatus::Idle, &name);
-        let space = Space::new(name, root);
+            .arrived(gentle_core::workspace_groups::GroupStatus::Idle, space.id);
         // The list changed: a keyboard cycle's captured order no longer
         // describes it.
         self.workspace_cycle = None;
@@ -438,12 +438,10 @@ impl Workspace {
         let name = workspaces::unique_name(others, &name);
         let mut committed = None;
         if let Some(space) = self.spaces.get_mut(index) {
-            // The grouped sections freeze keys rows by name: re-key it, so
-            // the renamed row keeps its frozen place in its section
-            // instead of dropping to the end. The id-keyed order freeze
-            // needs no call: its row is keyed by the workspace's id,
-            // which a rename never changes.
-            self.grouped_view.rename(&space.name, &name);
+            // Neither freeze needs a call: their rows are keyed by the
+            // workspace's id, which a rename never changes, so the
+            // renamed row keeps its frozen place in its section instead
+            // of dropping to the end.
             space.name = name.clone();
             committed = Some((space.id, name));
         }
@@ -527,12 +525,13 @@ impl Workspace {
             self.switch_workspace(next, window, cx);
         }
         let space = self.spaces.remove(index);
-        // The grouped sections freeze keys rows by name: the deleted
-        // workspace's name leaves it with its row, so a workspace that
-        // later reuses the name appends instead of taking the gone row's
-        // frozen place. The id-keyed order freeze needs no call: a key
-        // that is gone is skipped by the replay itself.
-        self.grouped_view.removed(&space.name);
+        // The grouped sections freeze, keyed by the workspace's id: the
+        // deleted workspace's id leaves it with its row — ids are never
+        // reused, so a workspace that later reuses the name is a new id
+        // that appends instead of taking the gone row's frozen place.
+        // The id-keyed order freeze needs no call: a key that is gone is
+        // skipped by the replay itself.
+        self.grouped_view.removed(space.id);
         // The list changed: a keyboard cycle's captured order no longer
         // describes it.
         self.workspace_cycle = None;

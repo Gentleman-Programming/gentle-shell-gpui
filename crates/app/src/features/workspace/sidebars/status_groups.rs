@@ -5,7 +5,7 @@
 //! components: a workspace its row with its tabs, only placed in its
 //! section. Sections with no row stay hidden, and while the pointer is
 //! over the sidebar nothing moves: the sections freeze by identity
-//! (each keeping the workspaces it froze with, by name), as the drawn
+//! (each keeping the workspaces it froze with, by id), as the drawn
 //! order does ([`gentle_core::workspace_groups::FrozenSections`]).
 
 use super::machines::Detached;
@@ -620,8 +620,9 @@ mod tests {
 
     /// Renaming a workspace while grouped keeps its row in its section
     /// and in its place in it, frozen or not: the grouped freeze keys
-    /// rows by name too, so a rename re-keys it instead of dropping the
-    /// renamed row to the end of its section.
+    /// rows by their workspace ids, which a rename never changes, so
+    /// the renamed row keeps its place instead of dropping to the end
+    /// of its section.
     #[gpui_kit::test]
     fn a_renamed_workspace_keeps_its_row_in_its_section(cx: &mut TestAppContext) {
         let scratch = Scratch(std::env::temp_dir().join(format!(
@@ -693,6 +694,141 @@ mod tests {
         assert_eq!(
             drawn_names(&workspace, cx),
             vec![vec!["renamed".to_string(), "beta".to_string()]]
+        );
+    }
+
+    /// Two workspaces can share a name — nothing dedupes a
+    /// hand-edited `workspaces.json` — so the grouped freeze keys each
+    /// row by its workspace's id, like the flat order's freeze: under
+    /// a held freeze each of two same-named workspaces keeps its own
+    /// section and its own place in it, through a rename of one of
+    /// them and a status change behind the freeze, and leaving applies
+    /// the fresh sections.
+    #[gpui_kit::test]
+    fn two_workspaces_named_alike_each_keep_their_own_frozen_section(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-status-groups-alike-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let root = scratch.0.clone();
+        // Two workspaces named "api": the first waits, the second runs.
+        let spaces = vec![
+            Space::new("api".into(), root.clone()),
+            Space::new("api".into(), root.clone()),
+        ];
+        type Captured = gpui::Entity<Workspace>;
+        let captured: Rc<RefCell<Option<Captured>>> = Rc::default();
+        let out = captured.clone();
+        with_workspace(cx, spaces, 0, move |_, _, cx| {
+            *out.borrow_mut() = Some(cx.entity());
+        });
+        let workspace = captured.borrow_mut().take().unwrap();
+        // A waiting pane in the first "api", a running one in the
+        // second.
+        cx.update(|cx| {
+            let window = cx.windows()[0];
+            window
+                .update(cx, |_, window, cx| {
+                    workspace.update(cx, |ws, cx| {
+                        for at in 0..2 {
+                            ws.switch_workspace(at, window, cx);
+                            ws.open_tab(PaneKind::Terminal, root.clone(), None, None, window, cx);
+                            let panes: Vec<_> =
+                                ws.spaces[at].tabs.iter().flat_map(Tab::leaves).collect();
+                            let pane = ws.panes.get_mut(&panes[0]).unwrap();
+                            pane.needs_you = at == 0;
+                            pane.running = at == 1;
+                        }
+                    });
+                })
+                .unwrap();
+        });
+        cx.update(|cx| cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status)));
+        // Before the freeze the sections hold one row each, by index.
+        assert_eq!(
+            drawn(&workspace, cx),
+            vec![
+                (GroupStatus::NeedsYou, vec![0]),
+                (GroupStatus::Working, vec![1]),
+            ]
+        );
+        // The pointer over the sidebar freezes what is drawn: each of
+        // the two "api" rows keeps its own section.
+        cx.update(|cx| {
+            let window = cx.windows()[0];
+            window
+                .update(cx, |_, _, cx| {
+                    workspace.update(cx, |ws, cx| ws.workspace_order_hover(true, cx))
+                })
+                .unwrap();
+        });
+        assert_eq!(
+            drawn(&workspace, cx),
+            vec![
+                (GroupStatus::NeedsYou, vec![0]),
+                (GroupStatus::Working, vec![1]),
+            ],
+            "each of the two same-named rows keeps its own frozen section"
+        );
+        // Renaming one of them keeps both rows where they froze.
+        cx.update(|cx| {
+            let window = cx.windows()[0];
+            window
+                .update(cx, |_, _, cx| {
+                    workspace.update(cx, |ws, cx| ws.rename_workspace(1, "renamed".into(), cx))
+                })
+                .unwrap();
+        });
+        assert_eq!(
+            drawn(&workspace, cx),
+            vec![
+                (GroupStatus::NeedsYou, vec![0]),
+                (GroupStatus::Working, vec![1]),
+            ],
+            "a rename of one of them keeps both rows in their places"
+        );
+        // Both agents go quiet behind the freeze: each row keeps the
+        // section it froze in.
+        cx.update(|cx| {
+            let window = cx.windows()[0];
+            window
+                .update(cx, |_, _, cx| {
+                    workspace.update(cx, |ws, _| {
+                        for at in 0..2 {
+                            let panes: Vec<_> =
+                                ws.spaces[at].tabs.iter().flat_map(Tab::leaves).collect();
+                            let pane = ws.panes.get_mut(&panes[0]).unwrap();
+                            pane.needs_you = false;
+                            pane.running = false;
+                        }
+                    });
+                })
+                .unwrap();
+        });
+        assert_eq!(
+            drawn(&workspace, cx),
+            vec![
+                (GroupStatus::NeedsYou, vec![0]),
+                (GroupStatus::Working, vec![1]),
+            ],
+            "a status change behind the freeze moves neither row"
+        );
+        // Leaving applies the fresh sections: both quiet now, both
+        // idle together.
+        cx.update(|cx| {
+            let window = cx.windows()[0];
+            window
+                .update(cx, |_, _, cx| {
+                    workspace.update(cx, |ws, cx| ws.workspace_order_hover(false, cx))
+                })
+                .unwrap();
+        });
+        assert_eq!(
+            drawn(&workspace, cx),
+            vec![(GroupStatus::Idle, vec![0, 1])],
+            "leaving applies the fresh sections"
         );
     }
 
@@ -874,12 +1010,11 @@ mod tests {
         cx.read(|cx| assert!(workspace_group::folded(cx).is_empty(), "and unfolds again"));
     }
 
-    /// A deleted workspace's name leaves the frozen sections with its
-    /// row: a workspace that later reuses the name appends to the end
-    /// of the section its status puts it in instead of taking the gone
-    /// row's frozen place, and a rename onto the name keeps the renamed
-    /// row's place without drawing any row twice — the grouped side of
-    /// what the flat order's freeze does on delete
+    /// A deleted workspace's id leaves the frozen sections with its
+    /// row: a workspace that later reuses the name is a new id that
+    /// appends to the end of the section its status puts it in instead
+    /// of taking the gone row's frozen place, and no row draws twice —
+    /// the grouped side of what the flat order's freeze does on delete
     /// ([`gentle_core::workspace_groups::FrozenSections::removed`]).
     #[gpui_kit::test]
     fn a_deleted_workspace_leaves_its_frozen_section_place(cx: &mut TestAppContext) {

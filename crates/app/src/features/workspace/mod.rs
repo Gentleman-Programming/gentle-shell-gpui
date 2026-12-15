@@ -746,7 +746,7 @@ pub struct Workspace {
     /// ([`workspace_order`]).
     machine_order_views: HashMap<String, workspace_order::MachineOrderView>,
     /// The grouped sections the sidebar draws while Group by is Status,
-    /// frozen by workspace name the same way ([`workspace_group`]).
+    /// frozen by workspace id the same way ([`workspace_group`]).
     grouped_view: gentle_core::workspace_groups::FrozenSections,
     /// The order each other machine's session rows last painted, as
     /// their session ids, by machine fingerprint — noted only as the

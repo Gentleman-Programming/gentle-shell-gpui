@@ -45,7 +45,7 @@
 //! machine's lists first brought them, so a list that lands before the
 //! next draw never reorders an earlier arrival. While grouped, the
 //! sections freeze the same way ([`workspace_group`]): each section
-//! keeps the workspaces it froze with, by name — under every order,
+//! keeps the workspaces it froze with, by id — under every order,
 //! Manual included, because an agent's state moves a row between
 //! sections on its own, whatever orders the rows inside them. A run
 //! of Next / Previous walks one order, the one drawn when the run

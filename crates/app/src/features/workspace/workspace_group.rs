@@ -10,9 +10,10 @@
 //! sections freeze by identity
 //! ([`gentle_core::workspace_groups::FrozenSections`], over
 //! `gentle_core::workspaces::FrozenOrder`): each section keeps the
-//! workspaces it froze with, by name, as the drawn order does — under
-//! every order, Manual included, because an agent's state moves a row
-//! between sections on its own.
+//! workspaces it froze with, by their ids — which a rename never
+//! changes and no other workspace shares, however the names repeat —
+//! as the drawn order does, under every order, Manual included,
+//! because an agent's state moves a row between sections on its own.
 
 use gentle_core::workspace_groups::{self, FrozenSpace, GroupStatus, WorkspaceGroupBy};
 
@@ -88,10 +89,12 @@ pub fn toggle_folded(status: workspace_groups::GroupStatus, cx: &mut App) {
 
 impl Workspace {
     /// This computer's workspaces as the grouped freeze reads them: each
-    /// with its name — the identity a frozen section keeps — and the
-    /// section its agents put it in now, in the saved list's order. The
-    /// failing sessions and the detached ones are looked up once for
-    /// the whole set.
+    /// with its id — the identity a frozen section keeps, which a rename
+    /// never changes and no other workspace shares, so a hand-edited
+    /// `workspaces.json` that repeats a name still keys each row of its
+    /// own — and the section its agents put it in now, in the saved
+    /// list's order. The failing sessions and the detached ones are
+    /// looked up once for the whole set.
     pub(super) fn group_keys(&self, cx: &App) -> Vec<FrozenSpace> {
         let failed = self.failed_here(cx);
         let detached = self.detached_sessions(cx);
@@ -100,7 +103,7 @@ impl Workspace {
             .enumerate()
             .map(|(index, space)| FrozenSpace {
                 status: self.space_group_status(index, &failed, &detached, cx),
-                name: space.name.clone(),
+                id: space.id,
             })
             .collect()
     }
@@ -201,7 +204,7 @@ impl Workspace {
 
     /// The sections to draw: the fresh ones, frozen by identity while
     /// the pointer is over the sidebar — each section keeps the
-    /// workspaces it froze with, by name, so a row never jumps out from
+    /// workspaces it froze with, by id, so a row never jumps out from
     /// under a click when an agent's state changes elsewhere. Reads the
     /// render's one stamp walk (`products`,
     /// [`Workspace::fresh_workspace_products`]).

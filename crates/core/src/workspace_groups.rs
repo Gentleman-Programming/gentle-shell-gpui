@@ -186,37 +186,40 @@ pub fn status_sections(
     sections
 }
 
-/// A workspace's identity in the grouped freeze: its name, beside the
-/// section it froze in. Identity is the name alone ([`PartialEq`]), so
-/// while frozen a workspace keeps the section it froze in, however its
-/// agents' state changes behind the freeze; the status a key carries
-/// is the section its workspace froze in (for `keys`, the one its
-/// agents put it in now, which a workspace that came sorts by).
+/// A workspace's identity in the grouped freeze: its saved id, beside
+/// the section it froze in. Identity is the id alone ([`PartialEq`]) —
+/// the workspace's stable identity, which a rename never changes and
+/// no other workspace shares, so a hand-edited `workspaces.json` that
+/// repeats a name still keys each row of its own — so while frozen a
+/// workspace keeps the section it froze in, however its agents' state
+/// changes behind the freeze; the status a key carries is the section
+/// its workspace froze in (for `keys`, the one its agents put it in
+/// now, which a workspace that came sorts by).
 #[derive(Debug, Clone)]
 pub struct FrozenSpace {
     /// The section the workspace froze in — or, on a key the sidebar
     /// reads now, the one its agents put it in.
     pub status: GroupStatus,
-    /// The workspace's name: its identity, unique among this computer's
-    /// workspaces by the rule that picks a name nobody else uses.
-    pub name: String,
+    /// The workspace's saved id: its identity, unique among this
+    /// computer's workspaces and never changed by a rename.
+    pub id: u64,
 }
 
 impl PartialEq for FrozenSpace {
     fn eq(&self, other: &Self) -> bool {
-        self.name == other.name
+        self.id == other.id
     }
 }
 
 impl Eq for FrozenSpace {}
 
-/// The hash follows the identity ([`PartialEq`]): the name alone, never
+/// The hash follows the identity ([`PartialEq`]): the id alone, never
 /// the section the key carries — a workspace keeps the section it
 /// froze in while its agents' state changes the one the fresh order
 /// gives it.
 impl std::hash::Hash for FrozenSpace {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.name.hash(state);
+        self.id.hash(state);
     }
 }
 
@@ -225,21 +228,21 @@ impl std::hash::Hash for FrozenSpace {
 /// held through the `hover(false)` gpui reports when a drag starts and
 /// applied when the pointer leaves, when a drag ends outside the list
 /// or when a setting changes — holding each section's workspaces by
-/// name instead of a flat order's rows. While frozen, each section
-/// keeps the workspaces (by name) it froze with: a workspace that's
-/// gone is dropped, a workspace that came appends to the section its
+/// their ids instead of a flat order's rows. While frozen, each section
+/// keeps the workspaces (by id) it froze with: a workspace that's gone
+/// is dropped, a workspace that came appends to the section its
 /// status puts it in, in arrival order ([`Self::arrived`]), at that
 /// section's end — the simplest rule that
 /// never moves a survivor — and everything else keeps its frozen
 /// section and its frozen place in it, through a rename too, which
-/// [`Self::rename`] re-keys in place. Unlike the flat order's freeze,
-/// the sections freeze under every order, Manual included: an agent's
-/// state moves a row between sections on its own whatever orders the
-/// rows inside them, so there is no order whose sections can be left
-/// unfrozen. `keys` are this computer's workspaces in their saved
-/// order, each with its name and the section its agents put it in now;
-/// `fresh` are the sections the setting and the statuses give
-/// ([`status_sections`]).
+/// never changes a workspace's id and so needs no call. Unlike the
+/// flat order's freeze, the sections freeze under every order, Manual
+/// included: an agent's state moves a row between sections on its own
+/// whatever orders the rows inside them, so there is no order whose
+/// sections can be left unfrozen. `keys` are this computer's
+/// workspaces in their saved order, each with its id and the section
+/// its agents put it in now; `fresh` are the sections the setting and
+/// the statuses give ([`status_sections`]).
 #[derive(Clone, Default)]
 pub struct FrozenSections {
     view: FrozenOrder<FrozenSpace>,
@@ -269,7 +272,7 @@ impl FrozenSections {
             // it in now.
             let status = frozen
                 .iter()
-                .find(|key| key.name == keys[at].name)
+                .find(|key| key.id == keys[at].id)
                 .map(|key| key.status)
                 .unwrap_or(keys[at].status);
             sections
@@ -335,32 +338,6 @@ impl FrozenSections {
         before != self.drawn(keys, fresh)
     }
 
-    /// A workspace was renamed: the freeze re-keys in place, so the
-    /// renamed workspace keeps its frozen section and its frozen place
-    /// in it instead of dropping to the end of the section its agents
-    /// put it in now. Nothing frozen: nothing to re-key.
-    pub fn rename(&mut self, old: &str, new: &str) {
-        let Some(status) = self
-            .view
-            .frozen_keys()
-            .iter()
-            .find(|key| key.name == old)
-            .map(|key| key.status)
-        else {
-            return;
-        };
-        self.view.rename(
-            &FrozenSpace {
-                status,
-                name: old.to_string(),
-            },
-            &FrozenSpace {
-                status,
-                name: new.to_string(),
-            },
-        );
-    }
-
     /// A workspace came while the freeze holds (created behind the
     /// pointer): it appends to the end of the section its `status` puts
     /// it in — the one its agents put it in as it comes, a fresh
@@ -370,24 +347,21 @@ impl FrozenSections {
     /// later arrival sorts ahead of it. Outside a freeze there is
     /// nothing to append to: the fresh sections draw the workspace
     /// where it belongs.
-    pub fn arrived(&mut self, status: GroupStatus, name: &str) {
-        self.view.arrived(&FrozenSpace {
-            status,
-            name: name.to_string(),
-        });
+    pub fn arrived(&mut self, status: GroupStatus, id: u64) {
+        self.view.arrived(&FrozenSpace { status, id });
     }
 
-    /// A workspace is gone (deleted): its name leaves the frozen
-    /// sections with its row, so a workspace that later reuses the name
-    /// appends to the section its status puts it in instead of taking
-    /// the gone row's frozen place, and a rename onto the name re-keys
-    /// one row, never drawing any row twice. A key's identity is the
-    /// name alone, so the status it carries here is whatever. Not
+    /// A workspace is gone (deleted): its id leaves the frozen
+    /// sections with its row — ids are never reused, so a workspace
+    /// that later reuses the name is a new id that appends to the
+    /// section its status puts it in instead of taking the gone row's
+    /// frozen place, and no row draws twice. A key's identity is the
+    /// id alone, so the status it carries here is whatever. Not
     /// frozen: nothing to drop.
-    pub fn removed(&mut self, name: &str) {
+    pub fn removed(&mut self, id: u64) {
         self.view.removed(&FrozenSpace {
             status: GroupStatus::Idle,
-            name: name.to_string(),
+            id,
         });
     }
 }
@@ -407,13 +381,10 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// A key: a workspace named `name`, its agents putting it in
-    /// `status` now.
-    fn key(name: &str, status: GroupStatus) -> FrozenSpace {
-        FrozenSpace {
-            status,
-            name: name.into(),
-        }
+    /// A key: the workspace with the saved id `id`, its agents putting
+    /// it in `status` now.
+    fn key(id: u64, status: GroupStatus) -> FrozenSpace {
+        FrozenSpace { status, id }
     }
 
     /// The sections `items` describes: (status, the workspaces in it, by
@@ -540,13 +511,14 @@ mod tests {
     #[test]
     fn the_drawn_sections_freeze_while_the_pointer_is_over_the_list() {
         let mut view = FrozenSections::default();
-        // Two workspaces, "a" working and "b" idle, in their saved order.
-        let keys = [key("a", GroupStatus::Working), key("b", GroupStatus::Idle)];
+        // Two workspaces, ids 1 and 2, "1" working and "2" idle, in
+        // their saved order.
+        let keys = [key(1, GroupStatus::Working), key(2, GroupStatus::Idle)];
         let fresh = sections(&[(GroupStatus::Working, &[0]), (GroupStatus::Idle, &[1])]);
         assert!(!view.pointer(true, false, &keys, &fresh));
-        // A status change doesn't move the rows under the pointer: "a"
-        // now needs you, but it froze in Working.
-        let keys = [key("a", GroupStatus::NeedsYou), key("b", GroupStatus::Idle)];
+        // A status change doesn't move the rows under the pointer: the
+        // workspace of id 1 now needs you, but it froze in Working.
+        let keys = [key(1, GroupStatus::NeedsYou), key(2, GroupStatus::Idle)];
         let changed = sections(&[(GroupStatus::NeedsYou, &[0]), (GroupStatus::Idle, &[1])]);
         assert_eq!(view.drawn(&keys, &changed), fresh);
         // Leaving applies the fresh sections again.
@@ -563,13 +535,14 @@ mod tests {
     #[test]
     fn the_sections_freeze_under_manual_as_well() {
         let mut view = FrozenSections::default();
-        // "a" idle, "b" working, in their saved order — the flat order
+        // Id 1 idle, id 2 working, in their saved order — the flat order
         // Manual draws, which never freezes its own rows.
-        let keys = [key("a", GroupStatus::Idle), key("b", GroupStatus::Working)];
+        let keys = [key(1, GroupStatus::Idle), key(2, GroupStatus::Working)];
         let fresh = sections(&[(GroupStatus::Working, &[1]), (GroupStatus::Idle, &[0])]);
         assert!(!view.pointer(true, false, &keys, &fresh));
-        // "b" stops working behind the freeze: it stays in Working.
-        let keys = [key("a", GroupStatus::Idle), key("b", GroupStatus::Idle)];
+        // The workspace of id 2 stops working behind the freeze: it
+        // stays in Working.
+        let keys = [key(1, GroupStatus::Idle), key(2, GroupStatus::Idle)];
         let changed = sections(&[(GroupStatus::Idle, &[0, 1])]);
         assert_eq!(
             view.drawn(&keys, &changed),
@@ -580,50 +553,30 @@ mod tests {
         assert_eq!(view.drawn(&keys, &changed), changed);
     }
 
-    /// A workspace renamed behind the freeze keeps its row: the freeze
-    /// re-keys in place, instead of dropping the renamed workspace to
-    /// the end of the section its agents put it in now.
-    #[test]
-    fn a_rename_re_keys_the_frozen_sections_in_place() {
-        let mut view = FrozenSections::default();
-        // Idle holds "a" then "b".
-        let keys = [key("a", GroupStatus::Idle), key("b", GroupStatus::Idle)];
-        let fresh = sections(&[(GroupStatus::Idle, &[0, 1])]);
-        view.pointer(true, false, &keys, &fresh);
-        // "a" is renamed "z": its row stays first, in Idle.
-        view.rename("a", "z");
-        let keys = [key("z", GroupStatus::Idle), key("b", GroupStatus::Idle)];
-        assert_eq!(
-            view.drawn(&keys, &fresh),
-            sections(&[(GroupStatus::Idle, &[0, 1])])
-        );
-        // A name that no frozen row carries is nothing to re-key.
-        view.rename("gone", "elsewhere");
-    }
-
-    /// A deleted workspace's name leaves the frozen sections with its
-    /// row: a workspace that later reuses the name appends to the end of
-    /// the section its status puts it in instead of taking the gone
-    /// row's frozen place, and no row draws twice.
+    /// A deleted workspace's id leaves the frozen sections with its
+    /// row: a workspace that later reuses the name is a new id that
+    /// appends to the end of the section its status puts it in instead
+    /// of taking the gone row's frozen place, and no row draws twice.
     #[test]
     fn a_deleted_workspace_leaves_the_frozen_sections() {
         let mut view = FrozenSections::default();
-        // Saved order "a", "b": Idle draws them a, b.
-        let keys = [key("a", GroupStatus::Idle), key("b", GroupStatus::Idle)];
+        // Saved order ids 1, 2: Idle draws them in that order.
+        let keys = [key(1, GroupStatus::Idle), key(2, GroupStatus::Idle)];
         let drawn = sections(&[(GroupStatus::Idle, &[0, 1])]);
         view.pointer(true, false, &keys, &drawn);
-        // "a" is deleted: "b" keeps its row, at the front now, and a new
-        // "a" appends after it — not to the deleted row's frozen place.
-        view.removed("a");
-        let keys = [key("b", GroupStatus::Idle), key("a", GroupStatus::Idle)];
+        // Id 1 is deleted: id 2 keeps its row, at the front now, and a
+        // new workspace — id 3, reusing the name — appends after it,
+        // not to the deleted row's frozen place.
+        view.removed(1);
+        let keys = [key(2, GroupStatus::Idle), key(3, GroupStatus::Idle)];
         let fresh = sections(&[(GroupStatus::Idle, &[0, 1])]);
         assert_eq!(
             view.drawn(&keys, &fresh),
             sections(&[(GroupStatus::Idle, &[0, 1])]),
             "the survivor keeps its row; the new one appends"
         );
-        // A name no frozen row carries is nothing to drop.
-        view.removed("gone");
+        // An id no frozen row carries is nothing to drop.
+        view.removed(9);
     }
 
     /// While the composition changes under the freeze — a workspace gone,
@@ -632,22 +585,22 @@ mod tests {
     /// gone one drops and the one that came appends to the section its
     /// status puts it in, at that section's end.
     #[test]
-    fn a_frozen_set_follows_names_not_positions() {
+    fn a_frozen_set_follows_ids_not_positions() {
         let mut view = FrozenSections::default();
-        // Saved order "a", "b", "c": "a" needs you, the others idle.
+        // Saved order ids 1, 2, 3: id 1 needs you, the others idle.
         let keys = [
-            key("a", GroupStatus::NeedsYou),
-            key("b", GroupStatus::Idle),
-            key("c", GroupStatus::Idle),
+            key(1, GroupStatus::NeedsYou),
+            key(2, GroupStatus::Idle),
+            key(3, GroupStatus::Idle),
         ];
         let fresh = sections(&[(GroupStatus::NeedsYou, &[0]), (GroupStatus::Idle, &[2, 1])]);
         assert!(!view.pointer(true, false, &keys, &fresh));
-        // "b" is deleted and "d" created, idle: the same count. The
-        // survivors keep their rows — "d" appends to the Idle section.
+        // Id 2 is deleted and id 4 created, idle: the same count. The
+        // survivors keep their rows — id 4 appends to the Idle section.
         let keys = [
-            key("a", GroupStatus::NeedsYou),
-            key("c", GroupStatus::Idle),
-            key("d", GroupStatus::Idle),
+            key(1, GroupStatus::NeedsYou),
+            key(3, GroupStatus::Idle),
+            key(4, GroupStatus::Idle),
         ];
         let fresh = sections(&[(GroupStatus::NeedsYou, &[0]), (GroupStatus::Idle, &[1, 2])]);
         assert_eq!(
@@ -655,12 +608,12 @@ mod tests {
             sections(&[(GroupStatus::NeedsYou, &[0]), (GroupStatus::Idle, &[1, 2]),]),
             "the survivors keep their rows; the one that came appends"
         );
-        // A workspace that came working opens that section, in its place
-        // among the sections, without moving a survivor.
+        // A workspace that came working — id 5 — opens that section, in
+        // its place among the sections, without moving a survivor.
         let keys = [
-            key("a", GroupStatus::NeedsYou),
-            key("c", GroupStatus::Idle),
-            key("e", GroupStatus::Working),
+            key(1, GroupStatus::NeedsYou),
+            key(3, GroupStatus::Idle),
+            key(5, GroupStatus::Working),
         ];
         let fresh = sections(&[
             (GroupStatus::NeedsYou, &[0]),
@@ -672,13 +625,13 @@ mod tests {
             fresh,
             "the one that came lands in its own section, in its place"
         );
-        // "c" starts working behind the freeze: the frozen sections keep
-        // it where it froze, in Idle. Leaving applies the fresh
+        // Id 3 starts working behind the freeze: the frozen sections
+        // keep it where it froze, in Idle. Leaving applies the fresh
         // sections, which now hold it in Working.
         let keys = [
-            key("a", GroupStatus::NeedsYou),
-            key("c", GroupStatus::Working),
-            key("e", GroupStatus::Idle),
+            key(1, GroupStatus::NeedsYou),
+            key(3, GroupStatus::Working),
+            key(5, GroupStatus::Idle),
         ];
         let fresh = sections(&[
             (GroupStatus::NeedsYou, &[0]),
@@ -700,8 +653,9 @@ mod tests {
     #[test]
     fn a_setting_change_applies_at_once_under_the_pointer() {
         let mut view = FrozenSections::default();
-        // Two idle workspaces; the saved order draws A then B.
-        let keys = [key("a", GroupStatus::Idle), key("b", GroupStatus::Idle)];
+        // Two idle workspaces; the saved order draws the first then the
+        // second.
+        let keys = [key(1, GroupStatus::Idle), key(2, GroupStatus::Idle)];
         let fresh = sections(&[(GroupStatus::Idle, &[0, 1])]);
         view.pointer(true, false, &keys, &fresh);
         // The order setting changes, so the fresh sections draw B first:
@@ -725,8 +679,9 @@ mod tests {
     fn a_drag_ending_over_the_sections_keeps_the_retained_freeze() {
         use GroupStatus::*;
         let mut view = FrozenSections::default();
-        // Two idle workspaces; the saved order draws A then B.
-        let keys = [key("a", Idle), key("b", Idle)];
+        // Two idle workspaces; the saved order draws the first then the
+        // second.
+        let keys = [key(1, Idle), key(2, Idle)];
         let drawn = sections(&[(Idle, &[0, 1])]);
         assert!(!view.pointer(true, false, &keys, &drawn));
         // The drag starts behind a fresh order that turned (B first):

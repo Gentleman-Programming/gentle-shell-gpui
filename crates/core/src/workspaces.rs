@@ -724,23 +724,11 @@ impl<K: Eq + Hash + Clone> FrozenOrder<K> {
         }
     }
 
-    /// A row's key changed without the row moving (a workspace renamed):
-    /// the freeze is re-keyed in place, so the row keeps its frozen place
-    /// instead of dropping to the end. Not frozen: nothing to re-key.
-    pub fn rename(&mut self, old: &K, new: &K) {
-        let Some(frozen) = &mut self.frozen else {
-            return;
-        };
-        if let Some(at) = frozen.iter().position(|key| key == old) {
-            frozen[at] = new.clone();
-        }
-    }
-
     /// A row is gone (a workspace deleted): its key leaves the frozen
     /// sequence, so a row that later reuses the key — a new workspace
-    /// named like the deleted one — appends at the end instead of taking
-    /// the gone row's frozen place, and a rename onto the key never
-    /// draws one row twice. Not frozen: nothing to drop.
+    /// of the deleted one's name, whose id is a new one — appends at
+    /// the end instead of taking the gone row's frozen place. Not
+    /// frozen: nothing to drop.
     pub fn removed(&mut self, key: &K) {
         if let Some(frozen) = &mut self.frozen {
             frozen.retain(|known| known != key);
