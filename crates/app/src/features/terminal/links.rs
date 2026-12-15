@@ -259,7 +259,9 @@ fn link(
 
 /// What a row that starts without a space offers to the row above it: its
 /// first word, and when that word ends at a space and the next row starts
-/// without one too, that row's offer as well (a path over several rows).
+/// without one too, that row's offer as well (a path over several rows). A
+/// row behind the gutter the row above carries too offers its first word
+/// after the gutter: the gutter is no part of a path.
 #[derive(Clone)]
 struct Head {
     text: String,
@@ -275,7 +277,9 @@ fn heads(lines: &[LogicalLine], cuts: &[Vec<(usize, usize)>]) -> Vec<Option<Head
         if line.text.first().is_none_or(|c| c.is_whitespace()) {
             continue;
         }
-        let Some(&(from, to)) = cuts[at].first() else {
+        let shared = at > 0 && gutter(line).is_some() && gutter(&lines[at - 1]) == gutter(line);
+        // Behind a shared gutter, its cell is no word to join.
+        let Some(&(from, to)) = cuts[at].iter().find(|&&(from, _)| !shared || from > 0) else {
             continue;
         };
         let mut head = Head {
@@ -297,6 +301,18 @@ fn heads(lines: &[LogicalLine], cuts: &[Vec<(usize, usize)>]) -> Vec<Option<Head
     heads
 }
 
+/// The gutter a row starts with: one character that is no letter or digit,
+/// then a space (`' `, `> `).
+fn gutter(line: &LogicalLine) -> Option<char> {
+    match line.text.first_chunk() {
+        Some(&[c, after])
+            if !c.is_whitespace() && !c.is_alphanumeric() && after.is_whitespace() =>
+        {
+            Some(c)
+        }
+        _ => None,
+    }
+}
 /// Whether `next` is the row directly below the last row `line` draws on.
 fn follows(next: &LogicalLine, line: &LogicalLine) -> bool {
     matches!(
@@ -480,36 +496,45 @@ mod tests {
 
     /// S5: a path a TUI wrapped itself, so with no wrap flag: the row's text
     /// ends well before the last column (a label sits to its right) and the
-    /// next starts without a space.
+    /// next starts with the same gutter (`' `), not with a space. The
+    /// link covers the path's parts on both rows, not the gutter.
     #[test]
     fn a_path_a_tui_wrapped_itself_is_one_link_over_both_rows() {
         let home = folder(
             "tuwrapped",
             &["Dev/github/gentle-shell-gpui/crates/app/src/features/terminal/mod.rs"],
         );
-        let first = "read  ~/Dev/github/gentle-shell-gpui/crates/app/src/features/termin";
-        let rest = "al/mod.rs:668-697";
-        let mut seen = HashMap::new();
-        let spans = spans(
-            &[row(&format!("{first}  ctrl+o to expand"), 0), row(rest, 1)],
-            Path::new("/nowhere"),
-            Some(&home),
-            &mut seen,
-        );
-        assert_eq!(spans.len(), 1, "the path over two rows is one link");
-        assert_eq!(
-            spans[0].path,
-            home.join("Dev/github/gentle-shell-gpui/crates/app/src/features/terminal/mod.rs")
-        );
-        assert_eq!(spans[0].line, Some(668));
-        assert_eq!(
-            spans[0].parts,
-            [(0, 6, first.len() - 6), (1, 0, rest.len())]
-        );
+        let first = "▎ ~/Dev/github/gentle-shell-gpui/crates/app/src/features/termin";
+        let tail = "al/mod.rs";
+        for at in [668, 6356] {
+            let rest = format!("▎ {tail}:{at}-{}", at + 29);
+            let mut seen = HashMap::new();
+            let spans = spans(
+                &[row(&format!("{first}  ctrl+o to expand"), 0), row(&rest, 1)],
+                Path::new("/nowhere"),
+                Some(&home),
+                &mut seen,
+            );
+            assert_eq!(spans.len(), 1, "the path over two rows is one link");
+            assert_eq!(
+                spans[0].path,
+                home.join("Dev/github/gentle-shell-gpui/crates/app/src/features/terminal/mod.rs")
+            );
+            assert_eq!(spans[0].line, Some(at));
+            assert_eq!(
+                spans[0].parts,
+                [
+                    (0, 2, first.chars().count() - 2),
+                    (1, 2, rest.chars().count() - 2)
+                ],
+                "the path's parts, from after the gutter of each row"
+            );
+        }
         std::fs::remove_dir_all(&home).unwrap();
     }
 
-    /// S5: the same condition over three rows: the path is one link on all.
+    /// S5: the same condition over three rows, each behind the gutter: the
+    /// path is one link on all, gutter cells aside.
     #[test]
     fn a_path_over_three_rows_that_touch_is_one_link() {
         let home = folder(
@@ -518,12 +543,61 @@ mod tests {
         );
         let path = "~/Dev/github/gentle-shell-gpui/crates/app/src/features/terminal/mod.rs";
         let (a, b, c) = (&path[..25], &path[25..50], &path[50..]);
-        let lines = [row(a, 0), row(b, 1), row(c, 2)];
+        let lines = [
+            row(&format!("▎ {a}"), 0),
+            row(&format!("▎ {b}"), 1),
+            row(&format!("▎ {c}"), 2),
+        ];
         let mut seen = HashMap::new();
         let spans = spans(&lines, Path::new("/nowhere"), Some(&home), &mut seen);
         assert_eq!(spans.len(), 1, "the path over three rows is one link");
         assert_eq!(spans[0].path, home.join(&path[2..]));
-        assert_eq!(spans[0].parts.len(), 3, "a run per row");
+        assert_eq!(
+            spans[0].parts,
+            [(0, 2, 25), (1, 2, 25), (2, 2, path.len() - 50)],
+            "a run per row, from after its gutter"
+        );
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// S5: rows behind different gutters: none is skipped, so the join is
+    /// tried with the lower row's first word, and the disk decides. A gutter
+    /// that is a separator (`>` ) leaves the path as that word: a link. One
+    /// that is not (`\u{258e}` after `\u{2502}`) makes no path: no link.
+    #[test]
+    fn two_rows_behind_different_gutters_join_with_the_lower_rows_first_word() {
+        let home = folder(
+            "twogutters",
+            &["Dev/github/gentle-shell-gpui/crates/app/src/features/terminal/mod.rs"],
+        );
+        let first = "\u{2502} ~/Dev/github/gentle-shell-gpui/crates/app/src/features/termin";
+        let over = |rest: &str| {
+            let mut seen = HashMap::new();
+            spans(
+                &[row(first, 0), row(rest, 1)],
+                Path::new("/nowhere"),
+                Some(&home),
+                &mut seen,
+            )
+        };
+        assert!(
+            over("\u{258e} al/mod.rs:668-697").is_empty(),
+            "the gutter is no path's start: no link"
+        );
+        let spans = over("> al/mod.rs:668-697");
+        assert_eq!(
+            spans.len(),
+            1,
+            "the lower row's first word completes the path"
+        );
+        assert_eq!(spans[0].line, Some(668));
+        assert_eq!(
+            spans[0].parts,
+            [
+                (0, 2, first.chars().count() - 2),
+                (1, 2, "al/mod.rs:668-697".len())
+            ]
+        );
         std::fs::remove_dir_all(&home).unwrap();
     }
 
@@ -550,6 +624,35 @@ mod tests {
             [dir.join("src/main.rs")]
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S5: the header row of a bordered card: the path stands between spaces,
+    /// inside the border, with `+ write` to its left and `(29 lines)` to its
+    /// right; the link is the path alone, on its own cells.
+    #[test]
+    fn a_path_in_the_header_row_of_a_bordered_card_is_one_link_on_its_cells() {
+        let home = folder(
+            "bordered",
+            &["Dev/github/gentle-shell-gpui/tmp/trace-remove.mjs"],
+        );
+        let path = "~/Dev/github/gentle-shell-gpui/tmp/trace-remove.mjs";
+        let text = format!("╭─ + write {path} (29 lines) ─────────── ctrl+o to expand ╮");
+        let mut seen = HashMap::new();
+        let spans = spans(
+            &[line(&text)],
+            Path::new("/nowhere"),
+            Some(&home),
+            &mut seen,
+        );
+        assert_eq!(spans.len(), 1, "the path alone is a link");
+        assert_eq!(
+            spans[0].path,
+            home.join("Dev/github/gentle-shell-gpui/tmp/trace-remove.mjs")
+        );
+        assert_eq!(spans[0].line, None);
+        let from = text.split(path).next().unwrap().chars().count();
+        assert_eq!(spans[0].parts, [(0, from, path.chars().count())]);
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]
