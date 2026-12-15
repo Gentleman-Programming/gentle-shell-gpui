@@ -477,12 +477,15 @@ impl PaletteView {
         cx.notify();
     }
 
-    /// A rename the switcher started committed `name` for the workspace at
-    /// `index`: the workspace makes the name unique itself (renaming
-    /// `beta` to `alpha` when another workspace has it commits
-    /// `alpha 2`), and a row's name is its identity across refreshes, so
-    /// the row takes the committed name — keeping its place — instead of
-    /// the typed one, which no refresh will ever carry.
+    /// The workspace committed `name` for the workspace at `index` —
+    /// from wherever the rename came: the switcher's own, the CLI (`gsd
+    /// workspace rename`), the sidebar's rename field. The workspace makes
+    /// the name unique itself (renaming `beta` to `alpha` when another
+    /// workspace has it commits `alpha 2`), and a row's name is its
+    /// identity across refreshes, so the row takes the committed name —
+    /// keeping its place — instead of the typed one (a rename behind the
+    /// switcher: the old name), which no refresh will ever carry: the
+    /// merge would drop the row and append the renamed workspace as new.
     pub fn workspace_renamed(&mut self, index: usize, name: String, cx: &mut Context<Self>) {
         if let Some(row) = self.workspaces.iter_mut().find(|row| row.index == index) {
             row.name = name;

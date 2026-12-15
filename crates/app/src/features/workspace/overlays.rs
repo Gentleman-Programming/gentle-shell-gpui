@@ -77,18 +77,10 @@ impl Workspace {
                 PaletteEvent::Run(PaletteAction::RenameWorkspace { index, name }) => {
                     // Renaming happens in place; the switcher stays open.
                     // The workspace makes the name unique when another one
-                    // has it (`beta` → `alpha` commits `alpha 2`), and the
-                    // row's name is its identity across refreshes, so the
-                    // switcher's row follows the committed name.
+                    // has it (`beta` → `alpha` commits `alpha 2`), and
+                    // `rename_workspace` tells the open switcher the
+                    // committed name — as it does for every other rename.
                     this.rename_workspace(*index, name.clone(), cx);
-                    let committed = this.spaces.get(*index).map(|s| s.name.clone());
-                    let palette = match &this.overlay {
-                        Some((Overlay::Palette(view), _)) => Some(view.clone()),
-                        _ => None,
-                    };
-                    if let (Some(view), Some(name)) = (palette, committed) {
-                        view.update(cx, |view, cx| view.workspace_renamed(*index, name, cx));
-                    }
                 }
                 PaletteEvent::Run(action) => {
                     this.close_overlay(window, cx);
