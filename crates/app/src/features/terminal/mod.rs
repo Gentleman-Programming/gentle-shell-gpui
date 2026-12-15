@@ -1833,10 +1833,7 @@ impl TerminalView {
                                 .and_then(|id| painted.extras.get(&id))
                                 .and_then(|extras| extras.hyperlink.clone())
                         },
-                        |col| {
-                            let square = &cells.inner[resolved(col)];
-                            square.is_bg_only() || matches!(square.c(), ' ' | '\0' | '\t')
-                        },
+                        |col| links::paints_blank(&cells.inner[resolved(col)]),
                         |col| {
                             styles
                                 .get(resolved(col))
@@ -4213,6 +4210,78 @@ mod tests {
             cx.opened_url(),
             None,
             "a blank run the frame painted stays unclickable, whatever the grid merged it into"
+        );
+    }
+
+    /// A Kitty image placeholder paints its image, or a blank when its
+    /// pixels never arrived — so an OSC 8 run of label cells made only
+    /// of placeholders paints nothing a press can point at, and an
+    /// unpainted rewrite that merges it into a visible label of the same
+    /// destination, without changing a single painted character, cannot
+    /// turn it clickable: the frame's own verdict keeps the press
+    /// inert, exactly like the blank run of spaces above.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_click_on_a_placeholder_osc_8_run_an_unpainted_rewrite_made_clickable_opens_nothing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::InputEvent as _;
+
+        let destination = "https://dest.test/it";
+        // The frame the pane paints: a run of placeholder cells — each
+        // painting a blank, for no image sits behind them — beside a
+        // visible one, the same destination, two links: the placeholder
+        // run is inert.
+        let screen = format!(
+            "\x1b]8;id=blank;{destination}\x1b\\\u{10EEEE}\u{10EEEE}\x1b]8;;\x1b\\\
+             \x1b]8;id=text;{destination}\x1b\\click\x1b]8;;\x1b\\"
+        );
+        let (view, mut cx, origin, cell) = link_pane(cx, &screen);
+        let at = cell_center(origin, cell, 0.);
+        let modifier = link_modifier(&mut cx);
+        cx.update(|window, cx| {
+            // The shell rewrites the row into one link — same painted
+            // characters, same destination — and the damage arrives
+            // before the repaint, so the frame still shows the two runs
+            // it painted.
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(
+                &mut *term,
+                format!("\r\x1b]8;id=one;{destination}\x1b\\  click\x1b]8;;\x1b\\").as_bytes(),
+            );
+            drop(term);
+            view.update(cx, |view, cx| {
+                view.on_term_event(RioEvent::TerminalDamaged(0), cx)
+            });
+            window.dispatch_event(
+                gpui_kit::MouseDownEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::MouseUpEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url(),
+            None,
+            "a placeholder run the frame painted as blanks stays unclickable, whatever the grid merged it into"
         );
     }
 

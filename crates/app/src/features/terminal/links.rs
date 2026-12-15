@@ -8,10 +8,11 @@
 //! on.
 
 use super::Listener;
+use rio_vt::ansi::graphics::KITTY_PLACEHOLDER;
 use rio_vt::crosswords::Crosswords;
 use rio_vt::crosswords::grid::Dimensions as _;
 use rio_vt::crosswords::pos::{Column, Line, Pos};
-use rio_vt::crosswords::square::{Hyperlink, Wide};
+use rio_vt::crosswords::square::{Hyperlink, Square, Wide};
 use rio_vt::crosswords::style::StyleFlags;
 
 /// An absolute HTTP(S) URL with a well-formed authority. A host outside
@@ -159,6 +160,18 @@ pub(super) struct FoundLink {
     pub(super) token_first: Line,
 }
 
+/// Whether a cell paints blank — the space the renderer shows in its
+/// place: an unwritten cell (`\0`), a tab, one carrying only a
+/// background, or a Kitty image placeholder (U+10EEEE), which paints
+/// its image and, without one, nothing at all. The plain-text rebuild
+/// and the OSC 8 blank-run rule — grid side and painted-frame side
+/// alike — share this one rule, so a placeholder reads as the blank it
+/// paints everywhere: a delimiter to a plain-text token, and no text
+/// a press can point at inside an OSC 8 run.
+pub(super) fn paints_blank(square: &Square) -> bool {
+    square.is_bg_only() || matches!(square.c(), ' ' | '\0' | '\t' | KITTY_PLACEHOLDER)
+}
+
 /// The blank-run rule for an OSC 8 press: whether the pressed cell's
 /// run — the stretch of cells on its row that carry this very link,
 /// its id and destination both, since two labels the program gave
@@ -253,10 +266,7 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<FoundLi
                 let pos = resolved(col);
                 term.cell_hyperlink(pos.row, pos.col)
             },
-            |col| {
-                let square = grid[resolved(col)];
-                square.is_bg_only() || matches!(square.c(), ' ' | '\0' | '\t')
-            },
+            |col| paints_blank(&grid[resolved(col)]),
             |col| {
                 grid.style_of(&grid[resolved(col)])
                     .flags
@@ -280,8 +290,10 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<FoundLi
     // Rebuild the soft-wrapped line. A linked cell is another link's text, not
     // plain text: linked whitespace still separates tokens, and anything else
     // becomes `\0`, which keeps a token touching it from opening. A cell the
-    // pane paints as blank — never written (`\0`), a tab, or one carrying
-    // only a background — shows a space, so it reads as the space it shows.
+    // pane paints as blank — never written (`\0`), a tab, one carrying only
+    // a background, or a Kitty image placeholder, which paints its image
+    // and, without one, a blank — shows a space, so it reads as the space it
+    // shows.
     // A concealed cell (SGR 8, drawn transparent) becomes `\0` as well: the
     // characters it holds are invisible, so they never join a token — a
     // visible URL followed by concealed ones would otherwise open a
@@ -312,11 +324,10 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<FoundLi
             if p == point {
                 clicked = Some(previous);
             }
-            let c = square.c();
-            let c = if square.is_bg_only() || c == '\0' || c == '\t' {
+            let c = if paints_blank(&square) {
                 ' '
             } else {
-                c
+                square.c()
             };
             if grid.style_of(&square).flags.contains(StyleFlags::HIDDEN) {
                 text.push('\0');
@@ -641,6 +652,48 @@ mod tests {
         // what the user sees around it.
         never_opens("https://ex\x1b[8mample.test/x\x1b[28m");
         never_opens("one\x1b[8m two\x1b[28mhttps://example.test/x");
+    }
+
+    /// A Kitty image placeholder (U+10EEEE) paints the image it carries,
+    /// or nothing when its pixels never arrived: the renderer shows a
+    /// blank either way, so it reads as the space it paints — a
+    /// delimiter to a plain-text token, never an invisible character
+    /// inside the URL that opens. The visible token before it opens
+    /// exactly what the user sees; the placeholder's own cell and the
+    /// token after it never do.
+    #[test]
+    fn a_kitty_placeholder_delimits_a_plain_token_like_the_blank_it_paints() {
+        let url = "https://example.test/a";
+        let text = format!("{url}\u{10EEEE}b");
+        let term = terminal(&text, 120);
+        for col in 0..url.len() {
+            assert_eq!(at(&term, 0, col).as_deref(), Some(url), "{col}");
+        }
+        for col in url.len()..text.chars().count() {
+            assert_eq!(at(&term, 0, col), None, "{col}");
+        }
+    }
+
+    /// An OSC 8 label made only of Kitty image placeholders paints
+    /// nothing a press can point at — each cell shows its image, or a
+    /// blank when its pixels never arrived — so it opens nothing,
+    /// exactly like a label of spaces; a placeholder inside a label the
+    /// user can see is part of what the pane paints, so it opens like
+    /// the space in `click here`.
+    #[test]
+    fn a_placeholder_only_osc_8_label_opens_nothing() {
+        let term = terminal(&osc("https://dest.test/x", "\u{10EEEE}\u{10EEEE}"), 120);
+        for col in 0..2 {
+            assert_eq!(at(&term, 0, col), None, "{col}");
+        }
+        let term = terminal(&osc("https://dest.test/x", "a\u{10EEEE}b"), 120);
+        for col in 0..3 {
+            assert_eq!(
+                at(&term, 0, col).as_deref(),
+                Some("https://dest.test/x"),
+                "{col}"
+            );
+        }
     }
 
     /// An OSC 8 label made only of blank cells paints nothing a click
