@@ -31,7 +31,7 @@ impl Workspace {
         true
     }
 
-    pub(super) fn push_space(&mut self, name: Option<String>, root: PathBuf) -> usize {
+    pub(super) fn push_space(&mut self, name: Option<String>, root: PathBuf, cx: &App) -> usize {
         let base = name.unwrap_or_else(|| ui::split_path(&root).1);
         let name = workspaces::unique_name(self.spaces.iter().map(|s| s.name.as_str()), &base);
         let space = Space::new(name, root);
@@ -39,14 +39,23 @@ impl Workspace {
         // appended at the end of the frozen rows, in arrival order, by
         // the replay itself. The grouped sections freeze, keyed by the
         // workspace's id the same way: it appends to the end of the
-        // section its status puts it in, a fresh workspace's Idle.
-        self.grouped_view
-            .arrived(gentle_core::workspace_groups::GroupStatus::Idle, space.id);
+        // section its status puts it in — classified as `group_keys`
+        // would, with the workspace already in the list so the agents
+        // its folder already runs list under it: a detached session
+        // working there puts it in Working, the section the fresh ones
+        // would draw it in, not always a fresh workspace's Idle.
+        self.spaces.push(space);
+        let index = self.spaces.len() - 1;
+        let status = self
+            .group_keys(cx)
+            .last()
+            .map(|key| key.status)
+            .unwrap_or(gentle_core::workspace_groups::GroupStatus::Idle);
+        self.grouped_view.arrived(status, self.spaces[index].id);
         // The list changed: a keyboard cycle's captured order no longer
         // describes it.
         self.workspace_cycle = None;
-        self.spaces.push(space);
-        self.spaces.len() - 1
+        index
     }
 
     /// What a launch shows once the saved workspaces are restored: the one
@@ -65,7 +74,7 @@ impl Workspace {
         let target = match folder {
             Some(folder) => match self.spaces.iter().position(|s| s.root == folder) {
                 Some(index) => index,
-                None => self.push_space(None, folder),
+                None => self.push_space(None, folder, cx),
             },
             None if self.spaces.is_empty() => {
                 match prompt {
@@ -287,7 +296,7 @@ impl Workspace {
         // switching to it is no change: the Files sidebar, rooted at the
         // launch folder until now, is told here.
         let first = self.spaces.is_empty();
-        let index = self.push_space(name.filter(|n| !n.trim().is_empty()), root);
+        let index = self.push_space(name.filter(|n| !n.trim().is_empty()), root, cx);
         self.switch_workspace(index, window, cx);
         if first {
             cx.emit(WorkspaceEvent::RootChanged(self.spaces[index].root.clone()));
@@ -454,6 +463,12 @@ impl Workspace {
             .filter(|(i, _)| *i != index)
             .map(|(_, s)| s.name.as_str());
         let name = workspaces::unique_name(others, &name);
+        // A rename can take the workspace out of the search's matches,
+        // so the rows a captured run holds no longer match what the
+        // sidebar draws: like any change to the drawn rows, the rename
+        // ends the run — the CLI's rename and the sidebar's field both
+        // reach this one path.
+        self.workspace_cycle = None;
         let mut committed = None;
         if let Some(space) = self.spaces.get_mut(index) {
             // Neither freeze needs a call: their rows are keyed by the
@@ -1261,12 +1276,14 @@ mod tests {
         );
     }
 
-    /// With every section folded while grouped, next / previous
-    /// workspace and workspace N fall back to the flat drawn order — the
-    /// rows are all on screen, only folded away — instead of doing
-    /// nothing with no section left to walk.
+    /// With every section folded while grouped, the expanded
+    /// navigator's walk holds nothing, so next / previous workspace and
+    /// workspace N fall back to the flat drawn order — the rows are all
+    /// on screen, only folded away — instead of doing nothing with no
+    /// section left to walk.
     #[gpui::test]
     fn with_every_section_folded_the_keyboard_walks_the_flat_order(cx: &mut TestAppContext) {
+        use crate::features::workspaces::TabLayout;
         use gentle_core::workspace_groups::{GroupStatus, WorkspaceGroupBy};
 
         use crate::features::workspace::workspace_group;
@@ -1297,7 +1314,14 @@ mod tests {
                     pane.needs_you = needs_you;
                     pane.running = running;
                 }
+                // The grouped walk belongs to the expanded sidebar, so
+                // the fixture draws vertical tabs.
+                ws.set_tab_layout(TabLayout::Vertical, cx);
                 ws.switch_workspace(0, window, cx);
+                // The expanded navigator's grouped walk is the one that
+                // falls back when every section is folded: it holds
+                // nothing, and the keyboard walks the flat order.
+                assert_eq!(ws.grouped_keyboard_spaces(window, cx), Some(vec![]));
                 // Every section folded: the keyboard walks the flat drawn
                 // order instead of stopping.
                 ws.on_next_workspace(&NextWorkspace, window, cx);
@@ -1359,7 +1383,7 @@ mod tests {
             // the direction asked: needs (2) comes before working (1),
             // so previous from the folded idle workspace (0) wraps to
             // the working one, next reaches the needs-you one first.
-            ws.push_space(Some("needs".into()), std::env::temp_dir());
+            ws.push_space(Some("needs".into()), std::env::temp_dir(), cx);
             ws.switch_workspace(2, window, cx);
             ws.open_tab(
                 PaneKind::Terminal,
@@ -2472,10 +2496,10 @@ mod tests {
             // B comes: it appends after A. C comes next: it appends after
             // B — the fresh order (C, B, A under Recently opened) would
             // otherwise move B, already drawn, under the pointer.
-            ws.push_space(Some("B".into()), std::env::temp_dir());
+            ws.push_space(Some("B".into()), std::env::temp_dir(), cx);
             ws.spaces[1].opened = 200;
             assert_eq!(ws.drawn_workspace_order(cx), vec![0, 1], "A, then B");
-            ws.push_space(Some("C".into()), std::env::temp_dir());
+            ws.push_space(Some("C".into()), std::env::temp_dir(), cx);
             ws.spaces[2].opened = 300;
             assert_eq!(
                 ws.drawn_workspace_order(cx),
@@ -2527,14 +2551,14 @@ mod tests {
             // idle: it appends after B — the fresh order (C, B, A under
             // Recently opened) would otherwise move B, already drawn,
             // under the pointer.
-            ws.push_space(Some("B".into()), std::env::temp_dir());
+            ws.push_space(Some("B".into()), std::env::temp_dir(), cx);
             ws.spaces[1].opened = 200;
             assert_eq!(
                 ws.drawn_group_sections(&ws.fresh_workspace_products(cx), cx),
                 idle(&[0, 1]),
                 "A, then B in Idle"
             );
-            ws.push_space(Some("C".into()), std::env::temp_dir());
+            ws.push_space(Some("C".into()), std::env::temp_dir(), cx);
             ws.spaces[2].opened = 300;
             assert_eq!(
                 ws.drawn_group_sections(&ws.fresh_workspace_products(cx), cx),
@@ -2743,7 +2767,7 @@ mod tests {
             |ws, window, cx| {
                 ws.workspace_order_hover(true, cx);
                 ws.delete_workspace(1, window, cx);
-                ws.push_space(Some("B".into()), std::env::temp_dir());
+                ws.push_space(Some("B".into()), std::env::temp_dir(), cx);
                 assert_eq!(
                     ws.drawn_workspace_order(cx),
                     vec![0, 1, 2],

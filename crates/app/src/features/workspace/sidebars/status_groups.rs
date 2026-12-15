@@ -442,7 +442,7 @@ mod tests {
                 .update(cx, |_, window, cx| {
                     workspace.update(cx, |ws, cx| {
                         ws.delete_workspace(1, window, cx);
-                        ws.push_space(Some("fresh".into()), root.clone());
+                        ws.push_space(Some("fresh".into()), root.clone(), cx);
                         ws.spaces[2].last_active = 50;
                     });
                 })
@@ -1114,7 +1114,7 @@ mod tests {
                 .update(cx, |_, window, cx| {
                     workspace.update(cx, |ws, cx| {
                         ws.delete_workspace(1, window, cx);
-                        ws.push_space(Some("gone".into()), root.clone());
+                        ws.push_space(Some("gone".into()), root.clone(), cx);
                     });
                 })
                 .unwrap();
@@ -1580,6 +1580,62 @@ mod tests {
                     ws.current, 0,
                     "the typed query ends the run: the hidden row is never opened"
                 );
+            })
+        });
+    }
+
+    /// A rename ends a Next / Previous run, as a query change does: a
+    /// rename can take a workspace out of the search's matches, so a
+    /// captured run would step into a row the sidebar no longer draws.
+    /// The CLI's and the sidebar's renames both go through it, so the
+    /// run ends wherever the name changed.
+    #[gpui_kit::test]
+    fn a_rename_hiding_a_workspace_from_the_search_ends_the_run(cx: &mut TestAppContext) {
+        use crate::features::workspaces::TabLayout;
+
+        use super::super::super::NextWorkspace;
+        use super::super::super::render::tests::drawn_workspaces;
+        use gentle_core::workspace_groups::WorkspaceGroupBy;
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-status-groups-rename-run-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let root = scratch.0.clone();
+        // "match-a", "match-b" and "match-c" match "match": the
+        // sections draw all three rows while the search runs.
+        let spaces = vec![
+            Space::new("match-a".into(), root.clone()),
+            Space::new("match-b".into(), root.clone()),
+            Space::new("match-c".into(), root.clone()),
+        ];
+        cx.update(|cx| cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status)));
+        let (ws, mut cx) = drawn_workspaces(cx, spaces, 0, 1000., 1.);
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                // The grouped walk belongs to the expanded sidebar, so
+                // the fixture draws vertical tabs.
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+                ws.tab_search
+                    .update(cx, |input, cx| input.set_value("match", window, cx));
+                // Next starts a run: it goes to "match-b", capturing
+                // the rows the query matched.
+                ws.on_next_workspace(&NextWorkspace, window, cx);
+                assert_eq!(ws.current, 1);
+                // "match-c" is renamed out of the query's matches: the
+                // run ends with the rename, so the next step wraps
+                // over the rows the query leaves, never the hidden one
+                // the captured run would step into.
+                ws.rename_workspace(2, "gamma".into(), cx);
+                ws.on_next_workspace(&NextWorkspace, window, cx);
+                assert_eq!(
+                    ws.current, 0,
+                    "the rename ends the run: the hidden row is never opened"
+                );
+                // The walk keeps to the drawn rows.
+                ws.on_next_workspace(&NextWorkspace, window, cx);
+                assert_eq!(ws.current, 1, "the walk wraps over the drawn rows");
             })
         });
     }

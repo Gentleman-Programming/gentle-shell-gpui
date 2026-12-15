@@ -4924,7 +4924,7 @@ mod tests {
         cx.update(|_, cx| remote::serve_this_machine(here, idle, cx));
         cx.update(|window, cx| {
             workspace.update(cx, |ws, cx| {
-                let index = ws.push_space(Some("other".into()), other.clone());
+                let index = ws.push_space(Some("other".into()), other.clone(), cx);
                 ws.switch_workspace(index, window, cx);
                 ws.on_open_remote_session(&remote::OpenSession(at), window, cx);
                 ws.spaces[index].tabs.push(served_tab(99, "idle", &other));
@@ -4937,6 +4937,89 @@ mod tests {
         );
         let mark = mark(gentle_core::remote_machines::THIS_MACHINE, &mut cx);
         assert_eq!(let_go(&from_here), mark);
+    }
+
+    /// A workspace created behind the grouped freeze joins the section
+    /// its agents put it in, not always Idle: a detached session
+    /// already running in the folder the workspace is rooted at lists
+    /// under it, so the frozen sections hold it where the fresh ones
+    /// would draw it — Working — instead of saying Idle until the
+    /// pointer leaves.
+    #[gpui_kit::test]
+    fn a_workspace_created_behind_the_freeze_joins_its_agents_section(cx: &mut TestAppContext) {
+        use gentle_core::workspace_groups::{GroupStatus, WorkspaceGroupBy};
+
+        use crate::features::workspace::workspace_group;
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-fresh-section-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let root = scratch.0.join("app");
+        let other = scratch.0.join("other");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let (workspace, mut cx) =
+            drawn_workspace(cx, Space::new("calm".into(), root.clone()), 1280., 1.);
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        cx.update(|_, cx| remote::load(Some(store), Some(dir), false, cx));
+        let (here, _) = recorded();
+        // A working session no tab holds, running in "other" — the
+        // folder the new workspace is about to be rooted at.
+        let mut working = listed("runs", &other);
+        working.activity = Some(pi_rpc::remote::relay::Activity::Working);
+        cx.update(|_, cx| remote::serve_this_machine(here, vec![working], cx));
+        cx.update(|_, cx| cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status)));
+        let drawn = |cx: &mut gpui_kit::VisualTestContext| {
+            workspace.update(cx, |ws, cx| {
+                let products = ws.fresh_workspace_products(cx);
+                ws.drawn_group_sections(&products, cx)
+                    .iter()
+                    .map(|section| {
+                        (
+                            section.status,
+                            section
+                                .spaces
+                                .iter()
+                                .map(|&index| ws.spaces[index].name.to_string())
+                                .collect::<Vec<_>>(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        // The pointer over the sidebar freezes the sections as drawn:
+        // the working session lists under no workspace yet, so only
+        // "calm" rests.
+        cx.update(|_, cx| workspace.update(cx, |ws, cx| ws.workspace_order_hover(true, cx)));
+        assert_eq!(
+            drawn(&mut cx),
+            vec![(GroupStatus::Idle, vec!["calm".to_string()])]
+        );
+        // A workspace is created in "other": the session lists under it
+        // now, working, so the frozen sections hold it in Working — the
+        // section the fresh ones would draw it in — not Idle.
+        workspace.update(&mut cx, |ws, cx| {
+            ws.push_space(Some("fresh".into()), other.clone(), cx);
+        });
+        assert_eq!(
+            drawn(&mut cx),
+            vec![
+                (GroupStatus::Working, vec!["fresh".to_string()]),
+                (GroupStatus::Idle, vec!["calm".to_string()]),
+            ],
+            "the new workspace joins the section its agents put it in"
+        );
+        // Leaving applies the fresh sections: the same ones.
+        cx.update(|_, cx| workspace.update(cx, |ws, cx| ws.workspace_order_hover(false, cx)));
+        assert_eq!(
+            drawn(&mut cx),
+            vec![
+                (GroupStatus::Working, vec!["fresh".to_string()]),
+                (GroupStatus::Idle, vec!["calm".to_string()]),
+            ],
+            "leaving applies the fresh sections"
+        );
     }
 
     /// Moving a served tab to another workspace, and quitting (the window's
@@ -4954,7 +5037,7 @@ mod tests {
         std::fs::create_dir_all(&other).unwrap();
         cx.update(|window, cx| {
             workspace.update(cx, |ws, cx| {
-                let index = ws.push_space(Some("other".into()), other.clone());
+                let index = ws.push_space(Some("other".into()), other.clone(), cx);
                 ws.on_open_remote_session(&remote::OpenSession(at.clone()), window, cx);
                 let pane = ws.focused_pane().unwrap();
                 let agent = ws.pane_agent(pane, cx).unwrap();
