@@ -71,6 +71,7 @@ pub mod skill_source;
 pub mod system_open;
 pub mod terminal_drop;
 pub mod text;
+pub mod theme_contract;
 pub mod theme_decorations;
 pub mod todo_view;
 pub mod tools;

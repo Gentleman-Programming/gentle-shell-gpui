@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 
 use rquickjs::{Context, Function, Object, Runtime, TypedArray};
 
-const KIT: &str = include_str!("kit.js");
+// The JavaScript contract for v1. Future scene APIs need their own kit;
+// existing scenes continue to use these functions and argument conventions.
+const KIT_V1: &str = include_str!("kit.js");
 
 /// Numbers per drawing command in a frame (`op` and up to 9 arguments).
 pub const STRIDE: usize = 10;
@@ -525,7 +527,8 @@ impl Engine {
                 "const __MAX_SHAPES = {MAX_SHAPES}, __MAX_POINTS = {MAX_POINTS};"
             ))
             .map_err(|e| js_error(&ctx, e))?;
-            ctx.eval::<(), _>(KIT).map_err(|e| js_error(&ctx, e))?;
+            ctx.eval::<(), _>(KIT_V1)
+                .map_err(|e| js_error(&ctx, e))?;
             // A block, so the scene's own names don't clash with the kit's;
             // opened on the first line so errors name the file's own lines.
             ctx.eval::<(), _>(format!("{{{code}\n}}"))
