@@ -96,7 +96,15 @@ impl Workspace {
                 0.,
             ));
         }
+        // No Machines section drew, so no machine row's + did either:
+        // any open launcher is stale — its trigger stopped rendering
+        // without a close to announce — so the set is retained against
+        // nothing this frame, releasing the freeze it holds
+        // ([`Self::machine_launchers_prune`]).
+        let no_machines = machines.is_none();
         list = list.children(elsewhere).children(bots).children(machines);
+        let launchers = self.machine_launchers_prune(Vec::new(), cx);
+        list = list.when(no_machines, |d| d.child(launchers));
         v_flex()
             .size_full()
             .pt_2()

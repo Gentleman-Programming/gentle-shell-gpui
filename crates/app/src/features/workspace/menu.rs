@@ -35,10 +35,12 @@ pub(super) struct WorkspaceRename {
 
 impl Workspace {
     /// Whether any workspace-owned popup (context menu, badge picker, or
-    /// the machine row's launcher popover) is open. Tooltips on
+    /// a machine row's launcher popover) is open. Tooltips on
     /// workspaces and tabs are gated on this being false.
     pub(super) fn popups_open(&self) -> bool {
-        self.open_menu.is_some() || self.badge_picker.is_some() || self.machine_launcher_open
+        self.open_menu.is_some()
+            || self.badge_picker.is_some()
+            || !self.machine_launchers_open.is_empty()
     }
 
     pub(super) fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {

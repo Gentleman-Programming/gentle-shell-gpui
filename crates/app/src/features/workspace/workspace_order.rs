@@ -338,9 +338,13 @@ impl Workspace {
     /// hidden, a window too narrow for it): no hover or mouse-up can
     /// arrive from it again, so a freeze — or a leave a popup swallowed —
     /// would hold forever. Release it all; the drawn order draws fresh
-    /// from now on.
+    /// from now on. A launcher popover the panel held open goes with it
+    /// the same way: its trigger stopped drawing with the panel, so its
+    /// close can never be announced — the set must not keep counting it
+    /// open, with every tooltip and leave held after the panel is gone.
     pub(super) fn workspace_order_panel_gone(&mut self, cx: &mut Context<Self>) {
         self.workspace_order_leave_pending = false;
+        self.retain_machine_launchers(&[]);
         if self.workspace_order_view.holds_nothing() {
             return;
         }

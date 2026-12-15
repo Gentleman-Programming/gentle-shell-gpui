@@ -631,11 +631,21 @@ pub struct Workspace {
     /// A right-click context menu owned by the workspace so its open state
     /// can suppress tooltips and hide native web views under it.
     open_menu: Option<OpenMenu>,
-    /// The machine row's new-session launcher popover is open: owned by
-    /// its button, not the workspace — but it occludes the sidebar just
-    /// the same, so the freeze check counts it
-    /// ([`Workspace::workspace_order_hover`]) and tooltips wait for it.
-    machine_launcher_open: bool,
+    /// The machine rows' new-session launcher popovers that are open, by
+    /// their machine's fingerprint: owned by their buttons, not the
+    /// workspace — but each occludes the sidebar just the same, so the
+    /// freeze check counts any of them
+    /// ([`Workspace::workspace_order_hover`]) and tooltips wait while
+    /// one is open. One entry per launcher, never one shared flag:
+    /// opening B's + while A's popover is open closes A's only after
+    /// B's announced itself open, so the closing write must not land on
+    /// the opening one's. A launcher whose trigger stopped drawing —
+    /// its machine disconnected, its row left the list — can no longer
+    /// announce its own close (the popover's state lives with its
+    /// trigger and a collected state just drops), so the set is
+    /// retained against the launchers the sidebar draws each frame
+    /// ([`Workspace::retain_machine_launchers`]).
+    machine_launchers_open: std::collections::HashSet<String>,
     /// Inline rename of a workspace, with the place it started (chip, header
     /// or sidebar row) so the text field draws there.
     workspace_rename: Option<WorkspaceRename>,
@@ -958,7 +968,7 @@ impl Workspace {
             badge_picker: None,
             bots: Default::default(),
             open_menu: None,
-            machine_launcher_open: false,
+            machine_launchers_open: Default::default(),
             workspace_rename: None,
             tab_selection: None,
             tab_search,
