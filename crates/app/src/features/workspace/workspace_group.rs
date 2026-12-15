@@ -177,9 +177,20 @@ impl Workspace {
     /// search hid. The tab walk keeps to the drawn sections
     /// ([`Workspace::listed_tabs`]), which hold nothing then. With
     /// Group by: None this is exactly the drawn order, as before.
+    /// While no panel draws — horizontal tabs, the navigator hidden,
+    /// a window too narrow for it — the freezes hold nothing the
+    /// keyboard can follow: the fresh order is walked, the one the
+    /// next frame draws. A placement switch releases the held freeze
+    /// only at the panel-less paint
+    /// ([`Workspace::workspace_order_panel_gone`]), and a shortcut or
+    /// a step can arrive first, before that frame
+    /// ([`Workspace::set_tab_layout`]).
     pub(super) fn keyboard_workspace_order(&self, window: &Window, cx: &App) -> Vec<usize> {
         match self.grouped_keyboard_spaces(window, cx) {
             Some(walked) if !walked.is_empty() || self.searching(cx) => walked,
+            _ if self.navigator_presentation(window, cx) == NavigatorPresentation::None => {
+                self.fresh_workspace_products(cx).order
+            }
             _ => self.drawn_workspace_order(cx),
         }
     }

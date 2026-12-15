@@ -54,11 +54,11 @@ pub(in super::super) struct TabList {
     pub(super) rail: ScrollHandle,
     /// Whether the last drawn navigator was the compact rail: the scroll
     /// anchoring follows what was painted
-    /// ([`Workspace::anchor_tab_rows`]), and a flip between the two
-    /// presentations ends a keyboard run
-    /// ([`Workspace::render_tab_sidebar`]). The shortcuts themselves
-    /// read the presentation the next frame draws
-    /// ([`Workspace::navigator_presentation`]), not this.
+    /// ([`Workspace::anchor_tab_rows`]). The keyboard reads the
+    /// presentation the next frame draws
+    /// ([`Workspace::navigator_presentation`]), not this, so a flip
+    /// here ends no run by itself: a run born under the presentation
+    /// the flip changed to keeps walking it.
     pub(in crate::features::workspace) rail_shown: Cell<bool>,
     /// Where each tab row was last drawn, by tab id.
     rows: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,

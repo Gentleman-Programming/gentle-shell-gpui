@@ -221,7 +221,11 @@ impl Workspace {
     /// the grouped walk holds (and its lifting folds sections again),
     /// a placement or width switch changes the order the run holds,
     /// and the step can arrive before the frame that paints the
-    /// change.
+    /// change. The step also rechecks the rows the walk holds: an
+    /// unchanged query can leave different rows — a tab or a session
+    /// arriving behind the run, a title changing — so the walk is
+    /// rebuilt when its rows changed, keeping the captured order
+    /// when they are the same rows.
     /// A workspace the walk doesn't hold — its section folded, its rows
     /// not on screen — is still left: the step nearest in the direction
     /// asked is taken ([`Workspace::step_from_folded`]).
@@ -239,7 +243,19 @@ impl Workspace {
         let presentation = self.navigator_presentation(window, cx);
         let drawn = match self.workspace_cycle.take() {
             Some((walked, began, began_under)) if began == query && began_under == presentation => {
-                walked
+                // An unchanged query and presentation do not promise the
+                // same rows: a tab or a detached session arriving behind
+                // the run, a title changing, can bring a row the search
+                // hid back or take a drawn one away. The walk is rebuilt
+                // when its rows changed; the same rows keep the captured
+                // order, so the stamps a visit updates never re-sort the
+                // run under Last activity.
+                let live = self.keyboard_workspace_order(window, cx);
+                let mut held = walked.clone();
+                let mut rows = live.clone();
+                held.sort_unstable();
+                rows.sort_unstable();
+                if held == rows { walked } else { live }
             }
             _ => self.keyboard_workspace_order(window, cx),
         };
@@ -1905,6 +1921,266 @@ mod tests {
         });
         ws.read_with(&cx, |ws, _| {
             assert_eq!(ws.current, 2, "the rail's order is walked, not the run's")
+        });
+    }
+
+    /// The first paint of the rail ends no keyboard run: a run can be
+    /// born under the rail the width draws, before any frame painted
+    /// it — the steps read the live presentation
+    /// ([`Workspace::navigator_presentation`]), not the one the last
+    /// paint recorded — so the run already walks the rail's order when
+    /// the rail first paints, and that paint must not clear it: the
+    /// next step keeps the order the run captured, not the re-sorted
+    /// one the visit's stamp gives.
+    #[gpui::test]
+    fn the_first_rail_paint_keeps_a_run_born_under_the_rail(cx: &mut TestAppContext) {
+        use crate::features::workspaces::TabLayout;
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        use super::super::render::tests::drawn_workspaces;
+        use crate::features::workspace::workspace_order;
+        use gpui_kit::{px, size};
+
+        let space = |name: &str, last_active: u64| {
+            let mut space = Space::new(name.into(), std::env::temp_dir());
+            space.last_active = last_active;
+            space
+        };
+        // Under Last activity the fresh order is "b", "c", "a".
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        let (ws, mut cx) = drawn_workspaces(
+            cx,
+            vec![space("a", 10), space("b", 30), space("c", 20)],
+            1,
+            1000.,
+            1.,
+        );
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        cx.update(|_, cx| ws.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx)));
+        draw(&mut cx);
+        // The window narrows past the width that compacts the
+        // navigator, and the run begins in the same update, before any
+        // frame paints the rail the width draws — the way two queued
+        // key events with a slow frame between them would.
+        cx.update(|window, cx| {
+            window.resize(size(px(600.), px(600.)));
+            window.bounds_changed(cx);
+            ws.update(cx, |ws, cx| {
+                assert!(
+                    !ws.tab_list.rail_shown.get(),
+                    "no repaint drew the rail yet"
+                );
+                ws.on_next_workspace(&NextWorkspace, window, cx)
+            })
+        });
+        ws.read_with(&cx, |ws, _| assert_eq!(ws.current, 2));
+        // The rail paints for the first time — `rail_shown` flips to
+        // it, which the scroll anchoring reads — and the run keeps the
+        // order it already walks: the next step continues to "a", not
+        // the re-sorted fresh order back to "b".
+        draw(&mut cx);
+        ws.read_with(&cx, |ws, _| {
+            assert!(ws.tab_list.rail_shown.get(), "the rail painted")
+        });
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.on_next_workspace(&NextWorkspace, window, cx)
+            })
+        });
+        ws.read_with(&cx, |ws, _| {
+            assert_eq!(
+                ws.current, 0,
+                "the first rail paint keeps the run it was born under"
+            )
+        });
+    }
+
+    /// The run's walk holds the rows the query leaves only while they
+    /// stay the same rows: an unchanged query does not promise
+    /// unchanged matches — a tab or a session arriving behind the run,
+    /// a title changing — so the step rebuilds the walk when its rows
+    /// change. A row the search newly matches is stepped onto the
+    /// moment it appears, and a row the run's own visit hides again —
+    /// its tab builds as one the query leaves no match for — is left,
+    /// the step going to the nearest drawn workspace, never walking a
+    /// row the sidebar no longer draws.
+    #[gpui::test]
+    fn a_row_the_search_newly_matches_rebuilds_the_walk_mid_run(cx: &mut TestAppContext) {
+        use crate::features::workspaces::TabLayout;
+        use gentle_core::workspace_groups::WorkspaceGroupBy;
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        use super::super::render::tests::drawn_workspaces;
+        use crate::features::workspace::{workspace_group, workspace_order};
+
+        let space = |name: &str, last_active: u64| {
+            let mut space = Space::new(name.into(), std::env::temp_dir());
+            space.last_active = last_active;
+            space
+        };
+        cx.update(|cx| {
+            cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status));
+            cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity));
+        });
+        // "match-a" and "match-b" match the query; "other" has no
+        // tab and a name that does not, so the search hides it — while
+        // its stamp would draw it first under Last activity. The
+        // matched rows' drawn order is "match-b", "match-a".
+        let (ws, mut cx) = drawn_workspaces(
+            cx,
+            vec![
+                space("match-a", 10),
+                space("match-b", 30),
+                space("other", 50),
+            ],
+            1,
+            1000.,
+            1.,
+        );
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+                ws.tab_search
+                    .update(cx, |input, cx| input.set_value("match", window, cx));
+            })
+        });
+        draw(&mut cx);
+        // Next starts the run: it walks the matched rows — "match-b",
+        // "match-a" — and reaches "match-a".
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.on_next_workspace(&NextWorkspace, window, cx)
+            })
+        });
+        ws.read_with(&cx, |ws, _| assert_eq!(ws.current, 0));
+        // A tab whose title matches the query arrives in "other", the
+        // way a restored session does: the search now draws its row,
+        // and the unchanged query must not keep the run walking the
+        // rows it captured — the walk is rebuilt, and the step
+        // reaches "other", the row the fresh order puts next, not
+        // the wrapped "match-b" the captured walk holds.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.spaces[2].tabs.push(Tab {
+                    id: 50,
+                    pinned: false,
+                    state: TabState::Unbuilt(SavedTab {
+                        stamps: Default::default(),
+                        layout: PaneTree::Leaf(SavedPane {
+                            kind: PaneKind::Terminal,
+                            cwd: std::env::temp_dir(),
+                            path: None,
+                            session: None,
+                            title: Some("match-new".into()),
+                            served: None,
+                        }),
+                        pinned: false,
+                        focused: 0,
+                    }),
+                });
+                ws.on_next_workspace(&NextWorkspace, window, cx);
+            })
+        });
+        ws.read_with(&cx, |ws, _| {
+            assert_eq!(
+                ws.current, 2,
+                "the row the search newly matches is stepped onto, \
+                 not the wrapped one the captured walk holds"
+            )
+        });
+        // The visit to "other" built its tab as a terminal the query
+        // leaves no match for, so the row the run just stepped onto is
+        // hidden again — the walk is rebuilt without it, and the next
+        // step leaves the hidden workspace to the nearest drawn one,
+        // never walking a row the sidebar no longer draws.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.on_next_workspace(&NextWorkspace, window, cx);
+            })
+        });
+        ws.read_with(&cx, |ws, _| {
+            assert_eq!(
+                ws.current, 0,
+                "the row the visit hid is left, to the nearest drawn one"
+            )
+        });
+    }
+
+    /// A placement switch releases the rows the keyboard reads before
+    /// any frame paints it: while the pointer holds the sidebar's
+    /// freeze, switching to horizontal tabs leaves the held order in
+    /// place until the panel-less paint releases it, and a shortcut
+    /// arriving in between must not select from the held order — it
+    /// follows the fresh order, the one the next frame draws.
+    #[gpui::test]
+    fn a_placement_switch_releases_the_held_order_before_the_shortcut(cx: &mut TestAppContext) {
+        use crate::features::workspaces::TabLayout;
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        use super::super::render::tests::drawn_workspaces;
+        use crate::features::workspace::workspace_order;
+
+        let space = |name: &str, last_active: u64| {
+            let mut space = Space::new(name.into(), std::env::temp_dir());
+            space.last_active = last_active;
+            space
+        };
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        let (ws, mut cx) = drawn_workspaces(
+            cx,
+            vec![space("a", 30), space("b", 20), space("c", 10)],
+            1,
+            1000.,
+            1.,
+        );
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        cx.update(|_, cx| ws.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx)));
+        draw(&mut cx);
+        // The pointer over the sidebar freezes the drawn order —
+        // "a", "b", "c" — and a background reply makes "c" the
+        // freshest one: the freeze keeps the rows still.
+        cx.update(|_, cx| ws.update(cx, |ws, cx| ws.workspace_order_hover(true, cx)));
+        cx.update(|_, cx| ws.update(cx, |ws, _| ws.spaces[2].last_active = 40));
+        cx.update(|_, cx| {
+            ws.read_with(cx, |ws, cx| {
+                assert_eq!(
+                    ws.drawn_workspace_order(cx),
+                    vec![0, 1, 2],
+                    "the freeze holds the drawn order"
+                )
+            })
+        });
+        // The placement switches to horizontal and the shortcut arrives
+        // before the frame that paints it — the freeze the panel-less
+        // paint releases still held: workspace 1 follows the fresh
+        // order's first row, "c", not the held order's "a".
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.set_tab_layout(TabLayout::Horizontal, cx);
+                ws.go_to_workspace(1, window, cx);
+            })
+        });
+        ws.read_with(&cx, |ws, _| {
+            assert_eq!(
+                ws.current, 2,
+                "the shortcut follows the order the next frame draws"
+            )
         });
     }
 
