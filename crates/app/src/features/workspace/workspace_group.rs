@@ -185,19 +185,21 @@ impl Workspace {
     }
 
     /// The workspace a Next / Previous step goes to from the current
-    /// one, which the walk `drawn` doesn't hold — its section folded,
-    /// its rows not on screen: the drawn workspace nearest in the
-    /// direction asked, the first walked one in a section after its
-    /// own going forward (the last in one before it going backward),
-    /// wrapping around to the walk's first (last). A workspace of the
-    /// current one's own section is never on the walk: its section is
-    /// folded, so none of its rows are drawn. The sections the
-    /// sidebar shows — the frozen ones while the pointer holds the
-    /// freeze — rank the current workspace and the candidates alike
-    /// ([`Workspace::drawn_group_sections`]): a workspace whose
-    /// agents changed state behind the freeze steps from the section
-    /// its row still sits in, the one the sidebar shows, not the one
-    /// its live status would move it to.
+    /// one, which the walk `drawn` doesn't hold — its section folded, or
+    /// the search leaving no match for it, its rows not on screen: the
+    /// drawn workspace nearest in the direction asked, wrapping around
+    /// to the walk's first (last). Both the current workspace and the
+    /// candidates rank by their position in the flattened drawn
+    /// sections ([`Workspace::drawn_group_sections`]) — the same list of
+    /// every row the sections hold, search-hidden ones included, which
+    /// only locate the current one: the step still never lands on a row
+    /// the walk doesn't hold, so folded sections stay skipped and the
+    /// search keeps its rows hidden. A workspace of the current one's
+    /// own section is on the walk whenever its section is drawn — the
+    /// sections the sidebar shows, the frozen ones while the pointer
+    /// holds the freeze: a workspace whose agents changed state behind
+    /// the freeze steps from the place its row still sits in, the one
+    /// the sidebar shows, not the one its live status would move it to.
     pub(super) fn step_from_folded(
         &self,
         drawn: &[usize],
@@ -205,26 +207,29 @@ impl Workspace {
         cx: &App,
     ) -> Option<usize> {
         let sections = self.drawn_group_sections(&self.fresh_workspace_products(cx), cx);
-        let rank = |index: usize| {
-            sections
-                .iter()
-                .find(|section| section.spaces.contains(&index))
-                .and_then(|section| {
-                    GroupStatus::ALL
-                        .iter()
-                        .position(|status| *status == section.status)
-                })
-        };
+        let flat: Vec<usize> = sections
+            .iter()
+            .flat_map(|section| section.spaces.iter().copied())
+            .collect();
+        let rank = |index: usize| flat.iter().position(|&other| other == index);
         let current = rank(self.current)?;
-        let towards: Vec<usize> = drawn
+        let nearest = drawn
             .iter()
             .copied()
-            .filter(|&index| rank(index).is_some_and(|other| forward == (other > current)))
-            .collect();
+            .filter_map(|index| rank(index).map(|at| (at, index)))
+            .filter(|&(at, _)| forward == (at > current))
+            .min_by(|&(at, _), &(other, _)| {
+                if forward {
+                    at.cmp(&other)
+                } else {
+                    other.cmp(&at)
+                }
+            })
+            .map(|(_, index)| index);
         if forward {
-            towards.first().or_else(|| drawn.first()).copied()
+            nearest.or_else(|| drawn.first().copied())
         } else {
-            towards.last().or_else(|| drawn.last()).copied()
+            nearest.or_else(|| drawn.last().copied())
         }
     }
 
@@ -290,7 +295,7 @@ impl Workspace {
         statuses: &[(String, Option<Tone>)],
         cx: &App,
     ) -> GroupStatus {
-        let mut activity = self.space_activity(index, detached);
+        let mut activity = self.space_activity(index, detached, cx);
         for served in self.spaces[index]
             .tabs
             .iter()

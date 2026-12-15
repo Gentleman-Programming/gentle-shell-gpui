@@ -106,7 +106,7 @@ impl Workspace {
                     name: space.name.clone(),
                     tabs: space.tabs.len(),
                     current: index == self.current,
-                    activity: self.space_activity(index, &detached),
+                    activity: self.space_activity(index, &detached, cx),
                 }
             })
             .collect()

@@ -265,7 +265,7 @@ impl Workspace {
                     name: space.name.clone().into(),
                     mark: Mark::of(space),
                     current: index == self.current && self.selected_machine.is_none(),
-                    activity: self.space_activity(index, &detached),
+                    activity: self.space_activity(index, &detached, cx),
                     tabs: space
                         .tabs
                         .iter()

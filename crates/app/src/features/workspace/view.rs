@@ -59,16 +59,33 @@ impl Workspace {
 
     /// What the agents of workspace `index` do: its tabs' panes and the
     /// sessions left running in the background that still list under
-    /// it (`detached`, looked up once by the caller). A tab not built
-    /// yet has no panes, so it counts as idle, and an asleep session
-    /// stays idle until the person wakes it.
-    pub(super) fn space_activity(&self, index: usize, detached: &[Detached]) -> Activity {
+    /// it (`detached`, looked up once by the caller). A pane without a
+    /// session of its own — a canvas — carries its floating agent's
+    /// state in no cached flag, so the agent itself is read: what it
+    /// does counts, asleep like any other session staying idle. A tab
+    /// not built yet has no panes, so it counts as idle.
+    pub(super) fn space_activity(&self, index: usize, detached: &[Detached], cx: &App) -> Activity {
         let mut activity = Activity::default();
         if let Some(space) = self.spaces.get(index) {
             for id in space.tabs.iter().flat_map(|tab| tab.leaves()) {
                 match self.panes.get(&id) {
                     Some(pane) if pane.needs_you => activity.needs_you += 1,
                     Some(pane) if pane.running => activity.working += 1,
+                    // A canvas pane holds no session of its own, so the
+                    // flags above never carry its floating agent: read
+                    // the agent, asleep staying idle.
+                    Some(pane) if pane.session.is_none() => {
+                        if let Some(agent) = self.pane_agent(id, cx) {
+                            let agent = agent.read(cx);
+                            if !agent.listed_asleep(cx) {
+                                if agent.needs_you() {
+                                    activity.needs_you += 1;
+                                } else if agent.is_running() {
+                                    activity.working += 1;
+                                }
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -99,7 +116,7 @@ impl Workspace {
             .enumerate()
             .filter(|(i, _)| *i != self.current)
         {
-            let activity = self.space_activity(index, &detached);
+            let activity = self.space_activity(index, &detached, cx);
             total.working += activity.working;
             total.needs_you += activity.needs_you;
         }

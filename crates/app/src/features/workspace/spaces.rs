@@ -1410,6 +1410,40 @@ mod tests {
         });
     }
 
+    /// A workspace the search hides still ranks where the flattened
+    /// sections draw it: a step from it takes the drawn workspace
+    /// nearest in the direction asked, not the walk's first or last —
+    /// the hidden rows locate the current one, they never receive the
+    /// step.
+    #[gpui::test]
+    fn next_and_previous_from_a_search_hidden_workspace_take_the_nearest_row(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::features::workspaces::TabLayout;
+        use gentle_core::workspace_groups::WorkspaceGroupBy;
+
+        use crate::features::workspace::workspace_group;
+        // Manual order aa, zz, ab, all idle; the search "a" hides zz,
+        // the current workspace, leaving aa and ab on the walk.
+        cx.update(|cx| {
+            cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status));
+        });
+        with_workspace(cx, spaces(&["aa", "zz", "ab"]), 1, |ws, window, cx| {
+            // The grouped walk belongs to the expanded sidebar, so the
+            // fixture draws vertical tabs.
+            ws.set_tab_layout(TabLayout::Vertical, cx);
+            ws.tab_search
+                .update(cx, |input, cx| input.set_value("a", window, cx));
+            // zz draws between aa and ab in the flattened Idle section,
+            // so Next reaches ab — the row after it — and Previous aa.
+            ws.on_next_workspace(&NextWorkspace, window, cx);
+            assert_eq!(ws.current, 2, "next reaches ab, the row after zz");
+            ws.switch_workspace(1, window, cx);
+            ws.on_prev_workspace(&PrevWorkspace, window, cx);
+            assert_eq!(ws.current, 0, "previous reaches aa, the row before zz");
+        });
+    }
+
     /// A step from a folded workspace ranks it by the section the
     /// held freeze shows, not by its agents' live state: a workspace
     /// frozen in folded Idle whose agent starts waiting wraps to the

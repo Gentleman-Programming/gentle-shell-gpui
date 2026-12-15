@@ -2088,4 +2088,116 @@ mod tests {
             "the failed canvas agent needs you"
         );
     }
+
+    /// A canvas pane holds no session of its own, so its cached flags
+    /// never carry what the agent floating over it does — but that
+    /// agent still counts: a waiting one puts its workspace under
+    /// Needs you, a quiet one leaves it Idle.
+    #[gpui_kit::test]
+    fn a_canvas_agents_waiting_counts_in_its_workspace(cx: &mut TestAppContext) {
+        use gpui_kit::{AppContext, Focusable, Modifiers, point, px};
+        use pi_rpc::{UiMethod, UiRequest};
+
+        use super::super::super::render::tests::drawn_workspace;
+        use crate::features::canvas::CanvasView;
+        use crate::shared::pane::{PaneFactories, PaneItem};
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-status-groups-canvas-waiting-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let root = scratch.0.join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        cx.update(|cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ))
+        });
+        let (workspace, mut cx) =
+            drawn_workspace(cx, Space::new("app".into(), root.clone()), 1280., 1.);
+        // A canvas pane factory like the app's own.
+        cx.update(|_, cx| {
+            let mut factories = PaneFactories::get(cx);
+            factories.canvas = Some(Rc::new(|path, window, cx| {
+                let view = cx.new(|cx| CanvasView::open(path, window, cx));
+                let focus = view.focus_handle(cx);
+                let title = view.clone();
+                PaneItem {
+                    kind: PaneKind::Canvas,
+                    view: view.into(),
+                    focus,
+                    title: Rc::new(move |cx| title.read(cx).title()),
+                    unsaved: None,
+                }
+            }));
+            cx.set_global(factories);
+        });
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        };
+        // A canvas tab opens over a file of its own.
+        let board = root.join("board.json");
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.open_tab(PaneKind::Canvas, board.clone(), None, None, window, cx)
+            })
+        });
+        draw(&mut cx);
+        // The canvas's agent button starts the floating conversation. It
+        // has no debug selector, so the click lands where the canvas
+        // always puts it: the centered tool bar's own place for the
+        // button, read from the pane it floats over.
+        let pane = cx
+            .debug_bounds("workspace-sibling-pane")
+            .expect("the canvas pane is drawn");
+        let bar_half = 262.5;
+        let agent_from_bar_left = 473.;
+        let at = point(
+            pane.center().x + px(agent_from_bar_left - bar_half),
+            pane.bottom() - px(36.),
+        );
+        cx.simulate_click(at, Modifiers::none());
+        draw(&mut cx);
+        let agent = cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                let pane = ws.focused_pane().expect("the canvas pane");
+                let canvas = ws.canvas_view(pane).expect("a canvas pane");
+                canvas
+                    .read(cx)
+                    .agent_session()
+                    .expect("the floating agent started")
+            })
+        });
+        cx.update(|_, cx| cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status)));
+        assert_eq!(
+            drawn(&workspace, &cx),
+            vec![(GroupStatus::Idle, vec![0])],
+            "a quiet floating agent leaves its workspace idle"
+        );
+        // The floating agent asks for a confirm: no pane flag carries
+        // it, but its workspace goes under Needs you.
+        agent.update_in(&mut cx, |session, window, cx| {
+            session.receive_ui(
+                UiRequest {
+                    id: "ask".into(),
+                    timeout: None,
+                    method: UiMethod::Confirm {
+                        title: "Continue?".into(),
+                        message: String::new(),
+                    },
+                },
+                window,
+                cx,
+            )
+        });
+        assert_eq!(
+            drawn(&workspace, &cx),
+            vec![(GroupStatus::NeedsYou, vec![0])],
+            "a waiting floating agent needs you"
+        );
+    }
 }
