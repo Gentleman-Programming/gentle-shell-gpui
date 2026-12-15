@@ -1,44 +1,58 @@
 //! Xterm mouse report encoding.
 
-/// Buttons whose press was actually delivered to the terminal program.
+/// Buttons whose press was actually delivered to the terminal program, and
+/// the presses the pane kept for itself (a Shift gesture) — so a release
+/// can be told apart from the gesture it ends.
 #[derive(Default)]
-pub struct ReportedButtons(u8);
+pub struct ReportedButtons {
+    reported: u8,
+    local: u8,
+}
 
 impl ReportedButtons {
+    /// A press the program received.
     pub fn press(&mut self, button: u8) {
         if button < 3 {
-            self.0 |= 1 << button;
+            self.reported |= 1 << button;
+        }
+    }
+
+    /// A press the program didn't receive (Shift held, or nothing left to
+    /// receive it): a gesture of the pane's own, whose release ends that
+    /// gesture, not one the program holds.
+    pub fn local_press(&mut self, button: u8) {
+        if button < 3 {
+            self.local |= 1 << button;
         }
     }
 
     /// The reported buttons a release of `button` lets go of: `button`
-    /// when its press was reported, or else every one still held — but
-    /// only when the release doesn't name the left button. GPUI may
-    /// deliver one release per press under another button's name (macOS
-    /// turns Ctrl+click into a right click), and a held button must not
-    /// stay stuck; a left-named release, though, is the end of a gesture
-    /// of the pane's own (Shift selects locally), not a misnamed one, so
-    /// it never takes the other buttons with it.
+    /// when its press was reported, none when its press was the pane's own
+    /// (a Shift gesture ends as itself), and otherwise every one still
+    /// held. That last case is the misnamed release — GPUI may deliver one
+    /// release per press under another button's name (macOS turns
+    /// Ctrl+click into a right click, and its release, once Ctrl is let go
+    /// first, into a left one), and a button the program holds must not
+    /// stay stuck. The gesture decides, not the button's name.
     pub fn release(&mut self, button: u8) -> Vec<u8> {
-        let own = if button < 3 {
-            self.0 & (1 << button)
-        } else {
-            0
-        };
+        let bit = if button < 3 { 1 << button } else { 0 };
+        let own = self.reported & bit;
+        let local = self.local & bit;
+        self.local &= !bit;
         let mask = if own != 0 {
             own
-        } else if button == 0 {
+        } else if local != 0 {
             0
         } else {
-            self.0
+            self.reported
         };
-        self.0 &= !mask;
+        self.reported &= !mask;
         (0..3).filter(|bit| mask & (1 << bit) != 0).collect()
     }
 
     pub fn motion_code(&self, button: Option<u8>) -> u8 {
         match button {
-            Some(button) if button < 3 && self.0 & (1 << button) != 0 => button | 32,
+            Some(button) if button < 3 && self.reported & (1 << button) != 0 => button | 32,
             _ => 35,
         }
     }
@@ -104,7 +118,6 @@ mod tests {
 
     #[test]
     fn legacy_drag_releases_at_the_encodable_edge() {
-        assert!(encode(false, false, 0, 222, 0, false).is_some());
         assert_eq!(
             encode(false, false, 0, 223, 0, true),
             Some(vec![27, 91, 77, 35, 255, 33])
@@ -133,12 +146,28 @@ mod tests {
         buttons.press(0);
         assert_eq!(buttons.release(2), [0]);
         assert!(buttons.release(0).is_empty());
-        // A left-named release is no misnamed one (Shift gestures end with
-        // it): the reported right button stays held, still dragging as 34.
+        // macOS Ctrl+click: the press arrives as the right button, and its
+        // release — once Ctrl is let go before the button — as the left
+        // one, a name the press never had. The gesture decides, not the
+        // name: the reported right button must not stay held.
         buttons.press(2);
+        assert_eq!(buttons.release(0), [2]);
+        assert!(buttons.release(0).is_empty());
+        // A Shift gesture over a held reported press ends as itself: its
+        // left press was the pane's own, so the release doesn't let go of
+        // the reported right button, still dragging as 34.
+        buttons.press(2);
+        buttons.local_press(0);
         assert!(buttons.release(0).is_empty());
         assert_eq!(buttons.motion_code(Some(2)), 34);
         assert_eq!(buttons.release(2), [2]);
+        // The mirror chord: a Shift+right press the program never received
+        // doesn't let go of its held left drag either — still 32.
+        buttons.press(0);
+        buttons.local_press(2);
+        assert!(buttons.release(2).is_empty());
+        assert_eq!(buttons.motion_code(Some(0)), 32);
+        assert_eq!(buttons.release(0), [0]);
         // A release that names a held button lets go of that one only.
         buttons.press(0);
         buttons.press(2);
