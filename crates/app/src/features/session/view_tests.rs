@@ -6,6 +6,7 @@ mod conversation_only;
 mod remote_profiles;
 mod remote_resume;
 mod sleep;
+mod voice;
 
 // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
 use std::cell::RefCell;
@@ -119,6 +120,148 @@ fn rooted_tab(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTestC
 /// The warnings the window is showing: what a refusal raises.
 fn warnings(cx: &mut VisualTestContext) -> usize {
     cx.update(|window, cx| window.notifications(cx).len())
+}
+
+impl SessionView {
+    /// Enable the composer without starting a process or connecting to a host.
+    pub(crate) fn enable_test_composer(&mut self, cx: &mut Context<Self>) {
+        use super::state::{BackendStatus, Link};
+
+        let (session, _) = pi_rpc::remote::RemoteSession::new("typing");
+        self.backend.status = BackendStatus::Ready(Link::Remote(session));
+        cx.notify();
+    }
+}
+
+#[gpui::test]
+fn dismissing_the_last_question_returns_typing_to_the_composer(cx: &mut TestAppContext) {
+    use pi_rpc::Incoming;
+
+    let (view, cx) = rooted_tab(cx);
+    let composer = view.update_in(cx, |view, window, cx| {
+        view.enable_test_composer(cx);
+        view.focus_composer(window, cx);
+        view.composer()
+    });
+    cx.run_until_parked();
+    cx.simulate_input("before");
+    assert_eq!(
+        composer.read_with(cx, |c, _| c.value().to_string()),
+        "before"
+    );
+
+    // The editor takes focus but is resolved before its first frame.
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            [
+                Incoming::Ui(UiRequest {
+                    id: "edit".into(),
+                    timeout: None,
+                    method: UiMethod::Editor {
+                        title: "Edit".into(),
+                        prefill: None,
+                    },
+                }),
+                Incoming::Event(json!({"type": pi_rpc::remote::RESOLVED, "id": "edit"})),
+            ],
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(!view.read_with(cx, |view, _| view.needs_you()));
+    cx.simulate_input(" resolved");
+    assert_eq!(
+        composer.read_with(cx, |c, _| c.value().to_string()),
+        "before resolved"
+    );
+
+    show_select(&view, cx, "Pick one".into(), &["First", "Second"]);
+    assert!(view.read_with(cx, |view, _| view.needs_you()));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(!view.read_with(cx, |view, _| view.needs_you()));
+    cx.simulate_input(" answered");
+    assert_eq!(
+        composer.read_with(cx, |c, _| c.value().to_string()),
+        "before resolved answered"
+    );
+}
+
+#[gpui::test]
+fn resolving_a_queued_question_while_typing_elsewhere(cx: &mut TestAppContext) {
+    let (view, cx) = rooted_tab(cx);
+    view.update_in(cx, |view, window, cx| view.focus_composer(window, cx));
+    cx.run_until_parked();
+    view.update_in(cx, |view, window, cx| {
+        view.receive_ui(
+            UiRequest {
+                id: "first".into(),
+                timeout: None,
+                method: UiMethod::Confirm {
+                    title: "Continue?".into(),
+                    message: String::new(),
+                },
+            },
+            window,
+            cx,
+        );
+        assert!(view.keyboard_target(cx).is_focused(window));
+    });
+    let elsewhere = cx.update(|window, cx| {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        focus
+    });
+    view.update_in(cx, |view, window, cx| {
+        view.receive_ui(
+            UiRequest {
+                id: "second".into(),
+                timeout: None,
+                method: UiMethod::Editor {
+                    title: "Edit".into(),
+                    prefill: Some("draft".into()),
+                },
+            },
+            window,
+            cx,
+        );
+        for id in ["first", "second"] {
+            view.handle_batch(
+                [pi_rpc::Incoming::Event(json!({
+                    "type": pi_rpc::remote::RESOLVED, "id": id
+                }))],
+                window,
+                cx,
+            );
+            assert!(elsewhere.is_focused(window), "resolved {id}");
+            assert_eq!(view.needs_you(), id == "first");
+            if id == "first" {
+                assert_eq!(view.dialog_text(cx), "draft");
+            }
+        }
+    });
+    assert_eq!(warnings(cx), 0);
+}
+
+#[gpui::test]
+fn blocked_tasks_stay_in_the_list_without_a_notice(cx: &mut TestAppContext) {
+    let (view, cx) = rooted_tab(cx);
+    cx.update(|_, cx| super::todo_style::set_test_toasts(true, cx));
+    let task = |status: &str| gentle_core::tools::TodoTask {
+        title: "Preview".into(),
+        status: status.into(),
+        note: Some("Waiting on a helper".into()),
+    };
+    for (status, count) in [("pending", 0), ("blocked", 0), ("done", 1)] {
+        view.update_in(cx, |view, _, cx| view.apply_todo(vec![task(status)], cx));
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |view, _| view.todo.tasks[0].status.clone()),
+            status
+        );
+        assert_eq!(warnings(cx), count, "{status}");
+    }
 }
 
 /// What the composer holds.
@@ -4556,6 +4699,45 @@ fn running_tab_with_escape(
     (view, cx)
 }
 
+#[gpui::test]
+fn send_now_interrupts_the_turn_with_the_queued_text(cx: &mut TestAppContext) {
+    let (view, cx) = running_tab_with_escape(cx);
+    assert!(!drawn(cx, "send-queued-now"));
+    #[cfg(unix)]
+    let backend = {
+        let backend = Backend::start(&view, cx);
+        let queue = json!({"steering": ["change course"], "followUp": ["then sum up"]});
+        std::fs::write(backend.dir.join("queue.json"), queue.to_string()).unwrap();
+        backend
+    };
+    view.update(cx, |view, cx| {
+        view.activity.queued = 2;
+        cx.notify();
+    });
+    assert!(drawn(cx, "send-queued-now"));
+    click(cx, "send-queued-now");
+    assert!(!drawn(cx, "send-queued-now"), "already stopping");
+    assert!(view.read_with(cx, |view, _| view.live.stopping.is_some()));
+    #[cfg(unix)]
+    {
+        backend.settle(&view, cx, |read| read.iter().any(|kind| kind == "abort"));
+        backend.settle(&view, cx, |_| true);
+        let commands = read_commands(&backend);
+        backend.stop(&view, cx);
+        let sent: Vec<_> = commands
+            .iter()
+            .filter(|c| matches!(c["type"].as_str(), Some("clear_queue" | "abort" | "prompt")))
+            .collect();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[0]["type"], "clear_queue");
+        assert_eq!(sent[1]["type"], "abort");
+        assert_eq!(sent[2]["type"], "prompt");
+        assert_eq!(sent[2]["message"], "change course\n\nthen sum up");
+        assert!(sent[2].get("streamingBehavior").is_none());
+    }
+    assert_eq!(composer_text(&view, cx), "draft");
+}
+
 /// Lets go of Esc: the next press is a new one, not a key repeat.
 fn release_escape(cx: &mut VisualTestContext) {
     cx.simulate_event(gpui_kit::KeyUpEvent {
@@ -6191,15 +6373,20 @@ fn extension_select_long_consent_scrolls_and_returns_original_option(cx: &mut Te
     let options = [
         "1. Review this change\nEffect: Reviews only this change; later medium- or high-risk changes ask again, and delivery needs separate approval.",
         "2. Skip this time\nEffect: Skips only this change; no review record is created, and future reviews stay enabled.",
-        "3. Review and allow this session\nEffect: Reviews this change and allows later reviews in this session and repository; revoke anytime.",
+        "3. Always allow (this session and repository)\nEffect: Reviews this change and allows later reviews in this session and repository; revoke anytime.",
     ];
     let title = format!(
         "Review this candidate?\n\nReason: Shared access policy changed\nValue: Independent review before delivery\nRisk: Medium\nTarget: sha256:{}\nProjection: Current candidate only\n\nRisk evidence:\n- Changes a shared policy\n- Affects later reviews\n- Needs separate delivery approval\n\nOwnership: {}\nOff-path note: Check the projection before continuing\nCommand: git diff --stat",
         "a".repeat(64),
-        "The candidate belongs to this repository; session consent does not authorize delivery. "
+        "The first two actions are provider-owned and apply only to this candidate. The third action is owned by the Pi host. "
             .repeat(7)
     );
     show_select(&view, cx, title, &options);
+    cx.update(|_, cx| {
+        crate::shared::language::use_for_test("es", cx);
+        cx.refresh_windows();
+    });
+    cx.run_until_parked();
     let pane = cx.debug_bounds(super::view::DROP_TARGET).unwrap();
     let card = cx.debug_bounds("extension-dialog").unwrap();
     let cancel = cx.debug_bounds("dialog-cancel").unwrap();
