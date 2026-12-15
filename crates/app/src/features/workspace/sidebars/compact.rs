@@ -60,7 +60,7 @@ impl Workspace {
             .px(rems(RAIL_INSET / 16.))
             .gap_1();
 
-        for space in self.sidebar_spaces(cx) {
+        for (position, space) in self.sidebar_spaces(cx).into_iter().enumerate() {
             let index = space.index;
             let color = space.mark.hue();
             let tabs = self.sidebar_tabs(index, cx);
@@ -80,7 +80,8 @@ impl Workspace {
             let row = h_flex()
                 .id(("compact-workspace", index))
                 .relative()
-                .when(index != 0, |d| d.mt(rems(GROUP_GAP / 16.)))
+                .debug_selector(move || format!("compact-workspace-{index}"))
+                .when(position != 0, |d| d.mt(rems(GROUP_GAP / 16.)))
                 .w(rems(TILE_WIDTH / 16.))
                 .h(rems(TILE_HEIGHT / 16.))
                 .flex_none()
@@ -351,6 +352,15 @@ impl Workspace {
                 d.child(self.sidebar_compact_button(true, cx))
             })
             .child(list)
+            // The compact rail draws no machine rows, so no machine
+            // row's + either: any open launcher is stale — its trigger
+            // stopped rendering without a close to announce — so the set
+            // is retained against nothing each frame
+            // ([`Self::machine_launchers_prune`]); with nothing open it
+            // is not retained at all: no canvas, no per-frame work.
+            .when(!self.machine_launchers_open.is_empty(), |d| {
+                d.child(self.machine_launchers_prune(Vec::new(), cx))
+            })
             .child(Self::new_workspace_button(
                 "compact-new-workspace",
                 IconName::FolderPlus,

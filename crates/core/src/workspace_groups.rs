@@ -210,6 +210,16 @@ impl PartialEq for FrozenSpace {
 
 impl Eq for FrozenSpace {}
 
+/// The hash follows the identity ([`PartialEq`]): the name alone, never
+/// the section the key carries — a workspace keeps the section it
+/// froze in while its agents' state changes the one the fresh order
+/// gives it.
+impl std::hash::Hash for FrozenSpace {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.name.hash(state);
+    }
+}
+
 /// The grouped sections frozen while the pointer is over the sidebar: a
 /// thin extension of [`FrozenOrder`] — the same identity-keyed freeze,
 /// held through the `hover(false)` gpui reports when a drag starts and
@@ -293,8 +303,12 @@ impl FrozenSections {
         fresh: &[GroupedSection],
     ) -> bool {
         let before = self.drawn(keys, fresh);
+        // No last-painted sections to seed from (the render caches the
+        // flat order's drawn ids alone, `Workspace::workspace_order_drawn`):
+        // entering freezes the fresh sections as they draw — the rule the
+        // grouped sections always froze by.
         self.view
-            .pointer(over, dragging, true, keys, &section_rows(fresh));
+            .pointer(over, dragging, true, keys, &[], &section_rows(fresh));
         let after = self.drawn(keys, fresh);
         before != after
     }

@@ -85,6 +85,16 @@ impl Workspace {
                 0.,
             ));
         }
+        // No Machines section drew, so no machine row's + did either:
+        // any open launcher is stale — its trigger stopped rendering
+        // without a close to announce — so the set is retained against
+        // nothing this frame, releasing the freeze it holds
+        // ([`Self::machine_launchers_prune`]). The canvas watches from
+        // the non-scrolling wrapper: a child of the scrolling list
+        // counts into its content even absolute, scrolling it by its
+        // own padding the moment it draws. With nothing open it does
+        // not draw at all: nothing to retain, no per-frame work.
+        let no_machines = machines.is_none();
         list = list.children(elsewhere).children(bots).children(machines);
         v_flex()
             .size_full()
@@ -98,6 +108,10 @@ impl Workspace {
                     .flex()
                     .flex_col()
                     .child(list)
+                    .when(
+                        no_machines && !self.machine_launchers_open.is_empty(),
+                        |d| d.child(self.machine_launchers_prune(Vec::new(), cx)),
+                    )
                     .vertical_scrollbar(&self.tab_list.scroll),
             )
             .child(self.new_tab_tiles(("sidebar-add-agent", "sidebar-add-terminal"), cx))

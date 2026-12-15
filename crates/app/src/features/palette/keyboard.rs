@@ -45,46 +45,48 @@ impl PaletteView {
         self.set_category(CATEGORIES[next], window, cx);
     }
 
-    pub(super) fn start_rename(
+    pub(crate) fn start_rename(
         &mut self,
         index: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(name) = self
-            .workspaces
-            .iter()
-            .find(|w| w.index == index)
-            .map(|w| w.name.clone())
-        else {
+        let Some(workspace) = self.workspaces.iter().find(|w| w.index == index) else {
             return;
         };
+        let (id, name) = (workspace.id, workspace.name.clone());
         let state = cx.new(|cx| InputState::new(window, cx).default_value(name));
         state.update(cx, |state, cx| {
             state.focus(window, cx);
             state.select_all(window, cx);
         });
-        self.renaming = Some((index, state));
+        self.renaming = Some((id, state));
         cx.notify();
     }
 
     fn finish_rename(&mut self, commit: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((index, state)) = self.renaming.take() else {
+        let Some((id, state)) = self.renaming.take() else {
             return;
         };
         let name = state.read(cx).value().trim().to_string();
-        if commit && !name.is_empty() {
-            if let Some(row) = self.workspaces.iter_mut().find(|w| w.index == index) {
-                row.name = name.clone();
-            }
-            self.refresh_rows(cx);
+        // Enter commits to the workspace's live index, resolved from the
+        // id the edit is keyed by: a deletion behind the switcher may
+        // have compacted the indices since the pencil clicked, and the
+        // edit still names the workspace it clicked — a workspace that
+        // is gone cancels the edit instead. The workspace makes the name
+        // unique itself and tells the switcher the committed one
+        // ([`PaletteView::workspace_renamed`]).
+        let index = self.workspaces.iter().find(|w| w.id == id).map(|w| w.index);
+        if commit
+            && !name.is_empty()
+            && let Some(index) = index
+        {
             cx.emit(PaletteEvent::Run(PaletteAction::RenameWorkspace {
                 index,
                 name,
             }));
         }
-        self.query.update(cx, |state, cx| state.focus(window, cx));
-        cx.notify();
+        self.refocus(window, cx);
     }
 
     /// What Enter does: commit the rename in progress, else run the selected row.

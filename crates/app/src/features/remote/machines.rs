@@ -121,7 +121,10 @@ pub struct Machine {
     /// ([`Self::list`]): the order a frozen view appends its newcomers
     /// in, recorded as each list arrives — so a list that re-serves
     /// before the next draw cannot reorder an earlier arrival — and
-    /// pruned of the ids the latest list no longer has.
+    /// never pruned: a session that leaves the list keeps its place
+    /// while it is gone, so one that comes back draws where it first
+    /// drew, its id being the session itself rather than a name a new
+    /// row could reuse.
     session_arrivals: Vec<String>,
     /// Live shells reported by the relay since the machine attached.
     pub(crate) terminals: Option<Vec<TerminalInfo>>,
@@ -531,7 +534,10 @@ impl Machine {
     /// the order a frozen view appends the sessions that came while it
     /// holds its rows, recorded as each list arrives ([`Self::list`]) so
     /// drawing between two lists and not drawing until the second one
-    /// append the same arrivals the same way.
+    /// append the same arrivals the same way. Bounded to the sessions
+    /// its lists still show while no sidebar freeze holds its rows
+    /// ([`super::Remote::frozen_machines`]), so the record never grows
+    /// with every session the machine has ever listed.
     pub(crate) fn session_arrivals(&self) -> &[String] {
         &self.session_arrivals
     }
@@ -728,20 +734,28 @@ impl Machine {
     }
 
     /// Take `sessions` as its list: the closed ones apart, never shown.
-    /// The ids the list still has keep the place they first drew in its
-    /// arrival order and the ids that are new to it append at the end
-    /// ([`Self::session_arrivals`]).
-    fn list(&mut self, sessions: Vec<SessionInfo>) {
+    /// The ids keep the place they first drew in its arrival order — one
+    /// that leaves the list keeps its place while it is gone, so one
+    /// that comes back takes it again — and the ids that are new to it
+    /// append at the end ([`Self::session_arrivals`]). While no sidebar
+    /// freeze holds its rows (`frozen`), the ids the list no longer shows
+    /// leave the record with it, so the record never grows past the
+    /// sessions the machine still has; under one every arrival stays,
+    /// so a session that returns before the freeze lifts takes its
+    /// first-seen place back.
+    fn list(&mut self, sessions: Vec<SessionInfo>, frozen: bool) {
         let (closed, shown) = sessions
             .into_iter()
             .partition::<Vec<_>, _>(|session| session.closed);
         self.sessions = shown;
-        self.session_arrivals
-            .retain(|id| self.sessions.iter().any(|session| &session.id == id));
         for session in &self.sessions {
             if !self.session_arrivals.contains(&session.id) {
                 self.session_arrivals.push(session.id.clone());
             }
+        }
+        if !frozen {
+            self.session_arrivals
+                .retain(|id| self.sessions.iter().any(|session| &session.id == id));
         }
         self.closed = closed
             .into_iter()
@@ -818,6 +832,16 @@ fn machine<'a>(fingerprint: &str, cx: &'a mut App) -> Option<&'a mut Machine> {
         .list
         .iter_mut()
         .find(|machine| machine.saved.fingerprint == fingerprint)
+}
+
+/// Whether a sidebar freeze holds the machine's session rows
+/// ([`Remote::frozen_machines`]): its arrival record keeps every
+/// session it has seen while one holds them, so a session that leaves
+/// its list and returns before it lifts takes its first-seen place
+/// back, and is pruned to its live sessions while none does.
+fn rows_frozen(fingerprint: &str, cx: &App) -> bool {
+    cx.try_global::<Remote>()
+        .is_some_and(|remote| remote.frozen_machines().borrow().contains(fingerprint))
 }
 
 /// Whether another machine's server opens terminals for this computer, as
@@ -2069,6 +2093,7 @@ pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
         }
         return;
     }
+    let frozen = rows_frozen(fingerprint, cx);
     let Some(machine) = machine(fingerprint, cx) else {
         return;
     };
@@ -2113,7 +2138,7 @@ pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
     }
     match message["type"].as_str() {
         Some("sessions") => {
-            machine.list(pi_rpc::remote::relay::parse_sessions(message));
+            machine.list(pi_rpc::remote::relay::parse_sessions(message), frozen);
             cx.refresh_windows();
             return;
         }
@@ -2955,7 +2980,8 @@ pub(crate) fn serve_this_machine(connection: Connection, sessions: Vec<SessionIn
     let machine = &mut cx.global_mut::<Remote>().machines.list[0];
     machine.connection = Some(Arc::new(connection));
     machine.close_undo = true;
-    machine.list(sessions);
+    // A machine's rows cannot be frozen yet: it has no session list.
+    machine.list(sessions, false);
 }
 
 /// Add `saved` to the list, connected over `connection` after its server's
@@ -2978,7 +3004,8 @@ pub(crate) fn serve_machine(
     machine.engram = plain::runs_engram(hello);
     machine.files = plain::runs_files(hello);
     machine.login = plain::runs_login(hello);
-    machine.list(sessions);
+    // The machine is new to the app: its rows cannot be frozen yet.
+    machine.list(sessions, false);
     cx.global_mut::<Remote>().machines.list.push(machine);
 }
 

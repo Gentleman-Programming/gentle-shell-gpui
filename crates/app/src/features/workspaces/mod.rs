@@ -5,6 +5,7 @@
 //! This module holds the serialized model; `store` reads and writes the file.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::assets::IconName;
@@ -22,6 +23,87 @@ mod tests;
 
 pub use gentle_core::workspaces::{TabStamps, unique_name};
 pub use store::{load, save};
+
+/// A workspace's stable identity: made once when the workspace is created
+/// — or backfilled when a file saved before ids existed loads — and from
+/// then on never re-issued by this process, even after the workspace is
+/// deleted, so two workspaces never share one, whatever their names do
+/// (a rename changes a name; a hand-edited `workspaces.json` can repeat
+/// one, and the loader re-issues the repeat's). The sidebar's freeze and
+/// the switcher's rows key a workspace by it.
+pub type WorkspaceId = u64;
+
+/// The id ceiling: a real id stays strictly below it. Nanoseconds
+/// since the epoch stay below it until the year 2262, so an id at or
+/// above it is a hand-edited file's damage — read like a missing one,
+/// re-issued on load and never reserved — rather than a stamp to keep.
+pub(super) const ID_CEILING: u64 = u64::MAX / 2;
+
+/// The last id this process handed out, and past every id it loaded:
+/// every fresh one is past it, so a clock that steps back never re-issues
+/// an id (a counter added to wall-clock nanoseconds would: 1000 + 0 and
+/// 999 + 1 are both 1000).
+static LAST_ID: AtomicU64 = AtomicU64::new(0);
+
+/// A fresh workspace id: nanoseconds since the epoch, and always past
+/// the last id this process issued or loaded — whichever is further.
+/// Ids only need to be unique within one `workspaces.json`, which a
+/// single app instance writes, and the loader keeps the next one past
+/// every id the file holds, so a new workspace never takes one of
+/// theirs, whatever the clock does.
+pub fn fresh_workspace_id() -> WorkspaceId {
+    fresh_workspace_id_in(&LAST_ID, wall_clock)
+}
+
+/// Nanoseconds since the epoch: the clock behind [`fresh_workspace_id`].
+fn wall_clock() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
+/// The allocator behind [`fresh_workspace_id`] with the last-issued
+/// counter and the clock injected, so a test can run it against its own
+/// counter and step its clock back.
+pub fn fresh_workspace_id_in(last_id: &AtomicU64, mut clock: impl FnMut() -> u64) -> WorkspaceId {
+    // A clock reading at or above the ceiling (a system clock set to
+    // the year 2300, say) is clamped halfway back down the real
+    // range: left alone, every id it handed the backfill would sit
+    // where the loader reads a hand-edited file's damage, and the
+    // backfill would reject one after another, forever. Halfway
+    // leaves the other half of the range to count in, so the clamp
+    // holds however many ids follow.
+    let now = clock().min(ID_CEILING / 2);
+    let mut last = last_id.load(Ordering::Relaxed);
+    loop {
+        // Past the clock, past everything issued, and never 0, which
+        // marks a workspace without an id. The counter only moves up,
+        // so no id this process loaded or issued is ever re-issued —
+        // and it never reaches the ceiling, because the loader
+        // reserves no id at or above it and the clock is clamped below
+        // it, so counting one higher always lands on a real id.
+        let candidate = now.max(last.saturating_add(1)).max(1);
+        match last_id.compare_exchange_weak(last, candidate, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return candidate,
+            Err(current) => last = current,
+        }
+    }
+}
+
+/// Lifts "last issued" past every id the loaded list holds, so no id
+/// this process loaded — or goes on to issue — is ever re-issued, even
+/// after its workspace is deleted: the counter never comes down. An id
+/// at or above the ceiling is never reserved; it's a hand-edited
+/// file's damage, not a stamp.
+pub(super) fn reserve_workspace_ids_in(
+    last_id: &AtomicU64,
+    ids: impl Iterator<Item = WorkspaceId>,
+) {
+    for id in ids.filter(|id| *id != 0 && *id < ID_CEILING) {
+        last_id.fetch_max(id, Ordering::Relaxed);
+    }
+}
 
 /// One pane as saved: enough to build it again.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -60,6 +142,10 @@ pub struct SavedTab {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SavedWorkspace {
+    /// The workspace's stable identity ([`WorkspaceId`]); 0 in files
+    /// saved before ids existed, which [`load`](store) backfills.
+    #[serde(default)]
+    pub id: WorkspaceId,
     pub name: String,
     pub root: PathBuf,
     #[serde(default)]
