@@ -18,6 +18,7 @@ mod status_groups;
 
 pub use keys::bind_keys;
 pub(super) use keys::{TabList, TabListKind};
+pub(super) use machines::Detached;
 
 /// One tab as the sidebar draws it.
 #[derive(Clone)]
@@ -245,6 +246,7 @@ impl Workspace {
     /// the drawn order for the plain list, the grouped sections' own for
     /// theirs.
     pub(super) fn sidebar_spaces_in(&self, order: &[usize], cx: &App) -> Vec<SpaceEntry> {
+        let detached = self.detached_sessions(cx);
         order
             .iter()
             .map(|&index| {
@@ -254,7 +256,7 @@ impl Workspace {
                     name: space.name.clone().into(),
                     mark: Mark::of(space),
                     current: index == self.current && self.selected_machine.is_none(),
-                    activity: self.space_activity(space),
+                    activity: self.space_activity(index, &detached),
                     tabs: space
                         .tabs
                         .iter()

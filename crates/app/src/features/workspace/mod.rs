@@ -723,6 +723,11 @@ pub struct Workspace {
     /// The grouped sections the sidebar draws while Group by is Status,
     /// frozen by workspace name the same way ([`workspace_group`]).
     grouped_view: gentle_core::workspace_groups::FrozenSections,
+    /// The order a run of Next / Previous workspace is walking, captured
+    /// when the run began: a visit updates the stamps the sorted orders
+    /// read, so each step would otherwise re-sort the list under itself
+    /// ([`Workspace::step_workspace`]). `None` outside a run.
+    workspace_cycle: Option<Vec<usize>>,
 }
 
 impl EventEmitter<WorkspaceEvent> for Workspace {}
@@ -810,10 +815,13 @@ impl Workspace {
             cx.observe_global::<workspace_order::Choice>(|this, cx| {
                 this.workspace_order_changed(cx)
             }),
-            // The group-by choice redraws the sidebar the same way.
+            // The group-by choice redraws the sidebar the same way: the
+            // sections take the workspaces the statuses give, and the
+            // always-notify of `workspace_order_changed` covers it — a
+            // keyboard cycle's captured order describes the setting it
+            // began under, so the change ends the run.
             cx.observe_global::<workspace_group::Choice>(|this, cx| {
                 this.workspace_order_changed(cx);
-                cx.notify();
             }),
             // A language chosen later is read again where the tab bar kept what
             // it last read (a title, a brief, the tab search's prompt): the
@@ -881,6 +889,7 @@ impl Workspace {
             workspace_order_view: Default::default(),
             machine_order_views: HashMap::new(),
             grouped_view: Default::default(),
+            workspace_cycle: None,
             overlay: None,
             floating_terminal: None,
             web_shown: Default::default(),

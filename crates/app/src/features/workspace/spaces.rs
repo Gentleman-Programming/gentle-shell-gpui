@@ -41,6 +41,9 @@ impl Workspace {
         self.workspace_order_view.arrived(&name);
         self.grouped_view
             .arrived(gentle_core::workspace_groups::GroupStatus::Idle, &name);
+        // The list changed: a keyboard cycle's captured order no longer
+        // describes it.
+        self.workspace_cycle = None;
         self.spaces.push(Space::new(name, root));
         self.spaces.len() - 1
     }
@@ -163,6 +166,10 @@ impl Workspace {
         // A rename left by switching keeps its name, like a blur.
         self.finish_workspace_rename(true, window, cx);
         let changed = index != self.current;
+        // Another switch (a click, the palette, workspace N) ends a run of
+        // Next / Previous: the next step starts a new one from the order
+        // drawn then.
+        self.workspace_cycle = None;
         self.current = index;
         if !self.spaces[index].tabs.is_empty() {
             let active = self.spaces[index].active;
@@ -187,15 +194,34 @@ impl Workspace {
     /// Next / previous workspace in the order the keyboard walks (the
     /// drawn order, or the drawn sections' own skipping the folded ones
     /// while grouped), wrapping around; with zero or one workspace
-    /// nothing changes.
+    /// nothing changes. A run of them walks the order drawn when the
+    /// run began: a visit updates the stamps the sorted orders read,
+    /// so each step would otherwise re-sort the list it is walking
+    /// (under Last activity, Next, Next would bounce between two
+    /// workspaces and never reach the third). Any other switch, a
+    /// change in the workspace list or in a setting ends the run. A
+    /// workspace the walk doesn't hold — its section folded, its rows
+    /// not on screen — is still left: the step nearest in the
+    /// direction asked is taken ([`Workspace::step_from_folded`]).
     pub(super) fn step_workspace(
         &mut self,
         forward: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let drawn = self.keyboard_workspace_order(cx);
+        let drawn = self
+            .workspace_cycle
+            .take()
+            .unwrap_or_else(|| self.keyboard_workspace_order(cx));
         let Some(at) = drawn.iter().position(|&index| index == self.current) else {
+            // The current workspace sits in a folded section, its rows
+            // not on screen: the walk still leaves it, to the drawn
+            // workspace nearest in the direction asked. The switch above
+            // ends the run; this step keeps it going.
+            if let Some(index) = self.step_from_folded(&drawn, forward, cx) {
+                self.switch_workspace(index, window, cx);
+                self.workspace_cycle = Some(drawn);
+            }
             return;
         };
         let all = vec![true; drawn.len()];
@@ -203,6 +229,8 @@ impl Workspace {
             && let Some(&index) = drawn.get(next)
         {
             self.switch_workspace(index, window, cx);
+            // The switch above ends the run; this step keeps it going.
+            self.workspace_cycle = Some(drawn);
         }
     }
 
@@ -394,13 +422,24 @@ impl Workspace {
             .filter(|(i, _)| *i != index)
             .map(|(_, s)| s.name.as_str());
         let name = workspaces::unique_name(others, &name);
+        let mut committed = None;
         if let Some(space) = self.spaces.get_mut(index) {
             // The freezes key rows by name: re-key both, so the renamed
             // row keeps its frozen place — in the flat order and in its
             // grouped section — instead of dropping to the end.
             self.workspace_order_view.rename(&space.name, &name);
             self.grouped_view.rename(&space.name, &name);
-            space.name = name;
+            space.name = name.clone();
+            committed = Some(name);
+        }
+        // Every committed rename reaches an open switcher from here — the
+        // switcher's own (which stays open), the CLI's (`gsd workspace
+        // rename`) and the sidebar's rename field — so its row takes the
+        // committed name, keeping its place on the next refresh instead of
+        // dropping and appending the renamed workspace as new.
+        if let (Some(name), Some((Overlay::Palette(view), _))) = (committed, &self.overlay) {
+            let view = view.clone();
+            view.update(cx, |view, cx| view.workspace_renamed(index, name, cx));
         }
         self.schedule_save(cx);
         cx.notify();
@@ -469,6 +508,15 @@ impl Workspace {
             self.switch_workspace(next, window, cx);
         }
         let space = self.spaces.remove(index);
+        // The freeze keys rows by name: the deleted workspace's name
+        // leaves it with the row — the flat order's and the grouped
+        // sections' — so a workspace that later reuses the name appends
+        // instead of taking the gone row's frozen place.
+        self.workspace_order_view.removed(&space.name);
+        self.grouped_view.removed(&space.name);
+        // The list changed: a keyboard cycle's captured order no longer
+        // describes it.
+        self.workspace_cycle = None;
         self.remember_folder(space.root.clone());
         self.forget_closed_in(index);
         for tab in space.tabs {
@@ -522,6 +570,9 @@ impl Workspace {
             return;
         }
         self.close_popups(window, cx);
+        // The list is about to move: a keyboard cycle's captured order no
+        // longer describes it.
+        self.workspace_cycle = None;
         let sorted = workspace_order::choice(cx) != WorkspaceOrder::Manual;
         let order = if sorted {
             let drawn = self.drawn_workspace_order(cx);
@@ -1191,6 +1242,121 @@ mod tests {
         );
     }
 
+    /// Next / Previous still leaves a workspace whose section is
+    /// folded — its rows are not on screen, so the walk doesn't hold
+    /// it: the step goes to the drawn workspace nearest in the
+    /// direction asked, wrapping around, and the run it starts walks
+    /// on from there.
+    #[gpui::test]
+    fn next_and_previous_leave_a_workspace_in_a_folded_section(cx: &mut TestAppContext) {
+        use gentle_core::workspace_groups::{GroupStatus, WorkspaceGroupBy};
+
+        use crate::features::workspace::workspace_group;
+        // A (idle) current, its section folded; B working, drawn.
+        cx.update(|cx| {
+            cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status));
+            cx.set_global(workspace_group::Folded(vec![GroupStatus::Idle]));
+        });
+        with_workspace(cx, spaces(&["idle", "working"]), 0, |ws, window, cx| {
+            ws.switch_workspace(1, window, cx);
+            ws.open_tab(
+                PaneKind::Terminal,
+                std::env::temp_dir(),
+                None,
+                None,
+                window,
+                cx,
+            );
+            let panes: Vec<_> = ws.spaces[1].tabs.iter().flat_map(Tab::leaves).collect();
+            ws.panes.get_mut(&panes[0]).unwrap().running = true;
+            ws.switch_workspace(0, window, cx);
+            // Next and previous both reach the only drawn workspace.
+            ws.on_next_workspace(&NextWorkspace, window, cx);
+            assert_eq!(ws.current, 1, "Next leaves the folded section");
+            ws.switch_workspace(0, window, cx);
+            ws.on_prev_workspace(&PrevWorkspace, window, cx);
+            assert_eq!(ws.current, 1, "and so does Previous");
+            // With more drawn sections the step takes the nearest one in
+            // the direction asked: needs (2) comes before working (1),
+            // so previous from the folded idle workspace (0) wraps to
+            // the working one, next reaches the needs-you one first.
+            ws.push_space(Some("needs".into()), std::env::temp_dir());
+            ws.switch_workspace(2, window, cx);
+            ws.open_tab(
+                PaneKind::Terminal,
+                std::env::temp_dir(),
+                None,
+                None,
+                window,
+                cx,
+            );
+            let panes: Vec<_> = ws.spaces[2].tabs.iter().flat_map(Tab::leaves).collect();
+            ws.panes.get_mut(&panes[0]).unwrap().needs_you = true;
+            ws.switch_workspace(0, window, cx);
+            ws.on_next_workspace(&NextWorkspace, window, cx);
+            assert_eq!(
+                ws.current, 2,
+                "next goes to the first drawn workspace after Idle: needs"
+            );
+            ws.switch_workspace(0, window, cx);
+            ws.on_prev_workspace(&PrevWorkspace, window, cx);
+            assert_eq!(
+                ws.current, 1,
+                "previous wraps to the last drawn workspace before Idle: working"
+            );
+        });
+    }
+
+    /// A run of Next / Previous walks the grouped keyboard order —
+    /// the drawn sections', skipping the folded ones — captured when
+    /// the run began: a visit updates the stamps the sorted orders
+    /// read, so each step would otherwise re-sort the list it is
+    /// walking (under Last activity, Next, Next would bounce between
+    /// two workspaces and never reach the third).
+    #[gpui::test]
+    fn a_keyboard_cycle_walks_the_grouped_sections(cx: &mut TestAppContext) {
+        use gentle_core::workspace_groups::{GroupStatus, WorkspaceGroupBy};
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        use crate::features::workspace::workspace_group;
+        use crate::features::workspace::workspace_order;
+        // Three workspaces that need you (A 30, B 20, C 10) and an idle
+        // one, folded away; under Last activity the Needs you section
+        // draws them A, B, C.
+        cx.update(|cx| {
+            cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity));
+            cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status));
+            cx.set_global(workspace_group::Folded(vec![GroupStatus::Idle]));
+        });
+        with_workspace(cx, spaces(&["A", "B", "C", "idle"]), 0, |ws, window, cx| {
+            for at in 0..3 {
+                ws.switch_workspace(at, window, cx);
+                ws.open_tab(
+                    PaneKind::Terminal,
+                    std::env::temp_dir(),
+                    None,
+                    None,
+                    window,
+                    cx,
+                );
+                let panes: Vec<_> = ws.spaces[at].tabs.iter().flat_map(Tab::leaves).collect();
+                ws.panes.get_mut(&panes[0]).unwrap().needs_you = true;
+            }
+            ws.spaces[0].last_active = 30;
+            ws.spaces[1].last_active = 20;
+            ws.spaces[2].last_active = 10;
+            ws.switch_workspace(0, window, cx);
+            // A round of Next visits every drawn workspace once;
+            // the folded idle one is never reached.
+            let mut seen = Vec::new();
+            for _ in 0..3 {
+                ws.on_next_workspace(&NextWorkspace, window, cx);
+                seen.push(ws.current);
+            }
+            assert_eq!(seen, [1, 2, 0], "a round walks the section it began in");
+        });
+    }
+
     /// Renaming a workspace keeps its row where it was drawn, frozen or
     /// not: the freeze keys rows by name, so a rename re-keys it in place
     /// under a sorted order instead of dropping the row to the end, and
@@ -1244,6 +1410,147 @@ mod tests {
                 assert_eq!(ws.spaces[1].name, "Y");
             },
         );
+    }
+
+    /// Renaming behind an open switcher — the way the CLI
+    /// (`gsd workspace rename beta delta`) and the sidebar's rename field
+    /// rename, without going through the switcher — must reach the open
+    /// switcher: its row takes the committed name, so the next refresh
+    /// keeps it at its place (a row's name is its identity) instead of
+    /// dropping it and appending the renamed workspace as new, and Enter
+    /// still opens the workspace the arrows picked.
+    #[gpui::test]
+    fn a_rename_behind_the_switcher_keeps_the_highlighted_row(cx: &mut TestAppContext) {
+        use crate::features::palette::Category;
+
+        use super::super::render::tests::drawn_workspaces;
+        let space = |name: &str| Space::new(name.into(), std::env::temp_dir());
+        let (ws, mut cx) = drawn_workspaces(
+            cx,
+            vec![space("alpha"), space("beta"), space("gamma")],
+            0,
+            1000.,
+            1.,
+        );
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        // The switcher opens on Workspaces; the arrows pick beta.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.open_palette(Category::Workspaces, window, cx)
+            })
+        });
+        draw(&mut cx);
+        cx.simulate_keystrokes("down");
+        draw(&mut cx);
+        // Beta is renamed behind the switcher, not through its own
+        // rename: the CLI's and the sidebar field's commit path.
+        cx.update(|_, cx| ws.update(cx, |ws, cx| ws.rename_workspace(1, "delta".into(), cx)));
+        cx.run_until_parked();
+        // The next background refresh carries the committed names, as the
+        // activity listener does for an open switcher.
+        cx.update(|_, cx| {
+            ws.update(cx, |ws, cx| {
+                if let Some((Overlay::Palette(view), _)) = &ws.overlay {
+                    let (view, rows) = (view.clone(), ws.workspace_rows(cx));
+                    view.update(cx, |view, cx| view.set_workspaces(rows, cx));
+                }
+            })
+        });
+        draw(&mut cx);
+        // Enter opens the workspace the arrows picked: the renamed one,
+        // at the place its row kept.
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        ws.read_with(&cx, |ws, _| {
+            assert_eq!(ws.spaces[1].name, "delta");
+            assert!(ws.overlay.is_none(), "Enter closed the switcher");
+            assert_eq!(
+                ws.current, 1,
+                "Enter opens the renamed workspace, not the row that took its place"
+            );
+        });
+    }
+
+    /// The switcher's own rename keeps working the same way: the row's
+    /// pencil renames the highlighted workspace in place, a typed name
+    /// another workspace has commits a unique one (`beta` → `alpha`
+    /// commits `alpha 2`), and the row follows the committed name — its
+    /// place kept through the next refresh, Enter opening the renamed
+    /// workspace.
+    #[gpui::test]
+    fn the_switchers_own_rename_keeps_the_highlighted_row(cx: &mut TestAppContext) {
+        use crate::features::palette::{Category, PaletteAction, PaletteEvent};
+
+        use super::super::render::tests::drawn_workspaces;
+        let space = |name: &str| Space::new(name.into(), std::env::temp_dir());
+        let (ws, mut cx) = drawn_workspaces(
+            cx,
+            vec![space("alpha"), space("beta"), space("gamma")],
+            0,
+            1000.,
+            1.,
+        );
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        // The switcher opens on Workspaces; the arrows pick beta.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.open_palette(Category::Workspaces, window, cx)
+            })
+        });
+        draw(&mut cx);
+        cx.simulate_keystrokes("down");
+        draw(&mut cx);
+        // The switcher's own rename: its inline field commits the typed
+        // name through the workspace (what its Enter emits), a name another
+        // workspace has commits a unique one (`beta` → `alpha` commits
+        // `alpha 2`), and the workspace tells the open switcher the
+        // committed name.
+        cx.update(|_, cx| {
+            let view = match &ws.read(cx).overlay {
+                Some((Overlay::Palette(view), _)) => view.clone(),
+                _ => panic!("the switcher is open"),
+            };
+            view.update(cx, |_, cx| {
+                cx.emit(PaletteEvent::Run(PaletteAction::RenameWorkspace {
+                    index: 1,
+                    name: "alpha".into(),
+                }))
+            });
+        });
+        cx.run_until_parked();
+        // The next background refresh carries the committed names, as the
+        // activity listener does for an open switcher.
+        cx.update(|_, cx| {
+            ws.update(cx, |ws, cx| {
+                if let Some((Overlay::Palette(view), _)) = &ws.overlay {
+                    let (view, rows) = (view.clone(), ws.workspace_rows(cx));
+                    view.update(cx, |view, cx| view.set_workspaces(rows, cx));
+                }
+            })
+        });
+        draw(&mut cx);
+        // Enter opens the workspace the arrows picked: the renamed one,
+        // under its committed name.
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        ws.read_with(&cx, |ws, _| {
+            assert_eq!(ws.spaces[1].name, "alpha 2");
+            assert!(ws.overlay.is_none(), "Enter closed the switcher");
+            assert_eq!(
+                ws.current, 1,
+                "Enter opens the renamed workspace, not another row claiming its name"
+            );
+        });
     }
 
     /// Workspaces that come while the sidebar is frozen append at the end
@@ -1386,5 +1693,152 @@ mod tests {
             let saved = crate::shared::themes::read_key(&path, "workspaceOrder");
             assert_eq!(saved, Some(serde_json::json!("manual")));
         });
+    }
+
+    /// Repeated Next / Previous workspace walk every workspace once per
+    /// round: a visit updates the stamp the sorted orders read, so each
+    /// step would otherwise re-sort the list it is walking (under Last
+    /// activity, Next, Next would bounce between two workspaces and never
+    /// reach the third). A run walks the order drawn when it began; another
+    /// switch, a change in the workspace list or in the order setting ends
+    /// it.
+    #[gpui::test]
+    fn repeated_next_workspace_walks_the_whole_list(cx: &mut TestAppContext) {
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        use crate::features::workspace::workspace_order;
+        let space = |name: &str, last_active: u64| {
+            let mut space = Space::new(name.into(), std::env::temp_dir());
+            space.last_active = last_active;
+            space
+        };
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        with_workspace(
+            cx,
+            vec![space("A", 30), space("B", 20), space("C", 10)],
+            0,
+            |ws, window, cx| {
+                let mut seen = Vec::new();
+                for _ in 0..3 {
+                    ws.on_next_workspace(&NextWorkspace, window, cx);
+                    seen.push(ws.current);
+                }
+                assert_eq!(seen, [1, 2, 0], "a round visits every workspace");
+                for expected in [2, 1] {
+                    ws.on_prev_workspace(&PrevWorkspace, window, cx);
+                    assert_eq!(ws.current, expected);
+                }
+                // Another switch ends the run: the next step starts a new
+                // one from the order drawn then. The stamps say C was
+                // visited last, B before it, A before that.
+                ws.spaces[0].last_active = 1;
+                ws.spaces[1].last_active = 2;
+                ws.spaces[2].last_active = 3;
+                ws.select_workspace(2, window, cx);
+                ws.on_next_workspace(&NextWorkspace, window, cx);
+                assert_eq!(
+                    ws.current, 1,
+                    "the order drawn now (C, B, A), not the ended run's"
+                );
+            },
+        );
+    }
+
+    /// A deleted workspace's name leaves the frozen order with it: a new
+    /// workspace that reuses the name appends at the end instead of taking
+    /// the gone row's frozen place, and a rename onto the name keeps the
+    /// renamed row's place without drawing any row twice.
+    #[gpui::test]
+    fn a_deleted_workspace_leaves_its_frozen_place(cx: &mut TestAppContext) {
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        use crate::features::workspace::workspace_order;
+        let space = |name: &str, last_active: u64| {
+            let mut space = Space::new(name.into(), std::env::temp_dir());
+            space.last_active = last_active;
+            space
+        };
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        // B goes; another B comes: it appends after C, not between A and C.
+        with_workspace(
+            cx,
+            vec![space("A", 30), space("B", 20), space("C", 10)],
+            0,
+            |ws, window, cx| {
+                ws.workspace_order_hover(true, cx);
+                ws.delete_workspace(1, window, cx);
+                ws.push_space(Some("B".into()), std::env::temp_dir());
+                assert_eq!(
+                    ws.drawn_workspace_order(cx),
+                    vec![0, 1, 2],
+                    "A, C, then the new B — not the deleted B's place"
+                );
+            },
+        );
+        // B goes; A is renamed to B: A's row keeps its place, once.
+        with_workspace(
+            cx,
+            vec![space("A", 30), space("B", 20), space("C", 10)],
+            0,
+            |ws, window, cx| {
+                ws.workspace_order_hover(true, cx);
+                ws.delete_workspace(1, window, cx);
+                ws.rename_workspace(0, "B".into(), cx);
+                assert_eq!(
+                    ws.drawn_workspace_order(cx),
+                    vec![0, 1],
+                    "the renamed row keeps its place, each row once"
+                );
+                assert_eq!(ws.spaces[0].name, "B");
+            },
+        );
+    }
+
+    /// Changing the order setting with the pointer outside the sidebar
+    /// repaints the workspace: unfrozen, the frozen view compares the new
+    /// order against itself and so cannot report the change it must draw.
+    #[gpui::test]
+    fn an_order_setting_change_repaints_without_a_freeze(cx: &mut TestAppContext) {
+        use std::cell::Cell;
+
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        use crate::features::workspace::workspace_order;
+        let space = |name: &str, last_active: u64| {
+            let mut space = Space::new(name.into(), std::env::temp_dir());
+            space.last_active = last_active;
+            space
+        };
+        let captured: Rc<RefCell<Option<Entity<Workspace>>>> = Rc::default();
+        let out = captured.clone();
+        let sink = out.clone();
+        with_workspace(
+            cx,
+            vec![space("A", 10), space("B", 20)],
+            0,
+            move |_, _window, cx| {
+                // No pointer ever entered the sidebar, so no freeze holds.
+                *sink.borrow_mut() = Some(cx.entity());
+            },
+        );
+        drop(out);
+        let workspace = captured.borrow_mut().take().unwrap();
+        let notified = Rc::new(Cell::new(0usize));
+        let seen = notified.clone();
+        // Kept alive past the update: the notify it observes is an
+        // effect, flushed when the update ends.
+        let mut _subscription = None;
+        cx.update(|cx| {
+            _subscription = Some(cx.observe(&workspace, move |_, _| seen.set(seen.get() + 1)));
+            // The setting changes, to an order that differs from the
+            // drawn one: B is the more active one, so it comes first.
+            cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity));
+            workspace.update(cx, |ws, cx| ws.workspace_order_changed(cx));
+        });
+        assert_eq!(
+            notified.get(),
+            1,
+            "the observer repaints even without a frozen snapshot"
+        );
     }
 }

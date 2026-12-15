@@ -295,7 +295,8 @@ impl FrozenSections {
         let before = self.drawn(keys, fresh);
         self.view
             .pointer(over, dragging, true, keys, &section_rows(fresh));
-        before != self.drawn(keys, fresh)
+        let after = self.drawn(keys, fresh);
+        before != after
     }
 
     /// The drag ended, the pointer going up over the list or outside it
@@ -358,6 +359,20 @@ impl FrozenSections {
     pub fn arrived(&mut self, status: GroupStatus, name: &str) {
         self.view.arrived(&FrozenSpace {
             status,
+            name: name.to_string(),
+        });
+    }
+
+    /// A workspace is gone (deleted): its name leaves the frozen
+    /// sections with its row, so a workspace that later reuses the name
+    /// appends to the section its status puts it in instead of taking
+    /// the gone row's frozen place, and a rename onto the name re-keys
+    /// one row, never drawing any row twice. A key's identity is the
+    /// name alone, so the status it carries here is whatever. Not
+    /// frozen: nothing to drop.
+    pub fn removed(&mut self, name: &str) {
+        self.view.removed(&FrozenSpace {
+            status: GroupStatus::Idle,
             name: name.to_string(),
         });
     }
@@ -570,6 +585,31 @@ mod tests {
         );
         // A name that no frozen row carries is nothing to re-key.
         view.rename("gone", "elsewhere");
+    }
+
+    /// A deleted workspace's name leaves the frozen sections with its
+    /// row: a workspace that later reuses the name appends to the end of
+    /// the section its status puts it in instead of taking the gone
+    /// row's frozen place, and no row draws twice.
+    #[test]
+    fn a_deleted_workspace_leaves_the_frozen_sections() {
+        let mut view = FrozenSections::default();
+        // Saved order "a", "b": Idle draws them a, b.
+        let keys = [key("a", GroupStatus::Idle), key("b", GroupStatus::Idle)];
+        let drawn = sections(&[(GroupStatus::Idle, &[0, 1])]);
+        view.pointer(true, false, &keys, &drawn);
+        // "a" is deleted: "b" keeps its row, at the front now, and a new
+        // "a" appends after it — not to the deleted row's frozen place.
+        view.removed("a");
+        let keys = [key("b", GroupStatus::Idle), key("a", GroupStatus::Idle)];
+        let fresh = sections(&[(GroupStatus::Idle, &[0, 1])]);
+        assert_eq!(
+            view.drawn(&keys, &fresh),
+            sections(&[(GroupStatus::Idle, &[0, 1])]),
+            "the survivor keeps its row; the new one appends"
+        );
+        // A name no frozen row carries is nothing to drop.
+        view.removed("gone");
     }
 
     /// While the composition changes under the freeze — a workspace gone,

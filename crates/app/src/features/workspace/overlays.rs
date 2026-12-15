@@ -76,6 +76,10 @@ impl Workspace {
                 PaletteEvent::Close => this.close_overlay(window, cx),
                 PaletteEvent::Run(PaletteAction::RenameWorkspace { index, name }) => {
                     // Renaming happens in place; the switcher stays open.
+                    // The workspace makes the name unique when another one
+                    // has it (`beta` → `alpha` commits `alpha 2`), and
+                    // `rename_workspace` tells the open switcher the
+                    // committed name — as it does for every other rename.
                     this.rename_workspace(*index, name.clone(), cx);
                 }
                 PaletteEvent::Run(action) => {
@@ -90,6 +94,7 @@ impl Workspace {
     /// Every workspace as the switcher lists it, with what its agents do,
     /// in the order they are drawn ([`workspace_order`]).
     pub(super) fn workspace_rows(&self, cx: &App) -> Vec<WorkspaceRow> {
+        let detached = self.detached_sessions(cx);
         self.drawn_workspace_order(cx)
             .into_iter()
             .map(|index| {
@@ -99,7 +104,7 @@ impl Workspace {
                     name: space.name.clone(),
                     tabs: space.tabs.len(),
                     current: index == self.current,
-                    activity: self.space_activity(space),
+                    activity: self.space_activity(index, &detached),
                 }
             })
             .collect()

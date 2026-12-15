@@ -16,6 +16,7 @@
 
 use gentle_core::workspace_groups::{self, FrozenSpace, GroupStatus, WorkspaceGroupBy};
 
+use super::sidebars::Detached;
 use super::*;
 use crate::shared::themes;
 
@@ -89,13 +90,16 @@ impl Workspace {
     /// This computer's workspaces as the grouped freeze reads them: each
     /// with its name — the identity a frozen section keeps — and the
     /// section its agents put it in now, in the saved list's order. The
-    /// failing sessions are looked up once for the whole set.
+    /// failing sessions and the detached ones are looked up once for
+    /// the whole set.
     pub(super) fn group_keys(&self, cx: &App) -> Vec<FrozenSpace> {
         let failed = self.failed_here(cx);
+        let detached = self.detached_sessions(cx);
         self.spaces
             .iter()
-            .map(|space| FrozenSpace {
-                status: self.space_group_status(space, &failed, cx),
+            .enumerate()
+            .map(|(index, space)| FrozenSpace {
+                status: self.space_group_status(index, &failed, &detached, cx),
                 name: space.name.clone(),
             })
             .collect()
@@ -122,31 +126,76 @@ impl Workspace {
         workspace_groups::status_sections(&spaces, super::workspace_order::choice(cx))
     }
 
-    /// The order the keyboard walks workspaces in: the drawn workspace
-    /// order — or, while grouped, the drawn sections' own, skipping the
+    /// The workspaces the keyboard walks while the sidebar draws the
+    /// grouped sections: the drawn sections' own order, skipping the
     /// folded ones (a folded section's rows are not on screen to walk);
-    /// a search opens every section, so none is skipped then. With
-    /// every section folded the keyboard falls back to the flat drawn
-    /// order — the rows are all on screen, only folded away — instead
-    /// of stopping with nothing left to walk. With Group by: None this
-    /// is exactly the drawn order, as before.
-    pub(super) fn keyboard_workspace_order(&self, cx: &App) -> Vec<usize> {
-        if choice(cx) != WorkspaceGroupBy::Status {
-            return self.drawn_workspace_order(cx);
+    /// a search opens every section, so none is skipped then. `None`
+    /// when the sidebar draws no sections: with Group by: None, or the
+    /// compact rail, whose tiles follow the flat drawn order whatever
+    /// the sections and their folds would do.
+    pub(super) fn grouped_keyboard_spaces(&self, cx: &App) -> Option<Vec<usize>> {
+        if choice(cx) != WorkspaceGroupBy::Status || self.tab_list.rail_shown.get() {
+            return None;
         }
         let folded = folded(cx);
         let searching = self.searching(cx);
         let products = self.fresh_workspace_products(cx);
-        let walked: Vec<usize> = self
-            .drawn_group_sections(&products, cx)
+        Some(
+            self.drawn_group_sections(&products, cx)
+                .iter()
+                .filter(|section| searching || !folded.contains(&section.status))
+                .flat_map(|section| section.spaces.iter().copied())
+                .collect(),
+        )
+    }
+
+    /// The order the keyboard walks workspaces in: the drawn workspace
+    /// order — or, while the sidebar draws the grouped sections, the
+    /// sections' own, skipping the folded ones. With every section
+    /// folded the keyboard falls back to the flat drawn order — the
+    /// rows are all on screen, only folded away — instead of stopping
+    /// with nothing left to walk; the tab walk keeps to the drawn
+    /// sections ([`Workspace::listed_tabs`]), which hold nothing then.
+    /// With Group by: None this is exactly the drawn order, as before.
+    pub(super) fn keyboard_workspace_order(&self, cx: &App) -> Vec<usize> {
+        match self.grouped_keyboard_spaces(cx) {
+            Some(walked) if !walked.is_empty() => walked,
+            _ => self.drawn_workspace_order(cx),
+        }
+    }
+
+    /// The workspace a Next / Previous step goes to from the current
+    /// one, which the walk `drawn` doesn't hold — its section folded,
+    /// its rows not on screen: the drawn workspace nearest in the
+    /// direction asked, the first walked one in a section after its
+    /// own going forward (the last in one before it going backward),
+    /// wrapping around to the walk's first (last). A workspace of the
+    /// current one's own section is never on the walk: its section is
+    /// folded, so none of its rows are drawn.
+    pub(super) fn step_from_folded(
+        &self,
+        drawn: &[usize],
+        forward: bool,
+        cx: &App,
+    ) -> Option<usize> {
+        let keys = self.group_keys(cx);
+        let rank = |index: usize| {
+            keys.get(index).and_then(|key| {
+                GroupStatus::ALL
+                    .iter()
+                    .position(|status| *status == key.status)
+            })
+        };
+        let current = rank(self.current)?;
+        let towards: Vec<usize> = drawn
             .iter()
-            .filter(|section| searching || !folded.contains(&section.status))
-            .flat_map(|section| section.spaces.iter().copied())
+            .copied()
+            .filter(|&index| rank(index).is_some_and(|other| forward == (other > current)))
             .collect();
-        if walked.is_empty() {
-            self.drawn_workspace_order(cx)
+        if forward {
+            towards.first().or_else(|| drawn.first()).copied()
         } else {
-            walked
+            towards.last().or_else(|| drawn.last()).copied()
         }
     }
 
@@ -166,36 +215,50 @@ impl Workspace {
             .drawn(&keys, &self.fresh_group_sections(&keys, products, cx))
     }
 
-    /// What section `space` belongs to: an agent waiting for an answer
-    /// or approval, or failed, needs you; one working works; the rest is
-    /// idle. `failed` is this machine's failing sessions, looked up once
-    /// per section set.
+    /// What section workspace `index` belongs to: an agent waiting for
+    /// an answer or approval, or failed, needs you; one working works;
+    /// the rest is idle. `failed` is this machine's failing sessions and
+    /// `detached` its sessions no tab holds, looked up once per section
+    /// set.
     pub(super) fn space_group_status(
         &self,
-        space: &Space,
+        index: usize,
         failed: &[String],
+        detached: &[Detached],
         cx: &App,
     ) -> GroupStatus {
-        let activity = self.space_activity(space);
+        let activity = self.space_activity(index, detached);
         GroupStatus::of_workspace(
             activity.working as u64,
             activity.needs_you as u64,
-            self.space_failed(space, failed, cx),
+            self.space_failed(&self.spaces[index], failed, cx),
         )
     }
 
     /// Whether the server lists one of `space`'s agents as stopped,
-    /// failing.
+    /// failing: an agent a built tab holds — its pane's own, or the one
+    /// floating in its canvas, the same own-or-floating lookup
+    /// [`Workspace::pane_agent`] and [`Workspace::served_here`] use —
+    /// or the session a restored tab not built yet follows through the
+    /// served id its saved pane carries.
     fn space_failed(&self, space: &Space, failed: &[String], cx: &App) -> bool {
         if failed.is_empty() {
             return false;
         }
-        space.tabs.iter().flat_map(Tab::leaves).any(|pane| {
-            self.panes
-                .get(&pane)
-                .and_then(|pane| pane.session.as_ref())
-                .and_then(|session| session.read(cx).served())
-                .is_some_and(|served| failed.iter().any(|id| id == served))
+        let hits = |served: &str| failed.iter().any(|id| id == served);
+        space.tabs.iter().any(|tab| match &tab.state {
+            TabState::Built { tree, .. } => tree.leaves().iter().any(|pane| {
+                self.pane_agent(*pane, cx)
+                    .and_then(|agent| agent.read(cx).served().map(str::to_string))
+                    .is_some_and(|served| hits(&served))
+            }),
+            // A restored tab not built yet has no live panes: the
+            // session its saved pane follows still counts.
+            TabState::Unbuilt(saved) => saved
+                .layout
+                .leaves()
+                .iter()
+                .any(|pane| pane.served.as_deref().is_some_and(hits)),
         })
     }
 }

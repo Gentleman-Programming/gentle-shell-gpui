@@ -724,6 +724,59 @@ mod tests {
         });
     }
 
+    /// Renaming in the switcher to a name another workspace has commits a
+    /// unique one (`beta` → `alpha` becomes `alpha 2`), and a row's name is
+    /// its identity across refreshes: the merge consumes each refreshed
+    /// workspace once, so no two shown rows can claim one workspace, and
+    /// the renamed row follows the name the workspace actually committed,
+    /// keeping its place instead of dropping and appending as new.
+    #[gpui::test]
+    fn a_rename_colliding_with_another_workspace_keeps_one_row_each(cx: &mut TestAppContext) {
+        let row = |index: usize, name: &str| WorkspaceRow {
+            index,
+            name: name.into(),
+            tabs: 1,
+            current: index == 0,
+            activity: Default::default(),
+        };
+        let (view, cx) = open(
+            cx,
+            Category::Workspaces,
+            vec![row(0, "alpha"), row(1, "beta"), row(2, "gamma")],
+            Vec::new(),
+        );
+        view.update_in(cx, |this, window, cx| {
+            // Rename beta to "alpha": another workspace already has the
+            // name, so the workspace commits "alpha 2".
+            this.start_rename(1, window, cx);
+            let (_, state) = this.renaming.as_ref().unwrap().clone();
+            state.update(cx, |state, cx| state.set_value("alpha", window, cx));
+            this.press_enter(window, cx);
+            // What the workspace does with the committed name, before the
+            // next background refresh.
+            this.workspace_renamed(1, "alpha 2".into(), cx);
+            // The background refresh, with the committed names.
+            this.set_workspaces(
+                vec![row(0, "alpha"), row(1, "alpha 2"), row(2, "gamma")],
+                cx,
+            );
+            let rows: Vec<(usize, String)> = this
+                .rows
+                .iter()
+                .filter_map(|row| row.workspace.map(|index| (index, row.title.clone())))
+                .collect();
+            assert_eq!(
+                rows,
+                [
+                    (0, "alpha".into()),
+                    (1, "alpha 2".into()),
+                    (2, "gamma".into()),
+                ],
+                "one row per workspace, the renamed one keeping its place"
+            );
+        });
+    }
+
     /// The details of the rows that run `action`.
     fn details(
         view: &Entity<PaletteView>,

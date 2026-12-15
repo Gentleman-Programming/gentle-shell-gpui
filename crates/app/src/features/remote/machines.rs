@@ -117,6 +117,12 @@ pub struct Machine {
     /// Counts the session lists it sent, so a view can tell its sessions
     /// changed since it last read what bots do.
     sessions_listed: u64,
+    /// Its sessions' ids in the order its lists first brought them in
+    /// ([`Self::list`]): the order a frozen view appends its newcomers
+    /// in, recorded as each list arrives — so a list that re-serves
+    /// before the next draw cannot reorder an earlier arrival — and
+    /// pruned of the ids the latest list no longer has.
+    session_arrivals: Vec<String>,
     /// Live shells reported by the relay since the machine attached.
     pub(crate) terminals: Option<Vec<TerminalInfo>>,
     /// Why its terminals couldn't be listed the last time, until a listing works.
@@ -521,6 +527,15 @@ impl Machine {
         self.sessions_listed
     }
 
+    /// Its sessions' ids in the order its lists first brought them in:
+    /// the order a frozen view appends the sessions that came while it
+    /// holds its rows, recorded as each list arrives ([`Self::list`]) so
+    /// drawing between two lists and not drawing until the second one
+    /// append the same arrivals the same way.
+    pub(crate) fn session_arrivals(&self) -> &[String] {
+        &self.session_arrivals
+    }
+
     pub(crate) fn assignment_runs_online(&self) -> bool {
         self.assignments_online() && self.runs_supported
     }
@@ -689,6 +704,7 @@ impl Machine {
             delete_supported: false,
             daily: HashMap::new(),
             sessions_listed: 0,
+            session_arrivals: Vec::new(),
             terminals: None,
             terminals_error: None,
             terminal_refresh: 0,
@@ -712,11 +728,21 @@ impl Machine {
     }
 
     /// Take `sessions` as its list: the closed ones apart, never shown.
+    /// The ids the list still has keep the place they first drew in its
+    /// arrival order and the ids that are new to it append at the end
+    /// ([`Self::session_arrivals`]).
     fn list(&mut self, sessions: Vec<SessionInfo>) {
         let (closed, shown) = sessions
             .into_iter()
             .partition::<Vec<_>, _>(|session| session.closed);
         self.sessions = shown;
+        self.session_arrivals
+            .retain(|id| self.sessions.iter().any(|session| &session.id == id));
+        for session in &self.sessions {
+            if !self.session_arrivals.contains(&session.id) {
+                self.session_arrivals.push(session.id.clone());
+            }
+        }
         self.closed = closed
             .into_iter()
             .map(|session| (session.id, session.hibernated))
@@ -2713,6 +2739,7 @@ fn unreached(saved: Saved, state: State) -> Machine {
         delete_supported: false,
         daily: HashMap::new(),
         sessions_listed: 0,
+        session_arrivals: Vec::new(),
         terminals: None,
         terminals_error: None,
         terminal_refresh: 0,

@@ -873,4 +873,358 @@ mod tests {
         });
         cx.read(|cx| assert!(workspace_group::folded(cx).is_empty(), "and unfolds again"));
     }
+
+    /// A deleted workspace's name leaves the frozen sections with its
+    /// row: a workspace that later reuses the name appends to the end
+    /// of the section its status puts it in instead of taking the gone
+    /// row's frozen place, and a rename onto the name keeps the renamed
+    /// row's place without drawing any row twice — the grouped side of
+    /// what the flat order's freeze does on delete
+    /// ([`gentle_core::workspace_groups::FrozenSections::removed`]).
+    #[gpui_kit::test]
+    fn a_deleted_workspace_leaves_its_frozen_section_place(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-status-groups-deleted-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let root = scratch.0.clone();
+        // "needs" (30) waits, "gone" (20) and "stays" (10) are idle:
+        // Last activity draws Idle as gone, stays — the deleted row's
+        // frozen place is not its section's last.
+        let spaces = vec![
+            Space::new("needs".into(), root.clone()),
+            Space::new("gone".into(), root.clone()),
+            Space::new("stays".into(), root.clone()),
+        ];
+        type Captured = gpui::Entity<Workspace>;
+        let captured: Rc<RefCell<Option<Captured>>> = Rc::default();
+        let out = captured.clone();
+        with_workspace(cx, spaces, 0, move |_, _, cx| {
+            *out.borrow_mut() = Some(cx.entity());
+        });
+        let workspace = captured.borrow_mut().take().unwrap();
+        cx.update(|cx| {
+            let window = cx.windows()[0];
+            window
+                .update(cx, |_, window, cx| {
+                    workspace.update(cx, |ws, cx| {
+                        ws.open_tab(PaneKind::Terminal, root.clone(), None, None, window, cx);
+                        let panes: Vec<_> =
+                            ws.spaces[0].tabs.iter().flat_map(Tab::leaves).collect();
+                        ws.panes.get_mut(&panes[0]).unwrap().needs_you = true;
+                        ws.spaces[0].last_active = 30;
+                        ws.spaces[1].last_active = 20;
+                        ws.spaces[2].last_active = 10;
+                    });
+                })
+                .unwrap();
+        });
+        cx.update(|cx| cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status)));
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        // The pointer over the sidebar freezes what is drawn: Idle holds
+        // "gone" then "stays".
+        cx.update(|cx| {
+            let window = cx.windows()[0];
+            window
+                .update(cx, |_, _, cx| {
+                    workspace.update(cx, |ws, cx| ws.workspace_order_hover(true, cx))
+                })
+                .unwrap();
+        });
+        // "gone" is deleted and another "gone" created: it appends to
+        // the end of Idle, after "stays" — not to the deleted row's
+        // frozen place before it.
+        cx.update(|cx| {
+            let window = cx.windows()[0];
+            window
+                .update(cx, |_, window, cx| {
+                    workspace.update(cx, |ws, cx| {
+                        ws.delete_workspace(1, window, cx);
+                        ws.push_space(Some("gone".into()), root.clone());
+                    });
+                })
+                .unwrap();
+        });
+        assert_eq!(
+            drawn_names(&workspace, cx),
+            vec![
+                vec!["needs".to_string()],
+                vec!["stays".to_string(), "gone".to_string()],
+            ],
+            "the new \"gone\" appends after \"stays\", once"
+        );
+    }
+
+    /// This machine's server, connected over a socket whose other end
+    /// stays open for the test's life: nothing is sent on it, but
+    /// closing it would read as the server going away. The sessions it
+    /// lists are what the app's status lookups read. (Like the remote
+    /// test helpers, this is `unix` only.)
+    #[cfg(all(test, unix))]
+    fn serve_here(
+        cx: &mut TestAppContext,
+        dir: &std::path::Path,
+        sessions: Vec<pi_rpc::remote::relay::SessionInfo>,
+    ) {
+        use pi_rpc::remote::{Connection, Stream};
+
+        use crate::features::remote;
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        cx.update(|cx| {
+            remote::load(
+                Some(dir.join("settings.json")),
+                Some(dir.join("remote")),
+                false,
+                cx,
+            );
+            remote::serve_this_machine(
+                Connection::plain(Stream::Unix(ours), "here".into()).unwrap(),
+                sessions,
+                cx,
+            );
+            std::mem::forget(theirs);
+        });
+    }
+
+    /// A session left running in the background — its tab closed, its
+    /// detached row still listing under the workspace — is still the
+    /// workspace's agent: what it does counts in the workspace's
+    /// status, and an asleep one stays idle.
+    #[cfg(all(test, unix))]
+    #[gpui_kit::test]
+    fn a_detached_session_counts_in_its_workspaces_status(cx: &mut TestAppContext) {
+        use pi_rpc::remote::relay::Activity as Wire;
+        use pi_rpc::remote::relay::SessionInfo;
+
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-status-groups-detached-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let app_root = scratch.0.join("app");
+        let calm_root = scratch.0.join("calm");
+        std::fs::create_dir_all(&app_root).unwrap();
+        std::fs::create_dir_all(&calm_root).unwrap();
+        let spaces = vec![
+            Space::new("app".into(), app_root.clone()),
+            Space::new("calm".into(), calm_root.clone()),
+        ];
+        type Captured = gpui::Entity<Workspace>;
+        let captured: Rc<RefCell<Option<Captured>>> = Rc::default();
+        let out = captured.clone();
+        with_workspace(cx, spaces, 0, move |_, _, cx| {
+            *out.borrow_mut() = Some(cx.entity());
+        });
+        let workspace = captured.borrow_mut().take().unwrap();
+        // This machine's server lists a waiting session in "app" and an
+        // asleep one in "calm", neither held by a tab.
+        let session = |id: &str, cwd: &std::path::Path| SessionInfo {
+            cwd: Some(cwd.to_string_lossy().into_owned()),
+            ..SessionInfo::named(id, id)
+        };
+        let mut waiter = session("waiter", &app_root);
+        waiter.activity = Some(Wire::Waiting);
+        let mut sleeper = session("sleeper", &calm_root);
+        sleeper.hibernated = true;
+        serve_here(cx, &scratch.0, vec![waiter, sleeper]);
+        cx.update(|cx| cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status)));
+        assert_eq!(
+            drawn(&workspace, cx),
+            vec![
+                (GroupStatus::NeedsYou, vec![0]),
+                (GroupStatus::Idle, vec![1]),
+            ],
+            "the waiting detached session needs you; the asleep one stays idle"
+        );
+    }
+
+    /// A restored tab the server reports failed needs you before it is
+    /// even built: the saved served id its pane carries still counts,
+    /// as it does for the sessions a tab holds
+    /// ([`Workspace::served_here`]).
+    #[cfg(all(test, unix))]
+    #[gpui_kit::test]
+    fn a_failing_restored_tab_needs_you_before_it_is_built(cx: &mut TestAppContext) {
+        use pi_rpc::remote::relay::Activity as Wire;
+        use pi_rpc::remote::relay::SessionInfo;
+
+        use crate::features::workspaces::{SavedPane, SavedTab};
+        use crate::shared::pane::PaneTree;
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-status-groups-unbuilt-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let root = scratch.0.join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        // One workspace with a single tab not built yet, following the
+        // session "s1" the server lists as failed.
+        let mut space = Space::new("app".into(), root.clone());
+        space.tabs.push(Tab {
+            id: 1,
+            pinned: false,
+            state: super::super::super::TabState::Unbuilt(SavedTab {
+                layout: PaneTree::Leaf(SavedPane {
+                    kind: PaneKind::Agent,
+                    cwd: root.clone(),
+                    path: None,
+                    session: None,
+                    title: Some("s1".into()),
+                    served: Some("s1".into()),
+                }),
+                pinned: false,
+                focused: 0,
+                stamps: Default::default(),
+            }),
+        });
+        type Captured = gpui::Entity<Workspace>;
+        let captured: Rc<RefCell<Option<Captured>>> = Rc::default();
+        let out = captured.clone();
+        with_workspace(cx, vec![space], 0, move |_, _, cx| {
+            *out.borrow_mut() = Some(cx.entity());
+        });
+        let workspace = captured.borrow_mut().take().unwrap();
+        let mut failed = SessionInfo::named("s1", "s1");
+        failed.cwd = Some(root.to_string_lossy().into_owned());
+        failed.activity = Some(Wire::Error);
+        failed.error = Some("the agent ended".into());
+        serve_here(cx, &scratch.0, vec![failed]);
+        cx.update(|cx| cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status)));
+        assert_eq!(
+            drawn(&workspace, cx),
+            vec![(GroupStatus::NeedsYou, vec![0])],
+            "the failing session its unbuilt tab follows needs you"
+        );
+    }
+
+    /// A failed canvas agent — the conversation floating over a canvas
+    /// pane, not a session of the pane's own — puts its workspace under
+    /// Needs you too: the failure lookup finds the pane's agent the same
+    /// own-or-floating way [`Workspace::pane_agent`] does.
+    #[cfg(all(test, unix))]
+    #[gpui_kit::test]
+    fn a_failed_canvas_agent_needs_you(cx: &mut TestAppContext) {
+        use gpui_kit::{AppContext, Focusable, Modifiers, point, px};
+        use pi_rpc::remote::relay::Activity as Wire;
+        use pi_rpc::remote::relay::SessionInfo;
+
+        use super::super::super::render::tests::drawn_workspace;
+        use crate::features::canvas::CanvasView;
+        use crate::features::remote;
+        use crate::shared::pane::{PaneFactories, PaneItem};
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-status-groups-canvas-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let root = scratch.0.join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        cx.update(|cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ))
+        });
+        let (workspace, mut cx) =
+            drawn_workspace(cx, Space::new("app".into(), root.clone()), 1280., 1.);
+        // A canvas pane factory like the app's own.
+        cx.update(|_, cx| {
+            let mut factories = PaneFactories::get(cx);
+            factories.canvas = Some(Rc::new(|path, window, cx| {
+                let view = cx.new(|cx| CanvasView::open(path, window, cx));
+                let focus = view.focus_handle(cx);
+                let title = view.clone();
+                PaneItem {
+                    kind: PaneKind::Canvas,
+                    view: view.into(),
+                    focus,
+                    title: Rc::new(move |cx| title.read(cx).title()),
+                    unsaved: None,
+                }
+            }));
+            cx.set_global(factories);
+        });
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        };
+        // A canvas tab opens over a file of its own.
+        let board = root.join("board.json");
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.open_tab(PaneKind::Canvas, board.clone(), None, None, window, cx)
+            })
+        });
+        draw(&mut cx);
+        // The canvas's agent button starts the floating conversation. It
+        // has no debug selector, so the click lands where the canvas
+        // always puts it: the centered tool bar's own place for the
+        // button, read from the pane it floats over.
+        let pane = cx
+            .debug_bounds("workspace-sibling-pane")
+            .expect("the canvas pane is drawn");
+        let bar_half = 262.5;
+        let agent_from_bar_left = 473.;
+        let at = point(
+            pane.center().x + px(agent_from_bar_left - bar_half),
+            pane.bottom() - px(36.),
+        );
+        cx.simulate_click(at, Modifiers::none());
+        draw(&mut cx);
+        // The agent runs on this machine's server as "c1", which the
+        // server lists as failed.
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                let pane = ws.focused_pane().expect("the canvas pane");
+                let canvas = ws.canvas_view(pane).expect("a canvas pane");
+                let agent = canvas
+                    .read(cx)
+                    .agent_session()
+                    .expect("the floating agent started");
+                agent.update(cx, |session, _| session.follow_served(Some("c1".into())));
+            })
+        });
+        let mut failed = SessionInfo::named("c1", "c1");
+        failed.cwd = Some(root.to_string_lossy().into_owned());
+        failed.activity = Some(Wire::Error);
+        failed.error = Some("the agent ended".into());
+        // The drawn-window test's context differs, so it sets the socket
+        // up itself, the same way the helper does.
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        cx.update(|_, cx| {
+            remote::load(
+                Some(scratch.0.join("settings.json")),
+                Some(scratch.0.join("remote")),
+                false,
+                cx,
+            );
+            remote::serve_this_machine(
+                pi_rpc::remote::Connection::plain(
+                    pi_rpc::remote::Stream::Unix(ours),
+                    "here".into(),
+                )
+                .unwrap(),
+                vec![failed],
+                cx,
+            );
+            std::mem::forget(theirs);
+        });
+        cx.update(|_, cx| cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status)));
+        let sections = workspace.read_with(&cx, |ws, cx| {
+            let products = ws.fresh_workspace_products(cx);
+            ws.drawn_group_sections(&products, cx)
+                .into_iter()
+                .map(|section| (section.status, section.spaces))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            sections,
+            vec![(GroupStatus::NeedsYou, vec![0])],
+            "the failed canvas agent needs you"
+        );
+    }
 }

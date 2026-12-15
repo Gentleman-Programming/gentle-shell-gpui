@@ -51,8 +51,10 @@ pub(in super::super) struct TabList {
     pub(in super::super) strip: ScrollHandle,
     /// The compact rail's scroll.
     pub(super) rail: ScrollHandle,
-    /// Whether the last drawn navigator was the compact rail.
-    pub(super) rail_shown: Cell<bool>,
+    /// Whether the last drawn navigator was the compact rail — the
+    /// presentation the keyboard shortcuts follow while grouped
+    /// ([`Workspace::grouped_keyboard_spaces`]).
+    pub(in crate::features::workspace) rail_shown: Cell<bool>,
     /// Where each tab row was last drawn, by tab id.
     rows: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
     /// Rows to keep in place while tabs change place, at most one per
@@ -160,10 +162,18 @@ impl Workspace {
     }
 
     /// The tabs on screen, in the order the Accordion draws them: the
-    /// drawn sections' own while grouped, skipping the folded ones.
+    /// drawn sections' own while grouped, skipping the folded ones —
+    /// and only the sections' rows, never the flat fallback the
+    /// workspace shortcuts take when every section is folded: tab
+    /// browsing highlights and opens only tabs the sidebar draws, and a
+    /// folded section draws no row at all.
     fn listed_tabs(&self, cx: &App) -> Vec<TabEntry> {
         let searching = self.searching(cx);
-        self.keyboard_workspace_order(cx)
+        let spaces = match self.grouped_keyboard_spaces(cx) {
+            Some(walked) => walked,
+            None => self.drawn_workspace_order(cx),
+        };
+        spaces
             .into_iter()
             .filter(|space| searching || self.sidebar_space_listed(*space))
             .flat_map(|space| self.accordion_tabs(space, cx))
@@ -1055,6 +1065,85 @@ mod tests {
         });
         draw(cx);
         assert_eq!(listed(&ws, cx), vec![21, 22]);
+    }
+
+    /// Tab browsing reaches only the tabs the sidebar draws: with
+    /// every section folded — headers only, no row on screen — there
+    /// is nothing to browse, unlike the workspace shortcuts, which
+    /// fall back to the flat drawn order (the rows are all there,
+    /// only folded away).
+    #[::gpui::test]
+    fn with_every_section_folded_tab_browsing_has_nothing_to_walk(cx: &mut TestAppContext) {
+        use gentle_core::workspace_groups::{GroupStatus, WorkspaceGroupBy};
+
+        use crate::features::workspace::workspace_group;
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        cx.update(|_, cx| {
+            cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status));
+            cx.set_global(workspace_group::Folded(GroupStatus::ALL.to_vec()));
+        });
+        draw(cx);
+        press(cx, "ctrl-alt-w");
+        assert_eq!(
+            highlighted(&ws, cx),
+            None,
+            "no tab is on screen to highlight"
+        );
+        // The arrows find nothing and Enter opens nothing.
+        press(cx, "down down");
+        assert_eq!(highlighted(&ws, cx), None);
+        press(cx, "enter");
+        assert_eq!(shown(&ws, cx), 11, "nothing opened");
+        ws.read_with(cx, |ws, _| {
+            assert!(ws.tab_list.browsing(), "browsing stays, with nothing in it");
+        });
+        press(cx, "escape");
+    }
+
+    /// While grouped, the workspace shortcuts follow what the sidebar
+    /// draws: the compact rail draws no sections and no folds — its
+    /// tiles keep the flat drawn order — so its Next / Previous and
+    /// workspace N walk that order, saved folds notwithstanding.
+    #[::gpui::test]
+    fn grouped_shortcuts_follow_the_compact_rails_order(cx: &mut TestAppContext) {
+        use gentle_core::workspace_groups::{GroupStatus, WorkspaceGroupBy};
+
+        use crate::features::workspace::workspace_group;
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        // A (workspace 0) works; B (1) is idle.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.activate(0, window, cx);
+                if let Some(pane) = ws.focused_pane() {
+                    ws.panes.get_mut(&pane).unwrap().running = true;
+                }
+            })
+        });
+        cx.update(|_, cx| {
+            cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status));
+            cx.set_global(workspace_group::Folded(vec![GroupStatus::Idle]));
+        });
+        draw(cx);
+        // The expanded sidebar: the keyboard walks the drawn sections,
+        // skipping the folded Idle one.
+        ws.read_with(cx, |ws, cx| {
+            assert_eq!(ws.keyboard_workspace_order(cx), vec![0]);
+        });
+        // The compact rail: the flat drawn order, folds ignored.
+        ws.update(cx, |ws, cx| ws.set_sidebar_compact(true, cx));
+        draw(cx);
+        ws.read_with(cx, |ws, _| {
+            assert!(ws.tab_list.rail_shown.get(), "the rail is the navigator");
+        });
+        ws.read_with(cx, |ws, cx| {
+            assert_eq!(
+                ws.keyboard_workspace_order(cx),
+                vec![0, 1],
+                "the rail's shortcuts follow its tiles' order"
+            );
+        });
     }
 
     /// The shown workspace, folded, opens only while browsing; a folded one
