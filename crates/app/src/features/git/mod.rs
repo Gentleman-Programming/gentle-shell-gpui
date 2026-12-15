@@ -389,15 +389,27 @@ pub(crate) mod tests {
                     }
                     let id = text(&exec["id"]);
                     let answer = match command.output() {
-                        Ok(out) => wire::exec_result(
-                            &id,
-                            &ExecOutput {
-                                code: out.status.code(),
-                                stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-                                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-                                truncated: false,
-                            },
-                        ),
+                        Ok(out) => {
+                            // Mirror the real server's per-stream limit: tests
+                            // must see a cut full-context diff when its short
+                            // patch would still fit over the same connection.
+                            let limit = wire::EXEC_OUTPUT_LIMIT;
+                            wire::exec_result(
+                                &id,
+                                &ExecOutput {
+                                    code: out.status.code(),
+                                    stdout: String::from_utf8_lossy(
+                                        &out.stdout[..out.stdout.len().min(limit)],
+                                    )
+                                    .into_owned(),
+                                    stderr: String::from_utf8_lossy(
+                                        &out.stderr[..out.stderr.len().min(limit)],
+                                    )
+                                    .into_owned(),
+                                    truncated: out.stdout.len() > limit || out.stderr.len() > limit,
+                                },
+                            )
+                        }
                         Err(error) => wire::exec_error(&id, &error.to_string()),
                     };
                     theirs.send(&answer).unwrap();

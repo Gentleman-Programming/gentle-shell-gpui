@@ -1036,6 +1036,20 @@ pub fn workspace_screen(width: Option<f32>) -> (Div, Div) {
     (backdrop, panel)
 }
 
+/// [`workspace_screen`] edge to edge: no backdrop padding, square corners,
+/// no border or shadow. Only the Review uses it, when maximized; the caller
+/// also places it over the activity rails (workspace `render.rs`).
+pub fn workspace_screen_maximized() -> (Div, Div) {
+    let backdrop = div().absolute().inset_0().flex();
+    let panel = div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .bg(screen_bg())
+        .overflow_hidden();
+    (backdrop, panel)
+}
+
 /// Header row for [`screen`] panels.
 pub fn screen_header() -> Div {
     div()
