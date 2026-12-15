@@ -1429,6 +1429,13 @@ impl TerminalView {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        // A press whose button is no longer held is stale (the pane never saw
+        // its release — it wasn't painted while the button went, as on a tab
+        // switch): drop it so a later drag can't anchor a selection at the
+        // old cell.
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.link_press = None;
+        }
         let cell = self.grid_cell(event.position);
         if let Some((gesture, point, side, _)) = self.link_press.as_mut() {
             gesture.track(cell);
@@ -2282,22 +2289,25 @@ impl Render for TerminalView {
 
         // While a link press waits for its release, the pointer is watched
         // across the whole window: the pane's own move listener only hears it
-        // while it stays over the pane, so a press that leaves the pane and
-        // comes back to the cell it started in must still count as a drag,
-        // never as the click that opens the link.
-        let link_follow = self.link_press.is_some().then(|| {
+        // while it stays over the pane. The follower is painted before any
+        // press exists, so a press that leaves the pane before the next
+        // redraw still counts as moved, and an outside move drags the
+        // selection from the press point, as the in-pane move would — so a
+        // press on a link that moves straight out and releases outside
+        // selects text instead of doing nothing.
+        let link_follow = {
             let entity = cx.entity();
             let geometry = self.geometry.clone();
             canvas(
                 |_, _, _| {},
                 move |_, _, window, _| {
-                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                         if phase == DispatchPhase::Bubble
                             && !geometry.borrow().contains(event.position)
                         {
-                            entity.update(cx, |this, _cx| {
-                                if let Some((gesture, _, _, _)) = this.link_press.as_mut() {
-                                    gesture.track(None);
+                            entity.update(cx, |this, cx| {
+                                if this.link_press.is_some() {
+                                    this.on_mouse_move(event, window, cx);
                                 }
                             });
                         }
@@ -2306,7 +2316,7 @@ impl Render for TerminalView {
             )
             .absolute()
             .size_0()
-        });
+        };
 
         let terminal = div()
             .id("terminal")
@@ -2338,7 +2348,7 @@ impl Render for TerminalView {
                 this.drop_paths(std::slice::from_ref(&drag.path), window, cx);
             }))
             .child(grid)
-            .when_some(link_follow, |this, follow| this.child(follow))
+            .child(link_follow)
             .when_some(self.error.clone(), |this, error| {
                 this.child(
                     div()
@@ -2422,9 +2432,9 @@ mod tests {
     use crate::features::files::FileDrag;
     use gpui_kit::component::h_flex;
     use gpui_kit::{
-        AppContext as _, Bounds, InteractiveElement as _, IntoElement, Modifiers, MouseButton,
-        ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
-        VisualTestContext, Window, div, point, px, size,
+        AppContext as _, Bounds, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+        StatefulInteractiveElement as _, Styled as _, VisualTestContext, Window, div, point, px,
+        size,
     };
     use rio_vt::ansi::CursorShape;
     use rio_vt::ansi::graphics::{KITTY_PLACEHOLDER, UpdateQueues};
@@ -2530,9 +2540,12 @@ mod tests {
     }
 
     /// The pane's platform's link modifier: ⌘ on macOS, Ctrl elsewhere.
+    /// `Modifiers` and `MouseButton` are spelled in full here: every use sits
+    /// in a test gated to Linux and macOS, and a bare import would be an
+    /// unused import on Windows's clippy run.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn link_modifier(cx: &mut gpui_kit::VisualTestContext) -> Modifiers {
-        cx.update(|_, cx| Modifiers::secondary_key(cx))
+    fn link_modifier(cx: &mut gpui_kit::VisualTestContext) -> gpui_kit::Modifiers {
+        cx.update(|_, cx| gpui_kit::Modifiers::secondary_key(cx))
     }
 
     /// A modifier-click on a plain-text URL opens exactly the URL, not the
@@ -2554,7 +2567,7 @@ mod tests {
     fn a_plain_click_on_a_link_opens_nothing(cx: &mut gpui::TestAppContext) {
         let (_, mut cx, origin, cell) = link_pane(cx, "see https://example.test/x end");
         let at = cell_center(origin, cell, 6.);
-        cx.simulate_click(at, Modifiers::none());
+        cx.simulate_click(at, gpui_kit::Modifiers::none());
         assert_eq!(cx.opened_url(), None, "a plain click opens nothing");
     }
 
@@ -2566,9 +2579,9 @@ mod tests {
         let at = cell_center(origin, cell, 6.);
         let to = at + point(cell.width * 3., px(0.));
         let modifier = link_modifier(&mut cx);
-        cx.simulate_mouse_down(at, MouseButton::Left, modifier);
-        cx.simulate_mouse_move(to, MouseButton::Left, modifier);
-        cx.simulate_mouse_up(to, MouseButton::Left, modifier);
+        cx.simulate_mouse_down(at, gpui_kit::MouseButton::Left, modifier);
+        cx.simulate_mouse_move(to, gpui_kit::MouseButton::Left, modifier);
+        cx.simulate_mouse_up(to, gpui_kit::MouseButton::Left, modifier);
         assert_eq!(cx.opened_url(), None, "a drag opens nothing");
         let selected = cx.update(|_, cx| view.read(cx).term.lock().selection_to_string());
         assert!(
@@ -2586,9 +2599,9 @@ mod tests {
         let at = cell_center(origin, cell, 6.);
         let jitter = at + point(px(1.), px(0.));
         let modifier = link_modifier(&mut cx);
-        cx.simulate_mouse_down(at, MouseButton::Left, modifier);
-        cx.simulate_mouse_move(jitter, MouseButton::Left, modifier);
-        cx.simulate_mouse_up(jitter, MouseButton::Left, modifier);
+        cx.simulate_mouse_down(at, gpui_kit::MouseButton::Left, modifier);
+        cx.simulate_mouse_move(jitter, gpui_kit::MouseButton::Left, modifier);
+        cx.simulate_mouse_up(jitter, gpui_kit::MouseButton::Left, modifier);
         assert_eq!(cx.opened_url().as_deref(), Some("https://example.test/x"));
         let selection = cx.update(|_, cx| view.read(cx).term.lock().selection.is_none());
         assert!(
@@ -2605,9 +2618,13 @@ mod tests {
         let (view, mut cx, origin, cell) = link_pane(cx, "see https://example.test/x end");
         let from = cell_center(origin, cell, 0.);
         let to = cell_center(origin, cell, 2.);
-        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
-        cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
-        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_down(
+            from,
+            gpui_kit::MouseButton::Left,
+            gpui_kit::Modifiers::none(),
+        );
+        cx.simulate_mouse_move(to, gpui_kit::MouseButton::Left, gpui_kit::Modifiers::none());
+        cx.simulate_mouse_up(to, gpui_kit::MouseButton::Left, gpui_kit::Modifiers::none());
         let selected = cx.update(|_, cx| view.read(cx).term.lock().selection_to_string());
         assert!(
             selected.is_some_and(|text| !text.is_empty()),
@@ -2621,6 +2638,108 @@ mod tests {
         assert!(selection, "opening the link clears the selection");
     }
 
+    /// A press that no longer has its button held is stale (the pane never
+    /// saw the release — it wasn't painted while the button went, as on a
+    /// tab switch): once the pointer moves over the pane with no button
+    /// pressed, the press is dropped, so a later drag that starts elsewhere
+    /// cannot anchor a selection at the old cell.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_stale_press_does_not_anchor_a_later_drag(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, origin, cell) = link_pane(cx, "see https://example.test/x end");
+        let at = cell_center(origin, cell, 6.);
+        let hover = cell_center(origin, cell, 2.);
+        let drag = cell_center(origin, cell, 9.);
+        let modifier = link_modifier(&mut cx);
+        cx.simulate_mouse_down(at, gpui_kit::MouseButton::Left, modifier);
+        // The button is released where the pane doesn't hear it; the pointer
+        // then crosses the pane with no button held.
+        cx.simulate_mouse_move(hover, None, gpui_kit::Modifiers::none());
+        // A drag that started elsewhere crosses the pane with the button held.
+        cx.simulate_mouse_move(
+            drag,
+            gpui_kit::MouseButton::Left,
+            gpui_kit::Modifiers::none(),
+        );
+        cx.simulate_mouse_up(
+            drag,
+            gpui_kit::MouseButton::Left,
+            gpui_kit::Modifiers::none(),
+        );
+        let selected = cx.update(|_, cx| view.read(cx).term.lock().selection_to_string());
+        assert!(
+            selected.is_none(),
+            "a stale press must not anchor a selection"
+        );
+    }
+
+    /// A link press is followed by the frame painted before it began: the
+    /// pointer can leave the pane and return before the press's own
+    /// redraw, and that still counts as a drag, never the click that opens
+    /// the link.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_press_that_leaves_the_pane_before_its_redraw_still_counts_as_moved(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::InputEvent as _;
+
+        let (_, mut cx, origin, cell) = link_pane(cx, "see https://example.test/x end");
+        let at = cell_center(origin, cell, 6.);
+        let outside = at + point(cell.width * 200., cell.height * 200.);
+        let modifier = link_modifier(&mut cx);
+        // Press, leave, return and release within one window update: no
+        // redraw runs in between, so only a follower painted before the
+        // press can see the pointer leave.
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                gpui_kit::MouseDownEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::MouseMoveEvent {
+                    position: outside,
+                    modifiers: modifier,
+                    pressed_button: Some(gpui_kit::MouseButton::Left),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::MouseMoveEvent {
+                    position: at,
+                    modifiers: modifier,
+                    pressed_button: Some(gpui_kit::MouseButton::Left),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::MouseUpEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url(),
+            None,
+            "a press that left the pane before its redraw opens nothing"
+        );
+    }
+
     /// A press that leaves the pane and comes back to the cell it started
     /// in is a drag, not the click that opens the link: the pane's own move
     /// listener only hears the pointer while it stays over the pane.
@@ -2631,14 +2750,35 @@ mod tests {
         let at = cell_center(origin, cell, 6.);
         let outside = at + point(cell.width * 200., cell.height * 200.);
         let modifier = link_modifier(&mut cx);
-        cx.simulate_mouse_down(at, MouseButton::Left, modifier);
-        cx.simulate_mouse_move(outside, MouseButton::Left, modifier);
-        cx.simulate_mouse_move(at, MouseButton::Left, modifier);
-        cx.simulate_mouse_up(at, MouseButton::Left, modifier);
+        cx.simulate_mouse_down(at, gpui_kit::MouseButton::Left, modifier);
+        cx.simulate_mouse_move(outside, gpui_kit::MouseButton::Left, modifier);
+        cx.simulate_mouse_move(at, gpui_kit::MouseButton::Left, modifier);
+        cx.simulate_mouse_up(at, gpui_kit::MouseButton::Left, modifier);
         assert_eq!(
             cx.opened_url(),
             None,
             "a press that left the pane opens nothing"
+        );
+    }
+
+    /// A link press dragged straight out of the pane selects text from the
+    /// press point, as an in-pane drag would: releasing outside leaves the
+    /// link's text selected instead of doing nothing.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_link_press_dragged_out_of_the_pane_selects_text(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, origin, cell) = link_pane(cx, "see https://example.test/x end");
+        let at = cell_center(origin, cell, 6.);
+        let outside = at + point(cell.width * 200., cell.height * 200.);
+        let modifier = link_modifier(&mut cx);
+        cx.simulate_mouse_down(at, gpui_kit::MouseButton::Left, modifier);
+        cx.simulate_mouse_move(outside, gpui_kit::MouseButton::Left, modifier);
+        cx.simulate_mouse_up(outside, gpui_kit::MouseButton::Left, modifier);
+        assert_eq!(cx.opened_url(), None, "a press dragged out opens nothing");
+        let selected = cx.update(|_, cx| view.read(cx).term.lock().selection_to_string());
+        assert!(
+            selected.is_some_and(|text| !text.is_empty()),
+            "the drag out of the pane selects the link's text"
         );
     }
 

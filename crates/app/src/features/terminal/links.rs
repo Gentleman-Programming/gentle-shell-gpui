@@ -3,6 +3,9 @@
 //! The rule favors opening nothing over guessing: an OSC 8 hyperlink opens
 //! its explicit destination, and plain text opens only a whole
 //! whitespace-delimited token that is unmistakably a single HTTP(S) URL.
+//! These pure URL rules live here rather than in gentle-core because they
+//! parse with the `http` crate's authority type, which core doesn't depend
+//! on.
 
 use super::Listener;
 use rio_vt::crosswords::Crosswords;
@@ -12,7 +15,8 @@ use rio_vt::crosswords::square::Wide;
 
 /// An absolute HTTP(S) URL with a well-formed authority. A host outside
 /// ASCII never opens: the authority parser rejects it. Its punycode form,
-/// an `xn--` host, is plain ASCII and opens.
+/// an `xn--` host, is plain ASCII and opens. An authority carrying `@`
+/// (userinfo) never opens either: it can disguise the real host.
 fn valid_http(uri: &str) -> bool {
     let scheme = uri
         .get(..8)
@@ -28,6 +32,9 @@ fn valid_http(uri: &str) -> bool {
         return false;
     }
     let authority = authority(uri);
+    if authority.contains('@') {
+        return false;
+    }
     let Ok(parsed) = authority.parse::<ureq::http::uri::Authority>() else {
         return false;
     };
@@ -50,15 +57,19 @@ fn valid_http(uri: &str) -> bool {
         // after `]` (`https://[::1]foo/x`) is not a host the way it reads.
         return match host_port.split_once(']') {
             Some((_, "")) => true,
-            Some((_, tail)) => tail
-                .strip_prefix(':')
-                .is_some_and(|port| !port.is_empty() && port.parse::<u16>().is_ok()),
+            Some((_, tail)) => tail.strip_prefix(':').is_some_and(valid_port),
             None => false,
         };
     }
     host_port
         .split_once(':')
-        .is_none_or(|(_, port)| !port.is_empty() && port.parse::<u16>().is_ok())
+        .is_none_or(|(_, port)| valid_port(port))
+}
+
+/// A port reads as digits only: `+80` parses as a u16, but it is not a
+/// port the way it reads.
+fn valid_port(port: &str) -> bool {
+    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
 }
 
 fn authority(uri: &str) -> &str {
@@ -68,17 +79,19 @@ fn authority(uri: &str) -> &str {
 }
 
 /// A whole plain-text token that can only mean one destination. Trailing
-/// punctuation and wrapper characters could belong to the surrounding prose,
-/// a second scheme could start a competing link, and userinfo can disguise
-/// the real host, so any of them leaves the token inactive.
+/// punctuation and wrapper characters could belong to the surrounding prose
+/// and a second scheme could start a competing link, so any of them leaves
+/// the token inactive.
 fn plain_url(token: &str) -> bool {
     let lower = token.to_ascii_lowercase();
     let schemes = lower.matches("http://").count() + lower.matches("https://").count();
     (lower.starts_with("http://") || lower.starts_with("https://"))
         && schemes == 1
-        && !token.ends_with(['.', ',', ';', ':', '!', '?', '\'', '"', ')', ']', '}', '>'])
+        && !token.ends_with([
+            '.', ',', ';', ':', '!', '?', '\'', '"', ')', ']', '}', '>', '…', '”', '’', '»', '」',
+            '』', '）', '】', '．', '，', '；', '：', '！', '？',
+        ])
         && !token.contains(['<', '>', '"', '`', '{', '}', '|', '\\', '\0'])
-        && !authority(token).contains('@')
         && valid_http(token)
 }
 
@@ -258,6 +271,24 @@ mod tests {
         }
     }
 
+    /// The same closing punctuation in other scripts, and the ellipsis, read
+    /// as prose around a quoted URL, so a plain token ending in one of them
+    /// stays inert; inside the token the character is just part of the path.
+    #[test]
+    fn unicode_trailing_punctuation_never_opens() {
+        let url = "https://example.test/build";
+        for suffix in [
+            '…', '"', '\'', '»', '」', '』', '）', '】', '．', '，', '；', '：', '！', '？',
+        ] {
+            never_opens(&format!("{url}{suffix}"));
+            never_opens(&format!("See {url}{suffix} Next"));
+        }
+        for mid in ["https://example.test/a…b", "https://example.test/x”y"] {
+            let term = terminal(mid, 120);
+            assert_eq!(at(&term, 0, 0).as_deref(), Some(mid));
+        }
+    }
+
     #[test]
     fn competing_disguised_or_malformed_urls_never_open() {
         for text in [
@@ -267,6 +298,7 @@ mod tests {
             "https://user@example.test/x",
             "https://trusted.test)@other.test/path",
             "https://example.test:99999/x",
+            "https://example.test:+80/x",
             "https://example.test:/x",
             "https://[::1/x",
             "https://[::1]foo/x",
@@ -290,6 +322,20 @@ mod tests {
         }
         let term = terminal(&osc("file:///etc/hosts", label), 120);
         for col in 0..label.len() {
+            assert_eq!(at(&term, 0, col), None, "{col}");
+        }
+        // Userinfo can disguise the real host whatever the label reads: an
+        // OSC 8 destination carrying a `user@` part opens nothing, exactly
+        // like the plain-text token that carries one.
+        let disguised = "https://github.com@evil.test/";
+        let term = terminal(&osc(disguised, "https://github.com/login"), 120);
+        for col in 0.."https://github.com/login".len() {
+            assert_eq!(at(&term, 0, col), None, "{col}");
+        }
+        // A port is digits only: `+80` parses as a u16, but it is not a
+        // port the way it reads.
+        let term = terminal(&osc("https://example.test:+80/x", "click"), 120);
+        for col in 0..5 {
             assert_eq!(at(&term, 0, col), None, "{col}");
         }
         let term = terminal(
