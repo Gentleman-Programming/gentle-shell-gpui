@@ -102,14 +102,18 @@ impl Workspace {
         });
         let here = implicit.is_some();
         let distro = implicit.and_then(|m| m.saved.wsl()).map(str::to_string);
-        let listed_cwd = implicit.and_then(|machine| {
+        // A distro's server reports its own paths: the tab needs the ones
+        // this computer reaches.
+        let listed = implicit.and_then(|machine| {
             let listed = machine.sessions.iter().find(|s| s.id == at.session)?;
-            let cwd = listed.cwd.as_deref()?;
-            Some(gentle_core::remote_machines::host_folder(
-                &machine.saved,
-                cwd,
+            let here =
+                |path: &String| gentle_core::remote_machines::host_folder(&machine.saved, path);
+            Some((
+                listed.cwd.as_ref().map(here),
+                listed.session_file.as_ref().map(here),
             ))
         });
+        let (listed_cwd, listed_file) = listed.unwrap_or_default();
         match self.workspace_holding(listed_cwd.as_deref()) {
             Some(index) if index != self.current => self.switch_workspace(index, window, cx),
             Some(_) => {}
@@ -124,8 +128,10 @@ impl Workspace {
         }
         let cwd = listed_cwd.map_or_else(|| self.root(), PathBuf::from);
         let session = if here && !attach_only {
+            let file = listed_file.map(PathBuf::from);
             cx.new(|cx| {
-                let mut session = SessionView::new_served(cwd.clone(), at.session, window, cx);
+                let mut session =
+                    SessionView::new_served(cwd.clone(), at.session, file, window, cx);
                 // Its agent stays the distro's server's whatever backend
                 // new tabs use (a session in `/mnt/c/…`).
                 if let Some(distro) = distro {
