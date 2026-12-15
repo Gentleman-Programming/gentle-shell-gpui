@@ -16,14 +16,11 @@ use rio_vt::crosswords::square::Wide;
 /// An absolute HTTP(S) URL with a well-formed authority. A host outside
 /// ASCII never opens: the authority parser rejects it. Its punycode form,
 /// an `xn--` host, is plain ASCII and opens. An authority carrying `@`
-/// (userinfo) never opens either: it can disguise the real host.
+/// (userinfo) never opens either: it can disguise the real host. The
+/// scheme reads lowercase only, as the browser routing that opens the
+/// link accepts it.
 fn valid_http(uri: &str) -> bool {
-    let scheme = uri
-        .get(..8)
-        .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
-        || uri
-            .get(..7)
-            .is_some_and(|s| s.eq_ignore_ascii_case("http://"));
+    let scheme = uri.starts_with("https://") || uri.starts_with("http://");
     if !scheme
         || uri
             .chars()
@@ -51,17 +48,18 @@ fn valid_http(uri: &str) -> bool {
     {
         return false;
     }
-    let host_port = authority.rsplit('@').next().unwrap_or("");
-    if host_port.starts_with('[') {
+    // The authority carries no `@` (rejected above), so it is itself
+    // the host and port.
+    if authority.starts_with('[') {
         // The address itself, or one followed by a `:port`: anything else
         // after `]` (`https://[::1]foo/x`) is not a host the way it reads.
-        return match host_port.split_once(']') {
+        return match authority.split_once(']') {
             Some((_, "")) => true,
             Some((_, tail)) => tail.strip_prefix(':').is_some_and(valid_port),
             None => false,
         };
     }
-    host_port
+    authority
         .split_once(':')
         .is_none_or(|(_, port)| valid_port(port))
 }
@@ -88,8 +86,8 @@ fn plain_url(token: &str) -> bool {
     (lower.starts_with("http://") || lower.starts_with("https://"))
         && schemes == 1
         && !token.ends_with([
-            '.', ',', ';', ':', '!', '?', '\'', '"', ')', ']', '}', '>', '…', '”', '’', '»', '」',
-            '』', '）', '】', '．', '，', '；', '：', '！', '？',
+            '.', ',', ';', ':', '!', '?', '\'', ')', ']', '…', '”', '’', '»', '」', '』', '）',
+            '】', '．', '，', '；', '：', '！', '？', '。', '、', '｡', '､',
         ])
         && !token.contains(['<', '>', '"', '`', '{', '}', '|', '\\', '\0'])
         && valid_http(token)
@@ -241,13 +239,22 @@ mod tests {
             let expected = (4..4 + url.len()).contains(&col).then_some(url);
             assert_eq!(at(&term, 0, col).as_deref(), expected, "{col}");
         }
-        for url in [
-            "HTTP://Example.test/Path",
-            "http://[::1]:8080/path",
-            "http://[::1]/x",
-        ] {
+        for url in ["http://[::1]:8080/path", "http://[::1]/x"] {
             let term = terminal(url, 120);
             assert_eq!(at(&term, 0, 0).as_deref(), Some(url));
+        }
+    }
+
+    /// The scheme reads lowercase only, as the browser routing that opens
+    /// the link accepts it: an uppercase `HTTP://` is not a link anywhere
+    /// in the app, so it stays inert.
+    #[test]
+    fn an_uppercase_scheme_stays_inert() {
+        never_opens("HTTP://example.test/");
+        never_opens("see HTTPS://Example.test/x end");
+        let term = terminal(&osc("HTTP://example.test/", "click"), 120);
+        for col in 0..5 {
+            assert_eq!(at(&term, 0, col), None, "{col}");
         }
     }
 
@@ -278,7 +285,8 @@ mod tests {
     fn unicode_trailing_punctuation_never_opens() {
         let url = "https://example.test/build";
         for suffix in [
-            '…', '"', '\'', '»', '」', '』', '）', '】', '．', '，', '；', '：', '！', '？',
+            '…', '”', '’', '»', '」', '』', '）', '】', '．', '，', '；', '：', '！', '？', '。',
+            '、', '｡', '､',
         ] {
             never_opens(&format!("{url}{suffix}"));
             never_opens(&format!("See {url}{suffix} Next"));

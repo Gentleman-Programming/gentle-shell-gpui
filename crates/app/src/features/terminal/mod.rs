@@ -1570,6 +1570,16 @@ impl TerminalView {
         self.on_mouse_up(event, window, cx);
     }
 
+    /// A left press outside the pane disarms any link press it still
+    /// holds: the pane may never see that press's release (the button
+    /// went down somewhere the pane isn't), so the drag that press starts
+    /// must not anchor a selection at the old link's cell.
+    fn on_mouse_down_out(&mut self, event: &MouseDownEvent, _: &mut Window, _: &mut Context<Self>) {
+        if event.button == MouseButton::Left {
+            self.link_press = None;
+        }
+    }
+
     /// The pointer left the pane: no pasted path is hovered any more.
     fn on_hover(&mut self, hovered: &bool, _: &mut Window, cx: &mut Context<Self>) {
         if !*hovered && self.hovered.borrow().is_some() {
@@ -2410,6 +2420,7 @@ impl Render for TerminalView {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up_out))
+            .on_mouse_down_out(cx.listener(Self::on_mouse_down_out))
             .on_scroll(cx.listener(Self::on_scroll_event))
             .on_hover(cx.listener(Self::on_hover))
             .drag_over::<FileDrag>(|style, _, _, _| style.bg(ui::surface_hover()))
@@ -2739,6 +2750,43 @@ mod tests {
         assert!(
             selected.is_none(),
             "a stale press must not anchor a selection"
+        );
+    }
+
+    /// A left press outside the pane disarms a link press the pane still
+    /// holds: the press's release can go unheard (the pane never sees
+    /// where the button went), so the drag that press starts must not
+    /// anchor a selection at the old link's cell.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_left_press_outside_the_pane_disarms_a_link_press(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, origin, cell) = link_pane(cx, "see https://example.test/x end");
+        let at = cell_center(origin, cell, 6.);
+        let outside = at + point(cell.width * 200., cell.height * 200.);
+        let drag = cell_center(origin, cell, 9.);
+        let modifier = link_modifier(&mut cx);
+        cx.simulate_mouse_down(at, gpui_kit::MouseButton::Left, modifier);
+        // The link press's release goes unheard; a new left press happens
+        // outside the pane and its drag crosses the pane.
+        cx.simulate_mouse_down(
+            outside,
+            gpui_kit::MouseButton::Left,
+            gpui_kit::Modifiers::none(),
+        );
+        cx.simulate_mouse_move(
+            drag,
+            gpui_kit::MouseButton::Left,
+            gpui_kit::Modifiers::none(),
+        );
+        cx.simulate_mouse_up(
+            drag,
+            gpui_kit::MouseButton::Left,
+            gpui_kit::Modifiers::none(),
+        );
+        let selected = cx.update(|_, cx| view.read(cx).term.lock().selection_to_string());
+        assert!(
+            selected.is_none(),
+            "a left press outside the pane must disarm the link press"
         );
     }
 
