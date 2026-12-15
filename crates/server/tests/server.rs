@@ -35,13 +35,22 @@ const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 /// `get_state` after it fail, and `slow-state` makes it answer two seconds
 /// later from a subshell (so the stand-in reads commands meanwhile), noting
 /// that read in `slow-state-read`, both to test a conversation file that
-/// can't be read in time. Each start appends
-/// its pid and its arguments to `agents.pids` and `agents.args` in the
-/// server's state folder.
+/// can't be read in time. In `--print` mode it returns a title that depends
+/// on whether it runs inside the project. RPC starts append their pids and
+/// arguments to `agents.pids` and `agents.args` in the server's state folder.
 const STAND_IN: &str = r#"#!/bin/sh
 message=${GENTLE_UI_MODE:-hello}
 prev=
 for arg; do
+  if [ "$arg" = --print ]; then
+    project=$(cd -P "${0%/*}/project" && pwd -P) || exit 1
+    cwd=$(pwd -P) || exit 1
+    case "$cwd" in
+      "$project"|"$project"/*) printf '%s\n' 'Probe inside project' ;;
+      *) printf '%s\n' 'Session title fixes' ;;
+    esac
+    exit 0
+  fi
   [ "$prev" = --append-system-prompt ] && message="$message prompt=$arg"
   [ "$prev" = --session ] && message="resumed $arg"
   prev=$arg
@@ -8237,9 +8246,9 @@ fn the_host_follows_its_machines_over_ssh_and_keeps_the_last_known_when_one_goes
     assert_eq!(calls(), before, "the hub reached the machine again");
 }
 
-/// A session is listed by what it is about, not its folder: its first
-/// prompt's first line until the agent names it, then that name, which a
-/// later prompt never replaces.
+/// A session is listed by its first prompt, then by a title probed outside
+/// the project, then by the agent's explicit name, which a later prompt
+/// never replaces.
 #[test]
 fn a_listed_session_takes_its_first_prompt_then_its_name() {
     let scratch = Scratch::new("title");
@@ -8263,6 +8272,19 @@ fn a_listed_session_takes_its_first_prompt_then_its_name() {
         while next(&client, "sessions")["sessions"][0]["title"] != expected {}
     };
     titled("say", "Fix the titles");
+    // Check the first new title so a probe run inside the project fails
+    // immediately, rather than waiting for a title it cannot produce.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let remaining = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .expect("no title probe result came");
+        let message = plain::first_message(&client, remaining).expect("no title probe result came");
+        if message["type"] == "sessions" && message["sessions"][0]["title"] != "Fix the titles" {
+            assert_eq!(message["sessions"][0]["title"], "Session title fixes");
+            break;
+        }
+    }
     titled("name", "Auth fixes");
     client
         .send(&relay::request(&session, "say2", json!({"type": "say"})))
