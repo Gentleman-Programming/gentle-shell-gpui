@@ -33,10 +33,10 @@ pub use store::{load, save};
 /// the switcher's rows key a workspace by it.
 pub type WorkspaceId = u64;
 
-/// The highest id treated as a real one: nanoseconds since the epoch stay
-/// below it until the year 2262, so an id above it is a hand-edited file's
-/// damage — read like a missing one, re-issued on load and never reserved
-/// — rather than a stamp to keep.
+/// The id ceiling: a real id stays strictly below it. Nanoseconds
+/// since the epoch stay below it until the year 2262, so an id at or
+/// above it is a hand-edited file's damage — read like a missing one,
+/// re-issued on load and never reserved — rather than a stamp to keep.
 pub(super) const ID_CEILING: u64 = u64::MAX / 2;
 
 /// The last id this process handed out, and past every id it loaded:
@@ -67,21 +67,23 @@ fn wall_clock() -> u64 {
 /// counter and the clock injected, so a test can run it against its own
 /// counter and step its clock back.
 pub fn fresh_workspace_id_in(last_id: &AtomicU64, mut clock: impl FnMut() -> u64) -> WorkspaceId {
-    let now = clock();
-    debug_assert!(now < ID_CEILING, "the clock reads past the year 2262");
+    // A clock reading at or above the ceiling (a system clock set to
+    // the year 2300, say) is clamped halfway back down the real
+    // range: left alone, every id it handed the backfill would sit
+    // where the loader reads a hand-edited file's damage, and the
+    // backfill would reject one after another, forever. Halfway
+    // leaves the other half of the range to count in, so the clamp
+    // holds however many ids follow.
+    let now = clock().min(ID_CEILING / 2);
     let mut last = last_id.load(Ordering::Relaxed);
     loop {
         // Past the clock, past everything issued, and never 0, which
-        // marks a workspace without an id. A counter at or past the
-        // ceiling can't count one higher without handing out the last
-        // id again (saturating would), so it wraps back to the clock's —
-        // far below the ceiling for centuries yet, so never the one
-        // just issued.
-        let candidate = if last < ID_CEILING {
-            now.max(last.saturating_add(1)).max(1)
-        } else {
-            now.max(1)
-        };
+        // marks a workspace without an id. The counter only moves up,
+        // so no id this process loaded or issued is ever re-issued —
+        // and it never reaches the ceiling, because the loader
+        // reserves no id at or above it and the clock is clamped below
+        // it, so counting one higher always lands on a real id.
+        let candidate = now.max(last.saturating_add(1)).max(1);
         match last_id.compare_exchange_weak(last, candidate, Ordering::Relaxed, Ordering::Relaxed) {
             Ok(_) => return candidate,
             Err(current) => last = current,
@@ -92,13 +94,13 @@ pub fn fresh_workspace_id_in(last_id: &AtomicU64, mut clock: impl FnMut() -> u64
 /// Lifts "last issued" past every id the loaded list holds, so no id
 /// this process loaded — or goes on to issue — is ever re-issued, even
 /// after its workspace is deleted: the counter never comes down. An id
-/// past the ceiling is never reserved; it's a hand-edited file's
-/// damage, not a stamp.
+/// at or above the ceiling is never reserved; it's a hand-edited
+/// file's damage, not a stamp.
 pub(super) fn reserve_workspace_ids_in(
     last_id: &AtomicU64,
     ids: impl Iterator<Item = WorkspaceId>,
 ) {
-    for id in ids.filter(|id| *id != 0 && *id <= ID_CEILING) {
+    for id in ids.filter(|id| *id != 0 && *id < ID_CEILING) {
         last_id.fetch_max(id, Ordering::Relaxed);
     }
 }

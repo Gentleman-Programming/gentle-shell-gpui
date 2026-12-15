@@ -374,21 +374,104 @@ fn fresh_ids_survive_a_clock_rolling_back() {
     assert!(ids.last().unwrap() < &after, "ids keep increasing");
 }
 
-/// A counter the ceiling has exhausted (a hand-edited file's id at the
-/// top of the range) can't count one higher without handing out the
-/// last id again: the allocator wraps back to the clock's id, and
-/// counting resumes from there.
+/// A system clock set past the year 2262 (2300, say) reads at or
+/// above the ceiling, where no id is real: every id the allocator
+/// handed the backfill would be one the loader rejects, and the
+/// backfill would never finish starting up. The allocator clamps the
+/// reading back into the real range, so a legacy file still loads:
+/// every id comes out real, distinct, and past the ones already made.
 #[test]
-fn an_exhausted_counter_wraps_to_the_clock_instead_of_repeating() {
+fn a_clock_past_the_ceiling_still_backfills_legacy_ids() {
+    use std::sync::atomic::AtomicU64;
+
+    let mut state: SavedState = serde_json::from_value(serde_json::json!({
+        "workspaces": [
+            {"name": "A", "root": "/a"},
+            {"name": "B", "root": "/b"},
+            {"name": "C", "root": "/c"}
+        ]
+    }))
+    .unwrap();
+    let counter = AtomicU64::new(0);
+    backfill_ids_in(&mut state, &counter, || u64::MAX - 1);
+    let mut ids: Vec<_> = state.workspaces.iter().map(|w| w.id).collect();
+    assert!(
+        ids.iter().all(|id| *id != 0 && *id < ID_CEILING),
+        "every backfilled id is real: {ids:?}"
+    );
+    let distinct: std::collections::HashSet<_> = ids.iter().collect();
+    assert_eq!(distinct.len(), ids.len(), "no two workspaces share an id");
+    // The counter ends inside the real range too, so the next id —
+    // a workspace created under the same stuck clock — is real as well.
+    ids.push(fresh_workspace_id_in(&counter, || u64::MAX - 1));
+    assert!(
+        *ids.last().unwrap() < ID_CEILING,
+        "a fresh id is real too: {ids:?}"
+    );
+    let distinct: std::collections::HashSet<_> = ids.iter().collect();
+    assert_eq!(distinct.len(), ids.len(), "no id is re-issued: {ids:?}");
+}
+
+/// A hand-edited id at the ceiling (the top of the real range) used to
+/// pin the counter there, and the exhaustion wrap then reset it to the
+/// clock's id — re-issuing the id the backfill had just handed the
+/// legacy workspace. An id at or above the ceiling is never reserved,
+/// and there is no wrap: ids this process loaded or issued are never
+/// re-issued, so the backfill, the ceiling id's replacement and a
+/// workspace created after are all distinct.
+#[test]
+fn backfill_a_ceiling_id_and_creation_stay_distinct() {
     use std::cell::Cell;
     use std::sync::atomic::AtomicU64;
 
-    let counter = AtomicU64::new(ID_CEILING);
     let clock = Cell::new(1_000u64);
-    let first = fresh_workspace_id_in(&counter, || clock.get());
-    let second = fresh_workspace_id_in(&counter, || clock.get());
-    assert_eq!(first, 1_000, "the wrap lands on the clock's id");
-    assert_eq!(second, 1_001, "counting resumes from the wrap");
+    let counter = AtomicU64::new(0);
+    let mut state: SavedState = serde_json::from_value(serde_json::json!({
+        "workspaces": [
+            {"name": "legacy", "root": "/a"},
+            {"id": ID_CEILING, "name": "B", "root": "/b"}
+        ]
+    }))
+    .unwrap();
+    backfill_ids_in(&mut state, &counter, || clock.get());
+    let mut ids: Vec<_> = state.workspaces.iter().map(|w| w.id).collect();
+    assert!(
+        ids.iter().all(|id| *id != 0 && *id < ID_CEILING),
+        "the ceiling id is re-issued as a real one: {ids:?}"
+    );
+    ids.push(fresh_workspace_id_in(&counter, || clock.get()));
+    let distinct: std::collections::HashSet<_> = ids.iter().collect();
+    assert_eq!(distinct.len(), ids.len(), "no id is re-issued: {ids:?}");
+}
+
+/// The ceiling id and a clock-valued id in one file: the ceiling id
+/// used to pin the counter and the wrap reset it to the clock, so a
+/// workspace created after the clock-valued one was deleted took its
+/// id back — and two workspaces shared an identity. Now neither comes
+/// back: the new workspace's id equals neither the ceiling id nor the
+/// deleted one's.
+#[test]
+fn a_ceiling_id_and_a_clock_valued_id_are_never_reissued() {
+    use std::cell::Cell;
+    use std::sync::atomic::AtomicU64;
+
+    let clock = Cell::new(1_000u64);
+    let counter = AtomicU64::new(0);
+    let mut state: SavedState = serde_json::from_value(serde_json::json!({
+        "workspaces": [
+            {"id": ID_CEILING, "name": "A", "root": "/a"},
+            {"id": 1_000, "name": "B", "root": "/b"}
+        ]
+    }))
+    .unwrap();
+    backfill_ids_in(&mut state, &counter, || clock.get());
+    state.workspaces.remove(1); // the clock-valued id's workspace goes
+    let created = fresh_workspace_id_in(&counter, || clock.get());
+    assert_ne!(created, ID_CEILING, "the ceiling id is never re-issued");
+    assert_ne!(
+        created, 1_000,
+        "the deleted workspace's id is never re-issued"
+    );
 }
 
 #[test]

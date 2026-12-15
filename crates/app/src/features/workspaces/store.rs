@@ -34,8 +34,8 @@ pub fn load() -> SavedState {
 /// gets a fresh one; so does one that repeats another's id (a
 /// copy-pasted entry in a hand-edited file) — ids are unique and never
 /// reused, so the first of the duplicates keeps hers — and so does one
-/// past the ceiling, which no real stamp reaches before the year 2262:
-/// only a hand-edited file writes one, and it was never a real id.
+/// at or past the ceiling, which no real stamp reaches before the year
+/// 2262: only a hand-edited file writes one, and it was never a real id.
 /// Every real id the file already holds is reserved before any is
 /// made, so a fresh one never lands on one of them either. The next
 /// save writes them.
@@ -64,9 +64,10 @@ pub(super) fn backfill_ids_in(
 /// The backfill's core with the id generator injected, so a test can
 /// force the collisions the loop must outgrow.
 pub(super) fn backfill_ids_with(state: &mut SavedState, mut fresh: impl FnMut() -> WorkspaceId) {
-    // A real id: not 0 (which marks a workspace without one) and below
-    // the ceiling, which no clock-written stamp reaches for centuries.
-    let valid = |id: WorkspaceId| id != 0 && id <= ID_CEILING;
+    // A real id: not 0 (which marks a workspace without one) and
+    // strictly below the ceiling, which no clock-written stamp reaches
+    // for centuries.
+    let valid = |id: WorkspaceId| id != 0 && id < ID_CEILING;
     let mut seen: HashSet<WorkspaceId> = state
         .workspaces
         .iter()
