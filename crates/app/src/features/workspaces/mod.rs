@@ -32,19 +32,50 @@ pub use store::{load, save};
 /// switcher's rows key a workspace by it.
 pub type WorkspaceId = u64;
 
-/// Ids made within the same nanosecond (a coarse clock) stay apart.
-static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+/// The last id this process handed out: every fresh one is past it, so
+/// a clock that steps back never re-issues an id (a counter added to
+/// wall-clock nanoseconds would: 1000 + 0 and 999 + 1 are both 1000).
+static LAST_ID: AtomicU64 = AtomicU64::new(0);
 
-/// A fresh workspace id: nanoseconds since the epoch, with a counter for
-/// two made on the same tick of a coarse clock. Ids only need to be
-/// unique within one `workspaces.json`, which a single app instance
-/// writes; the nanoseconds keep two instances' ids apart anyway.
+/// A fresh workspace id: nanoseconds since the epoch, and always past
+/// the last id this process issued — whichever is further. Ids only
+/// need to be unique within one `workspaces.json`, which a single app
+/// instance writes; the nanoseconds keep two instances' ids apart
+/// anyway, and the loader keeps the next one past every id the file
+/// holds, so a new workspace never takes one of theirs, whatever the
+/// clock does.
 pub fn fresh_workspace_id() -> WorkspaceId {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    nanos + NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    fresh_workspace_id_with(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0)
+    })
+}
+
+/// [`fresh_workspace_id`] with the clock injected, so a test can step
+/// the clock back; the clock is read once per id.
+pub fn fresh_workspace_id_with(mut clock: impl FnMut() -> u64) -> WorkspaceId {
+    let now = clock();
+    let mut last = LAST_ID.load(Ordering::Relaxed);
+    loop {
+        // Past the clock, past everything issued, and never 0, which
+        // marks a workspace without an id.
+        let candidate = now.max(last.saturating_add(1)).max(1);
+        match LAST_ID.compare_exchange_weak(last, candidate, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return candidate,
+            Err(current) => last = current,
+        }
+    }
+}
+
+/// Lifts "last issued" past every id the loaded list holds — a live
+/// workspace's and a deleted one's alike — so the next fresh id never
+/// lands on one of theirs, whatever the clock does.
+pub(super) fn reserve_workspace_ids(ids: impl Iterator<Item = WorkspaceId>) {
+    for id in ids {
+        LAST_ID.fetch_max(id, Ordering::Relaxed);
+    }
 }
 
 /// One pane as saved: enough to build it again.

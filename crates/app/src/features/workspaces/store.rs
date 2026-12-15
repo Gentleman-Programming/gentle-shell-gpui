@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::{SavedPane, SavedState, WorkspaceId, fresh_workspace_id};
+use super::{SavedPane, SavedState, WorkspaceId, fresh_workspace_id, reserve_workspace_ids};
 
 fn file_path() -> Option<PathBuf> {
     crate::shared::data_dir::app().map(|dir| dir.join("workspaces.json"))
@@ -57,6 +57,9 @@ pub(super) fn backfill_ids_with(state: &mut SavedState, mut fresh: impl FnMut() 
             }
         }
     }
+    // The next fresh id stays past every id the file holds, live or from
+    // a workspace deleted since, even once the clock rolls back over it.
+    reserve_workspace_ids(state.workspaces.iter().map(|workspace| workspace.id));
 }
 
 /// The saved list. Panes this build can't restore (a kind from a newer

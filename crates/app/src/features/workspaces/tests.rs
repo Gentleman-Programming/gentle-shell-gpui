@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use super::store::{backfill_ids, backfill_ids_with, load_from, save_to};
 use super::{
     Badge, BadgeColor, BadgeIcon, SavedPane, SavedState, SavedTab, SavedWorkspace, TabLayout,
-    TabStamps, VERSION, fresh_workspace_id,
+    TabStamps, VERSION, fresh_workspace_id, fresh_workspace_id_with,
 };
 use crate::shared::pane::{PaneKind, PaneTree, SplitAxis};
 
@@ -302,6 +302,51 @@ fn backfilled_ids_outgrow_collisions_with_the_file() {
         ids[1..].iter().all(|id| *id > 7),
         "the replacements outgrew the collisions"
     );
+}
+
+/// The clock stepping back never makes the allocator reuse an id (a
+/// counter added to wall-clock nanoseconds: 1000 + 0 and 999 + 1 are
+/// both 1000), and never lands a fresh one on an id the loaded file
+/// holds — a live workspace's or a deleted one's. Every id is past the
+/// last one this process issued, and the loader lifts that last one
+/// past every id it reads. The clock is injected here, as the generator
+/// is in [`backfill_ids_with`].
+#[test]
+fn fresh_ids_survive_a_clock_rolling_back() {
+    use std::cell::Cell;
+
+    // Far ahead of anything issued in this process so far, so the test
+    // owns the range it rolls back over.
+    let base = super::LAST_ID.load(std::sync::atomic::Ordering::Relaxed) + 1_000_000_000;
+    let clock = Cell::new(base);
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        ids.push(fresh_workspace_id_with(|| clock.get()));
+    }
+    clock.set(base - 1); // the clock steps back over every id above
+    for _ in 0..3 {
+        ids.push(fresh_workspace_id_with(|| clock.get()));
+    }
+    for pair in ids.windows(2) {
+        assert!(pair[0] < pair[1], "ids keep increasing: {ids:?}");
+    }
+    let distinct: std::collections::HashSet<_> = ids.iter().collect();
+    assert_eq!(distinct.len(), ids.len(), "no id is reused");
+
+    // A loaded file's id, ahead of everything issued, and a clock that
+    // then rolls back over it: the loader keeps the next fresh id past
+    // it, so a new workspace never takes a loaded one's place — not
+    // even a deleted workspace's, whose frozen slot stays hers.
+    let loaded = base + 5_000_000_000;
+    let mut state: SavedState = serde_json::from_value(serde_json::json!({
+        "workspaces": [{"id": loaded, "name": "A", "root": "/a"}]
+    }))
+    .unwrap();
+    backfill_ids(&mut state); // the loader reads the saved ids
+    clock.set(base - 2_000_000_000);
+    let after = fresh_workspace_id_with(|| clock.get());
+    assert!(after > loaded, "a fresh id never lands on a loaded one");
+    assert!(ids.last().unwrap() < &after, "ids keep increasing");
 }
 
 #[test]
