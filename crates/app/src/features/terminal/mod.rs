@@ -23,7 +23,7 @@ use paste::{
 };
 
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -43,6 +43,7 @@ use rio_vt::ansi::graphics::{KITTY_PLACEHOLDER, OverlayViewport};
 use rio_vt::config::colors::{AnsiColor, NamedColor};
 use rio_vt::corcovado::channel::Sender as MachineSender;
 use rio_vt::crosswords::grid::Scroll;
+use rio_vt::crosswords::grid::row::Row;
 use rio_vt::crosswords::pos::{Column, Line, Pos, Side};
 use rio_vt::crosswords::square::{Square, Wide};
 use rio_vt::crosswords::style::StyleFlags;
@@ -276,12 +277,11 @@ pub struct TerminalView {
     /// place across scrolling (the emulator's `lines_evicted`), to tell when
     /// scrollback has evicted it.
     link_press: Option<(LinkGesture, Pos, Side, String, i64)>,
-    /// Bumped each time the shell's output changes the grid — a PTY event, a
-    /// relay record — before the pane repaints it.
-    output_generation: Rc<Cell<u64>>,
-    /// The [`Self::output_generation`] the last painted frame was built from:
-    /// while the two agree, the grid still matches the frame on screen.
-    painted_generation: Rc<Cell<u64>>,
+    /// The text each viewport row showed in the pane's last painted frame,
+    /// with each character's starting column: a link press opens only
+    /// what the frame on screen painted, so it compares this with the
+    /// grid.
+    painted_rows: Rc<RefCell<Vec<PaintedRow>>>,
     scroll_accum: f32,
     /// Dead-key / IME composition in progress.
     marked: Option<String>,
@@ -694,8 +694,7 @@ impl TerminalView {
             cell: Some((font_size, ui::terminal_mono(), metrics)),
             selecting: false,
             link_press: None,
-            output_generation: Rc::new(Cell::new(0)),
-            painted_generation: Rc::new(Cell::new(0)),
+            painted_rows: Rc::new(RefCell::new(Vec::new())),
             scroll_accum: 0.,
             marked: None,
             shell_idle,
@@ -761,10 +760,6 @@ impl TerminalView {
                     match record {
                         Ok(Some(TerminalRecord::Output(bytes))) => {
                             parser.advance(&mut *this.term.lock(), &filter.feed(&bytes));
-                            // The output changed the grid the pane hasn't
-                            // repainted yet: a press until the next paint must
-                            // not trust the grid over the frame on screen.
-                            this.output_generation.set(this.output_generation.get() + 1);
                             remote::shell_wrote(&relay.machine, cx);
                             ui::repaint_stream(this, |this| &mut this.stream_pace, cx);
                             return true;
@@ -1114,13 +1109,7 @@ impl TerminalView {
             // New content (`TerminalDamaged`, which redraws the pane) tells
             // this computer's shell wrote; the window-level events a pane
             // doesn't use.
-            RioEvent::TerminalDamaged(_) => {
-                // The output changed the grid the pane hasn't repainted yet:
-                // a press until the next paint must not trust the grid over
-                // the frame on screen.
-                self.output_generation.set(self.output_generation.get() + 1);
-                self.tell_shell_wrote(cx);
-            }
+            RioEvent::TerminalDamaged(_) => self.tell_shell_wrote(cx),
             _ => {}
         }
     }
@@ -1418,26 +1407,28 @@ impl TerminalView {
         drop(geometry);
         let mut term = self.term.lock();
         let point = Pos::new(Line(row as i32 - term.display_offset() as i32), Column(col));
-        // A press may trust the grid only while it still matches the frame
-        // on screen: output the pane hasn't repainted yet can have changed
-        // the cell under this click to a URL the user never saw, so the
-        // press stays unarmed until the next paint.
+        // The press arms only when the link it looks up was painted: the
+        // token the pane's last frame painted at this cell must still be
+        // the token the grid holds. Output elsewhere in the pane doesn't
+        // matter; output that changed this token — before the pane has
+        // repainted it — leaves the press unarmed.
         self.link_press = if inside
             && event.modifiers.secondary(cx)
             && !event.modifiers.shift
             && !event.modifiers.alt
             && event.click_count == 1
-            && self.output_generation.get() == self.painted_generation.get()
         {
-            links::link_at(&term, point).map(|url| {
-                // The pressed row in the grid's absolute row space, which
-                // scrolling keeps stable: to tell at drag time whether
-                // scrollback has since evicted it.
-                let absolute = term.lines_evicted() as i64
-                    + term.history_size() as i64
-                    + i64::from(point.row.0);
-                (LinkGesture::new((row, col)), point, side, url, absolute)
-            })
+            links::link_at(&term, point)
+                .filter(|_| self.painted_link(&mut term, row, col))
+                .map(|url| {
+                    // The pressed row in the grid's absolute row space, which
+                    // scrolling keeps stable: to tell at drag time whether
+                    // scrollback has since evicted it.
+                    let absolute = term.lines_evicted() as i64
+                        + term.history_size() as i64
+                        + i64::from(point.row.0);
+                    (LinkGesture::new((row, col)), point, side, url, absolute)
+                })
         } else {
             None
         };
@@ -1527,22 +1518,43 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// Whether the token a press on viewport `row`, column `col` lands on
+    /// is the same in the pane's painted text as in the grid now: a press
+    /// opens only the link the frame on screen shows — whatever the shell
+    /// has written elsewhere since that frame doesn't matter, and output
+    /// that changed this token leaves the link it painted gone.
+    fn painted_link(&self, term: &mut Crosswords<Listener>, row: usize, col: usize) -> bool {
+        let painted = self
+            .painted_rows
+            .borrow()
+            .get(row)
+            .and_then(|painted| painted_token(painted, col));
+        let mut rows = Vec::new();
+        let mut styles = Vec::new();
+        let mut extras = Default::default();
+        term.snapshot_visible(&TerminalDamage::Full, &mut rows, &mut styles, &mut extras);
+        let live = painted_rows(term, &rows);
+        painted == live.get(row).and_then(|live| painted_token(live, col))
+    }
+
     fn on_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         if let Some((gesture, point, _, url, _)) = self.link_press.take() {
-            // The release compares the cell it lands on and looks the link up
-            // over one lock, so a scrollback clear in between can't leave the
-            // lookup a point the grid no longer has.
+            // The release compares the cell it lands on, looks the link up
+            // and re-runs the painted check over one lock, so a scrollback
+            // clear or output in between can't leave the lookup a point the
+            // grid no longer has, or open a token the pane never painted.
             let geometry = self.geometry.borrow();
             let inside = geometry.contains(event.position);
             let (row, col, _) = geometry.cell_at(event.position);
             drop(geometry);
-            let term = self.term.lock();
+            let mut term = self.term.lock();
             let released = Pos::new(Line(row as i32 - term.display_offset() as i32), Column(col));
             let opens = gesture.release(
                 event.modifiers.secondary(cx) && !event.modifiers.shift && !event.modifiers.alt,
             ) && inside
                 && released == point
-                && links::link_at(&term, point).as_deref() == Some(url.as_str());
+                && links::link_at(&term, point).as_deref() == Some(url.as_str())
+                && self.painted_link(&mut term, row, col);
             drop(term);
             if opens {
                 external::open(&url, cx);
@@ -1774,6 +1786,8 @@ struct Frame {
     paths: Vec<PathPaint>,
     /// Where the frame painted each pasted path, with its image.
     path_bounds: PathBounds,
+    /// The text each viewport row painted, for the pointer's link presses.
+    painted: Vec<PaintedRow>,
     /// The pasted image whose path the pointer is on, and the rectangle.
     hovered: Option<Hovered>,
     /// Images the engine dropped since the last repaint; their textures
@@ -1890,6 +1904,72 @@ struct ShapePaint {
     color: Hsla,
 }
 
+/// The text a viewport row paints, character by character, with each
+/// character's starting grid column.
+struct PaintedRow {
+    text: Vec<char>,
+    cols: Vec<usize>,
+}
+
+/// The text each viewport row of `rows` paints, character by character with
+/// each character's starting column — the cells the frame paints, so a link
+/// press can compare what the pane shows with what the grid holds. A wide
+/// character's second cell paints nothing; a cell the pane paints blank —
+/// never written, a tab, one carrying only a background, an image
+/// placeholder — shows the space it paints; combining marks follow their
+/// character.
+fn painted_rows(term: &Crosswords<Listener>, rows: &[Row<Square>]) -> Vec<PaintedRow> {
+    rows.iter()
+        .map(|cells| {
+            let mut painted = PaintedRow {
+                text: Vec::new(),
+                cols: Vec::new(),
+            };
+            for (col, square) in cells.inner.iter().enumerate() {
+                match square.wide() {
+                    Wide::Spacer | Wide::LeadingSpacer => continue,
+                    _ => {}
+                }
+                let c = square.c();
+                let c = if square.is_bg_only() || c == '\0' || c == '\t' || c == KITTY_PLACEHOLDER {
+                    ' '
+                } else {
+                    c
+                };
+                painted.cols.push(col);
+                painted.text.push(c);
+                if let Some(extra) = square
+                    .extras_id_checked()
+                    .and_then(|id| term.grid.extras_table.get(id))
+                {
+                    painted.text.extend(extra.zerowidth.iter().copied());
+                }
+            }
+            painted
+        })
+        .collect()
+}
+
+/// The token a press on `col` of a painted row lands in: the
+/// whitespace-delimited run of characters around the one at that column —
+/// a wide character's second cell is its first. A press on a space has no
+/// run around it.
+fn painted_token(row: &PaintedRow, col: usize) -> Option<Vec<char>> {
+    let clicked = row.cols.partition_point(|&at| at <= col).checked_sub(1)?;
+    if row.text[clicked].is_whitespace() {
+        return Some(Vec::new());
+    }
+    let start = row.text[..clicked]
+        .iter()
+        .rposition(|c| c.is_whitespace())
+        .map_or(0, |space| space + 1);
+    let end = row.text[clicked..]
+        .iter()
+        .position(|c| c.is_whitespace())
+        .map_or(row.text.len(), |space| clicked + space);
+    Some(row.text[start..end].to_vec())
+}
+
 fn build_frame(
     term: &mut Crosswords<Listener>,
     images: &mut ImageStore,
@@ -1940,7 +2020,10 @@ fn build_frame(
         path_bounds: Vec::new(),
         hovered,
         freed: std::mem::take(&mut images.dropped),
+        painted: Vec::new(),
     };
+    // The frame's own text, kept for the pointer's link presses.
+    frame.painted = painted_rows(term, &rows);
     // Each pasted path's cells, for the pointer and its card; the path's
     // glyphs stay as they are.
     let path_fg = palette.foreground(AnsiColor::Named(NamedColor::Foreground), false);
@@ -2315,10 +2398,9 @@ impl Render for TerminalView {
         let pasted = self.pasted.clone();
         let hovered = self.hovered.clone();
         let path_bounds = self.path_bounds.clone();
+        let painted_rows = self.painted_rows.clone();
         let focus_handle = self.focus_handle.clone();
         let entity = cx.entity();
-        let generation = self.output_generation.clone();
-        let painted_generation = self.painted_generation.clone();
 
         let grid = canvas(
             move |bounds, _window, _cx| {
@@ -2342,7 +2424,7 @@ impl Render for TerminalView {
                     let _ = connection.resize(size.rows, size.cols);
                 }
                 let mut images = images.borrow_mut();
-                let frame = build_frame(
+                let mut frame = build_frame(
                     &mut term,
                     &mut images,
                     &pasted.borrow(),
@@ -2352,9 +2434,9 @@ impl Render for TerminalView {
                     focused,
                 );
                 *path_bounds.borrow_mut() = frame.path_bounds.clone();
-                // This frame was built from the grid as of this generation;
-                // a press may trust the grid only while the two still agree.
-                painted_generation.set(generation.get());
+                // This frame's text is what the pane now shows: a link press
+                // opens only what this paint painted.
+                *painted_rows.borrow_mut() = std::mem::take(&mut frame.painted);
                 frame
             },
             move |bounds, frame, window, cx| {
@@ -2601,6 +2683,12 @@ mod tests {
             let mut term = term.lock();
             let mut parser = Processor::default();
             parser.advance(&mut *term, screen.as_bytes());
+        });
+        // The pane paints the screen once it is in the grid: the frame a
+        // click lands on is the one that shows it.
+        cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
         });
         let (origin, cell) = view.read_with(&cx, |view, _| {
             let geometry = view.geometry.borrow();
@@ -2961,6 +3049,75 @@ mod tests {
         assert_eq!(cx.opened_url().as_deref(), Some("https://other.test/yyy"));
     }
 
+    /// Output on another row since the pane's last paint — a spinner
+    /// ticking under a URL that stays put — doesn't stop a ⌘-click on that
+    /// URL: the press opens the link the screen shows.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_click_on_an_unchanged_url_opens_while_output_runs_elsewhere(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::InputEvent as _;
+
+        let (view, mut cx, origin, cell) = link_pane(cx, "see https://example.test/x end");
+        let at = cell_center(origin, cell, 6.);
+        let modifier = link_modifier(&mut cx);
+        cx.update(|window, cx| {
+            // A spinner's tick lands on the row below the URL, its damage
+            // event delivered — all before the repaint, so the pane still
+            // displays the frame the user clicks on.
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(&mut *term, b"\r\nworking ...");
+            drop(term);
+            view.update(cx, |view, cx| {
+                view.on_term_event(RioEvent::TerminalDamaged(0), cx)
+            });
+            window.dispatch_event(
+                gpui_kit::MouseDownEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::MouseUpEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://example.test/x"),
+            "a click on the URL the pane still shows opens it"
+        );
+    }
+
+    /// An OSC 8 link opens its destination when the label the pane painted
+    /// is still what the grid holds: the painted check compares the label
+    /// the frame painted, never the destination the cells carry.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_modifier_click_on_an_osc_8_link_opens_its_destination(cx: &mut gpui::TestAppContext) {
+        let screen = "see \x1b]8;;https://dest.test/it\x1b\\click here\x1b]8;;\x1b\\ end";
+        let (_, mut cx, origin, cell) = link_pane(cx, screen);
+        let at = cell_center(origin, cell, 6.);
+        let modifier = link_modifier(&mut cx);
+        cx.simulate_click(at, modifier);
+        assert_eq!(cx.opened_url().as_deref(), Some("https://dest.test/it"));
+    }
+
     /// A drag out of a link press anchors the selection at the pressed cell
     /// as the grid is when the drag begins: output since the press can have
     /// scrolled the grid under the pane, so the terminal-relative place the
@@ -2979,6 +3136,11 @@ mod tests {
         // first row.
         cx.update(|_, cx| {
             view.read(cx).term.lock().scroll_display(Scroll::Top);
+        });
+        // The scrolled view is painted before the press lands on it.
+        cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
         });
         let offset = cx.update(|_, cx| view.read(cx).term.lock().display_offset());
         assert!(offset >= 3, "the URL row sits in history, not on screen");
