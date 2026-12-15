@@ -1,5 +1,9 @@
 //! Xterm mouse report encoding.
 
+/// Left and Right: the pair macOS's Ctrl+click renaming swaps the names
+/// of. The middle button is never renamed.
+const RENAMED_PAIR: u8 = 1 | 4;
+
 /// Buttons whose press was actually delivered to the terminal program, and
 /// the presses the pane kept for itself (a Shift gesture) — so a release
 /// can be told apart from the gesture it ends.
@@ -7,6 +11,17 @@
 pub struct ReportedButtons {
     reported: u8,
     local: u8,
+}
+
+/// What a release let go of: the buttons the program must hear as
+/// released, and whether it ended the pane's own Left gesture.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Release {
+    /// The buttons whose press the program received, in button order.
+    pub reported: Vec<u8>,
+    /// The pane's own Left gesture (a Shift selection) ended, under its
+    /// own name or the one the renaming gave its release.
+    pub local_left: bool,
 }
 
 impl ReportedButtons {
@@ -26,28 +41,67 @@ impl ReportedButtons {
         }
     }
 
-    /// The reported buttons a release of `button` lets go of: `button`
-    /// when its press was reported, none when its press was the pane's own
-    /// (a Shift gesture ends as itself), and otherwise every one still
-    /// held. That last case is the misnamed release — GPUI may deliver one
-    /// release per press under another button's name (macOS turns
-    /// Ctrl+click into a right click, and its release, once Ctrl is let go
-    /// first, into a left one), and a button the program holds must not
-    /// stay stuck. The gesture decides, not the button's name.
-    pub fn release(&mut self, button: u8) -> Vec<u8> {
-        let bit = if button < 3 { 1 << button } else { 0 };
+    /// A release over the pane: `button` when its press was reported
+    /// lets go of itself, none when its press was the pane's own (a
+    /// Shift gesture ends as itself), and otherwise the misnamed
+    /// release — GPUI renames Left and Right into each other on macOS
+    /// (a Ctrl+click press arrives as the right button, and its
+    /// release, once Ctrl is let go of first, as the left one, or the
+    /// other way round), so a button the program holds must not stay
+    /// stuck waiting for a release its name never delivers: the
+    /// renaming's pair decides, and its stale local bits end with the
+    /// gesture. The middle button is never renamed: a middle release
+    /// lets go of middle alone, and nothing but a middle release lets
+    /// go of a held middle press.
+    pub fn release(&mut self, button: u8) -> Release {
+        self.release_button(button, true)
+    }
+
+    /// A release outside the pane, which the window delivers anyway: it
+    /// may end this pane's own drag, but it may as well belong to
+    /// another pane's gesture, whose press this pane never saw. Only a
+    /// name the pane knows lets go of what it holds: no renaming is
+    /// guessed on another pane's word, or this pane's own held drag
+    /// would end mid-gesture.
+    pub fn release_out(&mut self, button: u8) -> Release {
+        self.release_button(button, false)
+    }
+
+    /// The release of `button`: `renamed` tells whether the Left↔Right
+    /// renaming is reconciled, which only a release over the pane —
+    /// where the gesture is this pane's own to interpret — may do.
+    fn release_button(&mut self, button: u8, renamed: bool) -> Release {
+        let mut released = Release::default();
+        let Some(bit) = (button < 3).then_some(1 << button) else {
+            return released;
+        };
         let own = self.reported & bit;
         let local = self.local & bit;
         self.local &= !bit;
+        released.local_left = button == 0 && local != 0;
         let mask = if own != 0 {
             own
-        } else if local != 0 {
+        } else if local != 0 || button == 1 || !renamed {
             0
         } else {
-            self.reported
+            // The misnamed release ends the renaming pair's open
+            // gestures: the press the program holds, and a stale local
+            // bit of an earlier one whose release came under this name.
+            released.local_left |= self.local & 1 != 0;
+            self.local &= !RENAMED_PAIR;
+            self.reported & RENAMED_PAIR
         };
         self.reported &= !mask;
-        (0..3).filter(|bit| mask & (1 << bit) != 0).collect()
+        released.reported = (0..3).filter(|bit| mask & (1 << bit) != 0).collect();
+        released
+    }
+
+    /// The program stopped taking mouse reports: the session's held
+    /// buttons end with it, so a later session never hears their
+    /// releases as phantoms of presses it never saw.
+    pub fn end_session(&mut self) {
+        self.reported = 0;
+        self.local = 0;
     }
 
     pub fn motion_code(&self, button: Option<u8>) -> u8 {
@@ -129,14 +183,14 @@ mod tests {
         let mut buttons = ReportedButtons::default();
         buttons.press(0);
         buttons.press(2);
-        assert_eq!(buttons.release(0), [0]);
-        assert_eq!(buttons.release(2), [2]);
-        assert!(buttons.release(0).is_empty());
+        assert_eq!(buttons.release(0).reported, [0]);
+        assert_eq!(buttons.release(2).reported, [2]);
+        assert!(buttons.release(0).reported.is_empty());
         assert_eq!(buttons.motion_code(Some(2)), 35);
         buttons.press(0);
         assert_eq!(buttons.motion_code(Some(0)), 32);
         assert_eq!(buttons.motion_code(Some(2)), 35);
-        assert_eq!(buttons.release(0), [0]);
+        assert_eq!(buttons.release(0).reported, [0]);
     }
 
     #[test]
@@ -144,35 +198,113 @@ mod tests {
         // Left held, Ctrl added: its release arrives as the right button.
         let mut buttons = ReportedButtons::default();
         buttons.press(0);
-        assert_eq!(buttons.release(2), [0]);
-        assert!(buttons.release(0).is_empty());
+        assert_eq!(buttons.release(2).reported, [0]);
+        assert!(buttons.release(0).reported.is_empty());
         // macOS Ctrl+click: the press arrives as the right button, and its
         // release — once Ctrl is let go before the button — as the left
         // one, a name the press never had. The gesture decides, not the
         // name: the reported right button must not stay held.
         buttons.press(2);
-        assert_eq!(buttons.release(0), [2]);
-        assert!(buttons.release(0).is_empty());
+        assert_eq!(buttons.release(0).reported, [2]);
+        assert!(buttons.release(0).reported.is_empty());
         // A Shift gesture over a held reported press ends as itself: its
         // left press was the pane's own, so the release doesn't let go of
         // the reported right button, still dragging as 34.
         buttons.press(2);
         buttons.local_press(0);
-        assert!(buttons.release(0).is_empty());
+        assert!(buttons.release(0).reported.is_empty());
         assert_eq!(buttons.motion_code(Some(2)), 34);
-        assert_eq!(buttons.release(2), [2]);
+        assert_eq!(buttons.release(2).reported, [2]);
         // The mirror chord: a Shift+right press the program never received
         // doesn't let go of its held left drag either — still 32.
         buttons.press(0);
         buttons.local_press(2);
-        assert!(buttons.release(2).is_empty());
+        assert!(buttons.release(2).reported.is_empty());
         assert_eq!(buttons.motion_code(Some(0)), 32);
-        assert_eq!(buttons.release(0), [0]);
+        assert_eq!(buttons.release(0).reported, [0]);
         // A release that names a held button lets go of that one only.
         buttons.press(0);
         buttons.press(2);
-        assert_eq!(buttons.release(0), [0]);
-        assert_eq!(buttons.release(2), [2]);
+        assert_eq!(buttons.release(0).reported, [0]);
+        assert_eq!(buttons.release(2).reported, [2]);
+    }
+
+    #[test]
+    fn a_renamed_release_ends_the_local_left_gesture() {
+        // A Shift+Left selection — the pane's own gesture — whose
+        // release arrives under the right button's name, because Ctrl
+        // was added before the button was let go of: still the end of
+        // the Left gesture, not of one the program holds.
+        let mut buttons = ReportedButtons::default();
+        buttons.local_press(0);
+        let released = buttons.release(2);
+        assert!(released.reported.is_empty());
+        assert!(released.local_left);
+        // Its own name ends it too, and a Right gesture of the pane's
+        // own never counts as the Left one.
+        buttons.local_press(0);
+        assert!(buttons.release(0).local_left);
+        buttons.local_press(2);
+        assert!(!buttons.release(2).local_left);
+    }
+
+    #[test]
+    fn a_release_outside_the_pane_lets_go_only_of_names_it_knows() {
+        // A left drag the program holds keeps its press when a middle
+        // or right click elsewhere in the window is released — this
+        // pane never saw that press — and still lets go of it, and of
+        // its own local Left gesture, under the names it knows.
+        let mut buttons = ReportedButtons::default();
+        buttons.press(0);
+        assert!(buttons.release_out(1).reported.is_empty());
+        assert!(buttons.release_out(2).reported.is_empty());
+        assert_eq!(buttons.motion_code(Some(0)), 32);
+        assert_eq!(buttons.release_out(0).reported, [0]);
+        buttons.local_press(0);
+        assert!(buttons.release_out(0).local_left);
+    }
+
+    #[test]
+    fn held_buttons_do_not_survive_a_reporting_session() {
+        let mut buttons = ReportedButtons::default();
+        buttons.press(0);
+        buttons.local_press(2);
+        buttons.end_session();
+        assert!(buttons.release(0).reported.is_empty());
+        assert_eq!(buttons.motion_code(Some(0)), 35);
+        assert!(buttons.release(2).reported.is_empty());
+    }
+
+    #[test]
+    fn the_middle_button_is_released_by_nothing_but_itself() {
+        // A middle press the program holds is not let go of by any other
+        // button's release: the renaming GPUI does on macOS never touches
+        // the middle button.
+        let mut buttons = ReportedButtons::default();
+        buttons.press(1);
+        assert!(buttons.release(0).reported.is_empty());
+        assert!(buttons.release(2).reported.is_empty());
+        assert_eq!(buttons.motion_code(Some(1)), 33);
+        // A middle release lets go of middle alone — the press it
+        // holds — and a left drag held alongside it keeps its press.
+        buttons.press(0);
+        assert_eq!(buttons.release(1).reported, [1]);
+        assert_eq!(buttons.motion_code(Some(0)), 32);
+        assert_eq!(buttons.release(0).reported, [0]);
+    }
+
+    #[test]
+    fn a_misnamed_release_clears_the_stale_local_bit_it_swallowed() {
+        // Ctrl+click with reporting off: the pane keeps the press as its
+        // own under the right button's name, and its release — Ctrl let
+        // go of first — arrives as the left one, clearing nothing. That
+        // stale local bit must not swallow the next misnamed release.
+        let mut buttons = ReportedButtons::default();
+        buttons.local_press(2);
+        assert!(buttons.release(0).reported.is_empty());
+        buttons.press(0);
+        assert_eq!(buttons.release(2).reported, [0]);
+        assert!(buttons.release(0).reported.is_empty());
     }
 
     #[test]
