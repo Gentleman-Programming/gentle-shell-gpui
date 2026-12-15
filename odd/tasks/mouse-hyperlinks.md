@@ -32,7 +32,11 @@ into a link that opens that file.
   the line's text (separators: whitespace and the punctuation around it: quotes,
   brackets, braces, parentheses, commas, `·`, `|`, `>`, trailing `:`, `.`, `;`), then
   classified by `gentle_core::markdown::paths::resolve` with the pane's `shell_cwd()`
-  and the home folder; a candidate that does not exist on disk is not a link.
+  and the home folder; a candidate that does not exist on disk is not a link. A path a
+  TUI splits over rows by itself (a row ending in a path word, with other text such as a label
+  to its right, and the next row starting with the rest at column 0) is one link: each word
+  ending a row is tried joined with the first word of the row below, over any number of rows,
+  and only a join that exists on disk becomes a link (L24).
 - **S6** Opening a link: a press and release on the same link without dragging opens it.
   "for html file open system browser. for the rest open gentle shell editor or viewer":
   a file named `*.html` / `*.htm` opens in the system browser (`cx.open_url` with its
@@ -82,6 +86,9 @@ into a link that opens that file.
 - **T5** (S5, L21) A path a TUI wraps itself: the row-continuation rule in `links.rs` cutting, with
   a unit test reproducing the screenshot's two rows and a pane test that the wrapped path is a
   link spanning both rows. Route: `gentle-ai-worker`.
+- **T6** (S5, L23) A path a TUI wraps itself with a label to its right: the join at a word end in
+  `links.rs` (a word ending at a space, a row directly below starting without one, chained over rows),
+  with the unit tests and the pane test rebuilt as the screenshot's rows. Route: `gentle-ai-worker`.
 
 ## Log
 
@@ -170,3 +177,22 @@ into a link that opens that file.
   `two_full_rows_that_make_no_path_are_not_a_link` and the pane test
   `a_path_the_program_wrapped_itself_is_a_link_over_both_rows` (tooltip and `OpenPath` from the
   second row).
+- **L23** "this was not fixed: path word wrapped or in two lines are not identified as paths for
+  hyperlinks". The screenshot's first row is not full: it ends at `termin` well before the last
+  column, because a label (`ctrl+o to expand`) sits on the right of the same row, so T5's full-row
+  condition never held. S5 rewritten: a row whose text ends without a space, followed by a row that
+  starts without one, continues onto that row for cutting whatever column it ends at; only a
+  candidate that crosses where the rows meet and exists on disk becomes a link. Reopens T2 as T6.
+- **L24** T6 (S5) implemented, uncommitted: the literal "last non-space cell" rule cannot cover the
+  screenshot (the label is to the right of the path, so that cell is the label's `d`; joined rows gave
+  `expandal/mod.rs:668-697`). `links.rs` now cuts each line once and, for every row directly above a
+  row that starts without a space, tries each of its words that ends at a space or the row's end
+  joined with that row's first word (chained over further rows, `heads`); only a join that exists on
+  disk is a link. Empty trailing cells come from `logical_lines` as spaces, so the gap between the
+  word and the label is a separator and never enters the candidate. `spans` lost its unused `columns`
+  argument; joined links follow the per-row ones in the list (the pane test checks the hovered
+  span's path, not its index). Tests `a_path_a_tui_wrapped_itself_is_one_link_over_both_rows`
+  (row ends at `termin`, two spaces, `ctrl+o to expand`), `a_path_over_three_rows_that_touch_is_one_link`,
+  `two_full_rows_that_make_no_path_are_not_a_link` and the pane test
+  `a_path_the_program_wrapped_itself_is_a_link_over_both_rows` (label to the right, no wrap flag,
+  hover, tooltip and `OpenPath` from the second row).

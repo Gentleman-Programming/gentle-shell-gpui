@@ -6571,19 +6571,26 @@ bind '"\C-v": "handed\n"'
         let (view, mut cx, rx, events) = linked_pane(cx, &dir);
         let columns = view.read_with(&cx, |view, _| view.term.lock().columns());
         // A file whose path, padded
-        // in folders of 16 letters, after "read  ", fills a row to its last column.
-        // It goes on the empty row below the linked one.
+        // in folders of 16 letters, after "read  ", runs up to where a label
+        // to the right of the same row starts: the row ends well before its
+        // last column. It goes on the empty row below the linked one.
+        let label = "ctrl+o to expand";
         let short = format!("{}/main.rs:12", dir.display()).len();
-        assert!(columns > short + 8, "the pane is wide enough: {columns}");
+        let shown = columns - label.len() - 12;
+        assert!(shown > short + 32, "the pane is wide enough: {columns}");
         let mut file = dir.clone();
-        for depth in 0..(columns - 6 - short).div_ceil(16) {
-            file.push("x".repeat((columns - 6 - short).saturating_sub(depth * 16).min(16)));
+        for depth in 0..(shown - short).div_ceil(16) {
+            file.push("x".repeat((shown - short).saturating_sub(depth * 16).min(16)));
         }
         std::fs::create_dir_all(&file).unwrap();
         std::fs::write(file.join("main.rs"), b"fn main() {}\n").unwrap();
         let path = format!("{}/main.rs:12", file.display());
-        let first = format!("read  {}", &path[..columns - 6]);
-        let rest = &path[columns - 6..];
+        let first = format!("read  {}  {label}", &path[..shown]);
+        let rest = &path[shown..];
+        assert!(
+            first.len() < columns - 1,
+            "the row ends before its last column"
+        );
         let wrote = format!("\r\n{first}\r\n{rest} here");
         program_wrote(&view, &mut cx, wrote.as_bytes());
         in_folder(&view, &mut cx, &dir);
@@ -6607,9 +6614,13 @@ bind '"\C-v": "handed\n"'
         cx.simulate_mouse_move(at, None, Modifiers::none());
         cx.run_until_parked();
         view.read_with(&cx, |view, _| {
+            let hovered = view
+                .hovered_link
+                .get()
+                .and_then(|index| view.links.borrow().span(index));
             assert_eq!(
-                view.hovered_link.get(),
-                Some(0),
+                hovered.map(|span| span.path),
+                Some(file.join("main.rs")),
                 "the second row is the link"
             );
             assert!(view.link_tip.borrow().is_some(), "with its tooltip");

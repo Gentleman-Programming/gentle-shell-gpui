@@ -108,7 +108,6 @@ impl Links {
                 &cwd,
                 dirs::home_dir().as_deref(),
                 &mut self.seen,
-                rows.first().map_or(0, |row| row.inner.len()),
             )
         });
         self.key = Some(key);
@@ -180,39 +179,53 @@ pub(super) fn spans(
     cwd: &Path,
     home: Option<&Path>,
     seen: &mut HashMap<String, Option<Found>>,
-    columns: usize,
 ) -> Vec<LinkSpan> {
     let mut spans = Vec::new();
-    // S5: a row a TUI wrapped itself carries no wrap flag; the rows it
-    // touches are cut again as one line, and only a candidate that crosses
-    // where they meet is kept (the rest is cut below, once).
-    for line in self_wrapped(lines, columns) {
-        for (from, to) in cut(&line.text) {
-            if !line.joins.iter().any(|&at| from < at && at < to) {
-                continue;
-            }
-            link(
-                &mut spans,
-                (&line.text, &line.cells),
-                from,
-                to,
-                cwd,
-                home,
-                seen,
-            );
+    // Each line is cut once; the cuts serve the row's own links and the
+    // joins below.
+    let cuts: Vec<Vec<(usize, usize)>> = lines.iter().map(|line| cut(&line.text)).collect();
+    for (line, cuts) in lines.iter().zip(&cuts) {
+        for &(from, to) in cuts {
+            link(&mut spans, line, from, to, cwd, home, seen);
         }
     }
-    for line in lines {
-        for (from, to) in cut(&line.text) {
-            link(
-                &mut spans,
-                (&line.text, &line.cells),
-                from,
-                to,
-                cwd,
-                home,
-                seen,
-            );
+    // S5: a TUI wraps a line itself, so the row carries no wrap flag, and
+    // other text (a label) may sit to the right of where it wrapped. A
+    // word that ends at a space, followed directly by a row that starts
+    // without one, is tried joined with that row's first word (and so on
+    // over further rows, `heads`); only a join that exists on disk is a
+    // link, so two lines that merely touch make none.
+    let heads = heads(lines, &cuts);
+    for (at, line) in lines.iter().enumerate() {
+        let Some((next, head)) = lines.get(at + 1).zip(heads.get(at + 1).cloned().flatten()) else {
+            continue;
+        };
+        if !follows(next, line) {
+            continue;
+        }
+        for &(from, to) in &cuts[at] {
+            if !(to == line.text.len() || line.text[to].is_whitespace()) {
+                continue;
+            }
+            let word: String = line.text[from..to].iter().collect();
+            let joined = format!("{word}{}", head.text);
+            let found = seen
+                .entry(joined.clone())
+                .or_insert_with(|| probe(&joined, cwd, home))
+                .clone();
+            let Some((path, number, dir)) = found else {
+                continue;
+            };
+            let mut cells = line.cells[from..to].to_vec();
+            for &(index, from, to) in &head.pieces {
+                cells.extend_from_slice(&lines[index].cells[from..to]);
+            }
+            spans.push(LinkSpan {
+                path,
+                line: number,
+                dir,
+                parts: runs(&cells),
+            });
         }
     }
     spans
@@ -221,14 +234,14 @@ pub(super) fn spans(
 /// A candidate `text[from..to]` of a line, as a link when it exists on disk.
 fn link(
     spans: &mut Vec<LinkSpan>,
-    (text, cells): (&[char], &[(usize, usize, usize)]),
+    line: &LogicalLine,
     from: usize,
     to: usize,
     cwd: &Path,
     home: Option<&Path>,
     seen: &mut HashMap<String, Option<Found>>,
 ) {
-    let candidate: String = text[from..to].iter().collect();
+    let candidate: String = line.text[from..to].iter().collect();
     let found = seen
         .entry(candidate.clone())
         .or_insert_with(|| probe(&candidate, cwd, home))
@@ -240,54 +253,56 @@ fn link(
         path,
         line: number,
         dir,
-        parts: runs(&cells[from..to]),
+        parts: runs(&line.cells[from..to]),
     });
 }
 
-/// Logical lines joined where a TUI wrapped a line itself: a row that is
-/// full to its last column, ends without a space and is followed by a row
-/// starting without one continues onto that row.
-struct SelfWrapped {
-    text: Vec<char>,
-    cells: Vec<(usize, usize, usize)>,
-    /// Where each joined row starts, in characters.
-    joins: Vec<usize>,
+/// What a row that starts without a space offers to the row above it: its
+/// first word, and when that word ends at a space and the next row starts
+/// without one too, that row's offer as well (a path over several rows).
+#[derive(Clone)]
+struct Head {
+    text: String,
+    /// The cells of `text`: `(line, from, to)` in `LogicalLine` characters.
+    pieces: Vec<(usize, usize, usize)>,
 }
 
-fn self_wrapped(lines: &[LogicalLine], columns: usize) -> Vec<SelfWrapped> {
-    let mut joined = Vec::new();
-    let mut open: Option<SelfWrapped> = None;
-    for pair in lines.windows(2) {
-        let (row, next) = (&pair[0], &pair[1]);
-        let full = row
-            .cells
-            .last()
-            .is_some_and(|&(_, col, width)| col + width == columns);
-        let touches = full
-            && row.text.last().is_some_and(|c| !c.is_whitespace())
-            && next.text.first().is_some_and(|c| !c.is_whitespace());
-        let mut line = match open.take() {
-            Some(line) => line,
-            None if !touches => continue,
-            None => SelfWrapped {
-                text: row.text.clone(),
-                cells: row.cells.clone(),
-                joins: Vec::new(),
-            },
-        };
-        if touches {
-            line.joins.push(line.text.len());
-            line.text.extend_from_slice(&next.text);
-            line.cells.extend_from_slice(&next.cells);
-            open = Some(line);
-        } else {
-            joined.push(line);
+/// `heads()[at]`: what `lines[at]` offers, as `Head` says.
+fn heads(lines: &[LogicalLine], cuts: &[Vec<(usize, usize)>]) -> Vec<Option<Head>> {
+    let mut heads: Vec<Option<Head>> = vec![None; lines.len()];
+    for at in (0..lines.len()).rev() {
+        let line = &lines[at];
+        if line.text.first().is_none_or(|c| c.is_whitespace()) {
+            continue;
         }
+        let Some(&(from, to)) = cuts[at].first() else {
+            continue;
+        };
+        let mut head = Head {
+            text: line.text[from..to].iter().collect(),
+            pieces: vec![(at, from, to)],
+        };
+        let wraps = to == line.text.len() || line.text[to].is_whitespace();
+        let continues = lines.get(at + 1).is_some_and(|next| follows(next, line));
+        if let Some(next) = heads
+            .get(at + 1)
+            .and_then(Option::as_ref)
+            .filter(|_| wraps && continues)
+        {
+            head.text.push_str(&next.text);
+            head.pieces.extend_from_slice(&next.pieces);
+        }
+        heads[at] = Some(head);
     }
-    if let Some(line) = open.take() {
-        joined.push(line);
-    }
-    joined
+    heads
+}
+
+/// Whether `next` is the row directly below the last row `line` draws on.
+fn follows(next: &LogicalLine, line: &LogicalLine) -> bool {
+    matches!(
+        (line.cells.last(), next.cells.first()),
+        (Some(&(row, _, _)), Some(&(below, _, _))) if below == row + 1
+    )
 }
 
 /// Where `text` points under `cwd`, when that exists.
@@ -336,7 +351,7 @@ mod tests {
     /// What a line links: where each link points.
     fn linked(text: &str, cwd: &Path) -> Vec<PathBuf> {
         let mut seen = HashMap::new();
-        spans(&[line(text)], cwd, None, &mut seen, 80)
+        spans(&[line(text)], cwd, None, &mut seen)
             .iter()
             .map(|span| span.path.clone())
             .collect()
@@ -412,7 +427,6 @@ mod tests {
             Path::new("/nowhere"),
             Some(&home),
             &mut seen,
-            80,
         );
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].path, home.join("notes.txt"));
@@ -440,33 +454,33 @@ mod tests {
             ],
         };
         let mut seen = HashMap::new();
-        let spans = spans(&[folded], &dir, None, &mut seen, 80);
+        let spans = spans(&[folded], &dir, None, &mut seen);
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].path, dir.join("ab/cd.rs"));
         assert_eq!(spans[0].parts, [(0, 3, 3), (1, 0, 5)]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Two rows of single-cell characters, the first ending on its last
-    /// column: what a TUI leaves when it wraps a line itself.
+    /// The width of the rows `two_rows` builds.
+    const WIDTH: usize = 100;
+
+    /// Two rows of single-cell characters, each padded with spaces to
+    /// `WIDTH` columns: what a TUI leaves when it wraps a line itself.
     fn two_rows(first: &str, rest: &str) -> [LogicalLine; 2] {
-        let mut cells: Vec<(usize, usize, usize)> = (0..first.len()).map(|i| (0, i, 1)).collect();
-        cells.extend((0..rest.len()).map(|i| (1, i, 1)));
-        let cut = first.len();
-        [
-            LogicalLine {
-                text: first.chars().collect(),
-                cells: cells[..cut].to_vec(),
-            },
-            LogicalLine {
-                text: rest.chars().collect(),
-                cells: cells[cut..].to_vec(),
-            },
-        ]
+        [row(first, 0), row(rest, 1)]
     }
 
-    /// S5: a path a TUI wrapped itself, so with no wrap flag: the row ends
-    /// on the last column and the next starts without a space.
+    /// A row `index` of `text` then spaces, `WIDTH` single cells in all.
+    fn row(text: &str, index: usize) -> LogicalLine {
+        LogicalLine {
+            text: format!("{text:<width$}", width = WIDTH).chars().collect(),
+            cells: (0..WIDTH).map(|col| (index, col, 1)).collect(),
+        }
+    }
+
+    /// S5: a path a TUI wrapped itself, so with no wrap flag: the row's text
+    /// ends well before the last column (a label sits to its right) and the
+    /// next starts without a space.
     #[test]
     fn a_path_a_tui_wrapped_itself_is_one_link_over_both_rows() {
         let home = folder(
@@ -477,11 +491,10 @@ mod tests {
         let rest = "al/mod.rs:668-697";
         let mut seen = HashMap::new();
         let spans = spans(
-            &two_rows(first, rest),
+            &[row(&format!("{first}  ctrl+o to expand"), 0), row(rest, 1)],
             Path::new("/nowhere"),
             Some(&home),
             &mut seen,
-            first.len(),
         );
         assert_eq!(spans.len(), 1, "the path over two rows is one link");
         assert_eq!(
@@ -496,7 +509,25 @@ mod tests {
         std::fs::remove_dir_all(&home).unwrap();
     }
 
-    /// S5: two full rows that touch but make no path on disk stay two lines:
+    /// S5: the same condition over three rows: the path is one link on all.
+    #[test]
+    fn a_path_over_three_rows_that_touch_is_one_link() {
+        let home = folder(
+            "threerows",
+            &["Dev/github/gentle-shell-gpui/crates/app/src/features/terminal/mod.rs"],
+        );
+        let path = "~/Dev/github/gentle-shell-gpui/crates/app/src/features/terminal/mod.rs";
+        let (a, b, c) = (&path[..25], &path[25..50], &path[50..]);
+        let lines = [row(a, 0), row(b, 1), row(c, 2)];
+        let mut seen = HashMap::new();
+        let spans = spans(&lines, Path::new("/nowhere"), Some(&home), &mut seen);
+        assert_eq!(spans.len(), 1, "the path over three rows is one link");
+        assert_eq!(spans[0].path, home.join(&path[2..]));
+        assert_eq!(spans[0].parts.len(), 3, "a run per row");
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// S5: two rows that touch but make no path on disk stay two lines:
     /// the false join is not a link, and a path the first row really ends
     /// with still is one.
     #[test]
@@ -504,7 +535,7 @@ mod tests {
         let dir = folder("tworows", &["src/main.rs"]);
         let over = |first: &str, rest: &str| {
             let mut seen = HashMap::new();
-            spans(&two_rows(first, rest), &dir, None, &mut seen, first.len())
+            spans(&two_rows(first, rest), &dir, None, &mut seen)
         };
         assert!(
             over("x/nowhere/and/more.rs", "still/nowhere.rs").is_empty(),
