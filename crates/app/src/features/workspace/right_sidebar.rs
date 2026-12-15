@@ -548,6 +548,14 @@ impl Workspace {
             view.update(cx, |view, cx| view.set_integrated_git(integrated, cx));
         }
         self.tab_layout = p.tab_layout;
+        // The preset flips the compact state itself, without the
+        // compact toggle — the two presentations walk different orders,
+        // so the flip ends a keyboard run
+        // ([`Workspace::workspace_cycle`]) here too, before the preset's
+        // first repaint, not at it.
+        if self.sidebar_compact != p.navigation_compact() {
+            self.workspace_cycle = None;
+        }
         self.sidebar_compact = p.navigation_compact();
         self.tabs_sidebar_hidden = p.tabs_sidebar_hidden;
         self.tabs_sidebar_width = p.tabs_width;

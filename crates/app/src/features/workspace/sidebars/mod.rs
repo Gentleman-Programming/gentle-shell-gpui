@@ -226,7 +226,16 @@ impl Workspace {
     ) -> AnyElement {
         // Compact here is the effective one (also when the window is too
         // narrow), which the scroll anchor needs to pick the right list.
-        self.tab_list.rail_shown.set(compact);
+        // A width crossing flipped it on its own — no compact toggle
+        // ran — and the expanded panel and the rail walk different
+        // orders (the grouped sections' own and the flat drawn one),
+        // so the flip ends a keyboard run
+        // ([`Workspace::workspace_cycle`]) as a compact toggle does:
+        // a step would otherwise keep walking the order the width
+        // took off the screen.
+        if self.tab_list.rail_shown.replace(compact) != compact {
+            self.workspace_cycle = None;
+        }
         if compact {
             self.render_compact_sidebar(self.sidebar_compact, cx)
         } else {

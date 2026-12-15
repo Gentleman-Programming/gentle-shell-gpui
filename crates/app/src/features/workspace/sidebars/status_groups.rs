@@ -30,6 +30,17 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> (Vec<Div>, usize) {
         let searching = self.searching(cx);
+        // A search starting or clearing changes what the sections draw —
+        // every section opens for one, the saved folds apply again when
+        // it lifts — so the change ends a Next / Previous run
+        // ([`Workspace::workspace_cycle`]) at its paint, as a fold or a
+        // compact switch does: a run walks one order, the one drawn
+        // when it began, and a step would otherwise open a row the
+        // cleared search's fold took off the screen.
+        if searching != self.group_sections_searching {
+            self.group_sections_searching = searching;
+            self.workspace_cycle = None;
+        }
         let query = self.tab_search.read(cx).value().trim().to_lowercase();
         // One stamp walk for the whole draw: the drawn order the rows
         // resolve by and the activity keys the sections merge by.
@@ -1180,6 +1191,75 @@ mod tests {
         );
     }
 
+    /// An order change never seeds the grouped freeze from the previous
+    /// setting's paint: the note the entry seeds from is the old
+    /// setting's, none of which the new setting draws, so the change
+    /// drops it and an entry before the change's repaint seeds from the
+    /// fresh sections — the ones the new setting gives — instead of
+    /// resurrecting the previous setting's sections under it. The
+    /// grouped side of what the machines' note does on the same change
+    /// ([`Workspace::workspace_order_changed`]).
+    #[gpui_kit::test]
+    fn an_order_change_never_seeds_the_sections_from_the_previous_settings_paint(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::features::workspaces::TabLayout;
+
+        use super::super::super::render::tests::drawn_workspaces;
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-status-groups-change-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let root = scratch.0.clone();
+        // "a" was last active at 10, "b" at 90: Last activity draws b
+        // first, Manual the saved order.
+        let space = |name: &str, last_active: u64| {
+            let mut space = Space::new(name.into(), root.clone());
+            space.last_active = last_active;
+            space
+        };
+        let spaces = vec![space("a", 10), space("b", 90)];
+        cx.update(|cx| {
+            cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status));
+            cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity));
+        });
+        let (workspace, mut cx) = drawn_workspaces(cx, spaces, 0, 1000., 1.);
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx))
+        });
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        // The sidebar paints the sections under Last activity: both
+        // idle, b first.
+        draw(&mut cx);
+        assert_eq!(
+            drawn(&workspace, &cx),
+            vec![(GroupStatus::Idle, vec![1, 0])]
+        );
+        // Manual, the pointer outside: the saved order is what would
+        // draw, and the change repaints — but the change and the entry
+        // land within one update, before that repaint.
+        cx.update(|_, cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Manual)));
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.workspace_order_changed(cx);
+                ws.workspace_order_hover(true, cx);
+            })
+        });
+        assert_eq!(
+            drawn(&workspace, &cx),
+            vec![(GroupStatus::Idle, vec![0, 1])],
+            "the entry before the repaint seeds from the fresh sections of the new setting"
+        );
+        cx.update(|_, cx| workspace.update(cx, |ws, cx| ws.workspace_order_hover(false, cx)));
+    }
+
     /// The vertical tab panel's removal — here by switching to
     /// horizontal tabs; hiding the navigator does the same — releases
     /// the grouped sections' freeze with the flat order's: no hover or
@@ -1305,6 +1385,108 @@ mod tests {
             assert_eq!(ws.current, 1);
             ws.on_next_workspace(&NextWorkspace, window, cx);
             assert_eq!(ws.current, 2, "the unfolded rows are back in the walk");
+        });
+    }
+
+    /// A search starting or clearing mid-run ends the Next / Previous
+    /// run, as a fold does: a search opens every section — the run
+    /// captures rows a fold had taken off the walk — and clearing it
+    /// folds them again, so a captured run would step into a row no
+    /// longer on screen. The change is what the sidebar draws, so the
+    /// run ends where the search's transition paints, like the width
+    /// that compacts the rail.
+    #[gpui_kit::test]
+    fn a_search_clearing_mid_run_ends_the_keyboard_run(cx: &mut TestAppContext) {
+        use crate::features::workspaces::TabLayout;
+
+        use super::super::super::NextWorkspace;
+        use super::super::super::render::tests::drawn_workspaces;
+        use crate::features::workspace::workspace_group;
+        use gentle_core::workspace_groups::WorkspaceGroupBy;
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-status-groups-search-run-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let root = scratch.0.clone();
+        // "needs" waits, "works" runs and "idle" rests: with Idle
+        // folded, the sections walk needs then works, while a search
+        // opens Idle too.
+        let spaces = vec![
+            Space::new("needs".into(), root.clone()),
+            Space::new("works".into(), root.clone()),
+            Space::new("idle".into(), root.clone()),
+        ];
+        cx.update(|cx| {
+            cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status));
+            cx.set_global(workspace_group::Folded(vec![GroupStatus::Idle]));
+        });
+        let (ws, mut cx) = drawn_workspaces(cx, spaces, 0, 1000., 1.);
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                for (at, needs_you, running) in [(0, true, false), (1, false, true)] {
+                    ws.switch_workspace(at, window, cx);
+                    ws.open_tab(
+                        PaneKind::Terminal,
+                        std::env::temp_dir(),
+                        None,
+                        None,
+                        window,
+                        cx,
+                    );
+                    let panes: Vec<_> = ws.spaces[at].tabs.iter().flat_map(Tab::leaves).collect();
+                    let pane = ws.panes.get_mut(&panes[0]).unwrap();
+                    pane.needs_you = needs_you;
+                    pane.running = running;
+                }
+                ws.switch_workspace(0, window, cx);
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+            })
+        });
+        draw(&mut cx);
+        // A search starts — every section opens. Next: the run captures
+        // all the rows, Idle's included, and reaches "works".
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.tab_search
+                    .update(cx, |input, cx| input.set_value("e", window, cx));
+            })
+        });
+        draw(&mut cx);
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.on_next_workspace(&NextWorkspace, window, cx)
+            })
+        });
+        ws.read_with(&cx, |ws, _| assert_eq!(ws.current, 1));
+        // The search clears: Idle folds again, and the run ends with
+        // it — the next step walks the sections on screen and wraps to
+        // "needs", never opening the folded "idle" the captured run
+        // would step into.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.tab_search
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+            })
+        });
+        draw(&mut cx);
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.on_next_workspace(&NextWorkspace, window, cx)
+            })
+        });
+        ws.read_with(&cx, |ws, _| {
+            assert_eq!(
+                ws.current, 0,
+                "the cleared search ends the run: the step never opens the folded row"
+            )
         });
     }
 

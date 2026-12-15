@@ -762,6 +762,15 @@ pub struct Workspace {
     /// first paint: entry then freezes the fresh sections, which is
     /// what would draw.
     group_sections_drawn: Vec<gentle_core::workspace_groups::FrozenSpace>,
+    /// Whether the sections last painted under a sidebar search, so a
+    /// search starting or clearing — every section opens for one, the
+    /// saved folds apply again when it lifts — ends a Next / Previous
+    /// run ([`Workspace::workspace_cycle`]) at its paint, as a fold or a
+    /// compact switch does: the run walks one order, the one drawn
+    /// when it began, and the search changes what is drawn. Noted
+    /// where the sections render
+    /// ([`sidebars::status_groups::Workspace::status_groups`]) only.
+    group_sections_searching: bool,
     /// The order each other machine's session rows last painted, as
     /// their session ids, by machine fingerprint — noted only as the
     /// sidebar renders their machine rows
@@ -987,6 +996,7 @@ impl Workspace {
             machine_order_views: HashMap::new(),
             grouped_view: Default::default(),
             group_sections_drawn: Vec::new(),
+            group_sections_searching: false,
             machine_order_drawn: HashMap::new(),
             workspace_order_leave_pending: false,
             workspace_order_pointer_left_window: false,

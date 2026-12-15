@@ -339,24 +339,28 @@ impl FrozenSections {
         // painted: the painted keys carry the section each workspace
         // painted in, the very payload the seed builds keys from, and
         // seeding from the current keys instead would lose it to a
-        // status change since that paint. Nothing painted yet (an
-        // unpainted list, a frame that drew no sections) falls through
-        // to the plain call, which seeds from the fresh sections,
-        // which is what would draw.
+        // status change since that paint. The painted sections are
+        // indexed by id once and the one pointer call seeds from the
+        // keys reconciled with them; nothing painted yet (an unpainted
+        // list, a frame that drew no sections) seeds from the fresh
+        // sections, which is what would draw.
         if over && !self.view.engaged() && !drawn.is_empty() {
-            let painted: Vec<FrozenSpace> = keys
+            let painted: std::collections::HashMap<u64, GroupStatus> = drawn
+                .iter()
+                .map(|painted| (painted.id, painted.status))
+                .collect();
+            let reconciled: Vec<FrozenSpace> = keys
                 .iter()
                 .map(|key| FrozenSpace {
-                    status: drawn
-                        .iter()
-                        .find(|painted| painted.id == key.id)
-                        .map_or(key.status, |painted| painted.status),
+                    status: painted.get(&key.id).copied().unwrap_or(key.status),
                     id: key.id,
                 })
                 .collect();
-            self.view.pointer(true, false, true, &painted, drawn, &flat);
+            self.view
+                .pointer(over, dragging, true, &reconciled, drawn, &flat);
+        } else {
+            self.view.pointer(over, dragging, true, keys, drawn, &flat);
         }
-        self.view.pointer(over, dragging, true, keys, drawn, &flat);
         let after = self.drawn(keys, fresh);
         before != after
     }

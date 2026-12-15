@@ -640,12 +640,15 @@ impl Workspace {
         // The paint a freeze seeds from is the old setting's: none of
         // it is what the new setting draws, so the note is dropped on
         // every change — an entry before the change's repaint seeds
-        // from the fresh order, which is what would draw. Manual drops
+        // from the fresh order, which is what would draw. The grouped
+        // sections' painted note is the same kind of seed and drops
+        // with it. Manual drops
         // the views with it: its drawn order is the saved one and only
         // the user's own actions move rows — a machine's sessions
         // follow their server's list, which is the order Manual asks
         // for there.
         self.machine_order_drawn = HashMap::new();
+        self.group_sections_drawn.clear();
         if !sorted {
             self.machine_order_views = HashMap::new();
         }
