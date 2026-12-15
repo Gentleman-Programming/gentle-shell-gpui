@@ -763,6 +763,16 @@ pub struct Workspace {
     /// first paint: entry then freezes the fresh sections, which is
     /// what would draw.
     group_sections_drawn: Vec<gentle_core::workspace_groups::FrozenSpace>,
+    /// The workspaces the sidebar's search hid at the last paint, as
+    /// their ids — recorded as the sidebar renders the grouped sections
+    /// ([`workspace_group::Workspace::note_group_sections_drawn`] notes
+    /// their rows with it), cleared when no search runs and by every
+    /// frame that draws none. A hidden row's noted status is not one
+    /// the sidebar showed while the search ran, so the grouped freeze's
+    /// entry replaces it with the live one
+    /// ([`workspace_group::Workspace::grouped_painted`]) — only the
+    /// hidden rows', never a drawn row's painted place.
+    group_search_hidden: Vec<WorkspaceId>,
     /// The order each other machine's session rows last painted, as
     /// their session ids, by machine fingerprint — noted only as the
     /// sidebar renders their machine rows
@@ -996,6 +1006,7 @@ impl Workspace {
             machine_order_views: HashMap::new(),
             grouped_view: Default::default(),
             group_sections_drawn: Vec::new(),
+            group_search_hidden: Vec::new(),
             machine_order_drawn: HashMap::new(),
             workspace_order_leave_pending: false,
             workspace_order_pointer_left_window: false,

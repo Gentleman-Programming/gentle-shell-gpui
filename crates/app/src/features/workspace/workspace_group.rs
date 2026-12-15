@@ -267,14 +267,15 @@ impl Workspace {
     /// they always hold what is on screen — not the fresh sections a
     /// status change after the last paint has already moved, which an
     /// entry before that change's repaint would otherwise freeze rows
-    /// by. While a search runs, [`Workspace::status_groups`] passes only
-    /// the rows the search leaves: a hidden row is not on screen, so an
-    /// entry seeds its workspace by its live status, the way one that
-    /// never painted does. Called as the sidebar renders the sections
-    /// (`status_groups`) — only there, never on a pointer transition
-    /// between paints — and dropped by every frame that draws none
-    /// ([`Workspace::render`]), so an entry after such a frame seeds
-    /// from the fresh sections, which is what would draw.
+    /// by. Every row is noted, a search's hidden ones included: their
+    /// order survives the search — the entry's seed holds it — while
+    /// their status is the entry's to replace with the live one
+    /// ([`Self::grouped_painted`]), the sidebar having shown them
+    /// nothing while the search ran. Called as the sidebar renders the
+    /// sections (`status_groups`) — only there, never on a pointer
+    /// transition between paints — and dropped by every frame that
+    /// draws none ([`Workspace::render`]), so an entry after such a
+    /// frame seeds from the fresh sections, which is what would draw.
     pub(super) fn note_group_sections_drawn(
         &mut self,
         sections: &[workspace_groups::GroupedSection],
@@ -289,6 +290,35 @@ impl Workspace {
             })
             .collect();
         self.group_sections_drawn = drawn;
+    }
+
+    /// The painted sections as the grouped freeze's entry seeds from
+    /// them ([`gentle_core::workspace_groups::FrozenSections::pointer`]'s
+    /// `drawn`): every row the last paint noted, at the place it painted
+    /// in, with a row the search hid seeded by its live status — the
+    /// one `keys`, read at the entry, gives it — instead of the noted
+    /// one: the sidebar showed the row nothing while the search ran,
+    /// so no painted status of its own exists to hold it at, and a
+    /// change since that paint must not freeze it at a section the
+    /// sidebar never showed. A drawn row keeps its painted status: the
+    /// sidebar showed it, and the entry must not move it under the
+    /// pointer.
+    pub(super) fn grouped_painted(&self, keys: &[FrozenSpace]) -> Vec<FrozenSpace> {
+        self.group_sections_drawn
+            .iter()
+            .map(|painted| {
+                if !self.group_search_hidden.contains(&painted.id) {
+                    return painted.clone();
+                }
+                keys.iter().find(|key| key.id == painted.id).map_or_else(
+                    || painted.clone(),
+                    |live| FrozenSpace {
+                        status: live.status,
+                        id: painted.id,
+                    },
+                )
+            })
+            .collect()
     }
 
     /// What section workspace `index` belongs to: an agent waiting for

@@ -231,10 +231,27 @@ impl Workspace {
         // the live presentation ([`Workspace::navigator_presentation`]),
         // so a run can be born under the rail the width draws before
         // this first rail paint recorded it — and the paint confirming
-        // what such a run already walks must not clear it. A run born
-        // under the other presentation ends at its next step, which
-        // walks the order the flip now draws.
-        self.tab_list.rail_shown.replace(compact);
+        // what such a run already walks must not clear it. A flip ends
+        // only a run that began under the presentation it took off the
+        // screen: one that began under the other presentation has not
+        // walked what this paint draws, and the flip going unnoticed —
+        // a round trip through the rail between two steps leaves the
+        // live presentation equal to the one the run began under —
+        // would keep it walking an order no frame painted since.
+        if self.tab_list.rail_shown.replace(compact) != compact {
+            let painted = if compact {
+                NavigatorPresentation::Rail
+            } else {
+                NavigatorPresentation::Expanded
+            };
+            if self
+                .workspace_cycle
+                .as_ref()
+                .is_some_and(|(_, _, began_under)| *began_under != painted)
+            {
+                self.workspace_cycle = None;
+            }
+        }
         if compact {
             self.render_compact_sidebar(self.sidebar_compact, cx)
         } else {

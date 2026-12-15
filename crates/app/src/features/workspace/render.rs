@@ -245,6 +245,7 @@ impl Render for Workspace {
         // change since has made stale.
         self.machine_order_drawn.clear();
         self.group_sections_drawn.clear();
+        self.group_search_hidden.clear();
         // Follow keyboard focus into panes (a terminal focused by its own click).
         let inside = self.tab().and_then(|tab| {
             // The native page can own the keyboard while GPUI remembers the previous handle.

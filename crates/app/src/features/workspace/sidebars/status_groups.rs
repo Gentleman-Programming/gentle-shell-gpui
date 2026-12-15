@@ -26,9 +26,13 @@ impl Workspace {
     /// ([`Workspace::grouped_keyboard_spaces`]), so no match can hide
     /// behind a fold and a click never changes the saved one. The
     /// drawn sections are noted as painted here
-    /// ([`Workspace::note_group_sections_drawn`]) — while a search
-    /// runs, only the rows it leaves: the grouped freeze seeds on
-    /// entry from them, so it holds what is on screen.
+    /// ([`Workspace::note_group_sections_drawn`]) — every row, the ones
+    /// a search hides included, so the note's order survives the
+    /// search; the hidden ones' ids are recorded beside it
+    /// ([`Workspace::group_search_hidden`]), and the freeze's entry
+    /// replaces their status with the live one
+    /// ([`Workspace::grouped_painted`]): the sidebar showed them no
+    /// status while the search ran.
     pub(super) fn status_groups(
         &mut self,
         detached: &[Detached],
@@ -41,29 +45,34 @@ impl Workspace {
         let products = self.fresh_workspace_products(cx);
         let spaces = self.sidebar_spaces_in(&products.order, cx);
         let sections = self.drawn_group_sections(&products, cx);
-        // The sections are noted as the sidebar paints them — while a
-        // search runs, only the rows it leaves are painted, so only
-        // they are noted: a row the search hides is not on screen, and
-        // a freeze entering later seeds it by its live status, never
-        // at one the sidebar did not show. A visible row keeps the
-        // last-painted note, as ever.
-        if searching {
-            let painted: Vec<GroupedSection> = sections
-                .iter()
-                .map(|section| GroupedSection {
-                    status: section.status,
-                    spaces: section
-                        .spaces
-                        .iter()
-                        .copied()
-                        .filter(|&index| self.search_draws_space(index, detached, cx))
-                        .collect(),
-                })
-                .collect();
-            self.note_group_sections_drawn(&painted);
+        // The search's predicate runs once per workspace, not once per
+        // row: the same verdict paints the note and decides the row
+        // loop, on a render path a background agent redraws often.
+        let draws: Vec<bool> = if searching {
+            (0..self.spaces.len())
+                .map(|index| self.search_draws_space(index, detached, cx))
+                .collect()
         } else {
-            self.note_group_sections_drawn(&sections);
-        }
+            Vec::new()
+        };
+        // Every row is noted as painted — a row the search hides keeps
+        // the place it last painted in, so the freeze's entry holds a
+        // sane order for it instead of appending it at the tail of the
+        // rows the search left — while the hidden ones' ids are
+        // recorded for the entry to seed by their live status: the
+        // sidebar showed them nothing while the search ran, so there
+        // is no painted status of theirs to hold.
+        self.note_group_sections_drawn(&sections);
+        self.group_search_hidden = if searching {
+            sections
+                .iter()
+                .flat_map(|section| section.spaces.iter().copied())
+                .filter(|&index| !draws[index])
+                .map(|index| self.spaces[index].id)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let folded = workspace_group::folded(cx);
         let mut matches = 0;
         let mut drawn: Vec<Div> = Vec::new();
@@ -90,8 +99,9 @@ impl Workspace {
                     continue;
                 };
                 // The search leaves only matching rows — the same
-                // predicate the walk and the numbers follow.
-                if searching && !self.search_draws_space(index, detached, cx) {
+                // predicate the walk and the numbers follow, read from
+                // the once-per-draw verdicts.
+                if searching && !draws[index] {
                     continue;
                 }
                 let named = space.name.to_lowercase().contains(&query);
@@ -1793,10 +1803,11 @@ mod tests {
     }
 
     /// While a search runs, the rows it hides are not on screen, so the
-    /// paint notes only the rows it leaves: a hidden workspace never
-    /// seeds the grouped freeze at the status its hidden row carried —
-    /// a status change behind the search freezes by the live status on
-    /// entry, the way a workspace that never painted does.
+    /// freeze's entry seeds them by their live status — never at one
+    /// the sidebar did not show — while keeping the place they last
+    /// painted in: a hidden workspace whose status changes behind the
+    /// search freezes in its live section, at its painted place in the
+    /// order.
     #[gpui_kit::test]
     fn a_search_hidden_workspace_freezes_by_its_live_status(cx: &mut TestAppContext) {
         use crate::features::workspaces::TabLayout;
@@ -1844,7 +1855,9 @@ mod tests {
         });
         draw(&mut cx);
         // The search leaves "alpha" alone on screen, and the paint
-        // notes only its row.
+        // notes every row: "beta" at the head of the order it painted
+        // in — its Working section draws above "alpha"'s Idle — with
+        // its id recorded as one the search hid.
         cx.update(|window, cx| {
             ws.update(cx, |ws, cx| {
                 ws.tab_search
@@ -1863,8 +1876,77 @@ mod tests {
         });
         assert_eq!(
             drawn(&ws, &cx),
-            vec![(GroupStatus::Idle, vec![0, 1])],
+            vec![(GroupStatus::Idle, vec![1, 0])],
             "the hidden workspace freezes by its live status, never at one the sidebar did not show"
+        );
+    }
+
+    /// A search hides rows, but their order is not lost with them: the
+    /// paint notes every row — the hidden ones at the place they last
+    /// painted in — so a pointer entering during the search freezes
+    /// them there, not at the tail of the rows the search left. A
+    /// query cleared under the pointer draws the saved order again,
+    /// never the visible row first with the hidden ones appended
+    /// behind it.
+    #[gpui_kit::test]
+    fn a_search_hidden_row_keeps_its_painted_place_in_the_frozen_order(cx: &mut TestAppContext) {
+        use crate::features::workspaces::TabLayout;
+
+        use super::super::super::render::tests::drawn_workspaces;
+        use crate::features::workspace::workspace_group;
+        use gentle_core::workspace_groups::WorkspaceGroupBy;
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-status-groups-hidden-order-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let root = scratch.0.clone();
+        // All three idle under Manual order: one Idle section in the
+        // saved order. The search leaves "gamma" alone on screen — a
+        // row that is not first in the saved list.
+        let spaces = vec![
+            Space::new("alpha".into(), root.clone()),
+            Space::new("beta".into(), root.clone()),
+            Space::new("gamma".into(), root.clone()),
+        ];
+        cx.update(|cx| cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status)));
+        let (ws, mut cx) = drawn_workspaces(cx, spaces, 0, 1000., 1.);
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        cx.update(|_, cx| ws.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx)));
+        draw(&mut cx);
+        // The search leaves "gamma" alone on screen, with the pointer
+        // outside the sidebar.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.tab_search
+                    .update(cx, |input, cx| input.set_value("gamma", window, cx));
+            })
+        });
+        draw(&mut cx);
+        // The pointer enters, and the query clears with it still over
+        // the sidebar — the way clearing the search field's own text
+        // does.
+        cx.update(|_, cx| {
+            ws.update(cx, |ws, cx| ws.workspace_order_hover(true, cx));
+        });
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.tab_search
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+            })
+        });
+        draw(&mut cx);
+        assert_eq!(
+            drawn(&ws, &cx),
+            vec![(GroupStatus::Idle, vec![0, 1, 2])],
+            "the hidden rows keep the place they last painted in, not the \
+             tail of the row the search left"
         );
     }
 

@@ -2000,6 +2000,90 @@ mod tests {
         });
     }
 
+    /// A width round trip between two steps — the rail the narrow
+    /// window paints, then the expanded panel the wide one paints
+    /// again — ends a run that began under the expanded panel: the
+    /// rail's paint took the captured order off the screen, and the
+    /// panel coming back does not restore it, so the next step walks
+    /// the live order, not the one the run captured before the rail
+    /// ever painted.
+    #[gpui::test]
+    fn a_width_round_trip_through_the_rail_ends_the_run_between_steps(cx: &mut TestAppContext) {
+        use crate::features::workspaces::TabLayout;
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        use super::super::render::tests::drawn_workspaces;
+        use crate::features::workspace::workspace_order;
+        use gpui_kit::{px, size};
+
+        let space = |name: &str, last_active: u64| {
+            let mut space = Space::new(name.into(), std::env::temp_dir());
+            space.last_active = last_active;
+            space
+        };
+        // Under Last activity the fresh order is "b", "c", "a".
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        let (ws, mut cx) = drawn_workspaces(
+            cx,
+            vec![space("a", 10), space("b", 30), space("c", 20)],
+            1,
+            1000.,
+            1.,
+        );
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        cx.update(|_, cx| ws.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx)));
+        draw(&mut cx);
+        // The run begins under the expanded panel: Next reaches "c",
+        // and the visit stamps it — the live order is "c", "b", "a".
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.on_next_workspace(&NextWorkspace, window, cx)
+            })
+        });
+        ws.read_with(&cx, |ws, _| assert_eq!(ws.current, 2));
+        // The window narrows past the width that compacts the
+        // navigator and widens back, with no keyboard step between:
+        // the rail paints, then the expanded panel paints again.
+        cx.update(|window, cx| {
+            window.resize(size(px(600.), px(600.)));
+            window.bounds_changed(cx);
+        });
+        draw(&mut cx);
+        ws.read_with(&cx, |ws, _| {
+            assert!(ws.tab_list.rail_shown.get(), "the rail painted")
+        });
+        cx.update(|window, cx| {
+            window.resize(size(px(1000.), px(600.)));
+            window.bounds_changed(cx);
+        });
+        draw(&mut cx);
+        ws.read_with(&cx, |ws, _| {
+            assert!(
+                !ws.tab_list.rail_shown.get(),
+                "the expanded panel painted again"
+            )
+        });
+        // The next step walks the live order — "c", "b", "a" — and
+        // reaches "b", not the wrap to "a" the captured run holds
+        // from before the rail ever painted.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.on_next_workspace(&NextWorkspace, window, cx)
+            })
+        });
+        ws.read_with(&cx, |ws, _| {
+            assert_eq!(
+                ws.current, 1,
+                "the round trip through the rail ends the run the expanded panel began"
+            )
+        });
+    }
+
     /// The run's walk holds the rows the query leaves only while they
     /// stay the same rows: an unchanged query does not promise
     /// unchanged matches — a tab or a session arriving behind the run,

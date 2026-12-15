@@ -506,6 +506,7 @@ mod tests {
                     machine_order_views: HashMap::new(),
                     grouped_view: Default::default(),
                     group_sections_drawn: Vec::new(),
+                    group_search_hidden: Vec::new(),
                     machine_order_drawn: HashMap::new(),
                     workspace_order_leave_pending: false,
                     workspace_order_pointer_left_window: false,

@@ -281,7 +281,7 @@ impl Workspace {
                 over,
                 dragging,
                 &keys,
-                &self.group_sections_drawn,
+                &self.grouped_painted(&keys),
                 &fresh,
             );
         }
@@ -389,10 +389,10 @@ impl Workspace {
             let fresh = self.fresh_group_sections(&keys, &products, cx);
             changed |=
                 self.grouped_view
-                    .pointer(true, false, &keys, &self.group_sections_drawn, &fresh);
+                    .pointer(true, false, &keys, &self.grouped_painted(&keys), &fresh);
             changed |=
                 self.grouped_view
-                    .pointer(false, true, &keys, &self.group_sections_drawn, &fresh);
+                    .pointer(false, true, &keys, &self.grouped_painted(&keys), &fresh);
         }
         let machines = self.fresh_machines(cx);
         if sorted {
@@ -682,6 +682,7 @@ impl Workspace {
         // for there.
         self.machine_order_drawn = HashMap::new();
         self.group_sections_drawn.clear();
+        self.group_search_hidden.clear();
         if !sorted {
             self.machine_order_views = HashMap::new();
         }
