@@ -168,11 +168,12 @@ impl PaletteView {
                     detail: format!(
                         "{} {}",
                         language::text(cx, "palette.workspaces.in"),
-                        ui::split_path(&self.root).1
+                        ui::split_path(&self.create_root).1
                     ),
                     group: language::text(cx, "palette.group.workspaces"),
                     action: PaletteAction::CreateWorkspace {
                         name: query.to_string(),
+                        root: self.create_root.clone(),
                     },
                     pending: false,
                     workspace: None,
@@ -476,6 +477,7 @@ mod tests {
             workspaces,
             recent,
             root: std::env::temp_dir(),
+            create_root: std::env::temp_dir(),
             category,
             tab_layout: TabLayout::Horizontal,
             browser_card: None,
@@ -755,7 +757,8 @@ mod tests {
         assert_eq!(
             emitted.borrow().as_slice(),
             &[PaletteAction::CreateWorkspace {
-                name: "beta".into()
+                name: "beta".into(),
+                root: std::env::temp_dir(),
             }],
             "the cancelled edit leaves the keyboard in the search field, and Enter runs its row"
         );
@@ -768,6 +771,58 @@ mod tests {
                 .map(|row| (row.title.clone(), row.action.clone()))
                 .collect()
         })
+    }
+
+    /// The create row's action is bound to the folder it shows: both come
+    /// from the switcher's open-time root, so a current-workspace change
+    /// behind the switcher (deleting the current one switches to another)
+    /// can't leave the row naming one folder while Enter creates in
+    /// another.
+    #[gpui::test]
+    fn the_create_rows_action_carries_the_folder_it_shows(cx: &mut TestAppContext) {
+        let row = |id: WorkspaceId, index: usize, name: &str| WorkspaceRow {
+            id,
+            index,
+            name: name.into(),
+            tabs: 1,
+            current: index == 0,
+            activity: Default::default(),
+        };
+        // The focused pane's folder (a worktree) differs from the
+        // workspace root the files and branches list.
+        cx.update(gpui_kit::init);
+        let input = PaletteInput {
+            tabs: Vec::new(),
+            commands: Vec::new(),
+            workspaces: vec![row(1, 0, "alpha")],
+            recent: Vec::new(),
+            root: PathBuf::from("/x/root"),
+            create_root: PathBuf::from("/x/proj"),
+            category: Category::Workspaces,
+            tab_layout: TabLayout::Horizontal,
+            browser_card: None,
+        };
+        let (view, cx) = cx.add_window_view(|window, cx| PaletteView::new(input, window, cx));
+        search(&view, "beta", cx);
+        view.read_with(cx, |this, cx| {
+            let create = &this.rows[0];
+            assert_eq!(
+                create.detail,
+                format!(
+                    "{} proj",
+                    crate::shared::language::text(cx, "palette.workspaces.in")
+                ),
+                "the create row names the create root, not the workspace root"
+            );
+            assert_eq!(
+                create.action,
+                PaletteAction::CreateWorkspace {
+                    name: "beta".into(),
+                    root: PathBuf::from("/x/proj"),
+                },
+                "the action creates in the folder the row shows"
+            );
+        });
     }
 
     /// The workspace rows keep the order they were given — the drawn order
@@ -1445,6 +1500,113 @@ mod tests {
         );
     }
 
+    /// A workspace deleted above the last row shrinks the list, and the
+    /// rebuild clamps the highlight to the new last row
+    /// ([`PaletteView::refresh_rows`]) before the restore runs — the
+    /// very row the highlight sits on, which moved up a place with the
+    /// deletion, resolves at that clamped index: the row did move, so
+    /// the restore must scroll it back into view as any moved row is
+    /// ([`PaletteView::restore_picked`]), instead of trusting the
+    /// clamped position and leaving the highlight off-screen.
+    #[gpui::test]
+    fn a_refresh_that_clamps_the_highlighted_row_scrolls_it_back_into_view(
+        cx: &mut TestAppContext,
+    ) {
+        let row = |ix: usize| WorkspaceRow {
+            id: ix as WorkspaceId + 1,
+            index: ix,
+            name: format!("xb{ix}"),
+            tabs: 1,
+            current: ix == 0,
+            activity: Activity {
+                working: 0,
+                needs_you: 0,
+            },
+        };
+        let (view, cx) = open(
+            cx,
+            Category::Workspaces,
+            (0..14).map(row).collect(),
+            Vec::new(),
+        );
+        cx.simulate_resize(size(px(1024.), px(768.)));
+        let draw = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        };
+        draw(cx);
+        // "b" matches every workspace (and inserts the create row);
+        // the arrows walk to the last row: Browse folders, under the
+        // last workspace.
+        search(&view, "b", cx);
+        draw(cx);
+        let at_browse = |cx: &VisualTestContext| {
+            view.read_with(cx, |this, _| {
+                this.rows[this.selected].action == PaletteAction::OpenExplorer
+            })
+        };
+        for _ in 0..20 {
+            if at_browse(cx) {
+                break;
+            }
+            cx.simulate_keystrokes("down");
+            draw(cx);
+        }
+        assert!(at_browse(cx), "the arrows reached the last row");
+        let before = view.read_with(cx, |this, _| this.scroll.offset().y);
+        assert!(
+            before < px(0.),
+            "the list is scrolled down to the highlight"
+        );
+        // The wheel scrolls the list back up, away from the highlight.
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                ScrollEvent {
+                    position: point(px(512.), px(384.)),
+                    delta: ScrollDelta::Pixels(point(px(0.), px(240.))),
+                    modifiers: Default::default(),
+                    touch_phase: TouchPhase::Moved,
+                    source: ScrollSource::Pointer,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        draw(cx);
+        let wheeled = view.read_with(cx, |this, _| this.scroll.offset().y);
+        assert!(
+            wheeled > before,
+            "the wheel scrolled the list up, away from the highlight"
+        );
+        // xb5, above the highlighted last row, is deleted behind the
+        // switcher: the rows shrink by one and the rebuild clamps the
+        // highlight to the new last row — the same Browse row, one
+        // place up.
+        view.update(cx, |this, cx| {
+            this.set_workspaces((0..14).filter(|ix| *ix != 5).map(row).collect(), cx);
+        });
+        draw(cx);
+        view.update(cx, |this, _| {
+            assert_eq!(
+                this.rows[this.selected].action,
+                PaletteAction::OpenExplorer,
+                "the highlight kept its row"
+            );
+            assert_eq!(
+                this.selected,
+                this.rows.len() - 1,
+                "the highlight sits on the new last row"
+            );
+        });
+        assert!(
+            view.read_with(cx, |this, _| this.scroll.offset().y) < wheeled,
+            "the clamped highlight scrolled back into view"
+        );
+    }
+
     /// Actions repeat among the switcher's rows — `/gentle:mode` and
     /// `/gentle:yolo` both open the permission screen, and the app's
     /// own rows count their twins too — so a background refresh must
@@ -1466,6 +1628,7 @@ mod tests {
             workspaces: Vec::new(),
             recent: Vec::new(),
             root: std::env::temp_dir(),
+            create_root: std::env::temp_dir(),
             category: Category::Commands,
             tab_layout: TabLayout::Horizontal,
             browser_card: None,
