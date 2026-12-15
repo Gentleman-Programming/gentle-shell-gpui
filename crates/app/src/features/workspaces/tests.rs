@@ -633,7 +633,25 @@ fn tab_stamps_round_trip_and_are_optional() {
 /// null opened comes back unset, and valid numbers stay.
 #[test]
 fn null_ids_and_opened_stamps_read_like_missing_ones() {
-    let dir = std::env::temp_dir().join(format!("gentle-ws-null-{}", std::process::id()));
+    // A failed earlier run could leave this dir behind (with the copied
+    // aside `workspaces.json.unreadable`), so the name is unique per run
+    // and the dir goes even when an assert fails.
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "gentle-ws-null-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _scratch = Scratch(dir.clone());
+    let _ = std::fs::remove_dir_all(&dir);
     let path = dir.join("workspaces.json");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
@@ -654,11 +672,11 @@ fn null_ids_and_opened_stamps_read_like_missing_ones() {
         state.workspaces[1].opened, 0,
         "a null opened comes back unset"
     );
+    assert_eq!(state.workspaces[0].id, 0, "a null id reads as missing");
     backfill_ids(&mut state);
     assert_eq!(state.workspaces[1].id, 5, "a valid id stays");
     assert_ne!(state.workspaces[0].id, 0, "the null id is backfilled");
     assert_ne!(state.workspaces[0].id, 5, "the backfilled id is unique");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A file saved before a workspace's creation stamp existed loads without
