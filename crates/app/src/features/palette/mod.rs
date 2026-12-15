@@ -325,6 +325,11 @@ pub struct PaletteView {
     /// commits, and Enter names the workspace the pencil clicked,
     /// wherever its live index now sits — and the field's state.
     renaming: Option<(WorkspaceId, Entity<InputState>)>,
+    /// The search field needs the keyboard back but no Window is at hand
+    /// where the change that owes it arrived (a cancelled inline rename
+    /// dropped the field that held it): taken by the next render
+    /// ([`Self::refocus`]).
+    refocus_pending: bool,
     /// The query as last matched.
     needle: Needle,
     /// Matched rows and their display lines, recomputed by
@@ -407,6 +412,7 @@ impl PaletteView {
             files: None,
             branches: None,
             renaming: None,
+            refocus_pending: false,
             needle: Needle::default(),
             rows: Vec::new(),
             lines: Vec::new(),
@@ -484,15 +490,12 @@ impl PaletteView {
             .collect();
         merged.extend(came);
         self.workspaces = merged;
-        // A rename in progress whose workspace is gone (deleted behind
-        // the switcher) cancels: its field drew on a row that no longer
-        // exists, and a commit would name whatever row holds the index
-        // the edit began with.
-        self.renaming = self
-            .renaming
-            .take()
-            .filter(|(id, _)| self.workspaces.iter().any(|w| w.id == *id));
         self.refresh_rows(cx);
+        // A rename in progress whose workspace shows no row — deleted
+        // behind the switcher, or its edit still held while the rows the
+        // new state draws don't include it — cancels through the same
+        // focus-aware path.
+        self.cancel_unshown_rename();
         self.restore_picked(picked);
         cx.notify();
     }
@@ -515,7 +518,50 @@ impl PaletteView {
             row.name = name;
         }
         self.refresh_rows(cx);
+        // A rename from elsewhere may take the edited workspace out of
+        // the rows the search draws (the new name no longer matches): an
+        // edit that draws nowhere cancels, or its commit would overwrite
+        // the rename with the value the invisible field still holds.
+        self.cancel_unshown_rename();
         self.restore_picked(picked);
+        cx.notify();
+    }
+
+    /// Cancel an inline rename whose workspace draws no row among the
+    /// rows just rebuilt: deleted behind the switcher, or its name no
+    /// longer matched by the search. Its field may well hold the
+    /// keyboard — dropping it blurs the window — so the search field asks
+    /// for it back on the next render ([`Self::refocus_pending`]); with
+    /// a Window at hand ([`Self::refocus`]) it takes it at once.
+    fn cancel_unshown_rename(&mut self) {
+        let Some((id, _)) = &self.renaming else {
+            return;
+        };
+        let id = *id;
+        let shown = self.rows.iter().any(|row| {
+            row.workspace.is_some_and(|index| {
+                self.workspaces
+                    .iter()
+                    .any(|w| w.index == index && w.id == id)
+            })
+        });
+        if !shown {
+            self.renaming = None;
+            self.refocus_pending = true;
+        }
+    }
+
+    /// Give the keyboard back to the search field: a change behind the
+    /// switcher cancelled an inline rename whose field held it, or the
+    /// switch to a workspace created behind it took it. Deferred to the
+    /// end of the turn, so it is safe from a render that consumes
+    /// [`Self::refocus_pending`] too.
+    pub fn refocus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refocus_pending = false;
+        let query = self.query.clone();
+        window.defer(cx, move |window, cx| {
+            query.update(cx, |state, cx| state.focus(window, cx));
+        });
         cx.notify();
     }
 

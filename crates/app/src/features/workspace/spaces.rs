@@ -256,6 +256,12 @@ impl Workspace {
         // the end of its rows, instead of waiting for the next activity
         // refresh.
         self.refresh_open_switcher(cx);
+        // The switch to the new workspace moved the keyboard to its pane;
+        // an open switcher takes it back without resetting its category,
+        // query or selection, so the person's search keeps the keyboard.
+        if let Some((Overlay::Palette(view), _)) = &self.overlay {
+            view.update(cx, |view, cx| view.refocus(window, cx));
+        }
     }
 
     /// Open a new tab in a specific workspace, using its root rather than
@@ -1761,14 +1767,16 @@ mod tests {
                     vec![0, 1, 2],
                     "the menu's occlusion doesn't end the freeze"
                 );
-                // The menu closes and the pointer genuinely leaves: the
-                // fresh order applies.
+                // The menu closes while the pointer is outside the panel —
+                // here no panel ever drew, so the held leave settles the
+                // way gpui's own hover state would: it applies the fresh
+                // order, without any further hover arriving (gpui already
+                // reported the pointer gone, so it reports nothing more).
                 ws.close_menu(window, cx);
-                ws.workspace_order_hover(false, cx);
                 assert_eq!(
                     ws.drawn_workspace_order(cx),
                     vec![2, 0, 1],
-                    "the next genuine leave applies the fresh order"
+                    "closing the menu releases the leave its occlusion reported"
                 );
             },
         );
@@ -1907,7 +1915,10 @@ mod tests {
 
     /// A workspace created behind an open switcher (the CLI's
     /// `gsd workspace create`) joins it at once, appended at the end of
-    /// its rows, instead of waiting for the next activity refresh.
+    /// its rows, instead of waiting for the next activity refresh — and
+    /// the switch to it does not steal the keyboard: the switcher keeps
+    /// it, its category, search and selection untouched, so the keys
+    /// reach the new workspace's row without any click.
     #[gpui::test]
     fn a_workspace_created_behind_an_open_switcher_joins_it(cx: &mut TestAppContext) {
         use crate::features::palette::Category;
@@ -1935,16 +1946,8 @@ mod tests {
         });
         cx.run_until_parked();
         draw(&mut cx);
-        // The switch moved the keyboard to the new workspace's pane; the
-        // switcher takes it back, then two steps down reach the new
+        // The switcher kept the keyboard: two steps down reach the new
         // workspace's row only because it is listed.
-        let view = cx.update(|_, cx| match &ws.read(cx).overlay {
-            Some((Overlay::Palette(view), _)) => view.clone(),
-            _ => panic!("the switcher is open"),
-        });
-        view.update_in(&mut cx, |view, window, cx| {
-            view.set_category(Category::Workspaces, window, cx);
-        });
         cx.simulate_keystrokes("down down");
         cx.update(|_, cx| assert_eq!(picked(&ws, cx), Some((2, "gamma".into()))));
         // Enter opens it.
@@ -2017,5 +2020,261 @@ mod tests {
             );
             assert_eq!(ws.spaces[0].name, "beta");
         });
+    }
+
+    /// A menu opened from the drawn panel occludes it, so gpui reports
+    /// the pointer gone while it never left: the leave is held pending
+    /// instead of ending the freeze. Dismissed with the pointer still
+    /// over the panel, the freeze keeps holding — settled against the
+    /// panel's real bounds, since gpui itself reports nothing more;
+    /// dismissed with the pointer outside, the held leave applies the
+    /// fresh order at once. Real pointer events drive the sequence.
+    #[gpui::test]
+    fn a_menu_dismissed_over_the_drawn_panel_holds_and_outside_releases(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, MouseMoveEvent, point, px};
+
+        use crate::features::workspaces::TabLayout;
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        use super::super::render::tests::drawn_workspaces;
+        use crate::features::workspace::workspace_order;
+        let space = |name: &str, last_active: u64| {
+            let mut space = Space::new(name.into(), std::env::temp_dir());
+            space.last_active = last_active;
+            space
+        };
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        let (ws, mut cx) = drawn_workspaces(
+            cx,
+            vec![space("A", 30), space("B", 20), space("C", 10)],
+            0,
+            1000.,
+            1.,
+        );
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        let drawn = |cx: &gpui_kit::VisualTestContext| {
+            ws.read_with(cx, |ws, cx| ws.drawn_workspace_order(cx))
+        };
+        let move_to = |cx: &mut gpui_kit::VisualTestContext,
+                       at: gpui_kit::Point<gpui_kit::Pixels>| {
+            cx.simulate_event(MouseMoveEvent {
+                position: at,
+                pressed_button: None,
+                modifiers: Modifiers::default(),
+            });
+            cx.run_until_parked();
+        };
+        cx.update(|_, cx| ws.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx)));
+        draw(&mut cx);
+        let panel = cx
+            .debug_bounds("tabs-slide-row")
+            .expect("the vertical tab panel draws");
+        let inside = panel.center();
+        let outside = point(panel.right() + px(200.), panel.center().y);
+
+        // The pointer enters: the order freezes as it is drawn.
+        move_to(&mut cx, inside);
+        assert_eq!(drawn(&cx), vec![0, 1, 2]);
+        // A background reply would make C first: the freeze holds.
+        cx.update(|_, cx| ws.update(cx, |ws, _| ws.spaces[2].last_active = 40));
+        assert_eq!(
+            drawn(&cx),
+            vec![0, 1, 2],
+            "the freeze holds under the pointer"
+        );
+
+        // The right-click menu opens; its occlusion reports the pointer
+        // gone — a leave held, not applied. The pointer then really
+        // leaves, and the menu is dismissed there: the held leave applies
+        // at once, with no further hover ever arriving.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.open_owned_menu(
+                    "test-freeze-menu",
+                    point(px(1.), px(1.)),
+                    |menu, _, _| menu,
+                    window,
+                    cx,
+                )
+            })
+        });
+        move_to(&mut cx, outside);
+        assert_eq!(
+            drawn(&cx),
+            vec![0, 1, 2],
+            "the occluded leave doesn't end the freeze while the menu is open"
+        );
+        cx.update(|window, cx| ws.update(cx, |ws, cx| ws.close_menu(window, cx)));
+        assert_eq!(
+            drawn(&cx),
+            vec![2, 0, 1],
+            "dismissing the menu outside the panel applies the leave it swallowed"
+        );
+
+        // Back over the panel, a new freeze; the menu opens again and the
+        // pointer leaves and returns while it is open — the held leave is
+        // withdrawn by the return — so dismissing it with the pointer
+        // over the panel keeps the freeze holding.
+        move_to(&mut cx, inside);
+        assert_eq!(
+            drawn(&cx),
+            vec![2, 0, 1],
+            "a new freeze holds the fresh order"
+        );
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.open_owned_menu(
+                    "test-freeze-menu",
+                    point(px(1.), px(1.)),
+                    |menu, _, _| menu,
+                    window,
+                    cx,
+                )
+            })
+        });
+        move_to(&mut cx, outside);
+        move_to(&mut cx, inside);
+        cx.update(|window, cx| ws.update(cx, |ws, cx| ws.close_menu(window, cx)));
+        assert_eq!(
+            drawn(&cx),
+            vec![2, 0, 1],
+            "dismissing the menu with the pointer over the panel keeps the freeze"
+        );
+        // The next genuine leave applies the fresh order as before.
+        move_to(&mut cx, outside);
+        assert_eq!(drawn(&cx), vec![2, 0, 1]);
+    }
+
+    /// The vertical tab panel's removal — here by switching to horizontal
+    /// tabs; hiding the navigator does the same — leaves no element to
+    /// report hover or mouse-up, so a freeze it held would hold forever:
+    /// the panel's absence releases it. Under Manual the same removal
+    /// clears the pointer's place, so sorting again doesn't freeze an
+    /// order with the pointer nowhere near a panel.
+    #[gpui::test]
+    fn switching_to_horizontal_tabs_releases_the_freeze(cx: &mut TestAppContext) {
+        use crate::features::workspaces::TabLayout;
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        use super::super::render::tests::drawn_workspaces;
+        use crate::features::workspace::workspace_order;
+        let space = |name: &str, last_active: u64| {
+            let mut space = Space::new(name.into(), std::env::temp_dir());
+            space.last_active = last_active;
+            space
+        };
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        let (ws, mut cx) = drawn_workspaces(
+            cx,
+            vec![space("A", 30), space("B", 20), space("C", 10)],
+            0,
+            1000.,
+            1.,
+        );
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        let drawn = |cx: &gpui_kit::VisualTestContext| {
+            ws.read_with(cx, |ws, cx| ws.drawn_workspace_order(cx))
+        };
+        cx.update(|_, cx| ws.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx)));
+        draw(&mut cx);
+
+        // The pointer over the panel freezes the drawn order.
+        cx.update(|_, cx| ws.update(cx, |ws, cx| ws.workspace_order_hover(true, cx)));
+        cx.update(|_, cx| ws.update(cx, |ws, _| ws.spaces[2].last_active = 40));
+        assert_eq!(
+            drawn(&cx),
+            vec![0, 1, 2],
+            "the freeze holds the rows while the pointer is over the panel"
+        );
+
+        // Horizontal tabs: the panel stops being drawn, and the next draw
+        // releases the freeze — no hover or mouse-up can arrive to end it.
+        cx.update(|_, cx| ws.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Horizontal, cx)));
+        draw(&mut cx);
+        assert_eq!(
+            drawn(&cx),
+            vec![2, 0, 1],
+            "the order draws fresh once the panel is gone"
+        );
+
+        // Under Manual the same removal clears the pointer's place: the
+        // panel held the pointer when it went, and sorting again must not
+        // freeze at once on that stale word.
+        cx.update(|_, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.workspace_order_hover(false, cx);
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+            })
+        });
+        draw(&mut cx);
+        cx.update(|_, cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Manual)));
+        cx.update(|_, cx| ws.update(cx, |ws, cx| ws.workspace_order_changed(cx)));
+        cx.update(|_, cx| ws.update(cx, |ws, cx| ws.workspace_order_hover(true, cx)));
+        cx.update(|_, cx| ws.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Horizontal, cx)));
+        draw(&mut cx);
+        cx.update(|_, cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        cx.update(|_, cx| ws.update(cx, |ws, cx| ws.workspace_order_changed(cx)));
+        cx.update(|_, cx| ws.update(cx, |ws, _| ws.spaces[1].last_active = 90));
+        assert_eq!(
+            drawn(&cx),
+            vec![1, 2, 0],
+            "sorting again after the removal draws the fresh order, not a stale freeze"
+        );
+    }
+
+    /// Once a drag's move over the panel has engaged the freeze, later
+    /// moves over it are a no-op: the freeze holds the rows still —
+    /// whatever the fresh order comes to say behind it — until the drag
+    /// ends, and ending outside applies that fresh order.
+    #[gpui::test]
+    fn drag_moves_after_engagement_change_nothing(cx: &mut TestAppContext) {
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        use crate::features::workspace::workspace_order;
+        let space = |name: &str, last_active: u64| {
+            let mut space = Space::new(name.into(), std::env::temp_dir());
+            space.last_active = last_active;
+            space
+        };
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        with_workspace(
+            cx,
+            vec![space("A", 30), space("B", 20), space("C", 10)],
+            0,
+            |ws, _window, cx| {
+                ws.workspace_order_drag_over_panel(true, cx);
+                assert!(ws.workspace_order_view.drag_active());
+                // Behind the drag, C becomes the most active one: the
+                // freeze holds.
+                ws.spaces[2].last_active = 40;
+                // Later moves over the panel — however many, whatever
+                // changed behind them — move nothing.
+                ws.workspace_order_drag_over_panel(true, cx);
+                ws.workspace_order_drag_over_panel(true, cx);
+                assert_eq!(
+                    ws.drawn_workspace_order(cx),
+                    vec![0, 1, 2],
+                    "the engaged freeze holds the rows under the drag"
+                );
+                // The drag's end decides as before: outside, the fresh
+                // order applies.
+                ws.workspace_order_drag_ended(false, cx);
+                assert_eq!(
+                    ws.drawn_workspace_order(cx),
+                    vec![2, 0, 1],
+                    "ending outside applies the fresh order"
+                );
+            },
+        );
     }
 }

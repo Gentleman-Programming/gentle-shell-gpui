@@ -120,6 +120,9 @@ impl Workspace {
     pub(super) fn close_badge_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.badge_picker.take().is_some() {
             crate::features::browser::popover_open("workspace-badge", false, window, cx);
+            // With every popup gone, a leave one's occlusion swallowed is
+            // settled against where the pointer really is.
+            self.workspace_order_popups_closed(window, cx);
             cx.notify();
         }
     }

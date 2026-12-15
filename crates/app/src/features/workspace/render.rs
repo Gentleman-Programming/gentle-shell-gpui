@@ -354,6 +354,10 @@ impl Render for Workspace {
             panel.set_covered(concealed, cx);
         });
         let workspace = cx.entity().downgrade();
+        // Each takes its own clone: a `move` closure moves the handle it
+        // captures, and the stage canvas below already moves `workspace`.
+        let workspace_for_bounds = workspace.clone();
+        let workspace_for_release = workspace.clone();
         self.sync_web_views(
             pages_covered || active_overlay.is_some() || maximized_id.is_some(),
             cx,
@@ -846,94 +850,135 @@ impl Render for Workspace {
                         }
                     })
                     // The vertical tab navigator remains independent of the Files panel.
-                    .when(vertical_tabs && tabs_width > 0., |row| {
-                        row.child(
-                            div()
-                                .id("vertical-tab-panel")
-                                .debug_selector(|| "tabs-slide-row".into())
-                                .w(rems(tabs_width / 16.))
-                                .max_w(rems(tabs_width / 16.))
-                                .min_w_0()
-                                .mr(rems((tabs_gap - 6.) / 16.))
-                                .flex_none()
-                                .h_full()
-                                .relative()
-                                // While the pointer is over the sidebar the
-                                // drawn workspace order freezes, so no row
-                                // moves out from under a click; it applies
-                                // again when the pointer leaves. A drag
-                                // starting reports hover(false): the freeze
-                                // holds through it, and its end — over the
-                                // panel or outside — decides whether the
-                                // fresh order applies. Keys suppress hover
-                                // (the redraw a keypress causes would
-                                // report the pointer as gone), so the
-                                // listener ignores the input modality and
-                                // follows the pointer alone.
-                                .on_hover(cx.listener(|this, &over: &bool, _, cx| {
-                                    this.workspace_order_hover(over, cx);
-                                }))
-                                .hover_listener_mode(
-                                    gpui::HoverListenerMode::InputModalityIndependent,
-                                )
-                                // A drag that starts outside the sidebar
-                                // reports no hover at all (gpui computes
-                                // hover as no-active-drag): its move over
-                                // the panel engages the freeze instead, so
-                                // the existing mouse-up paths decide as
-                                // they do for a drag that began here.
-                                .on_drag_move(cx.listener(
-                                    |this, event: &DragMoveEvent<PaneDrag>, _, cx| {
-                                        this.workspace_order_drag_over_panel(
-                                            event.bounds.contains(&event.event.position),
-                                            cx,
-                                        );
+                    .when_else(
+                        vertical_tabs && tabs_width > 0.,
+                        |row| {
+                            row.child(
+                                div()
+                                    .id("vertical-tab-panel")
+                                    .debug_selector(|| "tabs-slide-row".into())
+                                    .w(rems(tabs_width / 16.))
+                                    .max_w(rems(tabs_width / 16.))
+                                    .min_w_0()
+                                    .mr(rems((tabs_gap - 6.) / 16.))
+                                    .flex_none()
+                                    .h_full()
+                                    .relative()
+                                    // While the pointer is over the sidebar the
+                                    // drawn workspace order freezes, so no row
+                                    // moves out from under a click; it applies
+                                    // again when the pointer leaves. A drag
+                                    // starting reports hover(false): the freeze
+                                    // holds through it, and its end — over the
+                                    // panel or outside — decides whether the
+                                    // fresh order applies. Keys suppress hover
+                                    // (the redraw a keypress causes would
+                                    // report the pointer as gone), so the
+                                    // listener ignores the input modality and
+                                    // follows the pointer alone.
+                                    .on_hover(cx.listener(|this, &over: &bool, _, cx| {
+                                        this.workspace_order_hover(over, cx);
+                                    }))
+                                    .hover_listener_mode(
+                                        gpui::HoverListenerMode::InputModalityIndependent,
+                                    )
+                                    // A drag that starts outside the sidebar
+                                    // reports no hover at all (gpui computes
+                                    // hover as no-active-drag): its move over
+                                    // the panel engages the freeze instead, so
+                                    // the existing mouse-up paths decide as
+                                    // they do for a drag that began here.
+                                    .on_drag_move(cx.listener(
+                                        |this, event: &DragMoveEvent<PaneDrag>, _, cx| {
+                                            this.workspace_order_drag_over_panel(
+                                                event.bounds.contains(&event.event.position),
+                                                cx,
+                                            );
+                                        },
+                                    ))
+                                    .on_drag_move(cx.listener(
+                                        |this, event: &DragMoveEvent<TabDrag>, _, cx| {
+                                            this.workspace_order_drag_over_panel(
+                                                event.bounds.contains(&event.event.position),
+                                                cx,
+                                            );
+                                        },
+                                    ))
+                                    .on_drag_move(cx.listener(
+                                        |this, event: &DragMoveEvent<WorkspaceDrag>, _, cx| {
+                                            this.workspace_order_drag_over_panel(
+                                                event.bounds.contains(&event.event.position),
+                                                cx,
+                                            );
+                                        },
+                                    ))
+                                    .capture_any_mouse_up(cx.listener(|this, _, _, cx| {
+                                        this.workspace_order_drag_ended(true, cx);
+                                    }))
+                                    .on_mouse_up_out(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.workspace_order_drag_ended(false, cx);
+                                        }),
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                            cx.stop_propagation();
+                                            this.open_empty_area_menu(event.position, window, cx);
+                                        }),
+                                    )
+                                    .child(sidebar_surface(
+                                        Side::Tabs,
+                                        crate::shared::panel_borders::edge(cx),
+                                        self.render_tab_sidebar(geometry.compact, cx),
+                                    ))
+                                    // Where the panel last drew: a popup opened from
+                                    // it occludes the hover, so its close settles
+                                    // the leave it swallowed against where the
+                                    // pointer really is
+                                    // ([`Workspace::workspace_order_popups_closed`]).
+                                    .child(
+                                        canvas(
+                                            |_, _, _| {},
+                                            move |bounds, _, _, cx| {
+                                                let _ = workspace_for_bounds
+                                                    .update(cx, |this, _| {
+                                                        this.tab_panel_bounds = Some(bounds)
+                                                    });
+                                            },
+                                        )
+                                        .absolute()
+                                        .inset_0(),
+                                    )
+                                    .when(
+                                        !geometry.compact
+                                            && (tabs_resizing
+                                                || (navigation_visible && !tabs_moving)),
+                                        |column| column.child(self.sidebar_handle(Side::Tabs, cx)),
+                                    ),
+                            )
+                        },
+                        // The panel is not drawn at all (horizontal tabs, the
+                        // navigator hidden, a window too narrow for it): a
+                        // freeze it holds — or a leave a popup swallowed —
+                        // could never end, so this releases it while the
+                        // rest of the window still draws.
+                        |row| {
+                            row.child(
+                                canvas(
+                                    |_, _, _| {},
+                                    move |_, _, _, cx| {
+                                        let _ = workspace_for_release.update(cx, |this, cx| {
+                                            this.workspace_order_panel_gone(cx)
+                                        });
                                     },
-                                ))
-                                .on_drag_move(cx.listener(
-                                    |this, event: &DragMoveEvent<TabDrag>, _, cx| {
-                                        this.workspace_order_drag_over_panel(
-                                            event.bounds.contains(&event.event.position),
-                                            cx,
-                                        );
-                                    },
-                                ))
-                                .on_drag_move(cx.listener(
-                                    |this, event: &DragMoveEvent<WorkspaceDrag>, _, cx| {
-                                        this.workspace_order_drag_over_panel(
-                                            event.bounds.contains(&event.event.position),
-                                            cx,
-                                        );
-                                    },
-                                ))
-                                .capture_any_mouse_up(cx.listener(|this, _, _, cx| {
-                                    this.workspace_order_drag_ended(true, cx);
-                                }))
-                                .on_mouse_up_out(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.workspace_order_drag_ended(false, cx);
-                                    }),
                                 )
-                                .on_mouse_down(
-                                    MouseButton::Right,
-                                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                                        cx.stop_propagation();
-                                        this.open_empty_area_menu(event.position, window, cx);
-                                    }),
-                                )
-                                .child(sidebar_surface(
-                                    Side::Tabs,
-                                    crate::shared::panel_borders::edge(cx),
-                                    self.render_tab_sidebar(geometry.compact, cx),
-                                ))
-                                .when(
-                                    !geometry.compact
-                                        && (tabs_resizing || (navigation_visible && !tabs_moving)),
-                                    |column| column.child(self.sidebar_handle(Side::Tabs, cx)),
-                                ),
-                        )
-                    })
+                                .absolute()
+                                .inset_0(),
+                            )
+                        },
+                    )
                     .child(
                         div()
                             .relative()

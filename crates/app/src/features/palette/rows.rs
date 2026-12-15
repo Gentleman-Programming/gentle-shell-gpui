@@ -667,8 +667,16 @@ mod tests {
             view.read_with(cx, |view, _| view.renaming.is_none()),
             "the edit cancels with its workspace"
         );
-        // Enter, with no edit in progress, runs the highlighted row.
-        view.update_in(cx, |view, window, cx| view.press_enter(window, cx));
+        // The cancelled edit's field held the keyboard and its drop
+        // blurred the window: the search field takes the keyboard back
+        // on the next render, and Enter — through the real keyboard, not
+        // a method call — runs the highlighted row, as it does without
+        // an edit.
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         assert!(
             emitted
@@ -681,6 +689,69 @@ mod tests {
             emitted.borrow().as_slice(),
             &[PaletteAction::SwitchWorkspace(0)],
             "Enter runs the highlighted row, as it does without an edit"
+        );
+    }
+
+    /// A rename from elsewhere (the CLI's `gsd workspace rename`) can take
+    /// the edited workspace out of the rows the search draws — the new
+    /// name no longer matches the query: an edit that draws nowhere
+    /// cancels instead of waiting to overwrite the rename with the
+    /// value its invisible field still holds, and the keyboard goes
+    /// back to the search field through the same focus-aware path.
+    #[gpui::test]
+    fn an_external_rename_that_hides_the_edited_row_cancels_the_edit(cx: &mut TestAppContext) {
+        let row = |id: WorkspaceId, index: usize, name: &str| WorkspaceRow {
+            id,
+            index,
+            name: name.into(),
+            tabs: 1,
+            current: index == 0,
+            activity: Default::default(),
+        };
+        let (view, cx) = open(
+            cx,
+            Category::Workspaces,
+            vec![row(1, 0, "alpha"), row(2, 1, "beta"), row(3, 2, "gamma")],
+            Vec::new(),
+        );
+        let emitted: Rc<RefCell<Vec<PaletteAction>>> = Rc::default();
+        let seen = emitted.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event: &PaletteEvent, _| {
+                if let PaletteEvent::Run(action) = event {
+                    seen.borrow_mut().push(action.clone());
+                }
+            })
+            .detach();
+        });
+        // The search leaves beta alone among the rows; its pencil starts
+        // the inline edit.
+        search(&view, "beta", cx);
+        view.update_in(cx, |view, window, cx| view.start_rename(1, window, cx));
+        // The CLI renames beta to delta behind the switcher: the row
+        // disappears from the filtered rows.
+        view.update(cx, |view, cx| {
+            view.workspace_renamed(2, "delta".into(), cx);
+        });
+        assert!(
+            view.read_with(cx, |view, _| view.renaming.is_none()),
+            "the edit cancels when its workspace leaves the drawn rows"
+        );
+        // Enter — through the real keyboard — runs the highlighted row
+        // (the search's create row now), not a rename that would
+        // overwrite the CLI's with the field's stale value.
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(
+            emitted.borrow().as_slice(),
+            &[PaletteAction::CreateWorkspace {
+                name: "beta".into()
+            }],
+            "the cancelled edit leaves the keyboard in the search field, and Enter runs its row"
         );
     }
 

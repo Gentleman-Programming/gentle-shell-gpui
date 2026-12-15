@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use super::store::{backfill_ids, load_from, save_to};
+use super::store::{backfill_ids, backfill_ids_with, load_from, save_to};
 use super::{
     Badge, BadgeColor, BadgeIcon, SavedPane, SavedState, SavedTab, SavedWorkspace, TabLayout,
     TabStamps, VERSION, fresh_workspace_id,
@@ -267,6 +267,41 @@ fn workspace_ids_round_trip_and_backfill() {
     assert!(ids.iter().all(|id| *id != 0), "the id-less one gets one");
     let distinct: std::collections::HashSet<_> = ids.iter().collect();
     assert_eq!(distinct.len(), ids.len(), "no two workspaces share an id");
+}
+
+/// A fresh id the generator hands out may collide with one the file
+/// already holds (or with 0): the backfill reserves every existing
+/// nonzero id before making any and keeps generating until it lands on
+/// one nobody has. The generator is injected here, so the collision is
+/// forced and deterministic instead of waiting for the clock.
+#[test]
+fn backfilled_ids_outgrow_collisions_with_the_file() {
+    let mut state: SavedState = serde_json::from_value(serde_json::json!({
+        "workspaces": [
+            {"id": 7, "name": "A", "root": "/a"},
+            {"id": 7, "name": "A", "root": "/b"},
+            {"id": 0, "name": "B", "root": "/c"}
+        ]
+    }))
+    .unwrap();
+    let mut calls = 0;
+    backfill_ids_with(&mut state, move || {
+        calls += 1;
+        match calls {
+            1..=4 => 7, // the file's own id, again and again
+            5 => 0,     // never a valid id either
+            _ => 100 + calls,
+        }
+    });
+    let ids: Vec<_> = state.workspaces.iter().map(|w| w.id).collect();
+    assert_eq!(ids[0], 7, "the first of the duplicates keeps hers");
+    assert!(ids.iter().all(|id| *id != 0));
+    let distinct: std::collections::HashSet<_> = ids.iter().collect();
+    assert_eq!(distinct.len(), ids.len(), "no two workspaces share an id");
+    assert!(
+        ids[1..].iter().all(|id| *id > 7),
+        "the replacements outgrew the collisions"
+    );
 }
 
 #[test]

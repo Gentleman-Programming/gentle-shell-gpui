@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::{SavedPane, SavedState, fresh_workspace_id};
+use super::{SavedPane, SavedState, WorkspaceId, fresh_workspace_id};
 
 fn file_path() -> Option<PathBuf> {
     crate::shared::data_dir::app().map(|dir| dir.join("workspaces.json"))
@@ -30,16 +30,32 @@ pub fn load() -> SavedState {
 /// A workspace saved without an id (a file from before they existed)
 /// gets a fresh one; so does one that repeats another's id (a
 /// copy-pasted entry in a hand-edited file) — ids are unique and never
-/// reused, so the first of the duplicates keeps hers. The next save
-/// writes them.
+/// reused, so the first of the duplicates keeps hers. Every nonzero id
+/// the file already holds is reserved before any is made, so a fresh
+/// one never lands on one of them either. The next save writes them.
 pub(super) fn backfill_ids(state: &mut SavedState) {
-    let mut seen = HashSet::new();
+    backfill_ids_with(state, fresh_workspace_id);
+}
+
+/// [`backfill_ids`] with the id generator injected, so a test can force
+/// the collisions the loop must outgrow.
+pub(super) fn backfill_ids_with(state: &mut SavedState, mut fresh: impl FnMut() -> WorkspaceId) {
+    let mut seen: HashSet<WorkspaceId> = state
+        .workspaces
+        .iter()
+        .filter_map(|workspace| (workspace.id != 0).then_some(workspace.id))
+        .collect();
+    let mut kept: HashSet<WorkspaceId> = HashSet::new();
     for workspace in &mut state.workspaces {
-        if workspace.id != 0 && seen.insert(workspace.id) {
+        if workspace.id != 0 && kept.insert(workspace.id) {
             continue;
         }
-        workspace.id = fresh_workspace_id();
-        seen.insert(workspace.id);
+        loop {
+            workspace.id = fresh();
+            if workspace.id != 0 && seen.insert(workspace.id) {
+                break;
+            }
+        }
     }
 }
 

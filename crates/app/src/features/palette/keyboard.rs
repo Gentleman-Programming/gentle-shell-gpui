@@ -86,8 +86,7 @@ impl PaletteView {
                 name,
             }));
         }
-        self.query.update(cx, |state, cx| state.focus(window, cx));
-        cx.notify();
+        self.refocus(window, cx);
     }
 
     /// What Enter does: commit the rename in progress, else run the selected row.

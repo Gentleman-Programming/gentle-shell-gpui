@@ -1426,6 +1426,8 @@ pub(super) mod tests {
                         tab_stamps: HashMap::new(),
                         last_stamp: 0,
                         workspace_order_view: Default::default(),
+                        workspace_order_leave_pending: false,
+                        tab_panel_bounds: None,
                         workspace_cycle: None,
                         overlay: None,
                         floating_terminal: None,

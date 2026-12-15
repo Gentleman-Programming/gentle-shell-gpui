@@ -294,7 +294,13 @@ fn activity_badge(activity: Activity, cx: &App) -> Option<Div> {
 }
 
 impl Render for PaletteView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A change behind the switcher cancelled an inline rename and the
+        // field that held the keyboard, with no Window at hand to take it
+        // back: the next render — this one — gives it to the search field.
+        if self.refocus_pending {
+            self.refocus(window, cx);
+        }
         let empty = self.rows.is_empty();
         let mut list = v_flex()
             .id("palette-list")

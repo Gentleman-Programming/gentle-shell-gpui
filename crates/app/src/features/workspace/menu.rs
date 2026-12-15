@@ -50,6 +50,9 @@ impl Workspace {
                 }
             }
             crate::features::browser::popover_open(menu.key, false, window, cx);
+            // With every popup gone, a leave one's occlusion swallowed is
+            // settled against where the pointer really is.
+            self.workspace_order_popups_closed(window, cx);
             cx.notify();
         }
     }

@@ -4,7 +4,8 @@
 //! does, the folders remembered as recent and which workspaces the title
 //! bar's chip lists.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::Hash;
 use std::path::PathBuf;
 
 use serde_json::Value;
@@ -464,13 +465,13 @@ pub fn drag_while_sorted(drawn: &[usize], from: usize, to: usize) -> Vec<usize> 
 /// freezes — nothing moves a row there without the user's own drag, so
 /// its saved order draws, and a freeze a sorted order engaged is
 /// dropped when Manual comes back.
-pub struct FrozenOrder<K: Eq + Clone> {
+pub struct FrozenOrder<K: Eq + Hash + Clone> {
     pointer_over: bool,
     dragging: bool,
     frozen: Option<Vec<K>>,
 }
 
-impl<K: Eq + Clone> Default for FrozenOrder<K> {
+impl<K: Eq + Hash + Clone> Default for FrozenOrder<K> {
     fn default() -> Self {
         Self {
             pointer_over: false,
@@ -480,7 +481,7 @@ impl<K: Eq + Clone> Default for FrozenOrder<K> {
     }
 }
 
-impl<K: Eq + Clone> FrozenOrder<K> {
+impl<K: Eq + Hash + Clone> FrozenOrder<K> {
     /// The order to draw now, as positions into `keys` (each row's key,
     /// in the list's own order): the frozen one while it holds
     /// ([`Self::holds`], [`Self::replay`]) — frozen keys that are gone
@@ -516,23 +517,24 @@ impl<K: Eq + Clone> FrozenOrder<K> {
         let Some(frozen) = &self.frozen else {
             return (0..keys.len()).collect();
         };
-        let mut used = vec![false; keys.len()];
+        // Each key's undrawn positions, in the list's own order: a frozen
+        // key takes the next row of its own nobody drew yet, so every row
+        // draws once even when two share a key — without rescanning the
+        // whole list for each frozen key.
+        let mut places: HashMap<&K, VecDeque<usize>> = HashMap::with_capacity(keys.len());
+        for (at, key) in keys.iter().enumerate() {
+            places.entry(key).or_default().push_back(at);
+        }
         let mut drawn: Vec<usize> = Vec::with_capacity(keys.len());
         for key in frozen {
-            if let Some(at) = keys
-                .iter()
-                .enumerate()
-                .position(|(at, known)| known == key && !used[at])
-            {
-                used[at] = true;
+            if let Some(at) = places.get_mut(key).and_then(|rows| rows.pop_front()) {
                 drawn.push(at);
             }
         }
-        for (at, is_used) in used.iter().enumerate() {
-            if !is_used {
-                drawn.push(at);
-            }
-        }
+        // The rows no frozen key claimed, in the list's own order.
+        let mut rest: Vec<usize> = places.into_values().flatten().collect();
+        rest.sort_unstable();
+        drawn.append(&mut rest);
         drawn
     }
 
@@ -540,6 +542,21 @@ impl<K: Eq + Clone> FrozenOrder<K> {
     /// when it started, and its end decides ([`Self::drag_ended`]).
     pub fn drag_active(&self) -> bool {
         self.dragging
+    }
+
+    /// Whether anything is held at all — no snapshot, no pointer, no drag
+    /// — so [`Self::release`] would change nothing.
+    pub fn holds_nothing(&self) -> bool {
+        self.frozen.is_none() && !self.pointer_over && !self.dragging
+    }
+
+    /// Forget the pointer, any drag and the snapshot: for when the list
+    /// stops being drawn at all — no hover, mouse-up or drag-end can ever
+    /// arrive to end the freeze, so one left held would hold forever.
+    pub fn release(&mut self) {
+        self.pointer_over = false;
+        self.dragging = false;
+        self.frozen = None;
     }
 
     /// The pointer entered or left the list: entering freezes the rows as
@@ -618,7 +635,7 @@ impl<K: Eq + Clone> FrozenOrder<K> {
 }
 
 /// The keys of the rows the order `fresh` draws, in that order.
-fn freeze<K: Eq + Clone>(keys: &[K], fresh: &[usize]) -> Vec<K> {
+fn freeze<K: Eq + Hash + Clone>(keys: &[K], fresh: &[usize]) -> Vec<K> {
     fresh.iter().map(|&at| keys[at].clone()).collect()
 }
 

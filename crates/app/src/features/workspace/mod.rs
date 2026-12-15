@@ -720,6 +720,17 @@ pub struct Workspace {
     /// saved id while the pointer is over the sidebar
     /// ([`workspace_order`]).
     workspace_order_view: gentle_core::workspaces::FrozenOrder<WorkspaceId>,
+    /// A leave a sidebar popup's occlusion reported and the hover handler
+    /// held back instead of ending the freeze ([
+    /// `Workspace::workspace_order_hover`]); settled when the last popup
+    /// closes ([`Workspace::workspace_order_popups_closed`]) or the
+    /// panel stops being drawn.
+    workspace_order_leave_pending: bool,
+    /// Where the vertical tab panel last drew, so a popup's close can
+    /// settle a held leave against where the pointer really is (fresh
+    /// from the panel's canvas each frame it draws; stale and unused
+    /// the moment it stops, which releases the freeze anyway).
+    tab_panel_bounds: Option<Bounds<Pixels>>,
     /// The order a run of Next / Previous workspace is walking, captured
     /// when the run began: a visit updates the stamps the sorted orders
     /// read, so each step would otherwise re-sort the list under itself
@@ -880,6 +891,8 @@ impl Workspace {
             tab_stamps: HashMap::new(),
             last_stamp: 0,
             workspace_order_view: Default::default(),
+            workspace_order_leave_pending: false,
+            tab_panel_bounds: None,
             workspace_cycle: None,
             overlay: None,
             floating_terminal: None,
