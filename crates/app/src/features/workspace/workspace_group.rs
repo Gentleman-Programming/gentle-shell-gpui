@@ -267,9 +267,12 @@ impl Workspace {
     /// they always hold what is on screen — not the fresh sections a
     /// status change after the last paint has already moved, which an
     /// entry before that change's repaint would otherwise freeze rows
-    /// by. Called as the sidebar renders the sections (`status_groups`)
-    /// — only there, never on a pointer transition between paints — and
-    /// dropped by every frame that draws none
+    /// by. While a search runs, [`Workspace::status_groups`] passes only
+    /// the rows the search leaves: a hidden row is not on screen, so an
+    /// entry seeds its workspace by its live status, the way one that
+    /// never painted does. Called as the sidebar renders the sections
+    /// (`status_groups`) — only there, never on a pointer transition
+    /// between paints — and dropped by every frame that draws none
     /// ([`Workspace::render`]), so an entry after such a frame seeds
     /// from the fresh sections, which is what would draw.
     pub(super) fn note_group_sections_drawn(

@@ -1836,6 +1836,147 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// A canvas pane carries its floating agent's events with no
+    /// session of its own, so the pane chrome a chrome change reads
+    /// never sees the agent — yet the switcher's badge counts it
+    /// ([`Workspace::space_activity`] reads it live). The agent's own
+    /// chrome change re-lists an open switcher, as a pane's own
+    /// session's does, so the badge an open switcher shows follows the
+    /// floating agent instead of going stale.
+    #[gpui_kit::test]
+    fn a_canvas_agents_change_relists_an_open_switcher(cx: &mut TestAppContext) {
+        use std::cell::Cell;
+
+        use gpui_kit::{AppContext as _, Focusable as _, Modifiers, point, px};
+        use pi_rpc::{UiMethod, UiRequest};
+
+        use super::super::render::tests::drawn_workspace;
+        use crate::features::canvas::CanvasView;
+        use crate::features::palette::{Activity, Category};
+        use crate::shared::pane::{PaneFactories, PaneItem};
+
+        let root = std::env::temp_dir().join(format!(
+            "gs-switcher-canvas-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let app = root.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        cx.update(|cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ))
+        });
+        let (ws, mut cx) = drawn_workspace(cx, Space::new("app".into(), app.clone()), 1280., 1.);
+        // A canvas pane factory like the app's own.
+        cx.update(|_, cx| {
+            let mut factories = PaneFactories::get(cx);
+            factories.canvas = Some(Rc::new(|path, window, cx| {
+                let view = cx.new(|cx| CanvasView::open(path, window, cx));
+                let focus = view.focus_handle(cx);
+                let title = view.clone();
+                PaneItem {
+                    kind: PaneKind::Canvas,
+                    view: view.into(),
+                    focus,
+                    title: Rc::new(move |cx| title.read(cx).title()),
+                    unsaved: None,
+                }
+            }));
+            cx.set_global(factories);
+        });
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        };
+        // A canvas tab opens over a file of its own, and its agent
+        // button starts the floating conversation.
+        let board = app.join("board.json");
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.open_tab(PaneKind::Canvas, board.clone(), None, None, window, cx)
+            })
+        });
+        draw(&mut cx);
+        let pane = cx
+            .debug_bounds("workspace-sibling-pane")
+            .expect("the canvas pane is drawn");
+        let bar_half = 262.5;
+        let agent_from_bar_left = 473.;
+        let at = point(
+            pane.center().x + px(agent_from_bar_left - bar_half),
+            pane.bottom() - px(36.),
+        );
+        cx.simulate_click(at, Modifiers::none());
+        draw(&mut cx);
+        let agent = cx.update(|_, cx| {
+            ws.update(cx, |ws, cx| {
+                let pane = ws.focused_pane().expect("the canvas pane");
+                let canvas = ws.canvas_view(pane).expect("a canvas pane");
+                canvas
+                    .read(cx)
+                    .agent_session()
+                    .expect("the floating agent started")
+            })
+        });
+        // The workspace switcher opens over the canvas.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.open_palette(Category::Workspaces, window, cx)
+            })
+        });
+        draw(&mut cx);
+        // The switcher is told again whenever the workspace re-lists it
+        // ([`Workspace::refresh_open_switcher`]).
+        let relisted = Rc::new(Cell::new(0u32));
+        let told = relisted.clone();
+        let watching = cx.update(|_, cx| {
+            let view = match &ws.read(cx).overlay {
+                Some((Overlay::Palette(view), _)) => view.clone(),
+                _ => panic!("the switcher is not open"),
+            };
+            cx.observe(&view, move |_, _| told.set(told.get() + 1))
+        });
+        // The floating agent asks for a confirm: no pane flag carries
+        // it, so only a re-list can tell the open switcher's badge.
+        agent.update_in(&mut cx, |session, window, cx| {
+            session.receive_ui(
+                UiRequest {
+                    id: "ask".into(),
+                    timeout: None,
+                    method: UiMethod::Confirm {
+                        title: "Continue?".into(),
+                        message: String::new(),
+                    },
+                },
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            relisted.get(),
+            1,
+            "the floating agent's chrome change re-listed the open switcher"
+        );
+        // What it was re-listed with: the ask counts toward the
+        // workspace's badge.
+        let rows = ws.read_with(&cx, |ws, cx| ws.workspace_rows(cx));
+        assert_eq!(
+            rows[0].activity,
+            Activity {
+                working: 0,
+                needs_you: 1
+            },
+            "the re-listed rows carry the floating agent's ask"
+        );
+        drop(watching);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     mod sign_in_on_a_machine {
         use std::time::{Duration, Instant};
 

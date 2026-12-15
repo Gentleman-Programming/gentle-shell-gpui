@@ -26,8 +26,9 @@ impl Workspace {
     /// ([`Workspace::grouped_keyboard_spaces`]), so no match can hide
     /// behind a fold and a click never changes the saved one. The
     /// drawn sections are noted as painted here
-    /// ([`Workspace::note_group_sections_drawn`]): the grouped freeze
-    /// seeds on entry from them, so it holds what is on screen.
+    /// ([`Workspace::note_group_sections_drawn`]) — while a search
+    /// runs, only the rows it leaves: the grouped freeze seeds on
+    /// entry from them, so it holds what is on screen.
     pub(super) fn status_groups(
         &mut self,
         detached: &[Detached],
@@ -40,7 +41,29 @@ impl Workspace {
         let products = self.fresh_workspace_products(cx);
         let spaces = self.sidebar_spaces_in(&products.order, cx);
         let sections = self.drawn_group_sections(&products, cx);
-        self.note_group_sections_drawn(&sections);
+        // The sections are noted as the sidebar paints them — while a
+        // search runs, only the rows it leaves are painted, so only
+        // they are noted: a row the search hides is not on screen, and
+        // a freeze entering later seeds it by its live status, never
+        // at one the sidebar did not show. A visible row keeps the
+        // last-painted note, as ever.
+        if searching {
+            let painted: Vec<GroupedSection> = sections
+                .iter()
+                .map(|section| GroupedSection {
+                    status: section.status,
+                    spaces: section
+                        .spaces
+                        .iter()
+                        .copied()
+                        .filter(|&index| self.search_draws_space(index, detached, cx))
+                        .collect(),
+                })
+                .collect();
+            self.note_group_sections_drawn(&painted);
+        } else {
+            self.note_group_sections_drawn(&sections);
+        }
         let folded = workspace_group::folded(cx);
         let mut matches = 0;
         let mut drawn: Vec<Div> = Vec::new();
@@ -1434,11 +1457,15 @@ mod tests {
         let root = scratch.0.clone();
         // "needs" waits, "works" runs and "idle" rests: with Idle
         // folded, the sections walk needs then works, while a search
-        // opens Idle too.
+        // opens Idle too. Every name carries "bench", so the search
+        // below matches all three: the walk holds the folded "idle"
+        // too, and a run that captured it — reused stale once the
+        // search clears — would step into it, which a fresh walk
+        // never does.
         let spaces = vec![
-            Space::new("needs".into(), root.clone()),
-            Space::new("works".into(), root.clone()),
-            Space::new("idle".into(), root.clone()),
+            Space::new("needs bench".into(), root.clone()),
+            Space::new("works bench".into(), root.clone()),
+            Space::new("idle bench".into(), root.clone()),
         ];
         cx.update(|cx| {
             cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status));
@@ -1473,15 +1500,26 @@ mod tests {
             })
         });
         draw(&mut cx);
-        // A search starts — every section opens. Next: the run captures
-        // all the rows, Idle's included, and reaches "works".
+        // A search starts — every section opens, the folded Idle
+        // included: the walk holds all three rows.
         cx.update(|window, cx| {
             ws.update(cx, |ws, cx| {
                 ws.tab_search
-                    .update(cx, |input, cx| input.set_value("e", window, cx));
+                    .update(cx, |input, cx| input.set_value("bench", window, cx));
             })
         });
         draw(&mut cx);
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                assert_eq!(
+                    ws.grouped_keyboard_spaces(window, cx),
+                    Some(vec![0, 1, 2]),
+                    "the search opens every section: the walk holds the folded row"
+                );
+            })
+        });
+        // Next: the run captures all the rows, Idle's included, and
+        // reaches "works".
         cx.update(|window, cx| {
             ws.update(cx, |ws, cx| {
                 ws.on_next_workspace(&NextWorkspace, window, cx)
@@ -1664,11 +1702,15 @@ mod tests {
         let root = scratch.0.clone();
         // "needs" waits, "works" runs and "idle" rests: with Idle
         // folded, the sections walk needs then works, while a search
-        // opens Idle too.
+        // opens Idle too. Every name carries "bench", so the search
+        // below matches all three: the walk holds the folded "idle"
+        // too, and a run that captured it — reused stale once the
+        // search clears — would step into it, which a fresh walk
+        // never does.
         let spaces = vec![
-            Space::new("needs".into(), root.clone()),
-            Space::new("works".into(), root.clone()),
-            Space::new("idle".into(), root.clone()),
+            Space::new("needs bench".into(), root.clone()),
+            Space::new("works bench".into(), root.clone()),
+            Space::new("idle bench".into(), root.clone()),
         ];
         cx.update(|cx| {
             cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status));
@@ -1703,15 +1745,26 @@ mod tests {
             })
         });
         draw(&mut cx);
-        // A search starts — every section opens. Next: the run captures
-        // all the rows, Idle's included, and reaches "works".
+        // A search starts — every section opens, the folded Idle
+        // included: the walk holds all three rows.
         cx.update(|window, cx| {
             ws.update(cx, |ws, cx| {
                 ws.tab_search
-                    .update(cx, |input, cx| input.set_value("e", window, cx));
+                    .update(cx, |input, cx| input.set_value("bench", window, cx));
             })
         });
         draw(&mut cx);
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                assert_eq!(
+                    ws.grouped_keyboard_spaces(window, cx),
+                    Some(vec![0, 1, 2]),
+                    "the search opens every section: the walk holds the folded row"
+                );
+            })
+        });
+        // Next: the run captures all the rows, Idle's included, and
+        // reaches "works".
         cx.update(|window, cx| {
             ws.update(cx, |ws, cx| {
                 ws.on_next_workspace(&NextWorkspace, window, cx)
@@ -1737,6 +1790,82 @@ mod tests {
                  never opens the folded row"
             )
         });
+    }
+
+    /// While a search runs, the rows it hides are not on screen, so the
+    /// paint notes only the rows it leaves: a hidden workspace never
+    /// seeds the grouped freeze at the status its hidden row carried —
+    /// a status change behind the search freezes by the live status on
+    /// entry, the way a workspace that never painted does.
+    #[gpui_kit::test]
+    fn a_search_hidden_workspace_freezes_by_its_live_status(cx: &mut TestAppContext) {
+        use crate::features::workspaces::TabLayout;
+
+        use super::super::super::render::tests::drawn_workspaces;
+        use crate::features::workspace::workspace_group;
+        use gentle_core::workspace_groups::WorkspaceGroupBy;
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-status-groups-hidden-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let root = scratch.0.clone();
+        // "alpha" rests; "beta" works. The search leaves "alpha" a
+        // row and hides "beta": neither its name nor its tab matches.
+        let spaces = vec![
+            Space::new("alpha".into(), root.clone()),
+            Space::new("beta".into(), root.clone()),
+        ];
+        cx.update(|cx| cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status)));
+        let (ws, mut cx) = drawn_workspaces(cx, spaces, 0, 1000., 1.);
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.switch_workspace(1, window, cx);
+                ws.open_tab(
+                    PaneKind::Terminal,
+                    std::env::temp_dir(),
+                    None,
+                    None,
+                    window,
+                    cx,
+                );
+                let panes: Vec<_> = ws.spaces[1].tabs.iter().flat_map(Tab::leaves).collect();
+                ws.panes.get_mut(&panes[0]).unwrap().running = true;
+                ws.switch_workspace(0, window, cx);
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+            })
+        });
+        draw(&mut cx);
+        // The search leaves "alpha" alone on screen, and the paint
+        // notes only its row.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.tab_search
+                    .update(cx, |input, cx| input.set_value("alpha", window, cx));
+            })
+        });
+        draw(&mut cx);
+        // Behind the search, "beta" goes idle — and the pointer enters
+        // before any frame paints the change.
+        cx.update(|_, cx| {
+            ws.update(cx, |ws, cx| {
+                let panes: Vec<_> = ws.spaces[1].tabs.iter().flat_map(Tab::leaves).collect();
+                ws.panes.get_mut(&panes[0]).unwrap().running = false;
+                ws.workspace_order_hover(true, cx);
+            })
+        });
+        assert_eq!(
+            drawn(&ws, &cx),
+            vec![(GroupStatus::Idle, vec![0, 1])],
+            "the hidden workspace freezes by its live status, never at one the sidebar did not show"
+        );
     }
 
     /// This machine's server, connected over a socket whose other end

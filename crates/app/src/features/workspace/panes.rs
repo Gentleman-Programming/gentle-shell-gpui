@@ -287,6 +287,18 @@ impl Workspace {
                     let session = session.read(cx);
                     (session.session_file(), session.conversation())
                 };
+                // A canvas pane carries its floating agent's events with
+                // no session of its own for the pane chrome below to read,
+                // so the agent's own change never reaches the switcher
+                // through it — yet the switcher's badge counts the agent,
+                // reading it live ([`Self::space_activity`]): its chrome
+                // change re-lists an open switcher, as a pane's own
+                // session's does.
+                let floating = self
+                    .panes
+                    .get(&id)
+                    .is_some_and(|pane| pane.session.is_none())
+                    && self.pane_agent(id, cx).as_ref() == Some(session);
                 let Some(pane) = self.panes.get_mut(&id) else {
                     return;
                 };
@@ -309,7 +321,7 @@ impl Workspace {
                     let (view, dir) = (view.clone(), self.docs_skill_dir(cx));
                     view.update(cx, |view, cx| view.set_skill_dir(dir, cx));
                 }
-                if changed {
+                if changed || floating {
                     // An open switcher lists every workspace's activity.
                     self.refresh_open_switcher(cx);
                     cx.notify();
