@@ -15,6 +15,7 @@
 //! as the drawn order does, under every order, Manual included,
 //! because an agent's state moves a row between sections on its own.
 
+use gentle_core::remote_machines::Tone;
 use gentle_core::workspace_groups::{self, FrozenSpace, GroupStatus, WorkspaceGroupBy};
 
 use super::sidebars::Detached;
@@ -94,16 +95,17 @@ impl Workspace {
     /// never changes and no other workspace shares, so a hand-edited
     /// `workspaces.json` that repeats a name still keys each row of its
     /// own — and the section its agents put it in now, in the saved
-    /// list's order. The failing sessions and the detached ones are
-    /// looked up once for the whole set.
+    /// list's order. The failing sessions, the detached ones and the
+    /// local session statuses are looked up once for the whole set.
     pub(super) fn group_keys(&self, cx: &App) -> Vec<FrozenSpace> {
         let failed = self.failed_here(cx);
         let detached = self.detached_sessions(cx);
+        let statuses = self.statuses_here(cx);
         self.spaces
             .iter()
             .enumerate()
             .map(|(index, space)| FrozenSpace {
-                status: self.space_group_status(index, &failed, &detached, cx),
+                status: self.space_group_status(index, &failed, &detached, &statuses, cx),
                 id: space.id,
             })
             .collect()
@@ -189,20 +191,29 @@ impl Workspace {
     /// own going forward (the last in one before it going backward),
     /// wrapping around to the walk's first (last). A workspace of the
     /// current one's own section is never on the walk: its section is
-    /// folded, so none of its rows are drawn.
+    /// folded, so none of its rows are drawn. The sections the
+    /// sidebar shows — the frozen ones while the pointer holds the
+    /// freeze — rank the current workspace and the candidates alike
+    /// ([`Workspace::drawn_group_sections`]): a workspace whose
+    /// agents changed state behind the freeze steps from the section
+    /// its row still sits in, the one the sidebar shows, not the one
+    /// its live status would move it to.
     pub(super) fn step_from_folded(
         &self,
         drawn: &[usize],
         forward: bool,
         cx: &App,
     ) -> Option<usize> {
-        let keys = self.group_keys(cx);
+        let sections = self.drawn_group_sections(&self.fresh_workspace_products(cx), cx);
         let rank = |index: usize| {
-            keys.get(index).and_then(|key| {
-                GroupStatus::ALL
-                    .iter()
-                    .position(|status| *status == key.status)
-            })
+            sections
+                .iter()
+                .find(|section| section.spaces.contains(&index))
+                .and_then(|section| {
+                    GroupStatus::ALL
+                        .iter()
+                        .position(|status| *status == section.status)
+                })
         };
         let current = rank(self.current)?;
         let towards: Vec<usize> = drawn
@@ -263,17 +274,40 @@ impl Workspace {
 
     /// What section workspace `index` belongs to: an agent waiting for
     /// an answer or approval, or failed, needs you; one working works;
-    /// the rest is idle. `failed` is this machine's failing sessions and
-    /// `detached` its sessions no tab holds, looked up once per section
-    /// set.
+    /// the rest is idle. `failed` is this machine's failing sessions,
+    /// `detached` its sessions no tab holds and `statuses` its sessions
+    /// with the tone its server gives each, all looked up once per
+    /// section set. A restored tab not built yet has no live panes to
+    /// ask, so what its server says the session its saved pane follows
+    /// does counts too — classified as the detached sessions are
+    /// ([`GroupStatus::of_session`]): an asleep or quiet one, or a
+    /// session no server lists, keeps the workspace idle.
     pub(super) fn space_group_status(
         &self,
         index: usize,
         failed: &[String],
         detached: &[Detached],
+        statuses: &[(String, Option<Tone>)],
         cx: &App,
     ) -> GroupStatus {
-        let activity = self.space_activity(index, detached);
+        let mut activity = self.space_activity(index, detached);
+        for served in self.spaces[index]
+            .tabs
+            .iter()
+            .filter_map(|tab| tab.state.unbuilt())
+            .flat_map(|saved| saved.layout.leaves())
+            .filter_map(|pane| pane.served)
+        {
+            let tone = statuses
+                .iter()
+                .find(|(id, _)| id == &served)
+                .and_then(|(_, tone)| *tone);
+            match GroupStatus::of_session(tone) {
+                GroupStatus::NeedsYou => activity.needs_you += 1,
+                GroupStatus::Working => activity.working += 1,
+                GroupStatus::Idle => {}
+            }
+        }
         GroupStatus::of_workspace(
             activity.working as u64,
             activity.needs_you as u64,

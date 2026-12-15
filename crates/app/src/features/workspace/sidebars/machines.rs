@@ -495,6 +495,30 @@ impl Workspace {
             .unwrap_or_default()
     }
 
+    /// This machine's sessions with the tone its server gives each, as
+    /// the group statuses of a restored tab not built yet read them
+    /// ([`workspace_group::Workspace::space_group_status`]): `None`
+    /// for a host that says nothing about the session.
+    pub(in crate::features::workspace) fn statuses_here(
+        &self,
+        cx: &App,
+    ) -> Vec<(String, Option<Tone>)> {
+        remote::get(cx)
+            .and_then(|state| {
+                state
+                    .machines()
+                    .iter()
+                    .find(|machine| machine.saved.is_this_machine())
+            })
+            .map(|here| {
+                here.sessions
+                    .iter()
+                    .map(|info| (info.id.clone(), here.status(info).map(|status| status.tone)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// This machine's detached sessions no workspace holds: a group of
     /// their own after the workspaces; while searching, those that match.
     /// Opening one adds the workspace of its folder.

@@ -1378,6 +1378,79 @@ mod tests {
         });
     }
 
+    /// A step from a folded workspace ranks it by the section the
+    /// held freeze shows, not by its agents' live state: a workspace
+    /// frozen in folded Idle whose agent starts waiting wraps to the
+    /// first drawn section, instead of jumping as though it sat in
+    /// Needs you.
+    #[gpui::test]
+    fn a_step_from_a_folded_workspace_ranks_the_frozen_section_it_shows(cx: &mut TestAppContext) {
+        use crate::features::workspaces::TabLayout;
+        use gentle_core::workspace_groups::{GroupStatus, WorkspaceGroupBy};
+
+        use crate::features::workspace::workspace_group;
+        // A needs you, B working, C (current) idle; the Idle section folded.
+        cx.update(|cx| {
+            cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status));
+            cx.set_global(workspace_group::Folded(vec![GroupStatus::Idle]));
+        });
+        with_workspace(
+            cx,
+            spaces(&["needs", "working", "idle"]),
+            0,
+            |ws, window, cx| {
+                // The grouped walk belongs to the expanded sidebar, so the
+                // fixture draws vertical tabs.
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+                for at in 0..3 {
+                    ws.switch_workspace(at, window, cx);
+                    ws.open_tab(
+                        PaneKind::Terminal,
+                        std::env::temp_dir(),
+                        None,
+                        None,
+                        window,
+                        cx,
+                    );
+                    let panes: Vec<_> = ws.spaces[at].tabs.iter().flat_map(Tab::leaves).collect();
+                    let pane = ws.panes.get_mut(&panes[0]).unwrap();
+                    if at == 0 {
+                        pane.needs_you = true;
+                    } else if at == 1 {
+                        pane.running = true;
+                    }
+                }
+                ws.switch_workspace(2, window, cx);
+                // The pointer over the sidebar freezes the sections as
+                // drawn: C sits in Idle, the folded section.
+                ws.workspace_order_hover(true, cx);
+                // C's agent starts waiting behind the freeze: its live
+                // status becomes Needs you, but its row stays in Idle.
+                let panes: Vec<_> = ws.spaces[2].tabs.iter().flat_map(Tab::leaves).collect();
+                ws.panes.get_mut(&panes[0]).unwrap().needs_you = true;
+                assert_eq!(
+                    ws.drawn_group_sections(&ws.fresh_workspace_products(cx), cx)
+                        .iter()
+                        .map(|section| (section.status, section.spaces.clone()))
+                        .collect::<Vec<_>>(),
+                    vec![
+                        (GroupStatus::NeedsYou, vec![0]),
+                        (GroupStatus::Working, vec![1]),
+                        (GroupStatus::Idle, vec![2]),
+                    ],
+                    "the freeze keeps C's row in Idle though its agent waits"
+                );
+                // Next wraps to the first drawn section: A, not B, which
+                // only a Needs-you rank of C would reach.
+                ws.on_next_workspace(&NextWorkspace, window, cx);
+                assert_eq!(
+                    ws.current, 0,
+                    "next wraps to the first drawn section: needs, not working"
+                );
+            },
+        );
+    }
+
     /// A run of Next / Previous walks the grouped keyboard order —
     /// the drawn sections', skipping the folded ones — captured when
     /// the run began: a visit updates the stamps the sorted orders

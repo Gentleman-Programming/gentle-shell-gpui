@@ -1825,6 +1825,85 @@ mod tests {
         );
     }
 
+    /// A restored tab the server reports waiting or working counts
+    /// before it is built too, classified as the detached sessions
+    /// are: waiting needs you, working works, and an asleep one keeps
+    /// the workspace idle.
+    #[cfg(all(test, unix))]
+    #[gpui_kit::test]
+    fn a_restored_tab_counts_its_sessions_state_before_it_is_built(cx: &mut TestAppContext) {
+        use pi_rpc::remote::relay::Activity as Wire;
+        use pi_rpc::remote::relay::SessionInfo;
+
+        use crate::features::workspaces::{SavedPane, SavedTab};
+        use crate::shared::pane::PaneTree;
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-status-groups-unbuilt-waiting-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        // Three workspaces, each with a single tab not built yet,
+        // following a session the server lists: "waiter" waiting,
+        // "runner" working, "sleeper" asleep.
+        let tab = |id: usize, session: &str| Tab {
+            id,
+            pinned: false,
+            state: super::super::super::TabState::Unbuilt(SavedTab {
+                layout: PaneTree::Leaf(SavedPane {
+                    kind: PaneKind::Agent,
+                    cwd: scratch.0.clone(),
+                    path: None,
+                    session: None,
+                    title: Some(session.into()),
+                    served: Some(session.into()),
+                }),
+                pinned: false,
+                focused: 0,
+                stamps: Default::default(),
+            }),
+        };
+        let space = |name: &str, id: usize, session: &str| {
+            let mut space = Space::new(name.into(), scratch.0.join(name));
+            space.tabs.push(tab(id, session));
+            space
+        };
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let spaces = vec![
+            space("waiter", 1, "waiter"),
+            space("runner", 2, "runner"),
+            space("sleeper", 3, "sleeper"),
+        ];
+        type Captured = gpui::Entity<Workspace>;
+        let captured: Rc<RefCell<Option<Captured>>> = Rc::default();
+        let out = captured.clone();
+        with_workspace(cx, spaces, 0, move |_, _, cx| {
+            *out.borrow_mut() = Some(cx.entity());
+        });
+        let workspace = captured.borrow_mut().take().unwrap();
+        let session = |id: &str| SessionInfo {
+            cwd: Some(scratch.0.join(id).to_string_lossy().into_owned()),
+            ..SessionInfo::named(id, id)
+        };
+        let mut waiter = session("waiter");
+        waiter.activity = Some(Wire::Waiting);
+        let mut runner = session("runner");
+        runner.activity = Some(Wire::Working);
+        let mut sleeper = session("sleeper");
+        sleeper.hibernated = true;
+        serve_here(cx, &scratch.0, vec![waiter, runner, sleeper]);
+        cx.update(|cx| cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status)));
+        assert_eq!(
+            drawn(&workspace, cx),
+            vec![
+                (GroupStatus::NeedsYou, vec![0]),
+                (GroupStatus::Working, vec![1]),
+                (GroupStatus::Idle, vec![2]),
+            ],
+            "a waiting restored tab needs you, a working one works, \
+             an asleep one stays idle"
+        );
+    }
+
     /// A failed canvas agent — the conversation floating over a canvas
     /// pane, not a session of the pane's own — puts its workspace under
     /// Needs you too: the failure lookup finds the pane's agent the same
