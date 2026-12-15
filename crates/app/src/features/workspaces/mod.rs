@@ -66,7 +66,7 @@ fn wall_clock() -> u64 {
 /// The allocator behind [`fresh_workspace_id`] with the last-issued
 /// counter and the clock injected, so a test can run it against its own
 /// counter and step its clock back.
-pub fn fresh_workspace_id_in(last_id: &AtomicU64, mut clock: impl FnMut() -> u64) -> WorkspaceId {
+fn fresh_workspace_id_in(last_id: &AtomicU64, mut clock: impl FnMut() -> u64) -> WorkspaceId {
     // A clock reading at or above the ceiling (a system clock set to
     // the year 2300, say) is clamped halfway back down the real
     // range: left alone, every id it handed the backfill would sit
@@ -143,8 +143,9 @@ pub struct SavedTab {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SavedWorkspace {
     /// The workspace's stable identity ([`WorkspaceId`]); 0 in files
-    /// saved before ids existed, which [`load`](store) backfills.
-    #[serde(default)]
+    /// saved before ids existed, which [`load`](store) backfills — a
+    /// hand-edited `null` too, which reads like a missing key.
+    #[serde(default, deserialize_with = "null_as_missing")]
     pub id: WorkspaceId,
     pub name: String,
     pub root: PathBuf,
@@ -161,7 +162,11 @@ pub struct SavedWorkspace {
     /// Unix milliseconds, when the workspace was created; 0 in files saved
     /// before the stamp existed, which the workspace order draws after the
     /// stamped ones.
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(
+        default,
+        deserialize_with = "null_as_missing",
+        skip_serializing_if = "is_zero"
+    )]
     pub opened: u64,
     /// Older layouts show all workspaces expanded by default.
     #[serde(default = "shown")]
@@ -361,6 +366,16 @@ where
     T: serde::de::DeserializeOwned,
 {
     Ok(Option::<serde_json::Value>::deserialize(d)?.and_then(|v| T::deserialize(v).ok()))
+}
+
+/// An explicit `null` reads like a missing key, which serde's `default`
+/// alone doesn't: only a hand-edited file writes one, and without this
+/// it failed the whole file — copied aside as unreadable, the list lost.
+fn null_as_missing<'de, D>(d: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<u64>::deserialize(d)?.unwrap_or(0))
 }
 
 /// Zero stays unwritten, as the tab stamps do: a workspace saved before
