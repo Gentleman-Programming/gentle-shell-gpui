@@ -2911,20 +2911,41 @@ mod tests {
 
         use rio_vt::crosswords::pos::{Column, Line, Pos};
 
+        // A directory the test owns, so the pane's cleanup of its temp
+        // images can only ever delete what the test itself put there.
+        let dir = std::env::temp_dir().join(format!(
+            "gs-hover-card-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A pasted image's path, typed at the prompt and recorded for its
+        // card.
+        let file = dir.join("gentle-shell-image-77.png");
+        std::fs::write(&file, b"").unwrap();
+        let path = file.to_str().unwrap().to_string();
         let (view, mut cx, _, _subscription) = told_view(cx, |window, cx| {
-            // `cat` keeps the line unsent, so the terminal's echo is all it
+            // `printf` turns all-motion mouse reporting on before `cat`
+            // keeps the line unsent, so the terminal's echo is all it
             // shows.
-            let argv = vec!["/bin/sh".into(), "-c".into(), "exec cat".into()];
+            let argv = vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "printf '\\033[?1003h'; exec cat".into(),
+            ];
             let launch = super::Launch::Pty(std::env::temp_dir(), Some(argv), super::login_shell);
             super::TerminalView::build(launch, window, cx)
         });
-        // A pasted image's path, typed at the prompt and recorded for its
-        // card.
-        let path = "/tmp/gentle-shell-image-77.png";
+        pane_holds(
+            &view,
+            &cx,
+            "the program never turned mouse reporting on",
+            mouse_reporting,
+        );
         view.update(&mut cx, |view, cx| {
             view.images_saved(
                 vec![super::SavedImage {
-                    path: path.into(),
+                    path: path.clone(),
                     width: 1,
                     height: 1,
                     pixels: vec![255, 0, 0, 255],
@@ -2944,18 +2965,24 @@ mod tests {
                 );
                 term.bounds_to_string(Pos::new(Line(0), Column(0)), end)
             });
-            if screen.contains(path) || Instant::now() > deadline {
+            if screen.contains(path.as_str()) || Instant::now() > deadline {
                 break screen;
             }
             std::thread::sleep(Duration::from_millis(20));
         };
         assert!(
-            screen.contains(path),
+            screen.contains(path.as_str()),
             "the pasted path was never typed: {screen:?}"
         );
         cx.update(|window, cx| {
             let _ = window.draw(cx);
         });
+        pane_holds(
+            &view,
+            &cx,
+            "the pane never painted mouse reporting on",
+            painted_mouse_reporting,
+        );
         let at = view.read_with(&cx, |view, _| {
             view.path_bounds
                 .borrow()
@@ -2978,6 +3005,10 @@ mod tests {
             view.read_with(&cx, |view, _| view.hovered.borrow().is_none()),
             "the card never cleared while the program owns the mouse"
         );
+        // The PNG is the pane's, but the directory is the test's to remove;
+        // a file already gone in the pane's own cleanup is fine.
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
     }
 
     // ── A row dragged from the Files panel onto a pane ───────────────────
