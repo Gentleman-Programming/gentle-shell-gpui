@@ -1467,8 +1467,8 @@ impl TerminalView {
             && event.click_count == 1
         {
             links::link_at(&term, point)
-                .filter(|(_, first, last)| self.painted_link(&term, point, *first, *last))
-                .map(|(url, _, _)| {
+                .filter(|link| self.painted_link(&term, point, link))
+                .map(|link| {
                     // The pressed row in the grid's absolute row space,
                     // which scrolling keeps stable: to tell, at release and
                     // drag time, which line was pressed and whether
@@ -1482,7 +1482,7 @@ impl TerminalView {
                     LinkPress {
                         gesture: LinkGesture::new((row, col)),
                         side,
-                        url,
+                        url: link.url,
                         absolute,
                         alt: mode.contains(Mode::ALT_SCREEN),
                         columns: term.columns(),
@@ -1562,7 +1562,7 @@ impl TerminalView {
                         // drag is cancelled rather than anchored on text
                         // the user never pressed, as the release is.
                         links::link_at(&term, Pos::new(anchor, Column(press.gesture.cell.1)))
-                            .is_some_and(|(url, _, _)| url == press.url)
+                            .is_some_and(|link| link.url == press.url)
                     })
                     .map(|anchor| {
                         term.selection = Some(Selection::new(
@@ -1599,7 +1599,8 @@ impl TerminalView {
     /// Whether the link a press on `point` opens is the same in the pane's
     /// painted frame as in the grid now, on every viewport row its token
     /// occupies plus the row beyond it at each soft-wrap boundary the
-    /// token touches (`first`..`last`, the rows `link_at` returns): a
+    /// token touches (the `first`..`last` rows of the `link_at` result,
+    /// which keep the token's own first row in `token_first`): a
     /// press opens only the link the frame on screen shows — whatever
     /// the shell has written elsewhere since that frame doesn't matter,
     /// and output that changed a row the token sits on before the pane
@@ -1610,15 +1611,20 @@ impl TerminalView {
     /// when a token ends at a wrapping row's right edge, the row above
     /// when it starts at column 0 — so a rewrite that moves the token's
     /// end there before the repaint leaves the link it painted gone
-    /// too. Rows of the wrapped line outside the token's own and its
-    /// delimiters' don't matter: a URL whole on one row of a long
-    /// wrapped line opens while that row shows what the frame painted,
-    /// wherever the rest of the line has scrolled. The frame's rows are
-    /// derived here, lazily, for the token's rows alone — and the wrap
-    /// coming into the token's first row compares too: when the frame
-    /// painted the row above, its wrap flag must still match, so a
-    /// program clearing that row unglues the token before the pane
-    /// repaints and the press disarms.
+    /// too, save for one case: a leading delimiter row that has scrolled
+    /// out above the view sits in history, which nothing rewrites, so
+    /// the token's own painted rows still vouch for the link without
+    /// it — a trailing delimiter row below the view is the live screen
+    /// and rejects like any row the frame never painted. Rows of the
+    /// wrapped line outside the token's own and its delimiters' don't
+    /// matter: a URL whole on one row of a long wrapped line opens
+    /// while that row shows what the frame painted, wherever the rest
+    /// of the line has scrolled. The frame's rows are derived here,
+    /// lazily, for the token's rows alone — and the wrap coming into
+    /// the token's own first row compares too: when the frame painted
+    /// the row above it, its wrap flag must still match, so a program
+    /// clearing that row unglues the token before the pane repaints
+    /// and the press disarms.
     ///
     /// An OSC 8 hyperlink is the exception: its destination lives in the
     /// pressed cell's extras, not in the text a wrap rebuilds, so when
@@ -1633,9 +1639,9 @@ impl TerminalView {
         &self,
         term: &Crosswords<Listener>,
         point: Pos,
-        first: Line,
-        last: Line,
+        link: &links::FoundLink,
     ) -> bool {
+        let (first, last, token_first) = (link.first, link.last, link.token_first);
         let carries_hyperlink = term
             .cell_hyperlink(point.row, point.col)
             .or_else(|| {
@@ -1653,8 +1659,12 @@ impl TerminalView {
                 // A row above a scrolled-back view is history the frame
                 // never painted, just as a row below the view is the live
                 // screen beyond it: the press cannot vouch for a link on
-                // rows the frame never showed, so it rejects.
-                return false;
+                // the token's own rows there, so they reject — but the
+                // widened leading delimiter row is the exception: history
+                // above the view is immutable, so the token's own painted
+                // rows vouch for the link without it, and a URL whole on
+                // the view's top row opens.
+                return line < token_first.0;
             }
             let (Some(cells), Some(styles)) = (
                 painted.rows.get(viewport as usize),
@@ -1693,13 +1703,15 @@ impl TerminalView {
             && (carries_hyperlink || {
                 // The incoming soft-wrap boundary is part of the line a
                 // plain-text token rebuilds from: when the frame painted
-                // the row just above the token's first row, its wrap flag
-                // must still match the grid's — clearing that row removes
+                // the row just above the token's own first row — the row
+                // the comparison span widens past, to the delimiter row,
+                // when the token starts at column 0 — its wrap flag must
+                // still match the grid's — clearing that row removes
                 // the wrap that glued a non-URL token onto the URL the
                 // press now rebuilds, so the press disarms before the
                 // repaint, the same re-wrapped-line rule the token's own
                 // rows enforce.
-                let above = first.0 - 1;
+                let above = token_first.0 - 1;
                 let viewport = above + offset;
                 // The row above the frame's viewport is one it never
                 // painted, so its boundary vouches for nothing either
@@ -1741,8 +1753,8 @@ impl TerminalView {
                 && (row, col) == press.gesture.cell
                 && released_absolute == press.absolute
                 && pressed_line(&term, &press).is_some()
-                && links::link_at(&term, released).is_some_and(|(url, first, last)| {
-                    url == press.url && self.painted_link(&term, released, first, last)
+                && links::link_at(&term, released).is_some_and(|link| {
+                    link.url == press.url && self.painted_link(&term, released, &link)
                 });
             drop(term);
             if opens {
@@ -3645,6 +3657,105 @@ mod tests {
         );
     }
 
+    /// A token that starts at column 0 is delimited by the last cell of
+    /// the row above, the mirror of the row below at the right edge: a
+    /// rewrite of that cell the pane hasn't painted un-glues a token the
+    /// pane still shows glued to its row, so the press must not open
+    /// the standalone URL the grid now rebuilds — the leading
+    /// delimiter's row compares too, and the press disarms until the
+    /// pane has painted the rewrite.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_press_on_a_url_unglued_by_an_unpainted_row_above_opens_nothing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::InputEvent as _;
+
+        let (view, mut cx, origin, cell) = link_pane(cx, "");
+        let columns = cx.update(|_, cx| view.read(cx).geometry.borrow().columns);
+        assert!(
+            columns > 24,
+            "the pane is wide enough for the URL at its edge"
+        );
+        // A full row of non-space text soft-wrapping into a row that
+        // begins with the URL: the frame paints one glued token, which
+        // is not a standalone URL.
+        let glued = format!("{}https://example.test/x", "a".repeat(columns));
+        cx.update(|_, cx| {
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(&mut *term, glued.as_bytes());
+        });
+        cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        // A press on the second row, over the URL, while the pane still
+        // shows the glued token: nothing opens.
+        let at = cell_center(origin, cell, 3.) + point(px(0.), cell.height);
+        let modifier = link_modifier(&mut cx);
+        cx.simulate_click(at, modifier);
+        assert_eq!(
+            cx.opened_url(),
+            None,
+            "the glued token the frame painted opens nothing"
+        );
+        cx.update(|window, cx| {
+            // The program rewrites the row above's last cell into a space
+            // and re-sets the wrap through it before the repaint,
+            // re-writing the URL's first cell with the same character:
+            // the grid now holds a standalone URL the pane still shows
+            // glued.
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(&mut *term, format!("\x1b[1;{columns}H h").as_bytes());
+            use rio_vt::crosswords::pos::{Column, Line};
+            assert_eq!(
+                term.grid[Line(0)][Column(columns - 1)].c(),
+                ' ',
+                "the row above now ends in a space"
+            );
+            assert!(
+                term.grid[Line(0)][Column(columns - 1)].wrapline(),
+                "the wrap through the space is re-set"
+            );
+            assert_eq!(term.grid[Line(1)][Column(0)].c(), 'h');
+            drop(term);
+            view.update(cx, |view, cx| {
+                view.on_term_event(RioEvent::TerminalDamaged(0), cx)
+            });
+            window.dispatch_event(
+                gpui_kit::MouseDownEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::MouseUpEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url(),
+            None,
+            "a URL the pane still shows glued opens nothing"
+        );
+    }
+
     /// A click on a wrapped URL the pane still shows in full opens it: the
     /// painted check reaching across the wrap must not stop an unchanged
     /// line from opening.
@@ -4167,6 +4278,97 @@ mod tests {
         );
     }
 
+    /// Rows 0, 1 and 2 soft-wrapped, row 1 ending in the space the URL
+    /// starts from at row 2's column 0: clearing row 0 before the repaint
+    /// changes nothing about the URL or the cells that delimit it, so the
+    /// click still opens it — the incoming-wrap boundary compares the
+    /// row above the token's own first row, not the row above the
+    /// widened comparison span.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_click_on_a_url_whose_row_two_above_was_cleared_opens_it(cx: &mut gpui::TestAppContext) {
+        use gpui_kit::InputEvent as _;
+
+        let (view, mut cx, origin, cell) = link_pane(cx, "");
+        let columns = cx.update(|_, cx| view.read(cx).geometry.borrow().columns);
+        assert!(columns > 24, "the pane is wide enough for the URL");
+        // Row 0 full of text wrapping into row 1; row 1 ending in a
+        // space that starts the URL at row 2's column 0 — the URL's
+        // delimiter is row 1, and row 0 wraps on into row 1 above it.
+        let screen = format!(
+            "{}{} https://example.test/x",
+            "a".repeat(columns),
+            "a".repeat(columns - 1)
+        );
+        cx.update(|_, cx| {
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(&mut *term, screen.as_bytes());
+        });
+        cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        // Row 0 wraps into row 1, row 1 ends in the space wrapping into
+        // row 2, and the URL starts at row 2's column 0.
+        let (r0_wraps, r1_wraps, r1_space) = cx.update(|_, cx| {
+            use rio_vt::crosswords::pos::{Column, Line};
+            let term = view.read(cx).term.clone();
+            let term = term.lock();
+            (
+                term.grid[Line(0)][Column(columns - 1)].wrapline(),
+                term.grid[Line(1)][Column(columns - 1)].wrapline(),
+                term.grid[Line(1)][Column(columns - 1)].c() == ' ',
+            )
+        });
+        assert!(r0_wraps, "row 0 wraps into row 1");
+        assert!(r1_wraps && r1_space, "row 1 ends in a wrapping space");
+        // A press on row 2, over the URL.
+        let at = cell_center(origin, cell, 3.) + point(px(0.), cell.height * 2.);
+        let modifier = link_modifier(&mut cx);
+        cx.update(|window, cx| {
+            // Row 0 is cleared before the repaint: the wrap out of it is
+            // gone, but the URL, its delimiter on row 1 and every cell
+            // the pane shows of them still match the frame.
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(&mut *term, b"\x1b[1;1H\x1b[2K");
+            drop(term);
+            view.update(cx, |view, cx| {
+                view.on_term_event(RioEvent::TerminalDamaged(0), cx)
+            });
+            window.dispatch_event(
+                gpui_kit::MouseDownEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::MouseUpEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://example.test/x"),
+            "clearing a row two above the URL leaves the click opening it"
+        );
+    }
+
     /// A wrapped link whose continuation sits below a scrolled-back view
     /// is not one the frame vouches for: the continuation is still the
     /// live screen, which the program rewrites freely, so a press on the
@@ -4364,6 +4566,93 @@ mod tests {
             cx.opened_url(),
             None,
             "a link starting above the view opens nothing"
+        );
+    }
+
+    /// A URL whole on the pane's top row, starting at column 0 behind a
+    /// delimiter row that has scrolled into history above the view,
+    /// opens: history is immutable, so the token's own painted rows
+    /// vouch for the link without the row that delimits it — a
+    /// delimiter row below the view is the live screen and still
+    /// rejects, as the continuation test above proves.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_click_on_a_url_whose_leading_delimiter_scrolled_above_opens_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, mut cx, origin, cell) = link_pane(cx, "");
+        let (lines, columns) = cx.update(|_, cx| {
+            let geometry = view.read(cx).geometry.borrow();
+            (geometry.lines, geometry.columns)
+        });
+        assert!(
+            columns > 23,
+            "the pane is wide enough to keep the URL whole on one row"
+        );
+        // A row ending in the space the URL starts from at the next
+        // row's column 0; the URL whole on that row, ending in a hard
+        // newline, with a screen of lines below to scroll it up.
+        let url = "https://example.test/x";
+        let screen = format!(
+            "{}{} {}\r\n{}",
+            "filler line here\r\n".repeat(lines),
+            "a".repeat(columns - 1),
+            url,
+            "tail line here\r\n".repeat(lines)
+        );
+        cx.update(|_, cx| {
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(&mut *term, screen.as_bytes());
+        });
+        cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        // Scroll back two rows: the URL's row becomes the view's first
+        // row and the delimiter row above it leaves the view into
+        // history — and the frame paints the scrolled view before the
+        // press lands on it.
+        cx.update(|_, cx| {
+            view.read(cx).term.lock().scroll_display(Scroll::Delta(2));
+        });
+        cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let offset = cx.update(|_, cx| view.read(cx).term.lock().display_offset());
+        assert_eq!(offset, 2, "the view scrolled back two rows");
+        // The URL sits at the view's first row, column 0, whole on it;
+        // its delimiter row is one line above, in history.
+        let (starts_url, ends_url, delimiter_space, delimiter_wraps) = cx.update(|_, cx| {
+            use rio_vt::crosswords::pos::{Column, Line};
+            let term = view.read(cx).term.clone();
+            let term = term.lock();
+            (
+                term.grid[Line(-2)][Column(0)].c() == 'h',
+                !term.grid[Line(-2)][Column(columns - 1)].wrapline(),
+                term.grid[Line(-3)][Column(columns - 1)].c() == ' ',
+                term.grid[Line(-3)][Column(columns - 1)].wrapline(),
+            )
+        });
+        assert!(
+            starts_url && ends_url,
+            "the URL is whole on the view's first row, at column 0"
+        );
+        assert!(
+            delimiter_space && delimiter_wraps,
+            "the delimiter row ends in a wrapping space, in history above"
+        );
+        // The press lands on the URL, the view's first row.
+        let at = cell_center(origin, cell, 3.);
+        let modifier = link_modifier(&mut cx);
+        cx.simulate_click(at, modifier);
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some(url),
+            "a URL whose leading delimiter sits in history above opens"
         );
     }
 

@@ -128,16 +128,31 @@ fn wrapped_span(term: &Crosswords<Listener>, point: Pos) -> Option<(Line, Line)>
     Some((Line(first), Line(last)))
 }
 
-/// The destination a modifier-click at `point` opens, with the first and
-/// last grid row the pane's painted check compares — the pressed row for
-/// an OSC 8 label; for plain text, the rows the rebuilt token occupies
-/// plus the row beyond it at each soft-wrap boundary the token touches,
-/// whose cells delimit it — `None` when the cell isn't a link. A plain-text URL is a whole
+/// A link a modifier-click opens: the destination it opens and the rows
+/// the pane's painted check compares it against. `first` and `last` are
+/// the pressed row for an OSC 8 label; for plain text they are the rows
+/// the rebuilt token occupies plus the row beyond it at each soft-wrap
+/// boundary the token touches, whose cells delimit it. `token_first` is
+/// the row the token's first character itself sits on, unwidened: the
+/// boundary coming into it is the one the pane compares.
+pub(super) struct FoundLink {
+    pub(super) url: String,
+    pub(super) first: Line,
+    pub(super) last: Line,
+    pub(super) token_first: Line,
+}
+
+/// The destination a modifier-click at `point` opens, with the rows
+/// the pane's painted check compares — the pressed row for an OSC 8
+/// label; for plain text, the rows the rebuilt token occupies plus the
+/// row beyond it at each soft-wrap boundary the token touches, whose
+/// cells delimit it, and the token's own first row beside them — `None`
+/// when the cell isn't a link. A plain-text URL is a whole
 /// whitespace-delimited token; a logical line wrapped over more than 64
 /// grid rows (minified logs), or one whose rebuilt text would exceed
 /// 16,384 cells (the cap that binds first on very wide panes), is too
 /// long to rebuild safely, so nothing anywhere inside it opens.
-pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<(String, Line, Line)> {
+pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<FoundLink> {
     let grid = &term.grid;
     let square = grid[point];
     let link = term.cell_hyperlink(point.row, point.col).or_else(|| {
@@ -205,7 +220,12 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<(String
         }) {
             return None;
         }
-        return valid_http(destination).then(|| (destination.to_string(), point.row, point.row));
+        return valid_http(destination).then(|| FoundLink {
+            url: destination.to_string(),
+            first: point.row,
+            last: point.row,
+            token_first: point.row,
+        });
     }
     let columns = term.columns();
     let (first, last) = wrapped_span(term, point)?;
@@ -307,11 +327,12 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<(String
     } else {
         last_row
     };
-    Some((
-        token.to_owned(),
-        Line(first.0 + token_first as i32),
-        Line(first.0 + token_last as i32),
-    ))
+    Some(FoundLink {
+        url: token.to_owned(),
+        first: Line(first.0 + token_first as i32),
+        last: Line(first.0 + token_last as i32),
+        token_first: Line(first.0 + first_row as i32),
+    })
 }
 
 #[cfg(test)]
@@ -340,7 +361,13 @@ mod tests {
         term
     }
     fn at(term: &Crosswords<Listener>, row: i32, col: usize) -> Option<String> {
-        link_at(term, Pos::new(Line(row), Column(col))).map(|(url, _, _)| url)
+        link_at(term, Pos::new(Line(row), Column(col))).map(|link| link.url)
+    }
+    /// The rows a link at `row`/`col` gives the pane's painted check:
+    /// the widened comparison span, then the token's own first row.
+    fn rows(term: &Crosswords<Listener>, row: i32, col: usize) -> Option<(i32, i32, i32)> {
+        link_at(term, Pos::new(Line(row), Column(col)))
+            .map(|link| (link.first.0, link.last.0, link.token_first.0))
     }
     fn osc(destination: &str, label: &str) -> String {
         format!("\x1b]8;;{destination}\x1b\\{label}\x1b]8;;\x1b\\")
@@ -633,5 +660,34 @@ mod tests {
         }
         assert_eq!(at(&term, 0, 1), None);
         assert_eq!(at(&term, 0, 2), None);
+    }
+
+    /// The rows a wrapped token hands the pane's painted check: a token
+    /// that starts at column 0 carries the row above — whose last cell
+    /// says where it starts — and one that ends at a wrapping row's
+    /// right edge carries the row below, while the token's own first row
+    /// stays unwidened for the incoming-wrap boundary; a token touching
+    /// no boundary compares its own row alone.
+    #[test]
+    fn wrapped_token_rows_widen_to_the_delimiter_rows() {
+        let url = "https://example.test/x";
+        // Row 0 ends in the space the URL starts from at row 1's column
+        // 0, and the URL fills row 1's right edge, wrapping into row 2.
+        let term = terminal(
+            &format!("{} {url} end", "a".repeat(url.len() - 1)),
+            url.len(),
+        );
+        for col in [0, url.len() - 1] {
+            assert_eq!(rows(&term, 1, col), Some((0, 2, 1)), "{col}");
+        }
+        assert_eq!(at(&term, 1, 0).as_deref(), Some(url));
+        // A URL whole on one row of an unwrapped line compares that row
+        // alone, in the span and in its own first row.
+        let text = format!("see {url} end");
+        let term = terminal(&text, 120);
+        for col in 0..text.len() {
+            let expected = (4..4 + url.len()).contains(&col).then_some((0, 0, 0));
+            assert_eq!(rows(&term, 0, col), expected, "{col}");
+        }
     }
 }
