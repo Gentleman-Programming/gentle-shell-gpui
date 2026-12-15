@@ -19,9 +19,13 @@ impl Workspace {
     /// The grouped sections as the sidebar draws them, and how many of
     /// their rows the search leaves. A folded section keeps its header
     /// and count; while searching every section opens — its header
-    /// showing the matches it leaves instead of the fold — so no match
-    /// can hide behind a fold and a click never changes the saved one.
-    /// The drawn sections are noted as painted here
+    /// showing the matches it leaves instead of the fold — and only
+    /// the rows the search leaves are drawn
+    /// ([`Workspace::search_draws_space`]), the same predicate the
+    /// keyboard walk and the numbered shortcuts follow
+    /// ([`Workspace::grouped_keyboard_spaces`]), so no match can hide
+    /// behind a fold and a click never changes the saved one. The
+    /// drawn sections are noted as painted here
     /// ([`Workspace::note_group_sections_drawn`]): the grouped freeze
     /// seeds on entry from them, so it holds what is on screen.
     pub(super) fn status_groups(
@@ -30,18 +34,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> (Vec<Div>, usize) {
         let searching = self.searching(cx);
-        // A search starting or clearing changes what the sections draw —
-        // every section opens for one, the saved folds apply again when
-        // it lifts — so the change ends a Next / Previous run
-        // ([`Workspace::workspace_cycle`]) at its paint, as a fold or a
-        // compact switch does: a run walks one order, the one drawn
-        // when it began, and a step would otherwise open a row the
-        // cleared search's fold took off the screen.
-        if searching != self.group_sections_searching {
-            self.group_sections_searching = searching;
-            self.workspace_cycle = None;
-        }
-        let query = self.tab_search.read(cx).value().trim().to_lowercase();
+        let query = self.sidebar_query(cx);
         // One stamp walk for the whole draw: the drawn order the rows
         // resolve by and the activity keys the sections merge by.
         let products = self.fresh_workspace_products(cx);
@@ -73,6 +66,11 @@ impl Workspace {
                 else {
                     continue;
                 };
+                // The search leaves only matching rows — the same
+                // predicate the walk and the numbers follow.
+                if searching && !self.search_draws_space(index, detached, cx) {
+                    continue;
+                }
                 let named = space.name.to_lowercase().contains(&query);
                 space.tabs = self.accordion_tab_count(index, cx);
                 let tabs = self.accordion_tabs(index, cx);
@@ -81,9 +79,6 @@ impl Workspace {
                     .filter(|d| d.placement == Placement::Workspace(index))
                     .filter(|d| !searching || named || d.at.title.to_lowercase().contains(&query))
                     .collect();
-                if searching && tabs.is_empty() && sessions.is_empty() && !named {
-                    continue;
-                }
                 rows += 1;
                 matches += 1;
                 let open = searching || self.sidebar_space_listed(index);
@@ -120,6 +115,28 @@ impl Workspace {
             );
         }
         (drawn, matches)
+    }
+
+    /// Whether a sidebar search leaves workspace `index` a row: its
+    /// name matches the query, or one of its tabs does, or a detached
+    /// session sitting in it does. The grouped sections draw by this
+    /// predicate ([`Workspace::status_groups`]), and the keyboard walk
+    /// and the numbered shortcuts follow it
+    /// ([`Workspace::grouped_keyboard_spaces`]), so neither can hold a
+    /// workspace the sidebar omits.
+    pub(in crate::features::workspace) fn search_draws_space(
+        &self,
+        index: usize,
+        detached: &[Detached],
+        cx: &App,
+    ) -> bool {
+        let query = self.sidebar_query(cx);
+        self.spaces[index].name.to_lowercase().contains(&query)
+            || !self.accordion_tabs(index, cx).is_empty()
+            || detached.iter().any(|d| {
+                d.placement == Placement::Workspace(index)
+                    && d.at.title.to_lowercase().contains(&query)
+            })
     }
 
     /// A section header's click: fold or unfold its section, saved in
@@ -1396,9 +1413,10 @@ mod tests {
     /// run, as a fold does: a search opens every section — the run
     /// captures rows a fold had taken off the walk — and clearing it
     /// folds them again, so a captured run would step into a row no
-    /// longer on screen. The change is what the sidebar draws, so the
-    /// run ends where the search's transition paints, like the width
-    /// that compacts the rail.
+    /// longer on screen. The run ends at the step, from the live
+    /// query, whether or not the frame that paints the change has
+    /// arrived — the step after the paint walks the same rows either
+    /// way.
     #[gpui_kit::test]
     fn a_search_clearing_mid_run_ends_the_keyboard_run(cx: &mut TestAppContext) {
         use crate::features::workspaces::TabLayout;
@@ -1490,6 +1508,177 @@ mod tests {
             assert_eq!(
                 ws.current, 0,
                 "the cleared search ends the run: the step never opens the folded row"
+            )
+        });
+    }
+
+    /// A search that leaves a workspace no row — its name, its tabs
+    /// and its detached sessions none of them matching — takes it off
+    /// the keyboard walk too: the walk and the numbered shortcuts hold
+    /// only the rows the grouped sidebar draws, so Next from a matched
+    /// workspace never selects a hidden one, and the number for the
+    /// hidden one's position targets nothing. A query typed mid-run
+    /// ends the run, as any query change does: the step walks the rows
+    /// the live query leaves, not the ones the run captured before it.
+    #[gpui_kit::test]
+    fn a_search_hiding_a_workspace_hides_it_from_the_walk_and_the_numbers(cx: &mut TestAppContext) {
+        use crate::features::workspaces::TabLayout;
+
+        use super::super::super::NextWorkspace;
+        use super::super::super::render::tests::drawn_workspaces;
+        use crate::features::workspace::workspace_group;
+        use gentle_core::workspace_groups::WorkspaceGroupBy;
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-status-groups-hidden-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let root = scratch.0.clone();
+        // "aa" and "ab" match "a"; "zz" matches nothing: the sections
+        // draw only the first two rows.
+        let spaces = vec![
+            Space::new("aa".into(), root.clone()),
+            Space::new("ab".into(), root.clone()),
+            Space::new("zz".into(), root.clone()),
+        ];
+        cx.update(|cx| cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status)));
+        let (ws, mut cx) = drawn_workspaces(cx, spaces, 1, 1000., 1.);
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                // The grouped walk belongs to the expanded sidebar, so
+                // the fixture draws vertical tabs.
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+                ws.tab_search
+                    .update(cx, |input, cx| input.set_value("a", window, cx));
+                // From "ab" Next wraps to "aa", never the hidden "zz".
+                ws.on_next_workspace(&NextWorkspace, window, cx);
+                assert_eq!(ws.current, 0, "the hidden workspace is never selected");
+                // And back: the walk holds the two drawn rows.
+                ws.on_next_workspace(&NextWorkspace, window, cx);
+                assert_eq!(ws.current, 1, "the walk wraps over the drawn rows");
+                // Workspace 3 would be "zz"'s place in the full list:
+                // the search leaves no third row to target.
+                ws.go_to_workspace(3, window, cx);
+                assert_eq!(ws.current, 1, "no number targets the hidden workspace");
+            })
+        });
+        // A query typed mid-run ends the run: without one the run walks
+        // every row — to "zz", on screen again — and the typed query
+        // ends it, so the next step walks the rows the query leaves
+        // instead of stepping into the hidden one the run captured.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.tab_search
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                ws.on_next_workspace(&NextWorkspace, window, cx);
+                assert_eq!(ws.current, 2, "without a search the run walks every row");
+                ws.tab_search
+                    .update(cx, |input, cx| input.set_value("a", window, cx));
+                ws.on_next_workspace(&NextWorkspace, window, cx);
+                assert_eq!(
+                    ws.current, 0,
+                    "the typed query ends the run: the hidden row is never opened"
+                );
+            })
+        });
+    }
+
+    /// A query change ends a Next / Previous run at the step, from the
+    /// live query — not at the paint of the change: a step can arrive
+    /// before the frame that paints it (two queued key events, one
+    /// slow frame), and the captured run would step into a row the
+    /// new query took off the screen. Here the search lifts mid-run
+    /// with no paint between, so the fold it restores hides "idle"
+    /// again: the step wraps to "needs", never opening the folded row.
+    #[gpui_kit::test]
+    fn a_query_change_mid_run_ends_the_run_before_its_paint(cx: &mut TestAppContext) {
+        use crate::features::workspaces::TabLayout;
+
+        use super::super::super::NextWorkspace;
+        use super::super::super::render::tests::drawn_workspaces;
+        use crate::features::workspace::workspace_group;
+        use gentle_core::workspace_groups::{GroupStatus, WorkspaceGroupBy};
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-status-groups-live-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let root = scratch.0.clone();
+        // "needs" waits, "works" runs and "idle" rests: with Idle
+        // folded, the sections walk needs then works, while a search
+        // opens Idle too.
+        let spaces = vec![
+            Space::new("needs".into(), root.clone()),
+            Space::new("works".into(), root.clone()),
+            Space::new("idle".into(), root.clone()),
+        ];
+        cx.update(|cx| {
+            cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status));
+            cx.set_global(workspace_group::Folded(vec![GroupStatus::Idle]));
+        });
+        let (ws, mut cx) = drawn_workspaces(cx, spaces, 0, 1000., 1.);
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                for (at, needs_you, running) in [(0, true, false), (1, false, true)] {
+                    ws.switch_workspace(at, window, cx);
+                    ws.open_tab(
+                        PaneKind::Terminal,
+                        std::env::temp_dir(),
+                        None,
+                        None,
+                        window,
+                        cx,
+                    );
+                    let panes: Vec<_> = ws.spaces[at].tabs.iter().flat_map(Tab::leaves).collect();
+                    let pane = ws.panes.get_mut(&panes[0]).unwrap();
+                    pane.needs_you = needs_you;
+                    pane.running = running;
+                }
+                ws.switch_workspace(0, window, cx);
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+            })
+        });
+        draw(&mut cx);
+        // A search starts — every section opens. Next: the run captures
+        // all the rows, Idle's included, and reaches "works".
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.tab_search
+                    .update(cx, |input, cx| input.set_value("e", window, cx));
+            })
+        });
+        draw(&mut cx);
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.on_next_workspace(&NextWorkspace, window, cx)
+            })
+        });
+        ws.read_with(&cx, |ws, _| assert_eq!(ws.current, 1));
+        // The search clears and the next step arrives before the frame
+        // that paints the change: no paint ends the run in between, so
+        // only the live query can — the step walks the sections on
+        // screen and wraps to "needs", never opening the folded
+        // "idle" the captured run would step into.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.tab_search
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                ws.on_next_workspace(&NextWorkspace, window, cx);
+            })
+        });
+        ws.read_with(&cx, |ws, _| {
+            assert_eq!(
+                ws.current, 0,
+                "the query change ends the run before its paint: the step \
+                 never opens the folded row"
             )
         });
     }

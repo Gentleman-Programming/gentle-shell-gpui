@@ -762,15 +762,6 @@ pub struct Workspace {
     /// first paint: entry then freezes the fresh sections, which is
     /// what would draw.
     group_sections_drawn: Vec<gentle_core::workspace_groups::FrozenSpace>,
-    /// Whether the sections last painted under a sidebar search, so a
-    /// search starting or clearing — every section opens for one, the
-    /// saved folds apply again when it lifts — ends a Next / Previous
-    /// run ([`Workspace::workspace_cycle`]) at its paint, as a fold or a
-    /// compact switch does: the run walks one order, the one drawn
-    /// when it began, and the search changes what is drawn. Noted
-    /// where the sections render
-    /// ([`sidebars::status_groups::Workspace::status_groups`]) only.
-    group_sections_searching: bool,
     /// The order each other machine's session rows last painted, as
     /// their session ids, by machine fingerprint — noted only as the
     /// sidebar renders their machine rows
@@ -824,14 +815,16 @@ pub struct Workspace {
     /// from the panel's canvas each frame it draws; stale and unused
     /// the moment it stops, which releases the freeze anyway).
     tab_panel_bounds: Option<Bounds<Pixels>>,
-    /// The order a run of Next / Previous workspace is walking, captured
-    /// when the run began: a visit updates the stamps the sorted orders
-    /// read, so each step would otherwise re-sort the list under itself
-    /// ([`Workspace::step_workspace`]). Any other switch, a change in
-    /// the workspace list, in the order setting or in any tab's activity
-    /// (a message sent or a reply finishing anywhere) ends the run.
-    /// `None` outside a run.
-    workspace_cycle: Option<Vec<usize>>,
+    /// The order a run of Next / Previous workspace is walking, with
+    /// the sidebar query it began under: a visit updates the stamps the
+    /// sorted orders read, so each step would otherwise re-sort the
+    /// list under itself ([`Workspace::step_workspace`]). Any other
+    /// switch, a change in the workspace list, in the order setting or
+    /// in any tab's activity (a message sent or a reply finishing
+    /// anywhere) ends the run — and so does a change in the sidebar
+    /// query, decided at the step from the live query
+    /// ([`Workspace::step_workspace`]). `None` outside a run.
+    workspace_cycle: Option<(Vec<usize>, String)>,
 }
 
 impl EventEmitter<WorkspaceEvent> for Workspace {}
@@ -996,7 +989,6 @@ impl Workspace {
             machine_order_views: HashMap::new(),
             grouped_view: Default::default(),
             group_sections_drawn: Vec::new(),
-            group_sections_searching: false,
             machine_order_drawn: HashMap::new(),
             workspace_order_leave_pending: false,
             workspace_order_pointer_left_window: false,

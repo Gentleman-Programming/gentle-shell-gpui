@@ -106,6 +106,15 @@ impl Workspace {
         !self.tab_search.read(cx).value().trim().is_empty()
     }
 
+    /// The sidebar's query as its row matching reads it: trimmed,
+    /// lowercase — the shape both the rows the search leaves
+    /// ([`Workspace::search_draws_space`]) and the query a Next /
+    /// Previous run began under ([`Workspace::step_workspace`])
+    /// compare by.
+    pub(in crate::features::workspace) fn sidebar_query(&self, cx: &App) -> String {
+        self.tab_search.read(cx).value().trim().to_lowercase()
+    }
+
     /// A direct workspace creation action, next to the list it affects.
     pub(super) fn workspace_section(&self, cx: &mut Context<Self>) -> Div {
         h_flex()

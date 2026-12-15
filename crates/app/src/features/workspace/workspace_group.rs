@@ -132,12 +132,15 @@ impl Workspace {
 
     /// The workspaces the keyboard walks while the sidebar draws the
     /// grouped sections: the drawn sections' own order, skipping the
-    /// folded ones (a folded section's rows are not on screen to walk);
-    /// a search opens every section, so none is skipped then. `None`
-    /// when the next frame draws no sections — Group by: None, the
-    /// compact rail or horizontal tabs without a panel, whose rows
-    /// follow the flat drawn order whatever the sections and their
-    /// folds would do. The presentation is read from live state
+    /// folded ones (a folded section's rows are not on screen to walk)
+    /// — and, while a search is on, skipping every row the search
+    /// leaves no match for ([`Workspace::search_draws_space`]): the
+    /// walk holds only what the sidebar draws, so a search opens every
+    /// section but never walks a workspace it hid. `None` when the
+    /// next frame draws no sections — Group by: None, the compact rail
+    /// or horizontal tabs without a panel, whose rows follow the flat
+    /// drawn order whatever the sections and their folds would do. The
+    /// presentation is read from live state
     /// ([`Workspace::navigator_presentation`]), not from what the
     /// last paint recorded: a preset or a width change flips it
     /// before any frame paints the flip.
@@ -149,27 +152,32 @@ impl Workspace {
         }
         let folded = folded(cx);
         let searching = self.searching(cx);
+        let detached = self.detached_sessions(cx);
         let products = self.fresh_workspace_products(cx);
         Some(
             self.drawn_group_sections(&products, cx)
                 .iter()
                 .filter(|section| searching || !folded.contains(&section.status))
                 .flat_map(|section| section.spaces.iter().copied())
+                .filter(|&index| !searching || self.search_draws_space(index, &detached, cx))
                 .collect(),
         )
     }
 
     /// The order the keyboard walks workspaces in: the drawn workspace
     /// order — or, while the sidebar draws the grouped sections, the
-    /// sections' own, skipping the folded ones. With every section
-    /// folded the keyboard falls back to the flat drawn order — the
-    /// rows are all on screen, only folded away — instead of stopping
-    /// with nothing left to walk; the tab walk keeps to the drawn
-    /// sections ([`Workspace::listed_tabs`]), which hold nothing then.
-    /// With Group by: None this is exactly the drawn order, as before.
+    /// sections' own, skipping the folded ones and the rows a search
+    /// leaves no match for. With every section folded and no search on
+    /// the keyboard falls back to the flat drawn order — the rows are
+    /// all on screen, only folded away — instead of stopping with
+    /// nothing left to walk; a search that leaves no row keeps the
+    /// empty walk, because the flat order would name a workspace the
+    /// search hid. The tab walk keeps to the drawn sections
+    /// ([`Workspace::listed_tabs`]), which hold nothing then. With
+    /// Group by: None this is exactly the drawn order, as before.
     pub(super) fn keyboard_workspace_order(&self, window: &Window, cx: &App) -> Vec<usize> {
         match self.grouped_keyboard_spaces(window, cx) {
-            Some(walked) if !walked.is_empty() => walked,
+            Some(walked) if !walked.is_empty() || self.searching(cx) => walked,
             _ => self.drawn_workspace_order(cx),
         }
     }

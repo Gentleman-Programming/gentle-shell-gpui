@@ -194,31 +194,38 @@ impl Workspace {
 
     /// Next / previous workspace in the order the keyboard walks (the
     /// drawn order, or the drawn sections' own skipping the folded ones
-    /// while grouped), wrapping around; with zero or one workspace
-    /// nothing changes. A run of them walks the order drawn when the
-    /// run began: a visit updates the stamps the sorted orders read,
-    /// so each step would otherwise re-sort the list it is walking
-    /// (under Last activity, Next, Next would bounce between two
-    /// workspaces and never reach the third). Any other switch, a
-    /// change in the workspace list, in the order setting or in any
-    /// tab's activity (a message sent or a reply finishing anywhere)
-    /// ends the run — and so does anything that changes what is drawn:
-    /// a fold, a compact switch (the toggle, a layout preset, or the
-    /// window crossing the width that swaps the panel for the rail)
-    /// or a sidebar search starting or clearing. A workspace the walk
-    /// doesn't hold — its section folded, its rows not on screen — is
-    /// still left: the step nearest in the direction asked is taken
-    /// ([`Workspace::step_from_folded`]).
+    /// and the rows a search hides while grouped), wrapping around; with
+    /// zero or one workspace nothing changes. A run of them walks the
+    /// order drawn when the run began: a visit updates the stamps the
+    /// sorted orders read, so each step would otherwise re-sort the list
+    /// it is walking (under Last activity, Next, Next would bounce
+    /// between two workspaces and never reach the third). Any other
+    /// switch, a change in the workspace list, in the order setting or
+    /// in any tab's activity (a message sent or a reply finishing
+    /// anywhere) ends the run — and so does anything that changes what
+    /// is drawn: a fold or a compact switch (the toggle, a layout
+    /// preset, or the window crossing the width that swaps the panel
+    /// for the rail). A change in the sidebar query ends the run at the
+    /// step, from the live query — the search filters the rows the
+    /// grouped walk holds (and its lifting folds sections again), and
+    /// the step can arrive before the frame that paints the change.
+    /// A workspace the walk doesn't hold — its section folded, its rows
+    /// not on screen — is still left: the step nearest in the direction
+    /// asked is taken ([`Workspace::step_from_folded`]).
     pub(super) fn step_workspace(
         &mut self,
         forward: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let drawn = self
-            .workspace_cycle
-            .take()
-            .unwrap_or_else(|| self.keyboard_workspace_order(window, cx));
+        // The run ends when the live query differs from the one it
+        // began under — decided here, not at the paint of the change:
+        // a step can arrive before the frame that paints it.
+        let query = self.sidebar_query(cx);
+        let drawn = match self.workspace_cycle.take() {
+            Some((walked, began)) if began == query => walked,
+            _ => self.keyboard_workspace_order(window, cx),
+        };
         let Some(at) = drawn.iter().position(|&index| index == self.current) else {
             // The current workspace sits in a folded section, its rows
             // not on screen: the walk still leaves it, to the drawn
@@ -226,7 +233,7 @@ impl Workspace {
             // ends the run; this step keeps it going.
             if let Some(index) = self.step_from_folded(&drawn, forward, cx) {
                 self.switch_workspace(index, window, cx);
-                self.workspace_cycle = Some(drawn);
+                self.workspace_cycle = Some((drawn, query));
             }
             return;
         };
@@ -236,14 +243,14 @@ impl Workspace {
         {
             self.switch_workspace(index, window, cx);
             // The switch above ends the run; this step keeps it going.
-            self.workspace_cycle = Some(drawn);
+            self.workspace_cycle = Some((drawn, query));
         }
     }
 
     /// Workspace `n` (1-based) in the order the keyboard walks (the
     /// drawn order, or the drawn sections' own skipping the folded ones
-    /// while grouped); 9 is the last one. Nothing happens when there is
-    /// no such workspace.
+    /// and the rows a search hides while grouped); 9 is the last one.
+    /// Nothing happens when there is no such workspace.
     pub(super) fn go_to_workspace(
         &mut self,
         n: usize,
