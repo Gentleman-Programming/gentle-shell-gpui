@@ -866,6 +866,29 @@ mod host_role {
         assert_eq!(saved(&scratch), [home]);
     }
 
+    /// A WSL distro's server saying in its `hello` that it is the host is
+    /// never taken as this computer's host: it isn't remembered nor saved,
+    /// and isn't asked for the machine list.
+    #[gpui_kit::test]
+    fn a_wsl_distro_s_server_saying_it_is_host_is_not_taken_as_host(cx: &mut TestAppContext) {
+        let scratch = Scratch::new("machines-wsl-host");
+        start(&scratch, cx);
+        let wsl = Saved::in_wsl("Ubuntu");
+        let (first, _) = recorded();
+        let plain_hello = json!({"type": "hello", "version": 1, "os": "linux"});
+        cx.update(|cx| {
+            super::super::super::serve_machine(wsl.clone(), first, &plain_hello, Vec::new(), cx)
+        });
+        let (connection, from_wsl) = recorded();
+        let hello = json!({"type": "hello", "version": 1, "os": "linux", "host": true});
+        cx.update(|cx| {
+            super::super::super::machines::reconnect(&wsl.fingerprint, Some(connection), &hello, cx)
+        });
+        assert_eq!(host(cx), None);
+        assert!(!scratch.0.join("remote/machines-host").exists());
+        assert_eq!(sent(&from_wsl, "machines"), None);
+    }
+
     #[gpui_kit::test]
     fn a_windows_machine_is_not_offered_as_host(cx: &mut TestAppContext) {
         let scratch = Scratch::new("machines-windows-host");
@@ -1026,5 +1049,115 @@ fn a_remote_tabs_git_after_a_reconnect_is_answered_and_fails_at_once_when_it_dro
             "{}: the connection to the machine was lost",
             saved.name
         ))
+    );
+}
+
+/// A close queued while a server wasn't connected that its connection
+/// couldn't send stays queued, and goes out over the next connection;
+/// A close asked while the machine looks connected but its connection can't
+/// send waits in the queue, and goes out over the next connection.
+#[cfg(unix)]
+#[gpui::test]
+fn a_close_a_dead_connection_could_not_send_waits_for_the_next_connection(cx: &mut TestAppContext) {
+    use super::super::{close_once_connected, reconnect, set_server};
+    use std::io::BufRead as _;
+
+    let scratch = Scratch::new("machines-closing-dead-connection");
+    start(&scratch, cx);
+    let wsl = Saved::in_wsl("Ubuntu");
+    cx.update(|cx| set_server(wsl.clone(), MachineState::Connecting, cx));
+    let hello = json!({"type": "hello", "version": 1, "closeUndo": true});
+    let connected = || {
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let connection =
+            Connection::plain(pi_rpc::remote::Stream::Unix(ours), wsl.fingerprint.clone()).unwrap();
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(theirs).lines() {
+                let Ok(line) = line else { break };
+                if let Ok(message) = serde_json::from_str::<serde_json::Value>(&line)
+                    && message["type"] == "close"
+                {
+                    let _ = sent.send(message);
+                }
+            }
+        });
+        (connection, received)
+    };
+    // Connected over a connection that sends nothing, and closed then.
+    let (dead, _) = connected();
+    dead.finish();
+    cx.update(|cx| reconnect(&wsl.fingerprint, Some(dead), &hello, cx));
+    let undo = Some(pi_rpc::remote::relay::UNDO_CLOSE_SECS);
+    cx.update(|cx| close_once_connected(&wsl.fingerprint, "s1", undo, cx))
+        .expect("the close is queued for the next connection");
+
+    let (connection, closes) = connected();
+    cx.update(|cx| reconnect(&wsl.fingerprint, Some(connection), &hello, cx));
+    let close = closes
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the close the dead connection couldn't send went out over the next one");
+    assert_eq!(
+        close,
+        json!({"type": "close", "session": "s1", "undo": pi_rpc::remote::relay::UNDO_CLOSE_SECS})
+    );
+}
+
+/// once sent, it isn't sent again.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn a_queued_close_the_connection_could_not_send_goes_out_over_the_next_one(
+    cx: &mut TestAppContext,
+) {
+    use super::super::{close_once_connected, reconnect, set_server};
+    use std::io::BufRead as _;
+
+    let scratch = Scratch::new("machines-closing-retry");
+    start(&scratch, cx);
+    let wsl = Saved::in_wsl("Ubuntu");
+    cx.update(|cx| set_server(wsl.clone(), MachineState::Connecting, cx));
+    let undo = Some(pi_rpc::remote::relay::UNDO_CLOSE_SECS);
+    cx.update(|cx| close_once_connected(&wsl.fingerprint, "s1", undo, cx))
+        .unwrap();
+    let hello = json!({"type": "hello", "version": 1, "closeUndo": true});
+    // A connection whose closes the server gets.
+    let connected = || {
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let connection =
+            Connection::plain(pi_rpc::remote::Stream::Unix(ours), wsl.fingerprint.clone()).unwrap();
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(theirs).lines() {
+                let Ok(line) = line else { break };
+                if let Ok(message) = serde_json::from_str::<serde_json::Value>(&line)
+                    && message["type"] == "close"
+                {
+                    let _ = sent.send(message);
+                }
+            }
+        });
+        (connection, received)
+    };
+
+    // It connects over a connection that sends nothing.
+    let (failing, _) = connected();
+    failing.finish();
+    cx.update(|cx| reconnect(&wsl.fingerprint, Some(failing), &hello, cx));
+
+    let (connection, closes) = connected();
+    cx.update(|cx| reconnect(&wsl.fingerprint, Some(connection), &hello, cx));
+    let close = closes
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the close the first connection couldn't send went out over the next one");
+    assert_eq!(
+        close,
+        json!({"type": "close", "session": "s1", "undo": pi_rpc::remote::relay::UNDO_CLOSE_SECS})
+    );
+
+    let (connection, closes) = connected();
+    cx.update(|cx| reconnect(&wsl.fingerprint, Some(connection), &hello, cx));
+    assert!(
+        closes.recv_timeout(Duration::from_millis(500)).is_err(),
+        "a close already sent went out again"
     );
 }

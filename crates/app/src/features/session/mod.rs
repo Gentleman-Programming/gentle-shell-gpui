@@ -710,21 +710,25 @@ impl SessionView {
         this
     }
 
-    /// The session of this machine's server the tab's agent runs in.
+    /// The session of its machine's server ([`Self::served_machine`]) the
+    /// tab's agent runs in.
     pub fn served(&self) -> Option<&str> {
         self.served.as_deref()
     }
 
+    /// The key of the machine whose server runs this tab's agent when it is
+    /// [`Self::served`]: the WSL distro's it runs on, else this machine's.
+    pub fn served_machine(&self) -> String {
+        served_on(&self.credential_backend())
+    }
+
     /// The server session this tab's agent runs in, as its machine's key
-    /// and the session's id: this machine's, or another machine's server.
-    /// A paired machine's tab isn't one: closing it detaches unless the
-    /// person answered "End it there".
+    /// and the session's id: this machine's, a WSL distro's, or another
+    /// machine's server. A paired machine's tab isn't one: closing it
+    /// detaches unless the person answered "End it there".
     pub fn on_server(&self, cx: &App) -> Option<(String, String)> {
         match (&self.served, &self.remote) {
-            (Some(served), _) => Some((
-                gentle_core::remote_machines::THIS_MACHINE.to_string(),
-                served.clone(),
-            )),
+            (Some(served), _) => Some((self.served_machine(), served.clone())),
             (None, Some(at)) if crate::features::remote::is_server(&at.machine, cx) => {
                 Some((at.machine.clone(), at.session.clone()))
             }
@@ -769,8 +773,10 @@ impl SessionView {
         }
         let undo = Some(pi_rpc::remote::relay::UNDO_CLOSE_SECS);
         if let Some(served) = &self.served {
-            let here = gentle_core::remote_machines::THIS_MACHINE;
-            let _ = crate::features::remote::close_session(here, served, undo, cx);
+            // Its server: this machine's, or the WSL distro's it runs in;
+            // one not connected right now ends it once it is.
+            let here = self.served_machine();
+            let _ = crate::features::remote::close_once_connected(&here, served, undo, cx);
             return;
         }
         let Some(at) = &self.remote else {
@@ -890,7 +896,8 @@ impl SessionView {
             .unwrap_or_else(|| crate::features::backend::for_tab(&self.cwd))
     }
 
-    /// A restored fork origin must run on the same backend as its source.
+    /// A restored fork origin must run on the same backend as its source; a
+    /// WSL distro's session opened from the sidebar, in that distro.
     pub(crate) fn set_fork_backend(&mut self, backend: gentle_core::backend::Backend) {
         if !self.backend.started {
             self.runs_on = Some(backend);
@@ -1471,6 +1478,32 @@ impl SessionView {
     }
 }
 
+/// The machine whose server runs the agents of tabs on `backend`, so they
+/// outlive the app and other devices see them: this machine's for this
+/// computer, the distro's for a WSL distro; none for a command backend,
+/// whose agents the app runs itself.
+pub(crate) fn server_for(
+    backend: &gentle_core::backend::Backend,
+) -> Option<gentle_core::remote_machines::Machine> {
+    use gentle_core::backend::Backend;
+    use gentle_core::remote_machines::Machine;
+    match backend {
+        Backend::Local => Some(Machine::this_machine()),
+        Backend::Wsl { distro } => Some(Machine::in_wsl(distro)),
+        Backend::Command { .. } => None,
+    }
+}
+
+/// The key of the machine whose server runs a served agent on `backend`
+/// ([`server_for`]); this machine's for a backend with none, whose
+/// served agents were started there before it was chosen.
+pub(crate) fn served_on(backend: &gentle_core::backend::Backend) -> String {
+    server_for(backend).map_or_else(
+        || gentle_core::remote_machines::THIS_MACHINE.to_string(),
+        |server| server.fingerprint,
+    )
+}
+
 /// The wire permission mode for the picker's mode.
 pub(in crate::features::session) fn to_desktop_mode(
     mode: gentle_core::gentle_state::PermissionMode,
@@ -1522,5 +1555,67 @@ mod tests {
         for mode in PermissionMode::ALL {
             assert_eq!(from_desktop_mode(to_desktop_mode(mode)), mode);
         }
+    }
+
+    /// Closing a built tab whose distro's server isn't connected right now
+    /// still ends its agent there: the close goes out once it connects.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn closing_a_built_tab_while_its_server_is_down_ends_its_agent_once_it_connects(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::features::remote::{MachineState, reconnect, set_server};
+        use gentle_core::remote_machines::Machine as Saved;
+        use std::io::BufRead as _;
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut view = super::SessionView::new(std::env::temp_dir(), None, window, cx, false);
+            view.runs_on = Some(gentle_core::backend::Backend::Wsl {
+                distro: "Ubuntu".into(),
+            });
+            view.follow_served(Some("s1".into()));
+            view
+        });
+        let wsl = Saved::in_wsl("Ubuntu");
+        cx.update(|_, cx| {
+            crate::features::remote::load(None, None, false, cx);
+            set_server(wsl.clone(), MachineState::Connecting, cx);
+        });
+        view.update(cx, |view, cx| view.close_agent(cx));
+
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let connection = pi_rpc::remote::Connection::plain(
+            pi_rpc::remote::Stream::Unix(ours),
+            wsl.fingerprint.clone(),
+        )
+        .unwrap();
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(theirs).lines() {
+                let Ok(line) = line else { break };
+                if let Ok(message) = serde_json::from_str::<serde_json::Value>(&line)
+                    && message["type"] == "close"
+                {
+                    let _ = sent.send(message);
+                }
+            }
+        });
+        let hello = serde_json::json!({"type": "hello", "version": 1, "closeUndo": true});
+        cx.update(|_, cx| reconnect(&wsl.fingerprint, Some(connection), &hello, cx));
+        let close = received
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the close goes out once the distro's server connects");
+        assert_eq!(
+            close,
+            serde_json::json!({
+                "type": "close",
+                "session": "s1",
+                "undo": pi_rpc::remote::relay::UNDO_CLOSE_SECS
+            })
+        );
     }
 }
