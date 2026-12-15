@@ -10,9 +10,12 @@
 //! ([`FrozenOrder`]): frozen by each workspace's name — unique among them
 //! by the same rule that names them, and stable across a drag's reorder,
 //! which indices are not — the freeze follows identities, not positions,
-//! re-keys in place when a workspace is renamed, and outlives the
-//! `hover(false)` gpui reports when a drag starts, until the drag ends.
-//! Manual never freezes: nothing can move a row there on its own.
+//! re-keys in place when a workspace is renamed, drops a deleted
+//! workspace's name with its row, keeps a workspace that arrives at the
+//! place it first drew, and outlives the `hover(false)` gpui reports when
+//! a drag starts, until the drag ends. Manual never freezes: nothing can
+//! move a row there on its own. A run of Next / Previous walks one order,
+//! the one drawn when the run began ([`Workspace::step_workspace`]).
 
 use gentle_core::workspaces::{TabOrder, WorkspaceOrder, WorkspaceStamps, workspace_display_order};
 
@@ -131,13 +134,16 @@ impl Workspace {
     /// switched back to Manual: the new order applies at once, even under
     /// the pointer. Manual drops any freeze a sorted order had engaged:
     /// its drawn order is the saved one and only the user's own actions
-    /// move rows.
+    /// move rows. A keyboard cycle's captured order describes the setting
+    /// it began under, so the change ends the run. The Workspace always
+    /// repaints: unfrozen, the frozen view compares the new order against
+    /// itself and so cannot report the change it must draw.
     pub(super) fn workspace_order_changed(&mut self, cx: &mut Context<Self>) {
+        self.workspace_cycle = None;
         let keys = self.workspace_order_keys();
         let fresh = self.fresh_workspace_order(cx);
         let sorted = choice(cx) != WorkspaceOrder::Manual;
-        if self.workspace_order_view.changed(sorted, &keys, &fresh) {
-            cx.notify();
-        }
+        self.workspace_order_view.changed(sorted, &keys, &fresh);
+        cx.notify();
     }
 }

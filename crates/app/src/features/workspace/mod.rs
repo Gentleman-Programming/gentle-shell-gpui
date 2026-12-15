@@ -714,6 +714,11 @@ pub struct Workspace {
     /// The order the workspaces are drawn in, frozen by name while the
     /// pointer is over the sidebar ([`workspace_order`]).
     workspace_order_view: gentle_core::workspaces::FrozenOrder<String>,
+    /// The order a run of Next / Previous workspace is walking, captured
+    /// when the run began: a visit updates the stamps the sorted orders
+    /// read, so each step would otherwise re-sort the list under itself
+    /// ([`Workspace::step_workspace`]). `None` outside a run.
+    workspace_cycle: Option<Vec<usize>>,
 }
 
 impl EventEmitter<WorkspaceEvent> for Workspace {}
@@ -865,6 +870,7 @@ impl Workspace {
             tab_stamps: HashMap::new(),
             last_stamp: 0,
             workspace_order_view: Default::default(),
+            workspace_cycle: None,
             overlay: None,
             floating_terminal: None,
             web_shown: Default::default(),

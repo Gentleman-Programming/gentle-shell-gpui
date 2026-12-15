@@ -456,24 +456,37 @@ impl PaletteView {
     /// identity, unique among them and stable when a workspace closing
     /// behind the switcher compacts the saved indices — not by that index,
     /// so the survivors keep their places and the highlight stays on the
-    /// workspace the arrows picked.
+    /// workspace the arrows picked. Each refreshed workspace is matched
+    /// once, so a name two rows share (a typed rename that collides, a
+    /// hand-edited `workspaces.json`) can't claim one workspace for two
+    /// rows; a rename follows the name the workspace committed
+    /// ([`Self::workspace_renamed`]), so the renamed row keeps its place.
     pub fn set_workspaces(&mut self, workspaces: Vec<WorkspaceRow>, cx: &mut Context<Self>) {
+        let mut came = workspaces;
         let mut merged: Vec<WorkspaceRow> = self
             .workspaces
             .iter()
             .filter_map(|shown| {
-                workspaces
-                    .iter()
-                    .find(|row| row.name == shown.name)
-                    .cloned()
+                let at = came.iter().position(|row| row.name == shown.name)?;
+                Some(came.remove(at))
             })
-            .collect();
-        let came: Vec<WorkspaceRow> = workspaces
-            .into_iter()
-            .filter(|row| !merged.iter().any(|shown| shown.name == row.name))
             .collect();
         merged.extend(came);
         self.workspaces = merged;
+        self.refresh_rows(cx);
+        cx.notify();
+    }
+
+    /// A rename the switcher started committed `name` for the workspace at
+    /// `index`: the workspace makes the name unique itself (renaming
+    /// `beta` to `alpha` when another workspace has it commits
+    /// `alpha 2`), and a row's name is its identity across refreshes, so
+    /// the row takes the committed name — keeping its place — instead of
+    /// the typed one, which no refresh will ever carry.
+    pub fn workspace_renamed(&mut self, index: usize, name: String, cx: &mut Context<Self>) {
+        if let Some(row) = self.workspaces.iter_mut().find(|row| row.index == index) {
+            row.name = name;
+        }
         self.refresh_rows(cx);
         cx.notify();
     }

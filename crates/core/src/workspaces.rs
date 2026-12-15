@@ -458,9 +458,13 @@ pub fn drag_while_sorted(drawn: &[usize], from: usize, to: usize) -> Vec<usize> 
 /// a row never jumps out from under a click, so an agent finishing a
 /// reply in a background workspace doesn't reorder the list under the
 /// pointer. Rows are frozen by identity, not position: while frozen,
-/// keys that are gone are dropped, keys that came are appended at the
-/// end in arrival order ([`Self::arrived`]), everything else keeps its
-/// frozen place — so the list's
+/// keys that are gone are dropped — for good when their row left in a
+/// deletion ([`Self::removed`]), so a row that later reuses the key
+/// doesn't take the gone row's place — keys that came are appended at
+/// the end, in the order they were recorded ([`Self::arrived`]) or, when
+/// nothing recorded them, in the list's own order, which a later stamp
+/// never re-sorts, so a row already drawn keeps its place — and
+/// everything else keeps its frozen place, so the list's
 /// composition may change under the freeze without a frozen position
 /// ever pointing at a different row. `K` is the row's stable identity: a
 /// workspace's name for the sidebar. A renamed key is re-keyed in place
@@ -506,9 +510,12 @@ impl<K: Eq + Clone> FrozenOrder<K> {
     /// in the list's own order): the frozen one while the pointer is over
     /// the list — frozen keys that are gone dropped, keys that came
     /// (recorded by [`Self::arrived`], in arrival order) appended at the
-    /// end — else
+    /// end, unrecorded ones in the list's own order, so a later stamp
+    /// never re-sorts what a freeze already drew — else
     /// `fresh` (the order the setting and the stamps give, in the same
-    /// positions).
+    /// positions). Two rows can share a key (a hand-edited
+    /// `workspaces.json` with two workspaces of the same name): each
+    /// position is matched once, so every row draws and none draws twice.
     pub fn drawn(&self, keys: &[K], fresh: &[usize]) -> Vec<usize> {
         let Some(frozen) = &self.frozen else {
             return fresh.to_vec();
@@ -516,14 +523,20 @@ impl<K: Eq + Clone> FrozenOrder<K> {
         if !self.pointer_over && !self.dragging {
             return fresh.to_vec();
         }
+        let mut used = vec![false; keys.len()];
         let mut drawn: Vec<usize> = Vec::with_capacity(keys.len());
         for key in frozen {
-            if let Some(at) = keys.iter().position(|known| known == key) {
+            if let Some(at) = keys
+                .iter()
+                .enumerate()
+                .position(|(at, known)| known == key && !used[at])
+            {
+                used[at] = true;
                 drawn.push(at);
             }
         }
-        for &at in fresh {
-            if !drawn.contains(&at) {
+        for (at, is_used) in used.iter().enumerate() {
+            if !is_used {
                 drawn.push(at);
             }
         }
@@ -622,12 +635,26 @@ impl<K: Eq + Clone> FrozenOrder<K> {
         }
     }
 
+    /// A row is gone (a workspace deleted): its key leaves the frozen
+    /// sequence, so a row that later reuses the key — a new workspace
+    /// named like the deleted one — appends at the end instead of taking
+    /// the gone row's frozen place, and a rename onto the key never
+    /// draws one row twice. Not frozen: nothing to drop.
+    pub fn removed(&mut self, key: &K) {
+        if let Some(frozen) = &mut self.frozen {
+            frozen.retain(|known| known != key);
+        }
+    }
+
     /// A row came while the freeze holds (a workspace created behind the
     /// pointer): it appends at the end of the frozen sequence, in arrival
     /// order — every draw re-sorts the fresh order, which would otherwise
     /// move a row already drawn under the pointer when a later arrival
-    /// sorts ahead of it. Outside a freeze there is nothing to append to:
-    /// the fresh order draws the row where it belongs.
+    /// sorts ahead of it. Rows that come unrecorded draw after the frozen
+    /// ones anyway, in the list's own order ([`Self::drawn`]); this
+    /// records the order they came in, for lists whose own order is not
+    /// it. Outside a freeze there is nothing to append to: the fresh order
+    /// draws the row where it belongs.
     pub fn arrived(&mut self, key: &K) {
         let Some(frozen) = &mut self.frozen else {
             return;
@@ -1567,6 +1594,76 @@ mod workspace_order_tests {
         // more: the fresh order it would give later doesn't move the rows.
         assert!(!view.changed(true, &keys, &[1, 0]));
         assert_eq!(view.drawn(&keys, &[0, 1]), &[1, 0]);
+    }
+
+    /// Two rows can share a key — a hand-edited `workspaces.json` with
+    /// two workspaces of the same name, which the app itself never
+    /// writes: each key position is used once, so the frozen replay
+    /// draws every row and none of them twice.
+    #[test]
+    fn a_frozen_order_draws_each_row_once_when_keys_repeat() {
+        let keys = ["a", "a", "b"];
+        let mut view = FrozenOrder::default();
+        assert!(!view.pointer(true, false, true, &keys, &[0, 1, 2]));
+        // Both frozen `a` keys resolve to a row of their own, so the
+        // replay draws three positions for three rows, not one twice.
+        assert_eq!(view.drawn(&keys, &[2, 0, 1]), &[0, 1, 2]);
+        // A stamp change doesn't move them under the pointer.
+        assert_eq!(view.drawn(&keys, &[2, 1, 0]), &[0, 1, 2]);
+        // Leaving applies the fresh order again.
+        assert!(view.pointer(false, false, true, &keys, &[2, 1, 0]));
+        assert_eq!(view.drawn(&keys, &[2, 1, 0]), &[2, 1, 0]);
+    }
+
+    /// A row that leaves the freeze on a deletion takes its key with it:
+    /// a row that later reuses the key (a new workspace named like the
+    /// deleted one) appends at the end instead of taking the gone row's
+    /// frozen place, and a rename onto the key never draws one row twice.
+    #[test]
+    fn a_deleted_row_leaves_its_frozen_key() {
+        let mut view = FrozenOrder::default();
+        // Drawn a, b, c.
+        assert!(!view.pointer(true, false, true, &["a", "b", "c"], &[0, 1, 2]));
+        // B is deleted.
+        view.removed(&"b");
+        // A new b comes: it appends after c, not between a and c — and
+        // keeps that place once its stamp would sort it elsewhere.
+        assert_eq!(view.drawn(&["a", "c", "b"], &[0, 1, 2]), &[0, 1, 2]);
+        assert_eq!(view.drawn(&["a", "c", "b"], &[2, 0, 1]), &[0, 1, 2]);
+        // Leaving applies the fresh order again.
+        assert!(view.pointer(false, false, true, &["a", "c", "b"], &[2, 0, 1]));
+        assert_eq!(view.drawn(&["a", "c", "b"], &[2, 0, 1]), &[2, 0, 1]);
+        // A rename onto a deleted key keeps the renamed row's place, once.
+        let mut view = FrozenOrder::default();
+        assert!(!view.pointer(true, false, true, &["a", "b", "c"], &[0, 1, 2]));
+        view.removed(&"b");
+        view.rename(&"a", &"b");
+        assert_eq!(view.drawn(&["b", "c"], &[0, 1]), &[0, 1]);
+        // Not frozen: nothing to drop.
+        let mut loose = FrozenOrder::default();
+        loose.removed(&"a");
+        assert_eq!(loose.drawn(&["b"], &[0]), &[0]);
+    }
+
+    /// Keys that come during a freeze keep the place they first drew in,
+    /// even when nothing recorded their arrival: they append at the end
+    /// in the list's own order, which a later stamp never re-sorts —
+    /// otherwise a row already drawn under the pointer would move when a
+    /// later arrival sorts ahead of it.
+    #[test]
+    fn keys_coming_unrecorded_keep_the_place_they_first_drew_in() {
+        let mut view = FrozenOrder::default();
+        assert!(!view.pointer(true, false, true, &["a"], &[0]));
+        // B and c come with no stamp of their own: they draw after a, in
+        // the list's own order.
+        assert_eq!(view.drawn(&["a", "b", "c"], &[0, 1, 2]), &[0, 1, 2]);
+        // C gets the newest stamp: the newcomers keep the place they
+        // first drew in, instead of re-sorting among themselves.
+        assert_eq!(view.drawn(&["a", "b", "c"], &[2, 0, 1]), &[0, 1, 2]);
+        assert_eq!(view.drawn(&["a", "b", "c"], &[1, 2, 0]), &[0, 1, 2]);
+        // Leaving applies the fresh order.
+        assert!(view.pointer(false, false, true, &["a", "b", "c"], &[1, 2, 0]));
+        assert_eq!(view.drawn(&["a", "b", "c"], &[1, 2, 0]), &[1, 2, 0]);
     }
 }
 
