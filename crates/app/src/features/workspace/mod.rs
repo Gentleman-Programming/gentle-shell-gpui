@@ -743,12 +743,22 @@ pub struct Workspace {
     workspace_order_view: gentle_core::workspaces::FrozenOrder<WorkspaceId>,
     /// The order each other machine's sessions are drawn in, frozen by
     /// session id the same way, by machine fingerprint
-    /// ([`workspace_order`]): its view also keeps the order its rows
-    /// last drew, what a later entry seeds the freeze from.
+    /// ([`workspace_order`]).
     machine_order_views: HashMap<String, workspace_order::MachineOrderView>,
     /// The grouped sections the sidebar draws while Group by is Status,
     /// frozen by workspace name the same way ([`workspace_group`]).
     grouped_view: gentle_core::workspace_groups::FrozenSections,
+    /// The order each other machine's session rows last painted, as
+    /// their session ids, by machine fingerprint — noted as the sidebar
+    /// renders them, never on a hover or drag transition before their
+    /// paint — so the freeze on entry holds what is on screen, not a
+    /// fresh order a session list that arrived after the last paint
+    /// has already moved ([`workspace_order`]); a leave and a re-entry
+    /// between frames freezes the painted order. Only a sorted order
+    /// notes it, and the note is dropped when the setting leaves one:
+    /// a machine's first paint under the pointer then seeds the freeze
+    /// from the fresh order, which is what would draw.
+    machine_order_drawn: HashMap<String, Vec<String>>,
     /// The order the sidebar last painted, as each workspace's id — noted
     /// as the workspace renders it, never on a hover or drag transition
     /// before its paint — so the freeze on entry holds what is on
@@ -955,6 +965,7 @@ impl Workspace {
             workspace_order_drawn: Vec::new(),
             machine_order_views: HashMap::new(),
             grouped_view: Default::default(),
+            machine_order_drawn: HashMap::new(),
             workspace_order_leave_pending: false,
             workspace_order_pointer_left_window: false,
             workspace_order_hover_swallowed: false,

@@ -274,10 +274,14 @@ impl Workspace {
                 let mut views = std::mem::take(&mut self.machine_order_views);
                 self.machine_order_views = HashMap::new();
                 for (fingerprint, keys, fresh) in machines {
+                    let painted = self
+                        .machine_order_drawn
+                        .get(&fingerprint)
+                        .map_or(&[][..], Vec::as_slice);
                     let mut view = views
                         .remove(&fingerprint)
-                        .unwrap_or_else(|| MachineOrderView::new(&keys, &fresh));
-                    moved |= view.pointer(true, false, true, &keys, &fresh);
+                        .unwrap_or_else(|| MachineOrderView::new(&keys, painted, &fresh));
+                    moved |= view.pointer(true, false, true, &keys, painted, &fresh);
                     self.machine_order_views.insert(fingerprint, view);
                 }
             } else {
@@ -285,9 +289,15 @@ impl Workspace {
             }
         } else {
             moved |= machines.into_iter().any(|(fingerprint, keys, fresh)| {
+                let painted = self
+                    .machine_order_drawn
+                    .get(&fingerprint)
+                    .map_or(&[][..], Vec::as_slice);
                 self.machine_order_views
                     .get_mut(&fingerprint)
-                    .is_some_and(|view| view.pointer(false, dragging, sorted, &keys, &fresh))
+                    .is_some_and(|view| {
+                        view.pointer(false, dragging, sorted, &keys, painted, &fresh)
+                    })
             });
             if !dragging {
                 self.machine_order_views = HashMap::new();
@@ -351,11 +361,15 @@ impl Workspace {
             let mut views = std::mem::take(&mut self.machine_order_views);
             self.machine_order_views = HashMap::new();
             for (fingerprint, keys, fresh) in machines {
+                let painted = self
+                    .machine_order_drawn
+                    .get(&fingerprint)
+                    .map_or(&[][..], Vec::as_slice);
                 let mut view = views
                     .remove(&fingerprint)
-                    .unwrap_or_else(|| MachineOrderView::new(&keys, &fresh));
-                changed |= view.pointer(true, false, true, &keys, &fresh);
-                changed |= view.pointer(false, true, true, &keys, &fresh);
+                    .unwrap_or_else(|| MachineOrderView::new(&keys, painted, &fresh));
+                changed |= view.pointer(true, false, true, &keys, painted, &fresh);
+                changed |= view.pointer(false, true, true, &keys, painted, &fresh);
                 self.machine_order_views.insert(fingerprint, view);
             }
         } else {
@@ -576,6 +590,13 @@ impl Workspace {
         }
         if !sorted {
             self.machine_order_views = HashMap::new();
+            // Manual never freezes a machine's rows, and its own paints
+            // — the server's order — are never a freeze's seed either:
+            // the note is dropped with the views, so an entry after a
+            // later switch back to a sorted order seeds from the fresh
+            // order, which is what would draw, as if it had never
+            // painted.
+            self.machine_order_drawn = HashMap::new();
         }
         let group_keys = self.group_keys(cx);
         let group_fresh = self.fresh_group_sections(&group_keys, &products, cx);
@@ -598,39 +619,75 @@ impl Workspace {
     /// show while no freeze holds the machine's rows, so the record
     /// never grows with every session it has ever listed — the keys the freeze reads are that arrival
     /// order, so a later list's own order never decides where a new
-    /// session draws). Manual keeps the server's order without
-    /// freezing and without walking the sessions' stamps: its rows move
-    /// only when their server moves them.
+    /// session draws). What this call paints is noted as the order a
+    /// later entry seeds the freeze from
+    /// ([`Self::machine_order_drawn`]). Manual keeps the server's order
+    /// without freezing and without walking the sessions' stamps: its
+    /// rows move only when their server moves them.
     pub(super) fn machine_session_order(
         &mut self,
         machine: &remote::Machine,
         cx: &App,
     ) -> Vec<usize> {
         let order = choice(cx);
+        let fingerprint = &machine.saved.fingerprint;
+        // Nothing freezes the machine's rows — Manual always, nothing
+        // able to move a row there on its own; a sorted order while the
+        // sidebar's freeze is not engaged, the state the workspaces'
+        // view is in, its pointer tracking the same hover — so the
+        // fresh order draws, and the keys the freeze reads — the
+        // arrival ranks, the sort, a clone of every session id — are
+        // not built at all: nothing would read them, and a machine's
+        // list can be long, drawn every frame the sidebar is. Only a
+        // sorted order notes its paint as a later entry's seed:
+        // Manual never freezes, and the note is dropped when the
+        // setting leaves a sorted order
+        // ([`Self::workspace_order_changed`]), so an entry after the
+        // change seeds from the fresh order, which is what would draw.
+        if order == WorkspaceOrder::Manual
+            || (!self.workspace_order_view.engaged()
+                && !self.machine_order_views.contains_key(fingerprint))
+        {
+            let drawn = machine_fresh_order(machine, order);
+            if order != WorkspaceOrder::Manual {
+                self.machine_order_drawn.insert(
+                    fingerprint.clone(),
+                    drawn
+                        .iter()
+                        .map(|&at| machine.sessions[at].id.clone())
+                        .collect(),
+                );
+            }
+            return drawn;
+        }
         let (keys, fresh, places) = machine_order(machine, order);
         // Only a sorted order freezes, and only while the sidebar's
-        // freeze is engaged — the state the workspaces' view is in, its
-        // pointer tracking the same hover.
-        if order != WorkspaceOrder::Manual
-            && self.workspace_order_view.engaged()
-            && !self
-                .machine_order_views
-                .contains_key(&machine.saved.fingerprint)
-        {
+        // freeze is engaged: a machine that connected while the pointer
+        // was already over gets its frozen view here, on its first
+        // draw, seeded from the order the last frame painted — none,
+        // on that first draw: the fresh order, which is what would
+        // draw.
+        if !self.machine_order_views.contains_key(fingerprint) {
+            let painted = self
+                .machine_order_drawn
+                .get(fingerprint)
+                .map_or(&[][..], Vec::as_slice);
             self.machine_order_views.insert(
-                machine.saved.fingerprint.clone(),
-                MachineOrderView::new(&keys, &fresh),
+                fingerprint.clone(),
+                MachineOrderView::new(&keys, painted, &fresh),
             );
+            self.note_machine_freezes(cx);
         }
-        self.note_machine_freezes(cx);
-        match self.machine_order_views.get_mut(&machine.saved.fingerprint) {
-            Some(view) => view
-                .drawn(&keys, &fresh)
-                .iter()
-                .map(|&key| places[key])
-                .collect(),
-            None => machine_fresh_order(machine, order),
-        }
+        let drawn = self
+            .machine_order_views
+            .get_mut(fingerprint)
+            .expect("the machine's frozen view was just inserted")
+            .drawn(&keys, &fresh);
+        self.machine_order_drawn.insert(
+            fingerprint.clone(),
+            drawn.iter().map(|&at| keys[at].clone()).collect(),
+        );
+        drawn.iter().map(|&at| places[at]).collect()
     }
 
     /// Tell the remote state which machines' session rows this
@@ -676,55 +733,56 @@ impl Workspace {
     }
 }
 
-/// A machine's frozen session order ([`FrozenOrder`]) with the order its
-/// rows last drew: what a later entry seeds the freeze from, so it holds
-/// what is on screen rather than a fresh order a change since that paint
-/// has already moved. A list re-served while the freeze holds appends
-/// the sessions that came at the end, in the order the machine's lists
-/// first brought them, in place of the fresh order's re-sort, which
-/// would otherwise move a row already drawn under the pointer when a
-/// later arrival sorts ahead of an earlier one. A session that leaves
-/// the list drops from the drawn rows while it is gone and, its id
-/// being the session itself rather than a name a new row could reuse,
-/// takes its frozen place back when its server lists it again.
+/// A machine's frozen session order ([`FrozenOrder`]), seeded on entry
+/// from the order the last frame painted
+/// ([`Workspace::machine_order_drawn`], noted only as the sidebar
+/// renders it), so it holds what is on screen rather than a fresh order
+/// a change since that paint has already moved. A list re-served while
+/// the freeze holds appends the sessions that came at the end, in the
+/// order the machine's lists first brought them, in place of the fresh
+/// order's re-sort, which would otherwise move a row already drawn
+/// under the pointer when a later arrival sorts ahead of an earlier
+/// one. A session that leaves the list drops from the drawn rows while
+/// it is gone and, its id being the session itself rather than a name
+/// a new row could reuse, takes its frozen place back when its server
+/// lists it again.
 pub(super) struct MachineOrderView {
     order: FrozenOrder<String>,
-    painted: Vec<String>,
 }
 
 impl MachineOrderView {
-    /// A view whose rows freeze as the fresh order draws them, for a
-    /// machine whose rows draw for the first time under the pointer.
-    fn new(keys: &[String], fresh: &[usize]) -> Self {
+    /// A view whose rows freeze as `drawn` — the order the last frame
+    /// painted, which a machine drawing for the first time under the
+    /// pointer has none of: the fresh order, which is what would draw.
+    fn new(keys: &[String], drawn: &[String], fresh: &[usize]) -> Self {
         let mut view = Self {
             order: FrozenOrder::default(),
-            painted: Vec::new(),
         };
-        view.order.pointer(true, false, true, keys, &[], fresh);
+        view.order.pointer(true, false, true, keys, drawn, fresh);
         view
     }
 
-    /// The order its rows draw in, as positions into `keys`, recorded as
-    /// the order they last drew — what a later entry to the sidebar seeds
-    /// the freeze from ([`FrozenOrder::pointer`]).
-    fn drawn(&mut self, keys: &[String], fresh: &[usize]) -> Vec<usize> {
-        let drawn = self.order.drawn(keys, fresh);
-        self.painted = drawn.iter().map(|&at| keys[at].clone()).collect();
-        drawn
+    /// The order its rows draw in, as positions into `keys`
+    /// ([`FrozenOrder::drawn`]).
+    fn drawn(&self, keys: &[String], fresh: &[usize]) -> Vec<usize> {
+        self.order.drawn(keys, fresh)
     }
 
     /// The pointer entered or left the sidebar, the workspaces' freeze
-    /// engaging the machine's with it ([`FrozenOrder::pointer`]).
+    /// engaging the machine's with it — `drawn`, the order the last
+    /// frame painted, what the entry seeds the freeze from
+    /// ([`FrozenOrder::pointer`]).
     fn pointer(
         &mut self,
         over: bool,
         dragging: bool,
         freezable: bool,
         keys: &[String],
+        drawn: &[String],
         fresh: &[usize],
     ) -> bool {
         self.order
-            .pointer(over, dragging, freezable, keys, &self.painted, fresh)
+            .pointer(over, dragging, freezable, keys, drawn, fresh)
     }
 
     /// Whether a drag holds its freeze open, as the workspaces' view's.
