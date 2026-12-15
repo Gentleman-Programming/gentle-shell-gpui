@@ -5,9 +5,10 @@
 //! whitespace-delimited token that is unmistakably a single HTTP(S) URL.
 
 use super::Listener;
-use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::{Column, Line, Point};
-use alacritty_terminal::term::{Term, cell::Flags};
+use rio_vt::crosswords::Crosswords;
+use rio_vt::crosswords::grid::Dimensions as _;
+use rio_vt::crosswords::pos::{Column, Line, Pos};
+use rio_vt::crosswords::square::Wide;
 
 /// An absolute HTTP(S) URL with a well-formed authority. A host outside
 /// ASCII never opens: the authority parser rejects it. Its punycode form,
@@ -44,14 +45,20 @@ fn valid_http(uri: &str) -> bool {
         return false;
     }
     let host_port = authority.rsplit('@').next().unwrap_or("");
-    let port = if host_port.starts_with('[') {
-        host_port
-            .split_once(']')
-            .and_then(|(_, tail)| tail.strip_prefix(':'))
-    } else {
-        host_port.split_once(':').map(|(_, port)| port)
-    };
-    port.is_none_or(|port| !port.is_empty() && port.parse::<u16>().is_ok())
+    if host_port.starts_with('[') {
+        // The address itself, or one followed by a `:port`: anything else
+        // after `]` (`https://[::1]foo/x`) is not a host the way it reads.
+        return match host_port.split_once(']') {
+            Some((_, "")) => true,
+            Some((_, tail)) => tail
+                .strip_prefix(':')
+                .is_some_and(|port| !port.is_empty() && port.parse::<u16>().is_ok()),
+            None => false,
+        };
+    }
+    host_port
+        .split_once(':')
+        .is_none_or(|(_, port)| !port.is_empty() && port.parse::<u16>().is_ok())
 }
 
 fn authority(uri: &str) -> &str {
@@ -81,34 +88,30 @@ fn plain_url(token: &str) -> bool {
 /// whose rebuilt text would exceed 16,384 cells (the cap that binds first
 /// on very wide panes), is too long to rebuild safely, so nothing anywhere
 /// inside it opens.
-pub(super) fn link_at(term: &Term<Listener>, point: Point) -> Option<String> {
-    let grid = term.grid();
-    let cell = &grid[point];
-    let link = cell.hyperlink().or_else(|| {
-        (cell.flags.contains(Flags::WIDE_CHAR_SPACER) && point.column.0 > 0)
-            .then(|| grid[Point::new(point.line, Column(point.column.0 - 1))].hyperlink())
+pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<String> {
+    let grid = &term.grid;
+    let square = grid[point];
+    let link = term.cell_hyperlink(point.row, point.col).or_else(|| {
+        (square.wide() == Wide::Spacer && point.col.0 > 0)
+            .then(|| term.cell_hyperlink(point.row, Column(point.col.0 - 1)))
             .flatten()
     });
     if let Some(link) = link {
         return valid_http(link.uri()).then(|| link.uri().to_string());
     }
-    let columns = grid.columns();
-    let mut first = point.line.0;
+    let columns = term.columns();
+    let mut first = point.row.0;
     let mut last = first;
     while first > grid.topmost_line().0
-        && grid[Point::new(Line(first - 1), Column(columns - 1))]
-            .flags
-            .contains(Flags::WRAPLINE)
+        && grid[Pos::new(Line(first - 1), Column(columns - 1))].wrapline()
     {
         first -= 1;
         if last - first >= 64 {
             return None;
         }
     }
-    while last < grid.bottommost_line().0
-        && grid[Point::new(Line(last), Column(columns - 1))]
-            .flags
-            .contains(Flags::WRAPLINE)
+    while last < term.bottommost_line().0
+        && grid[Pos::new(Line(last), Column(columns - 1))].wrapline()
     {
         last += 1;
         if last - first >= 64 {
@@ -120,33 +123,45 @@ pub(super) fn link_at(term: &Term<Listener>, point: Point) -> Option<String> {
     }
     // Rebuild the soft-wrapped line. A linked cell is another link's text, not
     // plain text: linked whitespace still separates tokens, and anything else
-    // becomes `\0`, which keeps a token touching it from opening.
+    // becomes `\0`, which keeps a token touching it from opening. A cell the
+    // pane paints as blank — never written (`\0`), a tab, or one carrying
+    // only a background — shows a space, so it reads as the space it shows.
     let mut text = String::new();
     let mut clicked = None;
     let mut previous = 0;
     for row in first..=last {
         for col in 0..columns {
-            let p = Point::new(Line(row), Column(col));
-            let cell = &grid[p];
-            if cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
-                continue;
-            }
-            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
-                if p == point {
-                    clicked = Some(previous);
+            let p = Pos::new(Line(row), Column(col));
+            let square = grid[p];
+            match square.wide() {
+                Wide::LeadingSpacer => continue,
+                Wide::Spacer => {
+                    if p == point {
+                        clicked = Some(previous);
+                    }
+                    continue;
                 }
-                continue;
+                _ => {}
             }
             previous = text.len();
             if p == point {
                 clicked = Some(previous);
             }
-            if cell.hyperlink().is_some() {
-                text.push(if cell.c.is_whitespace() { cell.c } else { '\0' });
+            let c = square.c();
+            let c = if square.is_bg_only() || c == '\0' || c == '\t' {
+                ' '
             } else {
-                text.push(cell.c);
-                if let Some(extra) = cell.zerowidth() {
-                    text.extend(extra);
+                c
+            };
+            if square.has_hyperlink() {
+                text.push(if c.is_whitespace() { c } else { '\0' });
+            } else {
+                text.push(c);
+                if let Some(extra) = square
+                    .extras_id_checked()
+                    .and_then(|id| grid.extras_table.get(id))
+                {
+                    text.extend(extra.zerowidth.iter().copied());
                 }
             }
         }
@@ -168,28 +183,31 @@ pub(super) fn link_at(term: &Term<Listener>, point: Point) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{DEFAULT_CURSOR, Listener, SCROLLBACK_LINES};
     use super::link_at;
-    use crate::features::terminal::{Listener, TermDims};
-    use alacritty_terminal::index::{Column, Line, Point};
-    use alacritty_terminal::term::{Config, Term};
-    use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+    use rio_vt::crosswords::pos::{Column, Line, Pos};
+    use rio_vt::crosswords::{Crosswords, CrosswordsSize};
+    use rio_vt::event::WindowId;
+    use rio_vt::performer::handler::Processor;
 
-    fn terminal(input: &str, columns: usize) -> Term<Listener> {
+    fn terminal(input: &str, columns: usize) -> Crosswords<Listener> {
         let (tx, _) = async_channel::unbounded();
-        let mut term = Term::new(
-            Config::default(),
-            &TermDims { columns, lines: 8 },
+        let mut term = Crosswords::new(
+            CrosswordsSize::new(columns, 8),
+            DEFAULT_CURSOR,
             Listener {
                 events: tx,
                 relay: false,
             },
+            WindowId::from(0),
+            0,
+            SCROLLBACK_LINES,
         );
-        let mut parser: Processor<StdSyncHandler> = Processor::new();
-        parser.advance(&mut term, input.as_bytes());
+        Processor::default().advance(&mut term, input.as_bytes());
         term
     }
-    fn at(term: &Term<Listener>, row: i32, col: usize) -> Option<String> {
-        link_at(term, Point::new(Line(row), Column(col)))
+    fn at(term: &Crosswords<Listener>, row: i32, col: usize) -> Option<String> {
+        link_at(term, Pos::new(Line(row), Column(col)))
     }
     fn osc(destination: &str, label: &str) -> String {
         format!("\x1b]8;;{destination}\x1b\\{label}\x1b]8;;\x1b\\")
@@ -210,7 +228,11 @@ mod tests {
             let expected = (4..4 + url.len()).contains(&col).then_some(url);
             assert_eq!(at(&term, 0, col).as_deref(), expected, "{col}");
         }
-        for url in ["HTTP://Example.test/Path", "http://[::1]:8080/path"] {
+        for url in [
+            "HTTP://Example.test/Path",
+            "http://[::1]:8080/path",
+            "http://[::1]/x",
+        ] {
             let term = terminal(url, 120);
             assert_eq!(at(&term, 0, 0).as_deref(), Some(url));
         }
@@ -247,6 +269,7 @@ mod tests {
             "https://example.test:99999/x",
             "https://example.test:/x",
             "https://[::1/x",
+            "https://[::1]foo/x",
             "https://example.test/a|b",
             "http://",
             "file:///etc/hosts",
