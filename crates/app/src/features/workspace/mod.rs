@@ -720,6 +720,14 @@ pub struct Workspace {
     /// saved id while the pointer is over the sidebar
     /// ([`workspace_order`]).
     workspace_order_view: gentle_core::workspaces::FrozenOrder<WorkspaceId>,
+    /// The order the sidebar last drew, as each workspace's id — noted
+    /// at every render and wherever a hover or drag transition changes
+    /// the drawn order without one — so the freeze on entry holds what
+    /// is on screen, not a fresh order a change after the last paint
+    /// has already moved ([`workspace_order`]). Empty until the first
+    /// paint: entry then freezes the fresh order, which is what would
+    /// draw.
+    workspace_order_drawn: Vec<WorkspaceId>,
     /// A leave a sidebar popup's occlusion reported and the hover handler
     /// held back instead of ending the freeze ([
     /// `Workspace::workspace_order_hover`]); settled when the last popup
@@ -891,6 +899,7 @@ impl Workspace {
             tab_stamps: HashMap::new(),
             last_stamp: 0,
             workspace_order_view: Default::default(),
+            workspace_order_drawn: Vec::new(),
             workspace_order_leave_pending: false,
             tab_panel_bounds: None,
             workspace_cycle: None,

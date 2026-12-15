@@ -581,7 +581,12 @@ impl Workspace {
                 d.child(
                     div()
                         .flex_none()
-                        .occlude()
+                        // No `.occlude()`: it would stop the panel from
+                        // counting as hovered, ending the sidebar's freeze
+                        // while the pointer is still inside it and re-sorting
+                        // the rows under it. The stopped mouse-down keeps the
+                        // click from the row below, as the tab rows' close
+                        // buttons do.
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
                             ActionButton::new(("sidebar-machine-new-session", ix))
@@ -2729,6 +2734,104 @@ pub(super) mod launcher_tests {
         .expect("picker should browse the remote folder");
         assert_eq!(browse["type"], "browse");
         assert_eq!(browse["path"], "~");
+    }
+
+    /// The machine row's new-session button doesn't occlude the panel: an
+    /// `.occlude()` there would end the sidebar's freeze while the pointer
+    /// is still inside the sidebar, re-sorting the rows under it. The
+    /// stopped mouse-down keeps the click from the row below, as the tab
+    /// rows' close buttons do.
+    #[gpui_kit::test]
+    fn the_machine_rows_new_session_button_keeps_the_sidebar_frozen(cx: &mut TestAppContext) {
+        use gentle_core::workspaces::WorkspaceOrder;
+        use gpui_kit::{Modifiers, MouseMoveEvent, point, px};
+
+        use super::super::super::render::tests::drawn_workspaces;
+        use crate::features::workspace::workspace_order;
+
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-launcher-freeze-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let space = |name: &str, last_active: u64| {
+            let mut space = Space::new(name.into(), std::env::temp_dir());
+            space.last_active = last_active;
+            space
+        };
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        let (ws, mut cx) = drawn_workspaces(
+            cx,
+            vec![space("A", 30), space("B", 20), space("C", 10)],
+            0,
+            1280.,
+            1.,
+        );
+        // A connected machine, so its row shows the new-session button.
+        cx.update(|_, cx| {
+            remote::load(
+                Some(scratch.0.join("settings.json")),
+                Some(scratch.0.join("remote")),
+                false,
+                cx,
+            )
+        });
+        let saved = SavedMachine::over_ssh(&SshAddress::parse("ssh://me@box").unwrap());
+        let (follower, _peer) = relay_pair();
+        cx.update(|_, cx| {
+            remote::serve_machine(saved, follower, &pi_rpc::remote::plain::hello(), vec![], cx)
+        });
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        };
+        let drawn = |cx: &gpui_kit::VisualTestContext| {
+            ws.read_with(cx, |ws, cx| ws.drawn_workspace_order(cx))
+        };
+        let move_to = |cx: &mut gpui_kit::VisualTestContext,
+                       at: gpui_kit::Point<gpui_kit::Pixels>| {
+            cx.simulate_event(MouseMoveEvent {
+                position: at,
+                pressed_button: None,
+                modifiers: Modifiers::default(),
+            });
+            cx.run_until_parked();
+        };
+        cx.update(|_, cx| ws.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx)));
+        draw(&mut cx);
+        let panel = cx
+            .debug_bounds("tabs-slide-row")
+            .expect("the vertical tab panel draws");
+        let inside = panel.center();
+        let outside = point(panel.right() + px(200.), panel.center().y);
+        let button = cx
+            .debug_bounds("machine-launcher")
+            .expect("the machine row's new-session button draws")
+            .center();
+
+        // The pointer enters: the order freezes as it is drawn, and a
+        // background reply would make C first.
+        move_to(&mut cx, inside);
+        cx.update(|_, cx| ws.update(cx, |ws, _| ws.spaces[2].last_active = 40));
+
+        // The pointer reaches the button: it is no occluder, so the freeze
+        // holds — the rows stay where the pointer found them.
+        move_to(&mut cx, button);
+        assert_eq!(
+            drawn(&cx),
+            vec![0, 1, 2],
+            "the button doesn't end the freeze while the pointer is inside the sidebar"
+        );
+        // Off the button the freeze holds as before, and leaving applies
+        // the fresh order.
+        move_to(&mut cx, inside);
+        assert_eq!(drawn(&cx), vec![0, 1, 2]);
+        move_to(&mut cx, outside);
+        assert_eq!(drawn(&cx), vec![2, 0, 1]);
     }
 }
 

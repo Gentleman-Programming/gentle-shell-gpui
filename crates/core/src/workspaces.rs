@@ -517,14 +517,7 @@ impl<K: Eq + Hash + Clone> FrozenOrder<K> {
         let Some(frozen) = &self.frozen else {
             return (0..keys.len()).collect();
         };
-        // Each key's undrawn positions, in the list's own order: a frozen
-        // key takes the next row of its own nobody drew yet, so every row
-        // draws once even when two share a key — without rescanning the
-        // whole list for each frozen key.
-        let mut places: HashMap<&K, VecDeque<usize>> = HashMap::with_capacity(keys.len());
-        for (at, key) in keys.iter().enumerate() {
-            places.entry(key).or_default().push_back(at);
-        }
+        let mut places = key_places(keys);
         let mut drawn: Vec<usize> = Vec::with_capacity(keys.len());
         for key in frozen {
             if let Some(at) = places.get_mut(key).and_then(|rows| rows.pop_front()) {
@@ -559,11 +552,12 @@ impl<K: Eq + Hash + Clone> FrozenOrder<K> {
         self.frozen = None;
     }
 
-    /// The pointer entered or left the list: entering freezes the rows as
-    /// they are drawn — a genuine entry, with no freeze retained, so the
-    /// hover gpui reports after a drag's mouse-up doesn't recapture and
-    /// the freeze the drag retained keeps holding — leaving applies the
-    /// fresh order again — unless a
+    /// The pointer entered or left the list: entering freezes the rows
+    /// as they were last drawn — `drawn`, the keys in the order the last
+    /// paint showed, reconciled with the rows that exist now ([`seed`])
+    /// — not the fresh order, which a change since that paint may have
+    /// already moved under the pointer — leaving applies the fresh
+    /// order again — unless a
     /// drag is in progress (`dragging`, gpui's `hover(false)` when one
     /// starts): the freeze outlives the drag. `freezable` is false for
     /// Manual, which never freezes: nothing moves a row there on its own,
@@ -575,6 +569,7 @@ impl<K: Eq + Hash + Clone> FrozenOrder<K> {
         dragging: bool,
         freezable: bool,
         keys: &[K],
+        drawn: &[K],
         fresh: &[usize],
     ) -> bool {
         let before = self.drawn(keys, fresh);
@@ -584,7 +579,7 @@ impl<K: Eq + Hash + Clone> FrozenOrder<K> {
         if over {
             self.pointer_over = true;
             if freezable && self.frozen.is_none() {
-                self.frozen = Some(freeze(keys, fresh));
+                self.frozen = Some(seed(keys, drawn, fresh));
             }
         } else if dragging {
             self.dragging = true;
@@ -632,6 +627,42 @@ impl<K: Eq + Hash + Clone> FrozenOrder<K> {
         }
         before != self.drawn(keys, fresh)
     }
+}
+
+/// Each key's undrawn positions, in the list's own order: a frozen key
+/// takes the next row of its own nobody drew yet, so every row draws
+/// once even when two share a key — without rescanning the whole list
+/// for each frozen key.
+fn key_places<K: Eq + Hash + Clone>(keys: &[K]) -> HashMap<&K, VecDeque<usize>> {
+    let mut places: HashMap<&K, VecDeque<usize>> = HashMap::with_capacity(keys.len());
+    for (at, key) in keys.iter().enumerate() {
+        places.entry(key).or_default().push_back(at);
+    }
+    places
+}
+
+/// The keys to freeze on entry: the order the rows were last drawn —
+/// `drawn` — reconciled with the rows that exist now, so the freeze
+/// holds exactly what is on screen: a key gone since the paint skips,
+/// a key that came appends at the end in the list's own order, and a
+/// change after the last paint never moves a row under the pointer
+/// entering before its repaint. Nothing was ever drawn (an unpainted
+/// list): the fresh order, which is what would draw.
+fn seed<K: Eq + Hash + Clone>(keys: &[K], drawn: &[K], fresh: &[usize]) -> Vec<K> {
+    if drawn.is_empty() {
+        return freeze(keys, fresh);
+    }
+    let mut places = key_places(keys);
+    let mut seeded: Vec<K> = Vec::with_capacity(keys.len());
+    for key in drawn {
+        if let Some(at) = places.get_mut(key).and_then(|rows| rows.pop_front()) {
+            seeded.push(keys[at].clone());
+        }
+    }
+    let mut rest: Vec<usize> = places.into_values().flatten().collect();
+    rest.sort_unstable();
+    seeded.extend(rest.into_iter().map(|at| keys[at].clone()));
+    seeded
 }
 
 /// The keys of the rows the order `fresh` draws, in that order.
@@ -1387,13 +1418,13 @@ mod workspace_order_tests {
         // No pointer yet: the fresh order draws.
         assert_eq!(view.drawn(&keys, &[0, 1]), &[0, 1]);
         // Entering freezes the order as drawn; nothing moves yet.
-        assert!(!view.pointer(true, false, true, &keys, &[0, 1]));
+        assert!(!view.pointer(true, false, true, &keys, &[], &[0, 1]));
         // A later change doesn't move the rows under the pointer.
         assert_eq!(view.drawn(&keys, &[1, 0]), &[0, 1]);
         // Leaving applies the fresh order again.
-        assert!(view.pointer(false, false, true, &keys, &[1, 0]));
+        assert!(view.pointer(false, false, true, &keys, &[], &[1, 0]));
         assert_eq!(view.drawn(&keys, &[1, 0]), &[1, 0]);
-        assert!(!view.pointer(false, false, true, &keys, &[1, 0]));
+        assert!(!view.pointer(false, false, true, &keys, &[], &[1, 0]));
     }
 
     /// A frozen order keys rows by identity, not position: while the
@@ -1406,14 +1437,14 @@ mod workspace_order_tests {
     fn a_frozen_order_follows_keys_not_positions() {
         let mut view = FrozenOrder::default();
         // Drawn c, b, a.
-        assert!(!view.pointer(true, false, true, &["a", "b", "c"], &[2, 1, 0]));
+        assert!(!view.pointer(true, false, true, &["a", "b", "c"], &[], &[2, 1, 0]));
         // B is gone, D came: the same length. C and A keep their frozen
         // places and D appends.
         assert_eq!(view.drawn(&["a", "d", "c"], &[0, 1, 2]), &[2, 0, 1]);
         // A is gone too: C stays where it was frozen, D after it.
         assert_eq!(view.drawn(&["c", "d"], &[1, 0]), &[0, 1]);
         // Leaving applies the fresh order.
-        assert!(view.pointer(false, false, true, &["c", "d"], &[1, 0]));
+        assert!(view.pointer(false, false, true, &["c", "d"], &[], &[1, 0]));
         assert_eq!(view.drawn(&["c", "d"], &[1, 0]), &[1, 0]);
     }
 
@@ -1426,9 +1457,9 @@ mod workspace_order_tests {
     fn a_drag_never_unfreezes_the_list_until_it_ends() {
         let keys = ["a", "b"];
         let mut view = FrozenOrder::default();
-        assert!(!view.pointer(true, false, true, &keys, &[0, 1]));
+        assert!(!view.pointer(true, false, true, &keys, &[], &[0, 1]));
         // The drag starts: gpui reports hover(false); the freeze holds.
-        assert!(!view.pointer(false, true, true, &keys, &[1, 0]));
+        assert!(!view.pointer(false, true, true, &keys, &[], &[1, 0]));
         assert!(view.drag_active());
         assert_eq!(view.drawn(&keys, &[1, 0]), &[0, 1]);
         // A change while the drag is active — the drop turning the shown
@@ -1438,13 +1469,13 @@ mod workspace_order_tests {
         // Ending over the list keeps the freeze, until the pointer leaves.
         assert!(!view.drag_ended(true, &keys, &[1, 0]));
         assert_eq!(view.drawn(&keys, &[1, 0]), &[1, 0]);
-        assert!(!view.pointer(false, false, true, &keys, &[1, 0]));
+        assert!(!view.pointer(false, false, true, &keys, &[], &[1, 0]));
         assert_eq!(view.drawn(&keys, &[0, 1]), &[0, 1]);
 
         // Ending outside the list applies the fresh order at once.
         let mut view = FrozenOrder::default();
-        assert!(!view.pointer(true, false, true, &keys, &[0, 1]));
-        assert!(!view.pointer(false, true, true, &keys, &[1, 0]));
+        assert!(!view.pointer(true, false, true, &keys, &[], &[0, 1]));
+        assert!(!view.pointer(false, true, true, &keys, &[], &[1, 0]));
         assert!(view.drag_ended(false, &keys, &[1, 0]));
         assert_eq!(view.drawn(&keys, &[1, 0]), &[1, 0]);
         // Without a drag behind it, a drag's end is nothing: an ordinary
@@ -1462,21 +1493,56 @@ mod workspace_order_tests {
     fn a_drag_ending_over_the_list_keeps_the_retained_freeze() {
         let keys = ["a", "b"];
         let mut view = FrozenOrder::default();
-        assert!(!view.pointer(true, false, true, &keys, &[0, 1]));
+        assert!(!view.pointer(true, false, true, &keys, &[], &[0, 1]));
         // The drag starts behind a fresh order that turned (B first).
-        assert!(!view.pointer(false, true, true, &keys, &[1, 0]));
+        assert!(!view.pointer(false, true, true, &keys, &[], &[1, 0]));
         assert!(!view.drag_ended(true, &keys, &[1, 0]));
         assert_eq!(view.drawn(&keys, &[1, 0]), &[0, 1]);
         // gpui reports hover(true) after the mouse-up: not an entry, the
         // retained freeze keeps holding.
-        assert!(!view.pointer(true, false, true, &keys, &[1, 0]));
+        assert!(!view.pointer(true, false, true, &keys, &[], &[1, 0]));
         assert_eq!(view.drawn(&keys, &[1, 0]), &[0, 1]);
         // The pointer leaves: the fresh order applies, then entering
         // again captures a freeze of it.
-        assert!(view.pointer(false, false, true, &keys, &[1, 0]));
+        assert!(view.pointer(false, false, true, &keys, &[], &[1, 0]));
         assert_eq!(view.drawn(&keys, &[1, 0]), &[1, 0]);
-        assert!(!view.pointer(true, false, true, &keys, &[1, 0]));
+        assert!(!view.pointer(true, false, true, &keys, &[], &[1, 0]));
         assert_eq!(view.drawn(&keys, &[0, 1]), &[1, 0]);
+    }
+
+    /// Entering freezes the order the rows were last drawn in, not the
+    /// fresh one a change since the last paint has already moved: a
+    /// pointer entering between a background change and its repaint
+    /// must not move a row either. The seed reconciles by key — a key
+    /// gone since the paint skipped, a key that came appended at the
+    /// end — and with nothing drawn yet the fresh order freezes, which
+    /// is what an unpainted list would show.
+    #[test]
+    fn entering_freezes_the_order_last_drawn_not_the_fresh_one() {
+        let keys = ["a", "b"];
+        let mut view = FrozenOrder::default();
+        // Last painted a, b; the fresh order has already turned (b, a).
+        assert!(view.pointer(true, false, true, &keys, &keys, &[1, 0]));
+        assert_eq!(view.drawn(&keys, &[1, 0]), &[0, 1]);
+        // Leaving applies the fresh order as before.
+        assert!(view.pointer(false, false, true, &keys, &keys, &[1, 0]));
+        assert_eq!(view.drawn(&keys, &[1, 0]), &[1, 0]);
+
+        // Keys that changed since the paint reconcile by identity: a
+        // gone key skips, a key that came appends at the end in the
+        // list's own order.
+        let mut view = FrozenOrder::default();
+        // Drawn b, a; since then b left and c, d came, and the fresh
+        // order would draw (d, c, a).
+        assert!(view.pointer(true, false, true, &["a", "c", "d"], &["b", "a"], &[2, 1, 0]));
+        // A keeps its drawn place (second), c and d follow in the
+        // list's own order.
+        assert_eq!(view.drawn(&["a", "c", "d"], &[2, 1, 0]), &[0, 1, 2]);
+
+        // Nothing was ever drawn: the fresh order freezes, as before.
+        let mut view = FrozenOrder::default();
+        assert!(!view.pointer(true, false, true, &keys, &[], &[1, 0]));
+        assert_eq!(view.drawn(&keys, &[1, 0]), &[1, 0]);
     }
 
     /// A change of the order setting applies at once, even under the
@@ -1485,7 +1551,7 @@ mod workspace_order_tests {
     fn a_setting_change_applies_at_once_under_the_pointer() {
         let keys = ["a", "b"];
         let mut view = FrozenOrder::default();
-        view.pointer(true, false, true, &keys, &[0, 1]);
+        view.pointer(true, false, true, &keys, &[], &[0, 1]);
         assert!(view.changed(true, &keys, &[1, 0]));
         assert_eq!(view.drawn(&keys, &[0, 1]), &[1, 0]);
         // Without the pointer a change draws the fresh order anyway.
@@ -1504,10 +1570,10 @@ mod workspace_order_tests {
         let keys = ["a", "b"];
         let mut view = FrozenOrder::default();
         // Manual under the pointer: the fresh order always draws.
-        assert!(!view.pointer(true, false, false, &keys, &[0, 1]));
-        assert!(!view.pointer(false, false, false, &keys, &[0, 1]));
+        assert!(!view.pointer(true, false, false, &keys, &[], &[0, 1]));
+        assert!(!view.pointer(false, false, false, &keys, &[], &[0, 1]));
         // A sorted order freezes under the pointer again.
-        assert!(!view.pointer(true, false, true, &keys, &[0, 1]));
+        assert!(!view.pointer(true, false, true, &keys, &[], &[0, 1]));
         assert_eq!(view.drawn(&keys, &[1, 0]), &[0, 1]);
         // Back to Manual: the freeze is dropped and the fresh order draws.
         assert!(view.changed(false, &keys, &[1, 0]));
@@ -1526,14 +1592,14 @@ mod workspace_order_tests {
     fn a_frozen_order_draws_each_row_once_when_keys_repeat() {
         let keys = ["a", "a", "b"];
         let mut view = FrozenOrder::default();
-        assert!(!view.pointer(true, false, true, &keys, &[0, 1, 2]));
+        assert!(!view.pointer(true, false, true, &keys, &[], &[0, 1, 2]));
         // Both frozen `a` keys resolve to a row of their own, so the
         // replay draws three positions for three rows, not one twice.
         assert_eq!(view.drawn(&keys, &[2, 0, 1]), &[0, 1, 2]);
         // A stamp change doesn't move them under the pointer.
         assert_eq!(view.drawn(&keys, &[2, 1, 0]), &[0, 1, 2]);
         // Leaving applies the fresh order again.
-        assert!(view.pointer(false, false, true, &keys, &[2, 1, 0]));
+        assert!(view.pointer(false, false, true, &keys, &[], &[2, 1, 0]));
         assert_eq!(view.drawn(&keys, &[2, 1, 0]), &[2, 1, 0]);
     }
 
@@ -1545,7 +1611,7 @@ mod workspace_order_tests {
     #[test]
     fn keys_coming_unrecorded_keep_the_place_they_first_drew_in() {
         let mut view = FrozenOrder::default();
-        assert!(!view.pointer(true, false, true, &["a"], &[0]));
+        assert!(!view.pointer(true, false, true, &["a"], &[], &[0]));
         // B and c come with no stamp of their own: they draw after a, in
         // the list's own order.
         assert_eq!(view.drawn(&["a", "b", "c"], &[0, 1, 2]), &[0, 1, 2]);
@@ -1554,7 +1620,7 @@ mod workspace_order_tests {
         assert_eq!(view.drawn(&["a", "b", "c"], &[2, 0, 1]), &[0, 1, 2]);
         assert_eq!(view.drawn(&["a", "b", "c"], &[1, 2, 0]), &[0, 1, 2]);
         // Leaving applies the fresh order.
-        assert!(view.pointer(false, false, true, &["a", "b", "c"], &[1, 2, 0]));
+        assert!(view.pointer(false, false, true, &["a", "b", "c"], &[], &[1, 2, 0]));
         assert_eq!(view.drawn(&["a", "b", "c"], &[1, 2, 0]), &[1, 2, 0]);
     }
 }

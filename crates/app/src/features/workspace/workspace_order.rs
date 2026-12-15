@@ -14,10 +14,16 @@
 //! follows identities, not positions, skips a deleted workspace's id with
 //! its row (ids are never reused, so a new workspace of the same name
 //! appends instead of taking the gone row's place), keeps a workspace that
-//! arrives at the place it first drew, and outlives the `hover(false)`
+//! arrives at the place it first drew, seeds on entry from the order the
+//! last frame drew — not the fresh one a change since that paint has
+//! already moved — and outlives the `hover(false)`
 //! gpui reports when a drag starts — and the one a drag that started
 //! elsewhere never reports, engaged as its move brings it over the panel
-//! — until the drag ends. Manual never freezes: nothing can move a row
+//! — until the drag ends; the one a popup's occlusion reports is held
+//! pending — through a handover to another occluder (the menu's Badge…
+//! to the picker, Delete to the confirm dialog) included — and settled
+//! against where the pointer really is, again each frame while it stays
+//! held. Manual never freezes: nothing can move a row
 //! there on its own. A run of Next / Previous walks one order, the one
 //! drawn when the run began ([`Workspace::step_workspace`]).
 
@@ -115,38 +121,55 @@ impl Workspace {
     }
 
     /// The pointer entered or left the tab sidebar: entering freezes the
-    /// drawn order under a sorted one, so a row never jumps out from
-    /// under a click; leaving applies the fresh order again. Manual never
-    /// freezes — nothing can move a row there on its own — so there the
-    /// drawn order is always the saved one, even through a rename. A
-    /// leave gpui reports because a drag starts doesn't end the freeze
-    /// ([`FrozenOrder::drag_ended`]), and neither does the one a popup
-    /// opened from the sidebar reports (a right-click menu, the badge
-    /// picker): the popup occludes the panel, the pointer never really
-    /// left, and the freeze holds until a genuine leave applies the
-    /// fresh order again. That occluded leave is held as pending instead
-    /// of dropped: a popup dismissed with the pointer outside the panel
-    /// brings no new leave — gpui already reported it, and its own hover
-    /// state never turns back — so the last popup's close settles the
-    /// pending one against where the pointer really is
-    /// ([`Self::workspace_order_popups_closed`]).
+    /// drawn order under a sorted one — the one the last frame drew
+    /// ([`Self::note_workspace_order_drawn`]), not the fresh one a
+    /// change since that paint has already moved — so a row never
+    /// jumps out from under a click; leaving applies the fresh order
+    /// again. Manual never freezes — nothing can move a row there on
+    /// its own — so there the drawn order is always the saved one, even
+    /// through a rename. A leave gpui reports because a drag starts
+    /// doesn't end the freeze ([`FrozenOrder::drag_ended`]), and neither
+    /// does the one a popup opened from the sidebar reports (a
+    /// right-click menu, the badge picker): the popup occludes the
+    /// panel, the pointer never really left, and the freeze holds until
+    /// a genuine leave applies the fresh order again. That occluded
+    /// leave is held as pending instead of dropped: a popup dismissed
+    /// with the pointer outside the panel brings no new leave — gpui
+    /// already reported it, and its own hover state never turns back —
+    /// so the last popup's close settles the pending one against where
+    /// the pointer really is ([`Self::workspace_order_popups_closed`]),
+    /// and while it stays held every frame settles it again from the
+    /// panel's painted bounds ([`Self::workspace_order_settled_leave`]):
+    /// a popup can hand its occlusion straight over to another (the
+    /// menu to the badge picker, to the delete dialog), and the hover
+    /// it consumed may never report again.
     pub(super) fn workspace_order_hover(&mut self, over: bool, cx: &mut Context<Self>) {
         if over {
             self.workspace_order_leave_pending = false;
         } else if self.popups_open() && !cx.has_active_drag() {
             self.workspace_order_leave_pending = true;
             return;
+        } else {
+            // A genuine leave: whatever was held is settled by it, so
+            // no stale pending runs a settlement on some later popup's
+            // close.
+            self.workspace_order_leave_pending = false;
         }
         let keys = self.workspace_order_keys();
         let fresh = self.fresh_workspace_order(cx);
         let dragging = !over && cx.has_active_drag();
         let sorted = choice(cx) != WorkspaceOrder::Manual;
-        if self
-            .workspace_order_view
-            .pointer(over, dragging, sorted, &keys, &fresh)
-        {
+        if self.workspace_order_view.pointer(
+            over,
+            dragging,
+            sorted,
+            &keys,
+            &self.workspace_order_drawn,
+            &fresh,
+        ) {
             cx.notify();
         }
+        self.note_workspace_order_drawn(cx);
     }
 
     /// A drag moved over the tab panel — `inside` whether the pointer is
@@ -168,15 +191,26 @@ impl Workspace {
         let keys = self.workspace_order_keys();
         let fresh = self.fresh_workspace_order(cx);
         let sorted = choice(cx) != WorkspaceOrder::Manual;
-        let mut changed = self
-            .workspace_order_view
-            .pointer(true, false, sorted, &keys, &fresh);
-        changed |= self
-            .workspace_order_view
-            .pointer(false, true, sorted, &keys, &fresh);
+        let mut changed = self.workspace_order_view.pointer(
+            true,
+            false,
+            sorted,
+            &keys,
+            &self.workspace_order_drawn,
+            &fresh,
+        );
+        changed |= self.workspace_order_view.pointer(
+            false,
+            true,
+            sorted,
+            &keys,
+            &self.workspace_order_drawn,
+            &fresh,
+        );
         if changed {
             cx.notify();
         }
+        self.note_workspace_order_drawn(cx);
     }
 
     /// The drag over the sidebar ended, the mouse going up `over` it or
@@ -191,14 +225,14 @@ impl Workspace {
         if self.workspace_order_view.drag_ended(over, &keys, &fresh) {
             cx.notify();
         }
+        self.note_workspace_order_drawn(cx);
     }
 
     /// The last popup opened from the sidebar (a right-click menu, the
-    /// badge picker) closed, and a leave its occlusion swallowed is
-    /// pending: settle it against where the pointer really is — over the
-    /// panel the freeze keeps holding (a genuine leave ends it), outside
-    /// it the held leave applies the fresh order, since no further hover
-    /// arrives from a pointer that already left.
+    /// badge picker) closed, and a leave its occlusion swallowed may be
+    /// pending: settle it against where the pointer really is. Another
+    /// popup still open — one the closing one handed over to — keeps
+    /// holding it: the new occluder swallows the hover just the same.
     pub(super) fn workspace_order_popups_closed(
         &mut self,
         window: &mut Window,
@@ -207,10 +241,32 @@ impl Workspace {
         if !self.workspace_order_leave_pending || self.popups_open() {
             return;
         }
+        self.workspace_order_settled_leave(window.mouse_position(), cx);
+    }
+
+    /// Settle a leave an occluder swallowed against where the pointer
+    /// really is — the panel's painted bounds against `position`.
+    /// Outside them it applies at once: no hover arrives for a pointer
+    /// that already left, so the held leave is the only one that will.
+    /// Inside them it stays held: the freeze keeps holding — the pointer
+    /// never left the panel — and the leave keeps settling, because the
+    /// occluded hover may never report again: only a genuine hover
+    /// (gpui reporting the panel hovered once the occluder is gone) or
+    /// leave withdraws it, and until one arrives every frame settles it
+    /// again from the bounds the panel just painted, so the pointer
+    /// turning up outside releases the freeze without any event.
+    pub(super) fn workspace_order_settled_leave(
+        &mut self,
+        position: gpui_kit::Point<gpui_kit::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
         let over = self
             .tab_panel_bounds
-            .is_some_and(|bounds| bounds.contains(&window.mouse_position()));
-        self.workspace_order_hover(over, cx);
+            .is_some_and(|bounds| bounds.contains(&position));
+        if !over {
+            self.workspace_order_leave_pending = false;
+            self.workspace_order_hover(false, cx);
+        }
     }
 
     /// The tab panel stopped being drawn (horizontal tabs, the navigator
@@ -225,6 +281,21 @@ impl Workspace {
         }
         self.workspace_order_view.release();
         cx.notify();
+        self.note_workspace_order_drawn(cx);
+    }
+
+    /// Note the order the sidebar draws now, as each workspace's id: the
+    /// freeze on entry seeds from it, so it always reflects what is on
+    /// screen — noted at every render, and here wherever a hover or drag
+    /// transition changes the drawn order before the paint that will
+    /// show it.
+    pub(super) fn note_workspace_order_drawn(&mut self, cx: &App) {
+        let drawn: Vec<WorkspaceId> = self
+            .drawn_workspace_order(cx)
+            .iter()
+            .map(|&at| self.spaces[at].id)
+            .collect();
+        self.workspace_order_drawn = drawn;
     }
 
     /// The order setting changed — chosen in Configuration, or a drag that
@@ -242,5 +313,6 @@ impl Workspace {
         let sorted = choice(cx) != WorkspaceOrder::Manual;
         self.workspace_order_view.changed(sorted, &keys, &fresh);
         cx.notify();
+        self.note_workspace_order_drawn(cx);
     }
 }

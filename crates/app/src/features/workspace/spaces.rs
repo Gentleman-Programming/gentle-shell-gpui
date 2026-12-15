@@ -2277,4 +2277,304 @@ mod tests {
             },
         );
     }
+
+    /// A popup handing straight over to another occluder — the workspace
+    /// menu's **Badge…** opening the badge picker — keeps holding the
+    /// leave the menu's occlusion reported: the picker occludes the panel
+    /// just the same, and gpui's own hover state was consumed, so no
+    /// hover arrives until the picker closes. Settled then against where
+    /// the pointer really is: dismissed outside, the held leave applies
+    /// at once and the order unfreezes, instead of sticking until the
+    /// pointer crosses the sidebar again.
+    #[gpui::test]
+    fn a_badge_picker_handed_over_from_the_menu_releases_the_leave_when_dismissed_outside(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::{Modifiers, MouseMoveEvent, point, px};
+
+        use crate::features::workspaces::TabLayout;
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        use super::super::render::tests::drawn_workspaces;
+        use super::menu::WorkspaceMenuSource;
+        use crate::features::workspace::workspace_order;
+        let space = |name: &str, last_active: u64| {
+            let mut space = Space::new(name.into(), std::env::temp_dir());
+            space.last_active = last_active;
+            space
+        };
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        let (ws, mut cx) = drawn_workspaces(
+            cx,
+            vec![space("A", 30), space("B", 20), space("C", 10)],
+            0,
+            1000.,
+            1.,
+        );
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        };
+        let drawn = |cx: &gpui_kit::VisualTestContext| {
+            ws.read_with(cx, |ws, cx| ws.drawn_workspace_order(cx))
+        };
+        let move_to = |cx: &mut gpui_kit::VisualTestContext,
+                       at: gpui_kit::Point<gpui_kit::Pixels>| {
+            cx.simulate_event(MouseMoveEvent {
+                position: at,
+                pressed_button: None,
+                modifiers: Modifiers::default(),
+            });
+            cx.run_until_parked();
+        };
+        cx.update(|_, cx| ws.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx)));
+        draw(&mut cx);
+        let panel = cx
+            .debug_bounds("tabs-slide-row")
+            .expect("the vertical tab panel draws");
+        let inside = panel.center();
+        let outside = point(panel.right() + px(200.), panel.center().y);
+
+        // The pointer enters: the order freezes as it is drawn.
+        move_to(&mut cx, inside);
+        assert_eq!(drawn(&cx), vec![0, 1, 2]);
+        // A background reply would make C first.
+        cx.update(|_, cx| ws.update(cx, |ws, _| ws.spaces[2].last_active = 40));
+
+        // The right-click menu opens where the pointer rests, occluding
+        // it: a move within its area reports the panel gone — a leave held
+        // pending, not applied.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.open_workspace_menu(0, WorkspaceMenuSource::SidebarRow, inside, window, cx)
+            })
+        });
+        draw(&mut cx);
+        move_to(&mut cx, point(inside.x + px(5.), inside.y + px(5.)));
+
+        // Badge… hands the menu's occlusion over to the picker: the rows
+        // keep holding, and the leave with them.
+        cx.update(|window, cx| ws.update(cx, |ws, cx| ws.open_badge_picker(0, inside, window, cx)));
+        assert_eq!(drawn(&cx), vec![0, 1, 2], "the handover keeps the freeze");
+
+        // Dismissed outside: the held leave applies at last — no hover
+        // arrives for a pointer that already left.
+        move_to(&mut cx, outside);
+        cx.update(|window, cx| ws.update(cx, |ws, cx| ws.close_badge_picker(window, cx)));
+        assert_eq!(
+            drawn(&cx),
+            vec![2, 0, 1],
+            "the picker's close settles the leave the menu reported"
+        );
+    }
+
+    /// The delete confirm dialog is another occluder the menu hands over
+    /// to: it swallows the panel's hover just the same, so the leave the
+    /// menu reported stays held while it is open — and settles from the
+    /// panel's painted bounds once the pointer moves to the dialog's
+    /// confirm button, outside the panel. Confirmed there, the order is
+    /// unfrozen and the fresh one draws with the deletion.
+    #[gpui::test]
+    fn a_delete_dialog_handed_over_from_the_menu_releases_the_leave_when_confirmed_outside(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::component::WindowExt as _;
+        use gpui_kit::{Modifiers, MouseMoveEvent, point, px};
+
+        use crate::features::workspaces::TabLayout;
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        use super::super::render::tests::drawn_workspaces;
+        use super::menu::WorkspaceMenuSource;
+        use crate::features::workspace::workspace_order;
+        let space = |name: &str, last_active: u64| {
+            let mut space = Space::new(name.into(), std::env::temp_dir());
+            space.last_active = last_active;
+            space
+        };
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        let (ws, mut cx) = drawn_workspaces(
+            cx,
+            vec![space("A", 30), space("B", 20), space("C", 10)],
+            0,
+            1000.,
+            1.,
+        );
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        };
+        let drawn = |cx: &gpui_kit::VisualTestContext| {
+            ws.read_with(cx, |ws, cx| ws.drawn_workspace_order(cx))
+        };
+        let move_to = |cx: &mut gpui_kit::VisualTestContext,
+                       at: gpui_kit::Point<gpui_kit::Pixels>| {
+            cx.simulate_event(MouseMoveEvent {
+                position: at,
+                pressed_button: None,
+                modifiers: Modifiers::default(),
+            });
+            cx.run_until_parked();
+        };
+        cx.update(|_, cx| ws.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx)));
+        draw(&mut cx);
+        let panel = cx
+            .debug_bounds("tabs-slide-row")
+            .expect("the vertical tab panel draws");
+        let inside = panel.center();
+        let outside = point(panel.right() + px(200.), panel.center().y);
+
+        // The pointer enters: the order freezes as it is drawn.
+        move_to(&mut cx, inside);
+        assert_eq!(drawn(&cx), vec![0, 1, 2]);
+        // A background reply would make C first.
+        cx.update(|_, cx| ws.update(cx, |ws, _| ws.spaces[2].last_active = 40));
+
+        // The right-click menu opens where the pointer rests, occluding
+        // it: a move within its area reports the panel gone — a leave held
+        // pending, not applied.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.open_workspace_menu(0, WorkspaceMenuSource::SidebarRow, inside, window, cx)
+            })
+        });
+        draw(&mut cx);
+        move_to(&mut cx, point(inside.x + px(5.), inside.y + px(5.)));
+
+        // Delete opens the confirm dialog — another occluder — and the
+        // menu dismisses with the pointer inside the panel: the leave the
+        // menu reported stays held through the handover.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| ws.confirm_delete_workspace(0, window, cx));
+            ws.update(cx, |ws, cx| ws.close_menu(window, cx));
+        });
+        assert_eq!(drawn(&cx), vec![0, 1, 2], "the handover keeps the freeze");
+
+        // The pointer moves to the dialog's confirm button, outside the
+        // panel: no hover arrives — the panel's hover state was consumed —
+        // so the next frame settles the held leave from the panel's
+        // painted bounds.
+        move_to(&mut cx, outside);
+        draw(&mut cx);
+        assert_eq!(
+            drawn(&cx),
+            vec![2, 0, 1],
+            "the pointer outside the panel settles the leave the dialog's handover holds"
+        );
+
+        // Confirmed (the dialog's ok runs the deletion): A goes and the
+        // fresh order of what is left draws, nothing holding it.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| ws.delete_workspace(0, window, cx));
+            window.close_dialog(cx);
+        });
+        draw(&mut cx);
+        ws.read_with(&cx, |ws, cx| {
+            assert_eq!(ws.spaces.len(), 2, "the confirmed dialog deleted A");
+            assert_eq!(
+                ws.drawn_workspace_order(cx),
+                vec![1, 0],
+                "nothing holds the order after the confirmation"
+            );
+        });
+    }
+
+    /// Entering the sidebar freezes the order on screen, not the freshly
+    /// computed one: a background reply between the last paint and the
+    /// pointer's entry has already moved the fresh order, but the rows
+    /// haven't moved yet — the entry must not move them either. The fresh
+    /// order applies when the pointer leaves.
+    #[gpui::test]
+    fn entering_freezes_the_order_the_last_frame_drew(cx: &mut TestAppContext) {
+        use gpui_kit::InputEvent as _;
+        use gpui_kit::{Modifiers, MouseMoveEvent, point, px};
+
+        use crate::features::workspaces::TabLayout;
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        use super::super::render::tests::drawn_workspaces;
+        use crate::features::workspace::workspace_order;
+        let space = |name: &str, last_active: u64| {
+            let mut space = Space::new(name.into(), std::env::temp_dir());
+            space.last_active = last_active;
+            space
+        };
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        let (ws, mut cx) = drawn_workspaces(
+            cx,
+            vec![space("A", 30), space("B", 20), space("C", 10)],
+            0,
+            1000.,
+            1.,
+        );
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        };
+        let drawn = |cx: &gpui_kit::VisualTestContext| {
+            ws.read_with(cx, |ws, cx| ws.drawn_workspace_order(cx))
+        };
+        let move_to = |cx: &mut gpui_kit::VisualTestContext,
+                       at: gpui_kit::Point<gpui_kit::Pixels>| {
+            cx.simulate_event(MouseMoveEvent {
+                position: at,
+                pressed_button: None,
+                modifiers: Modifiers::default(),
+            });
+            cx.run_until_parked();
+        };
+        cx.update(|_, cx| ws.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx)));
+        draw(&mut cx);
+        let panel = cx
+            .debug_bounds("tabs-slide-row")
+            .expect("the vertical tab panel draws");
+        let inside = panel.center();
+        let outside = point(panel.right() + px(200.), panel.center().y);
+
+        // The last frame drew A, B, C.
+        assert_eq!(drawn(&cx), vec![0, 1, 2]);
+        // A background reply in C asks for a repaint, and the pointer
+        // enters over A's displayed row before that frame: both in one
+        // update, the entry dispatched before it — the race the freeze
+        // guards. The fresh order turns (C, A, B) while the screen
+        // still shows A, B, C.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.spaces[2].last_active = 40;
+                cx.notify();
+            });
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position: inside,
+                    pressed_button: None,
+                    modifiers: Modifiers::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        // The freeze seeds from the order the last frame drew, so no row
+        // moves under the stationary pointer.
+        assert_eq!(
+            drawn(&cx),
+            vec![0, 1, 2],
+            "the entry freezes the order on screen, not the fresh one"
+        );
+        // The repaint the reply asked for draws the frozen order too.
+        draw(&mut cx);
+        assert_eq!(drawn(&cx), vec![0, 1, 2]);
+        // The pointer leaves: the fresh order applies at last.
+        move_to(&mut cx, outside);
+        assert_eq!(drawn(&cx), vec![2, 0, 1]);
+    }
 }

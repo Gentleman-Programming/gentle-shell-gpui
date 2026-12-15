@@ -221,6 +221,12 @@ impl Render for Workspace {
         // Tabs opened since the last frame get their opening stamp.
         self.sync_tab_stamps();
         self.expire_tab_anchor();
+        // What this frame draws, as each workspace's id: the freeze seeds
+        // from it when the pointer enters, so it holds the order on
+        // screen — a background change that has not painted yet never
+        // moves a row under a pointer entering between its stamp and
+        // this repaint.
+        self.note_workspace_order_drawn(cx);
         // Follow keyboard focus into panes (a terminal focused by its own click).
         let inside = self.tab().and_then(|tab| {
             // The native page can own the keyboard while GPUI remembers the previous handle.
@@ -938,14 +944,40 @@ impl Render for Workspace {
                                     // the leave it swallowed against where the
                                     // pointer really is
                                     // ([`Workspace::workspace_order_popups_closed`]).
+                                    // While that leave stays held and no popup is
+                                    // open, every frame settles it again from
+                                    // these fresh bounds: the occluded hover may
+                                    // never report again, so the pointer turning
+                                    // up outside releases the freeze without any
+                                    // event. Deferred, because a notify during
+                                    // paint is dropped.
                                     .child(
                                         canvas(
                                             |_, _, _| {},
-                                            move |bounds, _, _, cx| {
+                                            move |bounds, _, window, cx| {
                                                 let _ = workspace_for_bounds
                                                     .update(cx, |this, _| {
                                                         this.tab_panel_bounds = Some(bounds)
                                                     });
+                                                let settle = workspace_for_bounds
+                                                    .update(cx, |this, _| {
+                                                        this.workspace_order_leave_pending
+                                                            && !this.popups_open()
+                                                    })
+                                                    .unwrap_or(false);
+                                                if settle {
+                                                    window.defer(cx, move |window, cx| {
+                                                        let _ = workspace_for_bounds.update(
+                                                            cx,
+                                                            |this, cx| {
+                                                                this.workspace_order_settled_leave(
+                                                                    window.mouse_position(),
+                                                                    cx,
+                                                                )
+                                                            },
+                                                        );
+                                                    });
+                                                }
                                             },
                                         )
                                         .absolute()
