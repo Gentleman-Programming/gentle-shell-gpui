@@ -205,7 +205,8 @@ impl Workspace {
     /// anywhere) ends the run — and so does anything that changes what
     /// is drawn: a fold or a compact switch (the toggle, a layout
     /// preset, or the window crossing the width that swaps the panel
-    /// for the rail). A change in the sidebar query ends the run at the
+    /// for the rail), and a switch between the horizontal strip and
+    /// the vertical sidebar. A change in the sidebar query ends the run at the
     /// step, from the live query — the search filters the rows the
     /// grouped walk holds (and its lifting folds sections again), and
     /// the step can arrive before the frame that paints the change.
@@ -1756,6 +1757,99 @@ mod tests {
         });
         ws.read_with(&cx, |ws, _| {
             assert_eq!(ws.current, 2, "the rail's order is walked, not the run's")
+        });
+    }
+
+    /// Switching between the vertical sidebar and the horizontal strip
+    /// mid-run ends the run too, as a fold does: the two placements
+    /// walk different orders — the sections' own, skipping the folded
+    /// ones, and the flat drawn one — so a step would otherwise keep
+    /// walking the order the switch took off the screen.
+    #[gpui::test]
+    fn switching_tab_placement_mid_run_ends_the_keyboard_run(cx: &mut TestAppContext) {
+        use crate::features::workspaces::TabLayout;
+        use gentle_core::workspace_groups::{GroupStatus, WorkspaceGroupBy};
+
+        use super::super::render::tests::drawn_workspaces;
+        use crate::features::workspace::workspace_group;
+        // "needs" waits, "works" runs and "idle" rests: with Idle
+        // folded, the sections walk needs then works, while the
+        // horizontal strip walks every row in the flat drawn order.
+        cx.update(|cx| {
+            cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status));
+            cx.set_global(workspace_group::Folded(vec![GroupStatus::Idle]));
+        });
+        let (ws, mut cx) = drawn_workspaces(cx, spaces(&["needs", "works", "idle"]), 0, 1000., 1.);
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                for (at, needs_you, running) in [(0, true, false), (1, false, true)] {
+                    ws.switch_workspace(at, window, cx);
+                    ws.open_tab(
+                        PaneKind::Terminal,
+                        std::env::temp_dir(),
+                        None,
+                        None,
+                        window,
+                        cx,
+                    );
+                    let panes: Vec<_> = ws.spaces[at].tabs.iter().flat_map(Tab::leaves).collect();
+                    let pane = ws.panes.get_mut(&panes[0]).unwrap();
+                    pane.needs_you = needs_you;
+                    pane.running = running;
+                }
+                ws.switch_workspace(0, window, cx);
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+            })
+        });
+        draw(&mut cx);
+        // The run begins in the expanded panel: Next walks the drawn
+        // sections — needs, works — and reaches "works".
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.on_next_workspace(&NextWorkspace, window, cx)
+            })
+        });
+        ws.read_with(&cx, |ws, _| assert_eq!(ws.current, 1));
+        // The strip takes the sidebar's place mid-run: the run ends, so
+        // the next step walks the strip's flat order and reaches
+        // "idle", not the wrap to "needs" the captured run would take.
+        cx.update(|_, cx| ws.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Horizontal, cx)));
+        ws.read_with(&cx, |ws, _| {
+            assert!(
+                ws.workspace_cycle.is_none(),
+                "the placement switch ends the run before its repaint"
+            )
+        });
+        draw(&mut cx);
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.on_next_workspace(&NextWorkspace, window, cx)
+            })
+        });
+        ws.read_with(&cx, |ws, _| {
+            assert_eq!(ws.current, 2, "the strip's order is walked, not the run's")
+        });
+        // Switching back ends the run as well: the sections walk again,
+        // and "idle", its section folded, steps to the drawn row
+        // nearest forward — "needs".
+        cx.update(|_, cx| ws.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx)));
+        draw(&mut cx);
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.on_next_workspace(&NextWorkspace, window, cx)
+            })
+        });
+        ws.read_with(&cx, |ws, _| {
+            assert_eq!(
+                ws.current, 0,
+                "the sidebar's order is walked, not the run's"
+            )
         });
     }
 
