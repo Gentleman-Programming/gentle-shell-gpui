@@ -225,7 +225,13 @@ impl Workspace {
     /// unchanged query can leave different rows — a tab or a session
     /// arriving behind the run, a title changing — so the walk is
     /// rebuilt when its rows changed, keeping the captured order
-    /// when they are the same rows.
+    /// when they are the same rows. The same recheck covers the
+    /// grouped order beyond the rows: the run captures the drawn
+    /// section each of its rows sat in, and a row whose agents moved
+    /// it between sections rebuilds the walk too — the sections'
+    /// order changed though the rows did not — while a visit's
+    /// stamps, which only re-sort a section's rows, leave the
+    /// captured order holding.
     /// A workspace the walk doesn't hold — its section folded, its rows
     /// not on screen — is still left: the step nearest in the direction
     /// asked is taken ([`Workspace::step_from_folded`]).
@@ -241,23 +247,45 @@ impl Workspace {
         // before the frame that paints it.
         let query = self.sidebar_query(cx);
         let presentation = self.navigator_presentation(window, cx);
-        let drawn = match self.workspace_cycle.take() {
-            Some((walked, began, began_under)) if began == query && began_under == presentation => {
-                // An unchanged query and presentation do not promise the
-                // same rows: a tab or a detached session arriving behind
-                // the run, a title changing, can bring a row the search
-                // hid back or take a drawn one away. The walk is rebuilt
-                // when its rows changed; the same rows keep the captured
-                // order, so the stamps a visit updates never re-sort the
-                // run under Last activity.
-                let live = self.keyboard_workspace_order(window, cx);
-                let mut held = walked.clone();
-                let mut rows = live.clone();
-                held.sort_unstable();
-                rows.sort_unstable();
-                if held == rows { walked } else { live }
+        let (live, live_sections) = self.keyboard_workspace_walk(window, cx);
+        let (drawn, sections) = match self.workspace_cycle.take() {
+            Some((walked, began_sections, began, began_under))
+                if began == query && began_under == presentation =>
+            {
+                // An unchanged query and presentation do not promise
+                // the same rows: a tab or a detached session arriving
+                // behind the run, a title changing, can bring a row the
+                // search hid back or take a drawn one away. The walk is
+                // rebuilt when its rows changed; the same rows keep
+                // the captured order, so the stamps a visit updates
+                // never re-sort the run under Last activity.
+                let same_rows = {
+                    let mut held = walked.clone();
+                    let mut rows = live.clone();
+                    held.sort_unstable();
+                    rows.sort_unstable();
+                    held == rows
+                };
+                // The same rows do not promise the same grouped order
+                // either: a row's agents changing state moves it
+                // between sections — and with it the order the
+                // sections draw — without changing which rows draw,
+                // so the drawn sections the run captured are compared
+                // the same way, as pairs no visit's stamp rewrites.
+                let same_sections = {
+                    let mut held = began_sections.clone();
+                    let mut rows = live_sections.clone();
+                    held.sort_unstable_by_key(|&(index, _)| index);
+                    rows.sort_unstable_by_key(|&(index, _)| index);
+                    held == rows
+                };
+                if same_rows && same_sections {
+                    (walked, began_sections)
+                } else {
+                    (live, live_sections)
+                }
             }
-            _ => self.keyboard_workspace_order(window, cx),
+            _ => (live, live_sections),
         };
         let Some(at) = drawn.iter().position(|&index| index == self.current) else {
             // The current workspace sits in a folded section, its rows
@@ -266,7 +294,7 @@ impl Workspace {
             // ends the run; this step keeps it going.
             if let Some(index) = self.step_from_folded(&drawn, forward, cx) {
                 self.switch_workspace(index, window, cx);
-                self.workspace_cycle = Some((drawn, query, presentation));
+                self.workspace_cycle = Some((drawn, sections, query, presentation));
             }
             return;
         };
@@ -276,7 +304,7 @@ impl Workspace {
         {
             self.switch_workspace(index, window, cx);
             // The switch above ends the run; this step keeps it going.
-            self.workspace_cycle = Some((drawn, query, presentation));
+            self.workspace_cycle = Some((drawn, sections, query, presentation));
         }
     }
 
@@ -1460,6 +1488,90 @@ mod tests {
         });
     }
 
+    /// Entering the sidebar changes no Next / Previous destination
+    /// while the query, the statuses and the visible rows stay what
+    /// they were: the search hides the current workspace, the pointer
+    /// enters and freezes the sections — seeding the hidden row by
+    /// its live status, at the place it last painted in — and the
+    /// steps from it still take the rows they took before the entry.
+    #[gpui::test]
+    fn entering_the_sidebar_keeps_a_search_hidden_workspaces_steps(cx: &mut TestAppContext) {
+        use crate::features::workspaces::TabLayout;
+        use gentle_core::workspace_groups::WorkspaceGroupBy;
+
+        use super::super::render::tests::drawn_workspaces;
+        use crate::features::workspace::workspace_group;
+        // Manual order aa, zz, ab, all idle; the search "a" hides zz,
+        // the current workspace, leaving aa and ab on the walk.
+        cx.update(|cx| {
+            cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status));
+        });
+        let (ws, mut cx) = drawn_workspaces(cx, spaces(&["aa", "zz", "ab"]), 1, 1000., 1.);
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        cx.update(|_, cx| ws.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx)));
+        draw(&mut cx);
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.tab_search
+                    .update(cx, |input, cx| input.set_value("a", window, cx));
+            })
+        });
+        draw(&mut cx);
+        // Before the entry: zz draws between aa and ab in the
+        // flattened Idle section, so Next reaches ab and Previous aa.
+        let step = |forward: bool, cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|window, cx| {
+                ws.update(cx, |ws, cx| {
+                    if forward {
+                        ws.on_next_workspace(&NextWorkspace, window, cx);
+                    } else {
+                        ws.on_prev_workspace(&PrevWorkspace, window, cx);
+                    }
+                })
+            });
+        };
+        let back_to_hidden = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|window, cx| ws.update(cx, |ws, cx| ws.switch_workspace(1, window, cx)));
+        };
+        step(true, &mut cx);
+        ws.read_with(&cx, |ws, _| {
+            assert_eq!(ws.current, 2, "next reaches ab, the row after zz")
+        });
+        back_to_hidden(&mut cx);
+        step(false, &mut cx);
+        ws.read_with(&cx, |ws, _| {
+            assert_eq!(ws.current, 0, "previous reaches aa, the row before zz")
+        });
+        back_to_hidden(&mut cx);
+        // The pointer enters the sidebar, the statuses unchanged: the
+        // freeze seeds every row at the place it painted in, the
+        // hidden current one included, so the steps from zz take the
+        // same rows they took before the entry.
+        cx.update(|_, cx| {
+            ws.update(cx, |ws, cx| ws.workspace_order_hover(true, cx));
+        });
+        step(true, &mut cx);
+        ws.read_with(&cx, |ws, _| {
+            assert_eq!(
+                ws.current, 2,
+                "entering keeps next at ab, the row after the hidden zz"
+            )
+        });
+        back_to_hidden(&mut cx);
+        step(false, &mut cx);
+        ws.read_with(&cx, |ws, _| {
+            assert_eq!(
+                ws.current, 0,
+                "entering keeps previous at aa, the row before the hidden zz"
+            )
+        });
+    }
+
     /// A step from a folded workspace ranks it by the section the
     /// held freeze shows, not by its agents' live state: a workspace
     /// frozen in folded Idle whose agent starts waiting wraps to the
@@ -1585,6 +1697,73 @@ mod tests {
             }
             assert_eq!(seen, [1, 2, 0], "a round walks the section it began in");
         });
+    }
+
+    /// The run's capture holds the drawn section each of its rows
+    /// sat in, beside the rows themselves: an unchanged row set does
+    /// not promise an unchanged grouped order — a row's agents
+    /// changing state mid-run moves it between sections, and with it
+    /// the order the sections draw — so the walk is rebuilt the step
+    /// its rows' sections change. A visit's stamps, which only
+    /// re-sort a section's rows, never rebuild it: the captured
+    /// order keeps holding under Last activity
+    /// (a_keyboard_cycle_walks_the_grouped_sections).
+    #[gpui::test]
+    fn a_workspace_moving_between_sections_mid_run_rebuilds_the_walk(cx: &mut TestAppContext) {
+        use crate::features::workspaces::TabLayout;
+        use gentle_core::workspace_groups::WorkspaceGroupBy;
+
+        use crate::features::workspace::workspace_group;
+        // Manual order moving, needs, idle: "needs" waits, the walk
+        // needs, moving, idle — one Needs-you row above two Idle
+        // ones, no stamps sorting anything.
+        cx.update(|cx| {
+            cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status));
+        });
+        with_workspace(
+            cx,
+            spaces(&["moving", "needs", "idle"]),
+            0,
+            |ws, window, cx| {
+                // The grouped walk belongs to the expanded sidebar, so
+                // the fixture draws vertical tabs.
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+                for at in 0..2 {
+                    ws.switch_workspace(at, window, cx);
+                    ws.open_tab(
+                        PaneKind::Terminal,
+                        std::env::temp_dir(),
+                        None,
+                        None,
+                        window,
+                        cx,
+                    );
+                    let panes: Vec<_> = ws.spaces[at].tabs.iter().flat_map(Tab::leaves).collect();
+                    if at == 1 {
+                        ws.panes.get_mut(&panes[0]).unwrap().needs_you = true;
+                    }
+                }
+                // The run begins at "moving": Next reaches "idle",
+                // the row after it in the walk it captured — needs,
+                // moving, idle.
+                ws.switch_workspace(0, window, cx);
+                ws.on_next_workspace(&NextWorkspace, window, cx);
+                assert_eq!(ws.current, 2);
+                // "moving"'s agent starts waiting mid-run: its row
+                // moves to Needs you, above "idle", so the grouped
+                // order changed though its rows did not — the walk is
+                // rebuilt, and Next wraps to "moving", the first row
+                // of the new order, not the captured wrap to
+                // "needs".
+                let panes: Vec<_> = ws.spaces[0].tabs.iter().flat_map(Tab::leaves).collect();
+                ws.panes.get_mut(&panes[0]).unwrap().needs_you = true;
+                ws.on_next_workspace(&NextWorkspace, window, cx);
+                assert_eq!(
+                    ws.current, 0,
+                    "a row moving between sections rebuilds the walk mid-run"
+                );
+            },
+        );
     }
 
     /// Switching between the expanded panel and the compact rail mid-run

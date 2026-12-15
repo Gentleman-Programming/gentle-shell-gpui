@@ -247,7 +247,7 @@ impl Workspace {
             if self
                 .workspace_cycle
                 .as_ref()
-                .is_some_and(|(_, _, began_under)| *began_under != painted)
+                .is_some_and(|(_, _, _, began_under)| *began_under != painted)
             {
                 self.workspace_cycle = None;
             }

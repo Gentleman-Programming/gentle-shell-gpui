@@ -23,6 +23,16 @@ use super::tab_panel::NavigatorPresentation;
 use super::*;
 use crate::shared::themes;
 
+/// The drawn section each row of a keyboard run's captured walk sat
+/// in, as (row, section) pairs in the walk's own order — the rows
+/// beside the sections they drew in, the pair a Next / Previous run
+/// holds with the walk it captured
+/// ([`Workspace::step_workspace`]): an unchanged row set does not
+/// promise an unchanged grouped order, a row's agents changing
+/// state moves it between sections, while a visit's stamps, which
+/// only re-sort a section's rows, leave the pairs untouched.
+pub(crate) type CapturedSections = Vec<(usize, GroupStatus)>;
+
 /// The group-by choice in force.
 pub(super) struct Choice(pub(super) WorkspaceGroupBy);
 
@@ -147,6 +157,25 @@ impl Workspace {
     /// last paint recorded: a preset or a width change flips it
     /// before any frame paints the flip.
     pub(super) fn grouped_keyboard_spaces(&self, window: &Window, cx: &App) -> Option<Vec<usize>> {
+        self.grouped_keyboard_walk(window, cx)
+            .map(|(walked, _)| walked)
+    }
+
+    /// [`Self::grouped_keyboard_spaces`] beside the drawn section each
+    /// of the walked rows sits in, as (row, section) pairs in the
+    /// walk's own order: the capture a Next / Previous run holds with
+    /// the walk it captured
+    /// ([`Workspace::step_workspace`]), because an unchanged row set
+    /// does not promise an unchanged grouped order — a row's agents
+    /// changing state moves it between sections, and with it the
+    /// order the sections draw, without changing which rows draw —
+    /// while a visit's stamps, which only re-sort a section's rows,
+    /// leave the pairs untouched.
+    pub(super) fn grouped_keyboard_walk(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Option<(Vec<usize>, CapturedSections)> {
         if choice(cx) != WorkspaceGroupBy::Status
             || self.navigator_presentation(window, cx) != NavigatorPresentation::Expanded
         {
@@ -156,27 +185,42 @@ impl Workspace {
         let searching = self.searching(cx);
         let detached = self.detached_sessions(cx);
         let products = self.fresh_workspace_products(cx);
-        Some(
-            self.drawn_group_sections(&products, cx)
-                .iter()
-                .filter(|section| searching || !folded.contains(&section.status))
-                .flat_map(|section| section.spaces.iter().copied())
-                .filter(|&index| !searching || self.search_draws_space(index, &detached, cx))
-                .collect(),
-        )
+        let rows: Vec<(usize, GroupStatus)> = self
+            .drawn_group_sections(&products, cx)
+            .iter()
+            .filter(|section| searching || !folded.contains(&section.status))
+            .flat_map(|section| {
+                section
+                    .spaces
+                    .iter()
+                    .copied()
+                    .map(move |index| (index, section.status))
+            })
+            .filter(|&(index, _)| !searching || self.search_draws_space(index, &detached, cx))
+            .collect();
+        let walked = rows.iter().map(|&(index, _)| index).collect();
+        Some((walked, rows))
     }
 
-    /// The order the keyboard walks workspaces in: the drawn workspace
-    /// order — or, while the sidebar draws the grouped sections, the
-    /// sections' own, skipping the folded ones and the rows a search
-    /// leaves no match for. With every section folded and no search on
-    /// the keyboard falls back to the flat drawn order — the rows are
-    /// all on screen, only folded away — instead of stopping with
-    /// nothing left to walk; a search that leaves no row keeps the
-    /// empty walk, because the flat order would name a workspace the
-    /// search hid. The tab walk keeps to the drawn sections
-    /// ([`Workspace::listed_tabs`]), which hold nothing then. With
-    /// Group by: None this is exactly the drawn order, as before.
+    /// The order the keyboard walks workspaces in — or, while the
+    /// sidebar draws the grouped sections, the sections' own, with the
+    /// drawn section each walked row sits in beside it
+    /// ([`Self::keyboard_workspace_walk`]).
+    pub(super) fn keyboard_workspace_order(&self, window: &Window, cx: &App) -> Vec<usize> {
+        self.keyboard_workspace_walk(window, cx).0
+    }
+
+    /// [`Self::keyboard_workspace_order`] beside the drawn section each
+    /// of the walked rows sits in, as (row, section) pairs — the
+    /// capture a Next / Previous run holds with the walk
+    /// ([`Workspace::step_workspace`]), empty when no grouped sections
+    /// draw: nothing moves a row between sections then, so the walk's
+    /// rows alone decide whether its captured order still draws.
+    /// With every section folded and no search on the keyboard falls
+    /// back to the flat drawn order — the rows are all on screen,
+    /// only folded away — instead of stopping with nothing left to
+    /// walk; a search that leaves no row keeps the empty walk,
+    /// because the flat order would name a workspace the search hid.
     /// While no panel draws — horizontal tabs, the navigator hidden,
     /// a window too narrow for it — the freezes hold nothing the
     /// keyboard can follow: the fresh order is walked, the one the
@@ -185,13 +229,19 @@ impl Workspace {
     /// ([`Workspace::workspace_order_panel_gone`]), and a shortcut or
     /// a step can arrive first, before that frame
     /// ([`Workspace::set_tab_layout`]).
-    pub(super) fn keyboard_workspace_order(&self, window: &Window, cx: &App) -> Vec<usize> {
-        match self.grouped_keyboard_spaces(window, cx) {
-            Some(walked) if !walked.is_empty() || self.searching(cx) => walked,
-            _ if self.navigator_presentation(window, cx) == NavigatorPresentation::None => {
-                self.fresh_workspace_products(cx).order
+    pub(super) fn keyboard_workspace_walk(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> (Vec<usize>, CapturedSections) {
+        match self.grouped_keyboard_walk(window, cx) {
+            Some((walked, sections)) if !walked.is_empty() || self.searching(cx) => {
+                (walked, sections)
             }
-            _ => self.drawn_workspace_order(cx),
+            _ if self.navigator_presentation(window, cx) == NavigatorPresentation::None => {
+                (self.fresh_workspace_products(cx).order, Vec::new())
+            }
+            _ => (self.drawn_workspace_order(cx), Vec::new()),
         }
     }
 
