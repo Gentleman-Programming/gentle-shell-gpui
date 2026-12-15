@@ -40,7 +40,7 @@ use gpui_kit::*;
 use rio_vt::ansi::CursorShape;
 use rio_vt::ansi::graphics::{KITTY_PLACEHOLDER, OverlayViewport};
 use rio_vt::config::colors::{AnsiColor, NamedColor};
-use rio_vt::corcovado::channel::Sender as MachineSender;
+use rio_vt::corcovado::channel::{SendError, Sender as MachineSender};
 use rio_vt::crosswords::grid::Scroll;
 use rio_vt::crosswords::pos::{Column, Line, Pos, Side};
 use rio_vt::crosswords::square::{Square, Wide};
@@ -1007,7 +1007,18 @@ impl TerminalView {
     /// else the relay connection that owns it. Whether they were sent.
     fn send(&self, bytes: Cow<'static, [u8]>) -> bool {
         if let Some(pty) = &self.pty {
-            pty.send(Msg::Input(bytes)).is_ok()
+            // corcovado queues the message before waking the PTY machine's
+            // poll (its `Sender::send` is the queue's push, then a readiness
+            // toggle), and a toggle that fails still leaves the bytes
+            // queued: the machine drains them on its next wake — its own
+            // output, a timer, a resize — so they do reach the program,
+            // late. A press sent that way counts as delivered, so the
+            // view holds it and reports the release the program waits
+            // for; treating it as undelivered would start a local
+            // selection over a press the program holds, with no held
+            // button to release. Only a disconnect never queued the
+            // bytes at all.
+            matches!(pty.send(Msg::Input(bytes)), Ok(()) | Err(SendError::Io(_)))
         } else {
             self.relay
                 .as_ref()
@@ -1515,7 +1526,12 @@ impl TerminalView {
             self.reported_buttons.local_press(button);
         }
         if reported.is_some() {
-            if self.term.lock().selection.take().is_some() {
+            // A press the program received clears a selection the pane
+            // finished, but never one its own gesture is still making:
+            // the next move of a Shift drag in progress still has it to
+            // extend — a Right press meanwhile, Shift let go of first,
+            // is the program's, never the end of the pane's gesture.
+            if !self.selecting && self.term.lock().selection.take().is_some() {
                 cx.notify();
             }
             window.focus(&self.focus_handle, cx);
@@ -1582,6 +1598,7 @@ impl TerminalView {
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.end_stale_local_gesture(event, cx);
+        self.recover_missed_releases(event);
         // A pasted path under the pointer shows its picture, in mouse mode
         // too: the card is the pane's own, and a move is the only thing
         // that tells it where the pointer is.
@@ -1616,6 +1633,7 @@ impl TerminalView {
     /// other terminals.
     fn on_mouse_move_out(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         self.end_stale_local_gesture(event, cx);
+        self.recover_missed_releases(event);
         if !self.selecting && !event.modifiers.shift {
             self.report_mouse_motion(event, true);
         }
@@ -1643,10 +1661,27 @@ impl TerminalView {
         }
     }
 
+    /// The buttonless move's recovery of missed releases, run by both move
+    /// handlers before their Shift and selection gates: the presses the
+    /// program holds — whose releases never reached the pane — end with
+    /// the move however it is decorated, for a Shift held over it must
+    /// not keep a press the program already received waiting for a
+    /// release that never comes; the gates still keep the pane's own
+    /// gestures out of the program's new motion. Only where a buttonless
+    /// move means nothing is down: Wayland reports no button after the
+    /// first release of a chord, which is still a held drag.
+    fn recover_missed_releases(&mut self, event: &MouseMoveEvent) {
+        if event.pressed_button.is_none() && cfg!(any(target_os = "macos", target_os = "windows")) {
+            self.report_missed_releases(event.position, event.modifiers);
+        }
+    }
+
     /// Report a pointer move to the program when it asked for mouse
-    /// reporting: the drag motion of a press it holds — with the releases
-    /// of presses whose releases never reached the pane — or the hover
-    /// motion it asked for with nothing held. `outside` tells a move the
+    /// reporting: the drag motion of a press it holds, or the hover
+    /// motion it asked for with nothing held — the releases of presses
+    /// whose releases never reached the pane are the handlers' own
+    /// recovery, run before the gates that keep the pane's own gestures
+    /// from the program. `outside` tells a move the
     /// pointer delivered from beyond the pane's bounds, which only a
     /// drag the program holds is worth reporting: hover stays where the
     /// pointer is, inside the pane, and the pane's own gestures are its
@@ -1680,18 +1715,6 @@ impl TerminalView {
                 .is_none_or(|connection| connection.closing())
         }) {
             return;
-        }
-        // Nothing down while presses are still held: their releases
-        // never reached the pane — let go outside it under a name it
-        // couldn't reconcile (macOS renames a Ctrl+click's buttons),
-        // or while the pane wasn't rendered to hear it — so the
-        // program hears them released at the cell the pointer is at
-        // now, and the move goes on as the hover it is. Only where a
-        // buttonless move means nothing is down: Wayland reports no
-        // button after the first of two releases of a chord, which
-        // is still a held drag.
-        if event.pressed_button.is_none() && cfg!(any(target_os = "macos", target_os = "windows")) {
-            self.report_missed_releases(event.position, event.modifiers);
         }
         let motion_code = self.reported_buttons.motion_code(button);
         let (row, col, _) = self.geometry.borrow().cell_at(event.position);
@@ -4438,6 +4461,67 @@ mod tests {
         writes(&peer, b"\x1b[<2;3;2M\x1b[<34;5;2M");
     }
 
+    /// A press the program receives while the pane's own Shift drag is
+    /// still making its selection — Shift let go of, Right pressed, Left
+    /// still down — must not erase that selection: `selecting` is still
+    /// true and the drag's next Left move has it to extend. A reported
+    /// click still clears a selection the pane finished.
+    #[gpui::test]
+    fn a_reported_press_keeps_the_selection_a_local_drag_is_making(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, peer) = relay_pane(cx);
+        program_enables(&view, &mut cx, &peer, b"\x1b[?1000;1006h");
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        let start = cell_center(&view, &cx, 1, 2);
+        let middle = cell_center(&view, &cx, 1, 6);
+        cx.simulate_mouse_down(start, MouseButton::Left, shift);
+        cx.simulate_mouse_move(middle, Some(MouseButton::Left), shift);
+        assert!(
+            has_selection(&view, &cx),
+            "the Shift gesture did not select"
+        );
+        // Shift is let go of while Left still drags: the Right press is
+        // the program's, reported — and the pane's own gesture goes on.
+        cx.simulate_mouse_down(middle, MouseButton::Right, Modifiers::none());
+        writes(&peer, b"\x1b[<2;7;2M");
+        assert!(
+            has_selection(&view, &cx),
+            "the reported press erased the selection its drag was still making"
+        );
+        // The drag's next move still extends its selection.
+        let end = cell_center(&view, &cx, 1, 8);
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), shift);
+        assert!(
+            view.read_with(&cx, |view, _| {
+                let term = view.term.lock();
+                term.selection
+                    .as_ref()
+                    .and_then(|selection| selection.to_range(&term))
+                    .is_some_and(|range| range.start.col.0 <= 2 && range.end.col.0 >= 8)
+            }),
+            "the drag's next move had no selection to extend"
+        );
+        // The drag's release ends its gesture and keeps the selection it
+        // completed; the press the program holds is released; and the
+        // reported click that follows still clears that selection.
+        cx.simulate_mouse_up(end, MouseButton::Left, shift);
+        assert!(
+            has_selection(&view, &cx),
+            "the drag's release dropped its completed selection"
+        );
+        cx.simulate_mouse_up(end, MouseButton::Right, Modifiers::none());
+        writes(&peer, b"\x1b[<2;9;2m");
+        cx.simulate_mouse_down(end, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+        writes(&peer, b"\x1b[<0;9;2M\x1b[<0;9;2m");
+        assert!(
+            !has_selection(&view, &cx),
+            "the reported click kept the completed selection"
+        );
+    }
+
     /// A renamed release of the pane's own Left gesture — a Shift+Left
     /// selection, with Ctrl added before the button is let go of, so macOS
     /// delivers the release as the right button's — still ends the pane's
@@ -5136,6 +5220,84 @@ mod tests {
         writes(&peer, b"\x1b[<2;5;2m");
         cx.simulate_mouse_move(cell_center(&view, &cx, 1, 6), None, Modifiers::none());
         writes(&peer, b"\x1b[<35;7;2M");
+    }
+
+    /// A buttonless move with Shift held still recovers the releases the
+    /// pane missed: the gates that keep the pane's own gestures from the
+    /// program keep the move's new motion out, but a press the program
+    /// already received must not stay held waiting for a release that
+    /// never comes — the recovery runs before those gates. Without it,
+    /// the next Right press would reach the program as a second down
+    /// before any up.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[gpui::test]
+    fn a_shift_held_buttonless_move_still_releases_a_missed_press(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, peer) = relay_pane(cx);
+        program_enables(&view, &mut cx, &peer, b"\x1b[?1003;1006h");
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        let at = cell_center(&view, &cx, 1, 2);
+        // The press as macOS delivers a Ctrl+click: the right button.
+        cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+        writes(&peer, b"\x1b[<2;3;2M");
+        // The release outside the window, under the left button's name:
+        // one the pane's outside listener can't reconcile — the press
+        // it holds survives it.
+        cx.simulate_mouse_up(
+            outside_the_window(&cx),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        writes(&peer, b"");
+        // The pointer moves over the pane with no button down, Shift
+        // held: the recovery ends the press the program holds, at the
+        // cell the move is at, and the gates keep the Shift move's own
+        // motion from the program.
+        cx.simulate_mouse_move(cell_center(&view, &cx, 1, 4), None, shift);
+        writes(&peer, b"\x1b[<2;5;2m");
+        // Shift let go of: the move that follows is the hover it is, not
+        // the drag of a press the program no longer holds.
+        cx.simulate_mouse_move(cell_center(&view, &cx, 1, 6), None, Modifiers::none());
+        writes(&peer, b"\x1b[<35;7;2M");
+    }
+
+    /// The same recovery from beyond the pane's bounds: a buttonless
+    /// move the window delivers while the pointer is outside the pane,
+    /// Shift held, still ends a press the program holds — at the cell
+    /// the outside position clamps to, the pane's last — and its gates
+    /// still keep the Shift move's own motion out.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[gpui::test]
+    fn a_shift_held_buttonless_move_outside_still_releases_a_missed_press(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, mut cx, peer) = relay_pane(cx);
+        program_enables(&view, &mut cx, &peer, b"\x1b[?1003;1006h");
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        cx.simulate_mouse_down(
+            cell_center(&view, &cx, 1, 2),
+            MouseButton::Right,
+            Modifiers::none(),
+        );
+        writes(&peer, b"\x1b[<2;3;2M");
+        cx.simulate_mouse_up(
+            outside_the_window(&cx),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        writes(&peer, b"");
+        let outside = outside_the_window(&cx);
+        cx.simulate_mouse_move(outside, None, shift);
+        let (columns, lines) = view.read_with(&cx, |view, _| {
+            let geometry = view.geometry.borrow();
+            (geometry.columns, geometry.lines)
+        });
+        writes(&peer, format!("\x1b[<2;{columns};{lines}m").as_bytes());
     }
 
     /// Where the window's leave ends what's held — native Wayland, whose
