@@ -124,6 +124,7 @@ impl EventListener for Listener {
 /// it started in, and whether the pointer has left that cell since. Only
 /// crossing into another cell counts as a drag; a jitter of a few pixels
 /// inside the cell is still the click that opens the link.
+#[derive(Clone)]
 struct LinkGesture {
     cell: (usize, usize),
     moved: bool,
@@ -141,6 +142,53 @@ impl LinkGesture {
     fn release(&self, modifier: bool) -> bool {
         modifier && !self.moved
     }
+}
+
+/// A modifier-press on a link, waiting for its release: the gesture, the
+/// side of the cell pressed, the URL the press looked up, and the pressed
+/// row in the grid's absolute row space — its stable place across
+/// scrolling (the emulator's `lines_evicted`), to compare the release
+/// with, to anchor the drag on the line the user pressed, and to tell
+/// when scrollback has evicted it. The screen and size pressed on — the
+/// alt screen or not, and the grid's columns and lines — tell when the
+/// grid was swapped or reflowed under the held button: the press is
+/// dropped then, as an evicted row is (see [`pressed_line`]).
+#[derive(Clone)]
+struct LinkPress {
+    gesture: LinkGesture,
+    side: Side,
+    url: String,
+    absolute: i64,
+    /// The alt screen or not, and the grid's columns and lines, at the
+    /// press.
+    alt: bool,
+    columns: usize,
+    lines: usize,
+}
+
+/// The terminal-relative line a link press's absolute row names on the
+/// grid as it is now, `None` when that grid is no longer the one the
+/// press landed on or the line is no longer one it holds. Scrollback
+/// evicting the pressed row cancels the press; so does a program swapping
+/// the alt screen in while the button is down — the fresh grid keeps a
+/// scroll state of its own, and the anchor lands past its bottom or, the
+/// other way, on history lines the user never pressed — and a reflow,
+/// whose narrower grid can leave the pressed cell's column past its edge.
+/// Nothing is selected and nothing opens then: no selection anchored on
+/// or URL opened from text the user never pressed, and no copy indexing
+/// past the grid.
+fn pressed_line(term: &Crosswords<Listener>, press: &LinkPress) -> Option<Line> {
+    if term.mode().contains(Mode::ALT_SCREEN) != press.alt
+        || term.columns() != press.columns
+        || term.screen_lines() != press.lines
+        || term.lines_evicted() as i64 > press.absolute
+        || press.gesture.cell.1 >= term.columns()
+    {
+        return None;
+    }
+    let line =
+        Line((press.absolute - term.lines_evicted() as i64 - term.history_size() as i64) as i32);
+    (line <= term.bottommost_line()).then_some(line)
 }
 
 /// Where the grid was last painted; shared with the paint closure so mouse
@@ -271,12 +319,8 @@ pub struct TerminalView {
     /// interface size or the terminal font changes.
     cell: Option<(Pixels, SharedString, CellMetrics)>,
     selecting: bool,
-    /// A modifier-press on a link, waiting for its release: the gesture,
-    /// the side pressed, the URL looked up, and the pressed row in the grid's
-    /// absolute row space — its stable place across scrolling (the emulator's
-    /// `lines_evicted`), to compare the release with, to anchor the drag on
-    /// the line the user pressed, and to tell when scrollback has evicted it.
-    link_press: Option<(LinkGesture, Side, String, i64)>,
+    /// A modifier-press on a link, waiting for its release.
+    link_press: Option<LinkPress>,
     /// The text each viewport row showed in the pane's last painted frame,
     /// with each character's starting column: a link press opens only
     /// what the frame on screen painted, so it compares this with the
@@ -1424,11 +1468,22 @@ impl TerminalView {
                     // The pressed row in the grid's absolute row space,
                     // which scrolling keeps stable: to tell, at release and
                     // drag time, which line was pressed and whether
-                    // scrollback has since evicted it.
+                    // scrollback has since evicted it. The screen and size
+                    // pressed on tell when a program swapped the alt screen
+                    // in, or the grid reflowed, while the button was down.
                     let absolute = term.lines_evicted() as i64
                         + term.history_size() as i64
                         + i64::from(point.row.0);
-                    (LinkGesture::new((row, col)), side, url, absolute)
+                    let mode = term.mode();
+                    LinkPress {
+                        gesture: LinkGesture::new((row, col)),
+                        side,
+                        url,
+                        absolute,
+                        alt: mode.contains(Mode::ALT_SCREEN),
+                        columns: term.columns(),
+                        lines: term.screen_lines(),
+                    }
                 })
         } else {
             None
@@ -1465,8 +1520,8 @@ impl TerminalView {
             self.link_press = None;
         }
         let cell = self.grid_cell(event.position);
-        if let Some((gesture, ..)) = self.link_press.as_mut() {
-            gesture.track(cell);
+        if let Some(press) = self.link_press.as_mut() {
+            press.gesture.track(cell);
         }
         // A drag out of a link press anchors the selection on the line the
         // press recorded, where the grid holds it now: output since the
@@ -1474,40 +1529,38 @@ impl TerminalView {
         // pressed line, or up past it at the live bottom — so the pressed
         // viewport row can by then show other text. The recorded absolute
         // row says which line the user pressed; scrollback can even have
-        // evicted it, and the drag is cancelled then, rather than anchored
-        // on text the user never pressed.
+        // evicted it, or the grid been swapped or reflowed under the held
+        // button, and the drag is cancelled then, rather than anchored on
+        // text the user never pressed.
         let press = self
             .link_press
             .as_ref()
-            .filter(|(gesture, ..)| gesture.moved)
+            .filter(|press| press.gesture.moved)
             .filter(|_| event.pressed_button == Some(MouseButton::Left) && !self.selecting)
-            .map(|(gesture, side, _, absolute)| (gesture.cell, *side, *absolute));
-        if let Some(((_, col), side, absolute)) = press {
-            let evicted = {
+            .cloned();
+        if let Some(press) = press {
+            let anchored = {
                 let mut term = self.term.lock();
                 // The pressed line's terminal-relative row now that output
                 // has scrolled the grid: the absolute row minus what
                 // scrollback has since evicted and what sits in history.
-                // The eviction check keeps it a row the grid still holds —
-                // the oldest row of history at the least.
-                let anchor = Line(
-                    (absolute - term.lines_evicted() as i64 - term.history_size() as i64) as i32,
-                );
-                if term.lines_evicted() as i64 <= absolute {
+                // `None` — the line evicted, or the grid swapped (its
+                // fresh scroll state leaves the anchor past its bottom or,
+                // the other way, on lines never pressed) or reflowed past
+                // the pressed cell's column — drops the press, as an
+                // evicted row does.
+                pressed_line(&term, &press).map(|anchor| {
                     term.selection = Some(Selection::new(
                         SelectionType::Simple,
-                        Pos::new(anchor, Column(col)),
-                        side,
+                        Pos::new(anchor, Column(press.gesture.cell.1)),
+                        press.side,
                     ));
-                    false
-                } else {
-                    true
-                }
+                })
             };
-            if evicted {
-                self.link_press = None;
-            } else {
+            if anchored.is_some() {
                 self.selecting = true;
+            } else {
+                self.link_press = None;
             }
         }
         if !self.selecting {
@@ -1548,7 +1601,7 @@ impl TerminalView {
     }
 
     fn on_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some((gesture, _, url, absolute)) = self.link_press.take() {
+        if let Some(press) = self.link_press.take() {
             // The release compares the cell it lands on and the absolute
             // grid line the press recorded — output while the pointer is
             // down can grow the display offset under a pinned viewport, so
@@ -1557,7 +1610,9 @@ impl TerminalView {
             // released position and re-runs the painted check over one
             // lock, so a scrollback clear or output in between can't leave
             // the lookup a point the grid no longer has, or open a token
-            // the pane never painted.
+            // the pane never painted. A grid swapped in mid-press — the alt
+            // screen, a reflow — drops the press the same way: nothing
+            // opens from a grid the user never pressed on.
             let geometry = self.geometry.borrow();
             let inside = geometry.contains(event.position);
             let (row, col, _) = geometry.cell_at(event.position);
@@ -1567,16 +1622,17 @@ impl TerminalView {
             let released_absolute = term.lines_evicted() as i64
                 + term.history_size() as i64
                 + i64::from(released.row.0);
-            let opens = gesture.release(
+            let opens = press.gesture.release(
                 event.modifiers.secondary(cx) && !event.modifiers.shift && !event.modifiers.alt,
             ) && inside
-                && (row, col) == gesture.cell
-                && released_absolute == absolute
-                && links::link_at(&term, released).as_deref() == Some(url.as_str())
+                && (row, col) == press.gesture.cell
+                && released_absolute == press.absolute
+                && pressed_line(&term, &press).is_some()
+                && links::link_at(&term, released).as_deref() == Some(press.url.as_str())
                 && self.painted_link(&mut term, row, col);
             drop(term);
             if opens {
-                external::open(&url, cx);
+                external::open(&press.url, cx);
             }
             if !self.selecting {
                 return;
@@ -1936,7 +1992,7 @@ struct PaintedRow {
 /// character's second cell paints nothing; a cell the pane paints blank —
 /// never written, a tab, one carrying only a background, an image
 /// placeholder — shows the space it paints; combining marks follow their
-/// character.
+/// character, naming its column, so `cols` stays index-aligned with `text`.
 fn painted_rows(term: &Crosswords<Listener>, rows: &[Row<Square>]) -> Vec<PaintedRow> {
     rows.iter()
         .map(|cells| {
@@ -1961,6 +2017,13 @@ fn painted_rows(term: &Crosswords<Listener>, rows: &[Row<Square>]) -> Vec<Painte
                     .extras_id_checked()
                     .and_then(|id| term.grid.extras_table.get(id))
                 {
+                    // Each mark follows its character in `text` and names
+                    // the character's cell in `cols`, so a column's index
+                    // finds the token around the character at that
+                    // column, not one as many marks further left.
+                    painted
+                        .cols
+                        .resize(painted.cols.len() + extra.zerowidth.len(), col);
                     painted.text.extend(extra.zerowidth.iter().copied());
                 }
             }
@@ -3068,6 +3131,75 @@ mod tests {
         assert_eq!(cx.opened_url().as_deref(), Some("https://other.test/yyy"));
     }
 
+    /// A combining mark before a URL must not shift what a press compares:
+    /// a rewrite the pane hasn't painted stays unopened even when the
+    /// columns around it still line up.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_press_on_a_url_replaced_after_a_combining_mark_opens_nothing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::InputEvent as _;
+
+        // ✔️ paints one cell, its variation selector a zero-width mark on
+        // it: the URL begins two cells in.
+        let (view, mut cx, origin, cell) = link_pane(cx, "✔\u{fe0f} https://old.test/x end");
+        let at = cell_center(origin, cell, 2.);
+        let modifier = link_modifier(&mut cx);
+        cx.update(|window, cx| {
+            // Output rewrites the URL the pane still shows — the mark and
+            // the space before it unchanged — and the damage event arrives,
+            // all before the repaint.
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(&mut *term, "\r✔\u{fe0f} https://new.test/y ".as_bytes());
+            drop(term);
+            view.update(cx, |view, cx| {
+                view.on_term_event(RioEvent::TerminalDamaged(0), cx)
+            });
+            window.dispatch_event(
+                gpui_kit::MouseDownEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::MouseUpEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url(),
+            None,
+            "the rewrite the pane hasn't painted opens nothing"
+        );
+    }
+
+    /// A combining mark before a URL doesn't stop a click on it either:
+    /// the URL the pane painted and still shows opens, mark and all.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_click_on_an_unchanged_url_after_a_combining_mark_opens_it(cx: &mut gpui::TestAppContext) {
+        let (_, mut cx, origin, cell) = link_pane(cx, "✔\u{fe0f} https://example.test/x end");
+        let at = cell_center(origin, cell, 2.);
+        let modifier = link_modifier(&mut cx);
+        cx.simulate_click(at, modifier);
+        assert_eq!(cx.opened_url().as_deref(), Some("https://example.test/x"));
+    }
+
     /// Output on another row since the pane's last paint — a spinner
     /// ticking under a URL that stays put — doesn't stop a ⌘-click on that
     /// URL: the press opens the link the screen shows.
@@ -3380,6 +3512,67 @@ mod tests {
         assert_eq!(cx.opened_url(), None, "the evicted press opens nothing");
         let selected = cx.update(|_, cx| view.read(cx).term.lock().selection_to_string());
         assert_eq!(selected, None, "the evicted press anchors no selection");
+    }
+
+    /// A program taking the alt screen while a link press's button is held
+    /// cancels the drag: the alt grid keeps a scroll state of its own, so
+    /// the pressed absolute row — measured in the primary screen's — can
+    /// land past the alt grid's bottom, where the selection can't anchor
+    /// and a copy would index past the grid.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_drag_from_a_link_press_that_swapped_to_the_alt_screen_selects_nothing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, mut cx, origin, cell) = link_pane(cx, "see https://example.test/x end");
+        let lines = cx.update(|_, cx| view.read(cx).geometry.borrow().lines);
+        // A URL well down the scrollback's absolute row space, still on
+        // screen: hundreds of lines fed before it, two after it, so its
+        // absolute row sits far past the bottom of any grid the alt
+        // screen could swap in.
+        cx.update(|_, cx| {
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(
+                &mut *term,
+                format!("\r\n{}", "old line here\r\n".repeat(400)).as_bytes(),
+            );
+            parser.advance(&mut *term, b"go https://example.test/x\r\n");
+            parser.advance(&mut *term, b"tail line one\r\ntail line two");
+        });
+        // The pane paints the screen the press lands on.
+        cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        // The URL shows three rows above the pane's bottom.
+        let url_row = lines - 3;
+        let at = origin + point(cell.width * 3.5, cell.height * (url_row as f32 + 0.5));
+        let along = origin + point(cell.width * 10.5, cell.height * (url_row as f32 + 0.5));
+        let modifier = link_modifier(&mut cx);
+        cx.simulate_mouse_down(at, gpui_kit::MouseButton::Left, modifier);
+        // A full-screen program takes the alt screen while the button is
+        // down — the feed path the PTY delivers it by.
+        cx.update(|_, cx| {
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(&mut *term, b"\x1b[?1049h");
+            drop(term);
+            view.update(cx, |view, cx| {
+                view.on_term_event(RioEvent::TerminalDamaged(0), cx)
+            });
+        });
+        cx.simulate_mouse_move(along, gpui_kit::MouseButton::Left, modifier);
+        cx.simulate_mouse_up(along, gpui_kit::MouseButton::Left, modifier);
+        assert_eq!(cx.opened_url(), None, "the swapped press opens nothing");
+        // ⌘C reads the selection: it must not index past the alt grid.
+        let selected = cx.update(|_, cx| view.read(cx).term.lock().selection_to_string());
+        assert_eq!(
+            selected, None,
+            "a press whose grid was swapped anchors no selection"
+        );
     }
 
     /// An OSC 8 link whose destination is not a web page opens nothing,
