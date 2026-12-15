@@ -1650,6 +1650,7 @@ mod tests {
                     last_stamp: 0,
                     workspace_order_view: Default::default(),
                     machine_order_views: HashMap::new(),
+                    workspace_cycle: None,
                     overlay: None,
                     floating_terminal: None,
                     web_shown: Default::default(),

@@ -16,13 +16,17 @@
 //! them, and stable across a drag's reorder, which indices are not; a
 //! session's id, stable across the re-served lists a `sessions` message
 //! brings — the freeze follows identities, not positions, re-keys in
-//! place when a workspace is renamed, and outlives the `hover(false)`
-//! gpui reports when a drag starts, until the drag ends; rows that
-//! come while it holds append at the end, in arrival order — a
-//! machine's sessions, as their re-served list brings them. Manual never
-//! freezes: nothing can move a row there on its own — a workspace moves
-//! only by the user's own drag, and a machine's sessions only by their
-//! server's own list, which is the order Manual asks for there.
+//! place when a workspace is renamed, drops a deleted workspace's name
+//! with its row, keeps a row that arrives at the place it first drew,
+//! and outlives the `hover(false)` gpui reports when a
+//! drag starts, until the drag ends; rows that come while it holds
+//! append at the end, in arrival order — a machine's sessions in the
+//! order their machine's lists first brought them. Manual never freezes:
+//! nothing can move a row there on its own — a workspace moves only by
+//! the user's own drag, and a machine's sessions only by their server's
+//! own list, which is the order Manual asks for there. A run of Next /
+//! Previous walks one order, the one drawn when the run began
+//! ([`Workspace::step_workspace`]).
 
 use gentle_core::remote_machines;
 use gentle_core::workspaces::{
@@ -194,24 +198,27 @@ impl Workspace {
     /// switched back to Manual: the new order applies at once, even under
     /// the pointer. Manual drops any freeze a sorted order had engaged:
     /// its drawn order is the saved one and only the user's own actions
-    /// move rows; a machine's sessions follow their server's list, which
-    /// is the order Manual asks for there.
+    /// move rows — a machine's sessions follow their server's list, which
+    /// is the order Manual asks for there. A keyboard cycle's captured
+    /// order describes the setting it began under, so the change ends the
+    /// run. The Workspace always repaints: unfrozen, the frozen view
+    /// compares the new order against itself and so cannot report the
+    /// change it must draw.
     pub(super) fn workspace_order_changed(&mut self, cx: &mut Context<Self>) {
+        self.workspace_cycle = None;
         let keys = self.workspace_order_keys();
         let fresh = self.fresh_workspace_order(cx);
         let sorted = choice(cx) != WorkspaceOrder::Manual;
-        let mut moved = self.workspace_order_view.changed(sorted, &keys, &fresh);
+        self.workspace_order_view.changed(sorted, &keys, &fresh);
         for (fingerprint, ids, fresh, _listed) in self.fresh_machines(cx) {
             if let Some(view) = self.machine_order_views.get_mut(&fingerprint) {
-                moved |= view.order.changed(sorted, &ids, &fresh);
+                view.order.changed(sorted, &ids, &fresh);
             }
         }
         if !sorted {
             self.machine_order_views = HashMap::new();
         }
-        if moved {
-            cx.notify();
-        }
+        cx.notify();
     }
 
     /// The order `machine`'s sessions are drawn in: what the setting and
@@ -220,10 +227,13 @@ impl Workspace {
     /// connected while the pointer was already over gets its frozen view
     /// here, on its first draw, the hover that freezes having passed
     /// before it connected, and a list re-served while its view is
-    /// frozen appends the sessions that came at the end, in arrival
-    /// order ([`MachineOrderView::arrived`]). Manual keeps the server's
-    /// order without freezing and without walking the sessions' stamps:
-    /// its rows move only when their server moves them.
+    /// frozen appends the sessions that came at the end, in the order
+    /// the machine's lists first brought them
+    /// ([`MachineOrderView::arrived`], recorded as each list arrives,
+    /// so a list that lands before the next draw cannot reorder an
+    /// earlier arrival). Manual keeps the server's order without
+    /// freezing and without walking the sessions' stamps: its rows move
+    /// only when their server moves them.
     pub(super) fn machine_session_order(
         &mut self,
         machine: &remote::Machine,
@@ -248,7 +258,7 @@ impl Workspace {
         }
         match self.machine_order_views.get_mut(&machine.saved.fingerprint) {
             Some(view) => {
-                view.arrived(machine.sessions_listed(), &ids);
+                view.arrived(machine.sessions_listed(), machine.session_arrivals());
                 view.order.drawn(&ids, &fresh)
             }
             None => fresh,
@@ -284,11 +294,16 @@ impl Workspace {
 
 /// A machine's frozen session order ([`FrozenOrder`]) with the
 /// generation of its session list (`sessions_listed`) the frozen rows
-/// have taken their arrivals from: a list re-served while the freeze
-/// holds appends the sessions that came at the end, in arrival order,
-/// in place of the fresh order's re-sort, which would otherwise move a
-/// row already drawn under the pointer when a later arrival sorts ahead
-/// of an earlier one.
+/// last read their arrivals at: a list re-served while the freeze
+/// holds appends the sessions that came at the end, in the order the
+/// machine's lists first brought them, in place of the fresh order's
+/// re-sort, which would otherwise move a row already drawn under the
+/// pointer when a later arrival sorts ahead of an earlier one. A
+/// session that leaves the list drops from the drawn rows while it is
+/// gone and, its id being the session itself rather than a name a new
+/// row could reuse, takes its frozen place back when its server lists
+/// it again — unlike a deleted workspace, whose recycled name never
+/// passes its place on ([`FrozenOrder::removed`]).
 pub(super) struct MachineOrderView {
     order: FrozenOrder<String>,
     listed: u64,
@@ -307,13 +322,18 @@ impl MachineOrderView {
     }
 
     /// The machine's list was re-served: the sessions that came append
-    /// at the end of the frozen rows, in arrival order — the order the
-    /// list itself gives, the sessions never moving within it.
-    fn arrived(&mut self, listed: u64, ids: &[String]) {
+    /// at the end of the frozen rows, in the order the machine's lists
+    /// first brought them ([`Machine::session_arrivals`], recorded as
+    /// each list arrives) — never the latest list's own order, which a
+    /// list that lands before the next draw would otherwise impose on
+    /// sessions that arrived earlier, and never the fresh order's
+    /// re-sort, which would move a row already drawn under the pointer
+    /// when a later arrival sorts ahead of an earlier one.
+    fn arrived(&mut self, listed: u64, arrivals: &[String]) {
         if listed == self.listed {
             return;
         }
-        for id in ids {
+        for id in arrivals {
             self.order.arrived(id);
         }
         self.listed = listed;

@@ -719,6 +719,11 @@ pub struct Workspace {
     /// ([`workspace_order`]): its view also keeps the generation of the
     /// machine's session list it took its arrivals from.
     machine_order_views: HashMap<String, workspace_order::MachineOrderView>,
+    /// The order a run of Next / Previous workspace is walking, captured
+    /// when the run began: a visit updates the stamps the sorted orders
+    /// read, so each step would otherwise re-sort the list under itself
+    /// ([`Workspace::step_workspace`]). `None` outside a run.
+    workspace_cycle: Option<Vec<usize>>,
 }
 
 impl EventEmitter<WorkspaceEvent> for Workspace {}
@@ -871,6 +876,7 @@ impl Workspace {
             last_stamp: 0,
             workspace_order_view: Default::default(),
             machine_order_views: HashMap::new(),
+            workspace_cycle: None,
             overlay: None,
             floating_terminal: None,
             web_shown: Default::default(),

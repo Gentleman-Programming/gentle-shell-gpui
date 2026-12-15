@@ -5527,4 +5527,318 @@ mod tests {
             "leaving applies the fresh order"
         );
     }
+
+    /// A machine's arrivals keep the order its lists first brought them
+    /// in — recorded as each list arrives on the machine, never taken
+    /// from the latest list alone: a re-serve that lands before the
+    /// next draw cannot reorder an earlier arrival, so drawing between
+    /// two lists and not drawing until the second one both append the
+    /// sessions in the order they came. A session that leaves the list
+    /// drops from the rows while it is gone and takes its frozen place
+    /// back when its server lists it again — its id is the session
+    /// itself, not a name a new row could reuse. (Like the module, the
+    /// test is `cfg(all(test, unix))`: its relay harness, `recorded` and
+    /// `server_side`, talks over UnixStream pairs.)
+    #[gpui_kit::test]
+    fn machine_arrivals_keep_the_order_their_lists_first_brought(cx: &mut TestAppContext) {
+        use crate::features::workspace::workspace_order;
+        use gentle_core::remote_machines::TailnetAddress;
+        use gentle_core::workspaces::WorkspaceOrder;
+        use gpui_kit::VisualTestContext;
+        use pi_rpc::remote::relay::Activity;
+
+        // The re-served lists arrive on the machine connection's own
+        // reader thread.
+        cx.executor().allow_parking();
+
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-session-listed-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let space = Space::new("app".into(), scratch.0.clone());
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        let saved =
+            SavedMachine::over_tailnet(&TailnetAddress::parse("tailscale://127.0.0.1").unwrap());
+        let fingerprint = saved.fingerprint.clone();
+        let doing = |id: &str, state: Activity, since: u64| SessionInfo {
+            activity: Some(state),
+            since: Some(since),
+            ..SessionInfo::named(id, id)
+        };
+        cx.update(|_, cx| {
+            remote::load(Some(store), Some(dir), false, cx);
+            let (connection, _) = recorded();
+            remote::serve_machine(
+                saved,
+                connection,
+                &pi_rpc::remote::plain::hello(),
+                vec![doing("old", Activity::Working, 900)],
+                cx,
+            );
+            cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity));
+        });
+        let order = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |ws, cx| {
+                let machine = &remote::get(cx).unwrap().machines()[0];
+                ws.machine_session_order(machine, cx)
+            })
+        };
+        // The pointer over the sidebar freezes the rows as drawn.
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(true, cx));
+        assert_eq!(order(&mut cx), vec![0]);
+        // Two lists land before the next draw: one that brings `first`,
+        // then one that inserts `second` ahead of it in the list. The
+        // arrivals still append in the order they came — `first`
+        // before `second` — never in the latest list's own order.
+        let (ours, server) = server_side();
+        cx.update(|_, cx| {
+            remote::reconnect(
+                &fingerprint,
+                Some(ours),
+                &pi_rpc::remote::plain::hello(),
+                cx,
+            )
+        });
+        server
+            .send(&pi_rpc::remote::relay::sessions(&[
+                doing("old", Activity::Working, 900),
+                doing("first", Activity::Working, 100),
+            ]))
+            .unwrap();
+        // The message is read on the connection's own thread; no draw
+        // happens between the two lists.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while cx.update(|_, cx| {
+            remote::get(cx)
+                .unwrap()
+                .machines()
+                .iter()
+                .find(|machine| machine.saved.fingerprint == fingerprint)
+                .unwrap()
+                .sessions_listed()
+        }) < 2
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the new sessions message never arrived"
+            );
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let (ours, server) = server_side();
+        cx.update(|_, cx| {
+            remote::reconnect(
+                &fingerprint,
+                Some(ours),
+                &pi_rpc::remote::plain::hello(),
+                cx,
+            )
+        });
+        server
+            .send(&pi_rpc::remote::relay::sessions(&[
+                doing("old", Activity::Working, 900),
+                doing("second", Activity::Working, 200),
+                doing("first", Activity::Working, 100),
+            ]))
+            .unwrap();
+        // The message is read on the connection's own thread.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while cx.update(|_, cx| {
+            remote::get(cx)
+                .unwrap()
+                .machines()
+                .iter()
+                .find(|machine| machine.saved.fingerprint == fingerprint)
+                .unwrap()
+                .sessions_listed()
+        }) < 3
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the new sessions message never arrived"
+            );
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            order(&mut cx),
+            vec![0, 2, 1],
+            "the arrivals append in the order their lists brought them, \
+             not the latest list's own order"
+        );
+        // Drawing between the lists gives the same: a list that brings
+        // `third` draws it, and one that lands before the next draw and
+        // inserts `fourth` ahead of it still appends `fourth` after it.
+        let (ours, server) = server_side();
+        cx.update(|_, cx| {
+            remote::reconnect(
+                &fingerprint,
+                Some(ours),
+                &pi_rpc::remote::plain::hello(),
+                cx,
+            )
+        });
+        server
+            .send(&pi_rpc::remote::relay::sessions(&[
+                doing("old", Activity::Working, 900),
+                doing("third", Activity::Working, 300),
+                doing("second", Activity::Working, 200),
+                doing("first", Activity::Working, 100),
+            ]))
+            .unwrap();
+        // The message is read on the connection's own thread.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while cx.update(|_, cx| {
+            remote::get(cx)
+                .unwrap()
+                .machines()
+                .iter()
+                .find(|machine| machine.saved.fingerprint == fingerprint)
+                .unwrap()
+                .sessions_listed()
+        }) < 4
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the new sessions message never arrived"
+            );
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            order(&mut cx),
+            vec![0, 3, 2, 1],
+            "an arrival the draw saw appends just the same"
+        );
+        let (ours, server) = server_side();
+        cx.update(|_, cx| {
+            remote::reconnect(
+                &fingerprint,
+                Some(ours),
+                &pi_rpc::remote::plain::hello(),
+                cx,
+            )
+        });
+        server
+            .send(&pi_rpc::remote::relay::sessions(&[
+                doing("old", Activity::Working, 900),
+                doing("fourth", Activity::Working, 400),
+                doing("third", Activity::Working, 300),
+                doing("second", Activity::Working, 200),
+                doing("first", Activity::Working, 100),
+            ]))
+            .unwrap();
+        // The message is read on the connection's own thread.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while cx.update(|_, cx| {
+            remote::get(cx)
+                .unwrap()
+                .machines()
+                .iter()
+                .find(|machine| machine.saved.fingerprint == fingerprint)
+                .unwrap()
+                .sessions_listed()
+        }) < 5
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the new sessions message never arrived"
+            );
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            order(&mut cx),
+            vec![0, 4, 3, 2, 1],
+            "the arrival the skipped draw never saw appends after the earlier one"
+        );
+        // A session that leaves the list drops from the rows while it
+        // is gone — `second` here.
+        let (ours, server) = server_side();
+        cx.update(|_, cx| {
+            remote::reconnect(
+                &fingerprint,
+                Some(ours),
+                &pi_rpc::remote::plain::hello(),
+                cx,
+            )
+        });
+        server
+            .send(&pi_rpc::remote::relay::sessions(&[
+                doing("old", Activity::Working, 900),
+                doing("third", Activity::Working, 300),
+                doing("first", Activity::Working, 100),
+            ]))
+            .unwrap();
+        // The message is read on the connection's own thread.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while cx.update(|_, cx| {
+            remote::get(cx)
+                .unwrap()
+                .machines()
+                .iter()
+                .find(|machine| machine.saved.fingerprint == fingerprint)
+                .unwrap()
+                .sessions_listed()
+        }) < 6
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the new sessions message never arrived"
+            );
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            order(&mut cx),
+            vec![0, 2, 1],
+            "the session that left the list drops from the rows"
+        );
+        // And it takes its frozen place back when its server lists it
+        // again — the same session, not a new arrival at the end.
+        let (ours, server) = server_side();
+        cx.update(|_, cx| {
+            remote::reconnect(
+                &fingerprint,
+                Some(ours),
+                &pi_rpc::remote::plain::hello(),
+                cx,
+            )
+        });
+        server
+            .send(&pi_rpc::remote::relay::sessions(&[
+                doing("old", Activity::Working, 900),
+                doing("second", Activity::Working, 200),
+                doing("third", Activity::Working, 300),
+                doing("first", Activity::Working, 100),
+            ]))
+            .unwrap();
+        // The message is read on the connection's own thread.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while cx.update(|_, cx| {
+            remote::get(cx)
+                .unwrap()
+                .machines()
+                .iter()
+                .find(|machine| machine.saved.fingerprint == fingerprint)
+                .unwrap()
+                .sessions_listed()
+        }) < 7
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the new sessions message never arrived"
+            );
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            order(&mut cx),
+            vec![0, 3, 1, 2],
+            "the session that came back takes its frozen place, not a new one"
+        );
+    }
 }

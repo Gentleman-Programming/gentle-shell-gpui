@@ -37,6 +37,9 @@ impl Workspace {
         // A workspace that comes while the sidebar's order is frozen
         // appends at the end of the frozen rows, in arrival order.
         self.workspace_order_view.arrived(&name);
+        // The list changed: a keyboard cycle's captured order no longer
+        // describes it.
+        self.workspace_cycle = None;
         self.spaces.push(Space::new(name, root));
         self.spaces.len() - 1
     }
@@ -159,6 +162,10 @@ impl Workspace {
         // A rename left by switching keeps its name, like a blur.
         self.finish_workspace_rename(true, window, cx);
         let changed = index != self.current;
+        // Another switch (a click, the palette, workspace N) ends a run of
+        // Next / Previous: the next step starts a new one from the order
+        // drawn then.
+        self.workspace_cycle = None;
         self.current = index;
         if !self.spaces[index].tabs.is_empty() {
             let active = self.spaces[index].active;
@@ -181,14 +188,22 @@ impl Workspace {
     }
 
     /// Next / previous workspace in the drawn order, wrapping around; with
-    /// zero or one workspace nothing changes.
+    /// zero or one workspace nothing changes. A run of them walks the
+    /// order drawn when it began: a visit updates the stamp the sorted
+    /// orders read, so each step would otherwise re-sort the list it is
+    /// walking (under Last activity, Next, Next would bounce between two
+    /// workspaces and never reach the third). Any other switch, a change
+    /// in the workspace list or in the order setting ends the run.
     pub(super) fn step_workspace(
         &mut self,
         forward: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let drawn = self.drawn_workspace_order(cx);
+        let drawn = self
+            .workspace_cycle
+            .take()
+            .unwrap_or_else(|| self.drawn_workspace_order(cx));
         let Some(at) = drawn.iter().position(|&index| index == self.current) else {
             return;
         };
@@ -197,6 +212,8 @@ impl Workspace {
             && let Some(&index) = drawn.get(next)
         {
             self.switch_workspace(index, window, cx);
+            // The switch above ends the run; this step keeps it going.
+            self.workspace_cycle = Some(drawn);
         }
     }
 
@@ -459,6 +476,13 @@ impl Workspace {
             self.switch_workspace(next, window, cx);
         }
         let space = self.spaces.remove(index);
+        // The freeze keys rows by name: the deleted workspace's name
+        // leaves it with the row, so a workspace that later reuses the
+        // name appends instead of taking the gone row's frozen place.
+        self.workspace_order_view.removed(&space.name);
+        // The list changed: a keyboard cycle's captured order no longer
+        // describes it.
+        self.workspace_cycle = None;
         self.remember_folder(space.root.clone());
         self.forget_closed_in(index);
         for tab in space.tabs {
@@ -512,6 +536,9 @@ impl Workspace {
             return;
         }
         self.close_popups(window, cx);
+        // The list is about to move: a keyboard cycle's captured order no
+        // longer describes it.
+        self.workspace_cycle = None;
         let sorted = workspace_order::choice(cx) != WorkspaceOrder::Manual;
         let order = if sorted {
             let drawn = self.drawn_workspace_order(cx);
@@ -1190,5 +1217,152 @@ mod tests {
             let saved = crate::shared::themes::read_key(&path, "workspaceOrder");
             assert_eq!(saved, Some(serde_json::json!("manual")));
         });
+    }
+
+    /// Repeated Next / Previous workspace walk every workspace once per
+    /// round: a visit updates the stamp the sorted orders read, so each
+    /// step would otherwise re-sort the list it is walking (under Last
+    /// activity, Next, Next would bounce between two workspaces and never
+    /// reach the third). A run walks the order drawn when it began; another
+    /// switch, a change in the workspace list or in the order setting ends
+    /// it.
+    #[gpui::test]
+    fn repeated_next_workspace_walks_the_whole_list(cx: &mut TestAppContext) {
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        use crate::features::workspace::workspace_order;
+        let space = |name: &str, last_active: u64| {
+            let mut space = Space::new(name.into(), std::env::temp_dir());
+            space.last_active = last_active;
+            space
+        };
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        with_workspace(
+            cx,
+            vec![space("A", 30), space("B", 20), space("C", 10)],
+            0,
+            |ws, window, cx| {
+                let mut seen = Vec::new();
+                for _ in 0..3 {
+                    ws.on_next_workspace(&NextWorkspace, window, cx);
+                    seen.push(ws.current);
+                }
+                assert_eq!(seen, [1, 2, 0], "a round visits every workspace");
+                for expected in [2, 1] {
+                    ws.on_prev_workspace(&PrevWorkspace, window, cx);
+                    assert_eq!(ws.current, expected);
+                }
+                // Another switch ends the run: the next step starts a new
+                // one from the order drawn then. The stamps say C was
+                // visited last, B before it, A before that.
+                ws.spaces[0].last_active = 1;
+                ws.spaces[1].last_active = 2;
+                ws.spaces[2].last_active = 3;
+                ws.select_workspace(2, window, cx);
+                ws.on_next_workspace(&NextWorkspace, window, cx);
+                assert_eq!(
+                    ws.current, 1,
+                    "the order drawn now (C, B, A), not the ended run's"
+                );
+            },
+        );
+    }
+
+    /// A deleted workspace's name leaves the frozen order with it: a new
+    /// workspace that reuses the name appends at the end instead of taking
+    /// the gone row's frozen place, and a rename onto the name keeps the
+    /// renamed row's place without drawing any row twice.
+    #[gpui::test]
+    fn a_deleted_workspace_leaves_its_frozen_place(cx: &mut TestAppContext) {
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        use crate::features::workspace::workspace_order;
+        let space = |name: &str, last_active: u64| {
+            let mut space = Space::new(name.into(), std::env::temp_dir());
+            space.last_active = last_active;
+            space
+        };
+        cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        // B goes; another B comes: it appends after C, not between A and C.
+        with_workspace(
+            cx,
+            vec![space("A", 30), space("B", 20), space("C", 10)],
+            0,
+            |ws, window, cx| {
+                ws.workspace_order_hover(true, cx);
+                ws.delete_workspace(1, window, cx);
+                ws.push_space(Some("B".into()), std::env::temp_dir());
+                assert_eq!(
+                    ws.drawn_workspace_order(cx),
+                    vec![0, 1, 2],
+                    "A, C, then the new B — not the deleted B's place"
+                );
+            },
+        );
+        // B goes; A is renamed to B: A's row keeps its place, once.
+        with_workspace(
+            cx,
+            vec![space("A", 30), space("B", 20), space("C", 10)],
+            0,
+            |ws, window, cx| {
+                ws.workspace_order_hover(true, cx);
+                ws.delete_workspace(1, window, cx);
+                ws.rename_workspace(0, "B".into(), cx);
+                assert_eq!(
+                    ws.drawn_workspace_order(cx),
+                    vec![0, 1],
+                    "the renamed row keeps its place, each row once"
+                );
+                assert_eq!(ws.spaces[0].name, "B");
+            },
+        );
+    }
+
+    /// Changing the order setting with the pointer outside the sidebar
+    /// repaints the workspace: unfrozen, the frozen view compares the new
+    /// order against itself and so cannot report the change it must draw.
+    #[gpui::test]
+    fn an_order_setting_change_repaints_without_a_freeze(cx: &mut TestAppContext) {
+        use std::cell::Cell;
+
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        use crate::features::workspace::workspace_order;
+        let space = |name: &str, last_active: u64| {
+            let mut space = Space::new(name.into(), std::env::temp_dir());
+            space.last_active = last_active;
+            space
+        };
+        let captured: Rc<RefCell<Option<Entity<Workspace>>>> = Rc::default();
+        let out = captured.clone();
+        let sink = out.clone();
+        with_workspace(
+            cx,
+            vec![space("A", 10), space("B", 20)],
+            0,
+            move |_, _window, cx| {
+                // No pointer ever entered the sidebar, so no freeze holds.
+                *sink.borrow_mut() = Some(cx.entity());
+            },
+        );
+        drop(out);
+        let workspace = captured.borrow_mut().take().unwrap();
+        let notified = Rc::new(Cell::new(0usize));
+        let seen = notified.clone();
+        // Kept alive past the update: the notify it observes is an
+        // effect, flushed when the update ends.
+        let mut _subscription = None;
+        cx.update(|cx| {
+            _subscription = Some(cx.observe(&workspace, move |_, _| seen.set(seen.get() + 1)));
+            // The setting changes, to an order that differs from the
+            // drawn one: B is the more active one, so it comes first.
+            cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity));
+            workspace.update(cx, |ws, cx| ws.workspace_order_changed(cx));
+        });
+        assert_eq!(
+            notified.get(),
+            1,
+            "the observer repaints even without a frozen snapshot"
+        );
     }
 }
