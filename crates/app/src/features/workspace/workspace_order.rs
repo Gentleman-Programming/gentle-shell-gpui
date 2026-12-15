@@ -44,7 +44,12 @@
 //! order Manual asks for there; rows that come while it holds append at
 //! the end, in arrival order — a machine's sessions in the order their
 //! machine's lists first brought them, so a list that lands before the
-//! next draw never reorders an earlier arrival. A run of Next /
+//! next draw never reorders an earlier arrival — and a machine whose
+//! list goes empty while its rows are frozen keeps the view through
+//! every rebuild: the sessions that come back draw in the order they
+//! froze in, not the one their returning list sorts them into, while
+//! a machine with no view yet — one still connecting, or one whose
+//! list came in empty — waits for rows before freezing. A run of Next /
 //! Previous walks one order, the one drawn when the run began
 //! ([`Workspace::step_workspace`]).
 
@@ -172,8 +177,9 @@ impl Workspace {
     /// it consumed may never report again. The hover gpui reports after
     /// a drag's mouse-up over the sidebar is no pointer entry: a
     /// machine's view that exists keeps the freeze the drag retained —
-    /// only a machine that connected meanwhile gets a fresh one, and a
-    /// machine gone drops its view.
+    /// one whose list is temporarily empty included — only a machine
+    /// that connected meanwhile gets a fresh one, and a machine gone
+    /// drops its view.
     pub(super) fn workspace_order_hover(&mut self, over: bool, cx: &mut Context<Self>) {
         if over && self.workspace_order_pointer_left_window {
             // A repaint hit-tested the last in-window position — still
@@ -220,9 +226,24 @@ impl Workspace {
                         .machine_order_drawn
                         .get(&fingerprint)
                         .map_or(&[][..], Vec::as_slice);
-                    let mut view = views
-                        .remove(&fingerprint)
-                        .unwrap_or_else(|| MachineOrderView::new(&keys, painted, &fresh));
+                    let mut view = match views.remove(&fingerprint) {
+                        Some(view) => view,
+                        // A machine with no rows to hold — one still
+                        // connecting, or one whose list came in
+                        // empty — gets no new view: a freeze made
+                        // over its empty order would show its first
+                        // list with sessions in the order the
+                        // server brought them instead of the
+                        // setting's, so the view waits for the first
+                        // list that has rows and engages on the draw
+                        // after it. A view that already holds
+                        // survives the empty list: the machine's
+                        // rows froze under the pointer, and the
+                        // sessions that come back keep the order
+                        // they froze in.
+                        None if keys.is_empty() => continue,
+                        None => MachineOrderView::new(&keys, painted, &fresh),
+                    };
                     moved |= view.pointer(true, false, true, &keys, painted, &fresh);
                     self.machine_order_views.insert(fingerprint, view);
                 }
@@ -297,9 +318,15 @@ impl Workspace {
                     .machine_order_drawn
                     .get(&fingerprint)
                     .map_or(&[][..], Vec::as_slice);
-                let mut view = views
-                    .remove(&fingerprint)
-                    .unwrap_or_else(|| MachineOrderView::new(&keys, painted, &fresh));
+                let mut view = match views.remove(&fingerprint) {
+                    Some(view) => view,
+                    // As the entry's rebuild ([`Self::workspace_order_hover`]):
+                    // a machine with no rows to hold gets no new view,
+                    // and one whose view already holds survives its
+                    // empty list.
+                    None if keys.is_empty() => continue,
+                    None => MachineOrderView::new(&keys, painted, &fresh),
+                };
                 changed |= view.pointer(true, false, true, &keys, painted, &fresh);
                 changed |= view.pointer(false, true, true, &keys, painted, &fresh);
                 self.machine_order_views.insert(fingerprint, view);
@@ -660,18 +687,20 @@ impl Workspace {
         remote::frozen_machines_replaced(self.machine_order_views.keys().cloned().collect(), cx);
     }
 
-    /// Every other machine's sessions, as the freeze reads them —
-    /// only a machine with rows to hold: one still connecting, or one
-    /// whose list came in empty, has none, so an entry or a drag over
-    /// the panel makes it no frozen view, and its first list with rows
-    /// arriving
-    /// engages the freeze on its first draw instead
-    /// ([`Self::machine_session_order`]). Its fingerprint, its sessions'
-    /// freeze keys in the order its lists first brought them — the
-    /// arrival record, bounded to the sessions its lists still show
-    /// while no freeze holds its rows ([`Self::note_machine_freezes`])
-    /// — and the fresh order they are drawn in as positions into those
-    /// keys.
+    /// Every other machine's sessions, as the freeze reads them: its
+    /// fingerprint, its sessions' freeze keys in the order its lists
+    /// first brought them — the arrival record, bounded to the
+    /// sessions its lists still show while no freeze holds its rows
+    /// ([`Self::note_machine_freezes`]) — and the fresh order they are
+    /// drawn in as positions into those keys. A machine with no rows
+    /// to hold — one still connecting, or one whose list came in
+    /// empty — has no keys: an entry or a drag over the panel makes
+    /// it no new view, its first list with rows arriving engaging the
+    /// freeze on its first draw instead
+    /// ([`Self::machine_session_order`]) — but a view that already
+    /// holds survives the empty list, so an entry or a drag that
+    /// rebuilds keeps it: the machine's rows froze under the pointer,
+    /// and the sessions that come back keep the order they froze in.
     fn fresh_machines(&self, cx: &App) -> Vec<(String, Vec<String>, Vec<usize>)> {
         let order = choice(cx);
         remote::get(cx)
@@ -680,7 +709,6 @@ impl Workspace {
                     .machines()
                     .iter()
                     .filter(|machine| remote_machines::in_machines(&machine.saved))
-                    .filter(|machine| !machine.sessions.is_empty())
                     .map(|machine| {
                         let (keys, fresh, _places) = machine_order(machine, order);
                         (machine.saved.fingerprint.clone(), keys, fresh)
