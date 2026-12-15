@@ -45,7 +45,7 @@ use rio_vt::corcovado::channel::Sender as MachineSender;
 use rio_vt::crosswords::grid::Scroll;
 use rio_vt::crosswords::grid::row::Row;
 use rio_vt::crosswords::pos::{Column, Line, Pos, Side};
-use rio_vt::crosswords::square::{Square, Wide};
+use rio_vt::crosswords::square::{Hyperlink, Square, Wide};
 use rio_vt::crosswords::style::StyleFlags;
 use rio_vt::crosswords::{Crosswords, CrosswordsSize, Mode};
 use rio_vt::event::sync::FairMutex;
@@ -322,9 +322,10 @@ pub struct TerminalView {
     /// A modifier-press on a link, waiting for its release.
     link_press: Option<LinkPress>,
     /// The text each viewport row showed in the pane's last painted frame,
-    /// with each character's starting column: a link press opens only
-    /// what the frame on screen painted, so it compares this with the
-    /// grid.
+    /// with each character's starting column and the hyperlink destination
+    /// its cell carried: a link press opens only what the frame on screen
+    /// painted, so it compares this with the grid, over every row the
+    /// pressed line wraps on.
     painted_rows: Rc<RefCell<Vec<PaintedRow>>>,
     scroll_accum: f32,
     /// Dead-key / IME composition in progress.
@@ -1452,10 +1453,10 @@ impl TerminalView {
         let mut term = self.term.lock();
         let point = Pos::new(Line(row as i32 - term.display_offset() as i32), Column(col));
         // The press arms only when the link it looks up was painted: the
-        // token the pane's last frame painted at this cell must still be
-        // the token the grid holds. Output elsewhere in the pane doesn't
-        // matter; output that changed this token — before the pane has
-        // repainted it — leaves the press unarmed.
+        // line the pane's last frame painted at this cell must still be
+        // what the grid holds, on every row it wraps on. Output elsewhere
+        // in the pane doesn't matter; output that changed this line —
+        // before the pane has repainted it — leaves the press unarmed.
         self.link_press = if inside
             && event.modifiers.secondary(cx)
             && !event.modifiers.shift
@@ -1463,7 +1464,7 @@ impl TerminalView {
             && event.click_count == 1
         {
             links::link_at(&term, point)
-                .filter(|_| self.painted_link(&mut term, row, col))
+                .filter(|_| self.painted_link(&mut term, point))
                 .map(|url| {
                     // The pressed row in the grid's absolute row space,
                     // which scrolling keeps stable: to tell, at release and
@@ -1581,23 +1582,40 @@ impl TerminalView {
         cx.notify();
     }
 
-    /// Whether the token a press on viewport `row`, column `col` lands on
-    /// is the same in the pane's painted text as in the grid now: a press
-    /// opens only the link the frame on screen shows — whatever the shell
-    /// has written elsewhere since that frame doesn't matter, and output
-    /// that changed this token leaves the link it painted gone.
-    fn painted_link(&self, term: &mut Crosswords<Listener>, row: usize, col: usize) -> bool {
-        let painted = self
-            .painted_rows
-            .borrow()
-            .get(row)
-            .and_then(|painted| painted_token(painted, col));
+    /// Whether the logical line a press on `point` lands on is the same in
+    /// the pane's painted frame as in the grid now, on every viewport row
+    /// the line wraps over: a press opens only the link the frame on
+    /// screen shows — whatever the shell has written elsewhere since that
+    /// frame doesn't matter, and output that changed this line before the
+    /// pane repainted it — on any row of its wrap, or by giving a cell a
+    /// hyperlink destination the frame didn't paint — leaves the link it
+    /// painted gone.
+    fn painted_link(&self, term: &mut Crosswords<Listener>, point: Pos) -> bool {
+        let Some((first, last)) = links::wrapped_span(term, point) else {
+            return false;
+        };
         let mut rows = Vec::new();
         let mut styles = Vec::new();
         let mut extras = Default::default();
         term.snapshot_visible(&TerminalDamage::Full, &mut rows, &mut styles, &mut extras);
         let live = painted_rows(term, &rows);
-        painted == live.get(row).and_then(|live| painted_token(live, col))
+        let painted = self.painted_rows.borrow();
+        let offset = term.display_offset() as i32;
+        (first.0..=last.0).all(|line| {
+            // Each grid row of the line's span, as the viewport row that
+            // paints it. A row outside the viewport — the line's start in
+            // history above a scrolled-back view, its continuation below
+            // one — no frame paints: history can't have changed under the
+            // frame, and the pressed row is always a painted one, so the
+            // rows the frame painted are the ones that compare.
+            let viewport = line + offset;
+            if !(0..live.len() as i32).contains(&viewport) {
+                return true;
+            }
+            painted
+                .get(viewport as usize)
+                .is_some_and(|painted| *painted == live[viewport as usize])
+        })
     }
 
     fn on_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -1629,7 +1647,7 @@ impl TerminalView {
                 && released_absolute == press.absolute
                 && pressed_line(&term, &press).is_some()
                 && links::link_at(&term, released).as_deref() == Some(press.url.as_str())
-                && self.painted_link(&mut term, row, col);
+                && self.painted_link(&mut term, released);
             drop(term);
             if opens {
                 external::open(&press.url, cx);
@@ -1681,21 +1699,32 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.link_press = None;
         let line_height = f32::from(self.cell_size(window).size.height).max(1.);
         self.scroll_accum += f32::from(event.delta.pixel_delta(px(line_height)).y);
         let lines = (self.scroll_accum / line_height).trunc() as i32;
         if lines == 0 {
+            // A scroll that hasn't crossed a line yet — a fractional
+            // trackpad delta — moves nothing, so a held link press waits
+            // on: the press is cancelled only by a scroll that acts, on
+            // the view or on a mouse-aware program, never by one that
+            // changed nothing.
             return;
         }
         self.scroll_accum -= lines as f32 * line_height;
         let mode = self.term.lock().mode();
         if mode.intersects(Mode::MOUSE_MODE) && mode.contains(Mode::SGR_MOUSE) {
+            // The wheel reports to the program, which scrolls its own
+            // content: what sits under the press is no longer what the
+            // frame painted.
+            self.link_press = None;
             let (row, col, _) = self.geometry.borrow().cell_at(event.position);
             let button = if lines > 0 { 64 } else { 65 };
             let report = format!("\x1b[<{button};{};{}M", col + 1, row + 1);
             self.write(report.repeat(lines.unsigned_abs() as usize).into_bytes());
         } else if mode.contains(Mode::ALT_SCREEN | Mode::ALTERNATE_SCROLL) {
+            // The wheel sends arrow keys, which scroll the program's
+            // screen the same way.
+            self.link_press = None;
             let app_cursor = mode.contains(Mode::APP_CURSOR);
             let arrow = match (lines > 0, app_cursor) {
                 (true, true) => "\x1bOA",
@@ -1705,7 +1734,18 @@ impl TerminalView {
             };
             self.write(arrow.repeat(lines.unsigned_abs() as usize).into_bytes());
         } else {
-            self.term.lock().scroll_display(Scroll::Delta(lines));
+            let mut term = self.term.lock();
+            let before = term.display_offset();
+            term.scroll_display(Scroll::Delta(lines));
+            let scrolled = term.display_offset() != before;
+            drop(term);
+            // Only a scroll that moved the view cancels the press: at the
+            // top of history or the live bottom the same wheel event
+            // scrolls nothing, and a press held there keeps waiting for
+            // its release.
+            if scrolled {
+                self.link_press = None;
+            }
             cx.notify();
         }
     }
@@ -1980,25 +2020,32 @@ struct ShapePaint {
 }
 
 /// The text a viewport row paints, character by character, with each
-/// character's starting grid column.
+/// character's starting grid column and the hyperlink destination its cell
+/// carries (`None` for a plain cell): a painted link and the same
+/// characters painted plain read alike, so the destination tells a press
+/// which of them the frame showed.
+#[derive(PartialEq)]
 struct PaintedRow {
     text: Vec<char>,
     cols: Vec<usize>,
+    links: Vec<Option<Hyperlink>>,
 }
 
 /// The text each viewport row of `rows` paints, character by character with
-/// each character's starting column — the cells the frame paints, so a link
-/// press can compare what the pane shows with what the grid holds. A wide
-/// character's second cell paints nothing; a cell the pane paints blank —
-/// never written, a tab, one carrying only a background, an image
-/// placeholder — shows the space it paints; combining marks follow their
-/// character, naming its column, so `cols` stays index-aligned with `text`.
+/// each character's starting column and its cell's hyperlink destination —
+/// the cells the frame paints, so a link press can compare what the pane
+/// shows with what the grid holds. A wide character's second cell paints
+/// nothing; a cell the pane paints blank — never written, a tab, one
+/// carrying only a background, an image placeholder — shows the space it
+/// paints; combining marks follow their character, naming its column, so
+/// `cols` stays index-aligned with `text`.
 fn painted_rows(term: &Crosswords<Listener>, rows: &[Row<Square>]) -> Vec<PaintedRow> {
     rows.iter()
         .map(|cells| {
             let mut painted = PaintedRow {
                 text: Vec::new(),
                 cols: Vec::new(),
+                links: Vec::new(),
             };
             for (col, square) in cells.inner.iter().enumerate() {
                 match square.wide() {
@@ -2011,12 +2058,14 @@ fn painted_rows(term: &Crosswords<Listener>, rows: &[Row<Square>]) -> Vec<Painte
                 } else {
                     c
                 };
+                let extras = square
+                    .extras_id_checked()
+                    .and_then(|id| term.grid.extras_table.get(id));
+                let link = extras.as_ref().and_then(|extras| extras.hyperlink.clone());
                 painted.cols.push(col);
                 painted.text.push(c);
-                if let Some(extra) = square
-                    .extras_id_checked()
-                    .and_then(|id| term.grid.extras_table.get(id))
-                {
+                painted.links.push(link.clone());
+                if let Some(extra) = extras {
                     // Each mark follows its character in `text` and names
                     // the character's cell in `cols`, so a column's index
                     // finds the token around the character at that
@@ -2025,31 +2074,14 @@ fn painted_rows(term: &Crosswords<Listener>, rows: &[Row<Square>]) -> Vec<Painte
                         .cols
                         .resize(painted.cols.len() + extra.zerowidth.len(), col);
                     painted.text.extend(extra.zerowidth.iter().copied());
+                    painted
+                        .links
+                        .resize(painted.links.len() + extra.zerowidth.len(), link);
                 }
             }
             painted
         })
         .collect()
-}
-
-/// The token a press on `col` of a painted row lands in: the
-/// whitespace-delimited run of characters around the one at that column —
-/// a wide character's second cell is its first. A press on a space has no
-/// run around it.
-fn painted_token(row: &PaintedRow, col: usize) -> Option<Vec<char>> {
-    let clicked = row.cols.partition_point(|&at| at <= col).checked_sub(1)?;
-    if row.text[clicked].is_whitespace() {
-        return Some(Vec::new());
-    }
-    let start = row.text[..clicked]
-        .iter()
-        .rposition(|c| c.is_whitespace())
-        .map_or(0, |space| space + 1);
-    let end = row.text[clicked..]
-        .iter()
-        .position(|c| c.is_whitespace())
-        .map_or(row.text.len(), |space| clicked + space);
-    Some(row.text[start..end].to_vec())
 }
 
 fn build_frame(
@@ -3267,6 +3299,223 @@ mod tests {
         let modifier = link_modifier(&mut cx);
         cx.simulate_click(at, modifier);
         assert_eq!(cx.opened_url().as_deref(), Some("https://dest.test/it"));
+    }
+
+    /// A URL wrapped over two rows opens only while every row of its wrap
+    /// still shows what the frame painted: the token a click opens is
+    /// rebuilt across the whole wrapped line, so a continuation row the
+    /// shell rewrote before the repaint — the pressed row itself unchanged
+    /// — must leave the link the user saw gone, not open the rewrite.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_press_on_a_url_whose_continuation_row_changed_opens_nothing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::InputEvent as _;
+
+        // Long enough to wrap over several rows at any pane width.
+        let url = format!("https://example.test/{}a/x", "a".repeat(400));
+        let screen = format!("see {url} end");
+        let (view, mut cx, origin, cell) = link_pane(cx, &screen);
+        let columns = cx.update(|_, cx| view.read(cx).geometry.borrow().columns);
+        let wraps = cx.update(|_, cx| {
+            use rio_vt::crosswords::pos::{Column, Line};
+            let term = view.read(cx).term.lock();
+            term.grid[Line(0)][Column(columns - 1)].wrapline()
+        });
+        assert!(wraps, "the URL wraps onto a second row");
+        let at = cell_center(origin, cell, 6.);
+        let modifier = link_modifier(&mut cx);
+        cx.update(|window, cx| {
+            // The shell rewrites only the second row of the wrap before the
+            // repaint: the pressed row still shows what the frame painted,
+            // but the URL the token rebuilds now runs into the rewrite.
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(
+                &mut *term,
+                format!("\x1b[2;1H{}{}", "b".repeat(40), " end").as_bytes(),
+            );
+            drop(term);
+            view.update(cx, |view, cx| {
+                view.on_term_event(RioEvent::TerminalDamaged(0), cx)
+            });
+            window.dispatch_event(
+                gpui_kit::MouseDownEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::MouseUpEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url(),
+            None,
+            "a click whose wrapped line changed under another row opens nothing"
+        );
+    }
+
+    /// A click on a wrapped URL the pane still shows in full opens it: the
+    /// painted check reaching across the wrap must not stop an unchanged
+    /// line from opening.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_click_on_an_unchanged_wrapped_url_opens_it(cx: &mut gpui::TestAppContext) {
+        let url = format!("https://example.test/{}a/x", "a".repeat(400));
+        let screen = format!("see {url} end");
+        let (_, mut cx, origin, cell) = link_pane(cx, &screen);
+        let at = cell_center(origin, cell, 6.);
+        let modifier = link_modifier(&mut cx);
+        cx.simulate_click(at, modifier);
+        assert_eq!(cx.opened_url().as_deref(), Some(url.as_str()));
+    }
+
+    /// Plain URL text the shell replaced with an OSC 8 link of the same
+    /// label but another destination opens nothing: the frame the user
+    /// clicked painted no link there, so the destination the cells now
+    /// carry is not one the pane ever showed.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_press_on_a_url_replaced_by_a_same_label_osc_8_link_opens_nothing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::InputEvent as _;
+
+        let label = "https://example.test/login";
+        let (view, mut cx, origin, cell) = link_pane(cx, label);
+        let at = cell_center(origin, cell, 6.);
+        let modifier = link_modifier(&mut cx);
+        cx.update(|window, cx| {
+            // The rewrite keeps the label's characters exactly, so the
+            // pane still shows them; only the destination differs, and the
+            // damage event arrives before the repaint.
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(
+                &mut *term,
+                format!("\r\x1b]8;;https://other.test/login\x1b\\{label}\x1b]8;;\x1b\\").as_bytes(),
+            );
+            drop(term);
+            view.update(cx, |view, cx| {
+                view.on_term_event(RioEvent::TerminalDamaged(0), cx)
+            });
+            window.dispatch_event(
+                gpui_kit::MouseDownEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::MouseUpEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url(),
+            None,
+            "a destination the frame never painted opens nothing"
+        );
+    }
+
+    /// A scroll that moves nothing — the wheel at the live bottom, where
+    /// no history sits above to scroll into — leaves a held link press
+    /// waiting for its release: the click still opens the link.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_scroll_that_scrolls_nothing_keeps_a_held_link_press(cx: &mut gpui::TestAppContext) {
+        let (_, mut cx, origin, cell) = link_pane(cx, "see https://example.test/x end");
+        let at = cell_center(origin, cell, 6.);
+        let modifier = link_modifier(&mut cx);
+        cx.simulate_mouse_down(at, gpui_kit::MouseButton::Left, modifier);
+        // Three lines of wheel at a view with no history above it: the
+        // display offset cannot move, so the scroll scrolls nothing.
+        cx.simulate_event(gpui_kit::ScrollEvent {
+            position: at,
+            delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), cell.height * 3.)),
+            ..Default::default()
+        });
+        cx.simulate_mouse_up(at, gpui_kit::MouseButton::Left, modifier);
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://example.test/x"),
+            "a scroll that moved nothing keeps the held press"
+        );
+    }
+
+    /// A scroll that does move the view still cancels a held link press:
+    /// the drag it would have anchored selects nothing, and nothing opens.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_scroll_that_scrolls_cancels_a_held_link_press(cx: &mut gpui::TestAppContext) {
+        // An empty pane first, to measure its rows before the screen that
+        // leaves history above the URL is fed and painted.
+        let (view, mut cx, origin, cell) = link_pane(cx, "");
+        let lines = cx.update(|_, cx| view.read(cx).geometry.borrow().lines);
+        let screen = format!(
+            "{}\r\nsee https://example.test/x end\r\n{}",
+            "filler line here\r\n".repeat(lines),
+            // The URL lands as the viewport's first row: the `below` lines
+            // and the cursor's own empty row fill the rows under it.
+            "below line here\r\n".repeat(lines - 2),
+        );
+        // The URL sits as the viewport's first row, with history above it.
+        cx.update(|_, cx| {
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(&mut *term, screen.as_bytes());
+        });
+        cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let at = cell_center(origin, cell, 6.);
+        let along = cell_center(origin, cell, 10.);
+        let modifier = link_modifier(&mut cx);
+        cx.simulate_mouse_down(at, gpui_kit::MouseButton::Left, modifier);
+        // Three lines of wheel up: history sits above, so the view moves.
+        let before = cx.update(|_, cx| view.read(cx).term.lock().display_offset());
+        cx.simulate_event(gpui_kit::ScrollEvent {
+            position: at,
+            delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), cell.height * 3.)),
+            ..Default::default()
+        });
+        let after = cx.update(|_, cx| view.read(cx).term.lock().display_offset());
+        assert!(after > before, "the scroll moved the view");
+        cx.simulate_mouse_move(along, gpui_kit::MouseButton::Left, modifier);
+        cx.simulate_mouse_up(along, gpui_kit::MouseButton::Left, modifier);
+        assert_eq!(cx.opened_url(), None, "a moved view opens nothing");
+        let selected = cx.update(|_, cx| view.read(cx).term.lock().selection_to_string());
+        assert!(selected.is_none(), "the scroll cancelled the press");
     }
 
     /// A drag out of a link press anchors the selection at the pressed cell

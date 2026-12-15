@@ -93,23 +93,13 @@ fn plain_url(token: &str) -> bool {
         && valid_http(token)
 }
 
-/// The destination a modifier-click at `point` opens, `None` when the cell
-/// isn't a link. A plain-text URL is a whole whitespace-delimited token; a
-/// logical line wrapped over more than 64 grid rows (minified logs), or one
-/// whose rebuilt text would exceed 16,384 cells (the cap that binds first
-/// on very wide panes), is too long to rebuild safely, so nothing anywhere
-/// inside it opens.
-pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<String> {
+/// The first and last grid row of the soft-wrapped logical line that
+/// `point` sits on: a line wrapped over more than 64 grid rows (minified
+/// logs) is too long to rebuild safely, so `None`. The pane's painted
+/// check compares the same span, so a link opens only while every row
+/// of its wrap still shows what the frame painted.
+pub(super) fn wrapped_span(term: &Crosswords<Listener>, point: Pos) -> Option<(Line, Line)> {
     let grid = &term.grid;
-    let square = grid[point];
-    let link = term.cell_hyperlink(point.row, point.col).or_else(|| {
-        (square.wide() == Wide::Spacer && point.col.0 > 0)
-            .then(|| term.cell_hyperlink(point.row, Column(point.col.0 - 1)))
-            .flatten()
-    });
-    if let Some(link) = link {
-        return valid_http(link.uri()).then(|| link.uri().to_string());
-    }
     let columns = term.columns();
     let mut first = point.row.0;
     let mut last = first;
@@ -129,7 +119,29 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<String>
             return None;
         }
     }
-    if columns.saturating_mul((last - first + 1) as usize) > 16_384 {
+    Some((Line(first), Line(last)))
+}
+
+/// The destination a modifier-click at `point` opens, `None` when the cell
+/// isn't a link. A plain-text URL is a whole whitespace-delimited token; a
+/// logical line wrapped over more than 64 grid rows (minified logs), or one
+/// whose rebuilt text would exceed 16,384 cells (the cap that binds first
+/// on very wide panes), is too long to rebuild safely, so nothing anywhere
+/// inside it opens.
+pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<String> {
+    let grid = &term.grid;
+    let square = grid[point];
+    let link = term.cell_hyperlink(point.row, point.col).or_else(|| {
+        (square.wide() == Wide::Spacer && point.col.0 > 0)
+            .then(|| term.cell_hyperlink(point.row, Column(point.col.0 - 1)))
+            .flatten()
+    });
+    if let Some(link) = link {
+        return valid_http(link.uri()).then(|| link.uri().to_string());
+    }
+    let columns = term.columns();
+    let (first, last) = wrapped_span(term, point)?;
+    if columns.saturating_mul((last.0 - first.0 + 1) as usize) > 16_384 {
         return None;
     }
     // Rebuild the soft-wrapped line. A linked cell is another link's text, not
@@ -140,7 +152,7 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<String>
     let mut text = String::new();
     let mut clicked = None;
     let mut previous = 0;
-    for row in first..=last {
+    for row in first.0..=last.0 {
         for col in 0..columns {
             let p = Pos::new(Line(row), Column(col));
             let square = grid[p];
