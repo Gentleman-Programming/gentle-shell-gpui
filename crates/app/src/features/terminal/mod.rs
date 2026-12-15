@@ -664,7 +664,12 @@ impl TerminalView {
             path_bounds: Rc::new(RefCell::new(Vec::new())),
             cell: Some((font_size, ui::terminal_mono(), metrics)),
             selecting: false,
-            reported_buttons: gentle_core::terminal_mouse::ReportedButtons::default(),
+            // GPUI renames Left and Right into each other only on macOS
+            // (a Ctrl+click); only there may a release under a name the
+            // pane never saw let go of the gesture it ends.
+            reported_buttons: gentle_core::terminal_mouse::ReportedButtons::new(cfg!(
+                target_os = "macos"
+            )),
             scroll_accum: 0.,
             marked: None,
             shell_idle,
@@ -1537,6 +1542,37 @@ impl TerminalView {
                     .is_none_or(|connection| connection.closing())
             }) {
                 return;
+            }
+            // Nothing down while presses are still held: their releases
+            // never reached the pane — let go outside it under a name it
+            // couldn't reconcile (macOS renames a Ctrl+click's buttons),
+            // or while the pane wasn't rendered to hear it — so the
+            // program hears them released at the cell the pointer is at
+            // now, and the move goes on as the hover it is. Only where a
+            // buttonless move means nothing is down: Wayland reports no
+            // button after the first of two releases of a chord, which
+            // is still a held drag.
+            if event.pressed_button.is_none()
+                && cfg!(any(target_os = "macos", target_os = "windows"))
+            {
+                let missed = self.reported_buttons.missed_releases();
+                if !missed.is_empty() {
+                    let mode = self.term.lock().mode();
+                    for button in missed {
+                        // The missed release tells the program where the
+                        // pointer is, as a delivered one does.
+                        if let Some(cell) = self.report_mouse(
+                            mode,
+                            event.position,
+                            event.modifiers,
+                            button,
+                            true,
+                            false,
+                        ) {
+                            self.geometry.borrow_mut().last_mouse_cell = Some(cell);
+                        }
+                    }
+                }
             }
             let button = event.pressed_button.and_then(Self::mouse_button);
             let motion_code = self.reported_buttons.motion_code(button);
@@ -3881,6 +3917,11 @@ mod tests {
     #[gpui::test]
     fn a_release_under_another_buttons_name_releases_the_held_one(cx: &mut gpui::TestAppContext) {
         let (view, mut cx, peer) = relay_pane(cx);
+        // The release arrives renamed, as macOS delivers it: the pane
+        // keeps the renaming platform's flag, whatever runs the test.
+        view.update(&mut cx, |view, _| {
+            view.reported_buttons = gentle_core::terminal_mouse::ReportedButtons::new(true);
+        });
         program_enables(&view, &mut cx, &peer, b"\x1b[?1000;1006h");
         let at = cell_center(&view, &cx, 1, 2);
         cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
@@ -3900,6 +3941,11 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         let (view, mut cx, peer) = relay_pane(cx);
+        // The release arrives renamed, as macOS delivers it: the pane
+        // keeps the renaming platform's flag, whatever runs the test.
+        view.update(&mut cx, |view, _| {
+            view.reported_buttons = gentle_core::terminal_mouse::ReportedButtons::new(true);
+        });
         program_enables(&view, &mut cx, &peer, b"\x1b[?1000;1006h");
         let at = cell_center(&view, &cx, 1, 2);
         // The press as GPUI delivers it, Ctrl held: the right button.
@@ -3946,6 +3992,41 @@ mod tests {
             MouseButton::Left,
             Modifiers::none(),
         );
+        writes(&peer, b"\x1b[<32;7;2M\x1b[<0;7;2m");
+    }
+
+    /// Where GPUI doesn't rename buttons — everywhere but macOS's
+    /// Ctrl+click — a release over the pane under a name it never saw
+    /// (another pane's gesture, whose press this pane never received)
+    /// must not end this pane's held drag: the drag keeps reporting, and
+    /// its own release still lets go of it.
+    #[gpui::test]
+    fn a_foreign_release_over_the_pane_does_not_end_its_drag_where_nothing_renames(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, mut cx, peer) = relay_pane(cx);
+        // The pane as a platform that never renames builds it.
+        view.update(&mut cx, |view, _| {
+            view.reported_buttons = gentle_core::terminal_mouse::ReportedButtons::new(false);
+        });
+        program_enables(&view, &mut cx, &peer, b"\x1b[?1002;1006h");
+        let at = cell_center(&view, &cx, 1, 2);
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        writes(&peer, b"\x1b[<0;3;2M");
+        // A right press elsewhere in the window — this pane never saw
+        // it — released over this pane: its name lets go of nothing.
+        cx.simulate_mouse_down(
+            outside_the_window(&cx),
+            MouseButton::Right,
+            Modifiers::none(),
+        );
+        cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+        writes(&peer, b"");
+        // The left drag the program holds keeps moving, and its own
+        // release still lets go of it.
+        let end = cell_center(&view, &cx, 1, 6);
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
         writes(&peer, b"\x1b[<32;7;2M\x1b[<0;7;2m");
     }
 
@@ -4056,7 +4137,12 @@ mod tests {
             has_selection(&view, &cx),
             "the Shift gesture did not select"
         );
-        cx.simulate_mouse_move(cell_center(&view, &cx, 1, 4), None, Modifiers::none());
+        // The button the program holds is still down: the move carries it.
+        cx.simulate_mouse_move(
+            cell_center(&view, &cx, 1, 4),
+            Some(MouseButton::Left),
+            Modifiers::none(),
+        );
         writes(&peer, b"\x1b[<2;3;2M\x1b[<34;5;2M");
     }
 
@@ -4068,6 +4154,11 @@ mod tests {
     #[gpui::test]
     fn a_renamed_local_release_still_ends_the_panes_selection(cx: &mut gpui::TestAppContext) {
         let (view, mut cx, peer) = relay_pane(cx);
+        // The release arrives renamed, as macOS delivers it: the pane
+        // keeps the renaming platform's flag, whatever runs the test.
+        view.update(&mut cx, |view, _| {
+            view.reported_buttons = gentle_core::terminal_mouse::ReportedButtons::new(true);
+        });
         program_enables(&view, &mut cx, &peer, b"\x1b[?1003;1006h");
         let shift = Modifiers {
             shift: true,
@@ -4538,6 +4629,91 @@ mod tests {
         );
         // The press was drained above: the new session hears the move
         // as the hover it is — no drag, no release, no phantom.
+        writes(&peer, b"\x1b[<35;7;2M");
+    }
+
+    /// The pane's own selection gesture survives the program's mouse
+    /// session ending: ending the session takes the presses the program
+    /// holds, never the gesture the pane holds — so the release that ends
+    /// it still does, under whichever name it arrives (macOS delivers a
+    /// Left release as the right button's once Ctrl was added), instead
+    /// of leaving the pane selecting forever.
+    #[gpui::test]
+    fn a_local_selection_survives_the_programs_mouse_session(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, peer) = relay_pane(cx);
+        // The release arrives renamed, as macOS delivers it: the pane
+        // keeps the renaming platform's flag, whatever runs the test.
+        view.update(&mut cx, |view, _| {
+            view.reported_buttons = gentle_core::terminal_mouse::ReportedButtons::new(true);
+        });
+        program_enables(&view, &mut cx, &peer, b"\x1b[?1003;1006h");
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        let start = cell_center(&view, &cx, 1, 2);
+        let end = cell_center(&view, &cx, 1, 6);
+        cx.simulate_mouse_down(start, MouseButton::Left, shift);
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), shift);
+        assert!(
+            view.read_with(&cx, |view, _| view.selecting),
+            "the Shift gesture did not select"
+        );
+        // The program stops taking mouse reports while the gesture is
+        // held: its session ends, and with it the presses it holds —
+        // never the pane's own gesture.
+        shell_writes(&peer, b"\x1b[?1003;1006l", &cx);
+        pane_holds(&view, &cx, "reporting never turned off", |view| {
+            !mouse_reporting(view)
+        });
+        // Ctrl added before the button is let go of: the release arrives
+        // as the right button's name — and still ends the pane's own
+        // Left gesture, so the pane isn't selecting any more.
+        cx.simulate_mouse_up(end, MouseButton::Right, shift);
+        assert!(
+            !view.read_with(&cx, |view, _| view.selecting),
+            "the renamed release left the pane selecting"
+        );
+        assert!(
+            has_selection(&view, &cx),
+            "the renamed release took the selection away"
+        );
+        writes_nothing(&peer);
+    }
+
+    /// A release the pane never heard — let go outside it under a name it
+    /// couldn't reconcile, or while the pane wasn't rendered — must not
+    /// leave its press dragging on every later move: a move with no button
+    /// down releases the presses still held at the cell the pointer is at,
+    /// and goes on as the hover it is. Wayland reports no button after the
+    /// first of two releases of a chord, so only where a buttonless move
+    /// means nothing is down.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[gpui::test]
+    fn a_buttonless_move_releases_a_press_whose_release_never_arrived(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, mut cx, peer) = relay_pane(cx);
+        program_enables(&view, &mut cx, &peer, b"\x1b[?1003;1006h");
+        let at = cell_center(&view, &cx, 1, 2);
+        // The press as macOS delivers a Ctrl+click: the right button.
+        cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+        writes(&peer, b"\x1b[<2;3;2M");
+        // The release outside the pane, once Ctrl was let go of first:
+        // the left button's name, one the pane's outside listener can't
+        // reconcile — the press it holds survives it.
+        cx.simulate_mouse_up(
+            outside_the_window(&cx),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        writes(&peer, b"");
+        // Nothing is down: the missed release at the move's cell — a
+        // move within it is the repeat the release already told the
+        // program about — and the next cell is the hover it always was.
+        cx.simulate_mouse_move(cell_center(&view, &cx, 1, 4), None, Modifiers::none());
+        writes(&peer, b"\x1b[<2;5;2m");
+        cx.simulate_mouse_move(cell_center(&view, &cx, 1, 6), None, Modifiers::none());
         writes(&peer, b"\x1b[<35;7;2M");
     }
 
