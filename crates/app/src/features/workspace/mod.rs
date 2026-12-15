@@ -716,8 +716,9 @@ pub struct Workspace {
     workspace_order_view: gentle_core::workspaces::FrozenOrder<String>,
     /// The order each other machine's sessions are drawn in, frozen by
     /// session id the same way, by machine fingerprint
-    /// ([`workspace_order`]).
-    machine_order_views: HashMap<String, gentle_core::workspaces::FrozenOrder<String>>,
+    /// ([`workspace_order`]): its view also keeps the generation of the
+    /// machine's session list it took its arrivals from.
+    machine_order_views: HashMap<String, workspace_order::MachineOrderView>,
 }
 
 impl EventEmitter<WorkspaceEvent> for Workspace {}

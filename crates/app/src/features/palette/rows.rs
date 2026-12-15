@@ -677,6 +677,53 @@ mod tests {
         });
     }
 
+    /// A workspace closing behind the switcher compacts the saved
+    /// indices, so the index a row saved is not its identity: the merge
+    /// follows the workspace's name — unique among them, stable across
+    /// the compaction — so the survivors keep their places, their
+    /// indices refreshing, and the highlight stays on the workspace the
+    /// arrows picked.
+    #[gpui::test]
+    fn a_workspace_closing_behind_the_switcher_keeps_the_rows(cx: &mut TestAppContext) {
+        let row = |index: usize, name: &str| WorkspaceRow {
+            index,
+            name: name.into(),
+            tabs: 1,
+            current: index == 0,
+            activity: Default::default(),
+        };
+        // The switcher drew gamma (saved 2) first, then alpha (0, current)
+        // and beta (1); the highlight sits on gamma.
+        let (view, cx) = open(
+            cx,
+            Category::Workspaces,
+            vec![row(2, "gamma"), row(0, "alpha"), row(1, "beta")],
+            Vec::new(),
+        );
+        view.update(cx, |this, cx| {
+            assert_eq!(this.selected, 0);
+            // Alpha's last tab exits: it closes behind the switcher and
+            // the saved indices compact — beta is 0 now, gamma 1.
+            this.set_workspaces(vec![row(1, "gamma"), row(0, "beta")], cx);
+            let switched: Vec<(usize, &str)> = this
+                .rows
+                .iter()
+                .filter_map(|row| row.workspace.map(|index| (index, row.title.as_str())))
+                .collect();
+            assert_eq!(
+                switched,
+                [(1, "gamma"), (0, "beta")],
+                "the survivors keep their places, their indices refreshing"
+            );
+            assert_eq!(this.rows[this.selected].workspace, Some(1));
+            assert_eq!(
+                this.rows[this.selected].action,
+                PaletteAction::SwitchWorkspace(1),
+                "the highlight stays on gamma"
+            );
+        });
+    }
+
     /// The details of the rows that run `action`.
     fn details(
         view: &Entity<PaletteView>,
