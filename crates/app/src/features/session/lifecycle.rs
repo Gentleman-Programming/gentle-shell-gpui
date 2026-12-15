@@ -527,6 +527,10 @@ impl SessionView {
                 self._preload = Task::ready(());
             }
         }
+        // What a start that fails keeps to resume: that conversation, else
+        // the listed file of the session it would follow, so its Try again
+        // opens a replacement on it when the server no longer runs it.
+        let retry = launched.clone().or(served_file);
         // Agent UI: the extension loads in the app's mode (a change made
         // while it starts is sent once it is ready).
         let genui_mode = crate::features::genui::mode::mode(cx);
@@ -580,11 +584,31 @@ impl SessionView {
                     return;
                 }
                 if let Err(why) = server_up(&this, server, cx).await {
-                    let _ = this.update(cx, |this, cx| this.start_failed(why, launched, cx));
+                    let _ = this.update(cx, |this, cx| this.start_failed(why, retry, cx));
                     return;
                 }
             }
-            let to_server = server.is_some();
+            // A session its server still runs is only followed again: nothing
+            // is launched for it, so nothing is readied for a launch either.
+            let live = match &server {
+                Some(server) if attach => {
+                    let Ok(live) = this.update(cx, |_, cx| {
+                        served.clone().filter(|served| {
+                            crate::features::remote::serves(&server.fingerprint, Some(served), cx)
+                        })
+                    }) else {
+                        return;
+                    };
+                    live
+                }
+                _ => None,
+            };
+            let to_server = server.is_some() && live.is_none();
+            // A WSL distro's server finds its own `gentle-shell`, and the app's
+            // files reach it through `served_launch`: the app launches nothing
+            // there, nor copies anything for that launch.
+            let app_launch = server.as_ref().is_none_or(|server| server.wsl().is_none());
+            let tab_cwd = cwd.clone();
             let built = cx
                 .background_executor()
                 .spawn(async move {
@@ -598,7 +622,13 @@ impl SessionView {
                     // holds (asked before the distro's first agent).
                     let mut env = env;
                     env.extend(crate::features::backend::engram::launch_env(&runs_on));
-                    let spec = crate::features::backend::launch_spec(&runs_on, &cwd, &env, &files)?;
+                    let spec = if app_launch {
+                        Some(crate::features::backend::launch_spec(
+                            &runs_on, &cwd, &env, &files,
+                        )?)
+                    } else {
+                        None
+                    };
                     let resolved = std::time::Instant::now();
                     // A conversation listed from this computer's view of the
                     // backend's home reads there as the backend's path.
@@ -619,11 +649,11 @@ impl SessionView {
                     anyhow::Ok((spec, runs_on, resume, resolved, launch))
                 })
                 .await;
-            let (mut spec, runs_on, resume, resolved, launch) = match built {
+            let (spec, runs_on, resume, resolved, launch) = match built {
                 Ok(built) => built,
                 Err(error) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.start_failed(build_error(&error, cx), launched, cx)
+                        this.start_failed(build_error(&error, cx), retry, cx)
                     });
                     return;
                 }
@@ -636,19 +666,31 @@ impl SessionView {
                     }
                 });
             }
-            let started = match server.zip(launch) {
-                Some((server, (folder, launch))) => {
-                    let asked = this.update(cx, |_, cx| {
-                        crate::features::remote::start_here(
-                            &server.fingerprint,
-                            served.as_deref(),
-                            attach,
-                            &folder,
-                            &launch,
-                            resume.as_deref(),
-                            cx,
-                        )
-                    });
+            let started = match server {
+                Some(server) => {
+                    let asked = match (live, launch) {
+                        // Its own id, as `start_here` answers for a session
+                        // it follows again.
+                        (Some(live), _) => {
+                            let (answer, answered) = async_channel::bounded(1);
+                            let _ = answer.try_send(Ok(live));
+                            Ok(Ok(answered))
+                        }
+                        (None, Some((folder, launch))) => this.update(cx, |_, cx| {
+                            crate::features::remote::start_here(
+                                &server.fingerprint,
+                                served.as_deref(),
+                                attach,
+                                &folder,
+                                &launch,
+                                resume.as_deref(),
+                                cx,
+                            )
+                        }),
+                        // Every tab with a server and no session it follows
+                        // again built its launch above.
+                        (None, None) => unreachable!("a served tab without its launch"),
+                    };
                     let fail = |trouble: ServerTrouble<'_>, cx: &mut AsyncWindowContext| {
                         this.update(cx, |_, cx| agent_error(&server, trouble, cx))
                             .unwrap_or_default()
@@ -666,8 +708,7 @@ impl SessionView {
                     let id = match started {
                         Ok(id) => id,
                         Err(why) => {
-                            let _ =
-                                this.update(cx, |this, cx| this.start_failed(why, launched, cx));
+                            let _ = this.update(cx, |this, cx| this.start_failed(why, retry, cx));
                             return;
                         }
                     };
@@ -691,11 +732,12 @@ impl SessionView {
                     }
                 }
                 None => {
+                    // A backend without a server is never a WSL distro's.
+                    let mut spec = spec.clone().expect("the app's launch for its own agent");
                     if let Some(path) = &resume {
                         spec.args.push("--session".into());
                         spec.args.push(path.clone());
                     }
-                    let spec = spec.clone();
                     cx.background_executor()
                         .spawn(async move { PiProcess::spawn(&spec) })
                         .await
@@ -706,7 +748,7 @@ impl SessionView {
                 Ok(started) => started,
                 Err(error) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.start_failed(format!("{error:#}"), launched, cx)
+                        this.start_failed(format!("{error:#}"), retry, cx)
                     });
                     return;
                 }
@@ -716,8 +758,14 @@ impl SessionView {
             // before (`--version` is a cold Node start).
             let probe = {
                 let runs_on = runs_on.clone();
-                cx.background_executor()
-                    .spawn(async move { crate::features::backend::shell_version(&runs_on, &spec) })
+                cx.background_executor().spawn(async move {
+                    match &spec {
+                        Some(spec) => crate::features::backend::shell_version(&runs_on, spec),
+                        None => {
+                            crate::features::backend::installed_shell_version(&runs_on, &tab_cwd)
+                        }
+                    }
+                })
             };
             let ok = this.update(cx, |this, cx| {
                 this.backend.status = BackendStatus::Ready(link);
@@ -2356,6 +2404,234 @@ mod tests {
             cx.update(|cx| super::build_error(&other, cx)),
             "WSL · Ubuntu can't reach /x."
         );
+    }
+
+    /// A connected WSL distro's server listing `sessions`, and what it is
+    /// asked to do with them (`attach`, `restart`, `open`, `close`).
+    #[cfg(unix)]
+    fn wsl_server(
+        sessions: Vec<pi_rpc::remote::relay::SessionInfo>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> std::sync::mpsc::Receiver<String> {
+        use std::io::BufRead as _;
+
+        let wsl = gentle_core::remote_machines::Machine::in_wsl("Ubuntu");
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let connection = pi_rpc::remote::Connection::plain(
+            pi_rpc::remote::Stream::Unix(ours),
+            wsl.fingerprint.clone(),
+        )
+        .unwrap();
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(theirs).lines() {
+                let Ok(line) = line else { break };
+                let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    continue;
+                };
+                let kind = message["type"].as_str().unwrap_or_default();
+                if ["attach", "restart", "open", "close"].contains(&kind) {
+                    let session = message["session"].as_str().unwrap_or_default();
+                    let _ = sent.send(format!("{kind} {session}").trim_end().to_string());
+                }
+            }
+        });
+        cx.update(|_, cx| {
+            crate::features::remote::serve_machine(
+                wsl,
+                connection,
+                &serde_json::json!({"type": "hello", "closeUndo": true}),
+                sessions,
+                cx,
+            )
+        });
+        received
+    }
+
+    /// A file the app gives every agent that couldn't be copied into a WSL
+    /// distro fails a new tab there naming it in the interface language,
+    /// before its server is asked for an agent.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_wsl_tab_whose_app_file_could_not_be_copied_says_so_in_the_interface_language(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::BackendStatus;
+
+        // Sets this process's instructions file, read by every launch.
+        if crate::features::workspace::isolated_with_shell(
+            "features::session::lifecycle::tests::a_wsl_tab_whose_app_file_could_not_be_copied_says_so_in_the_interface_language",
+            false,
+        ) {
+            return;
+        }
+        let dir = temp_dir("wsl-unstaged");
+        // No `wsl.exe` on this test's PATH: nothing copies it into the distro.
+        let instructions = dir.join("instructions.md");
+        std::fs::write(&instructions, "Be brief.").unwrap();
+        pi_rpc::set_system_prompt(Some(instructions.clone()));
+        cx.executor().allow_parking();
+        let (view, cx) = tab_on(&dir.join("gentle-shell"), cx);
+        cx.update(|_, cx| crate::features::remote::load(None, None, false, cx));
+        let asked = wsl_server(Vec::new(), cx);
+        view.update_in(cx, |view, window, cx| {
+            view.runs_on = Some(gentle_core::backend::Backend::Wsl {
+                distro: "Ubuntu".into(),
+            });
+            view.start(window, cx);
+        });
+        let expected = format!(
+            "Couldn't copy {} into WSL · Ubuntu, a file the app gives every agent.",
+            instructions.display()
+        );
+        let failed = within(|| {
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| {
+                matches!(view.backend.status, BackendStatus::Failed(_))
+            })
+        });
+        assert!(failed, "the tab did not fail");
+        view.read_with(cx, |view, _| {
+            let BackendStatus::Failed(error) = &view.backend.status else {
+                unreachable!()
+            };
+            assert_eq!(*error, expected);
+            assert!(view.process().is_none());
+        });
+        assert_eq!(asked.try_iter().collect::<Vec<_>>(), Vec::<String>::new());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A WSL tab on a session its distro's server still runs only follows
+    /// it again: the app's files are not copied for it, so one that can't
+    /// be copied doesn't fail it.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_wsl_tab_follows_a_session_its_server_runs_without_copying_the_app_s_files(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use pi_rpc::remote::relay::SessionInfo;
+
+        // Sets this process's instructions file, read by every launch.
+        if crate::features::workspace::isolated_with_shell(
+            "features::session::lifecycle::tests::a_wsl_tab_follows_a_session_its_server_runs_without_copying_the_app_s_files",
+            false,
+        ) {
+            return;
+        }
+        let dir = temp_dir("wsl-live");
+        // No `wsl.exe` on this test's PATH: nothing copies it into the distro.
+        let instructions = dir.join("instructions.md");
+        std::fs::write(&instructions, "Be brief.").unwrap();
+        pi_rpc::set_system_prompt(Some(instructions));
+        cx.executor().allow_parking();
+        let (view, cx) = tab_on(&dir.join("gentle-shell"), cx);
+        cx.update(|_, cx| crate::features::remote::load(None, None, false, cx));
+        let received = wsl_server(vec![SessionInfo::named("running", "running")], cx);
+        view.update_in(cx, |view, window, cx| {
+            view.runs_on = Some(gentle_core::backend::Backend::Wsl {
+                distro: "Ubuntu".into(),
+            });
+            view.follow_served(Some("running".into()));
+            view.start(window, cx);
+        });
+        let mut asked = Vec::new();
+        within(|| {
+            cx.run_until_parked();
+            asked.extend(received.try_iter());
+            !asked.is_empty() && view.read_with(cx, |view, _| view.backend.is_ready())
+        });
+        view.read_with(cx, |view, _| {
+            if let super::BackendStatus::Failed(error) = &view.backend.status {
+                panic!("the tab failed: {error}");
+            }
+            assert!(view.backend.is_ready());
+        });
+        assert_eq!(asked, ["attach running"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A tab opened on a listed session whose agent didn't start keeps that
+    /// session's conversation file to resume, so its Try again opens a
+    /// replacement on that conversation once the server no longer runs it.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_served_tab_that_did_not_start_resumes_its_listed_file(cx: &mut gpui::TestAppContext) {
+        use super::BackendStatus;
+        use crate::features::remote::{MachineState, reconnect, set_server};
+        use gentle_core::remote_machines::Machine as Saved;
+        use pi_rpc::remote::relay::sessions;
+        use std::io::{BufRead as _, Write as _};
+
+        let dir = temp_dir("served-file-resume");
+        let file = dir.join("listed.jsonl");
+        cx.executor().allow_parking();
+        let (view, cx) = tab_on(&dir.join("gentle-shell"), cx);
+        let wsl = Saved::in_wsl("Ubuntu");
+        cx.update(|_, cx| {
+            crate::features::remote::load(None, None, false, cx);
+            set_server(
+                wsl.clone(),
+                MachineState::Unreachable("wsl.exe is missing.".into()),
+                cx,
+            );
+        });
+        view.update_in(cx, |view, window, cx| {
+            view.runs_on = Some(gentle_core::backend::Backend::Wsl {
+                distro: "Ubuntu".into(),
+            });
+            view.follow_served(Some("gone".into()));
+            view.served_file = Some(file.clone());
+            view.start(window, cx);
+        });
+        let failed = within(|| {
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| {
+                matches!(view.backend.status, BackendStatus::Failed(_))
+            })
+        });
+        assert!(failed, "the tab did not fail");
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.backend.pending_session, Some(file.clone()))
+        });
+
+        // The server is back, without that session.
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let connection = pi_rpc::remote::Connection::plain(
+            pi_rpc::remote::Stream::Unix(ours),
+            wsl.fingerprint.clone(),
+        )
+        .unwrap();
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut answer = theirs.try_clone().unwrap();
+            for line in std::io::BufReader::new(theirs).lines() {
+                let Ok(line) = line else { break };
+                let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    continue;
+                };
+                let kind = message["type"].as_str().unwrap_or_default();
+                if kind == "list" {
+                    let _ = writeln!(answer, "{}", sessions(&[]));
+                }
+                if ["attach", "restart", "open"].contains(&kind) {
+                    let resume = message["resume"].as_str().unwrap_or("-");
+                    let _ = sent.send(format!("{kind} {resume}"));
+                }
+            }
+        });
+        let hello = serde_json::json!({"type": "hello", "closeUndo": true});
+        cx.update(|_, cx| reconnect(&wsl.fingerprint, Some(connection), &hello, cx));
+        view.update_in(cx, |view, window, cx| view.restart_stopped(window, cx));
+        let mut asked = Vec::new();
+        within(|| {
+            cx.executor().advance_clock(Duration::from_millis(100));
+            cx.run_until_parked();
+            asked.extend(received.try_iter());
+            !asked.is_empty()
+        });
+        assert_eq!(asked, [format!("open {}", file.display())]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A tab opened on a session of this machine's server shows the
