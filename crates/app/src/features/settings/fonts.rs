@@ -1135,4 +1135,66 @@ mod capture_tests {
             "Escape closes picker again after hiding"
         );
     }
+
+    #[gpui::test]
+    fn typer_keys_do_not_reach_the_font_picker(cx: &mut TestAppContext) {
+        use crate::features::workspace::{isolated_with_shell, settings_capture_window};
+        if isolated_with_shell(
+            "features::settings::fonts::capture_tests::typer_keys_do_not_reach_the_font_picker",
+            true,
+        ) {
+            return;
+        }
+        let toggle = if cfg!(target_os = "macos") {
+            "cmd-shift-y"
+        } else {
+            "ctrl-shift-y"
+        };
+        let (settings, mut cx) = settings_capture_window(cx);
+        cx.update(|window, cx| {
+            settings.update(cx, |s, cx| {
+                s.navigate_to(
+                    crate::features::settings::SettingsPage::AppearanceTypography,
+                    cx,
+                );
+                s.set_fonts_menu(Some(FontSlot::Interface), window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        let picker =
+            |cx: &VisualTestContext| settings.read_with(cx, |s, _| (s.fonts.open, s.fonts.cursor));
+        let before = picker(&cx);
+        assert_eq!(before.0, Some(FontSlot::Interface));
+        cx.simulate_keystrokes(toggle);
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            cx.debug_bounds("floating-typer").is_some(),
+            "typer opens over font picker"
+        );
+        assert_eq!(picker(&cx), before, "picker still open after focus moved");
+        for key in ["down", "up", "enter"] {
+            cx.simulate_keystrokes(key);
+            assert_eq!(picker(&cx), before, "{key} changed the underlying picker");
+        }
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            cx.debug_bounds("floating-typer").is_none(),
+            "Esc hides the typer"
+        );
+        assert_eq!(
+            picker(&cx),
+            before,
+            "the typer's Esc also reached the picker"
+        );
+        cx.simulate_keystrokes("escape");
+        assert!(
+            picker(&cx).0.is_none(),
+            "Escape closes picker again after hiding"
+        );
+    }
 }

@@ -32,6 +32,7 @@ pub mod settings;
 pub mod setup;
 pub mod terminal;
 pub mod tower;
+pub mod typer;
 pub mod updates;
 pub mod usage;
 pub mod welcome;

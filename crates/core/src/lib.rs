@@ -76,6 +76,7 @@ pub mod todo_view;
 pub mod tools;
 pub mod tower;
 pub mod transcript;
+pub mod typer;
 pub mod typing_kisses;
 pub mod usage;
 pub mod version;

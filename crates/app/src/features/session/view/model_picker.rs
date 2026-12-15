@@ -78,7 +78,9 @@ impl SessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.live.model_picker {
+        // Every tab's interceptor sees every key: a floating panel or another
+        // pane typing over an open picker keeps its own keys.
+        if !self.live.model_picker || !self.focus_handle.contains_focused(window, cx) {
             return false;
         }
         let m = &keystroke.modifiers;
@@ -436,5 +438,58 @@ mod tests {
         ));
         assert!(!models_loading(false, &BackendStatus::Exited(Some(1))));
         assert!(!models_loading(false, &BackendStatus::Exited(None)));
+    }
+
+    /// Another view holding the keyboard (a floating panel, another pane)
+    /// keeps its ↑/↓/Enter/Esc while this tab's model picker stays open.
+    #[gpui::test]
+    fn an_open_model_picker_leaves_keys_typed_elsewhere_alone(cx: &mut gpui_kit::TestAppContext) {
+        use crate::features::session::SessionView;
+        use crate::features::session::state::ModelInfo;
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut view = SessionView::new(std::env::temp_dir(), None, window, cx, false);
+            view.backend.started = true;
+            view.models.available = ["a", "b", "c"]
+                .iter()
+                .filter_map(|id| ModelInfo::parse(&serde_json::json!({"id": id, "provider": "p"})))
+                .collect();
+            view
+        });
+        let picker = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                (view.live.model_picker, view.live.model_cursor)
+            })
+        };
+        view.update_in(cx, |view, window, cx| {
+            view.set_model_picker(true, window, cx)
+        });
+        cx.simulate_keystrokes("down");
+        assert_eq!(
+            picker(cx),
+            (true, 1),
+            "control: its own search field moves the cursor"
+        );
+
+        let elsewhere = cx.update(|window, cx| {
+            let handle = cx.focus_handle();
+            handle.focus(window, cx);
+            handle
+        });
+        cx.simulate_keystrokes("down enter escape");
+        assert_eq!(
+            picker(cx),
+            (true, 1),
+            "keys typed in another view reached the picker"
+        );
+        cx.update(|window, _| {
+            assert!(
+                elsewhere.is_focused(window),
+                "Esc typed elsewhere moved the keyboard"
+            )
+        });
     }
 }

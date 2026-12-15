@@ -25,6 +25,23 @@ impl Workspace {
             }
             return reply;
         }
+        if matches!(command, Command::OpenTab { .. }) && self.typer_visible() {
+            // As above: the panel steps aside, with its round, unless the tab fails to open.
+            let float = self.typer.as_mut().unwrap();
+            let origin = float.return_to.take();
+            let reply = self.apply_workspace_command(command, window, cx);
+            let float = self.typer.as_mut().unwrap();
+            if reply.is_err() {
+                float.return_to = origin;
+                float.view.focus_handle(cx).focus(window, cx);
+            } else {
+                float
+                    .view
+                    .update(cx, |view, cx| view.set_visible(false, cx));
+                cx.notify();
+            }
+            return reply;
+        }
         self.apply_workspace_command(command, window, cx)
     }
 

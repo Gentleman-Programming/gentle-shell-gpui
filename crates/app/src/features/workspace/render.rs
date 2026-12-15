@@ -73,6 +73,7 @@ impl Workspace {
     /// popover. `agents_session` is whether the agents panel is open.
     pub(super) fn covered(&self, agents_session: bool, window: &mut Window, cx: &mut App) -> bool {
         self.floating_terminal_visible()
+            || self.typer_visible()
             || self.overlay.is_some()
             || agents_session
             || window.has_active_dialog(cx)
@@ -766,6 +767,22 @@ impl Render for Workspace {
                                             })),
                                     )
                                     .child(
+                                        ActionButton::new("open-typer")
+                                            .debug_selector(|| "title-typer".into())
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(Icon::new(IconName::Keyboard))
+                                            .tooltip(ui::with_action_keys(
+                                                &language::text(cx, "typer.open"),
+                                                &ToggleTyper,
+                                                None,
+                                                cx,
+                                            ))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.on_toggle_typer(&ToggleTyper, window, cx)
+                                            })),
+                                    )
+                                    .child(
                                         ActionButton::new("open-palette")
                                             .ghost()
                                             .xsmall()
@@ -1110,14 +1127,16 @@ impl Render for Workspace {
             .when_some(crate::features::hydration::playing(cx), |root, run| {
                 root.child(crate::features::hydration::overlay(run, cx))
             });
-        // Siblings: keys typed in the floating PTY never dispatch into the
-        // screens, panes or workspace shortcuts underneath it.
+        // Siblings: keys typed in the floating PTY or the typer never dispatch
+        // into the screens, panes or workspace shortcuts underneath them.
         div()
             .relative()
             .size_full()
             .on_action(cx.listener(Self::on_toggle_floating_terminal))
+            .on_action(cx.listener(Self::on_toggle_typer))
             .child(workspace)
             .children(self.render_floating_terminal(cx))
+            .children(self.render_typer(cx))
     }
 }
 
