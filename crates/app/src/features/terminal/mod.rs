@@ -6667,6 +6667,74 @@ bind '"\C-v": "handed\n"'
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// S5: a path the program wrapped itself, with no wrap flag, is a link
+    /// over both rows: the pointer on the second row is on it, with the
+    /// tooltip, and a click there opens the file at its line.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_path_the_program_wrapped_itself_is_a_link_over_both_rows(cx: &mut gpui::TestAppContext) {
+        let dir = linked_folder();
+        let (view, mut cx, rx, events) = linked_pane(cx, &dir);
+        let columns = view.read_with(&cx, |view, _| view.term.lock().columns());
+        // A file whose path, padded
+        // in folders of 16 letters, after "read  ", fills a row to its last column.
+        // It goes on the empty row below the linked one.
+        let short = format!("{}/main.rs:12", dir.display()).len();
+        assert!(columns > short + 8, "the pane is wide enough: {columns}");
+        let mut file = dir.clone();
+        for depth in 0..(columns - 6 - short).div_ceil(16) {
+            file.push("x".repeat((columns - 6 - short).saturating_sub(depth * 16).min(16)));
+        }
+        std::fs::create_dir_all(&file).unwrap();
+        std::fs::write(file.join("main.rs"), b"fn main() {}\n").unwrap();
+        let path = format!("{}/main.rs:12", file.display());
+        let first = format!("read  {}", &path[..columns - 6]);
+        let rest = &path[columns - 6..];
+        let wrote = format!("\r\n{first}\r\n{rest} here");
+        program_wrote(&view, &mut cx, wrote.as_bytes());
+        in_folder(&view, &mut cx, &dir);
+        view.read_with(&cx, |view, _| {
+            let term = view.term.lock();
+            assert!(
+                !term.grid[rio_vt::crosswords::pos::Line(1)]
+                    .inner
+                    .last()
+                    .is_some_and(|square| square.wrapline()),
+                "the first row carries no wrap flag"
+            );
+            assert_eq!(
+                view.link_bounds.borrow().len(),
+                // One per row of the wrapped link, and one per other link.
+                5,
+                "the wrapped path is a link over both rows"
+            );
+        });
+        let at = cell_point(&view, &cx, 2, rest.len() / 2);
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.run_until_parked();
+        view.read_with(&cx, |view, _| {
+            assert_eq!(
+                view.hovered_link.get(),
+                Some(0),
+                "the second row is the link"
+            );
+            assert!(view.link_tip.borrow().is_some(), "with its tooltip");
+        });
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            *events.borrow(),
+            [super::TerminalEvent::OpenPath {
+                path: file.join("main.rs"),
+                line: Some(12),
+            }],
+            "the click on the second row opens the file"
+        );
+        assert!(reports(&rx).is_empty(), "nothing went to the program");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// S6, S1: with mouse reporting on, a click on a link is the program's,
     /// and opens nothing.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
