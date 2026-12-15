@@ -11,7 +11,7 @@ use super::Listener;
 use rio_vt::crosswords::Crosswords;
 use rio_vt::crosswords::grid::Dimensions as _;
 use rio_vt::crosswords::pos::{Column, Line, Pos};
-use rio_vt::crosswords::square::Wide;
+use rio_vt::crosswords::square::{Hyperlink, Wide};
 use rio_vt::crosswords::style::StyleFlags;
 
 /// An absolute HTTP(S) URL with a well-formed authority. A host outside
@@ -82,18 +82,23 @@ fn authority(uri: &str) -> &str {
 /// and a second scheme could start a competing link, so any of them leaves
 /// the token inactive — save for a `]` the token ends in that closes its own
 /// bracketed IPv6 host (`http://[::1]`, validated with the rest): that one
-/// belongs to the address, not the prose around it.
+/// belongs to the address, not the prose around it — and it closes the host
+/// only when the token is the scheme and the bracketed address alone, a
+/// port aside, with nothing after it: a `]` after the token's path, or the
+/// address repeated in that path (`http://[::1]/x[::1]`), reads as prose.
 fn plain_url(token: &str) -> bool {
     let lower = token.to_ascii_lowercase();
     let schemes = lower.matches("http://").count() + lower.matches("https://").count();
-    // The `]` closes the host only when the host is the token's whole
-    // tail: `valid_http` below then validates it as an IPv6 address. A
-    // `]` after the path (`http://[::1]/x]`), doubled
+    // The `]` closes the host only when the token is the scheme and the
+    // bracketed address alone — nothing after it, so the text after the
+    // scheme is the authority itself — and `valid_http` below then
+    // validates it as an IPv6 address. A `]` after the path
+    // (`http://[::1]/x]`, `http://[::1]/x[::1]`), doubled
     // (`http://[::1]]`, which `valid_http` rejects anyway) or wrapped
     // around the URL stays the prose it reads as.
     let closes_ipv6 = token.ends_with(']') && {
-        let host = authority(token);
-        host.starts_with('[') && token.ends_with(host)
+        let rest = token.split_once("://").map_or("", |(_, rest)| rest);
+        rest.starts_with('[') && rest == authority(token)
     };
     (lower.starts_with("http://") || lower.starts_with("https://"))
         && schemes == 1
@@ -154,6 +159,44 @@ pub(super) struct FoundLink {
     pub(super) token_first: Line,
 }
 
+/// The blank-run rule for an OSC 8 press: whether the pressed cell's
+/// run — the stretch of cells on its row that carry this very link,
+/// its id and destination both, since two labels the program gave
+/// different ids are two links even when they point the same way, so
+/// a blank one beside a visible one never borrows its text — paints
+/// something a press can point at. A wide spacer resolves to the
+/// lead it completes, the cell the user sees pressed there. The run
+/// is inert when every one of its cells paints nothing — blank or
+/// concealed alike, so a space beside concealed text stays inert too.
+///
+/// The pane's painted-frame check runs the same rule over the frame's
+/// own cells, so a rewrite that re-divides the row into runs — while
+/// painting the very same characters and destinations — still
+/// changes the verdict, and a blank-only run the frame painted stays
+/// inert. `col` is the pressed column; `hyperlink` resolves each
+/// column's link, `blank` and `concealed` how the pane paints the cell
+/// it resolves to.
+pub(super) fn run_painted(
+    col: usize,
+    columns: usize,
+    hyperlink: impl Fn(usize) -> Option<Hyperlink>,
+    blank: impl Fn(usize) -> bool,
+    concealed: impl Fn(usize) -> bool,
+) -> bool {
+    let Some(link) = hyperlink(col) else {
+        return false;
+    };
+    let mut first = col;
+    while first > 0 && hyperlink(first - 1).is_some_and(|other| other == link) {
+        first -= 1;
+    }
+    let mut last = col;
+    while last + 1 < columns && hyperlink(last + 1).is_some_and(|other| other == link) {
+        last += 1;
+    }
+    (first..=last).any(|col| !blank(col) && !concealed(col))
+}
+
 /// The destination a modifier-click at `point` opens, with the rows
 /// the pane's painted check compares — the pressed row for an OSC 8
 /// label; for plain text, the rows the rebuilt token occupies plus the
@@ -190,15 +233,10 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<FoundLi
         if concealed(point) || lead.is_some_and(concealed) {
             return None;
         }
-        // The run is the stretch of cells on the pressed row that carry
-        // this very link — its id and destination both, since two labels
-        // the program gave different ids are two links even when they
-        // point the same way, so a blank one beside a visible one never
-        // borrows its text. The painted check further out in the pane
-        // still matches destinations alone, because a reprint mints a
-        // fresh auto id for the same link. A wide spacer resolves to
-        // the lead it completes, the cell the user sees pressed there,
-        // both for membership and for the blank it paints.
+        // The label is inert only when every cell of its contiguous run
+        // on the row paints nothing — the blank-run rule
+        // ([`run_painted`]), shared with the pane's painted-frame check
+        // so the two verdicts cannot drift apart.
         let destination = link.uri();
         let resolved = |col: usize| {
             let pos = Pos::new(point.row, Column(col));
@@ -208,28 +246,23 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<FoundLi
                 pos
             }
         };
-        let in_run = |col: usize| {
-            let pos = resolved(col);
-            term.cell_hyperlink(pos.row, pos.col)
-                .is_some_and(|other| other == link)
-        };
-        let blank = |pos: Pos| {
-            let square = grid[pos];
-            square.is_bg_only() || matches!(square.c(), ' ' | '\0' | '\t')
-        };
-        let columns = term.columns();
-        let mut first = point.col.0;
-        while first > 0 && in_run(first - 1) {
-            first -= 1;
-        }
-        let mut last = point.col.0;
-        while last + 1 < columns && in_run(last + 1) {
-            last += 1;
-        }
-        if (first..=last).all(|col| {
-            let pos = resolved(col);
-            blank(pos) || concealed(pos)
-        }) {
+        if !run_painted(
+            point.col.0,
+            term.columns(),
+            |col| {
+                let pos = resolved(col);
+                term.cell_hyperlink(pos.row, pos.col)
+            },
+            |col| {
+                let square = grid[resolved(col)];
+                square.is_bg_only() || matches!(square.c(), ' ' | '\0' | '\t')
+            },
+            |col| {
+                grid.style_of(&grid[resolved(col)])
+                    .flags
+                    .contains(StyleFlags::HIDDEN)
+            },
+        ) {
             return None;
         }
         return valid_http(destination).then(|| FoundLink {
@@ -420,9 +453,11 @@ mod tests {
     }
 
     /// A `]` the token ends in is the closing bracket of its own IPv6
-    /// host when the address is the token's whole tail — `http://[::1]`
-    /// opens. The same bracket wrapped around the URL, doubled, or
-    /// dangling after its path belongs to the prose and stays inert.
+    /// host when the token is the scheme and the address alone — its
+    /// port may follow — with nothing after it: `http://[::1]` opens.
+    /// The same bracket wrapped around the URL, doubled, dangling after
+    /// its path, or the address repeated in that path belongs to the
+    /// prose and stays inert.
     #[test]
     fn a_closing_bracket_that_ends_an_ipv6_host_opens() {
         for (text, start) in [("http://[::1]", 0), ("see http://[::1] end", 4)] {
@@ -440,6 +475,10 @@ mod tests {
             "http://[::1]/x]",
             "http://[::1]foo/x",
             "(http://[::1])",
+            // The path repeats the authority, so the token ends in the
+            // host's own closing bracket — but the URL is not the bare
+            // address, so the bracket is prose and stays inert.
+            "http://[::1]/x[::1]",
         ] {
             never_opens(text);
         }
