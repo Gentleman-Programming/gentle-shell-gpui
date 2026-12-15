@@ -163,9 +163,14 @@ impl ReportedButtons {
     /// (macOS delivers a Left release as the right button's once Ctrl was
     /// added, and outside the pane no renaming is guessed), so the stale
     /// local bits end with the move, never waiting for a release that
-    /// never comes. The program's presses are not the pane's, and stay.
+    /// never comes — and so is every press the window delivered outside
+    /// the pane: no button is held, so those gestures are over too, and
+    /// a stale outside record must not swallow the renamed release of a
+    /// later press over the pane. The program's presses are not the
+    /// pane's, and stay.
     pub fn end_local_gestures(&mut self) {
         self.local = 0;
+        self.outside = 0;
     }
 
     /// The program stopped taking mouse reports: the session's held
@@ -421,6 +426,24 @@ mod tests {
         buttons.end_local_gestures();
         assert_eq!(buttons.motion_code(Some(0)), 32);
         assert_eq!(buttons.release(0).reported, [0]);
+    }
+
+    #[test]
+    fn a_buttonless_move_clears_a_stale_outside_press() {
+        // A Ctrl+click outside the pane: the window delivers the right
+        // button, recorded as another gesture's press — its release,
+        // wherever it lands, is that gesture's end. But once the
+        // platform reliably reports no button held, that gesture is
+        // over, and its stale record goes with the move: a later press
+        // over the pane — Ctrl added before its release, so the release
+        // arrives renamed — must let go of what the program holds,
+        // not stay pressed waiting for a name the record swallows.
+        let mut buttons = ReportedButtons::new(true);
+        buttons.press_out(2);
+        buttons.end_local_gestures();
+        buttons.press(0);
+        assert_eq!(buttons.release(2).reported, [0]);
+        assert!(buttons.release(0).reported.is_empty());
     }
 
     #[test]

@@ -251,12 +251,14 @@ pub struct TerminalView {
     selecting: bool,
     reported_buttons: gentle_core::terminal_mouse::ReportedButtons,
     /// Whether the window's pointer leave ends what the program holds:
-    /// Linux's compositors deliver a button's release only to the
-    /// surface the pointer is on — Wayland takes that focus with the
-    /// leave, and an X11 leave a held drag could still have heard
-    /// never arrives, its grab keeps the pointer's events — while
-    /// macOS keeps a drag's moves and release coming after the leave,
-    /// and Windows never reports one at all.
+    /// native Wayland delivers a button's release only to the surface the
+    /// pointer is on, and takes that focus with the leave — an overview
+    /// or a workspace switch grabbing the pointer mid-drag leaves no
+    /// release to hear — while X11 reports the leave a held drag crosses
+    /// at the window's edge and its implicit grab keeps the drag's
+    /// events — the release included — coming, macOS keeps a drag's
+    /// moves and release coming after the leave, and Windows never
+    /// reports one at all.
     leave_releases_held: bool,
     scroll_accum: f32,
     /// Dead-key / IME composition in progress.
@@ -678,9 +680,11 @@ impl TerminalView {
             reported_buttons: gentle_core::terminal_mouse::ReportedButtons::new(cfg!(
                 target_os = "macos"
             )),
-            // The window's leave ends what the program holds only where
-            // no release follows it, as Linux's compositors deliver one.
-            leave_releases_held: cfg!(target_os = "linux"),
+            // The window's leave ends what the program holds only on
+            // native Wayland, where no release follows it; X11's grab
+            // keeps a held drag's release coming to the window itself.
+            leave_releases_held: crate::platform::display::window()
+                == gentle_core::display_server::DisplayServer::Wayland,
             scroll_accum: 0.,
             marked: None,
             shell_idle,
@@ -1767,20 +1771,28 @@ impl TerminalView {
     }
 
     /// The window reports the pointer left it. Where the platform's
-    /// leave ends what the program holds — Linux: Wayland delivers a
+    /// leave ends what the program holds — native Wayland delivers a
     /// button's release only to the surface the pointer is on, and it
     /// takes that focus with the leave (an overview or a workspace
-    /// switch grabbing the pointer mid-drag), while an X11 leave a
-    /// held drag could still have heard never arrives, its grab keeps
-    /// the pointer's events — no release ever follows, so the presses
-    /// the program holds are let go of, at the cell the pointer left
-    /// at: without that the program sees its drag on every hover
-    /// until its next click. Elsewhere the leave leaves the drag
-    /// live — macOS keeps a drag's moves and its release coming after
-    /// it — so nothing is let go of.
-    fn on_mouse_exited(&mut self, event: &MouseExitEvent, _cx: &mut Context<Self>) {
+    /// switch grabbing the pointer mid-drag; X11 never runs here,
+    /// its grab keeps a held drag's events — the release included —
+    /// coming after the leave it reports at the window's edge) — no
+    /// release ever follows, so the presses the program holds are let
+    /// go of, at the cell the pointer left at: without that the program
+    /// sees its drag on every hover until its next click. The same
+    /// focus took the pane's own Left gesture — a Shift selection,
+    /// whose release never arrives either — so its stale bit goes
+    /// with them and the gesture ends, keeping the selection its drag
+    /// completed. Elsewhere the leave leaves the drag live — macOS
+    /// keeps a drag's moves and its release coming after it — so
+    /// nothing is let go of.
+    fn on_mouse_exited(&mut self, event: &MouseExitEvent, cx: &mut Context<Self>) {
         if self.leave_releases_held {
             self.report_missed_releases(event.position, event.modifiers);
+            self.reported_buttons.end_local_gestures();
+            if self.selecting {
+                self.end_selecting(cx);
+            }
         }
     }
 
@@ -2638,9 +2650,9 @@ impl Render for TerminalView {
                     }
                 });
                 // The window's own pointer leave, for the platforms whose
-                // leave ends what the program holds (Linux, where no
-                // release follows it): the pane's handlers can't be there
-                // for it, so the window's listener — this frame's,
+                // leave ends what the program holds (native Wayland, where
+                // no release follows it): the pane's handlers can't be
+                // there for it, so the window's listener — this frame's,
                 // registered while painting — carries it to them.
                 window.on_mouse_event({
                     let view = entity.clone();
@@ -5126,23 +5138,27 @@ mod tests {
         writes(&peer, b"\x1b[<35;7;2M");
     }
 
-    /// Where the window's leave ends what's held — Linux, whose
-    /// compositors deliver a button's release only to the surface the
-    /// pointer is on, and take that focus with the leave: an overview or
+    /// Where the window's leave ends what's held — native Wayland, whose
+    /// compositor delivers a button's release only to the surface the
+    /// pointer is on, and takes that focus with the leave: an overview or
     /// a workspace switch grabs the pointer mid-drag and its release
-    /// never arrives, and an X11 leave a held drag could still have
-    /// heard never comes (its grab keeps the pointer's events) — the
-    /// presses the program holds are let go of when the window reports
-    /// the pointer left it, at the cell it left at. Without that, and
+    /// never arrives (X11 never enables it: its implicit grab keeps a
+    /// held drag's events — the release included — coming after the
+    /// normal-mode leave at the window's edge) — the presses the
+    /// program holds are let go of when the window reports the pointer
+    /// left it, at the cell it left at, and so is the pane's own Left
+    /// gesture, a Shift selection whose release the same focus took:
+    /// the selection its drag completed stays. Without that, and
     /// without a buttonless move to recover by (Wayland reports no
     /// button after the first release of a chord, which is still
     /// held), the program sees its drag on every hover until its next
-    /// click.
+    /// click, and the pane keeps selecting.
     #[gpui::test]
     fn a_window_leave_releases_the_presses_whose_releases_it_took(cx: &mut gpui::TestAppContext) {
         let (view, mut cx, peer) = relay_pane(cx);
-        // The window's leave ends what's held, as Linux builds the
-        // pane: the pane keeps the platform's flag, whatever runs it.
+        // The window's leave ends what's held, as a native-Wayland
+        // build builds the pane: the pane keeps the platform's flag,
+        // whatever runs it.
         view.update(&mut cx, |view, _| view.leave_releases_held = true);
         program_enables(&view, &mut cx, &peer, b"\x1b[?1003;1006h");
         pane_holds(
@@ -5166,6 +5182,41 @@ mod tests {
         // was, not the drag of a press the program no longer holds.
         cx.simulate_mouse_move(cell_center(&view, &cx, 1, 6), None, Modifiers::none());
         writes(&peer, b"\x1b[<35;7;2M");
+        // A Shift selection the same leave ends: the compositor took
+        // the pointer with its button still down, so its release never
+        // arrives — the selection the drag completed stays, and the
+        // motion the stuck gesture blocked reaches the program again.
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        let end = cell_center(&view, &cx, 1, 6);
+        cx.simulate_mouse_down(at, MouseButton::Left, shift);
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), shift);
+        assert!(
+            has_selection(&view, &cx),
+            "the Shift gesture did not select"
+        );
+        cx.simulate_event(MouseExitEvent {
+            position: end,
+            pressed_button: Some(MouseButton::Left),
+            modifiers: shift,
+        });
+        assert!(
+            has_selection(&view, &cx),
+            "the window's leave dropped the drag's selection"
+        );
+        // The move that proves the gesture ended carries a held button,
+        // which the pane's own buttonless-move recovery (macOS,
+        // Windows) never sees: only the leave could have ended it. A
+        // button the program holds nothing of moves as the hover it
+        // is — not as an extension of a gesture that never ended.
+        cx.simulate_mouse_move(
+            cell_center(&view, &cx, 1, 8),
+            Some(MouseButton::Left),
+            Modifiers::none(),
+        );
+        writes(&peer, b"\x1b[<35;9;2M");
     }
 
     /// A local gesture whose release never arrived under a name the pane
