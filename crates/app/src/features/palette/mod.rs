@@ -128,10 +128,15 @@ pub enum PaletteAction {
         name: String,
     },
     DeleteWorkspace(usize),
-    /// A new workspace named `name`, rooted at the current folder. One in
-    /// another folder comes from the explorer ([`Self::OpenExplorer`]).
+    /// A new workspace named `name`, rooted at the folder its create row
+    /// shows — the focused pane's folder when the switcher opened, kept
+    /// by the row through a current-workspace change behind the switcher
+    /// (deleting the current one switches to another), so the row never
+    /// names one folder while Enter creates in another. One in another
+    /// folder comes from the explorer ([`Self::OpenExplorer`]).
     CreateWorkspace {
         name: String,
+        root: PathBuf,
     },
     /// Show the workspace at a recent folder, creating it when there is none.
     OpenFolder(PathBuf),
@@ -280,6 +285,12 @@ pub struct PaletteInput {
     pub recent: Vec<PathBuf>,
     /// The current workspace's root, for files and branches.
     pub root: PathBuf,
+    /// The folder the create row names and creates in: the focused
+    /// pane's folder (`active_cwd`) when the switcher opened, kept
+    /// through a current-workspace change behind the switcher (deleting
+    /// the current one switches to another), so the row never names one
+    /// folder while Enter creates in another.
+    pub create_root: PathBuf,
     pub category: Category,
     /// Current window tab placement; determines the available view command.
     pub tab_layout: TabLayout,
@@ -330,6 +341,10 @@ pub struct PaletteView {
     workspaces: Vec<WorkspaceRow>,
     recent: Vec<PathBuf>,
     root: PathBuf,
+    /// The folder the create row names and creates in, captured from the
+    /// focused pane's folder when the switcher opened
+    /// ([`PaletteInput::create_root`]).
+    create_root: PathBuf,
     files: Option<Vec<FileEntry>>,
     branches: Option<Vec<Branch>>,
     /// The workspace being renamed inline, keyed by its id — a deletion
@@ -421,6 +436,7 @@ impl PaletteView {
             workspaces: input.workspaces,
             recent: input.recent,
             root: input.root,
+            create_root: input.create_root,
             files: None,
             branches: None,
             renaming: None,
@@ -592,10 +608,15 @@ impl PaletteView {
     /// action and its place among the rows sharing it, which a rebuild
     /// that only shifts the rows around it never changes, so a workspace
     /// created behind the switcher moves the highlight with the command
-    /// it picked instead of onto the new workspace's row.
-    fn picked_identity(&self) -> Option<Picked> {
+    /// it picked instead of onto the new workspace's row. The position
+    /// comes along, as the one captured before the rebuild: the rebuilt
+    /// rows may clamp the highlight on their way in
+    /// ([`Self::refresh_rows`]), and whether the picked row moved is
+    /// judged against the position it sat at
+    /// ([`Self::restore_picked`]), not the clamped one.
+    fn picked_identity(&self) -> Option<(Picked, usize)> {
         let row = self.rows.get(self.selected)?;
-        Some(match row.workspace {
+        let picked = match row.workspace {
             Some(index) => {
                 let id = self
                     .workspaces
@@ -614,7 +635,8 @@ impl PaletteView {
                     .count();
                 Picked::Action(action, ordinal)
             }
-        })
+        };
+        Some((picked, self.selected))
     }
 
     /// Put the highlight back on the row it was on, wherever the rebuilt
@@ -626,11 +648,17 @@ impl PaletteView {
     /// action with others ([`Picked::Action`]) is followed to the twin
     /// it sat on. The list scrolls only when the highlighted row moved
     /// in the rebuild (a rename that matches the query better), as the
-    /// arrows do — a refresh that leaves it where it was never touches
-    /// the scroll: a list the wheel moved away from the highlight stays
-    /// where the user left it until the highlighted row itself moves.
-    fn restore_picked(&mut self, picked: Option<Picked>) {
-        let Some(picked) = picked else {
+    /// arrows do — judged against the position captured before the
+    /// rebuild, not the one the rebuilt rows clamp the highlight to: a
+    /// workspace deleted above the last row shrinks the list, the clamp
+    /// lands the highlight on the new last row and the picked row
+    /// resolves right there, so the clamped position would read as no
+    /// move and leave the highlight off-screen. A refresh that leaves
+    /// the row where it was never touches the scroll: a list the wheel
+    /// moved away from the highlight stays where the user left it until
+    /// the highlighted row itself moves.
+    fn restore_picked(&mut self, picked: Option<(Picked, usize)>) {
+        let Some((picked, was)) = picked else {
             return;
         };
         let at = match picked {
@@ -659,7 +687,7 @@ impl PaletteView {
             }
         };
         if let Some(at) = at
-            && at != self.selected
+            && at != was
         {
             self.selected = at;
             let line = self
@@ -681,6 +709,21 @@ impl PaletteView {
     pub(crate) fn picked(&self) -> Option<(usize, String)> {
         let row = self.rows.get(self.selected)?;
         row.workspace.map(|index| (index, row.title.clone()))
+    }
+
+    /// The create row the search draws, as its detail text and the folder
+    /// its action creates in, for the app's integration tests, which
+    /// cannot reach the rows. None when the search draws none.
+    #[cfg(test)]
+    pub(crate) fn create_row(&self) -> Option<(String, PathBuf)> {
+        let row = self
+            .rows
+            .iter()
+            .find(|row| matches!(row.action, PaletteAction::CreateWorkspace { .. }))?;
+        let PaletteAction::CreateWorkspace { root, .. } = &row.action else {
+            unreachable!("the row was just matched")
+        };
+        Some((row.detail.clone(), root.clone()))
     }
 }
 

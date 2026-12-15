@@ -547,6 +547,33 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The order the sidebar's Machines section just painted `machine`'s
+    /// session rows in — `drawn`, the session ids the search left
+    /// matching, in the order [`Self::machine_session_order`] drew
+    /// them — noted as the order a later entry seeds the freeze from
+    /// ([`Self::machine_order_drawn`]): only this paint notes it, and
+    /// only the rows that rendered — a machine the search hides
+    /// entirely never notes one, and neither do its hidden sessions —
+    /// so the note always says what a frame of the sidebar's machine
+    /// rows really drew — never a read outside that render (the
+    /// chip's machine lists), which would make an entry seed from an
+    /// order no frame painted. Only a sorted order notes it: Manual
+    /// never freezes a machine's rows, and its own paints — the
+    /// server's order — are never a freeze's seed either.
+    pub(super) fn note_machine_order_drawn<'a>(
+        &mut self,
+        machine: &remote::Machine,
+        drawn: impl Iterator<Item = &'a str>,
+        cx: &App,
+    ) {
+        if choice(cx) != WorkspaceOrder::Manual {
+            self.machine_order_drawn.insert(
+                machine.saved.fingerprint.clone(),
+                drawn.map(str::to_string).collect(),
+            );
+        }
+    }
+
     /// Note the order the sidebar draws now, as each workspace's id: the
     /// freeze on entry seeds from it, so it always reflects what is on
     /// screen. Noted as the sidebar renders it — only there: a hover or
@@ -588,15 +615,17 @@ impl Workspace {
                 view.changed(sorted, &keys, &fresh);
             }
         }
+        // The paint a freeze seeds from is the old setting's: none of
+        // it is what the new setting draws, so the note is dropped on
+        // every change — an entry before the change's repaint seeds
+        // from the fresh order, which is what would draw. Manual drops
+        // the views with it: its drawn order is the saved one and only
+        // the user's own actions move rows — a machine's sessions
+        // follow their server's list, which is the order Manual asks
+        // for there.
+        self.machine_order_drawn = HashMap::new();
         if !sorted {
             self.machine_order_views = HashMap::new();
-            // Manual never freezes a machine's rows, and its own paints
-            // — the server's order — are never a freeze's seed either:
-            // the note is dropped with the views, so an entry after a
-            // later switch back to a sorted order seeds from the fresh
-            // order, which is what would draw, as if it had never
-            // painted.
-            self.machine_order_drawn = HashMap::new();
         }
         let group_keys = self.group_keys(cx);
         let group_fresh = self.fresh_group_sections(&group_keys, &products, cx);
@@ -610,20 +639,29 @@ impl Workspace {
     /// frozen while the pointer is over the sidebar — a machine that
     /// connected while the pointer was already over gets its frozen view
     /// here, on its first draw, the hover that freezes having passed
-    /// before it connected, and a list re-served while its view is
+    /// before it connected, and a machine still connecting, no session
+    /// list of it ever arrived, gets none at all: a freeze over its
+    /// empty order would draw its first list in the order the server
+    /// brought its sessions instead of the setting's, so the view waits
+    /// for that first list and engages on the draw after it — and a
+    /// list re-served while its view is
     /// frozen appends the sessions that came at the end, in the order
     /// the machine's lists first brought them
     /// ([`Machine::session_arrivals`], recorded as each list arrives,
     /// so a list that lands before the next draw cannot reorder an
     /// earlier arrival — and bounded to the sessions its lists still
-    /// show while no freeze holds the machine's rows, so the record
-    /// never grows with every session it has ever listed — the keys the freeze reads are that arrival
+    /// show while no freeze holds the machine's rows, pruned as each
+    /// unfrozen list arrives and as the freeze releases
+    /// ([`remote::frozen_machines_replaced`]), so the record never
+    /// grows with every session it has ever listed — the keys the freeze reads are that arrival
     /// order, so a later list's own order never decides where a new
-    /// session draws). What this call paints is noted as the order a
-    /// later entry seeds the freeze from
-    /// ([`Self::machine_order_drawn`]). Manual keeps the server's order
-    /// without freezing and without walking the sessions' stamps: its
-    /// rows move only when their server moves them.
+    /// session draws). Computing this notes nothing: only the
+    /// sidebar's machine-row render records its result as a later
+    /// entry's seed ([`Self::note_machine_order_drawn`]), so a read
+    /// outside it — the chip's machine lists — never stands in for a
+    /// paint. Manual keeps the server's order without freezing and
+    /// without walking the sessions' stamps: its rows move only when
+    /// their server moves them.
     pub(super) fn machine_session_order(
         &mut self,
         machine: &remote::Machine,
@@ -634,39 +672,31 @@ impl Workspace {
         // Nothing freezes the machine's rows — Manual always, nothing
         // able to move a row there on its own; a sorted order while the
         // sidebar's freeze is not engaged, the state the workspaces'
-        // view is in, its pointer tracking the same hover — so the
-        // fresh order draws, and the keys the freeze reads — the
-        // arrival ranks, the sort, a clone of every session id — are
-        // not built at all: nothing would read them, and a machine's
-        // list can be long, drawn every frame the sidebar is. Only a
-        // sorted order notes its paint as a later entry's seed:
-        // Manual never freezes, and the note is dropped when the
-        // setting leaves a sorted order
-        // ([`Self::workspace_order_changed`]), so an entry after the
-        // change seeds from the fresh order, which is what would draw.
+        // view is in, its pointer tracking the same hover; a machine
+        // that has taken no session list yet, still connecting — so the
+        // fresh order draws, and the freeze's own work — the arrival
+        // ranks, the sort into them — is not done at all: nothing
+        // would read it while the fresh order draws, and a machine's
+        // list can be long, drawn every frame the sidebar is.
         if order == WorkspaceOrder::Manual
+            || machine.sessions_listed() == 0
             || (!self.workspace_order_view.engaged()
                 && !self.machine_order_views.contains_key(fingerprint))
         {
-            let drawn = machine_fresh_order(machine, order);
-            if order != WorkspaceOrder::Manual {
-                self.machine_order_drawn.insert(
-                    fingerprint.clone(),
-                    drawn
-                        .iter()
-                        .map(|&at| machine.sessions[at].id.clone())
-                        .collect(),
-                );
-            }
-            return drawn;
+            return machine_fresh_order(machine, order);
         }
         let (keys, fresh, places) = machine_order(machine, order);
         // Only a sorted order freezes, and only while the sidebar's
-        // freeze is engaged: a machine that connected while the pointer
-        // was already over gets its frozen view here, on its first
-        // draw, seeded from the order the last frame painted — none,
-        // on that first draw: the fresh order, which is what would
-        // draw.
+        // freeze is engaged — and only a machine that has taken a
+        // session list: one still connecting has no rows to hold, and
+        // a freeze made over its empty order would show its first list
+        // in the order the server brought its sessions instead of the
+        // setting's; its first list arriving engages the freeze here,
+        // on the machine's first draw, seeded from the order the last
+        // frame painted — none, on that first draw: the fresh order,
+        // which is what would draw. A machine whose view already holds
+        // keeps it whatever its list does — one that temporarily came
+        // empty included.
         if !self.machine_order_views.contains_key(fingerprint) {
             let painted = self
                 .machine_order_drawn
@@ -676,45 +706,44 @@ impl Workspace {
                 fingerprint.clone(),
                 MachineOrderView::new(&keys, painted, &fresh),
             );
-            self.note_machine_freezes(cx);
+            remote::machine_rows_froze(fingerprint, cx);
         }
         let drawn = self
             .machine_order_views
             .get_mut(fingerprint)
             .expect("the machine's frozen view was just inserted")
             .drawn(&keys, &fresh);
-        self.machine_order_drawn.insert(
-            fingerprint.clone(),
-            drawn.iter().map(|&at| keys[at].clone()).collect(),
-        );
         drawn.iter().map(|&at| places[at]).collect()
     }
 
     /// Tell the remote state which machines' session rows this
     /// workspace's sidebar freeze holds, as [`Self::machine_order_views`]
-    /// gives it ([`remote::Remote::frozen_machines`]): a machine's
+    /// gives it ([`remote::frozen_machines_replaced`]): a machine's
     /// session lists keep every session they have seen in its arrival
     /// order while one holds its rows, so a session that leaves its list
-    /// and returns before the freeze lifts keeps its first-seen place,
-    /// and prune the record to its live sessions while none does, so it
-    /// never grows with every session the machine has ever listed.
-    /// Called as the freeze engages and lifts — and as the sidebar
-    /// draws, a machine that connected under the pointer getting its
-    /// frozen view there, on its first draw — so the set the lists read
-    /// is the set of machines a freeze really holds.
-    fn note_machine_freezes(&self, cx: &App) {
-        let Some(remote) = remote::get(cx) else {
-            return;
-        };
-        *remote.frozen_machines().borrow_mut() = self.machine_order_views.keys().cloned().collect();
+    /// and returns before the freeze lifts keeps its first-seen place —
+    /// and a machine that left the set, its freeze released, has its
+    /// arrival record pruned to its live sessions at once, so one that
+    /// comes back later is a new arrival at the end. Called as the
+    /// freeze engages and lifts — and as the sidebar draws, a machine
+    /// that connected under the pointer getting its frozen view there,
+    /// on its first draw ([`remote::machine_rows_froze`]) — so the set
+    /// the lists read is the set of machines a freeze really holds.
+    fn note_machine_freezes(&self, cx: &mut App) {
+        remote::frozen_machines_replaced(self.machine_order_views.keys().cloned().collect(), cx);
     }
 
-    /// Every other machine's sessions, as the freeze reads them: its
-    /// fingerprint, its sessions' freeze keys in the order its lists
-    /// first brought them — the arrival record, bounded to the sessions
-    /// its lists still show while no freeze holds its rows
-    /// ([`Self::note_machine_freezes`]) — and the fresh order they are
-    /// drawn in as positions into those keys.
+    /// Every other machine's sessions, as the freeze reads them —
+    /// only a machine that has taken a session list: one still
+    /// connecting has no rows to hold, so an entry or a drag over the
+    /// panel makes it no frozen view, and its first list arriving
+    /// engages the freeze on its first draw instead
+    /// ([`Self::machine_session_order`]). Its fingerprint, its sessions'
+    /// freeze keys in the order its lists first brought them — the
+    /// arrival record, bounded to the sessions its lists still show
+    /// while no freeze holds its rows ([`Self::note_machine_freezes`])
+    /// — and the fresh order they are drawn in as positions into those
+    /// keys.
     fn fresh_machines(&self, cx: &App) -> Vec<(String, Vec<String>, Vec<usize>)> {
         let order = choice(cx);
         remote::get(cx)
@@ -723,6 +752,7 @@ impl Workspace {
                     .machines()
                     .iter()
                     .filter(|machine| remote_machines::in_machines(&machine.saved))
+                    .filter(|machine| machine.sessions_listed() > 0)
                     .map(|machine| {
                         let (keys, fresh, _places) = machine_order(machine, order);
                         (machine.saved.fingerprint.clone(), keys, fresh)
@@ -736,7 +766,8 @@ impl Workspace {
 /// A machine's frozen session order ([`FrozenOrder`]), seeded on entry
 /// from the order the last frame painted
 /// ([`Workspace::machine_order_drawn`], noted only as the sidebar
-/// renders it), so it holds what is on screen rather than a fresh order
+/// renders the machine's rows — a frame that draws none drops it), so
+/// it holds what is on screen rather than a fresh order
 /// a change since that paint has already moved. A list re-served while
 /// the freeze holds appends the sessions that came at the end, in the
 /// order the machine's lists first brought them, in place of the fresh

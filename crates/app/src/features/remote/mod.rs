@@ -49,6 +49,8 @@ pub use gentle_core::remote_machines::Machine as SavedMachine;
 pub(crate) use login::TestLoginConnections;
 pub(crate) use login::{RemoteLogin, open_login};
 pub(crate) use machines::attach_deferred;
+pub(crate) use machines::frozen_machines_replaced;
+pub(crate) use machines::machine_rows_froze;
 #[cfg(test)]
 pub(crate) use machines::set_terminal_list;
 pub(crate) use machines::{
@@ -274,8 +276,10 @@ pub struct Remote {
     /// ([`Remote::frozen_machines`]): the machines' session lists keep
     /// every session they have seen in their arrival order while one
     /// holds their rows, and prune it to the live sessions while none
-    /// does.
-    frozen_machines: Rc<RefCell<HashSet<String>>>,
+    /// does — as each unfrozen list arrives
+    /// ([`machines::Machine::list`]) and as a machine leaves the set
+    /// ([`machines::frozen_machines_replaced`]).
+    frozen_machines: RefCell<HashSet<String>>,
     /// The machines this computer reaches.
     machines: machines::Machines,
 }
@@ -361,7 +365,7 @@ pub(crate) fn load(store: Option<PathBuf>, dir: Option<PathBuf>, this_machine: b
         pairings: 0,
         devices: Vec::new(),
         devices_error: None,
-        frozen_machines: Rc::default(),
+        frozen_machines: RefCell::default(),
         machines,
     });
 }
@@ -398,15 +402,6 @@ impl Remote {
 
     pub fn save_error(&self) -> Option<&str> {
         self.save_error.as_deref()
-    }
-
-    /// The machines whose session rows a sidebar freeze holds, shared
-    /// between the workspace that freezes them — it rewrites the set as
-    /// its freeze engages and lifts — and this feature's session lists,
-    /// which read it as each one arrives to keep the machines' arrival
-    /// records bounded to their live sessions while no freeze holds.
-    pub(crate) fn frozen_machines(&self) -> Rc<RefCell<HashSet<String>>> {
-        self.frozen_machines.clone()
     }
 
     pub fn pairing(&self) -> Option<&Result<Pairing, String>> {

@@ -161,14 +161,22 @@ impl Workspace {
                 // The Workspace order setting orders a machine's sessions
                 // too (Last activity: the one that last changed state
                 // newest first, the idle ones after them); the search
-                // filter keeps their relative order.
+                // filter keeps their relative order. Computing the
+                // order notes nothing yet: the paint is noted below,
+                // only for the rows the search leaves this frame
+                // drawing ([`Self::note_machine_order_drawn`]) — a
+                // machine the search hides entirely never says its
+                // order painted.
                 let sessions: Vec<_> = self
                     .machine_session_order(machine, cx)
                     .into_iter()
-                    .filter_map(|at| {
+                    .filter(|&at| {
                         let info = &machine.sessions[at];
-                        (named || found(&info.title))
-                            .then(|| (info.id.clone(), info.title.clone(), machine.status(info)))
+                        named || found(&info.title)
+                    })
+                    .map(|at| {
+                        let info = &machine.sessions[at];
+                        (info.id.clone(), info.title.clone(), machine.status(info))
                     })
                     .collect();
                 let fingerprint = machine.saved.fingerprint.as_str();
@@ -199,7 +207,7 @@ impl Workspace {
                     .filter(|info| named || found(&info.cwd) || found(&info.terminal))
                     .cloned()
                     .collect();
-                (named
+                let drawn = named
                     || !sessions.is_empty()
                     || !matching_open.is_empty()
                     || !matching_detached.is_empty()
@@ -208,23 +216,35 @@ impl Workspace {
                         .listed
                         .iter()
                         .flatten()
-                        .any(|bot| found(&bot.spec.name)))
-                .then(|| {
-                    (
-                        machine.saved.clone(),
-                        machine.state.clone(),
-                        total,
-                        sessions,
-                        matching_open,
-                        machine.supports_terminals(),
-                        matching_detached,
-                        has_terminals,
-                        machine
-                            .terminals_error
-                            .clone()
-                            .filter(|_| machine.supports_terminals()),
-                    )
-                })
+                        .any(|bot| found(&bot.spec.name));
+                if !drawn {
+                    return None;
+                }
+                // Only now, the machine's session rows about to render,
+                // is the paint noted — and only when some drew: a machine
+                // the search left without a matching session drew no
+                // session row, so it says nothing about what painted.
+                if !sessions.is_empty() {
+                    self.note_machine_order_drawn(
+                        machine,
+                        sessions.iter().map(|(id, ..)| id.as_str()),
+                        cx,
+                    );
+                }
+                Some((
+                    machine.saved.clone(),
+                    machine.state.clone(),
+                    total,
+                    sessions,
+                    matching_open,
+                    machine.supports_terminals(),
+                    matching_detached,
+                    has_terminals,
+                    machine
+                        .terminals_error
+                        .clone()
+                        .filter(|_| machine.supports_terminals()),
+                ))
             })
             .collect();
         // The launchers this frame draws: the listed machines that are
@@ -6870,6 +6890,98 @@ mod tests {
         );
     }
 
+    /// A machine still connecting — no session list of it has arrived
+    /// yet — gets no freeze when the pointer enters the sidebar: one
+    /// made over its empty order would draw its first list in the
+    /// order the server brought its sessions, not the one the setting
+    /// asks for, until the pointer leaves. The first list arriving
+    /// engages the freeze instead, on the machine's first draw,
+    /// seeded from the fresh order. (Like the module, the test is
+    /// `cfg(all(test, unix))`: its relay harness, `recorded` and
+    /// `server_side`, talks over UnixStream pairs.)
+    #[gpui_kit::test]
+    fn a_machine_still_connecting_freezes_only_once_its_first_list_arrives(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::features::workspace::{TabLayout, workspace_order};
+        use gentle_core::remote_machines::TailnetAddress;
+        use gentle_core::workspaces::WorkspaceOrder;
+        use gpui_kit::VisualTestContext;
+        use pi_rpc::remote::relay::Activity;
+
+        // The first list arrives on the machine connection's own
+        // reader thread.
+        cx.executor().allow_parking();
+
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-session-connecting-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let space = Space::new("app".into(), scratch.0.clone());
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        // The freeze the test engages is the vertical sidebar's, and a
+        // panel that stops being drawn releases it — a workspace in
+        // horizontal tabs never draws one: the test shows the sidebar
+        // the freeze lives in, as the app does when it hovers it.
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx))
+        });
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        // A saved machine on disk, the way the app starts knowing one:
+        // the sidebar lists it as connecting, no session list of it ever
+        // arrived. Its address reaches nowhere — nothing of it arrives
+        // but the list the test serves below.
+        let saved =
+            SavedMachine::over_tailnet(&TailnetAddress::parse("tailscale://127.0.0.1:1").unwrap());
+        let fingerprint = saved.fingerprint.clone();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("machines.json"),
+            gentle_core::remote_machines::to_text(std::slice::from_ref(&saved)),
+        )
+        .unwrap();
+        let doing = |id: &str, state: Activity, since: u64| SessionInfo {
+            activity: Some(state),
+            since: Some(since),
+            ..SessionInfo::named(id, id)
+        };
+        cx.update(|_, cx| {
+            remote::load(Some(store), Some(dir), false, cx);
+            cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity));
+        });
+        let order = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |ws, cx| {
+                let machine = &remote::get(cx).unwrap().machines()[0];
+                ws.machine_session_order(machine, cx)
+            })
+        };
+        // The pointer enters while the machine still connects: no
+        // session list of it has arrived, so its rows get no freeze —
+        // never one over the empty order they would draw in.
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(true, cx));
+        // Its first list arrives under the pointer: Last activity orders
+        // it — the session working since 900 first — the freeze engaging
+        // on the machine's first draw, seeded from the fresh order,
+        // never in the order the list happened to bring them in.
+        re_serve(
+            &fingerprint,
+            &mut cx,
+            &[
+                doing("old", Activity::Working, 30),
+                doing("new", Activity::Working, 900),
+            ],
+            1,
+        );
+        assert_eq!(
+            order(&mut cx),
+            vec![1, 0],
+            "the first list shows in the setting's order, not the server's"
+        );
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(false, cx));
+    }
+
     /// A machine's freeze seeds from the order the last frame painted,
     /// not the fresh order a change since that paint has already moved:
     /// the sidebar's renders note the drawn session ids, and an entry
@@ -6936,9 +7048,17 @@ mod tests {
                 ws.machine_session_order(machine, cx)
             })
         };
+        let draw = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
         // The frame that painted the machine's rows drew `late` first
         // (Last activity: the working session since 900 before the idle
-        // one).
+        // one) — a real render of the sidebar's machine rows, the paint
+        // a later entry seeds the freeze from.
+        draw(&mut cx);
         assert_eq!(order(&mut cx), vec![1, 0]);
         // The pointer enters: the freeze holds the painted order.
         workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(true, cx));
@@ -6946,40 +7066,16 @@ mod tests {
         // A re-served list makes `early` the newest — the repaint it
         // asks for draws the frozen order, so the paint a freeze seeds
         // from still shows `late` first.
-        let (ours, server) = server_side();
-        cx.update(|_, cx| {
-            remote::reconnect(
-                &fingerprint,
-                Some(ours),
-                &pi_rpc::remote::plain::hello(),
-                cx,
-            )
-        });
-        server
-            .send(&pi_rpc::remote::relay::sessions(&[
+        re_serve(
+            &fingerprint,
+            &mut cx,
+            &[
                 doing("early", Activity::Working, 2000),
                 doing("late", Activity::Working, 900),
-            ]))
-            .unwrap();
-        // The message is read on the connection's own thread.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while cx.update(|_, cx| {
-            remote::get(cx)
-                .unwrap()
-                .machines()
-                .iter()
-                .find(|machine| machine.saved.fingerprint == fingerprint)
-                .unwrap()
-                .sessions_listed()
-        }) < 2
-        {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the new sessions message never arrived"
-            );
-            cx.run_until_parked();
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+            ],
+            2,
+        );
+        draw(&mut cx);
         // The repaint the re-served list asked for drew the frozen order
         // — the paint a later entry seeds the freeze from.
         assert_eq!(
@@ -7008,6 +7104,130 @@ mod tests {
             vec![0, 1],
             "leaving applies the fresh order"
         );
+    }
+
+    /// A machine the sidebar's search hides entirely never says its
+    /// order painted: the paint is noted only for the rows a frame
+    /// really draws, so a list that lands while the search hides them
+    /// and the freeze engages and re-engages before its repaint freezes
+    /// the fresh order, which is what would draw once the search
+    /// clears, never the pre-search one no hidden frame painted.
+    /// (Like the module, the test is `cfg(all(test, unix))`: its relay
+    /// harness, `recorded` and `server_side`, talks over UnixStream
+    /// pairs.)
+    #[gpui_kit::test]
+    fn a_machine_a_search_hides_never_painted_its_order(cx: &mut TestAppContext) {
+        use crate::features::workspace::{TabLayout, workspace_order};
+        use gentle_core::remote_machines::TailnetAddress;
+        use gentle_core::workspaces::WorkspaceOrder;
+        use gpui_kit::VisualTestContext;
+        use pi_rpc::remote::relay::Activity;
+
+        // The re-served list arrives on the machine connection's own
+        // reader thread.
+        cx.executor().allow_parking();
+
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-session-hidden-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let space = Space::new("app".into(), scratch.0.clone());
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        // The freeze the test engages is the vertical sidebar's, and a
+        // panel that stops being drawn releases it — a workspace in
+        // horizontal tabs never draws one: the test shows the sidebar
+        // the freeze lives in, as the app does when it hovers it.
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx))
+        });
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        let saved =
+            SavedMachine::over_tailnet(&TailnetAddress::parse("tailscale://127.0.0.1").unwrap());
+        let fingerprint = saved.fingerprint.clone();
+        let doing = |id: &str, state: Activity, since: u64| SessionInfo {
+            activity: Some(state),
+            since: Some(since),
+            ..SessionInfo::named(id, id)
+        };
+        cx.update(|_, cx| {
+            remote::load(Some(store), Some(dir), false, cx);
+            let (connection, _) = recorded();
+            remote::serve_machine(
+                saved,
+                connection,
+                &pi_rpc::remote::plain::hello(),
+                vec![
+                    doing("old", Activity::Working, 900),
+                    doing("base", Activity::Working, 50),
+                ],
+                cx,
+            );
+            cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity));
+        });
+        let draw = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        let order = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |ws, cx| {
+                let machine = &remote::get(cx).unwrap().machines()[0];
+                ws.machine_session_order(machine, cx)
+            })
+        };
+        let search = |cx: &mut VisualTestContext, text: &str| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    ws.tab_search
+                        .update(cx, |input, cx| input.set_value(text, window, cx));
+                })
+            });
+            cx.run_until_parked();
+        };
+        // The frame that painted the machine's rows drew `old` first
+        // (Last activity: the working session since 900 before the one
+        // since 50).
+        draw(&mut cx);
+        assert_eq!(order(&mut cx), vec![0, 1]);
+        // A search nothing matches hides the machine entirely, and the
+        // pointer enters: no row of it paints under the search, so the
+        // freeze seeds from the fresh order — the same as the painted
+        // one so far.
+        search(&mut cx, "zzz");
+        draw(&mut cx);
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(true, cx));
+        assert_eq!(order(&mut cx), vec![0, 1]);
+        // A re-served list makes `base` the newest while the freeze
+        // holds — no row of it painting still.
+        re_serve(
+            &fingerprint,
+            &mut cx,
+            &[
+                doing("old", Activity::Working, 900),
+                doing("base", Activity::Working, 2000),
+            ],
+            2,
+        );
+        // The pointer leaves and re-enters within one update, before
+        // the leave's repaint: no frame painted the machine under the
+        // search, so the new freeze seeds from the fresh order — and
+        // the search clearing while it holds shows that one, not the
+        // pre-search order no hidden frame painted.
+        workspace.update(&mut cx, |ws, cx| {
+            ws.workspace_order_hover(false, cx);
+            ws.workspace_order_hover(true, cx);
+        });
+        search(&mut cx, "");
+        assert_eq!(
+            order(&mut cx),
+            vec![1, 0],
+            "the search clearing while frozen shows the fresh order, not the pre-search one"
+        );
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(false, cx));
     }
 
     /// Sessions that come to a machine while the sidebar's freeze holds
@@ -7745,5 +7965,457 @@ mod tests {
             ["base", "old"],
             "the session that comes back appends as a new arrival"
         );
+    }
+
+    /// A session that leaves its machine's list while the sidebar's
+    /// freeze holds its rows keeps its arrival in the record — so one
+    /// that comes back before the freeze lifts takes its first-seen
+    /// place — but the rank expires with the freeze: a machine that
+    /// leaves the frozen set has its record pruned to its live
+    /// sessions right then, not only when its next unfrozen list
+    /// arrives, so the departed session comes back as a new arrival
+    /// at the end, never ahead of the rows drawn without it — the
+    /// drawn order itself says so, under a new freeze, behind a
+    /// newcomer that arrived before it returned. (Like the module,
+    /// the test is `cfg(all(test, unix))`: its relay harness,
+    /// `recorded` and `server_side`, talks over UnixStream pairs.)
+    #[gpui_kit::test]
+    fn a_departed_sessions_rank_expires_when_the_freeze_lifts(cx: &mut TestAppContext) {
+        use crate::features::workspace::{TabLayout, workspace_order};
+        use gentle_core::remote_machines::TailnetAddress;
+        use gentle_core::workspaces::WorkspaceOrder;
+        use gpui_kit::VisualTestContext;
+        use pi_rpc::remote::relay::Activity;
+
+        // The re-served lists arrive on the machine connection's own
+        // reader thread.
+        cx.executor().allow_parking();
+
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-session-expire-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let space = Space::new("app".into(), scratch.0.clone());
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        // The freeze the test engages is the vertical sidebar's, and a
+        // panel that stops being drawn releases it — a workspace in
+        // horizontal tabs never draws one: the test shows the sidebar
+        // the freeze lives in, as the app does when it hovers it.
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx))
+        });
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        let saved =
+            SavedMachine::over_tailnet(&TailnetAddress::parse("tailscale://127.0.0.1").unwrap());
+        let fingerprint = saved.fingerprint.clone();
+        let doing = |id: &str, state: Activity, since: u64| SessionInfo {
+            activity: Some(state),
+            since: Some(since),
+            ..SessionInfo::named(id, id)
+        };
+        cx.update(|_, cx| {
+            remote::load(Some(store), Some(dir), false, cx);
+            let (connection, _) = recorded();
+            remote::serve_machine(
+                saved,
+                connection,
+                &pi_rpc::remote::plain::hello(),
+                vec![
+                    doing("old", Activity::Working, 900),
+                    doing("base", Activity::Working, 50),
+                ],
+                cx,
+            );
+            cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity));
+        });
+        let order = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |ws, cx| {
+                let machine = &remote::get(cx).unwrap().machines()[0];
+                ws.machine_session_order(machine, cx)
+            })
+        };
+        let arrivals = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |_, cx| {
+                remote::get(cx).unwrap().machines()[0]
+                    .session_arrivals()
+                    .to_vec()
+            })
+        };
+        // The pointer over the sidebar freezes the rows as drawn.
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(true, cx));
+        assert_eq!(order(&mut cx), vec![0, 1]);
+        // `old` leaves the list under the freeze: the record keeps its
+        // arrival, and its row drops.
+        re_serve(
+            &fingerprint,
+            &mut cx,
+            &[doing("base", Activity::Working, 50)],
+            2,
+        );
+        assert_eq!(
+            arrivals(&mut cx),
+            ["old", "base"],
+            "the freeze keeps the departed session's arrival while it holds"
+        );
+        assert_eq!(order(&mut cx), vec![0], "the gone session's row drops");
+        // The freeze lifts, no list between: the departed id expires
+        // with it, instead of surviving until the next unfrozen list.
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(false, cx));
+        assert_eq!(
+            arrivals(&mut cx),
+            ["base"],
+            "the freeze released: the departed session's rank expires at once"
+        );
+        // The rows draw without the departed session — the paint the
+        // next freeze seeds from — and a new freeze takes it.
+        let draw = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        draw(&mut cx);
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(true, cx));
+        // A newcomer arrives under the freeze, then the departed
+        // session comes back: the expired rank puts it behind both —
+        // the rows drawn without it and the one that arrived under the
+        // freeze — never ahead of them. The drawn order says so, not
+        // only the record: a retained rank would draw `old` back at
+        // its old place, ahead of `new`.
+        re_serve(
+            &fingerprint,
+            &mut cx,
+            &[
+                doing("base", Activity::Working, 50),
+                doing("new", Activity::Working, 100),
+            ],
+            3,
+        );
+        assert_eq!(
+            order(&mut cx),
+            vec![0, 1],
+            "the newcomer appends behind the row that stayed"
+        );
+        re_serve(
+            &fingerprint,
+            &mut cx,
+            &[
+                doing("old", Activity::Working, 900),
+                doing("base", Activity::Working, 50),
+                doing("new", Activity::Working, 100),
+            ],
+            4,
+        );
+        assert_eq!(
+            order(&mut cx),
+            vec![1, 2, 0],
+            "the returning session draws after the rows drawn without it"
+        );
+        assert_eq!(
+            arrivals(&mut cx),
+            ["base", "new", "old"],
+            "the returning session appends after the freeze it left under"
+        );
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(false, cx));
+    }
+
+    /// A frame that draws no machine rows drops the painted orders:
+    /// after the compact rail takes over — the rail draws no machine
+    /// rows — an entry seeds the freeze from the fresh order, which is
+    /// what would draw, never from an order the expanded sidebar
+    /// painted that a list since has made stale. (Like the module,
+    /// the test is `cfg(all(test, unix))`: its relay harness,
+    /// `recorded` and `server_side`, talks over UnixStream pairs.)
+    #[gpui_kit::test]
+    fn a_frame_without_machine_rows_drops_the_painted_order(cx: &mut TestAppContext) {
+        use crate::features::workspace::{TabLayout, workspace_order};
+        use gentle_core::remote_machines::TailnetAddress;
+        use gentle_core::workspaces::WorkspaceOrder;
+        use gpui_kit::VisualTestContext;
+        use pi_rpc::remote::relay::Activity;
+
+        // The re-served list arrives on the machine connection's own
+        // reader thread.
+        cx.executor().allow_parking();
+
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-session-rail-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let space = Space::new("app".into(), scratch.0.clone());
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx))
+        });
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        let saved =
+            SavedMachine::over_tailnet(&TailnetAddress::parse("tailscale://127.0.0.1").unwrap());
+        let fingerprint = saved.fingerprint.clone();
+        let doing = |id: &str, state: Activity, since: u64| SessionInfo {
+            activity: Some(state),
+            since: Some(since),
+            ..SessionInfo::named(id, id)
+        };
+        cx.update(|_, cx| {
+            remote::load(Some(store), Some(dir), false, cx);
+            let (connection, _) = recorded();
+            remote::serve_machine(
+                saved,
+                connection,
+                &pi_rpc::remote::plain::hello(),
+                vec![
+                    doing("early", Activity::Idle, 30),
+                    doing("late", Activity::Working, 900),
+                ],
+                cx,
+            );
+            cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity));
+        });
+        let draw = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        let order = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |ws, cx| {
+                let machine = &remote::get(cx).unwrap().machines()[0];
+                ws.machine_session_order(machine, cx)
+            })
+        };
+        // The expanded sidebar paints the machine's rows: `late` first
+        // (Last activity: the working session since 900 before the
+        // idle one).
+        draw(&mut cx);
+        assert_eq!(order(&mut cx), vec![1, 0]);
+        // The sidebar compacts: the rail draws no machine rows, and the
+        // frame it paints drops what the expanded one had.
+        workspace.update(&mut cx, |ws, cx| ws.set_sidebar_compact(true, cx));
+        draw(&mut cx);
+        // A re-served list makes `early` the newest and brings
+        // `fresh` — no frame has painted their order.
+        re_serve(
+            &fingerprint,
+            &mut cx,
+            &[
+                doing("early", Activity::Working, 2000),
+                doing("late", Activity::Working, 900),
+                doing("fresh", Activity::Working, 100),
+            ],
+            2,
+        );
+        // Entering the rail freezes from the fresh order, which is
+        // what would draw: the rail painted no machine rows since the
+        // expanded sidebar last did.
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(true, cx));
+        assert_eq!(
+            order(&mut cx),
+            vec![0, 1, 2],
+            "an entry after the rail seeds from the fresh order, not a stale paint"
+        );
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(false, cx));
+    }
+
+    /// The painted order is noted only as the sidebar renders a
+    /// machine's rows: a read outside that render — the workspace
+    /// chip's machine lists, the same computation `menu.rs` makes —
+    /// never stands in for one, so an entry after it seeds from the
+    /// fresh order, which is what would draw, never from an order no
+    /// frame painted. The chip reads while the freeze holds the
+    /// machine's rows under the compact rail, no machine row painted
+    /// since the expanded sidebar last was: its frozen order is not
+    /// the paint a re-entry freezes. (Like the module, the test is
+    /// `cfg(all(test, unix))`: its relay harness, `recorded` and
+    /// `server_side`, talks over UnixStream pairs.)
+    #[gpui_kit::test]
+    fn a_read_outside_the_sidebars_rows_never_rewrites_the_paint(cx: &mut TestAppContext) {
+        use crate::features::workspace::{TabLayout, workspace_order};
+        use gentle_core::remote_machines::TailnetAddress;
+        use gentle_core::workspaces::WorkspaceOrder;
+        use gpui_kit::VisualTestContext;
+        use pi_rpc::remote::relay::Activity;
+
+        // The re-served list arrives on the machine connection's own
+        // reader thread.
+        cx.executor().allow_parking();
+
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-session-chip-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let space = Space::new("app".into(), scratch.0.clone());
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx))
+        });
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        let saved =
+            SavedMachine::over_tailnet(&TailnetAddress::parse("tailscale://127.0.0.1").unwrap());
+        let fingerprint = saved.fingerprint.clone();
+        let doing = |id: &str, state: Activity, since: u64| SessionInfo {
+            activity: Some(state),
+            since: Some(since),
+            ..SessionInfo::named(id, id)
+        };
+        cx.update(|_, cx| {
+            remote::load(Some(store), Some(dir), false, cx);
+            let (connection, _) = recorded();
+            remote::serve_machine(
+                saved,
+                connection,
+                &pi_rpc::remote::plain::hello(),
+                vec![
+                    doing("early", Activity::Idle, 30),
+                    doing("late", Activity::Working, 900),
+                ],
+                cx,
+            );
+            cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity));
+        });
+        let draw = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        let order = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |ws, cx| {
+                let machine = &remote::get(cx).unwrap().machines()[0];
+                ws.machine_session_order(machine, cx)
+            })
+        };
+        // The expanded sidebar paints the machine's rows: `late` first
+        // (Last activity: the working session since 900 before the
+        // idle one).
+        draw(&mut cx);
+        assert_eq!(order(&mut cx), vec![1, 0]);
+        // The pointer enters: the freeze holds the painted order.
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(true, cx));
+        assert_eq!(order(&mut cx), vec![1, 0]);
+        // The sidebar compacts — the rail draws no machine rows — and
+        // a re-served list brings `fresh` and makes `early` the
+        // newest: the freeze holds the rows that drew, the newcomer
+        // appended at their end.
+        workspace.update(&mut cx, |ws, cx| ws.set_sidebar_compact(true, cx));
+        draw(&mut cx);
+        re_serve(
+            &fingerprint,
+            &mut cx,
+            &[
+                doing("early", Activity::Working, 2000),
+                doing("late", Activity::Working, 900),
+                doing("fresh", Activity::Working, 100),
+            ],
+            2,
+        );
+        assert_eq!(
+            order(&mut cx),
+            vec![1, 0, 2],
+            "the chip lists the machine's sessions as the freeze holds them"
+        );
+        // The pointer leaves and re-enters within one update, before
+        // any repaint: no machine row has painted since the expanded
+        // sidebar did — the chip's read is no paint — so the new
+        // freeze seeds from the fresh order, which is what would
+        // draw.
+        workspace.update(&mut cx, |ws, cx| {
+            ws.workspace_order_hover(false, cx);
+            ws.workspace_order_hover(true, cx);
+        });
+        assert_eq!(
+            order(&mut cx),
+            vec![0, 1, 2],
+            "the chip's read never stands in for the paint a freeze seeds from"
+        );
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(false, cx));
+    }
+
+    /// An order setting change drops the painted order on every
+    /// change, not only the switch to Manual: the note is the old
+    /// setting's paint, none of which the new setting draws, so an
+    /// entry before the change's repaint seeds from the fresh order —
+    /// the one the new setting gives — instead of resurrecting the
+    /// previous setting's order under it. (Like the module, the test
+    /// is `cfg(all(test, unix))`: its relay harness, `recorded` and
+    /// `server_side`, talks over UnixStream pairs.)
+    #[gpui_kit::test]
+    fn an_order_change_never_seeds_from_the_previous_settings_paint(cx: &mut TestAppContext) {
+        use crate::features::workspace::{TabLayout, workspace_order};
+        use gentle_core::remote_machines::TailnetAddress;
+        use gentle_core::workspaces::WorkspaceOrder;
+        use gpui_kit::VisualTestContext;
+        use pi_rpc::remote::relay::Activity;
+
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-session-change-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let space = Space::new("app".into(), scratch.0.clone());
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx))
+        });
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        let saved =
+            SavedMachine::over_tailnet(&TailnetAddress::parse("tailscale://127.0.0.1").unwrap());
+        let doing = |id: &str, state: Activity, since: u64| SessionInfo {
+            activity: Some(state),
+            since: Some(since),
+            ..SessionInfo::named(id, id)
+        };
+        cx.update(|_, cx| {
+            remote::load(Some(store), Some(dir), false, cx);
+            let (connection, _) = recorded();
+            remote::serve_machine(
+                saved,
+                connection,
+                &pi_rpc::remote::plain::hello(),
+                vec![
+                    doing("early", Activity::Idle, 30),
+                    doing("late", Activity::Working, 900),
+                ],
+                cx,
+            );
+            cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity));
+        });
+        let draw = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        let order = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |ws, cx| {
+                let machine = &remote::get(cx).unwrap().machines()[0];
+                ws.machine_session_order(machine, cx)
+            })
+        };
+        // The sidebar paints the machine's rows: `late` first (Last
+        // activity: the working session since 900 before the idle
+        // one).
+        draw(&mut cx);
+        assert_eq!(order(&mut cx), vec![1, 0]);
+        // Recently opened, the pointer outside: the server's order is
+        // what would draw, and the change repaints — but the change
+        // and the entry land within one update, before that repaint.
+        cx.update(|_, cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Opened)));
+        workspace.update(&mut cx, |ws, cx| {
+            ws.workspace_order_changed(cx);
+            ws.workspace_order_hover(true, cx);
+        });
+        assert_eq!(
+            order(&mut cx),
+            vec![0, 1],
+            "the entry before the repaint seeds from the fresh order of the new setting"
+        );
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(false, cx));
     }
 }
