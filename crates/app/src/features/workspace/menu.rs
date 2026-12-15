@@ -339,7 +339,7 @@ impl Workspace {
 
     /// Primary workspace menu stays available in either placement. It lists
     /// the workspaces used most recently (the shown one always), in the
-    /// window's order; Search workspaces… reaches the rest. Then the machines
+    /// order they are drawn; Search workspaces… reaches the rest. Then the machines
     /// this computer reaches, each with its sessions and, when connected, a
     /// new one: what the sidebar's Machines holds, for horizontal tabs. One
     /// item is checked: the selection the shortcuts act on.
@@ -354,7 +354,16 @@ impl Workspace {
         let current = self.current;
         let compact = self.sidebar_compact;
         let last_active: Vec<u64> = self.spaces.iter().map(|s| s.last_active).collect();
-        let names: Vec<_> = gentle_core::workspaces::chip_workspaces(
+        // The chip lists them in the order the sidebar draws them
+        // ([`workspace_order`]).
+        let drawn = self.drawn_workspace_order(cx);
+        let place = |index: usize| {
+            drawn
+                .iter()
+                .position(|&at| at == index)
+                .unwrap_or(usize::MAX)
+        };
+        let mut names: Vec<_> = gentle_core::workspaces::chip_workspaces(
             &last_active,
             current,
             gentle_core::workspaces::CHIP_WORKSPACES,
@@ -362,6 +371,7 @@ impl Workspace {
         .into_iter()
         .map(|index| (index, self.spaces[index].name.clone()))
         .collect();
+        names.sort_by_key(|(index, _)| place(*index));
         let selected = self.selected_machine.clone();
         let shown = self.focused_pane().and_then(|pane| {
             let at = self
