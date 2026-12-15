@@ -143,3 +143,14 @@ into a link that opens that file.
   `window.set_tooltip` and `ui::tooltip`, at the pointer. Tests
   `a_link_under_the_pointer_shows_the_open_tooltip` (on, off, through a drag, out of the pane;
   Cmd on macOS, Ctrl elsewhere) and `a_full_path_to_a_file_outside_the_project_is_a_link_that_opens_it`.
+- **L19** T4 committed as cd4d5ca.
+- **L20** Final check. `gentle-core` 927 passed, 1 failed (`terminal_drop::tests::a_posix_name_with_control_characters_is_ansi_c_quoted`,
+  the uncommitted `crates/core/src/paths.rs` change); the other crates pass; `cargo test -p gentle-shell-gpui`
+  with the `terminal::` filter 197 passed, 1 failed (`paste::tests::a_control_character_in_a_posix_pasted_path_is_ansi_c_quoted`,
+  same cause); 4 `features::git::*` tests fail (`fatal: no tag message?`, the user's global `tag.gpgsign`).
+  The whole app binary aborts on `terminal::tests::a_working_directory_that_is_not_utf8_titles_lossily`:
+  pre-existing, not of this branch (the base 45a59ba^ aborts the same way with `--test-threads=1`,
+  tmp/t3-base-2-threads1.txt; tmp/t3-base-1.txt). The gpui test harness leaks the `App`, so the pane's
+  `Drop` never runs, its `sleep 30` shell exits at T+30 s and wakes a finished test scheduler. That test
+  is the module's only live-shell test without `cx.executor().allow_parking()`. Reported to the user,
+  not fixed here (outside the request). Evidence: tmp/t3-app-test.txt:1909-1957.
