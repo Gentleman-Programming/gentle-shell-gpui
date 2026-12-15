@@ -38,6 +38,10 @@ impl Drop for TestDir {
 }
 
 fn main() {
+    // Before any thread exists: it may set a variable the in-app browser's
+    // WebKitGTK reads (`platform::display`).
+    #[cfg(target_os = "linux")]
+    platform::display::prepare_webkit();
     // Before anything can panic: a crash leaves its trace in `crash.log`.
     features::diagnostics::crash::install();
     // What the diagnostics' startup steps count from.

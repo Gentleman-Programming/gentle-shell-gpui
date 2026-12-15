@@ -4,7 +4,9 @@
 //! user asks for native Wayland with [`NATIVE_WAYLAND_ENV`]. Under WSLg the
 //! default flips: its X11 window manager frames every XWayland window with a
 //! light title bar no theme reaches (it lacks `_GTK_FRAME_EXTENTS`, so the
-//! window can't draw its own), while its Wayland windows get none.
+//! window can't draw its own), while its Wayland windows get none. On X11
+//! with NVIDIA's driver the browser's WebKitGTK needs its frames in shared
+//! memory ([`webkit_needs_shared_memory`]).
 
 use std::ffi::OsStr;
 
@@ -48,12 +50,85 @@ pub fn linux_window(
     }
 }
 
+/// WebKitGTK's switch that hands frames from its web process to the window in
+/// shared memory instead of GBM buffers (DMA-BUF); WebKit still draws on the
+/// GPU.
+pub const WEBKIT_SHARED_MEMORY_ENV: &str = "WEBKIT_DMABUF_RENDERER_FORCE_SHM";
+
+/// WebKitGTK's own variables that choose how it draws; a user who set any of
+/// them already chose, so the app leaves the renderer alone.
+const WEBKIT_RENDERER_ENVS: [&str; 3] = [
+    WEBKIT_SHARED_MEMORY_ENV,
+    "WEBKIT_DISABLE_DMABUF_RENDERER",
+    "WEBKIT_DISABLE_COMPOSITING_MODE",
+];
+
+/// Whether the in-app browser's WebKitGTK must hand its frames over in shared
+/// memory ([`WEBKIT_SHARED_MEMORY_ENV`]): the window is on X11 and NVIDIA's
+/// driver is loaded, where WebKitGTK's DMA-BUF renderer fails to allocate GBM
+/// buffers ("Failed to create GBM buffer … Invalid argument") and every page
+/// stays black, unless the user set one of WebKit's renderer variables
+/// (`user_set` says whether a variable is set). On Wayland the browser
+/// doesn't embed, and on Mesa drivers DMA-BUF works, so nothing changes there.
+pub fn webkit_needs_shared_memory(
+    window: DisplayServer,
+    nvidia_driver: bool,
+    user_set: impl Fn(&str) -> bool,
+) -> bool {
+    window == DisplayServer::X11
+        && nvidia_driver
+        && !WEBKIT_RENDERER_ENVS.iter().any(|name| user_set(name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn os(value: &str) -> Option<&OsStr> {
         Some(OsStr::new(value))
+    }
+
+    #[test]
+    fn the_browser_hands_frames_over_in_shared_memory_only_on_x11_with_nvidia() {
+        let unset = |_: &str| false;
+        assert!(webkit_needs_shared_memory(DisplayServer::X11, true, unset));
+        // Mesa drivers allocate GBM buffers fine.
+        assert!(!webkit_needs_shared_memory(
+            DisplayServer::X11,
+            false,
+            unset
+        ));
+        // The browser only embeds on X11.
+        assert!(!webkit_needs_shared_memory(
+            DisplayServer::Wayland,
+            true,
+            unset
+        ));
+        assert!(!webkit_needs_shared_memory(
+            DisplayServer::None,
+            true,
+            unset
+        ));
+    }
+
+    #[test]
+    fn a_renderer_the_user_chose_for_webkit_wins() {
+        for chosen in [
+            "WEBKIT_DMABUF_RENDERER_FORCE_SHM",
+            "WEBKIT_DISABLE_DMABUF_RENDERER",
+            "WEBKIT_DISABLE_COMPOSITING_MODE",
+        ] {
+            assert!(
+                !webkit_needs_shared_memory(DisplayServer::X11, true, |name| name == chosen),
+                "{chosen}"
+            );
+        }
+        // Other WebKit variables say nothing about the renderer.
+        assert!(webkit_needs_shared_memory(
+            DisplayServer::X11,
+            true,
+            |name| name == "WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS"
+        ));
     }
 
     #[test]
