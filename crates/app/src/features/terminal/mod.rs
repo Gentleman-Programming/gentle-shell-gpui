@@ -1614,11 +1614,11 @@ impl TerminalView {
         (first.0..=last.0).all(|line| {
             let viewport = line + offset;
             if viewport < 0 {
-                // History above the view: the shell never rewrites it —
-                // only a resize reflows it, and a resize repaints before
-                // any press can land — so the frame's word isn't needed
-                // there. The pressed row itself is always in the view.
-                return true;
+                // A row above a scrolled-back view is history the frame
+                // never painted, just as a row below the view is the live
+                // screen beyond it: the press cannot vouch for a link whose
+                // wrap the pane never showed in full, so it rejects.
+                return false;
             }
             let (Some(cells), Some(styles)) = (
                 painted.rows.get(viewport as usize),
@@ -3942,6 +3942,106 @@ mod tests {
             cx.opened_url(),
             None,
             "a link continuing below the view opens nothing"
+        );
+    }
+
+    /// A wrapped link whose start has scrolled out above a scrolled-back
+    /// view is not one the frame vouches for either: the pane never
+    /// painted the history row the URL starts on, so a press on its
+    /// visible continuation opens nothing — no row outside the view can
+    /// be compared against what the pane shows.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_press_on_a_url_whose_start_left_the_view_opens_nothing(cx: &mut gpui::TestAppContext) {
+        use gpui_kit::InputEvent as _;
+
+        let (view, mut cx, origin, cell) = link_pane(cx, "");
+        let (lines, columns) = cx.update(|_, cx| {
+            let geometry = view.read(cx).geometry.borrow();
+            (geometry.lines, geometry.columns)
+        });
+        // Exactly two rows of cells long, so the URL wraps over the row
+        // it starts on and the one under it, whatever the pane's width.
+        let url = format!(
+            "https://example.test/{}a/x",
+            "a".repeat(2 * columns - "https://example.test/".len() - "a/x".len())
+        );
+        assert_eq!(url.len(), 2 * columns, "the URL spans exactly two rows");
+        // The URL sits in history with a screen of lines below it, so the
+        // view can scroll back until its continuation becomes the view's
+        // first row and the row it starts on sits above the view.
+        cx.update(|_, cx| {
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(
+                &mut *term,
+                format!(
+                    "{}{url}\r\n{}",
+                    "filler line here\r\n".repeat(lines),
+                    "tail line here\r\n".repeat(lines),
+                )
+                .as_bytes(),
+            );
+        });
+        cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        cx.update(|_, cx| {
+            view.read(cx).term.lock().scroll_display(Scroll::Delta(2));
+        });
+        cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        // The URL's start sits one row above the view, its continuation
+        // at the view's first row.
+        let offset = cx.update(|_, cx| view.read(cx).term.lock().display_offset());
+        assert_eq!(offset, 2, "the view scrolled back two rows");
+        let (wraps_onto, ends_at) = cx.update(|_, cx| {
+            use rio_vt::crosswords::pos::{Column, Line};
+            let term = view.read(cx).term.clone();
+            let term = term.lock();
+            (
+                term.grid[Line(-3)][Column(columns - 1)].wrapline(),
+                term.grid[Line(-2)][Column(columns - 1)].wrapline(),
+            )
+        });
+        assert!(wraps_onto, "the URL starts on the row above the view");
+        assert!(!ends_at, "the pressed continuation row ends the wrap");
+        // The press lands on the URL's visible continuation, the view's
+        // first row.
+        let at = cell_center(origin, cell, 0.);
+        let modifier = link_modifier(&mut cx);
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                gpui_kit::MouseDownEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::MouseUpEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url(),
+            None,
+            "a link starting above the view opens nothing"
         );
     }
 
