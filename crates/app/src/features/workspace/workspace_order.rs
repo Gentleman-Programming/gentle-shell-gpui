@@ -417,10 +417,28 @@ impl Workspace {
     /// hidden, a window too narrow for it): no hover or mouse-up can
     /// arrive from it again, so a freeze — or a leave a popup swallowed —
     /// would hold forever. Release it all; the drawn order draws fresh
-    /// from now on. The machines' views go with it: their rows drew in
-    /// the panel, and no hover of theirs can arrive either.
-    pub(super) fn workspace_order_panel_gone(&mut self, cx: &mut Context<Self>) {
+    /// from now on. A launcher popover the panel held open goes with it
+    /// the same way: its trigger stopped drawing with the panel, so its
+    /// close can never be announced — the set must not keep counting it
+    /// open, with every tooltip and leave held after the panel is gone.
+    /// The machines' views go with it: their rows drew in the panel, and
+    /// no hover of theirs can arrive either.
+    pub(super) fn workspace_order_panel_gone(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.workspace_order_leave_pending = false;
+        let stale = self.retain_machine_launchers(&[]);
+        if stale {
+            // No trigger of the set's launchers draws ever again, so none
+            // can announce its own close: the browser registration
+            // follows the now-empty set, and the cleared set repaints on
+            // its own — the tooltips its open launcher held off come
+            // back without waiting for an unrelated notify.
+            crate::features::browser::popover_open("machine-launcher", false, window, cx);
+            cx.notify();
+        }
         if self.workspace_order_view.holds_nothing() && self.machine_order_views.is_empty() {
             return;
         }

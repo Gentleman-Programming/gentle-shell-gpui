@@ -352,6 +352,15 @@ impl Workspace {
                 d.child(self.sidebar_compact_button(true, cx))
             })
             .child(list)
+            // The compact rail draws no machine rows, so no machine
+            // row's + either: any open launcher is stale — its trigger
+            // stopped rendering without a close to announce — so the set
+            // is retained against nothing each frame
+            // ([`Self::machine_launchers_prune`]); with nothing open it
+            // is not retained at all: no canvas, no per-frame work.
+            .when(!self.machine_launchers_open.is_empty(), |d| {
+                d.child(self.machine_launchers_prune(Vec::new(), cx))
+            })
             .child(Self::new_workspace_button(
                 "compact-new-workspace",
                 IconName::FolderPlus,

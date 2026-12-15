@@ -1841,6 +1841,12 @@ mod tests {
                 // drawn then (whose next step is B).
                 ws.on_next_workspace(&NextWorkspace, window, cx);
                 assert_eq!(ws.current, 0);
+                // The visit stamped A with the wall clock's second, which
+                // can tie with B's tab stamp when both land in the same
+                // millisecond — and the tie keeps A first, as though the
+                // reply never ended the order it draws. Pin A's visit to a
+                // known value, so only B's touch decides the order.
+                ws.spaces[0].last_active = 30;
                 // B's agent finishes a reply: the tab's activity stamp is
                 // newer than every visit, so B draws first now — the row
                 // above A on the screen.
