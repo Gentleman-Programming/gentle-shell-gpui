@@ -5,6 +5,7 @@
 
 use std::cell::{Cell, RefCell};
 
+use super::super::tab_panel::NavigatorPresentation;
 use super::*;
 use crate::features::palette::TabRow;
 
@@ -51,9 +52,13 @@ pub(in super::super) struct TabList {
     pub(in super::super) strip: ScrollHandle,
     /// The compact rail's scroll.
     pub(super) rail: ScrollHandle,
-    /// Whether the last drawn navigator was the compact rail — the
-    /// presentation the keyboard shortcuts follow while grouped
-    /// ([`Workspace::grouped_keyboard_spaces`]).
+    /// Whether the last drawn navigator was the compact rail: the scroll
+    /// anchoring follows what was painted
+    /// ([`Workspace::anchor_tab_rows`]), and a flip between the two
+    /// presentations ends a keyboard run
+    /// ([`Workspace::render_tab_sidebar`]). The shortcuts themselves
+    /// read the presentation the next frame draws
+    /// ([`Workspace::navigator_presentation`]), not this.
     pub(in crate::features::workspace) rail_shown: Cell<bool>,
     /// Where each tab row was last drawn, by tab id.
     rows: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
@@ -133,19 +138,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let scale = f32::from(window.rem_size()) / 16.;
-        let width = f32::from(window.viewport_size().width) / scale;
-        let layout = self
-            .responsive_plan(width, scale, std::time::Instant::now(), cx)
-            .layout;
         // Whatever covers the window ends browsing on the next render
         // (`sync_tab_list`), so the palette lists the tabs then too.
         let agents_session = self.overlay.is_none() && self.agents_overlay_session(cx).is_some();
         let listed = !self.covered(agents_session, window, cx)
-            && self.tab_layout == TabLayout::Vertical
-            && self.navigation_visible()
-            && !layout.compact
-            && layout.tabs.0 > 0.;
+            && self.navigator_presentation(window, cx) == NavigatorPresentation::Expanded;
         if !listed {
             self.open_palette(Category::Tabs, window, cx);
             return;
@@ -155,7 +152,7 @@ impl Workspace {
         }
         let back = window.focused(cx);
         self.tab_list.browsing = Some((None, back));
-        let tabs = self.listed_tabs(cx);
+        let tabs = self.listed_tabs(window, cx);
         let start = tabs.iter().find(|tab| tab.shown).or(tabs.first());
         self.highlight_tab(start.map(|tab| tab.id), cx);
         self.tab_list.focus.focus(window, cx);
@@ -167,9 +164,9 @@ impl Workspace {
     /// workspace shortcuts take when every section is folded: tab
     /// browsing highlights and opens only tabs the sidebar draws, and a
     /// folded section draws no row at all.
-    fn listed_tabs(&self, cx: &App) -> Vec<TabEntry> {
+    fn listed_tabs(&self, window: &Window, cx: &App) -> Vec<TabEntry> {
         let searching = self.searching(cx);
-        let spaces = match self.grouped_keyboard_spaces(cx) {
+        let spaces = match self.grouped_keyboard_spaces(window, cx) {
             Some(walked) => walked,
             None => self.drawn_workspace_order(cx),
         };
@@ -198,10 +195,11 @@ impl Workspace {
     /// position and the last one, and clamps at the ends.
     fn move_highlight(
         &mut self,
+        window: &mut Window,
         step: impl Fn(Option<usize>, usize) -> usize,
         cx: &mut Context<Self>,
     ) {
-        let tabs = self.listed_tabs(cx);
+        let tabs = self.listed_tabs(window, cx);
         let at = self.tab_list.highlighted();
         let at = tabs.iter().position(|tab| Some(tab.id) == at);
         let next = tabs
@@ -214,7 +212,7 @@ impl Workspace {
     fn open_highlighted(&mut self, _: &Open, window: &mut Window, cx: &mut Context<Self>) {
         let at = self.tab_list.highlighted();
         let Some(tab) = self
-            .listed_tabs(cx)
+            .listed_tabs(window, cx)
             .into_iter()
             .find(|tab| Some(tab.id) == at)
         else {
@@ -323,18 +321,22 @@ impl Workspace {
             } else {
                 "GentleTabList"
             })
-            .on_action(cx.listener(|this, _: &SelectNext, _, cx| {
-                this.move_highlight(|at, last| at.map_or(0, |ix| (ix + 1).min(last)), cx)
+            .on_action(cx.listener(|this, _: &SelectNext, window, cx| {
+                this.move_highlight(window, |at, last| at.map_or(0, |ix| (ix + 1).min(last)), cx)
             }))
-            .on_action(cx.listener(|this, _: &SelectPrev, _, cx| {
-                this.move_highlight(|at, last| at.map_or(last, |ix| ix.saturating_sub(1)), cx)
+            .on_action(cx.listener(|this, _: &SelectPrev, window, cx| {
+                this.move_highlight(
+                    window,
+                    |at, last| at.map_or(last, |ix| ix.saturating_sub(1)),
+                    cx,
+                )
             }))
-            .on_action(
-                cx.listener(|this, _: &SelectFirst, _, cx| this.move_highlight(|_, _| 0, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &SelectLast, _, cx| this.move_highlight(|_, last| last, cx)),
-            )
+            .on_action(cx.listener(|this, _: &SelectFirst, window, cx| {
+                this.move_highlight(window, |_, _| 0, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectLast, window, cx| {
+                this.move_highlight(window, |_, last| last, cx)
+            }))
             .on_action(cx.listener(Self::open_highlighted))
             .on_action(cx.listener(Self::cancel_browsing))
     }
@@ -1044,11 +1046,13 @@ mod tests {
         });
         draw(cx);
         let listed = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| {
-            ws.read_with(cx, |ws, cx| {
-                ws.listed_tabs(cx)
-                    .iter()
-                    .map(|tab| tab.id)
-                    .collect::<Vec<_>>()
+            cx.update(|window, cx| {
+                ws.read_with(cx, |ws, cx| {
+                    ws.listed_tabs(window, cx)
+                        .iter()
+                        .map(|tab| tab.id)
+                        .collect::<Vec<_>>()
+                })
             })
         };
         // Group by: None: the walk follows the drawn order, A then B.
@@ -1128,8 +1132,10 @@ mod tests {
         draw(cx);
         // The expanded sidebar: the keyboard walks the drawn sections,
         // skipping the folded Idle one.
-        ws.read_with(cx, |ws, cx| {
-            assert_eq!(ws.keyboard_workspace_order(cx), vec![0]);
+        cx.update(|window, cx| {
+            ws.read_with(cx, |ws, cx| {
+                assert_eq!(ws.keyboard_workspace_order(window, cx), vec![0]);
+            })
         });
         // The compact rail: the flat drawn order, folds ignored.
         ws.update(cx, |ws, cx| ws.set_sidebar_compact(true, cx));
@@ -1137,12 +1143,14 @@ mod tests {
         ws.read_with(cx, |ws, _| {
             assert!(ws.tab_list.rail_shown.get(), "the rail is the navigator");
         });
-        ws.read_with(cx, |ws, cx| {
-            assert_eq!(
-                ws.keyboard_workspace_order(cx),
-                vec![0, 1],
-                "the rail's shortcuts follow its tiles' order"
-            );
+        cx.update(|window, cx| {
+            ws.read_with(cx, |ws, cx| {
+                assert_eq!(
+                    ws.keyboard_workspace_order(window, cx),
+                    vec![0, 1],
+                    "the rail's shortcuts follow its tiles' order"
+                );
+            })
         });
     }
 

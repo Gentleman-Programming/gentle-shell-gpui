@@ -218,7 +218,7 @@ impl Workspace {
         let drawn = self
             .workspace_cycle
             .take()
-            .unwrap_or_else(|| self.keyboard_workspace_order(cx));
+            .unwrap_or_else(|| self.keyboard_workspace_order(window, cx));
         let Some(at) = drawn.iter().position(|&index| index == self.current) else {
             // The current workspace sits in a folded section, its rows
             // not on screen: the walk still leaves it, to the drawn
@@ -250,7 +250,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let drawn = self.keyboard_workspace_order(cx);
+        let drawn = self.keyboard_workspace_order(window, cx);
         let index = if n == 9 {
             drawn.len().saturating_sub(1)
         } else {
@@ -1180,6 +1180,7 @@ mod tests {
     /// folded list or not.
     #[gpui::test]
     fn grouped_stepping_follows_the_sections_and_skips_folded_ones(cx: &mut TestAppContext) {
+        use crate::features::workspaces::TabLayout;
         use gentle_core::workspace_groups::{GroupStatus, WorkspaceGroupBy};
 
         use crate::features::workspace::workspace_group;
@@ -1194,6 +1195,9 @@ mod tests {
             spaces(&["idle", "needs", "working"]),
             2,
             |ws, window, cx| {
+                // The grouped walk belongs to the expanded sidebar, so
+                // the fixture draws vertical tabs.
+                ws.set_tab_layout(TabLayout::Vertical, cx);
                 // A waiting pane in "needs", a running one in "working".
                 for (at, needs_you, running) in [(1, true, false), (2, false, true)] {
                     ws.switch_workspace(at, window, cx);
@@ -1305,6 +1309,7 @@ mod tests {
     /// on from there.
     #[gpui::test]
     fn next_and_previous_leave_a_workspace_in_a_folded_section(cx: &mut TestAppContext) {
+        use crate::features::workspaces::TabLayout;
         use gentle_core::workspace_groups::{GroupStatus, WorkspaceGroupBy};
 
         use crate::features::workspace::workspace_group;
@@ -1314,6 +1319,9 @@ mod tests {
             cx.set_global(workspace_group::Folded(vec![GroupStatus::Idle]));
         });
         with_workspace(cx, spaces(&["idle", "working"]), 0, |ws, window, cx| {
+            // The grouped walk belongs to the expanded sidebar, so the
+            // fixture draws vertical tabs.
+            ws.set_tab_layout(TabLayout::Vertical, cx);
             ws.switch_workspace(1, window, cx);
             ws.open_tab(
                 PaneKind::Terminal,
@@ -1371,6 +1379,7 @@ mod tests {
     /// two workspaces and never reach the third).
     #[gpui::test]
     fn a_keyboard_cycle_walks_the_grouped_sections(cx: &mut TestAppContext) {
+        use crate::features::workspaces::TabLayout;
         use gentle_core::workspace_groups::{GroupStatus, WorkspaceGroupBy};
         use gentle_core::workspaces::WorkspaceOrder;
 
@@ -1385,6 +1394,9 @@ mod tests {
             cx.set_global(workspace_group::Folded(vec![GroupStatus::Idle]));
         });
         with_workspace(cx, spaces(&["A", "B", "C", "idle"]), 0, |ws, window, cx| {
+            // The grouped walk belongs to the expanded sidebar, so the
+            // fixture draws vertical tabs.
+            ws.set_tab_layout(TabLayout::Vertical, cx);
             for at in 0..3 {
                 ws.switch_workspace(at, window, cx);
                 ws.open_tab(
@@ -1664,6 +1676,145 @@ mod tests {
         });
         ws.read_with(&cx, |ws, _| {
             assert_eq!(ws.current, 2, "the rail's order is walked, not the run's")
+        });
+    }
+
+    /// With horizontal tabs no vertical navigator draws, so the grouped
+    /// walk never applies: the keyboard follows the flat drawn order, a
+    /// folded section's workspace included — the walk reads the
+    /// presentation the next frame draws from live state, not the one
+    /// the last paint recorded, which no horizontal frame ever does.
+    #[gpui::test]
+    fn horizontal_tabs_walk_the_flat_order_under_grouping(cx: &mut TestAppContext) {
+        use crate::features::workspaces::TabLayout;
+        use gentle_core::workspace_groups::{GroupStatus, WorkspaceGroupBy};
+
+        use super::super::render::tests::drawn_workspaces;
+        use crate::features::workspace::workspace_group;
+        // "needs" waits, "works" runs and "idle" rests: with Idle
+        // folded, the sections walk needs then works, while the flat
+        // order walks every row.
+        cx.update(|cx| {
+            cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status));
+            cx.set_global(workspace_group::Folded(vec![GroupStatus::Idle]));
+        });
+        let (ws, mut cx) = drawn_workspaces(cx, spaces(&["needs", "works", "idle"]), 0, 1000., 1.);
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                for (at, needs_you, running) in [(0, true, false), (1, false, true)] {
+                    ws.switch_workspace(at, window, cx);
+                    ws.open_tab(
+                        PaneKind::Terminal,
+                        std::env::temp_dir(),
+                        None,
+                        None,
+                        window,
+                        cx,
+                    );
+                    let panes: Vec<_> = ws.spaces[at].tabs.iter().flat_map(Tab::leaves).collect();
+                    let pane = ws.panes.get_mut(&panes[0]).unwrap();
+                    pane.needs_you = needs_you;
+                    pane.running = running;
+                }
+                ws.switch_workspace(0, window, cx);
+                ws.set_tab_layout(TabLayout::Horizontal, cx);
+            })
+        });
+        draw(&mut cx);
+        // The walk follows the flat order: Next reaches "works" and
+        // then "idle", folded away — not the wrap to "needs" the
+        // sections' walk would take.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.on_next_workspace(&NextWorkspace, window, cx);
+                ws.on_next_workspace(&NextWorkspace, window, cx);
+            })
+        });
+        ws.read_with(&cx, |ws, _| {
+            assert_eq!(
+                ws.current, 2,
+                "the flat order walks the folded workspace, no panel draws sections"
+            )
+        });
+    }
+
+    /// A preset that swaps the expanded panel for the rail is walked as
+    /// the rail right away, before its first repaint: the keyboard
+    /// reads the presentation the next frame draws from live state, not
+    /// the one the last paint recorded.
+    #[gpui::test]
+    fn the_rail_is_walked_before_its_first_paint_after_a_preset(cx: &mut TestAppContext) {
+        use crate::features::workspaces::TabLayout;
+        use gentle_core::workspace_groups::{GroupStatus, WorkspaceGroupBy};
+
+        use super::super::render::tests::drawn_workspaces;
+        use crate::features::workspace::workspace_group;
+        // "needs" waits, "works" runs and "idle" rests, with Idle
+        // folded: from "works" the sections wrap to "needs", while the
+        // rail's flat order steps to "idle".
+        cx.update(|cx| {
+            cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status));
+            cx.set_global(workspace_group::Folded(vec![GroupStatus::Idle]));
+        });
+        let (ws, mut cx) = drawn_workspaces(cx, spaces(&["needs", "works", "idle"]), 0, 1000., 1.);
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                for (at, needs_you, running) in [(0, true, false), (1, false, true)] {
+                    ws.switch_workspace(at, window, cx);
+                    ws.open_tab(
+                        PaneKind::Terminal,
+                        std::env::temp_dir(),
+                        None,
+                        None,
+                        window,
+                        cx,
+                    );
+                    let panes: Vec<_> = ws.spaces[at].tabs.iter().flat_map(Tab::leaves).collect();
+                    let pane = ws.panes.get_mut(&panes[0]).unwrap();
+                    pane.needs_you = needs_you;
+                    pane.running = running;
+                }
+                ws.switch_workspace(1, window, cx);
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+            })
+        });
+        draw(&mut cx);
+        // The preset applies the rail and Next follows it in the same
+        // update — the harness paints the window only at an update's
+        // end, so the step runs before the preset's first repaint, with
+        // the last paint still recording the expanded panel. From
+        // "works" the rail's flat order steps to "idle"; the sections'
+        // walk would wrap to "needs".
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                let mut profiles = ws.presentation_snapshot(cx);
+                profiles.current_mut().workspace_visible = false;
+                ws.apply_presentation(profiles, window, cx);
+                assert!(ws.sidebar_compact, "the preset flipped the compact state");
+                assert!(
+                    !ws.tab_list.rail_shown.get(),
+                    "no repaint drew the rail yet"
+                );
+                ws.on_next_workspace(&NextWorkspace, window, cx);
+            })
+        });
+        ws.read_with(&cx, |ws, _| {
+            assert_eq!(
+                ws.current, 2,
+                "the rail's order is walked, not the sections'"
+            )
         });
     }
 

@@ -18,6 +18,7 @@
 use gentle_core::workspace_groups::{self, FrozenSpace, GroupStatus, WorkspaceGroupBy};
 
 use super::sidebars::Detached;
+use super::tab_panel::NavigatorPresentation;
 use super::*;
 use crate::shared::themes;
 
@@ -133,11 +134,17 @@ impl Workspace {
     /// grouped sections: the drawn sections' own order, skipping the
     /// folded ones (a folded section's rows are not on screen to walk);
     /// a search opens every section, so none is skipped then. `None`
-    /// when the sidebar draws no sections: with Group by: None, or the
-    /// compact rail, whose tiles follow the flat drawn order whatever
-    /// the sections and their folds would do.
-    pub(super) fn grouped_keyboard_spaces(&self, cx: &App) -> Option<Vec<usize>> {
-        if choice(cx) != WorkspaceGroupBy::Status || self.tab_list.rail_shown.get() {
+    /// when the next frame draws no sections — Group by: None, the
+    /// compact rail or horizontal tabs without a panel, whose rows
+    /// follow the flat drawn order whatever the sections and their
+    /// folds would do. The presentation is read from live state
+    /// ([`Workspace::navigator_presentation`]), not from what the
+    /// last paint recorded: a preset or a width change flips it
+    /// before any frame paints the flip.
+    pub(super) fn grouped_keyboard_spaces(&self, window: &Window, cx: &App) -> Option<Vec<usize>> {
+        if choice(cx) != WorkspaceGroupBy::Status
+            || self.navigator_presentation(window, cx) != NavigatorPresentation::Expanded
+        {
             return None;
         }
         let folded = folded(cx);
@@ -160,8 +167,8 @@ impl Workspace {
     /// with nothing left to walk; the tab walk keeps to the drawn
     /// sections ([`Workspace::listed_tabs`]), which hold nothing then.
     /// With Group by: None this is exactly the drawn order, as before.
-    pub(super) fn keyboard_workspace_order(&self, cx: &App) -> Vec<usize> {
-        match self.grouped_keyboard_spaces(cx) {
+    pub(super) fn keyboard_workspace_order(&self, window: &Window, cx: &App) -> Vec<usize> {
+        match self.grouped_keyboard_spaces(window, cx) {
             Some(walked) if !walked.is_empty() => walked,
             _ => self.drawn_workspace_order(cx),
         }

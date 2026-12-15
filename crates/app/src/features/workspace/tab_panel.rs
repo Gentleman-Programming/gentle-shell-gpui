@@ -10,6 +10,19 @@ fn platform_select_modifier(event: &ClickEvent, cx: &App) -> bool {
     event.modifiers().secondary(cx)
 }
 
+/// The navigator presentation a frame draws: the expanded sidebar —
+/// the grouped sections while Group by: Status — the compact rail, or
+/// no vertical panel at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NavigatorPresentation {
+    /// The expanded vertical sidebar.
+    Expanded,
+    /// The compact rail.
+    Rail,
+    /// No vertical navigator on screen.
+    None,
+}
+
 impl Workspace {
     /// The main navigator stays on the left; this button only switches
     /// between the expanded panel and the narrow icon rail. Tabs stay visible.
@@ -39,6 +52,38 @@ impl Workspace {
     /// rail), only in vertical placement.
     pub(super) fn tabs_sidebar_visible(&self) -> bool {
         self.navigation_visible()
+    }
+
+    /// The navigator presentation the next frame draws, from live state —
+    /// not the one the last paint recorded (`TabList::rail_shown`): a
+    /// preset, a compact switch or a window resize changes what draws
+    /// before any frame paints it, and the keyboard shortcuts follow
+    /// what is on screen then ([`Workspace::grouped_keyboard_spaces`]).
+    /// Horizontal tabs draw no panel at all; the width can force the
+    /// compact rail on its own, exactly as
+    /// [`Workspace::render_tab_sidebar`] decides it (the responsive
+    /// layout's effective compact: the setting or the width).
+    pub(super) fn navigator_presentation(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> NavigatorPresentation {
+        if !self.navigation_visible() {
+            return NavigatorPresentation::None;
+        }
+        let scale = f32::from(window.rem_size()) / 16.;
+        let width = f32::from(window.viewport_size().width) / scale;
+        let layout = self
+            .responsive_plan(width, scale, std::time::Instant::now(), cx)
+            .layout;
+        if layout.tabs.0 <= 0. {
+            return NavigatorPresentation::None;
+        }
+        if layout.compact {
+            NavigatorPresentation::Rail
+        } else {
+            NavigatorPresentation::Expanded
+        }
     }
 
     /// Live state for the Configuration screen, which observes the workspace

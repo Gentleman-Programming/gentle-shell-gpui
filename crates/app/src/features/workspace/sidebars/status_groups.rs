@@ -1341,6 +1341,7 @@ mod tests {
     #[gpui_kit::test]
     fn folding_a_section_mid_run_ends_the_keyboard_run(cx: &mut TestAppContext) {
         use super::super::super::NextWorkspace;
+        use crate::features::workspaces::TabLayout;
         if crate::features::workspace::isolate_test_homes(
             "features::workspace::sidebars::status_groups::tests::folding_a_section_mid_run_ends_the_keyboard_run",
         ) {
@@ -1362,6 +1363,9 @@ mod tests {
         ];
         cx.update(|cx| cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status)));
         with_workspace(cx, spaces, 0, move |ws, window, cx| {
+            // The grouped walk belongs to the expanded sidebar, so the
+            // fixture draws vertical tabs.
+            ws.set_tab_layout(TabLayout::Vertical, cx);
             ws.open_tab(PaneKind::Terminal, root.clone(), None, None, window, cx);
             let panes: Vec<_> = ws.spaces[0].tabs.iter().flat_map(Tab::leaves).collect();
             ws.panes.get_mut(&panes[0]).unwrap().needs_you = true;
