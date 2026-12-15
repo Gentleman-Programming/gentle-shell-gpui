@@ -403,11 +403,22 @@ impl Workspace {
             .filter(|(i, _)| *i != index)
             .map(|(_, s)| s.name.as_str());
         let name = workspaces::unique_name(others, &name);
+        let mut committed = None;
         if let Some(space) = self.spaces.get_mut(index) {
             // The freeze keys rows by name: re-key it, so the renamed row
             // keeps its frozen place instead of dropping to the end.
             self.workspace_order_view.rename(&space.name, &name);
-            space.name = name;
+            space.name = name.clone();
+            committed = Some(name);
+        }
+        // Every committed rename reaches an open switcher from here — the
+        // switcher's own (which stays open), the CLI's (`gsd workspace
+        // rename`) and the sidebar's rename field — so its row takes the
+        // committed name, keeping its place on the next refresh instead of
+        // dropping and appending the renamed workspace as new.
+        if let (Some(name), Some((Overlay::Palette(view), _))) = (committed, &self.overlay) {
+            let view = view.clone();
+            view.update(cx, |view, cx| view.workspace_renamed(index, name, cx));
         }
         self.schedule_save(cx);
         cx.notify();
@@ -1137,6 +1148,147 @@ mod tests {
                 assert_eq!(ws.spaces[1].name, "Y");
             },
         );
+    }
+
+    /// Renaming behind an open switcher — the way the CLI
+    /// (`gsd workspace rename beta delta`) and the sidebar's rename field
+    /// rename, without going through the switcher — must reach the open
+    /// switcher: its row takes the committed name, so the next refresh
+    /// keeps it at its place (a row's name is its identity) instead of
+    /// dropping it and appending the renamed workspace as new, and Enter
+    /// still opens the workspace the arrows picked.
+    #[gpui::test]
+    fn a_rename_behind_the_switcher_keeps_the_highlighted_row(cx: &mut TestAppContext) {
+        use crate::features::palette::Category;
+
+        use super::super::render::tests::drawn_workspaces;
+        let space = |name: &str| Space::new(name.into(), std::env::temp_dir());
+        let (ws, mut cx) = drawn_workspaces(
+            cx,
+            vec![space("alpha"), space("beta"), space("gamma")],
+            0,
+            1000.,
+            1.,
+        );
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        // The switcher opens on Workspaces; the arrows pick beta.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.open_palette(Category::Workspaces, window, cx)
+            })
+        });
+        draw(&mut cx);
+        cx.simulate_keystrokes("down");
+        draw(&mut cx);
+        // Beta is renamed behind the switcher, not through its own
+        // rename: the CLI's and the sidebar field's commit path.
+        cx.update(|_, cx| ws.update(cx, |ws, cx| ws.rename_workspace(1, "delta".into(), cx)));
+        cx.run_until_parked();
+        // The next background refresh carries the committed names, as the
+        // activity listener does for an open switcher.
+        cx.update(|_, cx| {
+            ws.update(cx, |ws, cx| {
+                if let Some((Overlay::Palette(view), _)) = &ws.overlay {
+                    let (view, rows) = (view.clone(), ws.workspace_rows(cx));
+                    view.update(cx, |view, cx| view.set_workspaces(rows, cx));
+                }
+            })
+        });
+        draw(&mut cx);
+        // Enter opens the workspace the arrows picked: the renamed one,
+        // at the place its row kept.
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        ws.read_with(&cx, |ws, _| {
+            assert_eq!(ws.spaces[1].name, "delta");
+            assert!(ws.overlay.is_none(), "Enter closed the switcher");
+            assert_eq!(
+                ws.current, 1,
+                "Enter opens the renamed workspace, not the row that took its place"
+            );
+        });
+    }
+
+    /// The switcher's own rename keeps working the same way: the row's
+    /// pencil renames the highlighted workspace in place, a typed name
+    /// another workspace has commits a unique one (`beta` → `alpha`
+    /// commits `alpha 2`), and the row follows the committed name — its
+    /// place kept through the next refresh, Enter opening the renamed
+    /// workspace.
+    #[gpui::test]
+    fn the_switchers_own_rename_keeps_the_highlighted_row(cx: &mut TestAppContext) {
+        use crate::features::palette::{Category, PaletteAction, PaletteEvent};
+
+        use super::super::render::tests::drawn_workspaces;
+        let space = |name: &str| Space::new(name.into(), std::env::temp_dir());
+        let (ws, mut cx) = drawn_workspaces(
+            cx,
+            vec![space("alpha"), space("beta"), space("gamma")],
+            0,
+            1000.,
+            1.,
+        );
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        // The switcher opens on Workspaces; the arrows pick beta.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.open_palette(Category::Workspaces, window, cx)
+            })
+        });
+        draw(&mut cx);
+        cx.simulate_keystrokes("down");
+        draw(&mut cx);
+        // The switcher's own rename: its inline field commits the typed
+        // name through the workspace (what its Enter emits), a name another
+        // workspace has commits a unique one (`beta` → `alpha` commits
+        // `alpha 2`), and the workspace tells the open switcher the
+        // committed name.
+        cx.update(|_, cx| {
+            let view = match &ws.read(cx).overlay {
+                Some((Overlay::Palette(view), _)) => view.clone(),
+                _ => panic!("the switcher is open"),
+            };
+            view.update(cx, |_, cx| {
+                cx.emit(PaletteEvent::Run(PaletteAction::RenameWorkspace {
+                    index: 1,
+                    name: "alpha".into(),
+                }))
+            });
+        });
+        cx.run_until_parked();
+        // The next background refresh carries the committed names, as the
+        // activity listener does for an open switcher.
+        cx.update(|_, cx| {
+            ws.update(cx, |ws, cx| {
+                if let Some((Overlay::Palette(view), _)) = &ws.overlay {
+                    let (view, rows) = (view.clone(), ws.workspace_rows(cx));
+                    view.update(cx, |view, cx| view.set_workspaces(rows, cx));
+                }
+            })
+        });
+        draw(&mut cx);
+        // Enter opens the workspace the arrows picked: the renamed one,
+        // under its committed name.
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        ws.read_with(&cx, |ws, _| {
+            assert_eq!(ws.spaces[1].name, "alpha 2");
+            assert!(ws.overlay.is_none(), "Enter closed the switcher");
+            assert_eq!(
+                ws.current, 1,
+                "Enter opens the renamed workspace, not another row claiming its name"
+            );
+        });
     }
 
     /// Workspaces that come while the sidebar is frozen append at the end
