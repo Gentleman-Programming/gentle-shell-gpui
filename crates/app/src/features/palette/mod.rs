@@ -592,10 +592,15 @@ impl PaletteView {
     /// action and its place among the rows sharing it, which a rebuild
     /// that only shifts the rows around it never changes, so a workspace
     /// created behind the switcher moves the highlight with the command
-    /// it picked instead of onto the new workspace's row.
-    fn picked_identity(&self) -> Option<Picked> {
+    /// it picked instead of onto the new workspace's row. The position
+    /// comes along, as the one captured before the rebuild: the rebuilt
+    /// rows may clamp the highlight on their way in
+    /// ([`Self::refresh_rows`]), and whether the picked row moved is
+    /// judged against the position it sat at
+    /// ([`Self::restore_picked`]), not the clamped one.
+    fn picked_identity(&self) -> Option<(Picked, usize)> {
         let row = self.rows.get(self.selected)?;
-        Some(match row.workspace {
+        let picked = match row.workspace {
             Some(index) => {
                 let id = self
                     .workspaces
@@ -614,7 +619,8 @@ impl PaletteView {
                     .count();
                 Picked::Action(action, ordinal)
             }
-        })
+        };
+        Some((picked, self.selected))
     }
 
     /// Put the highlight back on the row it was on, wherever the rebuilt
@@ -626,11 +632,17 @@ impl PaletteView {
     /// action with others ([`Picked::Action`]) is followed to the twin
     /// it sat on. The list scrolls only when the highlighted row moved
     /// in the rebuild (a rename that matches the query better), as the
-    /// arrows do — a refresh that leaves it where it was never touches
-    /// the scroll: a list the wheel moved away from the highlight stays
-    /// where the user left it until the highlighted row itself moves.
-    fn restore_picked(&mut self, picked: Option<Picked>) {
-        let Some(picked) = picked else {
+    /// arrows do — judged against the position captured before the
+    /// rebuild, not the one the rebuilt rows clamp the highlight to: a
+    /// workspace deleted above the last row shrinks the list, the clamp
+    /// lands the highlight on the new last row and the picked row
+    /// resolves right there, so the clamped position would read as no
+    /// move and leave the highlight off-screen. A refresh that leaves
+    /// the row where it was never touches the scroll: a list the wheel
+    /// moved away from the highlight stays where the user left it until
+    /// the highlighted row itself moves.
+    fn restore_picked(&mut self, picked: Option<(Picked, usize)>) {
+        let Some((picked, was)) = picked else {
             return;
         };
         let at = match picked {
@@ -659,7 +671,7 @@ impl PaletteView {
             }
         };
         if let Some(at) = at
-            && at != self.selected
+            && at != was
         {
             self.selected = at;
             let line = self

@@ -1445,6 +1445,113 @@ mod tests {
         );
     }
 
+    /// A workspace deleted above the last row shrinks the list, and the
+    /// rebuild clamps the highlight to the new last row
+    /// ([`PaletteView::refresh_rows`]) before the restore runs — the
+    /// very row the highlight sits on, which moved up a place with the
+    /// deletion, resolves at that clamped index: the row did move, so
+    /// the restore must scroll it back into view as any moved row is
+    /// ([`PaletteView::restore_picked`]), instead of trusting the
+    /// clamped position and leaving the highlight off-screen.
+    #[gpui::test]
+    fn a_refresh_that_clamps_the_highlighted_row_scrolls_it_back_into_view(
+        cx: &mut TestAppContext,
+    ) {
+        let row = |ix: usize| WorkspaceRow {
+            id: ix as WorkspaceId + 1,
+            index: ix,
+            name: format!("xb{ix}"),
+            tabs: 1,
+            current: ix == 0,
+            activity: Activity {
+                working: 0,
+                needs_you: 0,
+            },
+        };
+        let (view, cx) = open(
+            cx,
+            Category::Workspaces,
+            (0..14).map(row).collect(),
+            Vec::new(),
+        );
+        cx.simulate_resize(size(px(1024.), px(768.)));
+        let draw = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        };
+        draw(cx);
+        // "b" matches every workspace (and inserts the create row);
+        // the arrows walk to the last row: Browse folders, under the
+        // last workspace.
+        search(&view, "b", cx);
+        draw(cx);
+        let at_browse = |cx: &VisualTestContext| {
+            view.read_with(cx, |this, _| {
+                this.rows[this.selected].action == PaletteAction::OpenExplorer
+            })
+        };
+        for _ in 0..20 {
+            if at_browse(cx) {
+                break;
+            }
+            cx.simulate_keystrokes("down");
+            draw(cx);
+        }
+        assert!(at_browse(cx), "the arrows reached the last row");
+        let before = view.read_with(cx, |this, _| this.scroll.offset().y);
+        assert!(
+            before < px(0.),
+            "the list is scrolled down to the highlight"
+        );
+        // The wheel scrolls the list back up, away from the highlight.
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                ScrollEvent {
+                    position: point(px(512.), px(384.)),
+                    delta: ScrollDelta::Pixels(point(px(0.), px(240.))),
+                    modifiers: Default::default(),
+                    touch_phase: TouchPhase::Moved,
+                    source: ScrollSource::Pointer,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        draw(cx);
+        let wheeled = view.read_with(cx, |this, _| this.scroll.offset().y);
+        assert!(
+            wheeled > before,
+            "the wheel scrolled the list up, away from the highlight"
+        );
+        // xb5, above the highlighted last row, is deleted behind the
+        // switcher: the rows shrink by one and the rebuild clamps the
+        // highlight to the new last row — the same Browse row, one
+        // place up.
+        view.update(cx, |this, cx| {
+            this.set_workspaces((0..14).filter(|ix| *ix != 5).map(row).collect(), cx);
+        });
+        draw(cx);
+        view.update(cx, |this, _| {
+            assert_eq!(
+                this.rows[this.selected].action,
+                PaletteAction::OpenExplorer,
+                "the highlight kept its row"
+            );
+            assert_eq!(
+                this.selected,
+                this.rows.len() - 1,
+                "the highlight sits on the new last row"
+            );
+        });
+        assert!(
+            view.read_with(cx, |this, _| this.scroll.offset().y) < wheeled,
+            "the clamped highlight scrolled back into view"
+        );
+    }
+
     /// Actions repeat among the switcher's rows — `/gentle:mode` and
     /// `/gentle:yolo` both open the permission screen, and the app's
     /// own rows count their twins too — so a background refresh must
