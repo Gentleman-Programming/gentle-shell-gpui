@@ -1528,87 +1528,8 @@ impl TerminalView {
                 cx.notify();
             }
         }
-        // The mode as last painted: moves come at the display's rate, and
-        // the terminal's lock would make each wait for the shell's output.
-        let mode = self.geometry.borrow().mode;
-        if !self.selecting && !event.modifiers.shift && mode.intersects(Mode::MOUSE_MODE) {
-            // A relay pane with nothing left to receive reports — its
-            // connection gone, or closing while its user ends the
-            // terminal — has none worth the terminal's lock either.
-            if self.relay.as_ref().is_some_and(|relay| {
-                relay
-                    .connection
-                    .as_ref()
-                    .is_none_or(|connection| connection.closing())
-            }) {
-                return;
-            }
-            // Nothing down while presses are still held: their releases
-            // never reached the pane — let go outside it under a name it
-            // couldn't reconcile (macOS renames a Ctrl+click's buttons),
-            // or while the pane wasn't rendered to hear it — so the
-            // program hears them released at the cell the pointer is at
-            // now, and the move goes on as the hover it is. Only where a
-            // buttonless move means nothing is down: Wayland reports no
-            // button after the first of two releases of a chord, which
-            // is still a held drag.
-            if event.pressed_button.is_none()
-                && cfg!(any(target_os = "macos", target_os = "windows"))
-            {
-                let missed = self.reported_buttons.missed_releases();
-                if !missed.is_empty() {
-                    let mode = self.term.lock().mode();
-                    for button in missed {
-                        // The missed release tells the program where the
-                        // pointer is, as a delivered one does.
-                        if let Some(cell) = self.report_mouse(
-                            mode,
-                            event.position,
-                            event.modifiers,
-                            button,
-                            true,
-                            false,
-                        ) {
-                            self.geometry.borrow_mut().last_mouse_cell = Some(cell);
-                        }
-                    }
-                }
-            }
-            let button = event.pressed_button.and_then(Self::mouse_button);
-            let motion_code = self.reported_buttons.motion_code(button);
-            let (row, col, _) = self.geometry.borrow().cell_at(event.position);
-            let (offset, last) = {
-                let geometry = self.geometry.borrow();
-                (geometry.offset, geometry.last_mouse_cell)
-            };
-            // The program's screen cell under the pointer — the view's row
-            // minus the scrollback the last paint showed, no cell of its
-            // screen over the history — so a move within the cell it last
-            // heard isn't reported twice; the same view cell over another
-            // scroll offset is another cell of its screen, and reports.
-            // The history has no cell to report, and a report for it isn't
-            // worth the terminal's lock either.
-            let Some(cell) = row.checked_sub(offset).map(|row| (row, col)) else {
-                return;
-            };
-            if gentle_core::terminal_mouse::report_motion(
-                mode.contains(Mode::MOUSE_DRAG),
-                mode.contains(Mode::MOUSE_MOTION),
-                motion_code != 35,
-                Some(cell) != last,
-            ) && let Some(reported) = self.report_mouse(
-                mode,
-                event.position,
-                event.modifiers,
-                motion_code,
-                false,
-                true,
-            ) {
-                // Only a motion the program received counts: one it
-                // couldn't (the scrollback under the pointer, its mode
-                // since turned off) leaves the cell eligible again.
-                self.geometry.borrow_mut().last_mouse_cell = Some(reported);
-            }
+        if !self.selecting && !event.modifiers.shift {
+            self.report_mouse_motion(event, false);
             return;
         }
         if !self.selecting || event.pressed_button != Some(MouseButton::Left) {
@@ -1619,6 +1540,151 @@ impl TerminalView {
             selection.update(point, side);
         }
         cx.notify();
+    }
+
+    /// A move the window delivers while the pointer is outside the pane,
+    /// which its paint-time listener hands it here: GPUI calls
+    /// [`Self::on_mouse_move`] only while the pane is hovered, so without
+    /// this a drag the program holds would fall silent the moment it
+    /// crossed the pane's edge, until its release. Out there only such a
+    /// drag is worth hearing, at the cell the position clamps to — hover
+    /// and the pane's own gestures (Shift, a selection) never are, like
+    /// other terminals.
+    fn on_mouse_move_out(&mut self, event: &MouseMoveEvent) {
+        if !self.selecting && !event.modifiers.shift {
+            self.report_mouse_motion(event, true);
+        }
+    }
+
+    /// Report a pointer move to the program when it asked for mouse
+    /// reporting: the drag motion of a press it holds — with the releases
+    /// of presses whose releases never reached the pane — or the hover
+    /// motion it asked for with nothing held. `outside` tells a move the
+    /// pointer delivered from beyond the pane's bounds, which only a
+    /// drag the program holds is worth reporting: hover stays where the
+    /// pointer is, inside the pane, and the pane's own gestures are its
+    /// own.
+    fn report_mouse_motion(&mut self, event: &MouseMoveEvent, outside: bool) {
+        let button = event.pressed_button.and_then(Self::mouse_button);
+        // The drag the program holds decides the move — a press it holds,
+        // whichever name the move's button carries — and nothing else is
+        // worth hearing from outside the pane: hover is the pane's own.
+        let held = self.reported_buttons.motion_code(button) != 35;
+        // The mode as last painted, for pace: moves come at the display's
+        // rate, and the terminal's lock would make each wait for the
+        // shell's output. Hover keeps that fast path; a drag the program
+        // holds goes on to the mode as it is now — a program that
+        // upgraded click-only (1000) to drag reporting (1002) before the
+        // pane's next paint must not lose the drag's motion between its
+        // press and its release, and the lock that live mode costs is
+        // [`Self::report_mouse`]'s own, taken anyway once a motion is
+        // deliverable.
+        let painted = self.geometry.borrow().mode;
+        if !held && (outside || !painted.intersects(Mode::MOUSE_MODE)) {
+            return;
+        }
+        // A relay pane with nothing left to receive reports — its
+        // connection gone, or closing while its user ends the
+        // terminal — has none worth the terminal's lock either.
+        if self.relay.as_ref().is_some_and(|relay| {
+            relay
+                .connection
+                .as_ref()
+                .is_none_or(|connection| connection.closing())
+        }) {
+            return;
+        }
+        // Nothing down while presses are still held: their releases
+        // never reached the pane — let go outside it under a name it
+        // couldn't reconcile (macOS renames a Ctrl+click's buttons),
+        // or while the pane wasn't rendered to hear it — so the
+        // program hears them released at the cell the pointer is at
+        // now, and the move goes on as the hover it is. Only where a
+        // buttonless move means nothing is down: Wayland reports no
+        // button after the first of two releases of a chord, which
+        // is still a held drag.
+        if event.pressed_button.is_none() && cfg!(any(target_os = "macos", target_os = "windows")) {
+            let missed = self.reported_buttons.missed_releases();
+            if !missed.is_empty() {
+                let mode = self.term.lock().mode();
+                for button in missed {
+                    // The missed release tells the program where the
+                    // pointer is, as a delivered one does.
+                    if let Some(cell) = self.report_mouse(
+                        mode,
+                        event.position,
+                        event.modifiers,
+                        button,
+                        true,
+                        false,
+                    ) {
+                        self.geometry.borrow_mut().last_mouse_cell = Some(cell);
+                    }
+                }
+            }
+        }
+        let motion_code = self.reported_buttons.motion_code(button);
+        let (row, col, _) = self.geometry.borrow().cell_at(event.position);
+        let (offset, last) = {
+            let geometry = self.geometry.borrow();
+            (geometry.offset, geometry.last_mouse_cell)
+        };
+        // The program's screen cell under the pointer — the view's row
+        // minus the scrollback the last paint showed, no cell of its
+        // screen over the history — so a move within the cell it last
+        // heard isn't reported twice; the same view cell over another
+        // scroll offset is another cell of its screen, and reports.
+        // The history has no cell to report, and a report for it isn't
+        // worth the terminal's lock either. A position outside the pane
+        // clamps to the cell at its edge, its last.
+        let Some(cell) = row.checked_sub(offset).map(|row| (row, col)) else {
+            return;
+        };
+        if Some(cell) == last {
+            return;
+        }
+        if motion_code == 35 {
+            // Hover, nothing held: only over the pane, and on the mode as
+            // last painted.
+            if !outside
+                && gentle_core::terminal_mouse::report_motion(
+                    painted.contains(Mode::MOUSE_DRAG),
+                    painted.contains(Mode::MOUSE_MOTION),
+                    false,
+                    true,
+                )
+                && let Some(reported) = self.report_mouse(
+                    painted,
+                    event.position,
+                    event.modifiers,
+                    motion_code,
+                    false,
+                    true,
+                )
+            {
+                self.geometry.borrow_mut().last_mouse_cell = Some(reported);
+            }
+            return;
+        }
+        // A drag the program holds decides its motion on the mode as it
+        // is now, not as the pane last painted it: the program's own
+        // upgrade (1000 to 1002) or downgrade (1003 to 1000) since the
+        // paint is what it answers, as [`Self::report_mouse`]'s live
+        // re-check answers it.
+        let mode = self.term.lock().mode();
+        if let Some(reported) = self.report_mouse(
+            mode,
+            event.position,
+            event.modifiers,
+            motion_code,
+            false,
+            true,
+        ) {
+            // Only a motion the program received counts: one it
+            // couldn't (the scrollback under the pointer, its mode
+            // since turned off) leaves the cell eligible again.
+            self.geometry.borrow_mut().last_mouse_cell = Some(reported);
+        }
     }
 
     fn on_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -2459,6 +2525,23 @@ impl Render for TerminalView {
                 frame
             },
             move |bounds, frame, window, cx| {
+                // A drag the pane's program holds keeps being reported while
+                // the pointer is outside the pane: GPUI delivers a hovered
+                // element's moves only while it is hovered, so the window's
+                // own listener — this frame's, registered while painting —
+                // carries the drag on, and only a drag: the handler drops
+                // hover and the pane's own gestures. The pane's bounds gate
+                // it, so a move inside them is handled once, by the pane's
+                // own hovered handler.
+                window.on_mouse_event({
+                    let view = entity.clone();
+                    let pane = bounds;
+                    move |event: &MouseMoveEvent, phase, _, cx| {
+                        if phase == DispatchPhase::Bubble && !pane.contains(&event.position) {
+                            view.update(cx, |view, _cx| view.on_mouse_move_out(event));
+                        }
+                    }
+                });
                 window.handle_input(&focus_handle, ElementInputHandler::new(bounds, entity), cx);
                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
                     paint_frame(frame, bounds, font_size, window, cx)
@@ -3910,6 +3993,56 @@ mod tests {
         );
     }
 
+    /// A drag the program holds keeps being reported while the pointer is
+    /// outside the pane: GPUI calls the pane's move handler only while it
+    /// is hovered, so the drag that leaves it would fall silent until its
+    /// release. The window's own move listener — the pane's paint
+    /// registers it for its frame — carries the drag on at the cell the
+    /// outside position clamps to, the pane's last, like other terminals.
+    /// Hover and the pane's own gestures never reach the program from out
+    /// there.
+    #[gpui::test]
+    fn a_reported_drag_keeps_reporting_outside_the_pane(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, peer) = relay_pane(cx);
+        program_enables(&view, &mut cx, &peer, b"\x1b[?1002;1006h");
+        cx.simulate_mouse_down(
+            cell_center(&view, &cx, 1, 2),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        cx.simulate_mouse_move(
+            cell_center(&view, &cx, 1, 4),
+            Some(MouseButton::Left),
+            Modifiers::none(),
+        );
+        // The drag leaves the pane, still held: its motion keeps
+        // reaching the program at the clamped cell, where its release
+        // ends it.
+        let outside = outside_the_window(&cx);
+        cx.simulate_mouse_move(outside, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(outside, MouseButton::Left, Modifiers::none());
+        let (columns, lines) = view.read_with(&cx, |view, _| {
+            let geometry = view.geometry.borrow();
+            (geometry.columns, geometry.lines)
+        });
+        writes(
+            &peer,
+            format!(
+                "\x1b[<0;3;2M\x1b[<32;5;2M\x1b[<32;{columns};{lines}M\x1b[<0;{columns};{lines}m"
+            )
+            .as_bytes(),
+        );
+        // Outside the pane a hover (nothing held) and a Shift gesture
+        // are never the program's.
+        cx.simulate_mouse_move(outside, None, Modifiers::none());
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        cx.simulate_mouse_move(outside, Some(MouseButton::Left), shift);
+        writes_nothing(&peer);
+    }
+
     /// GPUI may deliver a release under another button's name (macOS turns
     /// Ctrl+click into a right click): a left press the program received
     /// whose release arrives as the right button's still releases the left
@@ -4526,6 +4659,43 @@ mod tests {
         cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
         cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
         writes(&peer, b"\x1b[<32;7;2M\x1b[<0;7;2m");
+    }
+
+    /// The same live decision must not lose an upgrade either: a
+    /// program that asked only for clicks (1000) and upgraded to drag
+    /// reporting (1002) before the pane's next paint — no redraw between
+    /// the mode change and the drag — keeps hearing the drag it holds,
+    /// instead of a press and a release with nothing between them. The
+    /// hover with nothing held keeps reading the mode as last painted.
+    #[gpui::test]
+    fn a_drag_keeps_reporting_when_the_program_upgrades_to_drag_reporting(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use rio_vt::crosswords::Mode;
+
+        let (view, mut cx, peer) = relay_pane(cx);
+        program_enables(&view, &mut cx, &peer, b"\x1b[?1000;1006h");
+        let start = cell_center(&view, &cx, 1, 2);
+        let end = cell_center(&view, &cx, 1, 6);
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        // Drag reporting (1002), applied to the term by hand: told only
+        // later, as its engine would; no paint has seen it.
+        view.read_with(&cx, |view, _| {
+            Processor::default().advance(&mut *view.term.lock(), b"\x1b[?1002h");
+        });
+        view.read_with(&cx, |view, _| {
+            assert!(
+                !view.geometry.borrow().mode.contains(Mode::MOUSE_DRAG),
+                "the pane's paint already promised drags"
+            );
+            assert!(
+                view.term.lock().mode().contains(Mode::MOUSE_DRAG),
+                "the program never asked for drags"
+            );
+        });
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+        writes(&peer, b"\x1b[<0;3;2M\x1b[<32;7;2M\x1b[<0;7;2m");
     }
 
     /// A program that turns reporting off and on again within one record
