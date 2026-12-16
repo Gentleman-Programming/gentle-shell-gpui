@@ -588,7 +588,7 @@ mod keys {
 
     #[cfg(test)]
     mod tests {
-        use super::{Board, Chord, GrabMode, ModMask, RustConnection, watch};
+        use super::{Board, Chord, GrabMode, ModMask, RustConnection, Window, watch};
         use crate::features::screen::keysym;
         use gentle_core::screen::Key;
         use gentle_core::screen_desktop::chord::{DEFAULT_STOP, parse_chord};
@@ -660,35 +660,42 @@ mod keys {
             );
         }
 
-        /// Grabs each variant of `chord` on each screen's root for `conn`:
-        /// per root, whether every variant was free to grab; `None` when
-        /// this keyboard lacks the chord's key or a modifier it needs.
-        fn hold(conn: &RustConnection, chord: &Chord) -> Option<Vec<bool>> {
+        /// One grab `hold` tried: the root, keycode and modifiers, and
+        /// whether it was free to grab.
+        type Tried = ((Window, u8, u16), bool);
+
+        /// Tries every variant of `chord` (each CapsLock and NumLock state)
+        /// on each screen's root for `conn`, every one even after one fails:
+        /// whether each was free to grab; `None` when this keyboard lacks the
+        /// chord's key or a modifier it needs.
+        fn hold(conn: &RustConnection, chord: &Chord) -> Option<Vec<Tried>> {
             let board = Board::read(conn)?;
             let grabs = board.grabs(chord)?;
-            let roots = &conn.setup().roots;
-            let held = roots
+            let held = conn
+                .setup()
+                .roots
                 .iter()
-                .map(|screen| {
-                    grabs.iter().all(|&(key, mods)| {
-                        conn.grab_key(
+                .flat_map(|screen| grabs.iter().map(|&(key, mods)| (screen.root, key, mods)))
+                .map(|(root, key, mods)| {
+                    let free = conn
+                        .grab_key(
                             false,
-                            screen.root,
+                            root,
                             ModMask::from(mods),
                             key,
                             GrabMode::ASYNC,
                             GrabMode::ASYNC,
                         )
-                        .is_ok_and(|cookie| cookie.check().is_ok())
-                    })
+                        .is_ok_and(|cookie| cookie.check().is_ok());
+                    ((root, key, mods), free)
                 })
                 .collect();
             Some(held)
         }
 
-        /// Whether `held` (from `hold`) took the chord on every root.
-        fn all_free(held: Option<Vec<bool>>) -> bool {
-            held.is_some_and(|held| held.iter().all(|&free| free))
+        /// Whether `held` (from `hold`) took every variant on every root.
+        fn all_free(held: Option<Vec<Tried>>) -> bool {
+            held.is_some_and(|held| held.iter().all(|&(_, free)| free))
         }
 
         // These grab on the real display when there is one.
@@ -743,14 +750,18 @@ mod keys {
             }
             let (pressed, _on_pressed) = async_channel::bounded(1);
             let armed = watch(std::slice::from_ref(&chord), pressed);
-            let free = hold(&other, &chord).expect("the keyboard typed it above");
+            let tried = hold(&other, &chord).expect("the keyboard typed it above");
             super::unwatch();
             drop(other);
             assert_eq!(armed, Some(vec![0]));
-            assert!(free.iter().all(|&free| !free), "roots left free: {free:?}");
-            // Given back on every root once unwatched.
+            // Every lock variant on every root, not just the first of each.
+            let free: Vec<_> = tried.iter().filter(|(_, free)| *free).collect();
+            assert!(free.is_empty(), "variants left free: {free:?}");
+            // Each given back on every root once unwatched.
             let (again, _) = x11rb::connect(None).unwrap();
-            assert!(all_free(hold(&again, &chord)));
+            let tried = hold(&again, &chord).expect("the keyboard typed it above");
+            let taken: Vec<_> = tried.iter().filter(|(_, free)| !*free).collect();
+            assert!(taken.is_empty(), "variants still held: {taken:?}");
         }
 
         #[test]
