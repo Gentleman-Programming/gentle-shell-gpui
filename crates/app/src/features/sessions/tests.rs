@@ -17,7 +17,7 @@ use gpui_kit::{
 use pi_rpc::desktop_rpc::{DesktopErrorCode, SessionEntry, SessionsScope};
 use pi_rpc::file_cache::FileCache;
 
-use super::discovery::{find_session, list_project_sessions, list_sessions};
+use super::discovery::{SessionStore, find_session, list_project_sessions, list_sessions};
 use super::manage::{DeleteError, RenameError, append_name, delete_blocker, trash_session};
 use super::render::first_message_line;
 use super::summary::{cached_summary_in, summarize};
@@ -289,12 +289,10 @@ fn a_wsl_project_lists_the_sessions_its_distro_wrote() {
     let tmp = TempDir::new("wsl");
     let agent = tmp.0.join("agent");
     let host = PathBuf::from(r"\\wsl.localhost\Ubuntu\home\me\proj");
-    let project = ProjectCwds::new(
-        &host,
-        &Backend::Wsl {
-            distro: "Ubuntu".into(),
-        },
-    );
+    let project_backend = Backend::Wsl {
+        distro: "Ubuntu".into(),
+    };
+    let project = ProjectCwds::new(&host, &project_backend);
     let pi = agent.join("sessions").join("--home-me-proj--");
     write_session(
         &pi,
@@ -306,7 +304,8 @@ fn a_wsl_project_lists_the_sessions_its_distro_wrote() {
         "b.jsonl",
         &[header("theirs", "/home/me/other", "2024-01-02T00:00:00Z")],
     );
-    let listed = list_project_sessions(&agent, &project, Scope::Project);
+    let store = SessionStore::read(agent.clone(), &project_backend, || None);
+    let listed = list_project_sessions(&store, &project, Scope::Project);
     assert_eq!(
         listed.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
         ["mine"]
@@ -337,7 +336,10 @@ fn a_wsl_project_lists_the_sessions_its_distro_wrote() {
             "2024-01-04T00:00:00Z",
         )],
     );
-    let listed = list_project_sessions(&agent, &project, Scope::Project);
+    // The flat folder as this computer reads it (the distro's share can't be
+    // made here; reading `sessionDir` through it is tested on its own).
+    let store = SessionStore::read(agent.clone(), &Backend::Local, || None);
+    let listed = list_project_sessions(&store, &project, Scope::Project);
     assert_eq!(
         listed.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
         ["flat-mine"]
@@ -350,6 +352,49 @@ fn a_wsl_project_lists_the_sessions_its_distro_wrote() {
 /// session still counts it as open, whether the tab was there when the
 /// listing began (resolved in the background) or opened since (compared by
 /// spelling only, nothing read on the UI thread).
+/// A WSL folder's `sessionDir` is read from its distro's agent home, as Pi
+/// there reads it: a Linux path through the distro's share, `~` with the
+/// distro user's home. This computer's own reads as it always did, `~` being
+/// this computer's home.
+#[test]
+fn a_session_dir_is_read_as_its_backend_reads_it() {
+    use gentle_core::backend::Backend;
+
+    let tmp = TempDir::new("store");
+    let agent = tmp.0.join("agent");
+    std::fs::create_dir_all(&agent).unwrap();
+    let wsl = Backend::Wsl {
+        distro: "Ubuntu".into(),
+    };
+    let set = |dir: &str| {
+        std::fs::write(
+            agent.join("settings.json"),
+            format!(
+                "{{\"sessionDir\": {}}}",
+                serde_json::to_string(dir).unwrap()
+            ),
+        )
+        .unwrap();
+    };
+    let wsl_sessions = PathBuf::from(r"\\wsl.localhost\Ubuntu\home\me\sessions");
+    set("/home/me/sessions");
+    let store = SessionStore::read(agent.clone(), &wsl, || panic!("asked"));
+    assert_eq!(store.session_dir(), Some(wsl_sessions.as_path()));
+    set("~/sessions");
+    let store = SessionStore::read(agent.clone(), &wsl, || Some("/home/me".into()));
+    assert_eq!(store.session_dir(), Some(wsl_sessions.as_path()));
+    let store = SessionStore::read(agent.clone(), &Backend::Local, || panic!("asked"));
+    assert_eq!(
+        store.session_dir(),
+        dirs::home_dir()
+            .map(|home| home.join("sessions"))
+            .as_deref()
+    );
+    std::fs::remove_file(agent.join("settings.json")).unwrap();
+    let store = SessionStore::read(agent.clone(), &wsl, || panic!("asked"));
+    assert_eq!(store.session_dir(), None);
+}
+
 #[test]
 fn continue_last_session_sees_a_wsl_tab_through_its_linux_path() {
     use gentle_core::backend::Backend;

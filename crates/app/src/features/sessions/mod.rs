@@ -64,11 +64,13 @@ pub(crate) fn project_sessions(
     agent_home: &Path,
     cwd: &Path,
 ) -> (Vec<SessionSummary>, gentle_core::backend::Backend) {
-    // Resolved once: the listing and the open-path mapping use the same one.
+    // Resolved once: the listing, the store and the open-path mapping use
+    // the same one.
     let backend = crate::features::backend::for_tab(cwd);
     let project = gentle_core::sessions::ProjectCwds::new(cwd, &backend);
+    let store = discovery::SessionStore::for_backend(agent_home, &backend);
     let resolved = |path: &Path| dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let sessions = discovery::list_project_sessions(agent_home, &project, Scope::Project)
+    let sessions = discovery::list_project_sessions(&store, &project, Scope::Project)
         .into_iter()
         .map(|mut session| {
             session.path = resolved(&session.path);

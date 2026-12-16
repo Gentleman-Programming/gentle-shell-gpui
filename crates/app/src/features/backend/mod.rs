@@ -585,6 +585,65 @@ pub fn use_home(choice: &Backend, home: Option<&str>) {
     pi_rpc::use_backend_homes(homes);
 }
 
+/// The agent home `choice` runs its agents with, as this computer reads it,
+/// when it isn't the one `pi_rpc::resolve_homes` names: a WSL distro other
+/// than the one the app is pointed at ([`use_home`], the saved backend's),
+/// so a folder in that distro reads its own sessions. `None` when the homes
+/// the app reads are `choice`'s already, or `choice`'s can't be read here
+/// (this computer's is the app's own; a command backend's isn't reachable):
+/// callers keep `resolve_homes`'s then. Asks the distro's `gentle-shell
+/// --version` once per distro (kept while the app runs). Blocking.
+pub fn agent_home_for(choice: &Backend) -> Option<PathBuf> {
+    static KNOWN: LazyLock<Mutex<HashMap<Backend, PathBuf>>> = LazyLock::new(Mutex::default);
+    if !matches!(choice, Backend::Wsl { .. }) {
+        return None;
+    }
+    if *choice == saved() {
+        ensure_homes();
+    }
+    let homes_of = HOMES_OF.lock().ok()?.clone();
+    if let Some(known) = KNOWN.lock().ok()?.get(choice) {
+        return (homes_of.as_ref() != Some(choice)).then(|| known.clone());
+    }
+    let found = agent_home_with(
+        choice,
+        homes_of.as_ref(),
+        || reported_home(choice),
+        |dir| dir.is_dir(),
+    )?;
+    KNOWN.lock().ok()?.insert(choice.clone(), found.clone());
+    Some(found)
+}
+
+/// [`agent_home_for`]'s rule: only a WSL distro the app isn't pointed at
+/// (`homes_of`) has a home of its own to find, the one its launcher names
+/// (`named`, as the distro spells it), when this computer reaches it.
+fn agent_home_with(
+    choice: &Backend,
+    homes_of: Option<&Backend>,
+    named: impl FnOnce() -> Option<String>,
+    exists: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    if !matches!(choice, Backend::Wsl { .. }) || homes_of == Some(choice) {
+        return None;
+    }
+    let host = PathBuf::from(choice.host_path(&named()?));
+    exists(&host).then_some(host)
+}
+
+/// The agent home `choice`'s `gentle-shell --version` names, as `choice`
+/// spells it. Run here rather than through `pi_rpc::version_output`, whose
+/// cache is per launcher program: every distro shares `wsl.exe`. Blocking.
+fn reported_home(choice: &Backend) -> Option<String> {
+    let spec = launch_spec(choice, Path::new("/"), &[], &[]).ok()?;
+    let mut command = spec.launcher_command(["--version"]);
+    command
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let (ok, out) = pi_rpc::output_within(&mut command, Duration::from_secs(30))?;
+    ok.then(|| backend::reported_agent_home(&out)).flatten()
+}
+
 /// Each backend's login PATH, asked once and kept.
 static PATHS: LazyLock<Probed<Backend, Option<String>>> = LazyLock::new(Probed::new);
 
@@ -800,6 +859,49 @@ mod tests {
     use super::*;
     use std::sync::Barrier;
     use std::sync::atomic::AtomicUsize;
+
+    /// Only a WSL distro whose home the app isn't already pointed at has an
+    /// agent home of its own to find: its launcher names it as the distro
+    /// spells it, and it is used when this computer reaches it. Otherwise
+    /// (this computer, a command, the distro the app reads already, nothing
+    /// named, a folder not there) the homes the app reads stay in use.
+    #[test]
+    fn only_another_wsl_distro_has_its_own_agent_home() {
+        let ubuntu = Backend::Wsl {
+            distro: "Ubuntu".into(),
+        };
+        let named = || Some("/home/me/.gentle-shell/agent".to_string());
+        let there = PathBuf::from(r"\\wsl.localhost\Ubuntu\home\me\.gentle-shell\agent");
+        let exists = |path: &Path| path == there;
+        assert_eq!(
+            agent_home_with(&ubuntu, None, named, exists),
+            Some(there.clone())
+        );
+        let debian = Backend::Wsl {
+            distro: "Debian".into(),
+        };
+        assert_eq!(
+            agent_home_with(&ubuntu, Some(&debian), named, exists),
+            Some(there.clone())
+        );
+        assert_eq!(
+            agent_home_with(&ubuntu, Some(&ubuntu), || panic!("asked"), exists),
+            None
+        );
+        assert_eq!(agent_home_with(&ubuntu, None, || None, exists), None);
+        assert_eq!(agent_home_with(&ubuntu, None, named, |_| false), None);
+        for other in [
+            Backend::Local,
+            Backend::Command {
+                prefix: vec!["orb".into()],
+            },
+        ] {
+            assert_eq!(
+                agent_home_with(&other, None, || panic!("asked"), exists),
+                None
+            );
+        }
+    }
 
     #[test]
     fn a_known_answer_does_not_wait_for_another_backends_probe() {
