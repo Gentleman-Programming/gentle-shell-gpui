@@ -85,6 +85,15 @@ enum Action {
     Delete(String),
 }
 
+/// The locale key saying what a delete of `scope` does: every copy for
+/// the global scope, this project's copies alone for the other.
+fn delete_why_key(scope: Scope) -> &'static str {
+    match scope {
+        Scope::Global => "session.history_panel.delete_why",
+        Scope::Project => "session.history_panel.delete_why_project",
+    }
+}
+
 /// Why capture is off, naming what decides it, as the selector of the
 /// extension does; where it names the path to Customize in the terminal
 /// app, this names the setting of this app.
@@ -390,7 +399,7 @@ impl SessionView {
         let scope = panel.selector.scope();
         let request = self.history_panel_request;
         let heading = language::text(cx, "session.history_panel.delete_title");
-        let why = language::text(cx, "session.history_panel.delete_why");
+        let why = language::text(cx, delete_why_key(scope));
         let ok = language::text(cx, "session.history_panel.delete_ok");
         let cwd = self.cwd.clone();
         let this = cx.entity().downgrade();
@@ -850,7 +859,8 @@ fn summary(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        Deleted, HistoryPanel, Loaded, PANEL_PADDING, Scope, Selector, SessionView, summary,
+        Deleted, HistoryPanel, Loaded, PANEL_PADDING, Scope, Selector, SessionView, delete_why_key,
+        summary,
     };
     use gentle_core::chat_width::ChatWidth;
     use gentle_core::prompt_history::picker::PromptRecord;
@@ -1419,5 +1429,19 @@ mod tests {
             assert_eq!(view.composer.read(cx).value().to_string(), "chosen");
             assert!(view.history_panel.is_none());
         });
+    }
+
+    /// The confirmation says what a delete of its scope does: every copy
+    /// for the global scope, this project's copies for the other.
+    #[test]
+    fn delete_why_follows_the_scope() {
+        assert_eq!(
+            delete_why_key(Scope::Global),
+            "session.history_panel.delete_why"
+        );
+        assert_eq!(
+            delete_why_key(Scope::Project),
+            "session.history_panel.delete_why_project"
+        );
     }
 }

@@ -22,13 +22,15 @@ mod roots;
 mod store;
 
 /// Remember a prompt just sent from `cwd`, when capture is on. Whether
-/// the prompt may be remembered is read from the preference here, at
-/// submit; the files are then touched off the UI thread and a failure is
-/// dropped: nothing of a capture may disturb the conversation.
+/// the prompt may be remembered is decided in the job the submit starts,
+/// as its first step, before anything else runs: nothing is read before
+/// the prompt is sent, and no choice made after the submit counts. The
+/// files are then touched off the UI thread and a failure is dropped:
+/// nothing of a capture may disturb the conversation.
 pub fn capture(cwd: PathBuf, text: String, cx: &App) {
-    let allowed = setting().enabled;
     cx.background_executor()
         .spawn(async move {
+            let allowed = setting().enabled;
             store::capture(&cwd, &text, allowed);
         })
         .detach();
@@ -70,12 +72,10 @@ pub fn delete(scope: Scope, cwd: &Path, text: &str) -> Deleted {
 }
 
 /// Compact the store of `cwd` in the background, as the extension does when
-/// a session of that folder ends; only while capture is on. The task ends
-/// once the files are written.
+/// a session of that folder ends. The preference is read in the job, which
+/// compacts only while capture is on. The task ends once the files are
+/// written.
 pub fn collect_garbage(cwd: PathBuf, cx: &App) -> Task<()> {
-    if !setting().enabled {
-        return Task::ready(());
-    }
     cx.background_executor().spawn(async move {
         load::compact(&cwd);
     })
