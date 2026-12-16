@@ -8,7 +8,8 @@
 #[cfg(any(windows, test))]
 pub mod windows;
 
-/// Words that make an action risky, in English and Spanish. `place order` is a phrase.
+/// Words that make an action risky, in English, Spanish, French, German,
+/// Portuguese and Italian. `place order` is a phrase.
 const RISKY: &[&str] = &[
     "send",
     "pay",
@@ -28,6 +29,30 @@ const RISKY: &[&str] = &[
     "borrar",
     "confirmar",
     "transferir",
+    "envoyer",
+    "payer",
+    "acheter",
+    "supprimer",
+    "confirmer",
+    "transférer",
+    "commander",
+    "senden",
+    "absenden",
+    "bezahlen",
+    "kaufen",
+    "löschen",
+    "entfernen",
+    "bestätigen",
+    "überweisen",
+    "excluir",
+    "invia",
+    "inviare",
+    "paga",
+    "pagare",
+    "acquista",
+    "elimina",
+    "conferma",
+    "trasferisci",
 ];
 
 /// Extra words that make a text field send-like (a chat or comment composer),
@@ -287,11 +312,16 @@ mod tests {
     }
 
     #[test]
-    fn english_and_spanish_words_match_whole_and_case_insensitively() {
+    fn risky_words_match_whole_and_case_insensitively() {
         assert_eq!(risky_word("SEND now"), Some("send"));
         assert_eq!(risky_word("Pagar ahora"), Some("pagar"));
         assert_eq!(risky_word("Eliminar conversación"), Some("eliminar"));
         assert_eq!(risky_word("Place Order"), Some("place order"));
+        // French, German, Portuguese and Italian too.
+        assert_eq!(risky_word("Supprimer le fichier"), Some("supprimer"));
+        assert_eq!(risky_word("Jetzt LÖSCHEN"), Some("löschen"));
+        assert_eq!(risky_word("Excluir conta"), Some("excluir"));
+        assert_eq!(risky_word("Invia messaggio"), Some("invia"));
         assert_eq!(risky_word("Sender settings"), None);
         assert_eq!(risky_word("order placed"), None);
         assert_eq!(risky_word(""), None);
