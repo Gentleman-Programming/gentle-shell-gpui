@@ -114,8 +114,15 @@ impl ReviewView {
                 ChangesEvent::OpenDiff(path) => {
                     // The first diff the list opens by itself gives way to
                     // the file asked for.
-                    let path = this.select.take().unwrap_or_else(|| path.clone());
-                    changes.update(cx, |changes, cx| changes.select_path(&path, cx));
+                    // A requested file the list no longer holds (restored
+                    // to HEAD meanwhile) keeps the list's own pick.
+                    let wanted = this.select.take();
+                    let path = wanted
+                        .filter(|wanted| changes.update(cx, |c, cx| c.select_path(wanted, cx)))
+                        .unwrap_or_else(|| {
+                            changes.update(cx, |c, cx| c.select_path(path, cx));
+                            path.clone()
+                        });
                     this.show_diff(path, window, cx)
                 }
                 ChangesEvent::OpenFile(path) => cx.emit(ReviewEvent::OpenFile(path.clone(), None)),
@@ -353,6 +360,40 @@ mod tests {
                     .is_some_and(|list| list.read(cx).change_count() >= 2)
             );
             assert_eq!(review.shown.as_ref(), Some(&wanted));
+        });
+        drop(view);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A requested file that is no longer changed gives way to the list's
+    /// own first change, selection and diff alike.
+    #[gpui::test]
+    fn reopening_review_for_an_unchanged_file_shows_the_listed_one(cx: &mut TestAppContext) {
+        let Some(folder) = crate::features::git::tests::stat_dirty_repo("review-gone") else {
+            return;
+        };
+        let dir = std::fs::canonicalize(folder.path()).unwrap();
+        let root = dir.clone();
+        let gone = dir.join("restored.txt");
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (view, window) =
+            cx.add_window_view(move |window, cx| ReviewView::new(root, Some(gone), window, cx));
+        window.update(|window, _| window.activate_window());
+        window.run_until_parked();
+        window.update(|_, cx| {
+            view.update(cx, |review, cx| {
+                review.changes.as_ref().unwrap().update(cx, |changes, cx| {
+                    changes.show_worktree(crate::features::git::Folder::here(&dir), false, cx)
+                });
+            });
+        });
+        window.run_until_parked();
+        view.read_with(window, |review, _| {
+            assert_eq!(review.shown.as_ref(), Some(&dir.join("edit.txt")));
         });
         drop(view);
         std::fs::remove_dir_all(dir).unwrap();

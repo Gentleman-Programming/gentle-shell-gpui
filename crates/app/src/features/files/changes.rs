@@ -435,21 +435,32 @@ impl ChangesView {
 
     /// Highlight `path` (relative to the work tree, or absolute) in the list,
     /// in the first group that lists it; nothing changes when it isn't listed.
-    pub fn select_path(&mut self, path: &Path, cx: &mut Context<Self>) {
-        let Some(top) = self.toplevel() else { return };
+    pub fn select_path(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
+        let Some(top) = self.toplevel() else {
+            return false;
+        };
         let rel = path.strip_prefix(top.path()).unwrap_or(path);
-        let Some(tree) = self.tree() else { return };
-        let found = self.lines.iter().find_map(|line| match line {
-            Line::Entry { group, entry, .. } => {
-                let e = tree.entries.get(*entry)?;
-                (Path::new(&e.path) == rel).then(|| (*group, e.path.clone()))
-            }
-            _ => None,
-        });
-        if found.is_some() {
-            self.selected = found;
-            cx.notify();
-        }
+        let Some(tree) = self.tree() else {
+            return false;
+        };
+        let found = self
+            .lines
+            .iter()
+            .enumerate()
+            .find_map(|(ix, line)| match line {
+                Line::Entry { group, entry, .. } => {
+                    let e = tree.entries.get(*entry)?;
+                    (Path::new(&e.path) == rel).then(|| (ix, (*group, e.path.clone())))
+                }
+                _ => None,
+            });
+        let Some((ix, found)) = found else {
+            return false;
+        };
+        self.selected = Some(found);
+        self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+        cx.notify();
+        true
     }
 
     /// Rebuild the flat row model: per group (Staged, Unstaged, Untracked) a
@@ -2396,6 +2407,19 @@ mod tests {
                     view.selected,
                     Some((ChangeGroup::Unstaged, "a.rs".to_string()))
                 );
+                let ix = view
+                    .lines
+                    .iter()
+                    .position(|l| matches!(l, Line::Entry { entry, .. } if view.tree().is_some_and(|t| t.entries[*entry].path == "src/c.txt")))
+                    .unwrap();
+                view.select_path(&root.join("src/c.txt"), cx);
+                let pending = view.scroll.0.borrow().deferred_scroll_to_item;
+                assert_eq!(
+                    pending.map(|d| d.item_index),
+                    Some(ix),
+                    "the requested row is scrolled into view"
+                );
+                view.select_path(std::path::Path::new("a.rs"), cx);
                 view.select_path(std::path::Path::new("gone.rs"), cx);
                 assert_eq!(
                     view.selected,

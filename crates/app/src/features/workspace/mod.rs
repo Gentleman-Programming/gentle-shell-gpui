@@ -1204,21 +1204,31 @@ impl Workspace {
     ) {
         self.open_file(path.clone(), window, cx);
         let Some(line) = line else { return };
-        let view = self
-            .panes
-            .iter()
-            .filter(|(_, pane)| pane.path.as_ref() == Some(&path))
-            .max_by_key(|(id, _)| **id)
-            .and_then(|(_, pane)| {
-                pane.item
-                    .view
-                    .clone()
-                    .downcast::<crate::features::files::FileView>()
-                    .ok()
-            });
+        let view = self.cursor_target(&path).and_then(|id| {
+            self.panes[&id]
+                .item
+                .view
+                .clone()
+                .downcast::<crate::features::files::FileView>()
+                .ok()
+        });
         if let Some(view) = view {
             view.update(cx, |view, cx| view.go_to_line(line, window, cx));
         }
+    }
+
+    /// The pane for [`Self::open_file_at`]'s cursor: the one `open_file` just
+    /// focused when it shows `path` (a dirty editor stays, even beside a
+    /// newer diff of the same file), else the newest pane showing it.
+    pub(super) fn cursor_target(&self, path: &Path) -> Option<PaneId> {
+        let shows = |id: &PaneId| {
+            self.panes
+                .get(id)
+                .is_some_and(|pane| pane.path.as_deref() == Some(path))
+        };
+        self.focused_pane()
+            .filter(shows)
+            .or_else(|| self.panes.keys().copied().filter(shows).max())
     }
 
     /// Show `path`'s changes against HEAD, placed like [`Self::open_file`].
