@@ -244,6 +244,12 @@ pub struct TerminalView {
     shell: Option<u32>,
     /// Its folder as last read ([`Self::shell_cwd`]).
     shell_folder: Option<PathBuf>,
+    /// The PTY's master side (on Linux and macOS), which tells the program
+    /// in the terminal's foreground; `None` for a backend's shell, a PTY
+    /// that didn't start, and on Windows.
+    master: Option<Master>,
+    /// The foreground program's folder as last read ([`Self::link_folders`]).
+    foreground_folder: Option<PathBuf>,
     _focused: Subscription,
     /// When [`TerminalEvent::ShellWrote`] was last told, and whether a
     /// write waits to be told once [`SHELL_WROTE_EVERY`] is up.
@@ -380,9 +386,16 @@ fn needs_utf8_locale(
 }
 
 /// Starts the PTY and its I/O thread. Also a way to ask whether the shell is
-/// idle, and its process (Linux and macOS), for the local login shell only:
-/// a backend's shell (`wsl.exe`, `ssh`) runs its jobs, in its folders,
-/// where this machine can't see them.
+/// idle, its process (Linux and macOS) and the PTY's master side, for the
+/// local login shell only: a backend's shell (`wsl.exe`, `ssh`) runs its
+/// jobs, in its folders, where this machine can't see them.
+type Spawned = (
+    MachineSender<Msg>,
+    Option<ShellIdle>,
+    Option<u32>,
+    Option<Master>,
+);
+
 fn spawn_pty(
     cwd: &Path,
     term: Arc<FairMutex<Crosswords<Listener>>>,
@@ -390,7 +403,7 @@ fn spawn_pty(
     size: WindowSize,
     backend: Option<Vec<String>>,
     local_shell: LocalShell,
-) -> anyhow::Result<(MachineSender<Msg>, Option<ShellIdle>, Option<u32>)> {
+) -> anyhow::Result<Spawned> {
     // Where the project's agents run, the backend's login shell in the
     // project folder; there the folder is the backend's, so the PTY starts
     // from the user's home here.
@@ -475,6 +488,9 @@ fn spawn_pty(
     };
     #[cfg(not(unix))]
     let shell = None;
+    // The master side of a shell of this computer's PTY, kept to tell the
+    // program in its foreground ([`TerminalView::link_folders`]).
+    let master = local.then(|| master_fd(&mut pty)).flatten();
     let shell_idle = if local {
         ShellIdle::new(&mut pty, &program)
     } else {
@@ -490,7 +506,28 @@ fn spawn_pty(
     .map_err(|err| anyhow::anyhow!("{err}"))?;
     let sender = machine.channel();
     machine.spawn();
-    Ok((sender, shell_idle, shell))
+    Ok((sender, shell_idle, shell, master))
+}
+
+/// A PTY's master side as the pane keeps it.
+#[cfg(unix)]
+type Master = std::os::fd::OwnedFd;
+#[cfg(not(unix))]
+type Master = ();
+
+/// The PTY's master side, a copy that outlives the PTY's own.
+#[cfg(unix)]
+fn master_fd(pty: &mut teletypewriter::Pty) -> Option<Master> {
+    use std::os::fd::AsFd as _;
+    use teletypewriter::ProcessReadWrite as _;
+
+    pty.reader().as_fd().try_clone_to_owned().ok()
+}
+
+/// On Windows the foreground program can't be asked.
+#[cfg(not(unix))]
+fn master_fd(_pty: &mut teletypewriter::Pty) -> Option<Master> {
+    None
 }
 
 /// The two characters a Windows command line treats specially.
@@ -653,7 +690,7 @@ impl TerminalView {
         // A shell of this computer (the login shell, no backend) gets paths
         // typed into it; a backend's or another machine's doesn't.
         let local_shell = matches!(&launch, Launch::Pty(_, None, _));
-        let (cwd, relay, pty, shell_idle, error, shell) = match launch {
+        let (cwd, relay, pty, master, shell_idle, error, shell) = match launch {
             Launch::Pty(cwd, backend, local_shell_fn) => match spawn_pty(
                 &cwd,
                 term.clone(),
@@ -662,11 +699,18 @@ impl TerminalView {
                 backend,
                 local_shell_fn,
             ) {
-                Ok((sender, shell_idle, shell)) => {
-                    (Some(cwd), None, Some(sender), shell_idle, None, shell)
-                }
+                Ok((sender, shell_idle, shell, master)) => (
+                    Some(cwd),
+                    None,
+                    Some(sender),
+                    master,
+                    shell_idle,
+                    None,
+                    shell,
+                ),
                 Err(err) => (
                     Some(cwd),
+                    None,
                     None,
                     None,
                     None,
@@ -679,7 +723,7 @@ impl TerminalView {
             },
             Launch::Relay(relay) => {
                 Self::read_relay(relay.connection.as_ref().unwrap().incoming(), cx);
-                (None, Some(relay), None, None, None, None)
+                (None, Some(relay), None, None, None, None, None)
             }
         };
 
@@ -722,6 +766,8 @@ impl TerminalView {
             cwd,
             shell,
             shell_folder: None,
+            master,
+            foreground_folder: None,
             shell_told: None,
             shell_due: false,
             osc_title: None,
@@ -958,11 +1004,48 @@ impl TerminalView {
         #[cfg(test)]
         SHELL_CWD_READS.with(|reads| reads.set(reads.get() + 1));
         let folder = pi_rpc::process_cwd(pid);
-        let changed = folder.is_some() && folder != self.shell_folder;
+        let foreground = self.foreground_folder_of(pid, folder.clone());
+        let changed = (folder.is_some() && folder != self.shell_folder)
+            || (foreground.is_some() && foreground != self.foreground_folder);
         if changed {
             self.shell_folder = folder;
+            self.foreground_folder = foreground;
         }
         changed
+    }
+
+    /// The folder of the program in the terminal's foreground (on Linux and
+    /// macOS, through the PTY's master side); the shell's folder when there
+    /// is none to ask, and on Windows.
+    #[cfg(unix)]
+    fn foreground_folder_of(&self, shell: u32, shell_folder: Option<PathBuf>) -> Option<PathBuf> {
+        use std::os::fd::AsRawFd as _;
+
+        self.master.as_ref().map_or(shell_folder, |master| {
+            pi_rpc::foreground_cwd(master.as_raw_fd(), shell)
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn foreground_folder_of(&self, _shell: u32, shell_folder: Option<PathBuf>) -> Option<PathBuf> {
+        shell_folder
+    }
+
+    /// The folders a relative link is read in, in order (S14): the
+    /// foreground program's, the shell's, the pane's starting one; each once.
+    fn link_folders(&self) -> Vec<PathBuf> {
+        let starting = self.cwd.clone();
+        let shell = self.shell_cwd();
+        let foreground = self.foreground_folder.clone().filter(|_| !self.exited);
+        [foreground, shell, starting].into_iter().flatten().fold(
+            Vec::new(),
+            |mut folders, folder| {
+                if !folders.contains(&folder) {
+                    folders.push(folder);
+                }
+                folders
+            },
+        )
     }
 
     /// The pane gained focus: this computer's shell's folder is read
@@ -2636,9 +2719,11 @@ impl Render for TerminalView {
         let link_hovered = self.hovered_link.clone();
         let selecting = self.selecting;
         // A remote shell's paths are on another computer: never links.
-        let link_cwd = (!self.is_remote())
-            .then(|| self.shell_cwd().or_else(|| self.cwd.clone()))
-            .flatten();
+        let link_cwd = if !self.is_remote() {
+            self.link_folders()
+        } else {
+            Vec::new()
+        };
         let pointer = self.pointer.clone();
         let focus_handle = self.focus_handle.clone();
         let entity = cx.entity();
@@ -2687,7 +2772,7 @@ impl Render for TerminalView {
                     .extend(pasted.drain(..evicted).map(|image| image.image.image));
                 let mut spans = spans.borrow_mut();
                 let mut links = links.borrow_mut();
-                links.cwd = link_cwd.clone();
+                links.folders = link_cwd.clone();
                 let mut paths = Paths {
                     pasted: PastedPaths::new(&pasted, &mut spans),
                     links: &mut links,
@@ -4449,9 +4534,11 @@ mod tests {
             );
             let shell = || ("/bin/sh".to_string(), Vec::new());
             let term = Arc::new(FairMutex::new(term));
-            super::spawn_pty(&dir, term, listener, size, backend, shell).unwrap()
+            let (sender, idle, pid, master) =
+                super::spawn_pty(&dir, term, listener, size, backend, shell).unwrap();
+            (sender, idle, pid, master)
         };
-        let (local, _, pid) = spawn(None);
+        let (local, _, pid, _) = spawn(None);
         let pid = pid.expect("the local shell's process");
         local
             .send(Msg::Input(Cow::Borrowed(b"cd moved\n")))
@@ -4464,12 +4551,83 @@ mod tests {
             found = pi_rpc::process_cwd(pid);
         }
         let backend = vec!["/bin/sh".into(), "-c".into(), "exec sleep 30".into()];
-        let (remote, _, none) = spawn(Some(backend));
+        let (remote, _, none, no_master) = spawn(Some(backend));
         let _ = local.send(Msg::Shutdown);
         let _ = remote.send(Msg::Shutdown);
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(found, Some(expected));
         assert_eq!(none, None);
+        assert!(
+            no_master.is_none(),
+            "a backend's shell has no master side kept"
+        );
+    }
+
+    /// S14 (orca-hyperlinks T1): the program in the terminal's foreground,
+    /// a job of an interactive shell, is told through the PTY's master side,
+    /// and its folder is where a relative link is read first; the shell's
+    /// own folder stays where it was.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_program_in_the_terminal_foreground_reports_its_folder() {
+        use std::borrow::Cow;
+        use std::os::fd::AsRawFd as _;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        use rio_vt::event::Msg;
+        use rio_vt::event::WindowSize;
+        use rio_vt::event::sync::FairMutex;
+
+        let dir = std::env::temp_dir().join(format!("gentle-pty-fg-{}", std::process::id()));
+        let moved = dir.join("moved");
+        std::fs::create_dir_all(&moved).unwrap();
+        let size = WindowSize {
+            rows: 4,
+            cols: 20,
+            width: 160,
+            height: 64,
+        };
+        let (events, _rx) = async_channel::unbounded();
+        let listener = Listener {
+            events,
+            relay: false,
+        };
+        let term = Crosswords::new(
+            CrosswordsSize::new(20, 4),
+            CursorShape::Block,
+            listener.clone(),
+            WindowId::from(0),
+            0,
+            0,
+        );
+        // An interactive shell gives its jobs a process group of their own.
+        let term = Arc::new(FairMutex::new(term));
+        let (local, _, pid, master) = super::spawn_pty(&dir, term, listener, size, None, || {
+            ("/bin/bash".to_string(), vec!["-i".to_string()])
+        })
+        .unwrap();
+        let pid = pid.expect("the local shell's process");
+        let master = master.expect("the local PTY's master side");
+        local
+            .send(Msg::Input(Cow::Borrowed(b"(cd moved && exec sleep 30)\n")))
+            .unwrap();
+        let expected = moved.canonicalize().unwrap();
+        let start = dir.canonicalize().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (mut foreground, mut shell) = (None, None);
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            foreground = pi_rpc::foreground_cwd(master.as_raw_fd(), pid);
+            shell = pi_rpc::process_cwd(pid);
+            if foreground.as_ref() == Some(&expected) && shell.as_ref() == Some(&start) {
+                break;
+            }
+        }
+        let _ = local.send(Msg::Shutdown);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(foreground, Some(expected), "the foreground job's folder");
+        assert_eq!(shell, Some(start), "the shell's folder");
     }
 
     /// What a local shell prints goes through the APC filter too: a Kitty
@@ -4510,7 +4668,7 @@ mod tests {
             "-c".into(),
             format!("printf '\\033_Gi=1,a=t,t=f,f=32,s=1,v=1;{path}\\033\\\\after'; exec sleep 30"),
         ];
-        let (sender, _, _) = super::spawn_pty(
+        let (sender, _, _, _) = super::spawn_pty(
             &dir,
             term.clone(),
             listener,

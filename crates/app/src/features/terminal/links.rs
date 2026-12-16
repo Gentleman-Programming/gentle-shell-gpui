@@ -67,52 +67,55 @@ impl LinkSpan {
 #[derive(Default)]
 pub(super) struct Links {
     key: Option<u64>,
-    /// The shell's folder, where a relative link points (`None`: none).
-    pub(super) cwd: Option<PathBuf>,
-    /// The folder the disk was last asked under.
-    asked_in: Option<PathBuf>,
+    /// The folders a relative link is read in, in order: the foreground
+    /// program's, the shell's, the pane's starting one (`[]`: none).
+    pub(super) folders: Vec<PathBuf>,
+    /// The folders the disk was last asked under.
+    asked_in: Vec<PathBuf>,
     at: Option<Instant>,
     seen: HashMap<String, Option<Found>>,
     spans: Vec<LinkSpan>,
 }
 
 impl Links {
-    /// Links under the shell's folder `cwd` (none without one): a frame's
+    /// Links read in the folder `cwd` alone (none without one): a frame's
     /// starting point, for a test.
     #[cfg(test)]
     pub(super) fn in_folder(cwd: Option<PathBuf>) -> Self {
         Self {
-            cwd,
+            folders: cwd.into_iter().collect(),
             ..Default::default()
         }
     }
 
-    /// The links of `rows`: looked for again when the rows or the shell's
-    /// folder change, or when the disk's answers are up.
+    /// The links of `rows`: looked for again when the rows or the folders
+    /// change, or when the disk's answers are up.
     pub(super) fn get(&mut self, rows: &[Row<Square>]) -> &[LinkSpan] {
         let key = spans_key(rows, &[]);
         let fresh = self.at.is_some_and(|at| at.elapsed() < RECHECK);
-        if self.key == Some(key) && fresh {
+        if self.key == Some(key) && fresh && self.asked_in == self.folders {
             return &self.spans;
         }
-        // A new folder's paths are other ones; answers that are up are
-        // asked again.
-        if self.cwd != self.asked_in || !fresh {
+        // Other folders name other paths; answers that are up are asked
+        // again.
+        if self.asked_in != self.folders || !fresh {
             self.seen.clear();
         }
         if self.seen.len() >= MAX_SEEN {
             self.seen.clear();
         }
-        self.asked_in = self.cwd.clone();
+        self.asked_in = self.folders.clone();
         self.at = Some(Instant::now());
-        self.spans = self.cwd.clone().map_or_else(Vec::new, |cwd| {
+        self.spans = if self.folders.is_empty() {
+            Vec::new()
+        } else {
             spans(
                 &logical_lines(rows),
-                &cwd,
+                &self.folders,
                 dirs::home_dir().as_deref(),
                 &mut self.seen,
             )
-        });
+        };
         self.key = Some(key);
         &self.spans
     }
@@ -240,7 +243,7 @@ fn is_web_page(path: &Path) -> bool {
 /// disk's answer to each candidate asked before.
 pub(super) fn spans(
     lines: &[LogicalLine],
-    cwd: &Path,
+    folders: &[PathBuf],
     home: Option<&Path>,
     seen: &mut HashMap<String, Option<Found>>,
 ) -> Vec<LinkSpan> {
@@ -250,7 +253,7 @@ pub(super) fn spans(
     let row_words: Vec<Vec<(usize, usize)>> = lines.iter().map(|line| words(&line.text)).collect();
     for (line, cuts) in lines.iter().zip(&cuts) {
         for &(from, to) in cuts {
-            link(&mut spans, line, from, to, cwd, home, seen);
+            link(&mut spans, line, from, to, folders, home, seen);
         }
     }
     // S5: a TUI wraps a line itself, so the row carries no wrap flag, and
@@ -279,7 +282,7 @@ pub(super) fn spans(
             let joined = format!("{word}{}", head.text);
             let found = seen
                 .entry(joined.clone())
-                .or_insert_with(|| probe(&joined, cwd, home))
+                .or_insert_with(|| probe(&joined, folders, home))
                 .clone();
             let Some((path, number, dir)) = found else {
                 continue;
@@ -325,14 +328,14 @@ fn link(
     line: &LogicalLine,
     from: usize,
     to: usize,
-    cwd: &Path,
+    folders: &[PathBuf],
     home: Option<&Path>,
     seen: &mut HashMap<String, Option<Found>>,
 ) {
     let candidate: String = line.text[from..to].iter().collect();
     let found = seen
         .entry(candidate.clone())
-        .or_insert_with(|| probe(&candidate, cwd, home))
+        .or_insert_with(|| probe(&candidate, folders, home))
         .clone();
     let Some((path, number, dir)) = found else {
         return;
@@ -416,16 +419,19 @@ fn follows(next: &LogicalLine, line: &LogicalLine) -> bool {
     )
 }
 
-/// Where `text` points under `cwd`, when that exists.
-fn probe(text: &str, cwd: &Path, home: Option<&Path>) -> Option<Found> {
-    let span = paths::resolve(text, cwd, home)?;
-    let dir = std::fs::metadata(&span.path).ok()?.is_dir();
-    Some((span.path, span.line, dir))
+/// Where `text` points: in the first of `folders` that has it. A path
+/// with its own root (`~/x`, `/x`) is read once, in the first folder.
+fn probe(text: &str, folders: &[PathBuf], home: Option<&Path>) -> Option<Found> {
+    folders.iter().find_map(|cwd| {
+        let span = paths::resolve(text, cwd, home)?;
+        let dir = std::fs::metadata(&span.path).ok()?.is_dir();
+        Some((span.path, span.line, dir))
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
@@ -460,9 +466,9 @@ mod tests {
     }
 
     /// What a line links: where each link points.
-    fn linked(text: &str, cwd: &Path) -> Vec<PathBuf> {
+    fn linked(text: &str, cwd: &PathBuf) -> Vec<PathBuf> {
         let mut seen = HashMap::new();
-        spans(&[line(text)], cwd, None, &mut seen)
+        spans(&[line(text)], std::slice::from_ref(cwd), None, &mut seen)
             .iter()
             .map(|span| span.path.clone())
             .collect()
@@ -580,13 +586,43 @@ mod tests {
         std::fs::remove_dir_all(&other).unwrap();
     }
 
+    /// S14 (orca-hyperlinks T1): a relative path is read in the folders in
+    /// order, the foreground program's first; a file two have is the first
+    /// folder's.
+    #[test]
+    fn a_relative_path_links_in_the_first_folder_that_has_it() {
+        let here = folder("ordered-here", &["src/main.rs", "shared.txt"]);
+        let there = folder("ordered-there", &["docs/guide.md", "shared.txt"]);
+        let folders = vec![here.clone(), there.clone()];
+        let mut seen = HashMap::new();
+        let found = spans(
+            &[line("src/main.rs, docs/guide.md and shared.txt")],
+            &folders,
+            None,
+            &mut seen,
+        );
+        assert_eq!(
+            found
+                .iter()
+                .map(|span| span.path.clone())
+                .collect::<Vec<_>>(),
+            [
+                here.join("src/main.rs"),
+                there.join("docs/guide.md"),
+                here.join("shared.txt"),
+            ]
+        );
+        std::fs::remove_dir_all(&here).unwrap();
+        std::fs::remove_dir_all(&there).unwrap();
+    }
+
     #[test]
     fn a_tilde_path_links_under_the_home_folder() {
         let home = folder("home", &["notes.txt"]);
         let mut seen = HashMap::new();
         let spans = spans(
             &[line("~/notes.txt")],
-            Path::new("/nowhere"),
+            std::slice::from_ref(&PathBuf::from("/nowhere")),
             Some(&home),
             &mut seen,
         );
@@ -616,7 +652,7 @@ mod tests {
             ],
         };
         let mut seen = HashMap::new();
-        let spans = spans(&[folded], &dir, None, &mut seen);
+        let spans = spans(&[folded], std::slice::from_ref(&dir), None, &mut seen);
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].path, dir.join("ab/cd.rs"));
         assert_eq!(spans[0].parts, [(0, 3, 3), (1, 0, 5)]);
@@ -657,7 +693,7 @@ mod tests {
             let mut seen = HashMap::new();
             let spans = spans(
                 &[row(&format!("{first}  ctrl+o to expand"), 0), row(&rest, 1)],
-                Path::new("/nowhere"),
+                std::slice::from_ref(&PathBuf::from("/nowhere")),
                 Some(&home),
                 &mut seen,
             );
@@ -693,7 +729,7 @@ mod tests {
         let mut seen = HashMap::new();
         let spans = spans(
             &[row(first, 0), row(rest, 1)],
-            Path::new("/nowhere"),
+            std::slice::from_ref(&PathBuf::from("/nowhere")),
             Some(&home),
             &mut seen,
         );
@@ -730,7 +766,12 @@ mod tests {
             row(&format!(" ▎ {c}"), 2),
         ];
         let mut seen = HashMap::new();
-        let spans = spans(&lines, Path::new("/nowhere"), Some(&home), &mut seen);
+        let spans = spans(
+            &lines,
+            std::slice::from_ref(&PathBuf::from("/nowhere")),
+            Some(&home),
+            &mut seen,
+        );
         assert_eq!(spans.len(), 1, "the path over three rows is one link");
         assert_eq!(spans[0].path, home.join(&path[2..]));
         assert_eq!(
@@ -756,7 +797,7 @@ mod tests {
             let mut seen = HashMap::new();
             spans(
                 &[row(first, 0), row(rest, 1)],
-                Path::new("/nowhere"),
+                std::slice::from_ref(&PathBuf::from("/nowhere")),
                 Some(&home),
                 &mut seen,
             )
@@ -790,7 +831,12 @@ mod tests {
         let dir = folder("tworows", &["src/main.rs"]);
         let over = |first: &str, rest: &str| {
             let mut seen = HashMap::new();
-            spans(&two_rows(first, rest), &dir, None, &mut seen)
+            spans(
+                &two_rows(first, rest),
+                std::slice::from_ref(&dir),
+                None,
+                &mut seen,
+            )
         };
         assert!(
             over("x/nowhere/and/more.rs", "still/nowhere.rs").is_empty(),
@@ -821,7 +867,7 @@ mod tests {
         let mut seen = HashMap::new();
         let spans = spans(
             &[line(&text)],
-            Path::new("/nowhere"),
+            std::slice::from_ref(&PathBuf::from("/nowhere")),
             Some(&home),
             &mut seen,
         );
