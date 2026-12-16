@@ -9,6 +9,7 @@ mod colors;
 mod images;
 mod keys;
 mod paste;
+pub mod shell;
 
 pub(crate) use keys::{CONTEXT as KEY_CONTEXT, SendKeystroke, shortcut_catalog};
 
@@ -32,6 +33,7 @@ use std::time::Instant;
 
 use gentle_core::box_drawing::{self, Corner, Piece};
 use gentle_core::double_interrupt::{self, DoubleInterrupt, Outcome};
+use gentle_core::terminals::{Choice as ShellChoice, Quoting};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{WindowExt as _, notification::Notification};
@@ -175,24 +177,91 @@ impl Geometry {
     }
 }
 
-/// The program and arguments a PTY of this computer runs when no backend
-/// runs its shell: [`login_shell`], or a test's shell.
-type LocalShell = fn() -> (String, Vec<String>);
-
 // Tests: how many times this thread read a shell's folder from the system.
 #[cfg(test)]
 thread_local! {
     pub(crate) static SHELL_CWD_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Where a local pane's shell comes from.
+enum LocalShellSource {
+    /// A backend's argv replaces this computer's shell.
+    Backend(Vec<String>),
+    /// This computer's shell, already resolved.
+    Local(shell::LocalShell),
+}
+
 enum Launch {
-    Pty(PathBuf, Option<Vec<String>>, LocalShell),
+    Pty(PathBuf, LocalShellSource),
+    /// This computer's chosen shell, looked for off the main thread
+    /// (`platform::terminals`): the PTY starts when the lookup lands.
+    Chosen(PathBuf, ShellChoice),
     Relay(RemoteShell),
 }
 
 /// At most how often a shell of this computer that keeps writing tells
 /// its pane so ([`TerminalEvent::ShellWrote`]).
 const SHELL_WROTE_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Where input given to a pane goes right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sink {
+    /// This computer's PTY takes it.
+    Pty,
+    /// Another machine's shell takes it.
+    Relay,
+    /// No PTY yet: the chosen shell's lookup is still off the main thread, so
+    /// what arrives now waits and is sent when it lands ([`TerminalView::start_pty`]).
+    Buffer,
+    /// Nothing will ever read it: the pane's shell failed to start.
+    Nowhere,
+}
+
+/// Where input given to a pane goes: its PTY, its relay's shell, the waiting
+/// buffer while its chosen shell is looked up, or nowhere once the spawn
+/// failed. A pane waiting for its chosen shell is not a failed one.
+fn input_sink(has_pty: bool, has_relay: bool, start_failed: bool) -> Sink {
+    if has_pty {
+        Sink::Pty
+    } else if has_relay {
+        Sink::Relay
+    } else if start_failed {
+        Sink::Nowhere
+    } else {
+        Sink::Buffer
+    }
+}
+
+/// Input a pane was given before its PTY existed, in the order it arrived.
+#[derive(Default)]
+struct Pending {
+    items: Vec<PendingItem>,
+}
+
+/// One thing a pane was given before its shell started.
+#[derive(Debug, PartialEq, Eq)]
+enum PendingItem {
+    /// Keystrokes or a paste: the bytes the shell reads.
+    Input(Vec<u8>),
+    /// Dropped paths, not yet escaped: the shell's dialect isn't known until
+    /// its lookup lands.
+    Paths(Vec<PathBuf>),
+}
+
+impl Pending {
+    fn push_input(&mut self, bytes: Vec<u8>) {
+        self.items.push(PendingItem::Input(bytes));
+    }
+
+    fn push_paths(&mut self, paths: Vec<PathBuf>) {
+        self.items.push(PendingItem::Paths(paths));
+    }
+
+    /// Everything waiting, in order; the buffer is empty afterwards.
+    fn take(&mut self) -> Vec<PendingItem> {
+        std::mem::take(&mut self.items)
+    }
+}
 
 struct RemoteShell {
     machine: String,
@@ -251,14 +320,19 @@ pub struct TerminalView {
     close_hints: u64,
     /// The shell's output repaints at most ~30 times a second.
     stream_pace: ui::StreamPace,
-    /// The shell reads sh syntax, so a dropped path is escaped for it:
-    /// everywhere but this Windows computer's own shell (cmd). A backend's
-    /// (`wsl.exe`, `ssh`) and another machine's are Linux or macOS shells.
-    posix_shell: bool,
-    /// The shell runs on this computer (the floating one), so a dropped
-    /// path is typed as this computer writes it; a pane's shell runs where
-    /// the workspace's agents do and reads it as that backend spells it.
+    /// How a path dropped on the pane is escaped for its shell: the chosen
+    /// shell's dialect, and sh syntax for a backend's (`wsl.exe`, `ssh`) or
+    /// another machine's, which are Linux or macOS shells.
+    quoting: Quoting,
+    /// The shell runs on this computer (the floating one, the login shell or
+    /// the chosen one), so a dropped path is typed as this computer writes
+    /// it; a pane's shell runs where the workspace's agents do and reads it as
+    /// that backend spells it.
     local_shell: bool,
+    /// Input and dropped paths that arrived before the PTY existed (the
+    /// chosen shell's lookup was still off the main thread), in order: sent
+    /// once [`Self::start_pty`] starts the shell.
+    pending: Pending,
 }
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
@@ -275,31 +349,6 @@ impl Drop for TerminalView {
             let _ = pty.send(Msg::Shutdown);
         }
     }
-}
-
-/// The local login shell: its program and arguments.
-#[cfg(unix)]
-fn login_shell() -> (String, Vec<String>) {
-    let program = std::env::var("SHELL")
-        .ok()
-        .filter(|s| !s.is_empty() && Path::new(s).exists())
-        .or_else(|| {
-            Path::new("/bin/zsh")
-                .exists()
-                .then(|| "/bin/zsh".to_string())
-        })
-        .unwrap_or_else(|| "/bin/sh".to_string());
-    (program, vec!["-l".to_string()])
-}
-
-/// The local login shell: its program and arguments.
-#[cfg(windows)]
-fn login_shell() -> (String, Vec<String>) {
-    let program = std::env::var("COMSPEC")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "powershell.exe".to_string());
-    (program, Vec::new())
 }
 
 /// macOS GUI launches (`launchd`) inherit no locale variables, leaving shells
@@ -325,27 +374,30 @@ fn spawn_pty(
     term: Arc<FairMutex<Crosswords<Listener>>>,
     listener: Listener,
     size: WindowSize,
-    backend: Option<Vec<String>>,
-    local_shell: LocalShell,
+    source: LocalShellSource,
 ) -> anyhow::Result<(MachineSender<Msg>, Option<ShellIdle>, Option<u32>)> {
     // Where the project's agents run, the backend's login shell in the
     // project folder; there the folder is the backend's, so the PTY starts
     // from the user's home here.
-    let (program, args, working_directory, local) = match backend {
-        Some(argv) => (
+    let (program, args, working_directory, local) = match source {
+        LocalShellSource::Backend(argv) => (
             argv[0].clone(),
             argv[1..].to_vec(),
             dirs::home_dir().unwrap_or_else(std::env::temp_dir),
             false,
         ),
-        None => {
-            let (program, args) = local_shell();
+        LocalShellSource::Local(local_shell) => {
             let working_directory = if cwd.is_dir() {
                 cwd.to_path_buf()
             } else {
                 dirs::home_dir().unwrap_or_else(|| cwd.to_path_buf())
             };
-            (program, args, working_directory, true)
+            (
+                local_shell.program().to_string(),
+                local_shell.args().to_vec(),
+                working_directory,
+                true,
+            )
         }
     };
     let mut env = HashMap::from([
@@ -498,25 +550,49 @@ pub(crate) fn init(cx: &mut App) {
 impl TerminalView {
     pub fn new(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let backend = crate::features::backend::terminal(&cwd);
-        Self::build(Launch::Pty(cwd, backend, login_shell), window, cx)
+        match backend {
+            // A backend supplies the argv that replaces this computer's
+            // program: nothing of this one's is looked up.
+            Some(argv) => Self::build(
+                Launch::Pty(cwd, LocalShellSource::Backend(argv)),
+                window,
+                cx,
+            ),
+            None => Self::build_chosen(cwd, window, cx),
+        }
     }
 
     /// The floating shell runs on this computer, independently of where
     /// the workspace runs its agents and terminal panes.
     pub fn new_local(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::build(Launch::Pty(cwd, None, login_shell), window, cx)
+        Self::build_chosen(cwd, window, cx)
     }
 
-    /// A shell of this computer in `cwd` that runs `shell` instead of the
+    /// This computer's shell in `cwd`. The login shell (nothing chosen) is
+    /// read in place: it looks nothing up. A chosen shell is looked for off
+    /// the main thread, as the lookup reads the disk and can run the login
+    /// shell once for the PATH (`LOGIN_PATH_TIMEOUT`).
+    fn build_chosen(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        match shell::chosen(cx) {
+            None => Self::build(
+                Launch::Pty(cwd, LocalShellSource::Local(shell::login_shell())),
+                window,
+                cx,
+            ),
+            Some(choice) => Self::build(Launch::Chosen(cwd, choice.clone()), window, cx),
+        }
+    }
+
+    /// A shell of this computer in `cwd` that runs `local` instead of the
     /// user's login shell.
     #[cfg(all(test, unix))]
     pub(crate) fn with_shell(
         cwd: PathBuf,
-        shell: LocalShell,
+        local: shell::LocalShell,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::build(Launch::Pty(cwd, None, shell), window, cx)
+        Self::build(Launch::Pty(cwd, LocalShellSource::Local(local)), window, cx)
     }
 
     pub(crate) fn new_remote(
@@ -553,7 +629,16 @@ impl TerminalView {
             columns: 80,
             lines: 24,
         };
-        let posix_shell = !cfg!(windows) || !matches!(launch, Launch::Pty(_, None, _));
+        // A backend's shell and another machine's read sh syntax; a chosen
+        // shell of this computer brings its own dialect, known once its
+        // lookup lands. Until then input and dropped paths wait in `pending`,
+        // which `start_pty` flushes once the dialect is known.
+        let quoting = match &launch {
+            Launch::Pty(_, LocalShellSource::Local(local)) => local.quoting(),
+            Launch::Pty(_, LocalShellSource::Backend(_))
+            | Launch::Chosen(..)
+            | Launch::Relay(_) => Quoting::Sh,
+        };
         let term = Arc::new(FairMutex::new(Crosswords::new(
             geometry.size(),
             DEFAULT_CURSOR,
@@ -565,33 +650,46 @@ impl TerminalView {
         // One cell per code point, as the pane always laid text out; the
         // engine clusters graphemes until told otherwise.
         term.lock().set_grapheme_clustering(false);
-        // A shell of this computer (the login shell, no backend) gets paths
+        // A shell of this computer (the login shell, the chosen one) gets paths
         // typed into it; a backend's or another machine's doesn't.
-        let local_shell = matches!(&launch, Launch::Pty(_, None, _));
+        let local_shell = matches!(
+            &launch,
+            Launch::Pty(_, LocalShellSource::Local(_)) | Launch::Chosen(..)
+        );
         let (cwd, relay, pty, shell_idle, error, shell) = match launch {
-            Launch::Pty(cwd, backend, local_shell_fn) => match spawn_pty(
-                &cwd,
-                term.clone(),
-                listener,
-                geometry.window_size(),
-                backend,
-                local_shell_fn,
-            ) {
-                Ok((sender, shell_idle, shell)) => {
-                    (Some(cwd), None, Some(sender), shell_idle, None, shell)
+            Launch::Pty(cwd, source) => {
+                match spawn_pty(&cwd, term.clone(), listener, geometry.window_size(), source) {
+                    Ok((sender, shell_idle, shell)) => {
+                        (Some(cwd), None, Some(sender), shell_idle, None, shell)
+                    }
+                    Err(err) => (
+                        Some(cwd),
+                        None,
+                        None,
+                        None,
+                        Some(Self::start_error(&err, cx)),
+                        None,
+                    ),
                 }
-                Err(err) => (
-                    Some(cwd),
-                    None,
-                    None,
-                    None,
-                    Some(SharedString::from(format!(
-                        "{} {err}",
-                        language::text(cx, "terminal.error.start.prefix")
-                    ))),
-                    None,
-                ),
-            },
+            }
+            Launch::Chosen(cwd, choice) => {
+                // The lookup reads the disk and can run the login shell once
+                // for the PATH: off the main thread, and the PTY starts when
+                // its answer lands.
+                let dir = cwd.clone();
+                let (term, listener) = (term.clone(), listener.clone());
+                cx.spawn(async move |this, cx| {
+                    let resolved = cx
+                        .background_executor()
+                        .spawn(async move { shell::resolve(Some(&choice)) })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.start_pty(dir, resolved, term, listener, cx);
+                    });
+                })
+                .detach();
+                (Some(cwd), None, None, None, None, None)
+            }
             Launch::Relay(relay) => {
                 Self::read_relay(relay.connection.as_ref().unwrap().incoming(), cx);
                 (None, Some(relay), None, None, None, None)
@@ -655,9 +753,54 @@ impl TerminalView {
             double_interrupt: DoubleInterrupt::default(),
             close_hints: 0,
             stream_pace: Default::default(),
-            posix_shell,
+            quoting,
             local_shell,
+            pending: Pending::default(),
         }
+    }
+
+    /// How the pane says its shell didn't start.
+    fn start_error(err: &anyhow::Error, cx: &App) -> SharedString {
+        SharedString::from(format!(
+            "{} {err}",
+            language::text(cx, "terminal.error.start.prefix")
+        ))
+    }
+
+    /// Starts the PTY of a local pane whose shell came back from the lookup
+    /// off the main thread.
+    fn start_pty(
+        &mut self,
+        cwd: PathBuf,
+        local: shell::LocalShell,
+        term: Arc<FairMutex<Crosswords<Listener>>>,
+        listener: Listener,
+        cx: &mut Context<Self>,
+    ) {
+        self.quoting = local.quoting();
+        let size = self.geometry.borrow().window_size();
+        match spawn_pty(&cwd, term, listener, size, LocalShellSource::Local(local)) {
+            Ok((sender, shell_idle, shell)) => {
+                self.pty = Some(sender);
+                self.shell_idle = shell_idle;
+                self.shell = shell;
+                // What arrived while the lookup ran is sent now, in order: a
+                // dropped path is escaped for the dialect just learned.
+                for item in self.pending.take() {
+                    match item {
+                        PendingItem::Input(bytes) => self.write(bytes),
+                        PendingItem::Paths(paths) => self.paste_dropped(&paths, cx),
+                    }
+                }
+            }
+            Err(err) => {
+                // A pane whose shell didn't start has nothing to read what it
+                // was given: it is dropped with the pane's failed session.
+                let _ = self.pending.take();
+                self.error = Some(Self::start_error(&err, cx));
+            }
+        }
+        cx.notify();
     }
 
     fn read_relay(incoming: async_channel::Receiver<serde_json::Value>, cx: &mut Context<Self>) {
@@ -840,6 +983,13 @@ impl TerminalView {
         self.pty.is_some()
     }
 
+    /// Whether the pane's shell failed to start (the spawn error it shows),
+    /// as opposed to a pane still waiting for its chosen shell's lookup to
+    /// land: a failed pane has no session to keep.
+    pub(crate) fn start_failed(&self) -> bool {
+        self.error.is_some()
+    }
+
     /// The folder this computer's login shell worked in when last read
     /// (after it wrote, or when the pane gained focus: never on a draw);
     /// `None` when that can't be told ([`Self::shell`]), before the first
@@ -967,20 +1117,40 @@ impl TerminalView {
         }
     }
 
-    fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
+    fn write(&mut self, bytes: impl Into<Cow<'static, [u8]>>) {
         let bytes = bytes.into();
         if bytes.is_empty() {
             return;
         }
-        if let Some(pty) = &self.pty {
-            let _ = pty.send(Msg::Input(bytes));
-        } else if let Some(connection) = self
-            .relay
-            .as_ref()
-            .and_then(|relay| relay.connection.as_ref())
-        {
-            let _ = connection.input(&bytes);
+        match self.sink() {
+            Sink::Pty => {
+                if let Some(pty) = &self.pty {
+                    let _ = pty.send(Msg::Input(bytes));
+                }
+            }
+            Sink::Relay => {
+                if let Some(connection) = self
+                    .relay
+                    .as_ref()
+                    .and_then(|relay| relay.connection.as_ref())
+                {
+                    let _ = connection.input(&bytes);
+                }
+            }
+            // The chosen shell's lookup is still off the main thread: what is
+            // typed or pasted now waits for the PTY rather than being lost.
+            Sink::Buffer => self.pending.push_input(bytes.into_owned()),
+            Sink::Nowhere => {}
         }
+    }
+
+    /// Where input given to the pane right now goes ([`Sink`]).
+    fn sink(&self) -> Sink {
+        input_sink(
+            self.pty.is_some(),
+            self.relay.is_some(),
+            self.error.is_some(),
+        )
     }
 
     /// Type `text` at the shell's prompt without pressing Enter, once the
@@ -1151,12 +1321,26 @@ impl TerminalView {
             .iter()
             .map(|path| PathBuf::from(self.shell_side_path(path)))
             .collect();
-        let Some(text) = gentle_core::terminal_drop::dropped_paths(&translated, self.posix_shell)
-        else {
-            return;
-        };
         self.drop_first_interrupt(cx);
         window.focus(&self.focus_handle, cx);
+        match self.sink() {
+            // The chosen shell's dialect isn't known until its lookup lands:
+            // the paths wait and are escaped then. A pane that waits here is
+            // one of this computer's chosen shell, which reads the paths as
+            // this computer writes them.
+            Sink::Buffer => self.pending.push_paths(translated),
+            Sink::Pty | Sink::Relay => self.paste_dropped(&translated, cx),
+            Sink::Nowhere => {}
+        }
+    }
+
+    /// The dropped paths typed at the prompt, escaped for this pane's shell.
+    /// A path the shell cannot write literally (a control character for cmd
+    /// or tcsh) is refused and left out; the others are still typed.
+    fn paste_dropped(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        let Some(text) = gentle_core::terminal_drop::dropped_paths(paths, self.quoting) else {
+            return;
+        };
         self.paste_text(&text, cx);
     }
 
@@ -2339,10 +2523,11 @@ mod tests {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn silent_shell() -> (String, Vec<String>) {
-        (
-            "/bin/sh".to_string(),
+    fn silent_shell() -> super::shell::LocalShell {
+        super::shell::LocalShell::new(
+            "/bin/sh",
             vec!["-c".to_string(), "exec sleep 30".to_string()],
+            true,
         )
     }
 
@@ -2356,7 +2541,7 @@ mod tests {
 
         let dir = std::env::temp_dir();
         let (view, mut cx, told, _subscription) = told_view(cx, |window, cx| {
-            super::TerminalView::with_shell(dir, silent_shell, window, cx)
+            super::TerminalView::with_shell(dir, silent_shell(), window, cx)
         });
         wake(&view, &mut cx);
         assert_eq!(told.get(), 1, "not told at once");
@@ -2384,12 +2569,11 @@ mod tests {
         use rio_vt::crosswords::pos::{Column, Line, Pos};
 
         // `cat` keeps the line unsent, so the terminal's echo is all it shows.
-        let shell = || {
-            (
-                "/bin/sh".to_string(),
-                vec!["-c".to_string(), "exec cat".to_string()],
-            )
-        };
+        let shell = super::shell::LocalShell::new(
+            "/bin/sh",
+            vec!["-c".to_string(), "exec cat".to_string()],
+            true,
+        );
         let (view, mut cx, _, _subscription) = told_view(cx, |window, cx| {
             super::TerminalView::with_shell(std::env::temp_dir(), shell, window, cx)
         });
@@ -2589,7 +2773,8 @@ mod tests {
 
         let (view, mut cx, _, _subscription) = told_view(cx, |window, cx| {
             let argv = vec!["/bin/sh".into(), "-c".into(), "exec cat".into()];
-            let launch = super::Launch::Pty(std::env::temp_dir(), Some(argv), super::login_shell);
+            let launch =
+                super::Launch::Pty(std::env::temp_dir(), super::LocalShellSource::Backend(argv));
             super::TerminalView::build(launch, window, cx)
         });
         view.update(&mut cx, |view, _| {
@@ -2645,7 +2830,8 @@ mod tests {
 
         let (view, mut cx, _, _subscription) = told_view(cx, |window, cx| {
             let argv = vec!["/bin/sh".into(), "-c".into(), "exec cat".into()];
-            let launch = super::Launch::Pty(std::env::temp_dir(), Some(argv), super::login_shell);
+            let launch =
+                super::Launch::Pty(std::env::temp_dir(), super::LocalShellSource::Backend(argv));
             super::TerminalView::build(launch, window, cx)
         });
         let host_path = r"C:\Temp\gentle-shell-image-1.png";
@@ -2833,8 +3019,19 @@ mod tests {
     ) {
         let (tx, rx) = channel::channel::<rio_vt::event::Msg>();
         let (host, cx) = drop_window(cx, files, move |window, cx| {
+            let source = match backend {
+                Some(argv) => super::LocalShellSource::Backend(argv),
+                None => {
+                    let (program, args) = waiting_shell();
+                    super::LocalShellSource::Local(super::shell::LocalShell::new(
+                        program,
+                        args,
+                        cfg!(unix),
+                    ))
+                }
+            };
             let mut view = super::TerminalView::build(
-                super::Launch::Pty(std::env::temp_dir(), backend, waiting_shell),
+                super::Launch::Pty(std::env::temp_dir(), source),
                 window,
                 cx,
             );
@@ -3017,7 +3214,8 @@ mod tests {
 
         let (backend, mut backend_cx, backend_told, _backend) = told_view(cx, |window, cx| {
             let argv = vec!["/bin/sh".into(), "-c".into(), "exec sleep 30".into()];
-            let launch = super::Launch::Pty(std::env::temp_dir(), Some(argv), super::login_shell);
+            let launch =
+                super::Launch::Pty(std::env::temp_dir(), super::LocalShellSource::Backend(argv));
             super::TerminalView::build(launch, window, cx)
         });
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3055,10 +3253,11 @@ mod tests {
         std::fs::create_dir_all(&moved).unwrap();
         let opened = dir.clone();
         let (view, mut cx, _, _subscription) = told_view(cx, |window, cx| {
-            let shell = || {
-                let script = "cd moved && exec sleep 30";
-                ("/bin/sh".to_string(), vec!["-c".to_string(), script.into()])
-            };
+            let shell = super::shell::LocalShell::new(
+                "/bin/sh",
+                vec!["-c".to_string(), "cd moved && exec sleep 30".to_string()],
+                true,
+            );
             super::TerminalView::with_shell(opened, shell, window, cx)
         });
         let expected = moved.canonicalize().unwrap();
@@ -3122,9 +3321,13 @@ mod tests {
                 0,
                 0,
             );
-            let shell = || ("/bin/sh".to_string(), Vec::new());
+            let shell = super::shell::LocalShell::new("/bin/sh", Vec::new(), true);
+            let source = match backend {
+                Some(argv) => super::LocalShellSource::Backend(argv),
+                None => super::LocalShellSource::Local(shell),
+            };
             let term = Arc::new(FairMutex::new(term));
-            super::spawn_pty(&dir, term, listener, size, backend, shell).unwrap()
+            super::spawn_pty(&dir, term, listener, size, source).unwrap()
         };
         let (local, _, pid) = spawn(None);
         let pid = pid.expect("the local shell's process");
@@ -3195,8 +3398,7 @@ mod tests {
                 width: 320,
                 height: 64,
             },
-            Some(backend),
-            || ("/bin/sh".to_string(), Vec::new()),
+            super::LocalShellSource::Backend(backend),
         )
         .unwrap();
 
@@ -4229,6 +4431,36 @@ mod tests {
             geometry.cell_at(point(px(0.), px(0.))),
             (0, 0, Side::Left)
         ));
+    }
+
+    /// Input given while the chosen shell's lookup is off the main thread is
+    /// kept for its PTY, not discarded; only a pane whose shell failed to
+    /// start has nowhere to put it.
+    #[test]
+    fn input_waits_while_the_chosen_shell_is_looked_up_and_goes_nowhere_after_a_failure() {
+        use super::{Pending, PendingItem, Sink, input_sink};
+
+        assert_eq!(input_sink(false, false, false), Sink::Buffer);
+        assert_eq!(input_sink(false, false, true), Sink::Nowhere);
+        assert_eq!(input_sink(true, false, false), Sink::Pty);
+        assert_eq!(input_sink(false, true, false), Sink::Relay);
+
+        // What waits keeps its order: typed input before a dropped path is
+        // flushed before it, and the paths are escaped only once the shell's
+        // dialect is known.
+        let mut pending = Pending::default();
+        pending.push_input(b"ls\r".to_vec());
+        pending.push_paths(vec![std::path::PathBuf::from("/tmp/a b")]);
+        pending.push_input(b"x".to_vec());
+        assert_eq!(
+            pending.take(),
+            vec![
+                PendingItem::Input(b"ls\r".to_vec()),
+                PendingItem::Paths(vec![std::path::PathBuf::from("/tmp/a b")]),
+                PendingItem::Input(b"x".to_vec()),
+            ]
+        );
+        assert!(pending.take().is_empty(), "flushed once");
     }
 }
 
