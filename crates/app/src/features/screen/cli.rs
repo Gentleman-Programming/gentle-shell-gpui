@@ -11,7 +11,7 @@ use gentle_core::screen::{
 };
 use gentle_core::screen_blocklist::AppIdentity;
 use gentle_core::screen_desktop::type_pieces;
-use gentle_core::screen_risk::op_risk;
+use gentle_core::screen_risk::{Risk, op_risk};
 use serde_json::{Value, json};
 
 use super::native;
@@ -81,7 +81,10 @@ fn answer(op: Op) -> Result<Value, Value> {
                     "gentle-screen only quits apps it launched",
                 ));
             }
-            kill(pid);
+            if !kill(pid, false) {
+                // Still tracked, so `quit` can try again.
+                return Err(error("failed", format!("couldn't stop {pid}")));
+            }
             launched.launches.retain(|l| l.pid != pid);
             launched.save();
             Ok(ok(json!({ "quit": pid })))
@@ -110,13 +113,14 @@ fn describe(w: &Window, launched: &Launched) -> Value {
 /// desktop-control grant.
 fn drive(op: Op) -> Result<Value, Value> {
     let Some(id) = op.input_window() else {
-        return drive_screen(&op);
+        return drive_screen(op);
     };
     let list = windows()?;
     let w = list
         .iter()
         .find(|w| w.id == id)
         .ok_or_else(|| error("not_found", "no such window (see `gentle-screen windows`)"))?;
+    let op = at_point(op, w);
     if Launched::load().contains(w.pid) {
         // Launched or not, input never reaches a blocked app.
         if let Some(refused) = blocked(&identity(w)) {
@@ -131,25 +135,11 @@ fn drive(op: Op) -> Result<Value, Value> {
     native::input_ready().map_err(|e| error("permission", e))?;
     native::focus(w).map_err(|e| error("failed", e))?;
     // Input goes where the window is now, the same place just checked.
-    let now = in_front(w, &op, epoch)?;
-    let now = confirmed(&now, &op, epoch)?;
-    let w = &now;
-    // Before a click or scroll, each piece of text and each key chord: the
-    // grant still holds and the target's app is still in front (at the
-    // point, for a click or scroll), so a Stop or a window that came forward
-    // meanwhile, such as Gentle Shell asking the user, gets nothing.
-    let go_on = |at: Option<(f64, f64)>| {
-        if !holds(epoch) {
-            Err(STOPPED.to_string())
-        } else if !windows()
-            .is_ok_and(|now| reaches(&now, w, at, at.is_none() && native::focused(w)))
-        {
-            Err(COVERED.to_string())
-        } else {
-            Ok(())
-        }
-    };
-    let done = match op {
+    let w = in_front(w, &op, epoch)?;
+    // Risks the user confirmed during this op: the same one again (the
+    // same button under a second click) doesn't ask twice.
+    let mut approved = Vec::new();
+    match op.clone() {
         Op::Click {
             x,
             y,
@@ -157,31 +147,80 @@ fn drive(op: Op) -> Result<Value, Value> {
             count,
             ..
         } => {
-            inside(w, x, y)?;
-            go_on(Some((x, y))).and_then(|()| native::click(w, x, y, button, count))
+            inside(&w, x, y)?;
+            let w = cleared(&w, &op, epoch, &mut approved)?;
+            let now = go_on(&w, Some((x, y)), epoch)?;
+            // Moved since its risk was read: what is at the point now must
+            // be cleared too. Sent where it was checked.
+            if (now.x, now.y) != (w.x, w.y) {
+                still_cleared(&now, &op, &approved)?;
+            }
+            native::click(&now, x, y, button, count).map_err(input_error)?;
         }
-        // Text goes in short pieces, each checked like a key chord.
-        Op::Type { text, .. } => type_pieces(&text)
-            .into_iter()
-            .try_for_each(|piece| go_on(None).and_then(|()| native::type_text(w, piece))),
-        Op::Key { keys, .. } => parse_keys(&keys)
-            .map_err(|e| e.to_string())
-            .and_then(|chords| {
-                chords
-                    .iter()
-                    .try_for_each(|c| go_on(None).and_then(|()| native::key(w, c)))
-            }),
-        Op::Scroll { x, y, dy, .. } => {
-            let (x, y) = (x.unwrap_or(w.width / 2.), y.unwrap_or(w.height / 2.));
-            inside(w, x, y)?;
-            go_on(Some((x, y))).and_then(|()| native::scroll(w, x, y, dy))
+        // Text goes in short pieces, each assessed against the focus its
+        // earlier input left; paced typing (Windows) checks before each
+        // character.
+        Op::Type { window, text } => {
+            for piece in type_pieces(&text) {
+                let piece_op = Op::Type {
+                    window,
+                    text: piece.to_string(),
+                };
+                let w = cleared(&w, &piece_op, epoch, &mut approved)?;
+                for part in sends(piece, cfg!(windows)) {
+                    go_on(&w, None, epoch)?;
+                    native::type_text(&w, part).map_err(input_error)?;
+                }
+            }
         }
-        _ => Ok(()),
-    };
-    done.map_err(input_error)?;
+        // Each chord is assessed against the focus the chords before it
+        // left (a Tab can move it to a Send button).
+        Op::Key { window, keys } => {
+            let chords = parse_keys(&keys).map_err(input_error)?;
+            for (chord, written) in chords.iter().zip(keys.split_whitespace()) {
+                let chord_op = Op::Key {
+                    window,
+                    keys: written.to_string(),
+                };
+                let w = cleared(&w, &chord_op, epoch, &mut approved)?;
+                go_on(&w, None, epoch)?;
+                native::key(&w, chord).map_err(input_error)?;
+            }
+        }
+        // One notch at a time, so a Stop cuts a long scroll.
+        Op::Scroll {
+            x: Some(x),
+            y: Some(y),
+            dy,
+            ..
+        } => {
+            inside(&w, x, y)?;
+            let mut w = w;
+            for step in scroll_steps(dy, cfg!(target_os = "linux")) {
+                w = go_on(&w, Some((x, y)), epoch)?;
+                native::scroll(&w, x, y, step).map_err(input_error)?;
+            }
+        }
+        _ => {}
+    }
     // Let the app react before the agent looks again.
     std::thread::sleep(Duration::from_millis(200));
     Ok(ok(json!({ "done": true })))
+}
+
+/// Right before each piece of input: the grant still holds and `w`'s app
+/// is still in front (at the point, for a click or scroll), so a Stop or a
+/// window that came forward meanwhile, such as Gentle Shell asking the user,
+/// gets nothing. Gives `w` as listed now: input goes where it was checked.
+fn go_on(w: &Window, at: Option<(f64, f64)>, epoch: u64) -> Result<Window, Value> {
+    if !holds(epoch) {
+        return Err(input_error(STOPPED.into()));
+    }
+    windows()
+        .ok()
+        .filter(|now| reaches(now, w, at, at.is_none() && native::focused(w)))
+        .and_then(|now| now.into_iter().find(|n| n.id == w.id))
+        .ok_or_else(|| input_error(COVERED.into()))
 }
 
 /// Input to a window of an app `launch` started: no grant, blocklist or
@@ -219,20 +258,52 @@ fn drive_launched(w: &Window, op: Op) -> Result<Value, Value> {
 
 /// With `w` in front, read the risk of `op` (the readers ask the system for
 /// the focused element or the one under a screen point, so the target must
-/// be in front first) and have the user confirm it. Asking brings Gentle
-/// Shell forward, so the target is focused and checked again. Gives the
-/// window as listed now.
-fn confirmed(w: &Window, op: &Op, epoch: u64) -> Result<Window, Value> {
-    let (under, focus) = read_target(w, op);
-    // Judged on the whole labels; only the reason's start travels.
-    let Some(risk) = op_risk(op, under.as_deref(), focus.as_ref()).map(capped) else {
+/// be in front first): none, or one the user already confirmed during this
+/// op, goes on; a new one asks the user. Asking brings Gentle Shell forward,
+/// so the target is focused and checked again, and the control there must
+/// still be the one confirmed. Gives the window as listed now.
+fn cleared(w: &Window, op: &Op, epoch: u64, approved: &mut Vec<Risk>) -> Result<Window, Value> {
+    // Nothing it could press with any focus (a click always may): no read.
+    if op_risk(op, None, None).is_none() {
+        return Ok(w.clone());
+    }
+    let Some(risk) = risk_at(w, op) else {
         return Ok(w.clone());
     };
-    if authorize(w, Some(risk))? != epoch {
+    if approved.contains(&risk) {
+        return Ok(w.clone());
+    }
+    if authorize(w, Some(risk.clone()))? != epoch {
         return Err(stopped());
     }
+    approved.push(risk);
     native::focus(w).map_err(|e| error("failed", e))?;
-    in_front(w, op, epoch)
+    let now = in_front(w, op, epoch)?;
+    still_cleared(&now, op, approved)?;
+    Ok(now)
+}
+
+/// The control `op` would press on `w` (as listed now) is none the user
+/// would be asked about, or one they confirmed.
+fn still_cleared(w: &Window, op: &Op, approved: &[Risk]) -> Result<(), Value> {
+    match risk_at(w, op) {
+        Some(risk) if !approved.contains(&risk) => Err(changed()),
+        _ => Ok(()),
+    }
+}
+
+/// The risk of `op` on `w` as the reader sees it now. Judged on the whole
+/// labels; only the reason's start travels.
+fn risk_at(w: &Window, op: &Op) -> Option<Risk> {
+    let (under, focus) = read_target(w, op);
+    op_risk(op, under.as_deref(), focus.as_ref()).map(capped)
+}
+
+fn changed() -> Value {
+    error(
+        "changed",
+        "what the input would press changed after it was checked or confirmed, so the rest wasn't sent; take a screenshot and try again",
+    )
 }
 
 /// Send nothing unless the input would reach `w`'s app: after focusing
@@ -271,14 +342,16 @@ fn in_front(w: &Window, op: &Op, epoch: u64) -> Result<Window, Value> {
 
 /// Click or scroll at a point of the whole screen (`--screen`): the taskbar,
 /// the desktop, an icon, any window. Authorize the app under the point.
-fn drive_screen(op: &Op) -> Result<Value, Value> {
+fn drive_screen(op: Op) -> Result<Value, Value> {
     let screen = native::screen_window().map_err(|e| error("failed", e))?;
-    let (x, y) = match *op {
-        Op::Click { x, y, .. } => (x, y),
-        Op::Scroll { x, y, .. } => (
-            x.unwrap_or(screen.width / 2.),
-            y.unwrap_or(screen.height / 2.),
-        ),
+    let op = at_point(op, &screen);
+    let (x, y) = match op {
+        Op::Click { x, y, .. }
+        | Op::Scroll {
+            x: Some(x),
+            y: Some(y),
+            ..
+        } => (x, y),
         _ => {
             return Err(error(
                 "bad_op",
@@ -293,23 +366,134 @@ fn drive_screen(op: &Op) -> Result<Value, Value> {
     point_in_front(&owner, x, y, epoch)?;
     // The risk is read with the owner in front; confirming it brings
     // Gentle Shell forward. Either way, check the grant and the point again
-    // after the read, right before sending.
-    let (under, _) = read_target(&owner, op);
-    if let Some(risk) = op_risk(op, under.as_deref(), None).map(capped)
-        && authorize(&owner, Some(risk))? != epoch
+    // after the read, and after a confirmation that the control there is
+    // still the one confirmed.
+    let risk_now = || op_risk(&op, read_target(&owner, &op).0.as_deref(), None).map(capped);
+    let risk = risk_now();
+    if let Some(risk) = &risk
+        && authorize(&owner, Some(risk.clone()))? != epoch
     {
         return Err(stopped());
     }
     point_in_front(&owner, x, y, epoch)?;
-    let done = match *op {
-        Op::Click { button, count, .. } => native::click(&screen, x, y, button, count),
-        Op::Scroll { dy, .. } => native::scroll(&screen, x, y, dy),
-        _ => Ok(()),
+    if let Some(risk) = &risk
+        && risk_now().is_some_and(|now| now != *risk)
+    {
+        return Err(changed());
+    }
+    // Right before each send (each scroll notch): the grant holds and the
+    // owner is still the app at the point.
+    let go_on = || {
+        if !holds(epoch) {
+            Err(input_error(STOPPED.into()))
+        } else if !native::window_at(x, y).is_ok_and(|now| now.pid == owner.pid) {
+            Err(input_error(COVERED.into()))
+        } else {
+            Ok(())
+        }
     };
-    done.map_err(input_error)?;
+    match op {
+        Op::Click { button, count, .. } => {
+            go_on()?;
+            native::click(&screen, x, y, button, count).map_err(input_error)?;
+        }
+        Op::Scroll { dy, .. } => {
+            for step in scroll_steps(dy, cfg!(target_os = "linux")) {
+                go_on()?;
+                native::scroll(&screen, x, y, step).map_err(input_error)?;
+            }
+        }
+        _ => {}
+    }
     // Let the app react before the agent looks again.
     std::thread::sleep(Duration::from_millis(200));
     Ok(ok(json!({ "done": true })))
+}
+
+/// `op` with the point input goes to: a scroll without one at `w`'s
+/// middle, and on X11 one whole pixel (`input_point`).
+fn at_point(op: Op, w: &Window) -> Op {
+    let whole = cfg!(target_os = "linux");
+    match op {
+        Op::Click {
+            window,
+            screen,
+            x,
+            y,
+            button,
+            count,
+        } => {
+            let (x, y) = input_point(x, y, whole);
+            Op::Click {
+                window,
+                screen,
+                x,
+                y,
+                button,
+                count,
+            }
+        }
+        Op::Scroll {
+            window,
+            screen,
+            x,
+            y,
+            dy,
+        } => {
+            let (x, y) = input_point(x.unwrap_or(w.width / 2.), y.unwrap_or(w.height / 2.), whole);
+            Op::Scroll {
+                window,
+                screen,
+                x: Some(x),
+                y: Some(y),
+                dy,
+            }
+        }
+        other => other,
+    }
+}
+
+/// The point input lands on, converted once before any check: on X11 the
+/// whole pixel XTEST moves the pointer to, so the bounds, the owner, the
+/// risk and the delivery all see the same pixel. Elsewhere as given.
+fn input_point(x: f64, y: f64, whole_pixels: bool) -> (f64, f64) {
+    if whole_pixels {
+        (x.round(), y.round())
+    } else {
+        (x, y)
+    }
+}
+
+/// A scroll of `dy` as one wheel notch (100 px) per send, so the grant is
+/// checked between them. Linux scrolls whole notches (at least one, as one
+/// send did); elsewhere the remainder goes last, keeping the distance.
+fn scroll_steps(dy: f64, whole_notches: bool) -> impl Iterator<Item = f64> {
+    const NOTCH: f64 = 100.;
+    let sign = if dy < 0. { -1. } else { 1. };
+    let (notches, rest) = if whole_notches {
+        ((dy.abs() / NOTCH).round().max(1.), 0.)
+    } else {
+        let notches = (dy.abs() / NOTCH).floor();
+        (notches, dy.abs() - notches * NOTCH)
+    };
+    // A scroll of 0 still goes, once, as it did.
+    (0..notches as u64)
+        .map(move |_| sign * NOTCH)
+        .chain((rest > 0. || notches == 0.).then_some(sign * rest))
+}
+
+/// What one native typing call sends of a piece: paced typing (Windows,
+/// one character at a time with a pause) goes a character per call, so the
+/// grant and focus are checked before each; elsewhere the whole piece.
+fn sends(piece: &str, per_char: bool) -> Vec<&str> {
+    if per_char {
+        piece
+            .char_indices()
+            .map(|(at, c)| &piece[at..at + c.len_utf8()])
+            .collect()
+    } else {
+        vec![piece]
+    }
 }
 
 /// Focus `owner` and wait (up to half a second) until the window at the
@@ -547,11 +731,35 @@ fn launch(
         });
         if let Some(w) = found {
             // Never keep an app input may not reach, started or adopted.
-            if let Some(refused) = blocked(&identity(&w)) {
-                // Stop what it started too, which `quit` could no longer reach.
-                kill(pid);
-                launched.launches.retain(|l| l.pid != pid);
+            if let Some(mut refused) = blocked(&identity(&w)) {
+                // Stop what it started too: its process group and the
+                // window's process when it descends from it, never an app
+                // matched by name only. What doesn't stop stays tracked,
+                // so `quit` can try again.
+                let descends = launched.contains(w.pid);
+                let left: Vec<u32> = to_stop(pid, w.pid, descends)
+                    .into_iter()
+                    .filter(|&(target, group)| !kill(target, group))
+                    .map(|(target, _)| target)
+                    .collect();
+                launched
+                    .launches
+                    .retain(|l| l.pid != pid || left.contains(&pid));
                 launched.save();
+                for &target in &left {
+                    if !launched.launches.iter().any(|l| l.pid == target) {
+                        launched.add(target);
+                    }
+                }
+                if !left.is_empty() {
+                    let still: Vec<String> = left.iter().map(u32::to_string).collect();
+                    refused["error"]["message"] = format!(
+                        "{}; still running: {} (`gentle-screen quit <pid>` stops it)",
+                        refused["error"]["message"].as_str().unwrap_or_default(),
+                        still.join(", ")
+                    )
+                    .into();
+                }
                 return Err(refused);
             }
             if !launched.contains(w.pid) {
@@ -601,15 +809,40 @@ fn detach(process: &mut std::process::Command) {
     }
 }
 
-fn kill(pid: u32) {
+/// What a launch refused for its window stops: the process group it
+/// started (`group`), and the window's process when it descends from it.
+/// A window matched by name only belongs to another app: never stopped.
+fn to_stop(launcher: u32, owner: u32, owner_descends: bool) -> Vec<(u32, bool)> {
+    let mut stop = vec![(launcher, true)];
+    if owner_descends && owner != launcher {
+        stop.push((owner, false));
+    }
+    stop
+}
+
+/// Stop `pid` (with `group`, the process group it leads: `launch` starts
+/// each command in its own, see `detach`). Whether it worked.
+fn kill(pid: u32, group: bool) -> bool {
     #[cfg(unix)]
-    let _ = std::process::Command::new("kill")
-        .arg(pid.to_string())
-        .status();
+    let status = {
+        let target = if group {
+            format!("-{pid}")
+        } else {
+            pid.to_string()
+        };
+        std::process::Command::new("kill")
+            .args(["--", &target])
+            .status()
+    };
+    // `/T` takes the whole tree already.
     #[cfg(windows)]
-    let _ = pi_rpc::command("taskkill")
-        .args(["/PID", &pid.to_string(), "/T"])
-        .status();
+    let status = {
+        let _ = group;
+        pi_rpc::command("taskkill")
+            .args(["/PID", &pid.to_string(), "/T"])
+            .status()
+    };
+    status.is_ok_and(|s| s.success())
 }
 
 /// The apps `launch` started: input reaches them (and their children)
@@ -729,6 +962,46 @@ mod tests {
         };
         assert_eq!(label.chars().count(), LABEL_CHARS);
         assert_eq!(capped(Risk::Unreadable), Risk::Unreadable);
+    }
+
+    #[test]
+    fn a_scroll_goes_one_notch_at_a_time_and_keeps_its_distance() {
+        let steps = |dy, whole| scroll_steps(dy, whole).collect::<Vec<f64>>();
+        // Linux sends whole notches (at least one), as one call did.
+        assert_eq!(steps(300., true), [100., 100., 100.]);
+        assert_eq!(steps(-120., true), [-100.]);
+        assert_eq!(steps(160., true), [100., 100.]);
+        assert_eq!(steps(30., true), [100.]);
+        // Elsewhere the remainder goes last, so the total is what was asked.
+        assert_eq!(steps(250., false), [100., 100., 50.]);
+        assert_eq!(steps(-30., false), [-30.]);
+        assert_eq!(steps(200., false), [100., 100.]);
+        assert_eq!(steps(0., false), [0.]);
+    }
+
+    #[test]
+    fn paced_typing_goes_one_character_per_send() {
+        assert_eq!(sends("añ\nb", true), ["a", "ñ", "\n", "b"]);
+        assert_eq!(sends("añ\nb", false), ["añ\nb"]);
+    }
+
+    #[test]
+    fn an_x11_point_is_one_pixel_before_any_check() {
+        // 99.75 is pixel 100 for ownership, risk and delivery alike, so a
+        // window 100 wide doesn't take it.
+        assert_eq!(input_point(99.75, 10.2, true), (100., 10.));
+        assert_eq!(input_point(99., 10., true), (99., 10.));
+        assert_eq!(input_point(99.75, 10.2, false), (99.75, 10.2));
+    }
+
+    #[test]
+    fn a_refused_launch_stops_its_group_and_only_a_descendant_window() {
+        // The window's process descends from the launch: both go.
+        assert_eq!(to_stop(40, 41, true), [(40, true), (41, false)]);
+        // The launcher's own window: once.
+        assert_eq!(to_stop(40, 40, true), [(40, true)]);
+        // Matched by name only: never the other app.
+        assert_eq!(to_stop(40, 77, false), [(40, true)]);
     }
 
     #[test]

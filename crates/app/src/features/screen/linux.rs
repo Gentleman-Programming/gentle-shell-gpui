@@ -267,7 +267,8 @@ pub fn screen_window() -> Result<Window, String> {
 pub fn window_at(at_x: f64, at_y: f64) -> Result<Window, String> {
     let d = connect()?;
     let pid_atom = d.atom("_NET_WM_PID")?;
-    let (px, py) = (at_x as i16, at_y as i16);
+    // The pixel XTEST and the accessibility reader use too (they round).
+    let (px, py) = (at_x.round() as i16, at_y.round() as i16);
     let mut current = d.root;
     // A window tree is shallow; the bound only guards a broken one.
     for _ in 0..16 {
