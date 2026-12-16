@@ -3364,6 +3364,8 @@
   "setup.engram.not_installed": "Engram isn't installed.",
   "setup.engram.brew_updating": "Updating Engram with Homebrew…",
   "setup.engram.updated_but_no_run": "Engram was updated, but it doesn't run.",
+  "setup.engram.bundled_failed": "Gentle Shell's Engram didn't answer; reinstall or update Gentle Shell to repair it.",
+  "setup.engram.bundled_updates_itself": "This Engram comes with Gentle Shell; update Gentle Shell to update it.",
   "setup.provider.signed_in": "Signed in:",
   "setup.provider.key_set": "is set",
   "setup.provider.claude_sign_in": "Claude through your Claude Code sign-in",

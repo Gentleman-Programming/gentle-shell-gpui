@@ -334,8 +334,31 @@ fn locate_engram(
     }
     let launcher = launcher()?;
     let prefix = launcher.parent()?.parent()?;
-    gentle_core::engram::runtime_engram(&prefix.join("runtime"))
-        .map(|found| (found, EngramSource::GentleShell))
+    runtime_engram(&prefix.join("runtime")).map(|found| (found, EngramSource::GentleShell))
+}
+
+/// The binary of the Engram a self-contained Gentle Shell keeps in its
+/// `runtime` folder (`engram-<version>/engram`, `engram.exe` on Windows):
+/// [`gentle_core::engram::newest_runtime_engram`] picks the folder.
+fn runtime_engram(runtime: &Path) -> Option<PathBuf> {
+    let exe = if cfg!(windows) {
+        "engram.exe"
+    } else {
+        "engram"
+    };
+    let names: Vec<(String, bool)> = std::fs::read_dir(runtime)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let has_binary = entry.path().join(exe).is_file();
+            Some((name, has_binary))
+        })
+        .collect();
+    let chosen = gentle_core::engram::newest_runtime_engram(
+        names.iter().map(|(name, has)| (name.as_str(), *has)),
+    )?;
+    Some(runtime.join(chosen).join(exe))
 }
 
 fn located_engram() -> Option<(PathBuf, EngramSource)> {
@@ -388,9 +411,38 @@ pub fn check_engram(words: &Words) -> (Status, Fix) {
     if let Some(why) = engram_bin_problem(words) {
         return (Status::Failed(why), Fix::None);
     }
-    match located_engram().and_then(|(e, source)| Some((output_of(&e, &["version"])?, source))) {
-        Some((text, source)) => engram_check(&text, source, words),
+    match located_engram() {
+        Some((found, source)) => {
+            engram_probed(output_of(&found, &["version"]).as_deref(), source, words)
+        }
         None => (Status::Missing(words.not_installed.clone()), Fix::Auto),
+    }
+}
+
+/// What `engram version` answered (`None`: it didn't run) for an Engram from
+/// `source`. Gentle Shell's own copy that doesn't answer is broken, not
+/// missing: its installer repairs it, so nothing is offered to install over it.
+pub(super) fn engram_probed(
+    text: Option<&str>,
+    source: EngramSource,
+    words: &Words,
+) -> (Status, Fix) {
+    match (text, source) {
+        (Some(text), source) => engram_check(text, source, words),
+        (None, EngramSource::GentleShell) => (
+            Status::Failed(words.engram_bundled_failed.clone()),
+            Fix::None,
+        ),
+        (None, _) => (Status::Missing(words.not_installed.clone()), Fix::Auto),
+    }
+}
+
+/// Whether Setup may update the Engram from `source`: Gentle Shell's own copy
+/// is updated by Gentle Shell's installer, so the update says so instead.
+pub(super) fn upgradable(source: EngramSource, words: &Words) -> Result<(), String> {
+    match source {
+        EngramSource::GentleShell => Err(words.engram_bundled_updates_itself.clone()),
+        EngramSource::Override | EngramSource::Path => Ok(()),
     }
 }
 
@@ -584,7 +636,9 @@ pub fn upgrade_engram(log: &Log, words: &Words) -> Result<String, String> {
     if let Some(why) = engram_bin_problem(words) {
         return Err(why);
     }
-    let installed = engram().ok_or_else(|| words.engram_not_installed.clone())?;
+    // Checked again here: the Engram may have changed since the offer.
+    let (installed, source) = located_engram().ok_or_else(|| words.engram_not_installed.clone())?;
+    upgradable(source, words)?;
     let real = dunce::canonicalize(&installed).unwrap_or(installed);
     let from_brew = real.components().any(|c| c.as_os_str() == "Cellar");
     match brew().filter(|_| from_brew && !cfg!(windows)) {
@@ -800,6 +854,17 @@ mod tests {
             Some((bin, EngramSource::Override))
         );
         assert_eq!(locate_engram(None, || None, || None), None);
+
+        // The newest stable version with its binary wins, compared as numbers.
+        let newer = prefix.join("runtime").join("engram-3.10.0");
+        std::fs::create_dir_all(&newer).unwrap();
+        std::fs::write(newer.join(exe), "").unwrap();
+        std::fs::create_dir_all(prefix.join("runtime").join("engram-4.0.0")).unwrap();
+        assert_eq!(
+            runtime_engram(&prefix.join("runtime")),
+            Some(newer.join(exe))
+        );
+        assert_eq!(runtime_engram(&prefix.join("missing")), None);
         std::fs::remove_dir_all(&prefix).unwrap();
     }
 
@@ -818,6 +883,47 @@ mod tests {
         assert!(matches!(status, Status::Outdated(_)));
         assert_eq!(fix, Fix::None);
         assert_eq!(check("engram 2.0.0", EngramSource::Path).1, Fix::Auto);
+    }
+
+    /// Gentle Shell's own Engram that doesn't answer `engram version` is a
+    /// failure to repair through Gentle Shell, never an Install over it; an
+    /// override or PATH copy that doesn't answer stays missing and installable.
+    #[test]
+    fn gentle_shells_own_engram_that_doesnt_answer_is_not_installed_over() {
+        let words = Words::english();
+        assert_eq!(
+            engram_probed(None, EngramSource::GentleShell, &words),
+            (
+                Status::Failed(
+                    "Gentle Shell's Engram didn't answer; reinstall or update Gentle Shell to repair it."
+                        .into()
+                ),
+                Fix::None
+            )
+        );
+        for source in [EngramSource::Path, EngramSource::Override] {
+            assert_eq!(
+                engram_probed(None, source, &words),
+                (Status::Missing(words.not_installed.clone()), Fix::Auto)
+            );
+        }
+        assert_eq!(
+            engram_probed(Some("engram 2.0.0"), EngramSource::GentleShell, &words).1,
+            Fix::None
+        );
+    }
+
+    /// Updating rechecks where Engram comes from: Gentle Shell's own copy is
+    /// left to Gentle Shell's installer.
+    #[test]
+    fn gentle_shells_own_engram_is_not_updated_by_setup() {
+        let words = Words::english();
+        assert_eq!(
+            upgradable(EngramSource::GentleShell, &words),
+            Err("This Engram comes with Gentle Shell; update Gentle Shell to update it.".into())
+        );
+        assert_eq!(upgradable(EngramSource::Path, &words), Ok(()));
+        assert_eq!(upgradable(EngramSource::Override, &words), Ok(()));
     }
 
     #[test]
