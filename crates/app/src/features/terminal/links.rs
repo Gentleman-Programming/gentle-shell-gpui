@@ -2790,13 +2790,25 @@ mod tests {
     #[test]
     fn a_file_uri_links_its_decoded_path_with_its_line() {
         let dir = folder("fileuri", &["src/a.rs", "a b.txt", "notes/"]);
-        // A file URI writes a Windows path with forward slashes and an empty
-        // host (`file:///C:/…`): a path's own `C:\…` after `file://` would
-        // read as a host, another machine.
+        // A file URI names its path with forward slashes behind an empty
+        // authority (`file:///C:/…` on Windows, `file:///Users/…` elsewhere):
+        // the path's own `C:\…` after `file://` would read as a host.
         let uri = |tail: &str| {
             let full = dir.display().to_string().replace('\\', "/");
-            format!("file://{full}/{tail}")
+            let full = full.trim_start_matches('/');
+            format!("file:///{full}/{tail}")
         };
+        // The same form on every system: three slashes, the path behind.
+        assert!(
+            uri("src/a.rs").starts_with("file:///"),
+            "{}",
+            uri("src/a.rs")
+        );
+        // A Windows drive path behind the empty authority, read on any system.
+        assert_eq!(
+            file_uri("file:///C:/Users/me/a%20b.rs#L3"),
+            Some((PathBuf::from("C:/Users/me/a b.rs"), Some(3)))
+        );
         assert_eq!(
             shown(&format!("see {} now", uri("src/a.rs"))),
             [uri("src/a.rs")]
