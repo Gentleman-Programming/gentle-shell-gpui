@@ -35,7 +35,9 @@ pub use launch::{
     set_extensions, set_extra_path, set_login_path_file, set_system_prompt, split_args,
     version_output, version_stderr,
 };
-pub use process::{foreground_cwd, process_cwd};
+#[cfg(unix)]
+pub use process::foreground_cwd;
+pub use process::process_cwd;
 pub use record::{Record, Response, UiMethod, UiRequest, parse_record};
 
 use anyhow::{Context as _, Result, anyhow};

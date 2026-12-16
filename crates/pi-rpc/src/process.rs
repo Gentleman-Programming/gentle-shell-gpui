@@ -15,9 +15,9 @@ pub fn process_cwd(pid: u32) -> Option<PathBuf> {
 
 /// The folder of the program in the foreground of the terminal whose master
 /// side is `master`: the one the terminal's foreground process group runs
-/// (Linux and macOS, `tcgetpgrp`); when no group can be read, process
-/// `shell`, the shell typed into. `None` as for [`process_cwd`], and on
-/// every other system, where callers keep the folders they started with.
+/// (`tcgetpgrp`); when no group can be read, process `shell`, the shell
+/// typed into. `None` as for [`process_cwd`].
+#[cfg(unix)]
 pub fn foreground_cwd(master: RawFd, shell: u32) -> Option<PathBuf> {
     process_cwd(foreground(master, shell))
 }
@@ -28,11 +28,6 @@ fn foreground(master: RawFd, shell: u32) -> u32 {
     // SAFETY: `tcgetpgrp` only reads the group of `master`'s terminal.
     let group = unsafe { libc::tcgetpgrp(master) };
     u32::try_from(group).unwrap_or(shell)
-}
-
-#[cfg(not(unix))]
-fn foreground(_master: RawFd, shell: u32) -> u32 {
-    shell
 }
 
 /// Linux names a deleted folder `<path> (deleted)`: no folder to show.
