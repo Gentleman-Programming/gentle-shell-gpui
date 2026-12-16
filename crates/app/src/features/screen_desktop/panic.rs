@@ -1,18 +1,18 @@
 //! The stop shortcut: the keys bound to "Stop desktop control" in
 //! Configuration › Keyboard (Ctrl+Alt+Esc, ⌃⌥⎋ on macOS, until the user
 //! changes them) end desktop control from anywhere, whichever app has the
-//! keyboard. While a grant is on, macOS registers them as a hot key (Carbon
-//! `RegisterEventHotKey`, which needs no permission); Windows and X11 read
-//! those keys' state every 50 ms from a thread. The keys come from the app's
-//! keymap, the one place that stores, validates and reports conflicts for
-//! them; a binding that can't be watched (a sequence, a plain key) is shown
-//! as unsupported. The app only promises the shortcut where it is watched:
-//! not under Wayland, where the poll can't see keys a Wayland app gets, and
-//! not when watching failed.
+//! keyboard. While a grant is on they are registered for key-press events:
+//! macOS as a Carbon hot key (`RegisterEventHotKey`, which needs no
+//! permission), Windows as a `RegisterHotKey` hot key on a thread of its own
+//! and X11 as a passive key grab on the root window. The keys come from the
+//! app's keymap, the one place that stores, validates and reports conflicts
+//! for them; a binding that can't be watched (a sequence, a plain key) is
+//! shown as unsupported. The app only shows a chord the system registered,
+//! and only promises the shortcut where it is registered: not under Wayland,
+//! where a grab can't see keys a Wayland app gets, and not when registering
+//! failed (Stop in the title bar still ends control).
 
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(any(target_os = "linux", windows))]
-use std::time::Duration;
 
 use crate::shared::keymap::display_keys as display;
 use gentle_core::keymap;
@@ -23,9 +23,6 @@ use gpui_kit::{App, Global};
 
 use crate::shared::language;
 
-#[cfg(any(target_os = "linux", windows))]
-const EVERY: Duration = Duration::from_millis(50);
-
 /// The armed watcher's number; 0 when none is.
 static ARMED: AtomicU64 = AtomicU64::new(0);
 static WATCHERS: AtomicU64 = AtomicU64::new(0);
@@ -34,8 +31,11 @@ static WATCHERS: AtomicU64 = AtomicU64::new(0);
 /// bound.
 struct StopKeys {
     stop: Vec<Chord>,
-    /// The first readable binding as Configuration › Keyboard shows it.
-    shown: Option<String>,
+    /// Each of `stop` as Configuration › Keyboard shows it.
+    names: Vec<String>,
+    /// The indices in `stop` the watcher registered while a grant is on
+    /// (empty when it registered none); `None` when no grant tried.
+    armed: Option<Vec<usize>>,
     /// Whether the keymap binds the action to anything at all.
     bound: bool,
     /// Whether the armed watcher can be counted on, so the app shows its keys.
@@ -50,7 +50,8 @@ pub(crate) fn keymap_changed(bindings: &[keymap::DefaultKey], cx: &mut App) {
     // Only keys that work wherever focus is can stop another app's input.
     let mut keys = StopKeys {
         stop: Vec::new(),
-        shown: None,
+        names: Vec::new(),
+        armed: None,
         bound: false,
         promised: false,
     };
@@ -70,7 +71,7 @@ pub(crate) fn keymap_changed(bindings: &[keymap::DefaultKey], cx: &mut App) {
             && !keys.stop.contains(&chord)
         {
             keys.stop.push(chord);
-            keys.shown.get_or_insert_with(|| display(&key.keys));
+            keys.names.push(display(&key.keys));
         }
     }
     cx.set_global(keys);
@@ -81,15 +82,36 @@ pub(crate) fn keymap_changed(bindings: &[keymap::DefaultKey], cx: &mut App) {
     }
 }
 
-/// How the stop shortcut reads in the app's text: its keys as Configuration
-/// › Keyboard shows them, or the words for none set / not usable from other
-/// apps (see [`is_set`]).
+/// The name to show of `names`: the first whose index is in `usable` (the
+/// chords registered or registrable now), else the first bound one.
+fn shown<'a>(names: &'a [String], usable: &[usize]) -> Option<&'a String> {
+    usable
+        .iter()
+        .find_map(|&index| names.get(index))
+        .or(names.first())
+}
+
+/// The indices of the stop chords the system registered for the grant on,
+/// or, before one, those it can register now.
+fn usable(cx: &App) -> Vec<usize> {
+    match cx.try_global::<StopKeys>() {
+        Some(keys) => keys
+            .armed
+            .clone()
+            .unwrap_or_else(|| keys::watchable(&keys.stop)),
+        None => keys::watchable(&chords(cx)),
+    }
+}
+
+/// How the stop shortcut reads in the app's text: a chord the system
+/// registered (or can) as Configuration › Keyboard shows it, or the words
+/// for none set / not usable from other apps (see [`is_set`]).
 pub(super) fn label(cx: &App) -> String {
     match cx.try_global::<StopKeys>() {
-        Some(keys) => match (&keys.shown, keys.bound) {
-            (Some(shown), _) => shown.clone(),
-            (None, true) => language::text(cx, "screen_desktop.stop.unsupported"),
-            (None, false) => language::text(cx, "screen_desktop.stop.unset"),
+        Some(keys) => match shown(&keys.names, &usable(cx)) {
+            Some(shown) => shown.clone(),
+            None if keys.bound => language::text(cx, "screen_desktop.stop.unsupported"),
+            None => language::text(cx, "screen_desktop.stop.unset"),
         },
         None => display(DEFAULT_STOP),
     }
@@ -98,14 +120,14 @@ pub(super) fn label(cx: &App) -> String {
 /// Whether a binding the watcher can read exists.
 pub(super) fn is_set(cx: &App) -> bool {
     cx.try_global::<StopKeys>()
-        .is_none_or(|keys| keys.shown.is_some())
+        .is_none_or(|keys| !keys.stop.is_empty())
 }
 
 /// Whether the shortcut will stop control from other apps once a grant is
-/// on: a readable binding exists and this system can watch it. The grant
-/// prompt only promises the shortcut then.
+/// on: a readable binding exists and this system can register it. The
+/// grant prompt only promises the shortcut then.
 pub(super) fn will_work(cx: &App) -> bool {
-    is_set(cx) && keys::reliable() && keys::can_watch(&chords(cx))
+    is_set(cx) && keys::reliable() && !usable(cx).is_empty()
 }
 
 /// Whether the shortcut is watched now and can be counted on: the on-screen
@@ -118,6 +140,12 @@ pub(super) fn promised(cx: &App) -> bool {
 fn set_promised(promised: bool, cx: &mut App) {
     if cx.has_global::<StopKeys>() {
         cx.global_mut::<StopKeys>().promised = promised;
+    }
+}
+
+fn set_armed(armed: Option<Vec<usize>>, cx: &mut App) {
+    if cx.has_global::<StopKeys>() {
+        cx.global_mut::<StopKeys>().armed = armed;
     }
 }
 
@@ -149,22 +177,25 @@ pub(super) fn arm(cx: &mut App) {
     }
     let chords = chords(cx);
     if chords.is_empty() {
-        // Nothing the poll can read is bound: Stop in the title bar and
+        // Nothing the watcher can read is bound: Stop in the title bar and
         // the timeout still end control, and the grant prompt said so.
         return;
     }
     let id = WATCHERS.fetch_add(1, Ordering::SeqCst) + 1;
     ARMED.store(id, Ordering::SeqCst);
     let (pressed, on_pressed) = async_channel::bounded::<()>(1);
-    if !keys::watch(id, &chords, pressed) {
+    let Some(armed) = keys::watch(&chords, pressed) else {
         // Nothing can watch the keys (no X11 display, a hot key another app
         // holds): Stop in the title bar and the timeout still end control,
         // the strip says the shortcut doesn't work, and a later grant tries
         // again.
         let _ = ARMED.compare_exchange(id, 0, Ordering::SeqCst, Ordering::SeqCst);
+        // Recorded, so the strip doesn't probe the keys again while it shows.
+        set_armed(Some(Vec::new()), cx);
         set_promised(false, cx);
         return;
-    }
+    };
+    set_armed(Some(armed), cx);
     set_promised(keys::reliable(), cx);
     cx.spawn(async move |cx| {
         if on_pressed.recv().await.is_ok() {
@@ -187,38 +218,50 @@ pub(super) fn arm(cx: &mut App) {
 /// Stop watching: the grant ended.
 pub(super) fn disarm(cx: &mut App) {
     ARMED.store(0, Ordering::SeqCst);
+    set_armed(None, cx);
     set_promised(false, cx);
     keys::unwatch();
-}
-
-/// Read the keys with `pressed_now` every [`EVERY`] on a thread until they
-/// are down (then say so on `pressed`) or watcher `id` is disarmed.
-#[cfg(any(target_os = "linux", windows))]
-fn poll(
-    id: u64,
-    pressed_now: impl Fn() -> bool + Send + 'static,
-    pressed: async_channel::Sender<()>,
-) -> bool {
-    std::thread::Builder::new()
-        .name("desktop-panic".into())
-        .spawn(move || {
-            while ARMED.load(Ordering::SeqCst) == id {
-                if pressed_now() {
-                    let _ = pressed.send_blocking(());
-                    return;
-                }
-                std::thread::sleep(EVERY);
-            }
-        })
-        .is_ok()
 }
 
 #[cfg(test)]
 mod tests {
     use gentle_core::keymap;
 
-    use super::{chords, is_set, label};
+    use super::{StopKeys, chords, is_set, label, shown};
     use crate::app::bind_keys_from;
+
+    /// The shown chord is the first one armed (or that can be), never one
+    /// the watcher dropped; with none usable it is the first bound.
+    #[test]
+    fn the_shown_chord_is_one_that_is_armed() {
+        let names = ["super-k".to_string(), "ctrl-alt-k".to_string()];
+        assert_eq!(shown(&names, &[1]), Some(&names[1]));
+        assert_eq!(shown(&names, &[0, 1]), Some(&names[0]));
+        assert_eq!(shown(&names, &[]), Some(&names[0]));
+        assert_eq!(shown(&[], &[]), None);
+    }
+
+    /// A Super chord the watcher couldn't arm isn't the label once the
+    /// one after it is armed.
+    #[gpui::test]
+    fn the_label_names_the_armed_chord(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            bind_keys_from(
+                keymap::parse(
+                    r#"{"bindings":[
+                {"keys":"ctrl-alt-escape","action":null},
+                {"keys":"super-k","action":"gentle::StopDesktopControl"},
+                {"keys":"ctrl-alt-k","action":"gentle::StopDesktopControl"}
+            ]}"#,
+                ),
+                cx,
+            );
+            assert_eq!(chords(cx).len(), 2);
+            cx.global_mut::<StopKeys>().armed = Some(vec![1]);
+            assert_eq!(label(cx), super::display("ctrl-alt-k"));
+        });
+    }
 
     #[gpui::test]
     fn rejected_override_keeps_the_default_stop(cx: &mut gpui_kit::TestAppContext) {
@@ -293,108 +336,358 @@ mod tests {
 
 #[cfg(target_os = "linux")]
 mod keys {
+    //! A passive grab of each chord on the root window: the X server sends
+    //! the press to this app whichever X11 window has the keyboard. A thread
+    //! of its own waits for those events on its own connection.
+
+    use std::sync::{Arc, Mutex};
+    use std::thread::JoinHandle;
+
     use gentle_core::screen::Chord;
     use x11rb::connection::Connection as _;
-    use x11rb::protocol::xproto::ConnectionExt as _;
+    use x11rb::protocol::Event;
+    use x11rb::protocol::xproto::{
+        AtomEnum, ClientMessageEvent, ConnectionExt as _, CreateWindowAux, EventMask, Grab,
+        GrabMode, ModMask, Window, WindowClass,
+    };
     use x11rb::rust_connection::RustConnection;
 
-    /// One chord's keycodes: each modifier it needs and its key, any of
-    /// the codes of one group counting (left or right Ctrl).
-    struct Codes {
-        groups: Vec<Vec<u8>>,
+    use crate::features::screen::keysym;
+
+    const SHIFT: u16 = 1;
+    const LOCK: u16 = 2;
+    const CONTROL: u16 = 4;
+    const ALT: [u32; 4] = [0xffe9, 0xffea, 0xffe7, 0xffe8];
+    const SUPER: [u32; 2] = [0xffeb, 0xffec];
+    const NUM_LOCK: u32 = 0xff7f;
+
+    /// The keyboard as X11 maps it: each keycode's keysyms from `first`,
+    /// `per` a code, and the keycodes each of the eight modifiers holds.
+    pub(super) struct Board {
+        pub(super) first: u8,
+        pub(super) per: usize,
+        pub(super) keysyms: Vec<u32>,
+        pub(super) modifiers: Vec<u8>,
     }
 
-    pub struct Keys {
-        conn: RustConnection,
-        chords: Vec<Codes>,
-    }
-
-    impl Keys {
-        /// The keycodes of each chord on this keyboard; chords whose keys
-        /// it lacks are left out. `None` without an X11 display or when no
-        /// chord can be read.
-        fn open(chords: &[Chord]) -> Option<Self> {
-            let (conn, _) = x11rb::connect(None).ok()?;
+    impl Board {
+        fn read(conn: &RustConnection) -> Option<Self> {
             let setup = conn.setup();
             let (first, last) = (setup.min_keycode, setup.max_keycode);
-            let reply = conn
+            let keyboard = conn
                 .get_keyboard_mapping(first, last - first + 1)
                 .ok()?
                 .reply()
                 .ok()?;
-            let per = usize::from(reply.keysyms_per_keycode).max(1);
-            let codes = |syms: &[u32]| -> Vec<u8> {
-                reply
-                    .keysyms
-                    .chunks(per)
-                    .enumerate()
-                    .filter(|(_, row)| row.iter().any(|s| syms.contains(s)))
-                    .map(|(i, _)| first + i as u8)
-                    .collect()
-            };
-            let chords: Vec<Codes> = chords
-                .iter()
-                .filter_map(|chord| {
-                    let mut groups = Vec::new();
-                    for (needed, syms) in [
-                        (chord.modifiers.ctrl, &[0xffe3, 0xffe4][..]),
-                        (chord.modifiers.alt, &[0xffe9, 0xffea, 0xfe03][..]),
-                        (chord.modifiers.shift, &[0xffe1, 0xffe2][..]),
-                        (chord.modifiers.cmd, &[0xffeb, 0xffec][..]),
-                    ] {
-                        if needed {
-                            groups.push(codes(syms));
-                        }
-                    }
-                    groups.push(codes(&[crate::features::screen::keysym(chord.key)]));
-                    groups
-                        .iter()
-                        .all(|g| !g.is_empty())
-                        .then_some(Codes { groups })
-                })
-                .collect();
-            (!chords.is_empty()).then_some(Self { conn, chords })
+            let modifiers = conn.get_modifier_mapping().ok()?.reply().ok()?;
+            Some(Self {
+                first,
+                per: usize::from(keyboard.keysyms_per_keycode).max(1),
+                keysyms: keyboard.keysyms,
+                modifiers: modifiers.keycodes,
+            })
         }
 
-        fn pressed(&self) -> bool {
-            let Some(map) = self.conn.query_keymap().ok().and_then(|c| c.reply().ok()) else {
-                return false;
-            };
-            let down = |codes: &[u8]| {
-                codes
-                    .iter()
-                    .any(|&k| map.keys[usize::from(k / 8)] & (1 << (k % 8)) != 0)
-            };
-            self.chords
-                .iter()
-                .any(|chord| chord.groups.iter().all(|g| down(g)))
+        /// The keycodes that type any of `syms`.
+        fn codes(&self, syms: &[u32]) -> Vec<u8> {
+            self.keysyms
+                .chunks(self.per)
+                .enumerate()
+                .filter(|(_, row)| row.iter().any(|s| syms.contains(s)))
+                .map(|(i, _)| self.first + i as u8)
+                .collect()
+        }
+
+        /// The mask bit of the modifier holding a key that types any of
+        /// `syms`; `None` when none does.
+        fn mask(&self, syms: &[u32]) -> Option<u16> {
+            let codes = self.codes(syms);
+            let per = self.modifiers.len() / 8;
+            if per == 0 {
+                return None;
+            }
+            self.modifiers
+                .chunks(per)
+                .position(|held| held.iter().any(|c| *c != 0 && codes.contains(c)))
+                .map(|bit| 1 << bit)
+        }
+
+        /// Each (keycode, modifiers) to grab so `chord` arrives with CapsLock
+        /// and NumLock on or off; `None` when this keyboard lacks its key or
+        /// a modifier it needs.
+        pub(super) fn grabs(&self, chord: &Chord) -> Option<Vec<(u8, u16)>> {
+            let Chord { modifiers: m, key } = *chord;
+            let mut mask = 0;
+            if m.shift {
+                mask |= SHIFT;
+            }
+            if m.ctrl {
+                mask |= CONTROL;
+            }
+            if m.alt {
+                mask |= self.mask(&ALT)?;
+            }
+            if m.cmd {
+                mask |= self.mask(&SUPER)?;
+            }
+            let keys = self.codes(&[keysym(key)]);
+            if keys.is_empty() {
+                return None;
+            }
+            let num = self.mask(&[NUM_LOCK]).unwrap_or(0);
+            let mut locks = vec![0, LOCK, num, LOCK | num];
+            locks.sort_unstable();
+            locks.dedup();
+            Some(
+                keys.iter()
+                    .flat_map(|&key| locks.iter().map(move |&lock| (key, mask | lock)))
+                    .collect(),
+            )
         }
     }
 
-    /// Under Wayland the poll only sees keys while an X11 window has the
+    /// Grab each chord on `root`, every variant of it or none; the indices
+    /// of the chords grabbed.
+    fn grab(conn: &RustConnection, root: Window, chords: &[Chord]) -> Vec<usize> {
+        let Some(board) = Board::read(conn) else {
+            return Vec::new();
+        };
+        let mut held: Vec<(u8, u16)> = Vec::new();
+        let mut armed = Vec::new();
+        for (index, chord) in chords.iter().enumerate() {
+            let Some(grabs) = board.grabs(chord) else {
+                continue;
+            };
+            let mut new = Vec::new();
+            // Checked one by one: a key another client holds fails here.
+            let all = grabs
+                .iter()
+                .filter(|grab| !held.contains(grab))
+                .all(|&(key, mods)| {
+                    let done = conn
+                        .grab_key(
+                            false,
+                            root,
+                            ModMask::from(mods),
+                            key,
+                            GrabMode::ASYNC,
+                            GrabMode::ASYNC,
+                        )
+                        .is_ok_and(|cookie| cookie.check().is_ok());
+                    if done {
+                        new.push((key, mods));
+                    }
+                    done
+                });
+            if all {
+                held.extend(new);
+                armed.push(index);
+            } else {
+                for (key, mods) in new {
+                    let _ = conn.ungrab_key(key, root, ModMask::from(mods));
+                }
+            }
+        }
+        let _ = conn.flush();
+        armed
+    }
+
+    /// Give back every grab of this connection on `root`, waiting until the
+    /// server has, so a new watcher finds the keys free.
+    fn ungrab_all(conn: &RustConnection, root: Window) {
+        let _ = conn
+            .ungrab_key(Grab::ANY, root, ModMask::ANY)
+            .map(|cookie| cookie.check());
+    }
+
+    /// Under Wayland a grab only sees keys while an X11 window has the
     /// keyboard, never while a Wayland app does: it is a help there, not a
     /// promise.
     pub fn reliable() -> bool {
         std::env::var_os("WAYLAND_DISPLAY").is_none_or(|display| display.is_empty())
     }
 
-    pub fn can_watch(chords: &[Chord]) -> bool {
-        Keys::open(chords).is_some()
+    /// The chords that can be grabbed now (grabbed and given back).
+    pub fn watchable(chords: &[Chord]) -> Vec<usize> {
+        if chords.is_empty() {
+            return Vec::new();
+        }
+        let Ok((conn, screen)) = x11rb::connect(None) else {
+            return Vec::new();
+        };
+        let root = conn.setup().roots[screen].root;
+        let armed = grab(&conn, root, chords);
+        ungrab_all(&conn, root);
+        armed
     }
 
-    pub fn watch(id: u64, chords: &[Chord], pressed: async_channel::Sender<()>) -> bool {
-        Keys::open(chords).is_some_and(|keys| super::poll(id, move || keys.pressed(), pressed))
+    /// The grabbing connection, its root, the window whose message ends its
+    /// thread, and that thread.
+    struct Watcher {
+        conn: Arc<RustConnection>,
+        root: Window,
+        wake: Window,
+        thread: JoinHandle<()>,
     }
 
-    /// The poll ends by itself once disarmed.
-    pub fn unwatch() {}
+    static WATCH: Mutex<Option<Watcher>> = Mutex::new(None);
+
+    pub fn watch(chords: &[Chord], pressed: async_channel::Sender<()>) -> Option<Vec<usize>> {
+        unwatch();
+        let mut slot = WATCH.lock().ok()?;
+        let (conn, screen) = x11rb::connect(None).ok()?;
+        let root = conn.setup().roots[screen].root;
+        // Failing from here on drops the connection, and its grabs with it.
+        let armed = grab(&conn, root, chords);
+        if armed.is_empty() {
+            return None;
+        }
+        let wake = conn.generate_id().ok()?;
+        conn.create_window(
+            0,
+            wake,
+            root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_ONLY,
+            0,
+            &CreateWindowAux::new(),
+        )
+        .ok()?
+        .check()
+        .ok()?;
+        let conn = Arc::new(conn);
+        let events = Arc::clone(&conn);
+        let thread = std::thread::Builder::new()
+            .name("desktop-panic".into())
+            .spawn(move || {
+                // The grabbed keys are the only key events this connection gets.
+                while let Ok(event) = events.wait_for_event() {
+                    match event {
+                        Event::KeyPress(_) => {
+                            let _ = pressed.try_send(());
+                        }
+                        Event::ClientMessage(message) if message.window == wake => return,
+                        _ => {}
+                    }
+                }
+            })
+            .ok()?;
+        *slot = Some(Watcher {
+            conn,
+            root,
+            wake,
+            thread,
+        });
+        Some(armed)
+    }
+
+    /// Give the keys back and end the watching thread.
+    pub fn unwatch() {
+        let Some(watcher) = WATCH.lock().ok().and_then(|mut slot| slot.take()) else {
+            return;
+        };
+        ungrab_all(&watcher.conn, watcher.root);
+        let wake = ClientMessageEvent::new(32, watcher.wake, AtomEnum::NONE, [0u32; 5]);
+        // Sent with no mask, it reaches only the window's own connection.
+        let woken = watcher
+            .conn
+            .send_event(false, watcher.wake, EventMask::NO_EVENT, wake)
+            .is_ok()
+            && watcher.conn.flush().is_ok();
+        // Unwoken, the thread still ends when its connection breaks; waiting
+        // for it then could hang.
+        if woken {
+            let _ = watcher.thread.join();
+        }
+    }
 
     #[cfg(test)]
     mod tests {
-        use super::Keys;
+        use super::{Board, watchable};
         use crate::features::screen::keysym;
         use gentle_core::screen::Key;
         use gentle_core::screen_desktop::chord::{DEFAULT_STOP, parse_chord};
+
+        /// Escape at 9, Control_L at 37, Alt_L at 64, k at 45, Num_Lock at
+        /// 77, Super_L at 133; Control, Mod1 (Alt), Mod2 (NumLock) and, with
+        /// `with_super`, Mod4 hold them.
+        fn board(with_super: bool, with_num_lock: bool) -> Board {
+            let first = 8u8;
+            let mut keysyms = vec![0u32; 140 - 8];
+            for (code, sym) in [
+                (9, 0xff1b),
+                (37, 0xffe3),
+                (64, 0xffe9),
+                (45, 0x6b),
+                (77, 0xff7f),
+                (133, 0xffeb),
+            ] {
+                keysyms[code - 8] = sym;
+            }
+            let mut modifiers = vec![0u8; 8];
+            modifiers[2] = 37;
+            modifiers[3] = 64;
+            if with_num_lock {
+                modifiers[4] = 77;
+            }
+            if with_super {
+                modifiers[6] = 133;
+            }
+            Board {
+                first,
+                per: 1,
+                keysyms,
+                modifiers,
+            }
+        }
+
+        /// Ctrl+Alt+Esc is grabbed as Control|Mod1 with CapsLock and NumLock
+        /// on or off; without NumLock only CapsLock varies.
+        #[test]
+        fn the_default_grabs_every_lock_variant() {
+            let chord = parse_chord(DEFAULT_STOP).unwrap();
+            let (control_alt, lock, num) = (4 | 8, 2, 16);
+            assert_eq!(
+                board(true, true).grabs(&chord),
+                Some(vec![
+                    (9, control_alt),
+                    (9, control_alt | lock),
+                    (9, control_alt | num),
+                    (9, control_alt | lock | num),
+                ])
+            );
+            assert_eq!(
+                board(true, false).grabs(&chord),
+                Some(vec![(9, control_alt), (9, control_alt | lock)])
+            );
+        }
+
+        /// A Super chord on a keyboard with no Super modifier can't be grabbed.
+        #[test]
+        fn a_chord_whose_modifier_is_missing_is_not_grabbed() {
+            let chord = parse_chord("super-k").unwrap();
+            assert_eq!(board(false, false).grabs(&chord), None);
+            assert_eq!(
+                board(true, false).grabs(&chord),
+                Some(vec![(45, 64), (45, 64 | 2)])
+            );
+        }
+
+        // Grabs on the real display; without one there is nothing to grab.
+        /// A probe gives its grabs back: a second one finds the same keys free.
+        #[test]
+        fn a_probe_gives_the_keys_back() {
+            let chord = parse_chord(DEFAULT_STOP).unwrap();
+            let first = watchable(std::slice::from_ref(&chord));
+            if first.is_empty() {
+                return;
+            }
+            assert_eq!(watchable(&[chord]), first);
+        }
 
         #[test]
         fn key_names_have_keysyms() {
@@ -402,70 +695,147 @@ mod keys {
             assert_eq!(keysym(Key::Char('a')), 0x61);
             assert_eq!(keysym(Key::F(12)), 0xffc9);
         }
-
-        // Reads the keyboard only; without an X11 display there is nothing to read.
-        #[test]
-        fn the_shortcut_keys_are_found_and_read_as_up() {
-            let chord = parse_chord(DEFAULT_STOP).unwrap();
-            let Some(keys) = Keys::open(&[chord]) else {
-                return;
-            };
-            assert!(!keys.pressed());
-        }
     }
 }
 
 #[cfg(windows)]
 mod keys {
-    use gentle_core::screen::Chord;
-    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    //! `RegisterHotKey` hot keys owned by a thread of their own, whose
+    //! message loop receives `WM_HOTKEY` whichever app has the keyboard.
 
-    /// Each chord as the virtual keys it needs, any of a group counting.
-    struct Keys(Vec<Vec<Vec<i32>>>);
+    use std::sync::Mutex;
+    use std::thread::JoinHandle;
+
+    use gentle_core::screen::Chord;
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
+        UnregisterHotKey,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, WM_HOTKEY, WM_QUIT,
+    };
+
+    /// The hot-key modifiers and virtual key of `chord`; `None` for a key
+    /// without one on this layout.
+    pub(super) fn hot_key(chord: &Chord) -> Option<(HOT_KEY_MODIFIERS, u32)> {
+        let Chord { modifiers: m, key } = *chord;
+        let vk = u32::try_from(crate::features::screen::keycode(key)?).ok()?;
+        let modifiers = [
+            (m.alt, MOD_ALT),
+            (m.ctrl, MOD_CONTROL),
+            (m.shift, MOD_SHIFT),
+            (m.cmd, MOD_WIN),
+        ]
+        .into_iter()
+        .filter(|(on, _)| *on)
+        .fold(HOT_KEY_MODIFIERS(0), |all, (_, bit)| all | bit);
+        Some((modifiers, vk))
+    }
+
+    /// Register each chord for the calling thread as hot key index + 1; the
+    /// indices registered (one another app holds fails).
+    fn register(chords: &[Chord]) -> Vec<usize> {
+        chords
+            .iter()
+            .enumerate()
+            .filter_map(|(index, chord)| {
+                let (modifiers, vk) = hot_key(chord)?;
+                // SAFETY: plain values; with no window the calling thread gets it.
+                unsafe { RegisterHotKey(None, index as i32 + 1, modifiers | MOD_NOREPEAT, vk) }
+                    .ok()?;
+                Some(index)
+            })
+            .collect()
+    }
+
+    fn unregister(armed: &[usize]) {
+        for &index in armed {
+            // SAFETY: registered by this thread under this id.
+            let _ = unsafe { UnregisterHotKey(None, index as i32 + 1) };
+        }
+    }
 
     pub fn reliable() -> bool {
         true
     }
 
-    pub fn can_watch(chords: &[Chord]) -> bool {
-        Keys::open(chords).is_some()
+    /// The chords that can be registered now (registered and given back).
+    pub fn watchable(chords: &[Chord]) -> Vec<usize> {
+        let armed = register(chords);
+        unregister(&armed);
+        armed
     }
 
-    pub fn watch(id: u64, chords: &[Chord], pressed: async_channel::Sender<()>) -> bool {
-        Keys::open(chords).is_some_and(|keys| super::poll(id, move || keys.pressed(), pressed))
+    /// The watching thread's id (where `WM_QUIT` ends it) and the thread.
+    struct Watcher {
+        id: u32,
+        thread: JoinHandle<()>,
     }
 
-    /// The poll ends by itself once disarmed.
-    pub fn unwatch() {}
+    static WATCH: Mutex<Option<Watcher>> = Mutex::new(None);
 
-    impl Keys {
-        fn open(chords: &[Chord]) -> Option<Self> {
-            let chords: Vec<_> = chords
-                .iter()
-                .filter_map(|chord| {
-                    let mut groups = Vec::new();
-                    for (needed, codes) in [
-                        (chord.modifiers.ctrl, vec![0x11]),
-                        (chord.modifiers.alt, vec![0x12]),
-                        (chord.modifiers.shift, vec![0x10]),
-                        (chord.modifiers.cmd, vec![0x5B, 0x5C]),
-                    ] {
-                        if needed {
-                            groups.push(codes);
-                        }
+    pub fn watch(chords: &[Chord], pressed: async_channel::Sender<()>) -> Option<Vec<usize>> {
+        unwatch();
+        let mut slot = WATCH.lock().ok()?;
+        let chords = chords.to_vec();
+        let (registered, on_registered) = std::sync::mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("desktop-panic".into())
+            .spawn(move || {
+                let mut message = MSG::default();
+                // SAFETY: an out pointer to a local. Peeking makes this
+                // thread's message queue before its id is handed out.
+                let _ = unsafe { PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE) };
+                let armed = register(&chords);
+                // SAFETY: no arguments.
+                let id = unsafe { GetCurrentThreadId() };
+                let _ = registered.send((id, armed.clone()));
+                if armed.is_empty() {
+                    return;
+                }
+                // 0 on WM_QUIT and -1 on an error both end the watch.
+                // SAFETY: an out pointer to a local.
+                while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {
+                    if message.message == WM_HOTKEY {
+                        let _ = pressed.try_send(());
                     }
-                    groups.push(vec![crate::features::screen::keycode(chord.key)?]);
-                    Some(groups)
-                })
-                .collect();
-            (!chords.is_empty()).then_some(Self(chords))
+                }
+                unregister(&armed);
+            })
+            .ok()?;
+        let (id, armed) = on_registered.recv().ok()?;
+        if armed.is_empty() {
+            let _ = thread.join();
+            return None;
         }
+        *slot = Some(Watcher { id, thread });
+        Some(armed)
+    }
 
-        fn pressed(&self) -> bool {
-            let down = |vk: &i32| unsafe { GetAsyncKeyState(*vk) } < 0;
-            self.0
-                .iter()
-                .any(|chord| chord.iter().all(|group| group.iter().any(down)))
+    /// End the watching thread once it gave its hot keys back, so a new
+    /// watcher can register them.
+    pub fn unwatch() {
+        let Some(watcher) = WATCH.lock().ok().and_then(|mut slot| slot.take()) else {
+            return;
+        };
+        // SAFETY: plain values to a thread of this process.
+        if unsafe { PostThreadMessageW(watcher.id, WM_QUIT, WPARAM(0), LPARAM(0)) }.is_ok() {
+            let _ = watcher.thread.join();
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use gentle_core::screen_desktop::chord::{DEFAULT_STOP, parse_chord};
+        use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL};
+
+        /// Ctrl+Alt+Esc: VK_ESCAPE (0x1B) with Control and Alt.
+        #[test]
+        fn the_default_stop_is_control_alt_escape() {
+            let chord = parse_chord(DEFAULT_STOP).unwrap();
+            assert_eq!(super::hot_key(&chord), Some((MOD_CONTROL | MOD_ALT, 0x1B)));
         }
     }
 }
@@ -620,8 +990,10 @@ mod keys {
         })
     }
 
-    /// Register every chord, or none: a hot key another app holds fails.
-    fn register(chords: &[Chord]) -> Option<Vec<usize>> {
+    /// Register each chord; the indices registered and their hot keys (one
+    /// another app holds fails).
+    fn register(chords: &[Chord]) -> (Vec<usize>, Vec<usize>) {
+        let mut armed = Vec::new();
         let mut hot_keys = Vec::new();
         for (index, chord) in chords.iter().enumerate() {
             let registered = carbon(chord).and_then(|(code, modifiers)| {
@@ -643,15 +1015,12 @@ mod keys {
                 };
                 (status == 0 && !hot_key.is_null()).then_some(hot_key as usize)
             });
-            match registered {
-                Some(hot_key) => hot_keys.push(hot_key),
-                None => {
-                    unregister(&hot_keys);
-                    return None;
-                }
+            if let Some(hot_key) = registered {
+                armed.push(index);
+                hot_keys.push(hot_key);
             }
         }
-        (!hot_keys.is_empty()).then_some(hot_keys)
+        (armed, hot_keys)
     }
 
     fn unregister(hot_keys: &[usize]) {
@@ -665,27 +1034,28 @@ mod keys {
         true
     }
 
-    /// Whether the chords can be registered now (tried and given back).
-    pub fn can_watch(chords: &[Chord]) -> bool {
-        register(chords)
-            .map(|hot_keys| unregister(&hot_keys))
-            .is_some()
+    /// The chords that can be registered now (registered and given back).
+    pub fn watchable(chords: &[Chord]) -> Vec<usize> {
+        let (armed, hot_keys) = register(chords);
+        unregister(&hot_keys);
+        armed
     }
 
-    pub fn watch(_: u64, chords: &[Chord], pressed: async_channel::Sender<()>) -> bool {
+    pub fn watch(chords: &[Chord], pressed: async_channel::Sender<()>) -> Option<Vec<usize>> {
         if !handler_installed() {
-            return false;
+            return None;
         }
-        let Some(hot_keys) = register(chords) else {
-            return false;
-        };
+        let (armed, hot_keys) = register(chords);
+        if armed.is_empty() {
+            return None;
+        }
         let Ok(mut watch) = WATCH.lock() else {
             unregister(&hot_keys);
-            return false;
+            return None;
         };
         unregister(&std::mem::replace(&mut watch.hot_keys, hot_keys));
         watch.pressed = Some(pressed);
-        true
+        Some(armed)
     }
 
     pub fn unwatch() {
@@ -721,12 +1091,12 @@ mod keys {
         false
     }
 
-    pub fn can_watch(_: &[Chord]) -> bool {
-        false
+    pub fn watchable(_: &[Chord]) -> Vec<usize> {
+        Vec::new()
     }
 
-    pub fn watch(_: u64, _: &[Chord], _: async_channel::Sender<()>) -> bool {
-        false
+    pub fn watch(_: &[Chord], _: async_channel::Sender<()>) -> Option<Vec<usize>> {
+        None
     }
 
     pub fn unwatch() {}
