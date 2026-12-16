@@ -21,13 +21,15 @@ mod policy;
 mod roots;
 mod store;
 
-/// Remember a prompt just sent from `cwd`, when capture is on. The files
-/// are touched off the UI thread and a failure is dropped: nothing of a
-/// capture may disturb the conversation.
+/// Remember a prompt just sent from `cwd`, when capture is on. Whether
+/// the prompt may be remembered is read from the preference here, at
+/// submit; the files are then touched off the UI thread and a failure is
+/// dropped: nothing of a capture may disturb the conversation.
 pub fn capture(cwd: PathBuf, text: String, cx: &App) {
+    let allowed = setting().enabled;
     cx.background_executor()
         .spawn(async move {
-            store::capture(&cwd, &text);
+            store::capture(&cwd, &text, allowed);
         })
         .detach();
 }
