@@ -50,7 +50,7 @@ const SSH_SESSION_ENV: [&str; 4] = [
 /// listens once this returns.
 pub fn start(paths: &Paths, options: &Options) -> Result<bool> {
     paths.create()?;
-    if local::connect(paths).is_ok() {
+    if local::lock_held(paths) || local::answers(paths) {
         return Ok(false);
     }
     let log = std::fs::OpenOptions::new()
@@ -70,12 +70,19 @@ pub fn start(paths: &Paths, options: &Options) -> Result<bool> {
         command.env_remove(name);
     }
     let mut child = spawn_detached(&mut command).context("could not start the server")?;
+    let mut exited = None;
     let until = Instant::now() + ANSWER_DEADLINE;
     while Instant::now() < until {
-        if local::connect(paths).is_ok() {
-            return Ok(true);
+        if local::lock_held(paths) && local::connect(paths).is_ok() {
+            return Ok(exited.is_none());
         }
-        if let Some(status) = child.try_wait()? {
+        if exited.is_none() {
+            exited = child.try_wait()?;
+        }
+        if let Some(status) = exited
+            && !local::lock_held(paths)
+            && !local::bind_in_progress(paths)
+        {
             bail!(
                 "the server stopped at once ({status}); see {}",
                 paths.log.display()
@@ -83,7 +90,16 @@ pub fn start(paths: &Paths, options: &Options) -> Result<bool> {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    bridge::wait_for(paths, Duration::ZERO).map(|_| true)
+    match bridge::wait_for(paths, Duration::from_millis(250)) {
+        Ok(_) => Ok(exited.is_none()),
+        Err(error) => match exited {
+            Some(status) => bail!(
+                "the server stopped at once ({status}); see {}",
+                paths.log.display()
+            ),
+            None => Err(error),
+        },
+    }
 }
 
 /// Start `command` so that it outlives what started it: an SSH session or a
@@ -152,7 +168,7 @@ pub fn stop(paths: &Paths) -> Result<()> {
     };
     connection.send(&json!({"type": "stop_server"}))?;
     let until = Instant::now() + ANSWER_DEADLINE;
-    while local::connect(paths).is_ok() {
+    while local::connect(paths).is_ok() || local::lock_held(paths) {
         if Instant::now() >= until {
             bail!("the server did not stop within {ANSWER_DEADLINE:?}");
         }
