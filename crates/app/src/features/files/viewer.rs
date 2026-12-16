@@ -3451,11 +3451,30 @@ Binary files a/logo.png and b/logo.png differ
     #[gpui::test]
     fn a_staged_file_without_any_commit_still_opens(cx: &mut gpui_kit::TestAppContext) {
         use super::DiffFileStatus::Added;
-        use crate::features::git::{self, Folder};
+        use crate::features::git::Folder;
 
         if pi_rpc::command("git").arg("--version").output().is_err() {
             return;
         }
+        // Setup git runs without the caller's repository variables (a git
+        // hook exports them), so it can only touch the temp directory.
+        let setup = |dir: &Folder, args: &[&str]| {
+            let mut command = crate::features::backend::git(dir.path(), &[]);
+            for var in [
+                "GIT_DIR",
+                "GIT_WORK_TREE",
+                "GIT_COMMON_DIR",
+                "GIT_INDEX_FILE",
+                "GIT_OBJECT_DIRECTORY",
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                "GIT_NAMESPACE",
+                "GIT_PREFIX",
+            ] {
+                command.env_remove(var);
+            }
+            let out = command.args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
         let dir = Folder::here(std::env::temp_dir().join(format!(
             "gs-viewer-unborn-{}-{}",
             std::process::id(),
@@ -3465,9 +3484,9 @@ Binary files a/logo.png and b/logo.png differ
                 .as_nanos()
         )));
         fs::create_dir_all(dir.path()).unwrap();
-        git::run(&dir, &["init", "-q", "-b", "main"]).unwrap();
+        setup(&dir, &["init", "-q", "-b", "main"]);
         fs::write(dir.join("staged.txt"), "x\ny\n").unwrap();
-        git::run(&dir, &["add", "staged.txt"]).unwrap();
+        setup(&dir, &["add", "staged.txt"]);
         cx.executor().allow_parking();
         cx.update(gpui_kit::init);
         let root = dir.to_path_buf();
