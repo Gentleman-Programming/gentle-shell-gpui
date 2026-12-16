@@ -36,8 +36,9 @@ const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 /// later from a subshell (so the stand-in reads commands meanwhile), noting
 /// that read in `slow-state-read`, both to test a conversation file that
 /// can't be read in time. In `--print` mode it returns a title that depends
-/// on whether it runs inside the project. RPC starts append their pids and
-/// arguments to `agents.pids` and `agents.args` in the server's state folder.
+/// on whether it runs inside the project, unless a marker beside the launcher
+/// makes it fail or return an unparseable reply. RPC starts append their pids
+/// and arguments to `agents.pids` and `agents.args` in the server's state folder.
 const STAND_IN: &str = r#"#!/bin/sh
 message=${GENTLE_UI_MODE:-hello}
 prev=
@@ -47,6 +48,15 @@ for arg; do
     input=$(cat)
     case "$input" in *'Fix the titles
 more'*) ;; *) echo 'Missing prompt'; exit 0 ;; esac
+    if [ -f "${0%/*}/title-exit" ]; then
+      printf '%s\n' 'Probe stdout sentinel'
+      printf '%s\n' 'Probe stderr sentinel' >&2
+      exit 3
+    fi
+    if [ -f "${0%/*}/title-reply" ]; then
+      printf '%s\n' 'UnparseableProbeSentinel01234567890123456789012345678901234567890123456789'
+      exit 0
+    fi
     project=$(cd -P "${0%/*}/project" && pwd -P) || exit 1
     cwd=$(pwd -P) || exit 1
     case "$cwd" in
@@ -8301,6 +8311,60 @@ fn a_listed_session_takes_its_first_prompt_then_its_name() {
         next(&later, "sessions")["sessions"][0]["title"],
         "Auth fixes"
     );
+}
+
+#[test]
+fn a_failed_title_probe_logs_only_the_reason_and_keeps_the_prompt_title() {
+    for (name, marker, reason) in [
+        ("tex", "title-exit", "non-zero exit"),
+        ("trp", "title-reply", "unparseable reply"),
+    ] {
+        let scratch = Scratch::new(name);
+        std::fs::write(scratch.0.join(marker), "").unwrap();
+        let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+        let client = scratch.client();
+        client
+            .send(&relay::open("o1", project.to_str().unwrap()))
+            .unwrap();
+        let opened = next(&client, "opened");
+        let session = opened["session"].as_str().unwrap();
+        client.send(&relay::attach(session)).unwrap();
+        next(&client, "snapshot");
+        client
+            .send(&relay::request(session, "say", json!({"type": "say"})))
+            .unwrap();
+
+        let expected = format!("session {session}: title probe failed: {reason}");
+        let log_path = scratch.0.join("state/server.log");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let log = std::fs::read_to_string(&log_path).unwrap();
+            if log.lines().any(|line| line == expected) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "missing {expected:?}: {log}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        let later = scratch.client();
+        later.send(&json!({"type": "list"})).unwrap();
+        let listed = next(&later, "sessions");
+        assert_eq!(listed["sessions"][0]["id"], session);
+        assert_eq!(listed["sessions"][0]["title"], "Fix the titles");
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        for private in [
+            "Fix the titles",
+            "Write a title for a chat",
+            "Probe stdout sentinel",
+            "Probe stderr sentinel",
+            "UnparseableProbeSentinel",
+        ] {
+            assert!(!log.contains(private), "{reason} leaked {private:?}: {log}");
+        }
+    }
 }
 
 fn bot_delete_request(bot: &Value) -> Value {

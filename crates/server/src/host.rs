@@ -842,32 +842,43 @@ fn probe_workdir() -> std::io::Result<PathBuf> {
 }
 
 /// Run this machine's Gentle Shell once, in print mode without a session,
-/// tools or thinking, on `asked`; its stdout. Blocking; call off the follow
+/// tools or thinking, on `asked`; its parsed title. Blocking; call off the follow
 /// thread. The backend is the session folder's; the run itself happens in a
 /// fresh neutral directory, removed afterwards.
-fn title_reply(cwd: &std::path::Path, asked: &str) -> Option<String> {
-    let spec = pi_rpc::resolve_backend(cwd).ok()?;
+fn title_reply(cwd: &std::path::Path, asked: &str) -> Result<String, &'static str> {
+    let spec = pi_rpc::resolve_backend(cwd).map_err(|_| "backend not resolved")?;
     let mut command =
         spec.print_command(["--print", "--no-session", "--no-tools", "--thinking", "off"]);
     // Keep conversation text out of the process list on shared hosts.
     // Write concurrently so a full pipe cannot delay the probe deadline.
-    let (input, mut writer) = std::io::pipe().ok()?;
+    let (input, mut writer) = std::io::pipe().map_err(|_| "could not create input pipe")?;
     let request = asked.to_owned();
     std::thread::Builder::new()
         .spawn(move || {
             use std::io::Write as _;
             let _ = writer.write_all(request.as_bytes());
         })
-        .ok()?;
-    let workdir = probe_workdir().ok()?;
+        .map_err(|_| "could not start input writer")?;
+    let workdir = probe_workdir().map_err(|_| "could not create working directory")?;
     command
         .current_dir(&workdir)
         .stdin(input)
         .stderr(std::process::Stdio::null());
+    let started = Instant::now();
     let result = pi_rpc::output_within(&mut command, TITLE_TIMEOUT);
+    let elapsed = started.elapsed();
     let _ = std::fs::remove_dir_all(&workdir);
-    let (ok, out) = result?;
-    ok.then_some(out)
+    probe_title(result, elapsed)
+}
+
+// output_within returns None for both a launch failure and an expired deadline.
+fn probe_title(result: Option<(bool, String)>, elapsed: Duration) -> Result<String, &'static str> {
+    match result {
+        None if elapsed >= TITLE_TIMEOUT => Err("timeout"),
+        None => Err("could not start process"),
+        Some((false, _)) => Err("non-zero exit"),
+        Some((true, reply)) => gentle_core::session_title::parse(&reply).ok_or("unparseable reply"),
+    }
 }
 
 /// Keep `background` up to date with a tool result's or notice's `details`:
@@ -3643,11 +3654,12 @@ impl Server {
             .name(format!("title-{id}"))
             .spawn(move || {
                 let asked = gentle_core::session_title::prompt(&text);
-                let Some(reply) = title_reply(&cwd, &asked) else {
-                    return;
-                };
-                let Some(title) = gentle_core::session_title::parse(&reply) else {
-                    return;
+                let title = match title_reply(&cwd, &asked) {
+                    Ok(title) => title,
+                    Err(reason) => {
+                        eprintln!("session {id}: title probe failed: {reason}");
+                        return;
+                    }
                 };
                 let mut state = server.state.lock().unwrap();
                 if let Some(session) = state.live(&id, generation)
@@ -4993,6 +5005,21 @@ mod tests {
         }
         drop(client);
         task.join().unwrap();
+    }
+
+    #[test]
+    fn title_probe_failures_report_only_the_reason() {
+        let early = Duration::ZERO;
+        assert_eq!(probe_title(None, early), Err("could not start process"));
+        assert_eq!(probe_title(None, TITLE_TIMEOUT), Err("timeout"));
+        assert_eq!(
+            probe_title(Some((false, "private output".into())), early),
+            Err("non-zero exit")
+        );
+        assert_eq!(
+            probe_title(Some((true, String::new())), early),
+            Err("unparseable reply")
+        );
     }
 
     #[test]

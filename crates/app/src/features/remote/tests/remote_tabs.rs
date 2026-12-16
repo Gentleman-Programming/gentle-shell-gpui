@@ -277,12 +277,11 @@ fn an_open_remote_tab_follows_renames_without_reopening(cx: &mut TestAppContext)
         tab.read_with(cx, |tab, _| tab.title()) == "Renamed · studio"
     });
 
-    // The name the session said wins over the list: one still carrying the
-    // older title doesn't take it back, and the tab was never reopened.
-    server.send(wire::sessions(&[session(SESSION, "Titled")]));
+    // Wait for a distinct list update before checking that the name wins.
+    server.send(wire::sessions(&[session(SESSION, "Listed later")]));
     until(cx, "the list to reach the tab", |cx| {
         tab.read_with(cx, |tab, _| tab.remote_session().map(|at| at.title.clone()))
-            == Some("Titled".to_string())
+            == Some("Listed later".to_string())
     });
     assert_eq!(tab.read_with(cx, |tab, _| tab.title()), "Renamed · studio");
     assert_eq!(named(&tab, cx).as_deref(), Some("Renamed"));
