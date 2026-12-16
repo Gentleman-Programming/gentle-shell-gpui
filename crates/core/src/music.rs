@@ -130,9 +130,51 @@ pub fn cache_dir(cache: Option<&OsStr>, home: &Path) -> PathBuf {
         .join("gentle-stream")
 }
 
+/// A Linux shell command that lists the dynamic linker's cache, where
+/// `sounddevice` (through `ctypes.util.find_library`) looks for PortAudio.
+/// `ldconfig` may live outside a user's PATH, hence `/sbin`; `LC_ALL=C`
+/// keeps its header in English. Errors are silenced: an empty answer reads
+/// as "can't tell" in [`portaudio_listed`].
+pub const PORTAUDIO_PROBE: &str =
+    "export LC_ALL=C; ldconfig -p 2>/dev/null || /sbin/ldconfig -p 2>/dev/null";
+
+/// Whether the `ldconfig -p` listing in `listing` ([`PORTAUDIO_PROBE`]) has
+/// PortAudio (`libportaudio.so.2`, which gentle-stream's `sounddevice`
+/// needs to play). `None` when it is not a cache listing at all (no
+/// `ldconfig`, a musl or Nix system), so nothing is claimed missing.
+pub fn portaudio_listed(listing: &str) -> Option<bool> {
+    if !listing.contains("found in cache") {
+        return None;
+    }
+    Some(listing.lines().any(|line| {
+        line.split_whitespace()
+            .next()
+            .is_some_and(|name| name.starts_with("libportaudio.so"))
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_portaudio_in_an_ldconfig_listing() {
+        let with = "1234 libs found in cache `/etc/ld.so.cache'\n\tlibpulse.so.0 (libc6,x86-64) => /lib/x86_64-linux-gnu/libpulse.so.0\n\tlibportaudio.so.2 (libc6,x86-64) => /lib/x86_64-linux-gnu/libportaudio.so.2\n";
+        assert_eq!(portaudio_listed(with), Some(true));
+    }
+
+    #[test]
+    fn a_listing_without_portaudio_is_missing() {
+        // A stock Ubuntu WSL distro: PulseAudio is there, PortAudio is not.
+        let without = "1234 libs found in cache `/etc/ld.so.cache'\n\tlibpulse.so.0 (libc6,x86-64) => /lib/x86_64-linux-gnu/libpulse.so.0\n\tlibportaudiocpp.so.0 (libc6,x86-64) => /lib/x86_64-linux-gnu/libportaudiocpp.so.0\n";
+        assert_eq!(portaudio_listed(without), Some(false));
+    }
+
+    #[test]
+    fn no_listing_claims_nothing() {
+        assert_eq!(portaudio_listed(""), None);
+        assert_eq!(portaudio_listed("sh: ldconfig: not found"), None);
+    }
 
     #[test]
     fn parses_a_running_snapshot_and_clears_unsupported_fields() {
