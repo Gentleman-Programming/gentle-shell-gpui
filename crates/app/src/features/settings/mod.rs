@@ -246,7 +246,7 @@ impl SettingsView {
             if cx.has_global::<InertSettingsProbes>() {
                 return crate::features::onboarding::OnboardingView::new(
                     Some(crate::features::onboarding::Probe {
-                        platform: String::new(),
+                        platform: crate::features::onboarding::Platform::Here(String::new()),
                         checks: Vec::new(),
                         first_run: false,
                     }),

@@ -81,8 +81,8 @@ impl OnboardingView {
                 h_flex()
                     .pt_1()
                     .gap_2()
-                    .when_some(self.platform.clone(), |d, platform| {
-                        d.child(ui::chip(platform, ui::petal()))
+                    .when_some(self.platform.as_ref(), |d, platform| {
+                        d.child(ui::chip(platform.label(cx), ui::petal()))
                     })
                     .when(self.checking && self.checks.is_some(), |d| {
                         d.child(
@@ -449,8 +449,12 @@ impl OnboardingView {
             .pb_3()
             .gap_2()
             .items_center()
-            .when_some(self.platform.clone(), |d, platform| {
-                d.child(ui::chip(platform, ui::muted()).border_0().rounded_full())
+            .when_some(self.platform.as_ref(), |d, platform| {
+                d.child(
+                    ui::chip(platform.label(cx), ui::muted())
+                        .border_0()
+                        .rounded_full(),
+                )
             })
             .child(div().flex_1())
             .child(

@@ -78,7 +78,14 @@ fn gentle_shell_section(
                 snapshot
                     .launcher
                     .as_ref()
-                    .map(|path| path.display().to_string())
+                    .map(|path| match &snapshot.launcher_in {
+                        Some(backend) => super::super::services::snapshot::launcher_there(
+                            &|key| language::text(cx, key),
+                            backend,
+                            &path.display().to_string(),
+                        ),
+                        None => path.display().to_string(),
+                    })
                     .unwrap_or_else(|| language::text(cx, "settings.general.shell.not_found")),
             )
             .into_any_element()
