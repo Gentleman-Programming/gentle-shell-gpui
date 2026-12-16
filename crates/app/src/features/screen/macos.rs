@@ -242,7 +242,7 @@ pub fn screen_window() -> Result<Window, String> {
 /// point is the answer.
 pub fn window_at(x: f64, y: f64) -> Result<Window, String> {
     let pid = receiver_at(x, y).ok_or(
-        "couldn't tell which app takes a click there: allow Gentle Shell in System Settings › Privacy & Security › Accessibility",
+        "couldn't tell which app takes a click there: the app at that point didn't answer, or Gentle Shell isn't allowed in System Settings › Privacy & Security › Accessibility",
     )?;
     let at = list_windows(kCGWindowListOptionOnScreenOnly, false)?
         .into_iter()

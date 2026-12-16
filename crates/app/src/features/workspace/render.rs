@@ -1679,7 +1679,10 @@ pub(super) mod tests {
         cx.simulate_click(terminal, Modifiers::none());
         draw(&mut cx);
         workspace.read_with(&cx, |ws, _| {
-            assert!(!ws.floating_terminal_visible(), "a covered button took the click");
+            assert!(
+                !ws.floating_terminal_visible(),
+                "a covered button took the click"
+            );
         });
         let stop = cx
             .debug_bounds("title-desktop-control")

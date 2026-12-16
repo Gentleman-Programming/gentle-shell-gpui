@@ -739,7 +739,8 @@ fn launch(
                 let descends = launched.contains(w.pid);
                 let left: Vec<u32> = to_stop(pid, w.pid, descends)
                     .into_iter()
-                    .filter(|&(target, group)| !kill(target, group))
+                    // A process (or group) already gone isn't left running.
+                    .filter(|&(target, group)| !kill(target, group) && native::alive(target))
                     .map(|(target, _)| target)
                     .collect();
                 launched
