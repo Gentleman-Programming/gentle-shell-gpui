@@ -415,8 +415,19 @@ fn terminal_list_reports_where_each_shell_is_now() {
         .send(&json!({"type":"terminal_input","id":"i","terminal":terminal,"data":input}))
         .unwrap();
     terminal_output_until(&client, &terminal, b"cd-done\r\n");
+    // The shell's prompt may still arrive after `cd-done`: skip it.
+    client
+        .send(&json!({"type":"terminal_list", "id":"list"}))
+        .unwrap();
+    let listed = loop {
+        let record = receive(&client);
+        if record["type"] != "terminal_output" {
+            break record;
+        }
+        assert_eq!(record["terminal"], terminal);
+    };
     assert_eq!(
-        request(&client, json!({"type":"terminal_list", "id":"list"})),
+        listed,
         json!({"type":"terminals", "id":"list",
             "terminals":[{"terminal":terminal, "cwd":moved.canonicalize().unwrap()}]})
     );
@@ -479,7 +490,17 @@ fn an_exiting_shell_leaves_its_background_jobs() {
 fn closing_a_terminal_leaves_what_ignores_hangup_in_the_background() {
     let (_state, client, terminal) = shell_terminal("term-nohup", "/bin/sh");
     let plain = background_job(&client, &terminal, "sleep 300");
-    let nohup = background_job(&client, &terminal, "nohup sleep 300 >/dev/null 2>&1");
+    // The shell's `$!` is the job before `nohup` runs, so a marker taken
+    // from it would let the close below beat the hangup handler. This job
+    // prints its own PID instead: the shell `nohup` execs writes it after
+    // `nohup` made it ignore hangup, and that reading survives the `exec`
+    // that turns it into the `sleep`. Writing to `/dev/tty` keeps it out
+    // of the output `nohup` redirects.
+    let nohup = job(
+        &client,
+        &terminal,
+        "nohup sh -c 'printf \"job-%s-end\\n\" $$ >/dev/tty; exec sleep 300' >/dev/null 2>&1 &\n",
+    );
     let foreground = job(
         &client,
         &terminal,

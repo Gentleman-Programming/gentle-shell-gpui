@@ -156,10 +156,12 @@ pub fn run(
         crate::shared::vim_keys::init(cx);
         crate::shared::command_key::init(cx);
         crate::features::backend::init(cx);
+        crate::features::terminal::init(cx);
         workspace::last_tab::init(cx);
         workspace::remote_close::init(cx);
         workspace::tab_order::init(cx);
         crate::features::diagnostics::start(cx);
+        crate::features::diagnostics::report::init(cx);
 
         let key_messages = bind_keys(cx);
         cx.on_action(|_: &ZoomIn, cx| step_interface_size(interface_size::bigger, cx));
@@ -231,6 +233,8 @@ pub fn run(
         })
         .expect("failed to open the Gentle Shell window");
         let workspace = built.expect("open_window ran its build closure");
+        // The last run crashed: offer to report it.
+        crate::features::diagnostics::report::offer(handle, cx);
         // ⌘Q / Ctrl+Q and the menu's Quit ask first too. A key's action
         // arrives while the window is busy dispatching it: ask after.
         let quitting = workspace.downgrade();
@@ -642,6 +646,10 @@ crate::app::shortcuts::define_shortcuts! {
     ("Navigation", "Restore maximized browser card", "escape", crate::features::browser::RestoreCard, Some(crate::features::browser::CONTEXT)),
     ("Agents", "Dismiss, or press twice to stop the response", "escape", session::Abort, Some("GentleSession && !pane_mode")),
     ("Agents", "Stop response", command("cmd-.", "ctrl-."), session::Stop, Some(session::CONTEXT)),
+    // The composer's mic toggle, while the composer has the keyboard (the
+    // handler keeps the keys for any other focus). Clear of the ctrl-space
+    // leader: shift makes it another chord.
+    ("Agents", "Toggle voice dictation", "ctrl-shift-space", session::ToggleVoice, Some(session::CONTEXT)),
     ("Agents", "Toggle Agents panel", command("cmd-shift-a", "ctrl-shift-a"), session::ToggleAgents, Some(session::CONTEXT)),
     // ⌘N in an agent: a new session in a new agent tab, as ⌘T, never in
     // place of the conversation it shows.
@@ -1718,5 +1726,40 @@ mod tests {
         });
         assert_eq!(resolve(cx, "ctrl-k", &in_agent), [OpenPalette.name()]);
         assert!(resolve(cx, "super-k", &in_agent).is_empty());
+    }
+
+    /// The dictation toggle binds ctrl-shift-space in the session, clear of
+    /// the plain ctrl-space leader.
+    #[gpui::test]
+    fn the_voice_toggle_binds_clear_of_the_leader(cx: &mut gpui_kit::TestAppContext) {
+        use gpui::{KeyContext, Keystroke};
+        use gpui_kit::Action as _;
+
+        use crate::features::session;
+
+        cx.update(gpui_kit::init);
+        cx.update(|cx| bind_keys_from(keymap::Keymap::default(), cx));
+        let in_agent = [
+            KeyContext::parse("GentleWorkspace").unwrap(),
+            KeyContext::parse(session::CONTEXT).unwrap(),
+        ];
+        let resolve = |cx: &mut gpui_kit::TestAppContext, keys: &'static str| {
+            let input = [Keystroke::parse(keys).unwrap()];
+            cx.update(|cx| {
+                cx.key_bindings()
+                    .borrow()
+                    .bindings_for_input(&input, &in_agent)
+                    .0
+                    .iter()
+                    .map(|b| b.action().name().to_string())
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(
+            resolve(cx, "ctrl-shift-space"),
+            [session::ToggleVoice.name()]
+        );
+        // The leader is plain ctrl-space: the toggle never starts it.
+        assert!(!resolve(cx, "ctrl-space").contains(&session::ToggleVoice.name().to_string()));
     }
 }
