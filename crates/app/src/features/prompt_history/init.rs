@@ -9,9 +9,10 @@ use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex};
 
 use gentle_core::prompt_history::{identity, record, scan};
+use gentle_core::sessions::session_dir_name;
 use serde_json::Value;
 
 use super::{
@@ -26,15 +27,18 @@ pub(super) const SEED: &str = "seed.jsonl";
 const LEGACY_ARRAY: &str = "editor-history.json";
 const LEGACY_LINES: &str = "editor-history.jsonl";
 
-/// The legacy migration ran this launch.
-static MIGRATED: OnceLock<()> = OnceLock::new();
+/// The store roots whose legacy stores moved this launch; one a failed
+/// or locked migration is left out of, to be tried again.
+static MIGRATED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 /// The folders seeded this launch.
 static SEEDED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
 /// Run before a folder's first capture of a launch.
 pub(super) fn before_capture(root: &Path, cwd: &Path, agent: &Path) {
-    if MIGRATED.set(()).is_ok() {
-        let _ = migrate(root, agent);
+    if migrate(root, agent).is_ok() {
+        let _ = MIGRATED
+            .lock()
+            .is_ok_and(|mut migrated| migrated.insert(root.to_string_lossy().to_string()));
     }
     let first = SEEDED.lock().is_ok_and(|mut seeded| {
         seeded.insert(store::project_dir(root, cwd).to_string_lossy().to_string())
@@ -53,14 +57,18 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
 
 /// The legacy stores into the global seed, under a lock folder: whoever
 /// creates it migrates, and one already there means another process is at
-/// it. Returns how many prompts moved.
+/// it, which is an error so that it is tried again. Returns how many
+/// prompts moved.
 fn migrate(root: &Path, agent: &Path) -> io::Result<usize> {
     store::create_private_dir(root)?;
     let seed = root.join(GLOBAL_SEED);
     let lock = sibling(&seed, ".migration-lock");
-    if fs::create_dir(&lock).is_err() {
-        return Ok(0);
-    }
+    fs::create_dir(&lock).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "another process is migrating the legacy history",
+        )
+    })?;
     let result = migrate_locked(&seed, agent);
     let _ = fs::remove_dir(&lock);
     result
@@ -201,6 +209,9 @@ fn seed(root: &Path, cwd: &Path, sessions: &Path) -> io::Result<usize> {
         let Ok(text) = fs::read_to_string(file) else {
             continue;
         };
+        if !names_project(&text, cwd) {
+            continue;
+        }
         let prompts = scan::extract_prompts(&text, Some(store::mtime_ms(file))).prompts;
         for prompt in prompts.iter().rev() {
             if record::is_likely_command(&prompt.text) || store::is_hidden(&hidden, &prompt.text) {
@@ -230,28 +241,23 @@ fn seed(root: &Path, cwd: &Path, sessions: &Path) -> io::Result<usize> {
     Ok(seeded)
 }
 
-/// How the sessions root names a folder's transcripts: the folder's path
-/// without its leading separator, with every separator and colon a hyphen.
-fn folder_marker(cwd: &Path) -> String {
-    let text = cwd.to_string_lossy();
-    let stripped = match text.as_bytes().first() {
-        Some(b'/') | Some(92) => &text[1..],
-        _ => &text,
-    };
-    stripped
-        .bytes()
-        .map(|byte| match byte {
-            b'/' | 92 | b':' => b'-',
-            other => other,
+/// Whether a transcript is of `cwd`: its header names it, or carries no
+/// folder at all.
+fn names_project(transcript: &str, cwd: &Path) -> bool {
+    transcript
+        .lines()
+        .next()
+        .and_then(scan::header_cwd)
+        .is_some_and(|header| match header {
+            Some(project) => Path::new(&project) == cwd,
+            None => true,
         })
-        .map(char::from)
-        .collect()
 }
 
 /// The session files that name this folder: one level under the sessions
 /// root, each directory's `*.jsonl`.
 fn transcripts_for(sessions: &Path, cwd: &Path) -> Vec<PathBuf> {
-    let marker = format!("{MAIN_SEPARATOR}--{}--{MAIN_SEPARATOR}", folder_marker(cwd));
+    let marker = format!("{MAIN_SEPARATOR}{}{MAIN_SEPARATOR}", session_dir_name(cwd));
     let Ok(dirs) = fs::read_dir(sessions) else {
         return Vec::new();
     };
@@ -290,8 +296,24 @@ mod tests {
         dir
     }
 
+    /// A session directory named as the sessions root names `cwd`'s.
+    fn session_dir(sessions: &Path, cwd: &Path) -> PathBuf {
+        sessions.join(gentle_core::sessions::session_dir_name(cwd))
+    }
+
     fn transcript(prompts: &[(String, u64)]) -> String {
-        let mut text = String::from(r#"{"type":"session","version":3}"#);
+        transcript_in(None, prompts)
+    }
+
+    /// A transcript whose header names `cwd`, when given.
+    fn transcript_in(cwd: Option<&Path>, prompts: &[(String, u64)]) -> String {
+        let header = match cwd {
+            Some(cwd) => {
+                serde_json::json!({ "type": "session", "version": 3, "cwd": cwd }).to_string()
+            }
+            None => String::from(r#"{"type":"session","version":3}"#),
+        };
+        let mut text = header;
         for (content, timestamp) in prompts {
             text.push_str(&format!(
                 "\n{{\"type\":\"message\",\"message\":{{\"role\":\"user\",\"content\":{},\"timestamp\":{timestamp}}}}}",
@@ -364,8 +386,16 @@ mod tests {
         fs::create_dir_all(&agent).unwrap();
         fs::write(agent.join(LEGACY_LINES), "{\"v\":1,\"text\":\"waiting\"}\n").unwrap();
         fs::create_dir_all(sibling(&root.join(GLOBAL_SEED), ".migration-lock")).unwrap();
-        assert_eq!(migrate(&root, &agent).unwrap(), 0);
+        assert_eq!(
+            migrate(&root, &agent).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "and not taken as done"
+        );
         assert!(!root.join(GLOBAL_SEED).exists());
+        assert!(
+            root.join("history-global.jsonl.migration-lock").exists(),
+            "the other process's lock stays"
+        );
         for dir in [root, agent] {
             fs::remove_dir_all(dir).unwrap();
         }
@@ -398,7 +428,7 @@ mod tests {
         let project = temp("seed-project");
         let sessions = temp("seed-sessions");
         fs::create_dir_all(&project).unwrap();
-        let mine = sessions.join(format!("--{}--", folder_marker(&project)));
+        let mine = session_dir(&sessions, &project);
         fs::create_dir_all(&mine).unwrap();
         fs::write(
             mine.join("older.jsonl"),
@@ -454,7 +484,7 @@ mod tests {
         let project = temp("hidden-project");
         let sessions = temp("hidden-sessions");
         fs::create_dir_all(&project).unwrap();
-        let mine = sessions.join(format!("--{}--", folder_marker(&project)));
+        let mine = session_dir(&sessions, &project);
         fs::create_dir_all(&mine).unwrap();
         fs::write(
             mine.join("one.jsonl"),
@@ -511,6 +541,125 @@ mod tests {
         assert!(root.join(GLOBAL_SEED).is_dir(), "the seed is left as it is");
         assert!(!root.join("history-global.jsonl.migration-lock").exists());
         for dir in [root, agent] {
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn each_store_migrates_its_own_legacy_history_once_a_drain() {
+        let first = temp("drain-first-root");
+        let second = temp("drain-second-root");
+        let busy = temp("drain-busy-root");
+        let agent = temp("drain-agent");
+        let project = temp("drain-project");
+        fs::create_dir_all(agent.join("sessions")).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        let line = "{\"v\":1,\"text\":\"from this store\"}\n";
+
+        before_capture(&first, &project, &agent);
+        assert!(
+            !first.join(GLOBAL_SEED).exists(),
+            "the first store holds nothing to move"
+        );
+
+        fs::write(agent.join(LEGACY_LINES), line).unwrap();
+        let lock = sibling(&busy.join(GLOBAL_SEED), ".migration-lock");
+        fs::create_dir_all(&lock).unwrap();
+        before_capture(&busy, &project, &agent);
+        assert!(
+            !busy.join(GLOBAL_SEED).exists(),
+            "a busy lock migrates nothing"
+        );
+        assert!(lock.exists(), "the other process's lock stays");
+
+        before_capture(&second, &project, &agent);
+        assert_eq!(
+            fs::read_to_string(second.join(GLOBAL_SEED)).unwrap(),
+            line,
+            "the second store imports in the same launch"
+        );
+        assert!(!first.join(GLOBAL_SEED).exists(), "and only its own store");
+
+        fs::remove_dir(&lock).unwrap();
+        before_capture(&busy, &project, &agent);
+        assert_eq!(
+            fs::read_to_string(busy.join(GLOBAL_SEED)).unwrap(),
+            line,
+            "a busy lock is retried"
+        );
+        for dir in [first, second, busy, agent, project] {
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_transcript_of_another_project_sharing_the_marker_is_not_seeded() {
+        let root = temp("cwd-root");
+        let base = temp("cwd-base");
+        let sessions = temp("cwd-sessions");
+        let project = base.join("a-b");
+        let other = base.join("a").join("b");
+        for dir in [&project, &other] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        assert_eq!(
+            gentle_core::sessions::session_dir_name(&project),
+            gentle_core::sessions::session_dir_name(&other),
+            "the two folders share a marker"
+        );
+        let mine = session_dir(&sessions, &project);
+        fs::create_dir_all(&mine).unwrap();
+        fs::write(
+            mine.join("1.jsonl"),
+            transcript_in(Some(&other), &[("other".to_string(), 10)]),
+        )
+        .unwrap();
+        fs::write(
+            mine.join("2.jsonl"),
+            transcript_in(Some(&project), &[("mine".to_string(), 20)]),
+        )
+        .unwrap();
+        fs::write(
+            mine.join("3.jsonl"),
+            transcript_in(None, &[("no cwd".to_string(), 30)]),
+        )
+        .unwrap();
+
+        assert_eq!(seed(&root, &project, &sessions).unwrap(), 2);
+        assert_eq!(
+            fs::read_to_string(store::project_dir(&root, &project).join(SEED)).unwrap(),
+            concat!(
+                "{\"v\":1,\"text\":\"mine\",\"ts\":20}\n",
+                "{\"v\":1,\"text\":\"no cwd\",\"ts\":30}\n",
+            ),
+            "only this project's, and a header without a cwd"
+        );
+        for dir in [root, base, sessions] {
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_folder_with_a_non_ascii_name_is_seeded() {
+        let root = temp("café-root");
+        let base = temp("café-base");
+        let sessions = temp("café-sessions");
+        let project = base.join("café");
+        fs::create_dir_all(&project).unwrap();
+        let mine = session_dir(&sessions, &project);
+        fs::create_dir_all(&mine).unwrap();
+        fs::write(
+            mine.join("one.jsonl"),
+            transcript_in(Some(&project), &[("un café".to_string(), 10)]),
+        )
+        .unwrap();
+
+        assert_eq!(seed(&root, &project, &sessions).unwrap(), 1);
+        assert_eq!(
+            fs::read_to_string(store::project_dir(&root, &project).join(SEED)).unwrap(),
+            "{\"v\":1,\"text\":\"un café\",\"ts\":10}\n"
+        );
+        for dir in [root, base, sessions] {
             fs::remove_dir_all(dir).unwrap();
         }
     }

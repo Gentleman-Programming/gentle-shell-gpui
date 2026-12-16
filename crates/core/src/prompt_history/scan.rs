@@ -72,6 +72,30 @@ pub fn extract_prompts(transcript: &str, file_mtime_ms: Option<f64>) -> FileScan
 /// The header's own time, when it carries a readable one; `None` outside
 /// for a line that is not a session header of version 3 or less.
 fn header_timestamp(line: &str) -> Option<Option<f64>> {
+    let fields = session_header(line)?;
+    Some(
+        fields
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(parse_iso_ms)
+            .map(|ms| ms as f64),
+    )
+}
+
+/// The header's own `cwd`, when it carries a readable one; `None` outside
+/// for a line that is not a session header of version 3 or less.
+pub fn header_cwd(line: &str) -> Option<Option<String>> {
+    let fields = session_header(line)?;
+    Some(
+        fields
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    )
+}
+
+/// The fields of a session header of version 3 or less.
+fn session_header(line: &str) -> Option<Map<String, Value>> {
     let Value::Object(fields) = serde_json::from_str(line).ok()? else {
         return None;
     };
@@ -82,13 +106,7 @@ fn header_timestamp(line: &str) -> Option<Option<f64>> {
         Some(Value::Number(version)) if version.as_f64().is_some_and(|version| version <= 3.0) => {}
         _ => return None,
     }
-    Some(
-        fields
-            .get("timestamp")
-            .and_then(Value::as_str)
-            .and_then(parse_iso_ms)
-            .map(|ms| ms as f64),
-    )
+    Some(fields)
 }
 
 /// A user message's text: a string as it is, or its text blocks joined by
@@ -207,6 +225,31 @@ mod tests {
             }]
         );
         assert_eq!(extract_prompts(transcript, None).prompts[0].ts, None);
+    }
+
+    #[test]
+    fn the_header_cwd_is_read_from_a_session_header_only() {
+        let line = |fields: &str| String::from(r#"{"type":"session","version":3"#) + fields + "}";
+        assert_eq!(line(""), r#"{"type":"session","version":3}"#);
+        assert_eq!(
+            header_cwd(&line(r#","cwd":"/x/y""#)),
+            Some(Some("/x/y".to_string()))
+        );
+        assert_eq!(
+            header_cwd(&line("")),
+            Some(None),
+            "a header without a cwd still admits the file"
+        );
+        assert_eq!(
+            header_cwd(&line(r#","cwd":7"#)),
+            Some(None),
+            "a cwd that is not a string is none"
+        );
+        assert_eq!(header_cwd("not json"), None);
+        assert_eq!(
+            header_cwd(r#"{"type":"session","version":4,"cwd":"/x/y"}"#),
+            None
+        );
     }
 
     #[test]
