@@ -1750,6 +1750,7 @@
   "files.viewer.stripe_removed": "Removed",
   "files.viewer.stripe_modified": "Modified",
   "files.viewer.stripe_before": "before line",
+  "files.viewer.edit_unavailable_remote": "The file is on another machine; open it there",
   "files.viewer.side_local": "Local",
   "files.viewer.side_no_commit": "No commit",
   "files.viewer.collapse_unchanged": "Collapse Unchanged Fragments",
