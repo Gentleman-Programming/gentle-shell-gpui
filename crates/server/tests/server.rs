@@ -8727,6 +8727,10 @@ fn checked_pane_guidance(scratch: &Scratch) -> PathBuf {
         text.contains("`in a tab of its own`, that pane is outside your tab"),
         "{text}"
     );
+    assert!(
+        text.contains("on Windows, pass the whole command as one line"),
+        "{text}"
+    );
     file
 }
 

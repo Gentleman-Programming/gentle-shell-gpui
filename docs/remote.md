@@ -412,6 +412,7 @@ sequenceDiagram
 | `<id>'s terminal has exited` | `run` or `keys` on a terminal whose shell has ended. |
 | `<id>'s terminal didn't end` | `close` on another machine's terminal that machine didn't end in time. |
 | `<text> didn't appear in <id> within <s> seconds` | `wait` timed out. |
+| `this terminal's shell isn't POSIX, so several words can't be quoted for it: …` | `run` or `split -- …` with several words into a terminal of a Windows computer (cmd or PowerShell): pass the whole command as one line (`-- "npm run dev"`). From `split`, it starts with `<id> opened, but`: the terminal opened and nothing was typed. |
 | `this machine's server doesn't offer terminals` | `split --terminal` for another machine whose server has none (Windows, or an older server). |
 | `the pane showing this session isn't open` | Its tab isn't open yet, so the pane couldn't go beside it. |
 | `the pane took too long to open` | The terminal or agent on another machine started too close to the 10 seconds (the app gives up 2 seconds sooner, as the server's wait started first); it is ended or closed there, never shown late, and a failure to end it is logged. |

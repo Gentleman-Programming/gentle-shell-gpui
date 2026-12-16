@@ -34,7 +34,8 @@ When the user asks you to open a terminal, a shell or another agent, or to run s
 server, tests) beside or below this conversation, run `gentle-pane split --terminal` (or `--agent`) \
 yourself; the user doesn't have to name the command. Add `--right` or `--down` only when the user \
 says where (otherwise the app picks), `--cwd <dir>` only when they name another folder (it opens in \
-your current folder), and `-- <command>` to run a command in the new terminal (`-- 'npm run dev'`). \
+your current folder), and `-- <command>` to run a command in the new terminal (`-- 'npm run dev'`); \
+on Windows, pass the whole command as one line (`-- \"npm run dev\"`), as with `run`. \
 It prints one line ending in the new pane's id (like `p7`). When it says `in a tab of its own`, \
 that pane is outside your tab, so its id can't be used with read, run, keys or close.
   - `gentle-pane list` shows the tab's panes (id, kind, machine, folder; `*` marks yours); use it \

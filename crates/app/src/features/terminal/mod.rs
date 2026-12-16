@@ -1052,6 +1052,12 @@ impl TerminalView {
         last_lines(&text, lines)
     }
 
+    /// Whether its shell is POSIX: not this computer's cmd or PowerShell
+    /// on Windows.
+    pub(crate) fn posix_shell(&self) -> bool {
+        self.posix_shell
+    }
+
     /// Whether its shell ended: [`Self::input`] then sends nothing.
     pub(crate) fn has_exited(&self) -> bool {
         self.exited

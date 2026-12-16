@@ -100,10 +100,12 @@ impl Workspace {
                 self.tab_terminal(asking, id)
                     .map(|terminal| json!({"text": terminal.read(cx).last_lines(lines)}))
             }
-            PaneOp::Run { pane: id, command } => {
-                let line = format!("{}\r", pane::command_line(command));
-                self.type_for_agent(asking, id, line.into_bytes(), cx)
-            }
+            PaneOp::Run { pane: id, command } => self
+                .tab_terminal(asking, id)
+                .and_then(|terminal| pane::typed_line(command, terminal.read(cx).posix_shell()))
+                .and_then(|line| {
+                    self.type_for_agent(asking, id, format!("{line}\r").into_bytes(), cx)
+                }),
             PaneOp::Keys {
                 pane: id,
                 keys,
@@ -354,7 +356,6 @@ impl Workspace {
             return;
         };
         let here = machine == gentle_core::remote_machines::THIS_MACHINE;
-        let command = (!split.command.is_empty()).then(|| pane::command_line(&split.command));
         match (split.kind, here) {
             (pane::PaneKind::Terminal, true) => {
                 // Only this computer's agents are served: its panes are
@@ -364,10 +365,8 @@ impl Workspace {
                     return;
                 };
                 let placed = self.place_for_agent(target, new, split.direction, window, cx);
-                if placed.is_ok() {
-                    self.run_in(new, command, cx);
-                }
-                answer.send(placed);
+                answer
+                    .send(placed.and_then(|ok| self.run_in(new, &split.command, cx).map(|()| ok)));
             }
             (pane::PaneKind::Agent, true) => {
                 let new = self.new_agent_pane(cwd, None, None, false, window, cx);
@@ -388,9 +387,7 @@ impl Workspace {
             }
             (pane::PaneKind::Terminal, false) => {
                 let cwd = cwd.to_string_lossy().into_owned();
-                self.relay_terminal_for_agent(
-                    machine, target, cwd, command, split, answer, window, cx,
-                );
+                self.relay_terminal_for_agent(machine, target, cwd, split, answer, window, cx);
             }
             (pane::PaneKind::Agent, false) => {
                 let cwd = cwd.to_string_lossy().into_owned();
@@ -410,7 +407,6 @@ impl Workspace {
         machine: &str,
         target: PaneId,
         cwd: String,
-        command: Option<String>,
         split: &PaneSplit,
         answer: PaneAnswer,
         window: &mut Window,
@@ -431,6 +427,7 @@ impl Workspace {
         let (rows, cols) = crate::features::terminal::INITIAL_GRID;
         let start = StartTerminal::Open { cwd, rows, cols };
         let (machine, direction) = (machine.to_string(), split.direction);
+        let command = split.command.clone();
         cx.spawn_in(window, async move |this, cx| {
             let connection = match remote::start_terminal(there, start, unavailable, cx).await {
                 Ok(connection) => connection,
@@ -440,6 +437,8 @@ impl Workspace {
             let late = answer.late(cx.background_executor().now()) || answer.cancelled();
             // Taken by the pane that shows it; else still here to end it.
             let mut connection = Some(connection);
+            // Whether its command was typed there, once it shows.
+            let mut ran = Ok(());
             let placed = this
                 .update_in(cx, |this, window, cx| {
                     remote::refresh_terminals(&machine, cx);
@@ -462,7 +461,7 @@ impl Workspace {
                     );
                     let placed = this.place_for_agent(target, new, direction, window, cx);
                     if placed.is_ok() {
-                        this.run_in(new, command, cx);
+                        ran = this.run_in(new, &command, cx);
                     }
                     placed
                 })
@@ -471,7 +470,7 @@ impl Workspace {
                 let app: &gpui_kit::AsyncApp = cx;
                 app.update(|cx| end_unshown_terminal(&machine, &terminal, connection, cx));
             }
-            answer.send(placed);
+            answer.send(placed.and_then(|ok| ran.map(|()| ok)));
         })
         .detach();
     }
@@ -541,13 +540,22 @@ impl Workspace {
         .detach();
     }
 
-    /// Type `command` and Enter in terminal pane `pane` once its shell is
-    /// ready.
-    fn run_in(&self, pane: PaneId, command: Option<String>, cx: &mut Context<Self>) {
+    /// Type `command` (none: nothing) and Enter in terminal pane `pane`,
+    /// which is open, once its shell is ready; or why not, naming it.
+    fn run_in(
+        &self,
+        pane: PaneId,
+        command: &[String],
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         let terminal = self.panes.get(&pane).and_then(Pane::terminal_view);
-        if let (Some(terminal), Some(command)) = (terminal, command) {
-            terminal.update(cx, |terminal, cx| terminal.run_when_ready(&command, cx));
-        }
+        let Some(terminal) = terminal.filter(|_| !command.is_empty()) else {
+            return Ok(());
+        };
+        let line = pane::typed_line(command, terminal.read(cx).posix_shell())
+            .map_err(|why| format!("{} opened, but {why}", pane_name(pane)))?;
+        terminal.update(cx, |terminal, cx| terminal.run_when_ready(&line, cx));
+        Ok(())
     }
 
     /// Put built pane `new` beside `target`, in whichever tab holds it, as

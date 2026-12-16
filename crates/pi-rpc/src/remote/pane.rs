@@ -447,6 +447,20 @@ pub fn command_line(command: &[String]) -> String {
         .join(" ")
 }
 
+/// The line typed into a terminal whose shell is POSIX (`posix`) or not
+/// (cmd or PowerShell on Windows): [`command_line`]; several words only
+/// for a POSIX shell, as nothing quotes them for the others.
+pub fn typed_line(command: &[String], posix: bool) -> Result<String, String> {
+    if posix || command.len() < 2 {
+        return Ok(command_line(command));
+    }
+    Err(
+        "this terminal's shell isn't POSIX, so several words can't be quoted for it: \
+         pass the whole command as one line (-- \"<command>\")"
+            .into(),
+    )
+}
+
 /// The one line printed when the pane opened: what, where, and its id
 /// last (`…: p7`).
 pub fn success_line(
@@ -889,6 +903,30 @@ mod tests {
             ]),
             "echo 'a b' 'it'\\''s' '' x=1"
         );
+    }
+
+    #[test]
+    fn one_word_is_typed_as_written_into_any_shell() {
+        for posix in [true, false] {
+            assert_eq!(
+                typed_line(&["cargo test && cargo run".into()], posix),
+                Ok("cargo test && cargo run".to_string()),
+                "posix: {posix}"
+            );
+        }
+    }
+
+    #[test]
+    fn several_words_are_quoted_for_a_posix_shell() {
+        let words: Vec<String> = vec!["echo".into(), "a b".into(), "x=1".into()];
+        assert_eq!(typed_line(&words, true), Ok("echo 'a b' x=1".to_string()));
+    }
+
+    #[test]
+    fn several_words_for_another_shell_ask_for_one_line() {
+        let words: Vec<String> = vec!["C:\\Program Files\\tool.exe".into(), "arg".into()];
+        let why = typed_line(&words, false).unwrap_err();
+        assert!(why.contains("as one line"), "{why}");
     }
 
     #[test]
