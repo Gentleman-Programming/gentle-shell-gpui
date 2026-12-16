@@ -661,12 +661,13 @@ mod keys {
         }
 
         /// Grabs each variant of `chord` on each screen's root for `conn`:
-        /// per root, whether every variant was free to grab.
-        fn hold(conn: &RustConnection, chord: &Chord) -> Vec<bool> {
-            let board = Board::read(conn).unwrap();
-            let grabs = board.grabs(chord).unwrap();
+        /// per root, whether every variant was free to grab; `None` when
+        /// this keyboard lacks the chord's key or a modifier it needs.
+        fn hold(conn: &RustConnection, chord: &Chord) -> Option<Vec<bool>> {
+            let board = Board::read(conn)?;
+            let grabs = board.grabs(chord)?;
             let roots = &conn.setup().roots;
-            roots
+            let held = roots
                 .iter()
                 .map(|screen| {
                     grabs.iter().all(|&(key, mods)| {
@@ -681,7 +682,13 @@ mod keys {
                         .is_ok_and(|cookie| cookie.check().is_ok())
                     })
                 })
-                .collect()
+                .collect();
+            Some(held)
+        }
+
+        /// Whether `held` (from `hold`) took the chord on every root.
+        fn all_free(held: Option<Vec<bool>>) -> bool {
+            held.is_some_and(|held| held.iter().all(|&free| free))
         }
 
         // These grab on the real display when there is one.
@@ -691,11 +698,13 @@ mod keys {
         #[gpui::test]
         fn before_a_grant_nothing_is_registered_to_decide(cx: &mut gpui_kit::TestAppContext) {
             // With a display, another client holds the chord; without one,
-            // nothing could register it either.
+            // nothing could register it either. A display where the chord
+            // is taken already, or can't be typed, can't set this up.
             let other = x11rb::connect(None).ok().map(|(other, _)| other);
-            if let Some(other) = &other {
-                let held = hold(other, &parse_chord("ctrl-alt-shift-j").unwrap());
-                assert!(held.iter().all(|&free| free));
+            if let Some(other) = &other
+                && !all_free(hold(other, &parse_chord("ctrl-alt-shift-j").unwrap()))
+            {
+                return;
             }
             cx.update(gpui_kit::init);
             cx.update(|cx| {
@@ -724,16 +733,24 @@ mod keys {
                 return;
             };
             let chord = parse_chord("ctrl-alt-shift-h").unwrap();
+            // A display where the chord is taken already, or can't be typed,
+            // can't show it: skipped. The probe's grabs go back first.
+            let free_before = all_free(hold(&other, &chord));
+            let roots: Vec<_> = other.setup().roots.iter().map(|s| s.root).collect();
+            super::ungrab_all(&other, &roots);
+            if !free_before {
+                return;
+            }
             let (pressed, _on_pressed) = async_channel::bounded(1);
             let armed = watch(std::slice::from_ref(&chord), pressed);
-            let free = hold(&other, &chord);
+            let free = hold(&other, &chord).expect("the keyboard typed it above");
             super::unwatch();
             drop(other);
             assert_eq!(armed, Some(vec![0]));
             assert!(free.iter().all(|&free| !free), "roots left free: {free:?}");
             // Given back on every root once unwatched.
             let (again, _) = x11rb::connect(None).unwrap();
-            assert!(hold(&again, &chord).iter().all(|&free| free));
+            assert!(all_free(hold(&again, &chord)));
         }
 
         #[test]

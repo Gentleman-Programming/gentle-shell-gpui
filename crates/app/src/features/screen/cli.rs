@@ -432,11 +432,33 @@ fn click_on(
 ) -> Result<(), Value> {
     native::click(w, x, y, button, 1).map_err(input_error)?;
     let mut at = w.clone();
+    // A later press cut short: the error says how many already went.
     for n in 2..=count.max(1) {
-        at = next(&at)?;
-        native::press(&at, x, y, button, n).map_err(input_error)?;
+        at = next(&at).map_err(|e| partly_sent(e, n - 1))?;
+        native::press(&at, x, y, button, n).map_err(|e| partly_sent(input_error(e), n - 1))?;
     }
     Ok(())
+}
+
+/// `e`, for an error after `sent` presses of a click already went: the
+/// message and `sent` say so, so a retry doesn't add presses.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn partly_sent(mut e: Value, sent: u8) -> Value {
+    if sent == 0 {
+        return e;
+    }
+    let presses = if sent == 1 {
+        "1 press of this click was".to_string()
+    } else {
+        format!("{sent} presses of this click were")
+    };
+    let message = format!(
+        "{} ({presses} already sent)",
+        e["error"]["message"].as_str().unwrap_or_default()
+    );
+    e["error"]["message"] = message.into();
+    e["error"]["sent"] = sent.into();
+    e
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -763,14 +785,10 @@ fn launch(
         let Ok(list) = native::windows() else {
             continue;
         };
-        // The app's first new window: from the process started or a child
-        // of it (not another launch's), or (when the command hands off,
-        // `open -a`) from `app`.
-        let found = list.into_iter().find(|w| {
-            !before.contains(&w.id)
-                && (is_launched(w.pid, &[pid], native::parent)
-                    || app.is_some_and(|app| matches(w, Some(app), None)))
-        });
+        let tracked: Vec<u32> = Launched::load().launches.iter().map(|l| l.pid).collect();
+        let found = list
+            .into_iter()
+            .find(|w| new_window(w, &before, pid, &tracked, app, native::parent));
         if let Some(w) = found {
             // Never keep an app input may not reach, started or adopted.
             if let Some(mut refused) = blocked(&identity(&w)) {
@@ -845,6 +863,24 @@ fn detach(process: &mut std::process::Command) {
             }
         }
     }
+}
+
+/// Whether `w` is the launch's first new window: not listed `before`, and
+/// from the process started (`launcher`) or any tracked launch (a
+/// single-instance app hands the request to its running instance), or a
+/// child of one, or (when the command hands off, `open -a`) from `app`.
+fn new_window(
+    w: &Window,
+    before: &[u64],
+    launcher: u32,
+    tracked: &[u32],
+    app: Option<&str>,
+    parent: impl Fn(u32) -> Option<u32>,
+) -> bool {
+    let launches: Vec<u32> = tracked.iter().copied().chain([launcher]).collect();
+    !before.contains(&w.id)
+        && (is_launched(w.pid, &launches, parent)
+            || app.is_some_and(|app| matches(w, Some(app), None)))
 }
 
 /// What a launch refused for its window stops: the process group it
@@ -1017,7 +1053,13 @@ fn update_at(
     }
     let mut list = load_at(path, started);
     change(&mut list);
-    let _ = std::fs::write(path, serde_json::to_string(&list).unwrap_or_default());
+    // Written beside it and renamed over it, so a reader (`load`, without
+    // the lock) sees the old list or the new one, never a partial one.
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    let text = serde_json::to_string(&list).unwrap_or_default();
+    if std::fs::write(&tmp, text).is_err() || std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
 }
 
 /// When the running process `pid` started, in seconds since the epoch;
@@ -1216,6 +1258,105 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(pids, (1..=16).collect::<Vec<_>>());
         assert_eq!(left, 15);
+    }
+
+    #[test]
+    fn a_click_cut_after_a_press_says_how_many_went() {
+        let cut = partly_sent(changed(), 1);
+        assert_eq!(cut["error"]["kind"], "changed");
+        assert_eq!(cut["error"]["sent"], 1);
+        let message = cut["error"]["message"].as_str().unwrap();
+        assert!(
+            message.starts_with(changed()["error"]["message"].as_str().unwrap())
+                && message.ends_with("(1 press of this click was already sent)"),
+            "{message}"
+        );
+        let cut = partly_sent(stopped(), 2);
+        assert_eq!(cut["error"]["kind"], "stopped");
+        assert_eq!(cut["error"]["sent"], 2);
+        assert!(
+            cut["error"]["message"]
+                .as_str()
+                .unwrap()
+                .ends_with("(2 presses of this click were already sent)")
+        );
+        // Nothing sent yet: the error as it was.
+        assert_eq!(partly_sent(stopped(), 0), stopped());
+    }
+
+    #[test]
+    fn a_launch_finds_its_window_in_any_tracked_tree_but_stops_only_its_own() {
+        // 40 is this launch; 70 an earlier one that 77 descends from (a
+        // single-instance app that took the request).
+        let parent = |pid| match pid {
+            41 => Some(40),
+            77 => Some(70),
+            _ => Some(1),
+        };
+        let window = |id, pid: u32| Window {
+            id,
+            pid,
+            app: format!("App{pid}"),
+            title: String::new(),
+            x: 0.,
+            y: 0.,
+            width: 10.,
+            height: 10.,
+        };
+        let tracked = [70, 40];
+        let new = |w: &Window, app| new_window(w, &[5], 40, &tracked, app, parent);
+        assert!(new(&window(6, 41), None));
+        assert!(new(&window(6, 77), None));
+        // Its own pid counts even if the list couldn't record it.
+        assert!(new_window(&window(6, 40), &[], 40, &[], None, parent));
+        // Listed before, or another app: not this launch's window.
+        assert!(!new(&window(5, 41), None));
+        assert!(!new(&window(6, 90), None));
+        assert!(new(&window(6, 90), Some("App90")));
+        // A refusal of the earlier launch's window stops only this launch.
+        assert_eq!(to_stop(40, 77, parent), [(40, true)]);
+    }
+
+    #[test]
+    fn a_reader_never_sees_the_launched_list_half_written() {
+        let dir = std::env::temp_dir().join(format!("gs-screen-atomic-{}", std::process::id()));
+        let path = dir.join("launched.json");
+        let started = |pid: u32| Some(u64::from(pid));
+        let fill = |list: &mut Vec<Launch>| {
+            list.clear();
+            list.extend((1..=300u32).map(|pid| Launch {
+                pid,
+                started: u64::from(pid),
+            }));
+        };
+        update_at(&path, started, fill);
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = {
+            let (path, done) = (path.clone(), std::sync::Arc::clone(&done));
+            std::thread::spawn(move || {
+                let mut torn = 0;
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    let text = std::fs::read_to_string(&path).unwrap_or_default();
+                    if serde_json::from_str::<Vec<Launch>>(&text).map_or(true, |l| l.len() != 300) {
+                        torn += 1;
+                    }
+                }
+                torn
+            })
+        };
+        for _ in 0..300 {
+            update_at(&path, started, fill);
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        let torn = reader.join().unwrap();
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(torn, 0, "reads saw an empty or partial list");
+        assert!(left.is_empty(), "temporary files left: {left:?}");
     }
 
     #[test]
