@@ -1092,12 +1092,12 @@ impl TerminalView {
     }
 
     /// Paste (⌘V; Ctrl+Shift+V or Shift+Insert off macOS, Ctrl+V too on
-    /// Windows): the clipboard's text to the shell, bracketed when the
-    /// program asked for it; an image and no text is handed over as Ctrl+V on
-    /// macOS while a full-screen program that didn’t ask for pastes runs (the
-    /// alternate screen, without bracketed paste), or else saved for the shell
-    /// and typed as its path so resting the pointer on the path shows the
-    /// picture.
+    /// Windows outside a full-screen program): the clipboard's text to the
+    /// shell, bracketed when the program asked for it; an image and no text is
+    /// handed over as Ctrl+V on macOS while a full-screen program that didn’t
+    /// ask for pastes runs (the alternate screen, without bracketed paste), or
+    /// else saved for the shell and typed as its path so resting the pointer on
+    /// the path shows the picture.
     fn paste(&mut self, _: &keys::Paste, window: &mut Window, cx: &mut Context<Self>) {
         self.drop_first_interrupt(cx);
         let Some(item) = cx.read_from_clipboard() else {
@@ -2125,9 +2125,11 @@ impl Render for TerminalView {
         let path_bounds = self.path_bounds.clone();
         let focus_handle = self.focus_handle.clone();
         let entity = cx.entity();
+        let alt_screen = self.modes().contains(Mode::ALT_SCREEN);
+        let view_id = cx.entity_id();
 
         let grid = canvas(
-            move |bounds, _window, _cx| {
+            move |bounds, window, _cx| {
                 let columns = ((bounds.size.width / cell.width).floor() as usize).max(2);
                 let lines = ((bounds.size.height / cell.height).floor() as usize).max(1);
                 let mut geometry = geometry.borrow_mut();
@@ -2135,6 +2137,12 @@ impl Render for TerminalView {
                 geometry.cell = cell;
                 let resized = geometry.columns != columns || geometry.lines != lines;
                 let mut term = term.lock();
+                // The program may switch screens after render read the mode;
+                // render again so the key context matches what is drawn.
+                // Notifying during prepaint is ignored, so wait for the next frame.
+                if term.mode().contains(Mode::ALT_SCREEN) != alt_screen {
+                    window.on_next_frame(move |_, cx| cx.notify(view_id));
+                }
                 if resized {
                     geometry.columns = columns;
                     geometry.lines = lines;
@@ -2172,7 +2180,7 @@ impl Render for TerminalView {
         let terminal = div()
             .id("terminal")
             .debug_selector(|| "terminal-input".into())
-            .key_context(keys::CONTEXT)
+            .key_context(keys::key_context(alt_screen))
             .track_focus(&self.focus_handle)
             .relative()
             .size_full()
