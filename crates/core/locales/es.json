@@ -1740,6 +1740,7 @@
   "files.viewer.edit_at_change": "Editar el archivo local en esta diferencia",
   "files.viewer.edit_unavailable_commit": "Los diffs de commits del historial no se pueden editar; abre el archivo desde el árbol de archivos",
   "files.viewer.edit_unavailable_missing": "El archivo ya no existe en local",
+  "files.viewer.edit_unavailable_remote": "El archivo está en otra máquina; ábrelo allí",
   "files.viewer.side_local": "Local",
   "files.viewer.side_no_commit": "Sin commit",
   "files.viewer.highlight_title": "Resaltado de diferencias",
