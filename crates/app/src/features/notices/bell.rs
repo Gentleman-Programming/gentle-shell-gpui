@@ -74,11 +74,10 @@ impl RenderOnce for BellTrigger {
             .justify_center()
             .rounded(rems(8. / 16.))
             .cursor_pointer()
-            .text_color(if unread > 0 { ui::fg() } else { ui::muted() })
-            .hover(|s| s.bg(ui::surface_hover()).text_color(ui::fg()))
-            .when(self.open, |d| {
-                d.bg(ui::surface_hover()).text_color(ui::fg())
-            })
+            // Accent like the other title-bar icons; the count badge carries the unread cue.
+            .text_color(ui::accent())
+            .hover(|s| s.bg(ui::surface_hover()))
+            .when(self.open, |d| d.bg(ui::surface_hover()))
             // The open popover sits right under the bell; a tooltip would cover its header.
             .when(!self.open, |d| {
                 d.tooltip(|window, cx| {
