@@ -72,6 +72,9 @@ pub(super) struct Links {
     pub(super) folders: Vec<PathBuf>,
     /// The folders the disk was last asked under.
     asked_in: Vec<PathBuf>,
+    /// The repository root of the first folder inside one (S6), found
+    /// again only when the folders change.
+    root: Option<PathBuf>,
     at: Option<Instant>,
     seen: HashMap<String, Option<Found>>,
     spans: Vec<LinkSpan>,
@@ -97,7 +100,13 @@ impl Links {
             return &self.spans;
         }
         // Other folders name other paths; answers that are up are asked
-        // again.
+        // again. The repository root belongs to the folders.
+        if self.asked_in != self.folders {
+            self.root = self
+                .folders
+                .iter()
+                .find_map(|folder| repository_root(folder));
+        }
         if self.asked_in != self.folders || !fresh {
             self.seen.clear();
         }
@@ -112,6 +121,7 @@ impl Links {
             spans(
                 &link_lines(rows),
                 &self.folders,
+                self.root.as_ref(),
                 dirs::home_dir().as_deref(),
                 &mut self.seen,
             )
@@ -182,6 +192,26 @@ pub(super) fn cut(text: &[char]) -> Readings {
                 (from < to).then_some((from, to))
             }));
     }
+    // S6: the paths of a git diff's header, read against the repository's
+    // root (Orca's `readGitDiffUnprefixedRange`): a line that starts with
+    // `--- `, `+++ `, `diff --git ` (two paths) or a rename or copy header.
+    // Such a reading yields to no reading of the separator regex.
+    for (header, two) in GIT_HEADERS {
+        if !string.starts_with(header) {
+            continue;
+        }
+        let mut from = header.chars().count();
+        while let Some(reading) = git_path(text, from, &readings.paths) {
+            readings.repo_root.push(reading);
+            if !two || text.get(reading.1) != Some(&' ') {
+                break;
+            }
+            from = reading.1 + 1;
+        }
+    }
+    readings
+        .paths
+        .retain(|&(a, b)| !readings.repo_root.iter().any(|&(c, d)| a < d && c < b));
     for found in TOKEN.find_iter(&string) {
         let from = string[..found.start()].chars().count();
         let mut to = from + found.as_str().chars().count();
@@ -195,12 +225,47 @@ pub(super) fn cut(text: &[char]) -> Readings {
         let name = word.split_once(':').map_or(word.as_str(), |(name, _)| name);
         let bare =
             (2..=100).contains(&name.chars().count()) && name.contains('.') && BARE.is_match(&word);
-        let inside = readings.paths.iter().any(|&(a, b)| a < to && from < b);
+        let inside = readings
+            .paths
+            .iter()
+            .chain(&readings.repo_root)
+            .any(|&(a, b)| a < to && from < b);
         if bare && !inside {
             readings.paths.push((from, to));
         }
     }
     readings
+}
+
+/// S6: the path a git header names at `from`, as Orca reads it: to the end
+/// of the separator regex's reading there, else to the next space without
+/// what only trails. A git prefix is left off; a path without one is read
+/// as is.
+fn git_path(text: &[char], from: usize, paths: &[(usize, usize)]) -> Option<(usize, usize)> {
+    if text.get(from).is_none_or(|c| c.is_whitespace()) {
+        return None;
+    }
+    let to = paths
+        .iter()
+        .find(|&&(start, _)| start == from)
+        .map_or_else(
+            || {
+                let end = from
+                    + text[from..]
+                        .iter()
+                        .position(|c| c.is_whitespace())
+                        .unwrap_or(text.len() - from);
+                let mut to = end;
+                while to > from && TRAILS.contains(&text[to - 1]) {
+                    to -= 1;
+                }
+                Some(to)
+            },
+            |&(_, end)| Some(end),
+        )?;
+    let prefix = matches!(text.get(from..from + 2), Some(&[c, '/']) if GIT_PREFIX.contains(&c));
+    let from = from + if prefix { 2 } else { 0 };
+    (from < to).then_some((from, to))
 }
 /// A path from its root: '~', a separator, '.' or '..', a drive letter or a
 /// word, then a separator; path characters; a line and a column.
@@ -220,6 +285,20 @@ static TOKEN: LazyLock<Regex> =
 /// The scheme a match sits in.
 static SCHEME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z][A-Za-z0-9+.-]*:").unwrap());
+/// The headers of a git diff whose path is read against the repository's
+/// root, and whether the line names two paths (S6).
+const GIT_HEADERS: [(&str, bool); 7] = [
+    ("--- ", false),
+    ("+++ ", false),
+    ("diff --git ", true),
+    ("rename from ", false),
+    ("rename to ", false),
+    ("copy from ", false),
+    ("copy to ", false),
+];
+/// The prefixes git puts before a diff's paths (Orca's
+/// `GIT_DIFF_PATH_PREFIX_PATTERN`).
+const GIT_PREFIX: [char; 8] = ['a', 'b', 'c', 'i', 'o', 'w', '1', '2'];
 const LEADS: [char; 5] = ['(', '[', '{', '"', '\''];
 const TRAILS: [char; 9] = [')', ']', '}', '"', '\'', ',', ';', '.', ':'];
 
@@ -230,12 +309,25 @@ fn is_web_page(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"))
 }
 
-/// The links of `lines` under `folders`: each reading that names
-/// something on disk, with the cells it is drawn on. `seen` is the disk's
-/// answer to each candidate asked before.
+/// S6: the repository root of `folder`: the topmost of its folders that
+/// holds a `.git` entry, or none outside a repository. Found by the entry
+/// alone: git never runs at link time.
+fn repository_root(folder: &Path) -> Option<PathBuf> {
+    folder
+        .ancestors()
+        .filter(|dir| dir.join(".git").exists())
+        .map(Path::to_path_buf)
+        .last()
+}
+
+/// The links of `lines` under `folders`, and under the repository's `root`
+/// for the readings of a diff's header: each reading that names something
+/// on disk, with the cells it is drawn on. `seen` is the disk's answer to
+/// each candidate asked before.
 pub(super) fn spans(
     lines: &[LogicalLine],
     folders: &[PathBuf],
+    root: Option<&PathBuf>,
     home: Option<&Path>,
     seen: &mut HashMap<String, Option<Found>>,
 ) -> Vec<LinkSpan> {
@@ -244,8 +336,23 @@ pub(super) fn spans(
     // its readings feed the row joins.
     let readings: Vec<Readings> = lines.iter().map(|line| cut(&line.text)).collect();
     for (line, readings) in lines.iter().zip(&readings) {
-        for &(from, to) in &readings.paths {
-            link(&mut spans, line, from, to, folders, home, seen);
+        for reading in &readings.paths {
+            link(&mut spans, line, *reading, folders, None, home, seen);
+        }
+        // S6: a diff header's path is read against the root alone: no root,
+        // no link.
+        for reading in &readings.repo_root {
+            if let Some(root) = root {
+                link(
+                    &mut spans,
+                    line,
+                    *reading,
+                    std::slice::from_ref(root),
+                    Some(root),
+                    home,
+                    seen,
+                );
+            }
         }
     }
     // S5: a TUI wraps a line itself, so the row carries no wrap flag, and
@@ -314,19 +421,27 @@ pub(super) fn spans(
     spans
 }
 
-/// A candidate `text[from..to]` of a line, as a link when it exists on disk.
+/// A candidate, the line's `reading` `(from, to)`, as a link when it exists
+/// on disk in one of `folders`. The disk's answers are kept by candidate; one
+/// read under `against` (the repository's root) is kept under that base too,
+/// so the same words read under the pane's folders are another candidate.
 fn link(
     spans: &mut Vec<LinkSpan>,
     line: &LogicalLine,
-    from: usize,
-    to: usize,
+    reading: (usize, usize),
     folders: &[PathBuf],
+    against: Option<&Path>,
     home: Option<&Path>,
     seen: &mut HashMap<String, Option<Found>>,
 ) {
+    let (from, to) = reading;
     let candidate: String = line.text[from..to].iter().collect();
+    let key = match against {
+        Some(root) => format!("{candidate}\0{}", root.display()),
+        None => candidate.clone(),
+    };
     let found = seen
-        .entry(candidate.clone())
+        .entry(key)
         .or_insert_with(|| probe(&candidate, folders, home))
         .clone();
     let Some((path, number, dir)) = found else {
@@ -512,11 +627,23 @@ mod tests {
 
     /// What a line links: where each link points.
     fn linked(text: &str, cwd: &PathBuf) -> Vec<PathBuf> {
+        linked_at(text, cwd, None)
+    }
+
+    /// What a line links, read in `cwd` and, for a diff header, against
+    /// the repository's `root`.
+    fn linked_at(text: &str, cwd: &PathBuf, root: Option<&PathBuf>) -> Vec<PathBuf> {
         let mut seen = HashMap::new();
-        spans(&[line(text)], std::slice::from_ref(cwd), None, &mut seen)
-            .iter()
-            .map(|span| span.path.clone())
-            .collect()
+        spans(
+            &[line(text)],
+            std::slice::from_ref(cwd),
+            root,
+            None,
+            &mut seen,
+        )
+        .iter()
+        .map(|span| span.path.clone())
+        .collect()
     }
 
     /// What a line's readings say, as written.
@@ -567,6 +694,7 @@ mod tests {
             spans(
                 &[row(first, 0), row(rest, 1)],
                 std::slice::from_ref(&PathBuf::from("/nowhere")),
+                None,
                 Some(&home),
                 &mut seen,
             )
@@ -689,6 +817,7 @@ mod tests {
             &[line("src/main.rs, docs/guide.md and shared.txt")],
             &folders,
             None,
+            None,
             &mut seen,
         );
         assert_eq!(
@@ -713,6 +842,7 @@ mod tests {
         let spans = spans(
             &[line("~/notes.txt")],
             std::slice::from_ref(&PathBuf::from("/nowhere")),
+            None,
             Some(&home),
             &mut seen,
         );
@@ -742,7 +872,7 @@ mod tests {
             ],
         };
         let mut seen = HashMap::new();
-        let spans = spans(&[folded], std::slice::from_ref(&dir), None, &mut seen);
+        let spans = spans(&[folded], std::slice::from_ref(&dir), None, None, &mut seen);
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].path, dir.join("ab/cd.rs"));
         assert_eq!(spans[0].parts, [(0, 3, 3), (1, 0, 5)]);
@@ -784,6 +914,7 @@ mod tests {
             let spans = spans(
                 &[row(&format!("{first}  ctrl+o to expand"), 0), row(&rest, 1)],
                 std::slice::from_ref(&PathBuf::from("/nowhere")),
+                None,
                 Some(&home),
                 &mut seen,
             );
@@ -820,6 +951,7 @@ mod tests {
         let spans = spans(
             &[row(first, 0), row(rest, 1)],
             std::slice::from_ref(&PathBuf::from("/nowhere")),
+            None,
             Some(&home),
             &mut seen,
         );
@@ -859,6 +991,7 @@ mod tests {
         let spans = spans(
             &lines,
             std::slice::from_ref(&PathBuf::from("/nowhere")),
+            None,
             Some(&home),
             &mut seen,
         );
@@ -888,6 +1021,7 @@ mod tests {
             spans(
                 &[row(first, 0), row(rest, 1)],
                 std::slice::from_ref(&PathBuf::from("/nowhere")),
+                None,
                 Some(&home),
                 &mut seen,
             )
@@ -925,6 +1059,7 @@ mod tests {
                 &two_rows(first, rest),
                 std::slice::from_ref(&dir),
                 None,
+                None,
                 &mut seen,
             )
         };
@@ -958,6 +1093,7 @@ mod tests {
         let spans = spans(
             &[line(&text)],
             std::slice::from_ref(&PathBuf::from("/nowhere")),
+            None,
             Some(&home),
             &mut seen,
         );
@@ -999,5 +1135,186 @@ mod tests {
             file("a/notes", None, true).target(),
             Target::Reveal(PathBuf::from("a/notes"))
         );
+    }
+
+    /// A temporary git repository holding `files`, or `None` without `git`
+    /// (the test skips with a message).
+    fn repository(name: &str, files: &[&str]) -> Option<PathBuf> {
+        if std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("skip: git is not on PATH");
+            return None;
+        }
+        let dir = folder(name, files);
+        let init = std::process::Command::new("git")
+            .current_dir(&dir)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(init.success(), "git init");
+        Some(dir)
+    }
+
+    /// S6: a diff's `a/` and `b/` paths are read against the repository's
+    /// root: from the root, and from a subfolder of the repository that
+    /// does not hold the path (the point of the step); the same from `---`
+    /// and `+++`; a line suffix is kept; a path without a prefix is read as
+    /// is.
+    #[test]
+    fn a_git_diff_header_links_its_paths_at_the_repository_root() {
+        let Some(root) = repository("diffroot", &["src/main.rs", "crates/app/src/lib.rs"]) else {
+            return;
+        };
+        let file = root.join("src/main.rs");
+        assert_eq!(
+            linked_at("diff --git a/src/main.rs b/src/main.rs", &root, Some(&root)),
+            [file.clone(), file.clone()]
+        );
+        let sub = root.join("crates/app");
+        assert_eq!(
+            linked_at("diff --git a/src/main.rs b/src/main.rs", &sub, Some(&root)),
+            [file.clone(), file.clone()],
+            "the pane's folder does not hold the path: the root does"
+        );
+        for text in ["--- a/src/main.rs", "+++ b/src/main.rs", "--- src/main.rs"] {
+            assert_eq!(
+                linked_at(text, &sub, Some(&root)),
+                std::slice::from_ref(&file),
+                "{text}"
+            );
+        }
+        let mut seen = HashMap::new();
+        let spans = spans(
+            &[line("+++ b/src/main.rs:12")],
+            std::slice::from_ref(&sub),
+            Some(&root),
+            None,
+            &mut seen,
+        );
+        assert_eq!(spans.len(), 1);
+        assert_eq!((spans[0].path.clone(), spans[0].line), (file, Some(12)));
+        // Under the pane's folder alone the same words name nothing.
+        assert_eq!(
+            linked_at("diff --git a/src/main.rs b/src/main.rs", &sub, None),
+            Vec::<PathBuf>::new()
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// S6: a rename or copy header links each of its two files, from a
+    /// subfolder of the repository.
+    #[test]
+    fn a_rename_header_links_each_file() {
+        let Some(root) = repository("rename", &["old/name.rs", "new/name.rs"]) else {
+            return;
+        };
+        let sub = root.join("crates");
+        std::fs::create_dir_all(&sub).unwrap();
+        for (text, file) in [
+            ("rename from old/name.rs", "old/name.rs"),
+            ("rename to new/name.rs", "new/name.rs"),
+            ("copy from old/name.rs", "old/name.rs"),
+            ("copy to new/name.rs", "new/name.rs"),
+        ] {
+            assert_eq!(
+                linked_at(text, &sub, Some(&root)),
+                [root.join(file)],
+                "{text}"
+            );
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// S6: a diff's path that exists neither under the pane's folders nor
+    /// at the root is no link; outside a repository (a plain folder) a diff
+    /// header makes none, and no folder of a plain tree has a root.
+    #[test]
+    fn a_diff_path_that_exists_nowhere_is_no_link_and_no_repository_makes_none() {
+        let Some(root) = repository("diffmissing", &["src/main.rs"]) else {
+            return;
+        };
+        for text in [
+            "diff --git a/missing.rs b/missing.rs",
+            "--- a/missing.rs",
+            "rename to gone.rs",
+        ] {
+            assert_eq!(
+                linked_at(text, &root, Some(&root)),
+                Vec::<PathBuf>::new(),
+                "{text}"
+            );
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+
+        let plain = folder("nogit", &["src/main.rs"]);
+        let sub = plain.join("src");
+        assert_eq!(repository_root(&sub), None);
+        assert_eq!(
+            linked_at("diff --git a/src/main.rs b/src/main.rs", &sub, None),
+            Vec::<PathBuf>::new()
+        );
+        std::fs::remove_dir_all(&plain).unwrap();
+    }
+
+    /// S6: the repository root of a folder is found by the `.git` entry, the
+    /// topmost one: a subfolder's root is the repository's, and a repository
+    /// inside another yields the outer one.
+    #[test]
+    fn the_repository_root_is_the_topmost_folder_holding_git() {
+        let Some(root) = repository("rootfind", &[]) else {
+            return;
+        };
+        assert_eq!(repository_root(&root), Some(root.clone()));
+        let sub = root.join("a/b");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert_eq!(repository_root(&sub), Some(root.clone()));
+        let inner = root.join("a/inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        let init = std::process::Command::new("git")
+            .current_dir(&inner)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(init.success(), "git init");
+        assert_eq!(repository_root(&inner), Some(root.clone()));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// S6: a diff header's path is one reading, in the repo-root bucket
+    /// alone: the separator regex's reading of the same words yields to it,
+    /// so the link is one, also when a folder `a/` at the root holds the path
+    /// too. A path that is not in a header stays a reading as written.
+    #[test]
+    fn a_diff_headers_path_is_one_reading_in_the_repo_root_bucket_alone() {
+        let chars: Vec<char> = "diff --git a/src/main.rs b/src/main.rs".chars().collect();
+        let readings = cut(&chars);
+        assert_eq!(readings.paths, Vec::<(usize, usize)>::new());
+        assert_eq!(readings.repo_root, [(13, 24), (27, 38)]);
+        let chars: Vec<char> = "rename from name.rs".chars().collect();
+        assert_eq!(cut(&chars).repo_root, [(12, 19)]);
+        for text in ["see a/src/main.rs", "the diff --git a/src/main.rs"] {
+            let readings = cut(&text.chars().collect::<Vec<_>>());
+            assert!(readings.repo_root.is_empty(), "{text}");
+            assert_eq!(shown(text), ["a/src/main.rs"], "{text}");
+        }
+
+        let Some(root) = repository("onebucket", &["src/main.rs", "a/src/main.rs"]) else {
+            return;
+        };
+        let mut seen = HashMap::new();
+        let spans = spans(
+            &[line("--- a/src/main.rs")],
+            std::slice::from_ref(&root),
+            Some(&root),
+            None,
+            &mut seen,
+        );
+        assert_eq!(spans.len(), 1, "one link, not one per bucket");
+        assert_eq!(spans[0].path, root.join("src/main.rs"));
+        assert_eq!(spans[0].parts, [(0, 6, 11)]);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
