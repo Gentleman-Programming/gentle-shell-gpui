@@ -5,11 +5,12 @@
 //! alone; and nothing here fails a caller: a capture that cannot be written
 //! is dropped, as the extension drops it.
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use gentle_core::prompt_history::{
     drain::{self, Entry},
@@ -26,25 +27,46 @@ const PROJECTS: &str = "projects";
 const REGISTRY: &str = "registry.json";
 const HIDDEN: &str = "hidden.json";
 
+/// One lock for this process's writes to the stores, held by the app's
+/// append and by its rewrites (a sweep, a compaction): what the app
+/// appends while a file is rewritten is carried, never lost. Another
+/// process writing the same files (the TUI, a second app) is not
+/// coordinated by it; what it appends past a carry's read depends on its
+/// own timing, as before.
+static WRITES: Mutex<()> = Mutex::new(());
+
+/// The lock of one store's hide list, held across a whole update so two
+/// concurrent hides never lose a tombstone.
+static HIDE_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+
+fn hide_lock(root: &Path) -> Arc<Mutex<()>> {
+    let locks = HIDE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    Arc::clone(locks.lock().unwrap().entry(root.to_path_buf()).or_default())
+}
+
 /// What the store takes: a prompt with text, not a `/command`.
 fn worth_capturing(text: &str) -> bool {
     !(identity::trim(text).is_empty() || record::is_likely_command(text))
 }
 
-/// Remember a prompt just sent from `cwd`, when capture is on. The policy
-/// is read per prompt, as the extension reads it, so turning capture off
-/// stops new prompts at once; files already stored stay.
-pub(super) fn capture(cwd: &Path, text: &str) {
+/// Remember a prompt just sent from `cwd`. `allowed` is the capture
+/// preference as it read when the prompt was submitted: decided there,
+/// before this runs off the UI thread, a prompt sent while capture is off
+/// is never saved by a later opt-in. Files already stored stay.
+pub(super) fn capture(cwd: &Path, text: &str, allowed: bool) {
     if !worth_capturing(text) {
         return;
     }
-    capture_in(&super::roots::stores(), cwd, text, super::now_ms());
+    capture_in(&super::roots::stores(), cwd, text, super::now_ms(), allowed);
 }
 
 /// The same over given stores: the prompt goes to the Gentle Shell store
 /// alone, the Pi store being read-only for the app; the preference, which
 /// both stores share, still decides.
-fn capture_in(stores: &Stores, cwd: &Path, text: &str, now_ms: u64) {
+fn capture_in(stores: &Stores, cwd: &Path, text: &str, now_ms: u64, allowed: bool) {
+    if !allowed {
+        return;
+    }
     if !policy::resolve(&stores.shell.config).enabled {
         return;
     }
@@ -63,6 +85,9 @@ fn append_capture(
     // What the extension's writer does before its first line: the legacy
     // stores move once, the folder is seeded once.
     init::before_capture(root, cwd, agent);
+    let _guard = WRITES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     ensure_registry_entry(root, cwd)?;
     let path = capture_file(&project_dir(root, cwd));
     append_bytes(&path, record::capture_line(text, now_ms).as_bytes())
@@ -119,7 +144,16 @@ fn project_hash_long(cwd: &Path) -> String {
 
 fn hash_path(cwd: &Path, chars: usize) -> String {
     let canonical = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-    sha256_hex(canonical.to_string_lossy().as_bytes())[..chars].to_string()
+    sha256_hex(path_key(&canonical).as_bytes())[..chars].to_string()
+}
+
+/// The text a folder is hashed by: its path, without the verbatim prefix
+/// (`\\?\`) Windows gives a resolved long path, so the key is the one the
+/// extension's side computes from the plain spelling. Pure, to be tested
+/// on every platform.
+fn path_key(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
 }
 
 pub(super) fn sha256_hex(bytes: &[u8]) -> String {
@@ -362,6 +396,7 @@ pub(super) fn global_files(roots: &[&Path]) -> Vec<StoreFile> {
     files
 }
 /// `hidden.json`: the keys of deleted prompts, when the file can be trusted.
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum Hidden {
     Trusted(HashSet<String>),
     Untrusted,
@@ -397,6 +432,9 @@ pub(super) fn sweep(root: &Path, scope: Scope, cwd: &Path, text: &str) -> Sweep 
 /// Sweep each file; a missing one is skipped and any other failure counted.
 fn sweep_paths(paths: Vec<PathBuf>, key: &str) -> Sweep {
     let mut sweep = Sweep::default();
+    let _guard = WRITES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     for path in paths {
         match sweep_file(&path, key) {
             Ok(0) => {}
@@ -448,17 +486,18 @@ fn sweep_file(path: &Path, key: &str) -> io::Result<usize> {
     old.seek(SeekFrom::Start(complete as u64))?;
     old.read_to_end(&mut carried)?;
     if !carried.is_empty() {
-        carry(path, &carried);
+        carry(path, &carried)?;
     }
     Ok(removed)
 }
 
 /// Bytes appended to the old inode after its rewrite: into the new file,
 /// or, when that fails, into a carry file beside it after its torn last
-/// line is trimmed.
-fn carry(path: &Path, carried: &[u8]) {
+/// line is trimmed. Fails when neither could be written, so the caller
+/// counts the prompt as not recovered.
+fn carry(path: &Path, carried: &[u8]) -> io::Result<()> {
     if append_bytes(path, carried).is_ok() {
-        return;
+        return Ok(());
     }
     trim_torn_tail(path);
     let mut text = carried.to_vec();
@@ -471,7 +510,7 @@ fn carry(path: &Path, carried: &[u8]) {
         std::process::id(),
         super::now_ms()
     ));
-    let _ = super::write_new_private(&path.with_file_name(name), &text);
+    super::write_new_private(&path.with_file_name(name), &text)
 }
 
 /// Cut what follows the last complete line of the file.
@@ -496,6 +535,8 @@ fn trim_torn_tail(path: &Path) {
 /// written atomically and for this user alone. Fails while the file
 /// cannot be trusted, so a hidden prompt never resurfaces.
 pub(super) fn hide(root: &Path, text: &str) -> io::Result<()> {
+    let lock = hide_lock(root);
+    let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut keys = hidden_list(root)?;
     let key = identity::tombstone_key(&sha256_hex(identity::identity(text).as_bytes()));
     identity::hide_key(&mut keys, key);
@@ -503,8 +544,9 @@ pub(super) fn hide(root: &Path, text: &str) -> io::Result<()> {
     replace_private(&root.join(HIDDEN), &written)
 }
 
-/// `hidden.json` as written, oldest first; `Err" when it cannot be read
-/// or is not an array of strings.
+/// `hidden.json` as written, oldest first; `Err` when it cannot be read
+/// or holds anything but strings: an entry that is not a key means the
+/// file is not the one this writes, so none of it is trusted.
 fn hidden_list(root: &Path) -> io::Result<Vec<String>> {
     let raw = match fs::read_to_string(root.join(HIDDEN)) {
         Ok(raw) => raw,
@@ -516,14 +558,15 @@ fn hidden_list(root: &Path) -> io::Result<Vec<String>> {
     else {
         return Err(io::Error::other("the hide list is not an array"));
     };
-    Ok(items
+    items
         .into_iter()
-        .filter_map(|item| {
+        .map(|item| {
             item.as_str()
                 .filter(|key| !key.is_empty())
                 .map(str::to_string)
+                .ok_or_else(|| io::Error::other("the hide list holds something else than a key"))
         })
-        .collect())
+        .collect()
 }
 
 /// `hidden.json`: the keys of deleted prompts, when the file can be trusted.
@@ -601,6 +644,9 @@ pub(super) fn compact(root: &Path, cwd: &Path, own: &Path) -> Compacted {
 /// is a file under its `gc` name, which every reader still drains while
 /// it lasts; a file that cannot be opened or claimed is left alone.
 fn compact_files(dir: &Path, tail: Vec<PathBuf>, hidden: &HashSet<String>) -> usize {
+    let _guard = WRITES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let stamp = format!("{}-{}", std::process::id(), super::now_ms());
     let mut claimed = Vec::new();
     for path in tail {
@@ -861,7 +907,7 @@ mod tests {
         let project = temp("two-stores-project");
         fs::create_dir_all(&project).unwrap();
 
-        capture_in(&stores, &project, "Fix the test", 5);
+        capture_in(&stores, &project, "Fix the test", 5, true);
 
         assert_eq!(
             stored_texts(&shell, &project),
@@ -878,7 +924,7 @@ mod tests {
             "the Pi store gets no registry entry"
         );
         policy::write(&config, Policy::Off).unwrap();
-        capture_in(&stores, &project, "Not stored", 6);
+        capture_in(&stores, &project, "Not stored", 6, true);
         assert_eq!(
             stored_texts(&shell, &project),
             ["Fix the test"],
@@ -895,7 +941,7 @@ mod tests {
         let project = temp("one-store-project");
         fs::create_dir_all(&project).unwrap();
 
-        capture_in(&stores, &project, "Fix the test", 5);
+        capture_in(&stores, &project, "Fix the test", 5, true);
 
         assert_eq!(stored_texts(&root, &project), ["Fix the test"]);
         assert_eq!(read_registry(&root).len(), 1);
@@ -1087,7 +1133,7 @@ mod tests {
         let file = root.join("capture.jsonl");
         fs::write(&file, entry_line(1.0, "kept", Some(1.0))).unwrap();
 
-        carry(&file, b"late\n");
+        carry(&file, b"late\n").unwrap();
 
         assert_eq!(
             fs::read_to_string(&file).unwrap(),
@@ -1096,7 +1142,7 @@ mod tests {
         let blocked = root.join("as-folder.jsonl");
         fs::create_dir_all(&blocked).unwrap();
 
-        carry(&blocked, b"torn");
+        carry(&blocked, b"torn").unwrap();
 
         let carried: Vec<PathBuf> = fs::read_dir(&root)
             .unwrap()
@@ -1350,6 +1396,156 @@ mod tests {
             .collect();
 
         assert_eq!(texts, ["newer file", "older file"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_capture_refused_at_submit_writes_nothing_however_the_preference_reads() {
+        let (stores, pi, shell, config) = two_stores("refused", false);
+        let project = temp("refused-project");
+        fs::create_dir_all(&project).unwrap();
+
+        capture_in(&stores, &project, "Not stored", 6, false);
+
+        assert!(
+            !shell.join(REGISTRY).exists() && !shell.join(PROJECTS).exists(),
+            "the decision at submit decides, though the preference is on"
+        );
+        capture_in(&stores, &project, "Stored", 7, true);
+        assert_eq!(stored_texts(&shell, &project), ["Stored"]);
+        for dir in [pi, shell, config, project] {
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_windows_verbatim_path_is_hashed_like_its_plain_spelling() {
+        let plain = Path::new(r"C:\repo");
+
+        assert_eq!(project_hash(Path::new(r"\\?\C:\repo")), project_hash(plain));
+        assert_eq!(path_key(Path::new(r"\\?\C:\repo")), r"C:\repo");
+        assert_eq!(path_key(plain), r"C:\repo");
+        assert_eq!(
+            path_key(Path::new("/repo")),
+            "/repo",
+            "a POSIX path as it is"
+        );
+    }
+
+    #[test]
+    fn a_prompt_appended_while_a_sweep_rewrites_the_file_is_not_lost() {
+        let root = temp("race-root");
+        let cwd = temp("race-cwd");
+        let agent = temp("race-agent");
+        fs::create_dir_all(&agent).unwrap();
+        fs::create_dir_all(&cwd).unwrap();
+        append_capture(&root, &cwd, &agent, "go", 0).unwrap();
+        let file = capture_file(&project_dir(&root, &cwd));
+        let key = identity::identity("go");
+        const ROUNDS: usize = 300;
+
+        let writer = {
+            let (root, cwd, agent) = (root.clone(), cwd.clone(), agent.clone());
+            std::thread::spawn(move || {
+                for n in 0..ROUNDS {
+                    append_capture(&root, &cwd, &agent, &format!("late {n}"), n as u64).unwrap();
+                }
+            })
+        };
+        for _ in 0..ROUNDS {
+            append_bytes(&file, record::capture_line("go", 0).as_bytes()).unwrap();
+            sweep_paths(vec![file.clone()], &key);
+        }
+        writer.join().unwrap();
+        sweep_paths(vec![file], &key);
+
+        let texts = stored_texts(&root, &cwd);
+        assert_eq!(texts.len(), ROUNDS, "every appended prompt is kept");
+        assert!(texts.iter().all(|text| text.starts_with("late ")));
+        for dir in [root, cwd, agent] {
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_recovery_that_cannot_write_reports_failure() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = temp("recovery-root");
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("capture.jsonl");
+        fs::write(&file, entry_line(1.0, "kept", Some(1.0))).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o400)).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let result = carry(&file, b"late\n");
+
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(result.is_err(), "the recovery is reported, not dropped");
+        assert_eq!(
+            fs::read_dir(&root).unwrap().count(),
+            1,
+            "nothing could be written"
+        );
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            entry_line(1.0, "kept", Some(1.0))
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn concurrent_hides_of_distinct_prompts_keep_every_tombstone() {
+        let root = temp("concurrent-hides");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join(HIDDEN), "[]").unwrap();
+        const THREADS: usize = 8;
+        const EACH: usize = 25;
+
+        let threads: Vec<_> = (0..THREADS)
+            .map(|n| {
+                let root = root.clone();
+                std::thread::spawn(move || {
+                    for i in 0..EACH {
+                        hide(&root, &format!("prompt {n}-{i}")).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+
+        let Hidden::Trusted(hidden) = read_hidden(&root) else {
+            panic!("trusted")
+        };
+        for n in 0..THREADS {
+            for i in 0..EACH {
+                assert!(
+                    is_hidden(&hidden, &format!("prompt {n}-{i}")),
+                    "prompt {n}-{i} keeps its tombstone"
+                );
+            }
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_hide_list_holding_something_else_than_a_key_is_not_trusted() {
+        let root = temp("mixed-hidden");
+        fs::create_dir_all(&root).unwrap();
+
+        fs::write(root.join(HIDDEN), "[123]").unwrap();
+        assert_eq!(read_hidden(&root), Hidden::Untrusted);
+
+        fs::write(root.join(HIDDEN), "[]").unwrap();
+        assert_eq!(read_hidden(&root), Hidden::Trusted(HashSet::new()));
+
+        fs::write(root.join(HIDDEN), r#"["key", "sha256:old"]"#).unwrap();
+        let Hidden::Trusted(hidden) = read_hidden(&root) else {
+            panic!("trusted")
+        };
+        assert_eq!(hidden.len(), 2);
         fs::remove_dir_all(&root).unwrap();
     }
 
