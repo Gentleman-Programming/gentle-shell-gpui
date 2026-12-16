@@ -1071,29 +1071,55 @@ impl Render for Workspace {
                                                 // dispatches no leave, so a pointer
                                                 // leaving through the sidebar would
                                                 // hold the freeze forever. The flag it
-                                                // does flip, delivered each paint,
-                                                // stands in for the event — and macOS,
-                                                // the only platform whose "hovered"
-                                                // reads window focus instead of the
-                                                // pointer, never runs here, its exits
-                                                // arriving as the event. Deferred,
-                                                // because a notify during paint is
-                                                // dropped.
-                                                #[cfg(not(target_os = "macos"))]
+                                                // does flip, read each paint, stands
+                                                // in for the event — on Windows only:
+                                                // macOS's own "hovered" reads window
+                                                // focus instead of the pointer, and
+                                                // Linux delivers the exit event
+                                                // itself, an X11 crossing under
+                                                // another client's grab unable to keep
+                                                // the flag truthful. The mark the
+                                                // exit event's handler lays is
+                                                // bookkeeping a paint can do inline,
+                                                // whatever is held; the release it
+                                                // owes is deferred — a notify during
+                                                // paint is dropped — and only while a
+                                                // hover-held freeze is outstanding: a
+                                                // drag's freeze waits for the drag's
+                                                // own mouse-up, and with nothing held
+                                                // the mark alone is all it takes, so a
+                                                // repaint while the pointer is
+                                                // elsewhere defers nothing. Out of the
+                                                // test build: the test window's
+                                                // platform cannot simulate the hover
+                                                // state, so its paints would report
+                                                // the pointer gone and release every
+                                                // freeze the tests engage.
+                                                #[cfg(all(target_os = "windows", not(test)))]
                                                 if !window.is_window_hovered() {
-                                                    let unhovered =
-                                                        workspace_for_bounds.clone();
-                                                    let active = window.is_window_active();
-                                                    window.defer(cx, move |_, cx| {
-                                                        let _ = unhovered.update(
-                                                            cx,
-                                                            |this, cx| {
-                                                                this.workspace_order_window_unhovered(
-                                                                    active, cx,
-                                                                )
-                                                            },
-                                                        );
-                                                    });
+                                                    let report = workspace_for_bounds
+                                                        .update(cx, |this, _| {
+                                                            this.workspace_order_pointer_left();
+                                                            this.workspace_order_view.holds()
+                                                                && !this
+                                                                    .workspace_order_view
+                                                                    .drag_active()
+                                                        })
+                                                        .unwrap_or(false);
+                                                    if report {
+                                                        let unhovered =
+                                                            workspace_for_bounds.clone();
+                                                        window.defer(cx, move |_, cx| {
+                                                            let _ = unhovered.update(
+                                                                cx,
+                                                                |this, cx| {
+                                                                    this.workspace_order_window_unhovered(
+                                                                        cx,
+                                                                    )
+                                                                },
+                                                            );
+                                                        });
+                                                    }
                                                 }
                                                 let settle = workspace_for_bounds
                                                     .update(cx, |this, _| {
@@ -1722,6 +1748,16 @@ pub(super) mod tests {
         }
     }
 
+    /// A window with no content, to take the focus from the workspace's
+    /// window the way another application does.
+    struct Unfocused;
+
+    impl Render for Unfocused {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full()
+        }
+    }
+
     /// An empty vertical-tabs workspace under [`DragProbe`], its root focus
     /// holding the keyboard as a real empty workspace does.
     fn probed_vertical_workspace(
@@ -1996,10 +2032,11 @@ pub(super) mod tests {
     /// and dispatches no leave, so a pointer leaving through the sidebar
     /// would hold the freeze forever — no hover or exit ever reports the
     /// panel again. Each paint of the panel reports the flag instead, and
-    /// the active window losing the pointer takes the exit event's path.
-    /// gpui's test window cannot simulate the platform's hover state (its
-    /// platform window reports neither the pointer nor activation), so
-    /// this drives the report a paint would deliver.
+    /// a window losing the pointer takes the exit event's path, focused or
+    /// not. gpui's test window cannot simulate the platform's hover state
+    /// (its platform window reports the pointer as never over it), and
+    /// the paint that delivers the report is compiled out of the test
+    /// build, so this drives the report directly.
     #[gpui::test]
     fn a_window_reporting_the_pointer_gone_releases_the_freeze_without_an_exit_event(
         cx: &mut TestAppContext,
@@ -2031,6 +2068,14 @@ pub(super) mod tests {
             cx.run_until_parked();
         };
         assert_eq!(drawn(&cx), vec![0, 1]);
+        // A report with no freeze held is a no-op: nothing is held to
+        // release, and the drawn order keeps following the fresh one.
+        cx.update(|_, cx| workspace.update(cx, |ws, cx| ws.workspace_order_window_unhovered(cx)));
+        assert_eq!(
+            drawn(&cx),
+            vec![0, 1],
+            "a report with no freeze held releases nothing"
+        );
         // The pointer moves onto the tab sidebar: the drawn order freezes.
         let panel = cx
             .debug_bounds("tabs-slide-row")
@@ -2046,9 +2091,7 @@ pub(super) mod tests {
         // The window reports the pointer gone — no exit event, the report
         // each paint delivers on Windows — and the freeze releases: rows
         // move again behind a pointer in another window.
-        cx.update(|_, cx| {
-            workspace.update(cx, |ws, cx| ws.workspace_order_window_unhovered(true, cx))
-        });
+        cx.update(|_, cx| workspace.update(cx, |ws, cx| ws.workspace_order_window_unhovered(cx)));
         assert_eq!(
             drawn(&cx),
             vec![1, 0],
@@ -2078,36 +2121,47 @@ pub(super) mod tests {
             "the pointer's return freezes the rows as they are on screen"
         );
 
-        // A window that is not the active one reports nothing — and
-        // neither does the headless window a test drives, which reports
-        // neither the pointer nor activation — so it releases no freeze
-        // nothing else will.
-        cx.update(|_, cx| {
-            workspace.update(cx, |ws, cx| ws.workspace_order_window_unhovered(false, cx))
+        // The window loses focus to another app — an unfocused window is
+        // when the sorted order matters most, and Windows keeps reporting
+        // the pointer gone on its paints — so its report releases all
+        // the same, with nothing held back for the focus it lost.
+        let other = cx.update(|_, cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| Unfocused))
+                .unwrap()
+                .0
         });
+        cx.update(|_, cx| {
+            other
+                .update(cx, |_, window, _| window.activate_window())
+                .unwrap();
+        });
+        cx.run_until_parked();
+        assert!(
+            !cx.update(|window, _| window.is_window_active()),
+            "another window holds the focus"
+        );
+        cx.update(|_, cx| workspace.update(cx, |ws, cx| ws.workspace_order_window_unhovered(cx)));
         cx.update(|_, cx| workspace.update(cx, |ws, _| ws.spaces[0].last_active = 70));
         assert_eq!(
             drawn(&cx),
-            vec![1, 0],
-            "an inactive window's report holds the freeze"
+            vec![0, 1],
+            "an unfocused window's report releases the freeze too"
         );
 
-        // A drag's freeze is not the hover's to release: the drag's own
+        // A drag's freeze is not the report's to release: the drag's own
         // mouse-up paths end it, so the report holds it until then.
         cx.update(|_, cx| {
             workspace.update(cx, |ws, cx| ws.workspace_order_drag_over_panel(true, cx))
         });
-        cx.update(|_, cx| {
-            workspace.update(cx, |ws, cx| ws.workspace_order_window_unhovered(true, cx))
-        });
-        cx.update(|_, cx| workspace.update(cx, |ws, _| ws.spaces[0].last_active = 80));
+        cx.update(|_, cx| workspace.update(cx, |ws, cx| ws.workspace_order_window_unhovered(cx)));
+        cx.update(|_, cx| workspace.update(cx, |ws, _| ws.spaces[1].last_active = 80));
         assert_eq!(
             drawn(&cx),
-            vec![1, 0],
+            vec![0, 1],
             "the report holds a drag's freeze until the drag ends"
         );
         cx.update(|_, cx| workspace.update(cx, |ws, cx| ws.workspace_order_drag_ended(false, cx)));
-        assert_eq!(drawn(&cx), vec![0, 1], "the drag's end releases the freeze");
+        assert_eq!(drawn(&cx), vec![1, 0], "the drag's end releases the freeze");
     }
 
     /// The compact rail gaps the drawn positions, not the saved indices:
