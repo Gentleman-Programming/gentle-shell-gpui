@@ -116,7 +116,9 @@ fn land(shell: &mut ShellConfig, ticket: ConfigTicket, outcome: ConfigOutcome) -
                 ..
             }),
         ) => Landed::Conflict(store),
-        (Asked::Write(_), ConfigOutcome::Failed(failure)) => Landed::WriteFailed(failure.message()),
+        (Asked::Write(_), ConfigOutcome::Failed(failure)) => {
+            Landed::WriteFailed(failure.message(&language::text_anywhere))
+        }
         (Asked::Write(_), _) => Landed::WriteAnsweredSomethingElse,
         (Asked::Read(_), _) => Landed::ReadFailed,
     }
@@ -349,7 +351,7 @@ impl SettingsView {
                 self.shell_config.persona_note = Some(format!(
                     "{} {}",
                     language::text(cx, "settings.not_saved"),
-                    error.message()
+                    error.message(&|key| language::text(cx, key))
                 ))
             }
         }
@@ -403,7 +405,7 @@ impl SettingsView {
                     .update(cx, |session, cx| {
                         session.config_set(ConfigWrite::Notifications(data), revision, cx)
                     })
-                    .map_err(|failure| failure.message())
+                    .map_err(|failure| failure.message(&language::text_anywhere))
             });
         match sent {
             Ok(ticket) => {

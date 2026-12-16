@@ -875,7 +875,7 @@ fn rpc_rejections_are_reported_and_never_fall_back() {
         match remote.land(&mut port, ticket, failure) {
             Landed::Rejected("save", reported) => {
                 assert!(!reported.is_legacy(), "{label}");
-                assert!(!reported.message().is_empty(), "{label}");
+                assert!(!reported.message(&en).is_empty(), "{label}");
             }
             _ => panic!("{label} must be reported as a rejection"),
         }
@@ -1180,7 +1180,7 @@ fn rpc_writes_are_never_sent_while_make_default_holds_the_files() {
         assert_eq!(refused, ConfigFailure::Held);
         assert!(
             refused
-                .message()
+                .message(&en)
                 .contains("wait for Make default to finish")
         );
         assert!(!refused.is_legacy(), "a hold never switches to files");
@@ -1612,7 +1612,7 @@ fn a_shell_apply_holds_every_write_until_it_answers() {
         Landed::ApplyFailed(_, failure) => {
             assert_eq!(failure, busy);
             assert!(!failure.is_legacy());
-            assert!(failure.message().contains("nothing was written"));
+            assert!(failure.message(&en).contains("nothing was written"));
         }
         _ => panic!("a refused apply is reported"),
     }
@@ -1710,7 +1710,7 @@ fn a_write_refused_while_an_apply_runs_elsewhere_is_kept_for_a_retry() {
             message: String::new(),
         };
         assert!(!failure.is_legacy());
-        assert!(failure.message().contains("applying a profile"));
+        assert!(failure.message(&en).contains("applying a profile"));
     }
     assert_eq!(
         remote
@@ -1865,4 +1865,119 @@ fn export_opens_in_the_config_home_here_and_the_home_folder_only_for_a_remote_ta
     assert_eq!(export_folder(None, false, home()), None, "not resolved yet");
     assert_eq!(export_folder(None, true, home()), home());
     assert_eq!(export_folder(None, true, None), None);
+}
+
+fn lookup(code: &'static str) -> impl Fn(&'static str) -> String {
+    move |key| {
+        gentle_core::locale::Catalog::builtin()
+            .text(code, key)
+            .to_string()
+    }
+}
+
+fn en(key: &'static str) -> String {
+    lookup("en")(key)
+}
+
+fn every_failure() -> Vec<ConfigFailure> {
+    use pi_rpc::desktop_rpc::ConfigErrorCode as Code;
+    let mut all = vec![
+        ConfigFailure::Unsupported,
+        ConfigFailure::UnsupportedMethod,
+        ConfigFailure::NotReady,
+        ConfigFailure::Timeout,
+        ConfigFailure::Dropped,
+        ConfigFailure::Failure("boom".into()),
+        ConfigFailure::Held,
+        ConfigFailure::Applying,
+    ];
+    for code in [
+        Code::RevisionConflict,
+        Code::InvalidData,
+        Code::WriteFailed,
+        Code::ConfigUnavailable,
+        Code::ProfileApplyBusy,
+        Code::UnknownStore,
+        Code::ReadOnly,
+    ] {
+        all.push(ConfigFailure::Rejected {
+            code,
+            message: "boom".into(),
+        });
+    }
+    for code in [
+        ProfileApplyErrorCode::UnknownProfile,
+        ProfileApplyErrorCode::ProfileApplyBusy,
+        ProfileApplyErrorCode::ProfilesUnavailable,
+    ] {
+        all.push(ConfigFailure::ApplyRefused {
+            code,
+            message: "boom".into(),
+        });
+    }
+    all
+}
+
+#[test]
+fn config_failures_read_in_every_language() {
+    for language in gentle_core::locale::LANGUAGES {
+        let text = lookup(language.code());
+        for failure in every_failure() {
+            let message = failure.message(&text);
+            let label = format!("{} {failure:?}: {message}", language.code());
+            assert!(!message.contains("profiles.config."), "{label}");
+            assert!(!message.contains('{') && !message.contains('}'), "{label}");
+            assert!(!message.is_empty(), "{label}");
+        }
+    }
+}
+
+#[test]
+fn config_failures_fill_the_server_text_in_spanish() {
+    use pi_rpc::desktop_rpc::ConfigErrorCode as Code;
+    let es = lookup("es");
+    assert_eq!(
+        ConfigFailure::Timeout.message(&es),
+        "Gentle Shell no respondió a tiempo; no hay nada confirmado."
+    );
+    assert_eq!(
+        ConfigFailure::Rejected {
+            code: Code::InvalidData,
+            message: "bad {x}".into()
+        }
+        .message(&es),
+        "Gentle Shell rechazó los datos (bad {x})."
+    );
+    assert_eq!(
+        ConfigFailure::Rejected {
+            code: Code::ReadOnly,
+            message: "m".into()
+        }
+        .message(&es),
+        format!("Gentle Shell rechazó la solicitud ({}: m).", Code::ReadOnly)
+    );
+    assert_eq!(
+        ConfigFailure::Held.message(&es),
+        "Hacer predeterminado aún está escribiendo los archivos; espera a que termine y vuelve a guardar."
+    );
+    assert_eq!(
+        ConfigFailure::ApplyRefused {
+            code: ProfileApplyErrorCode::UnknownProfile,
+            message: "p".into()
+        }
+        .message(&es),
+        "Gentle Shell no tiene ningún perfil guardado con ese nombre (p)."
+    );
+}
+
+#[test]
+fn config_failures_in_english_are_unchanged() {
+    assert_eq!(
+        ConfigFailure::Failure("x".into()).message(&en),
+        "The configuration request failed (x)."
+    );
+    assert_eq!(
+        ConfigFailure::Dropped.message(&en),
+        "Gentle Shell restarted before it answered; nothing is confirmed."
+    );
 }
