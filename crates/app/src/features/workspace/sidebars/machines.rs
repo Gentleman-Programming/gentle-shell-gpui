@@ -833,8 +833,12 @@ impl Workspace {
         // The same slot as a tab's: a spinner while it works, an amber dot
         // while it waits for you, a red one once it stopped failing.
         let indicator = match status.as_ref().map(|status| status.tone) {
-            Some(Tone::Working) => super::expanded_agent_status(true, false, cx.reduce_motion()),
-            Some(Tone::Waiting) => super::expanded_agent_status(false, true, cx.reduce_motion()),
+            Some(Tone::Working) => {
+                super::expanded_agent_status(true, false, false, cx.reduce_motion())
+            }
+            Some(Tone::Waiting) => {
+                super::expanded_agent_status(false, true, false, cx.reduce_motion())
+            }
             Some(Tone::Error) => Some(super::failed_agent_status()),
             Some(Tone::Asleep) => Some(super::asleep_agent_status()),
             Some(Tone::Quiet) | None => None,
