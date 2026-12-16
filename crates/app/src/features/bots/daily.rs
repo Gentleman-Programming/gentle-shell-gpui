@@ -5,6 +5,7 @@
 
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use pi_rpc::remote::relay::{BotDailyActivation, MachineClock, minute_of_day};
 
@@ -319,6 +320,12 @@ impl BotSheet {
             let now = language::text(cx, "bots.daily.clock")
                 .replace("{time}", &clock.time)
                 .replace("{offset}", &offset_text(clock.utc_offset_minutes));
+            use gentle_core::contrast::{AA_UI, Rgb, readable};
+            let rgb_value = |color: Hsla| Rgb::hex(u32::from(color.to_rgb()) >> 8);
+            let backings = [rgb_value(ui::raised()), rgb_value(ui::popover_bg())];
+            let tint = rgb_value(ui::accent()).over(0.55, backings[0]);
+            let selected_edge = rgb(readable(tint, &backings, AA_UI).to_hex());
+            let selected_padding = window.rem_size() * 0.375 - px(0.5);
             let days = WEEK.iter().zip(&self.day_focus).map(|(&day, focus)| {
                 let on = schedule.days[day as usize];
                 div()
@@ -330,12 +337,43 @@ impl BotSheet {
                     .border_color(transparent_black())
                     .focus_visible(|s| s.border_color(ui::petal()))
                     .cursor_pointer()
+                    .group("weekday")
                     .debug_selector(move || format!("bot-daily-day-{day}"))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_day(day, cx)))
-                    .child(ui::chip(
-                        language::text(cx, DAY_NAMES[day as usize]),
-                        if on { ui::accent() } else { ui::muted() },
-                    ))
+                    // Trade padding for the thicker selected edge so toggling
+                    // a day never shifts its neighbors.
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py(px(1.))
+                            .rounded_md()
+                            .border_1()
+                            .text_size(rems(10.5 / 16.))
+                            .whitespace_nowrap()
+                            .when(on, |d| {
+                                d.bg(ui::raised())
+                                    .border(px(1.5))
+                                    .px(selected_padding)
+                                    .py(px(0.5))
+                                    .border_color(selected_edge)
+                                    .text_color(ui::fg())
+                                    .shadow(vec![BoxShadow {
+                                        color: ui::backdrop().opacity(0.18),
+                                        offset: point(px(0.), px(1.)),
+                                        blur_radius: px(2.),
+                                        spread_radius: px(0.),
+                                        inset: false,
+                                    }])
+                            })
+                            .when(!on, |d| {
+                                d.border_color(ui::border())
+                                    .text_color(ui::muted())
+                                    .group_hover("weekday", |s| {
+                                        s.bg(ui::surface_hover()).text_color(ui::fg())
+                                    })
+                            })
+                            .child(language::text(cx, DAY_NAMES[day as usize])),
+                    )
             });
             section = section
                 .child(caption("bots.daily.time"))
