@@ -199,13 +199,16 @@ pub(super) fn cut(text: &[char]) -> Readings {
                 continue;
             }
             if drive && word {
-                // S7 (Orca's `readWordGluedDriveRange`): `-IC:\x`, `fooC:\y`.
-                if let Some(start) = from.checked_sub(2).filter(|&s| s >= floor) {
+                // S7 (Orca's `readWordGluedDriveRange`): `-IC:\x`, `fooC:\y`,
+                // but not inside a URL scheme (S11, Orca's `isInsideUriScheme`).
+                let scheme = string.contains("://");
+                if !scheme && let Some(start) = from.checked_sub(2).filter(|&s| s >= floor) {
                     guess(&mut readings, (start, to));
                 }
                 continue;
             }
             readings.paths.push((from, to));
+            grow(text, from, to, &mut readings);
             // S7 (Orca's `trimGluedNonAsciiProse`): prose above U+007F glued
             // to the end is cut, when a letter or a digit precedes the cut.
             let mut cut = to;
@@ -256,6 +259,30 @@ pub(super) fn cut(text: &[char]) -> Readings {
             }
             from = reading.1 + 1;
         }
+    }
+    for found in QUOTED.captures_iter(&string) {
+        // S8 (Orca's `detectQuotedSpacedPathRanges`): the quotes mark
+        // where a spaced path starts, which growth alone cannot see. The
+        // prefix and the quote follow no letter, digit, underscore or
+        // separator; the quoted text holds no URL, and a separator or a
+        // file name. The guess is the quoted text: the quotes are not the
+        // path's cells.
+        let whole = found.get(0).unwrap();
+        let glued = string[..whole.start()]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '/' | '\\'));
+        let Some(inner) = found.get(2).or_else(|| found.get(3)) else {
+            continue;
+        };
+        let quoted = inner.as_str();
+        let last = quoted.split_whitespace().next_back().unwrap_or_default();
+        let named = quoted.contains(['/', '\\']) || FILENAME.is_match(last);
+        if glued || quoted.contains("://") || !named {
+            continue;
+        }
+        let from = string[..inner.start()].chars().count();
+        guess(&mut readings, (from, from + quoted.chars().count()));
     }
     readings
         .paths
@@ -363,6 +390,83 @@ fn guess(readings: &mut Readings, range: (usize, usize)) {
     if !known {
         readings.guesses.push(range);
     }
+}
+
+/// S8: a word that ends in a file name (Orca's `FILENAME_PATTERN`).
+static FILENAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\.[\p{L}\p{N}][\p{L}\p{N}\p{M}_\+-]*(?::\d+)?(?::\d+)?[.,;:!?]*$").unwrap()
+});
+/// S8: a quoted text with spaces: up to two of `b`, `B`, `r`, `R`, `u`, `U`,
+/// `f`, `F` before the quote (the prefix of a string), then the quoted
+/// text, which holds a space.
+static QUOTED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"([bBrRuUfF]{1,2})?(?:"([^"\r\n]*(?: [^"\r\n]+)+)"|'([^'\r\n]*(?: [^'\r\n]+)+)')"#)
+        .unwrap()
+});
+/// S8: the words a path with spaces takes at most, its own included
+/// (Orca's `MAX_SPACED_PATH_WORDS`).
+const MAX_SPACED_WORDS: usize = 10;
+
+/// S8 (Orca's `growSpacedPathRanges`): a separator path grows forward over
+/// the single-spaced words after its own word, each extension a guess, so
+/// the disk says where the path ends (`docs/My Files/a.txt`). What only
+/// trails a taken word is left off. Nothing grows
+/// when more than a dot trails the reading inside its word, or when that
+/// holds a URL or a separator. A relative path whose own word is already a
+/// file name takes nothing, and one that is not stops at its first file
+/// name word; a rooted path takes up to ten words. A rooted start or a URL
+/// ends the growth. No word is taken backwards: `My Files/a.txt` alone is
+/// no guess, as in Orca (the quotes mark such a start).
+fn grow(text: &[char], from: usize, to: usize, readings: &mut Readings) {
+    let word_to = |at: usize| {
+        at + text[at..]
+            .iter()
+            .position(|c| c.is_whitespace())
+            .unwrap_or(text.len() - at)
+    };
+    let raw_to = word_to(to);
+    let rest: String = text[to..raw_to].iter().collect();
+    if rest.chars().any(|c| c != '.') || rest.contains("://") || rest.contains(['/', '\\']) {
+        return;
+    }
+    let own: String = text[from..raw_to].iter().collect();
+    let rooted = is_rooted(&own);
+    if !rooted && FILENAME.is_match(&own) {
+        return;
+    }
+    let mut end = raw_to;
+    for _ in 1..MAX_SPACED_WORDS {
+        if text.get(end) != Some(&' ') || text.get(end + 1).is_none_or(|c| c.is_whitespace()) {
+            break;
+        }
+        let next = word_to(end + 1);
+        let word: String = text[end + 1..next].iter().collect();
+        // What only trails a word (`a.txt),`) is no part of the path.
+        let word = word.trim_end_matches(|c| TRAILS.contains(&c)).to_string();
+        if word.is_empty() || word.contains("://") || is_rooted(&word) {
+            break;
+        }
+        end = end + 1 + word.chars().count();
+        guess(readings, (from, end));
+        if !rooted && FILENAME.is_match(&word) {
+            break;
+        }
+    }
+}
+
+/// S8: whether `word` starts a path from its root (`/x`, `~/x`, `./x`,
+/// `../x`, `C:\x`): then it is no word of the path before it.
+fn is_rooted(word: &str) -> bool {
+    let bytes = word.as_bytes();
+    word.starts_with(['/', '\\', '~'])
+        || word.starts_with("./")
+        || word.starts_with("../")
+        || word.starts_with(".\\")
+        || word.starts_with("..\\")
+        || (bytes.len() > 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'/' | b'\\'))
 }
 
 /// S7: a CJK character: the CJK punctuation, Hiragana, Katakana, Han and
@@ -657,10 +761,22 @@ fn follows(next: &LogicalLine, line: &LogicalLine) -> bool {
 }
 
 /// Where `text` points: in the first of `folders` that has it. A path
-/// with its own root (`~/x`, `/x`) is read once, in the first folder.
+/// with its own root (`~/x`, `/x`) is read once, in the first folder. A spaced
+/// guess that is relative is also read joined to the folder (S8).
 fn probe(text: &str, folders: &[PathBuf], home: Option<&Path>) -> Option<Found> {
+    // S8: `paths::resolve` reads no relative text with a space. A spaced
+    // guess that is relative is read joined to the folder, where it has a
+    // root (a rooted one it reads as is).
+    let joined = text.contains(' ') && !is_rooted(text);
     folders.iter().find_map(|cwd| {
-        let span = paths::resolve(text, cwd, home)?;
+        let span = paths::resolve(text, cwd, home).or_else(|| {
+            joined
+                .then(|| {
+                    let joined = cwd.join(text);
+                    paths::resolve(&joined.to_string_lossy(), cwd, home)
+                })
+                .flatten()
+        })?;
         let dir = std::fs::metadata(&span.path).ok()?.is_dir();
         Some((span.path, span.line, dir))
     })
@@ -1460,6 +1576,13 @@ mod tests {
     /// guess from the `@`, after whitespace, an opener, a quote or the row's
     /// start, and not when a dot follows the `@`. A link only when a folder
     /// so named exists; the `@` is on the link's cells.
+    /// S11: a match inside a URL scheme is no path, so no drive is read
+    /// in it either (`https://x/y` holds no drive `s:`).
+    #[test]
+    fn a_drive_glued_inside_a_url_scheme_is_no_guess() {
+        assert_eq!(guessed("https://x/y"), Vec::<String>::new());
+    }
+
     #[test]
     fn a_scope_or_relative_path_after_an_at_sign_is_a_guess() {
         for (text, scope) in [
@@ -1512,5 +1635,210 @@ mod tests {
         assert_eq!(guessed("a/b.rs fooC:\\y"), ["ooC:\\y"]);
         assert!(guessed("C:\\y").is_empty(), "a drive on its own is a path");
         assert_eq!(shown("C:\\y"), ["C:\\y"]);
+    }
+
+    /// S8: a path with spaces grows forward over the following single-spaced
+    /// words (Orca's `growSpacedPathRanges`): `docs/My` is no filename, so
+    /// `Files/a.txt` is taken. A relative path whose own word is already a
+    /// filename takes nothing: `My Files/a.txt` alone yields no guess (the
+    /// quotes mark such a start, see below), and no word is ever taken
+    /// backwards.
+    #[test]
+    fn a_path_with_spaces_grows_over_the_following_words() {
+        assert_eq!(
+            shown("see docs/My Files/a.txt now"),
+            ["docs/My", "Files/a.txt"]
+        );
+        assert_eq!(
+            guessed("see docs/My Files/a.txt now"),
+            ["docs/My Files/a.txt"]
+        );
+        assert_eq!(shown("My Files/a.txt now"), ["Files/a.txt"]);
+        assert_eq!(
+            guessed("My Files/a.txt now"),
+            Vec::<String>::new(),
+            "a relative path whose own word is a filename does not grow"
+        );
+        assert_eq!(guessed("My Files/a.txt"), Vec::<String>::new());
+        // The word taken is the whole word (`Files/a.txt`): the growth makes one
+        // guess per word.
+        // A relative path that is no filename yet takes words to its first
+        // filename word; a rooted path takes them to Orca's ten words.
+        assert_eq!(
+            guessed("see docs/My and more words"),
+            ["docs/My and", "docs/My and more", "docs/My and more words"]
+        );
+        assert_eq!(
+            guessed("/a/My and more words"),
+            ["/a/My and", "/a/My and more", "/a/My and more words"]
+        );
+        let long = format!(
+            "/a/My{}",
+            (1..12).map(|n| format!(" w{n}")).collect::<String>()
+        );
+        assert_eq!(
+            guessed(&long).len(),
+            9,
+            "ten words in all, the path's own included"
+        );
+        // The growth stops at a rooted start.
+        assert_eq!(
+            guessed("docs/My Files/a.txt /other/x.rs"),
+            ["docs/My Files/a.txt"]
+        );
+        assert_eq!(
+            guessed("/a/My Files/x.rs /other/y.rs"),
+            ["/a/My Files/x.rs"]
+        );
+        // What only trails a taken word is left off, and what trails the
+        // reading inside its own word beyond a dot grows nothing.
+        assert_eq!(
+            guessed("see (docs/My Files/a.txt), now"),
+            ["docs/My Files/a.txt"]
+        );
+        assert_eq!(guessed("see (docs/My) and more"), Vec::<String>::new());
+    }
+
+    /// S8: a spaced guess is a link only when the disk says so, on the cells
+    /// of its words; a line with no separator names nothing however many
+    /// words it has.
+    #[test]
+    fn a_path_with_spaces_links_when_it_exists() {
+        let dir = folder("spaced", &["docs/My Files/a.txt", "notes.md"]);
+        let mut seen = HashMap::new();
+        let first = spans(
+            &[line("see docs/My Files/a.txt now")],
+            std::slice::from_ref(&dir),
+            None,
+            None,
+            &mut seen,
+        );
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].path, dir.join("docs/My Files/a.txt"));
+        assert_eq!(first[0].parts, [(0, 4, 19)], "the three words' cells");
+        assert_eq!(first[0].line, None);
+        for text in ["no such file here", "My Files/a.txt", "docs/My Files/b.txt"] {
+            assert!(linked(text, &dir).is_empty(), "{text}");
+        }
+        assert_eq!(
+            linked("see notes.md and more words", &dir),
+            [dir.join("notes.md")]
+        );
+        let mut seen = HashMap::new();
+        let found = spans(
+            &[line("docs/My Files/a.txt:12 and more")],
+            std::slice::from_ref(&dir),
+            None,
+            None,
+            &mut seen,
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            (found[0].path.clone(), found[0].line, found[0].parts.clone()),
+            (dir.join("docs/My Files/a.txt"), Some(12), vec![(0, 0, 22)])
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S8: a rooted path with spaces links from the root and from `~`: the
+    /// following words are taken up to Orca's ten words, and the disk says
+    /// where the path ends.
+    #[test]
+    fn a_rooted_path_with_spaces_links() {
+        let dir = folder("spaced-root", &["My Files/a.txt"]);
+        let home = folder("spaced-home", &["My Files/a.txt"]);
+        let path = dir.join("My Files/a.txt");
+        let text = format!("at {} and more", path.display());
+        let mut seen = HashMap::new();
+        let found = spans(
+            &[line(&text)],
+            std::slice::from_ref(&PathBuf::from("/nowhere")),
+            None,
+            None,
+            &mut seen,
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, path);
+        assert_eq!(
+            found[0].parts,
+            [(0, 3, path.display().to_string().chars().count())]
+        );
+        let mut seen = HashMap::new();
+        let first = spans(
+            &[line("see ~/My Files/a.txt now")],
+            std::slice::from_ref(&PathBuf::from("/nowhere")),
+            None,
+            Some(&home),
+            &mut seen,
+        );
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].path, home.join("My Files/a.txt"));
+        assert_eq!(first[0].parts, [(0, 4, 16)]);
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// S8: a quoted spaced path (Orca's `detectQuotedSpacedPathRanges`): the
+    /// quotes mark where a spaced path starts, which growth alone cannot see.
+    /// A guess is the quoted text, with an optional prefix of up to two of
+    /// `b`, `B`, `r`, `R`, `u`, `U`, `f`, `F` before the quote, after no
+    /// letter, digit, underscore or separator; it holds whitespace but no
+    /// `://`, and a separator or a filename.
+    #[test]
+    fn a_quoted_path_with_spaces_is_a_guess() {
+        for (text, quoted) in [
+            ("\"My Files/a.txt\"", "My Files/a.txt"),
+            ("'My Files/a.txt'", "My Files/a.txt"),
+            ("f\"My Files/a.txt\"", "My Files/a.txt"),
+            ("br'My Files/a.txt'", "My Files/a.txt"),
+            ("see \"My Files/a.txt\"", "My Files/a.txt"),
+            ("\"My Folder/a.txt\"", "My Folder/a.txt"),
+            ("\"my notes.txt\"", "my notes.txt"),
+            ("\"/My Files/a.txt\"", "/My Files/a.txt"),
+        ] {
+            assert_eq!(guessed(text), [quoted], "{text}");
+        }
+        for text in [
+            "'My Folder'",
+            "\"just words\"",
+            "\"a b://c\"",
+            "x\"My Files/a.txt\"",
+            "_'My Files/a.txt'",
+            "/\"My Files/a.txt\"",
+            "\"My Files\"",
+        ] {
+            assert_eq!(guessed(text), Vec::<String>::new(), "{text}");
+        }
+    }
+
+    /// S8: a quoted spaced path links on the quoted text's cells, without
+    /// the quotes and a prefix; a quoted text that names nothing is no link.
+    #[test]
+    fn a_quoted_path_with_spaces_links_without_the_quotes() {
+        let dir = folder("quoted", &["My Files/a.txt", "My Folder/a.txt"]);
+        for (text, from) in [("see \"My Files/a.txt\"", 5), ("f\"My Files/a.txt\"", 2)] {
+            let mut seen = HashMap::new();
+            let found = spans(
+                &[line(text)],
+                std::slice::from_ref(&dir),
+                None,
+                None,
+                &mut seen,
+            );
+            assert_eq!(found.len(), 1, "{text}");
+            assert_eq!(found[0].path, dir.join("My Files/a.txt"));
+            assert_eq!(
+                found[0].parts,
+                [(0, from, 14)],
+                "the quoted text's cells, {text}"
+            );
+        }
+        assert_eq!(
+            linked("\"My Folder/a.txt\"", &dir),
+            [dir.join("My Folder/a.txt")]
+        );
+        assert!(linked("\"just words\"", &dir).is_empty());
+        assert!(linked("\"My Files/b.txt\"", &dir).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
