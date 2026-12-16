@@ -755,6 +755,88 @@ fn null_ids_and_opened_stamps_read_like_missing_ones() {
     assert_ne!(state.workspaces[0].id, 5, "the backfilled id is unique");
 }
 
+/// A malformed `id` or `opened` (a string, a negative number, a
+/// float — a hand-edited file, or one a tool rewrote large ids as
+/// floats in) reads like a missing key, as it did before the fields
+/// existed as unknown ones: once this build knew them, a value that
+/// wasn't a number failed the whole file — copied aside as unreadable,
+/// the app starting empty. Every workspace loads: the malformed ids go
+/// through the backfill, the malformed opened stamps come back unset,
+/// and valid numbers stay.
+#[test]
+fn malformed_ids_and_opened_stamps_read_like_missing_ones() {
+    // A failed earlier run could leave this dir behind (with the copied
+    // aside `workspaces.json.unreadable`), so the name is unique per run
+    // and the dir goes even when an assert fails.
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "gentle-ws-malformed-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _scratch = Scratch(dir.clone());
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("workspaces.json");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        &path,
+        serde_json::json!({
+            "workspaces": [
+                {"id": "project-a", "name": "A", "root": "/a", "opened": 7},
+                {"id": 5, "name": "B", "root": "/b", "opened": -1},
+                {"id": 1.76e18, "name": "C", "root": "/c", "opened": 1.5},
+                {"id": {}, "name": "D", "root": "/d"}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut state = load_from(&path).expect("loads despite the malformed fields");
+    assert!(!dir.join("workspaces.json.unreadable").exists());
+    assert_eq!(state.workspaces.len(), 4, "every workspace loads");
+    assert_eq!(state.workspaces[0].opened, 7, "a valid opened stays");
+    assert_eq!(
+        state.workspaces[1].opened, 0,
+        "a negative opened reads as unset"
+    );
+    assert_eq!(
+        state.workspaces[2].opened, 0,
+        "a float opened reads as unset"
+    );
+    assert_eq!(
+        state.workspaces[3].opened, 0,
+        "a missing opened reads as unset"
+    );
+    assert_eq!(state.workspaces[1].id, 5, "a valid id stays");
+    for (at, workspace) in state.workspaces.iter().enumerate() {
+        if at != 1 {
+            assert_eq!(workspace.id, 0, "a malformed id reads as missing");
+        }
+    }
+    backfill_ids(&mut state);
+    let ids: Vec<u64> = state
+        .workspaces
+        .iter()
+        .map(|workspace| workspace.id)
+        .collect();
+    assert!(
+        ids.iter().all(|&id| id != 0),
+        "every malformed id is backfilled"
+    );
+    let mut unique = ids.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(ids.len(), unique.len(), "the backfilled ids are distinct");
+}
+
 /// A file saved before a workspace's creation stamp existed loads without
 /// it, an `opened` stamp round-trips, and zero stays unwritten (an older
 /// binary writes the file as it read it).

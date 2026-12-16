@@ -372,9 +372,33 @@ impl Workspace {
         }
     }
 
+    /// The chip's workspace rows: the workspaces it lists (the eight used
+    /// last, the current one always — `chip_workspaces`) in the order
+    /// the sidebar draws them, which the numbered shortcuts walk too, so
+    /// the chip's second entry is the workspace workspace 2 opens. Every
+    /// workspace is drawn, so each one's place in that order is known.
+    fn chip_workspaces_in_sidebar_order(&self, cx: &App) -> Vec<(usize, String)> {
+        let last_active: Vec<u64> = self.spaces.iter().map(|s| s.last_active).collect();
+        let drawn = self.drawn_sidebar_order(cx);
+        let mut place = vec![0; self.spaces.len()];
+        for (at, &index) in drawn.iter().enumerate() {
+            place[index] = at;
+        }
+        let mut names: Vec<_> = gentle_core::workspaces::chip_workspaces(
+            &last_active,
+            self.current,
+            gentle_core::workspaces::CHIP_WORKSPACES,
+        )
+        .into_iter()
+        .map(|index| (index, self.spaces[index].name.clone()))
+        .collect();
+        names.sort_by_key(|(index, _)| place[*index]);
+        names
+    }
+
     /// Primary workspace menu stays available in either placement. It lists
     /// the workspaces used most recently (the shown one always), in the
-    /// order they are drawn; Search workspaces… reaches the rest. Then the machines
+    /// order the sidebar draws them; Search workspaces… reaches the rest. Then the machines
     /// this computer reaches, each with its sessions and, when connected, a
     /// new one: what the sidebar's Machines holds, for horizontal tabs. One
     /// item is checked: the selection the shortcuts act on.
@@ -388,24 +412,7 @@ impl Workspace {
         let layout = self.tab_layout;
         let current = self.current;
         let compact = self.sidebar_compact;
-        let last_active: Vec<u64> = self.spaces.iter().map(|s| s.last_active).collect();
-        // The chip lists them in the order the sidebar draws them
-        // ([`workspace_order`]); every workspace is drawn, so each one's
-        // place in that order is known.
-        let drawn = self.drawn_workspace_order(cx);
-        let mut place = vec![0; self.spaces.len()];
-        for (at, &index) in drawn.iter().enumerate() {
-            place[index] = at;
-        }
-        let mut names: Vec<_> = gentle_core::workspaces::chip_workspaces(
-            &last_active,
-            current,
-            gentle_core::workspaces::CHIP_WORKSPACES,
-        )
-        .into_iter()
-        .map(|index| (index, self.spaces[index].name.clone()))
-        .collect();
-        names.sort_by_key(|(index, _)| place[*index]);
+        let names = self.chip_workspaces_in_sidebar_order(cx);
         let selected = self.selected_machine.clone();
         let shown = self.focused_pane().and_then(|pane| {
             let at = self
@@ -1515,6 +1522,42 @@ mod tests {
                 space
             })
             .collect();
+    }
+
+    /// The chip's menu lists its workspaces in the order the sidebar draws
+    /// them, which the numbered shortcuts walk: with a project group
+    /// whose members aren't adjacent in the sorted order, the chip's
+    /// second entry is the workspace workspace 2 opens, not the plain
+    /// drawn order's second one.
+    #[::gpui::test]
+    fn the_chip_menu_lists_the_sidebar_order_with_groups(cx: &mut TestAppContext) {
+        use crate::features::workspace::workspace_order;
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        if crate::features::workspace::isolate_test_homes(
+            "features::workspace::menu::tests::the_chip_menu_lists_the_sidebar_order_with_groups",
+        ) {
+            return;
+        }
+        let (ws, mut cx) = workspace_window(cx);
+        cx.update(|_, cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        ws.update(&mut cx, |ws, _| {
+            stamped(
+                ws,
+                &[("A", 3, Some("g")), ("B", 2, None), ("C", 1, Some("g"))],
+            )
+        });
+        ws.read_with(&cx, |ws, cx| {
+            // Last activity draws A, B, C; the sidebar puts g{A, C} together
+            // at A's place: A, C, B.
+            assert_eq!(ws.drawn_workspace_order(cx), vec![0, 1, 2], "A, B, C");
+            assert_eq!(ws.drawn_sidebar_order(cx), vec![0, 2, 1], "A, C, B");
+            assert_eq!(
+                ws.chip_workspaces_in_sidebar_order(cx),
+                vec![(0, "A".into()), (2, "C".into()), (1, "B".into())],
+                "the chip lists A, C, B like the sidebar"
+            );
+        });
     }
 
     /// A drop under a sorted order first makes the order the sidebar is

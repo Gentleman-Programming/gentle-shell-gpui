@@ -144,8 +144,9 @@ pub struct SavedTab {
 pub struct SavedWorkspace {
     /// The workspace's stable identity ([`WorkspaceId`]); 0 in files
     /// saved before ids existed, which [`load`](store) backfills — a
-    /// hand-edited `null` too, which reads like a missing key.
-    #[serde(default, deserialize_with = "null_as_missing")]
+    /// hand-edited `null` or any other non-number too, which reads like
+    /// a missing key.
+    #[serde(default, deserialize_with = "lenient_u64")]
     pub id: WorkspaceId,
     pub name: String,
     pub root: PathBuf,
@@ -164,7 +165,7 @@ pub struct SavedWorkspace {
     /// stamped ones.
     #[serde(
         default,
-        deserialize_with = "null_as_missing",
+        deserialize_with = "lenient_u64",
         skip_serializing_if = "is_zero"
     )]
     pub opened: u64,
@@ -402,14 +403,18 @@ where
     Ok(Option::<serde_json::Value>::deserialize(d)?.and_then(|v| T::deserialize(v).ok()))
 }
 
-/// An explicit `null` reads like a missing key, which serde's `default`
-/// alone doesn't: only a hand-edited file writes one, and without this
-/// it failed the whole file — copied aside as unreadable, the list lost.
-fn null_as_missing<'de, D>(d: D) -> Result<u64, D::Error>
+/// A value that isn't a valid `u64` — `null`, a string, a negative or
+/// fractional number — reads as unset (0), which serde's `default`
+/// alone doesn't cover even for `null`: only a hand-edited file writes
+/// one, and before this the whole file failed — copied aside as
+/// unreadable, the list lost. Only the metadata the app can stand to
+/// lose (`id`, `opened`) reads through it; the fields that restore a
+/// workspace's contents keep their strict parsing.
+fn lenient_u64<'de, D>(d: D) -> Result<u64, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    Ok(Option::<u64>::deserialize(d)?.unwrap_or(0))
+    Ok(serde_json::Value::deserialize(d)?.as_u64().unwrap_or(0))
 }
 
 /// Zero stays unwritten, as the tab stamps do: a workspace saved before
