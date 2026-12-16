@@ -163,17 +163,40 @@ impl Readings {
 }
 
 /// The readings of a logical line (S11, S5). A match inside a URL scheme
-/// is no path. A bare name needs a dot, and one inside a path's range is
-/// none.
+/// is no path. A bare name needs a dot or a known name without one (S3),
+/// and one inside a path's range is none.
 pub(super) fn cut(text: &[char]) -> Readings {
     let mut readings = Readings::default();
+    // S10 (Orca's `terminal-markdown-file-links.ts`): a Markdown link is
+    // read first, and its label and brackets are blanked for every other
+    // reading, so a path-like label names nothing.
+    let (mut marked, blanked) = markdown(text);
+    let text: &[char] = blanked.as_slice();
     let string: String = text.iter().collect();
+    // S10 (Orca's `terminal-file-uri-link.ts`): a `file:` URI is a reading
+    // on its own cells, kept when it names a file of this machine.
+    for found in FILE_URI.find_iter(&string) {
+        let from = string[..found.start()].chars().count();
+        let token = trimmed_uri(found.as_str());
+        if file_uri(token).is_some() {
+            marked.push((from, from + token.chars().count()));
+        }
+    }
     if string.contains(['/', '\\']) {
         let mut previous_end = 0;
         for found in PATH.find_iter(&string) {
             let mut from = string[..found.start()].chars().count();
             let path = found.as_str();
             let mut to = from + path.chars().count();
+            // S10: a `#L12` fragment ends where a letter, a digit, `_`, a
+            // separator or a `-` follows it (Orca's fragment lookahead).
+            if let Some((at, _)) = hash_fragment(path)
+                && text
+                    .get(to)
+                    .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '/' | '\\' | '-'))
+            {
+                to = from + path[..at].chars().count();
+            }
             let end = to;
             // 'psql:/a.sql': a word's last letter is no drive, and a match
             // inside a URL scheme is no path.
@@ -298,16 +321,30 @@ pub(super) fn cut(text: &[char]) -> Readings {
         }
         let word: String = text[from..to].iter().collect();
         let name = word.split_once(':').map_or(word.as_str(), |(name, _)| name);
-        let bare =
-            (2..=100).contains(&name.chars().count()) && name.contains('.') && BARE.is_match(&word);
+        // S3: a bare name has a dot or is a known one; it is 2 to 100
+        // characters long.
+        let bare = (2..=100).contains(&name.chars().count())
+            && (name.contains('.') || KNOWN.contains(&name))
+            && BARE.is_match(&word);
         let inside = readings
             .paths
             .iter()
             .chain(&readings.repo_root)
+            .chain(&marked)
             .any(|&(a, b)| a < to && from < b);
         if bare && !inside {
             readings.paths.push((from, to));
         }
+    }
+    // S10: the destinations and the URIs are read first; a reading of the
+    // other detectors that overlaps one is the same words read again.
+    let overlaps = |range: &(usize, usize)| marked.iter().any(|&(a, b)| range.0 < b && a < range.1);
+    readings.paths.retain(|range| !overlaps(range));
+    readings.guesses.retain(|range| !overlaps(range));
+    readings.repo_root.retain(|range| !overlaps(range));
+    for range in marked {
+        let at = readings.paths.partition_point(|other| other.0 < range.0);
+        readings.paths.insert(at, range);
     }
     readings
 }
@@ -343,11 +380,14 @@ fn git_path(text: &[char], from: usize, paths: &[(usize, usize)]) -> Option<(usi
     (from < to).then_some((from, to))
 }
 /// A path from its root: '~', a separator, '.' or '..', a drive letter or a
-/// word, then a separator; path characters; a line and a column.
+/// word, then a separator; path characters; a line and a column. S10: on
+/// any host, as on Orca's Windows one, a UNC root comes first (its host or
+/// share may end in `$` when a separator, a non-path character or the end
+/// of the text follows), and `/E:/` is one drive root.
 static PATH: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?:~[\\/]|[\\/]|\.{1,2}[\\/]|[A-Za-z]:[\\/]|[\p{L}\p{N}\p{M}._-]+[\\/])[\p{L}\p{N}\p{M}._~\-/%+@\\()\[\]\u{30FB}\u{FF65}\u{301C}\u{FF5E}]*(?::\d+)?(?::\d+)?",
-    )
+    Regex::new(&format!(
+        r"(?:[\\/]{{2}}{UNC_SEGMENT}\$?[\\/]{UNC_SEGMENT}(?:\$(?:[^{PATH_BODY}]|$))?|\/[A-Za-z]:\/|~[\\/]|[\\/]|\.{{1,2}}[\\/]|[A-Za-z]:[\\/]|[\p{{L}}\p{{N}}\p{{M}}._-]+[\\/])[{PATH_BODY}]*(?::\d+)?(?::\d+)?(?:#{LINE_HASH})?",
+    ))
     .unwrap()
 });
 /// A bare name, with its line and column.
@@ -390,6 +430,311 @@ fn guess(readings: &mut Readings, range: (usize, usize)) {
     if !known {
         readings.guesses.push(range);
     }
+}
+
+/// S10: the characters of a path's body (Orca's `LOCAL_PATH_CHAR`).
+const PATH_BODY: &str = r"\p{L}\p{N}\p{M}._~\-/%+@\\()\[\]\u{30FB}\u{FF65}\u{301C}\u{FF5E}";
+/// S10: a UNC host or share (Orca's `UNC_ROOT_SEGMENT`).
+const UNC_SEGMENT: &str = r"[\p{L}\p{N}\p{M}._-]+";
+/// S3: the bare names without a dot that are readings: Orca's known names
+/// (`extensionless-filenames.ts`), exactly, and this repository's top-level
+/// folders (L10). The disk alone makes one a link.
+const KNOWN: [&str; 19] = [
+    "Makefile",
+    "makefile",
+    "GNUmakefile",
+    "Dockerfile",
+    "Containerfile",
+    "justfile",
+    "Justfile",
+    "Rakefile",
+    "Gemfile",
+    "Procfile",
+    "LICENSE",
+    "README",
+    "CHANGELOG",
+    "AUTHORS",
+    "NOTICE",
+    "CONTRIBUTING",
+    "docs",
+    "crates",
+    "scripts",
+];
+/// S10: a `file:` URI as a token (Orca's `FILE_URI_TOKEN`): one or two
+/// slashes, then no whitespace, quote, bracket or bar.
+static FILE_URI: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)\bfile://?[^\s"`<>|]{1,2049}"#).unwrap());
+/// S10 (Orca's `LINE_HASH_FRAGMENT_SOURCE`): `L12`, `L12C5`, `L12-L30`,
+/// `L12-30`.
+const LINE_HASH: &str = r"[Ll](\d+)(?:[Cc](\d+))?(?:-[Ll]?\d+(?:[Cc]\d+)?)?";
+/// The same, whole.
+static HASH: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!("^{LINE_HASH}$")).unwrap());
+/// S10: what only trails a `file:` URI in prose (Orca's `TRAILING_PROSE_CHARS`).
+const TRAILING_PROSE: [char; 10] = ['.', ',', ';', ':', '!', '?', '>', '"', '\'', '`'];
+
+/// S10 (Orca's `detectTerminalMarkdownFileLinks`): the destinations of the
+/// Markdown links `[label](destination)` of `text`, in order, and the text
+/// with each label, its brackets and a title blanked: the destination
+/// stays, the other readings scan the blanked text; without `](` the text
+/// is returned as is. A destination with a scheme is no reading unless it
+/// names a file.
+fn markdown(text: &[char]) -> (Vec<(usize, usize)>, Vec<char>) {
+    if !text.windows(2).any(|pair| pair == [']', '(']) {
+        return (Vec::new(), text.to_vec());
+    }
+    let mut links = Vec::new();
+    let mut blanked = Vec::with_capacity(text.len());
+    let mut openings: Vec<usize> = Vec::new();
+    let mut claimed = 0;
+    let mut index = 0;
+    while index < text.len() {
+        let char = text[index];
+        if char == '\\'
+            && text
+                .get(index + 1)
+                .is_some_and(|c| c.is_ascii_punctuation())
+        {
+            index += 2;
+            continue;
+        }
+        if char == '[' {
+            openings.push(index);
+        }
+        index += 1;
+        if text[index - 1] != ']' || text.get(index) != Some(&'(') {
+            continue;
+        }
+        let link = openings.pop().filter(|&opening| {
+            opening
+                .checked_sub(1)
+                .and_then(|at| text.get(at))
+                .is_none_or(|c| !matches!(c, '/' | '\\'))
+        });
+        let Some((opening, (start, end, closing))) = link.and_then(|opening| {
+            destination(text, index + 1, opening).map(|found| (opening, found))
+        }) else {
+            continue;
+        };
+        let href: String = text[start..end].iter().collect();
+        if names_a_file(&href) {
+            links.push((start, end));
+        }
+        blanked.extend_from_slice(&text[claimed..opening]);
+        blanked.extend((opening..=closing).map(|at| {
+            if (start..end).contains(&at) {
+                text[at]
+            } else {
+                ' '
+            }
+        }));
+        claimed = closing + 1;
+        index = closing;
+        openings.clear();
+    }
+    blanked.extend_from_slice(&text[claimed..]);
+    (links, blanked)
+}
+
+/// S10 (Orca's `readDestination` and `findClosingIndex`): the destination
+/// of the Markdown link whose label opens at `opening`, read from `at`
+/// (after `](`): where it starts and ends in `text`, and its `)`. The
+/// destination ends at a space, at the `)` that
+/// closes the link, or, inside `<…>`, at the `>`; after it may come a
+/// quoted title. A newline or a `<` ends the reading.
+fn destination(text: &[char], at: usize, opening: usize) -> Option<(usize, usize, usize)> {
+    let limit = (opening + 2049).min(text.len());
+    let spaces_after = |mut at: usize| {
+        while at < limit && text[at].is_whitespace() {
+            at += 1;
+        }
+        at
+    };
+    let closing_after = |mut at: usize| -> Option<usize> {
+        let quoted = spaces_after(at);
+        if text.get(quoted) == Some(&')') {
+            return Some(quoted);
+        }
+        let close = match text.get(quoted) {
+            Some('"' | '\u{27}') if quoted > at => text[quoted],
+            Some('(') if quoted > at => ')',
+            _ => return None,
+        };
+        at = quoted + 1;
+        while at < limit {
+            if text[at] == close {
+                let closing = spaces_after(at + 1);
+                return (text.get(closing) == Some(&')')).then_some(closing);
+            }
+            if text[at] == '\\' && text.get(at + 1).is_some_and(|c| c.is_ascii_punctuation()) {
+                at += 1;
+            }
+            at += 1;
+        }
+        None
+    };
+    let mut start = spaces_after(at);
+    let angle = text.get(start) == Some(&'<');
+    if angle {
+        start += 1;
+    }
+    let mut depth = 0usize;
+    let mut cursor = start;
+    while cursor < limit {
+        let char = text[cursor];
+        if char == '\\'
+            && text
+                .get(cursor + 1)
+                .is_some_and(|c| c.is_ascii_punctuation())
+        {
+            cursor += 2;
+            continue;
+        }
+        if matches!(char, '\n' | '\r' | '<') {
+            return None;
+        }
+        let ends = if angle {
+            char == '>'
+        } else {
+            depth == 0 && (char == ')' || char.is_whitespace())
+        };
+        if ends {
+            let closing = closing_after(if angle { cursor + 1 } else { cursor })?;
+            return (cursor > start).then_some((start, cursor, closing));
+        }
+        if !angle {
+            if char == '(' {
+                depth += 1;
+            }
+            if char == ')' {
+                depth = depth.saturating_sub(1);
+            }
+        }
+        cursor += 1;
+    }
+    None
+}
+
+/// S10 (Orca's `routeNativeChatHref`): whether a Markdown destination names
+/// a file: a `file:` URI; text without a scheme; a drive (`C:\x`); a file
+/// location (`notes.md:12`, `Makefile:12`). A web address is no reading.
+fn names_a_file(href: &str) -> bool {
+    if href
+        .get(..5)
+        .is_some_and(|head| head.eq_ignore_ascii_case("file:"))
+    {
+        return true;
+    }
+    if !SCHEME.is_match(href) {
+        return true;
+    }
+    let located = href.split_once(':').is_some_and(|(name, tail)| {
+        line_of(tail).is_some()
+            && !name.contains(['/', '\\'])
+            && (name.contains('.') || KNOWN.contains(&name))
+    });
+    is_rooted(href) || located
+}
+
+/// S10 (Orca's `trimTrailingProse`): a `file:` URI's token ends before the
+/// punctuation that only trails it in prose, and before a closer that
+/// nothing in it opened.
+fn trimmed_uri(token: &str) -> &str {
+    let unclosed = |c: char| match c {
+        ')' | ']' | '}' => 1,
+        '(' | '[' | '{' => -1,
+        _ => 0,
+    };
+    let mut closers: i32 = token.chars().map(unclosed).sum();
+    let mut end = token.len();
+    for (at, c) in token.char_indices().rev() {
+        let closer = matches!(c, ')' | ']' | '}') && closers > 0;
+        if !(TRAILING_PROSE.contains(&c) || closer) {
+            break;
+        }
+        if closer {
+            closers -= 1;
+        }
+        end = at;
+    }
+    &token[..end]
+}
+
+/// S10 (Orca's `fileUriToFilesystemPath` and `resolveTerminalFileUrlTarget`):
+/// the path a `file:` URI names: its path percent-decoded (`%20` a space, a
+/// bare `%` itself), `/C:/…` the drive path `C:/…`, and its `#L12` fragment
+/// the line. A host other than the empty one or `localhost` names another
+/// machine, which Orca's terminal pass rejects: `None`. A scheme alone
+/// (`file:///`) names none either.
+fn file_uri(uri: &str) -> Option<(PathBuf, Option<u32>)> {
+    let body = uri
+        .get(5..)
+        .filter(|body| !body.chars().all(|c| c == '/'))?;
+    let path = match body.strip_prefix("//") {
+        Some(after) => {
+            let host_end = after.find('/').unwrap_or(after.len());
+            let (host, path) = after.split_at(host_end);
+            (host.is_empty() || host.eq_ignore_ascii_case("localhost")).then_some(path)?
+        }
+        None => body,
+    };
+    let (path, fragment) = path.split_once('#').unwrap_or((path, ""));
+    let mut decoded = percent_decoded(path.split('?').next().unwrap_or_default())?;
+    let drive = |rest: &str| {
+        let bytes = rest.as_bytes();
+        bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/'
+    };
+    if let Some(rest) = decoded.strip_prefix('/')
+        && drive(rest)
+    {
+        decoded = rest.to_string();
+    }
+    let line = HASH.captures(fragment).and_then(|m| line_of(&m[1]));
+    Some((PathBuf::from(decoded), line))
+}
+
+/// S10 (Orca's `escapeLiteralPercent`, then `decodeURIComponent`): `%XX`
+/// as a byte, and a `%` that starts no escape as itself. `None` when the
+/// bytes are no UTF-8.
+fn percent_decoded(text: &str) -> Option<String> {
+    let hex = |c: u8| (c as char).to_digit(16).map(|digit| digit as u8);
+    let source = text.as_bytes();
+    let mut bytes = Vec::with_capacity(source.len());
+    let mut at = 0;
+    while at < source.len() {
+        if let (Some(high), Some(low)) = (
+            (source[at] == b'%')
+                .then_some(())
+                .and_then(|_| source.get(at + 1))
+                .and_then(|c| hex(*c)),
+            source.get(at + 2).and_then(|c| hex(*c)),
+        ) {
+            bytes.push(high << 4 | low);
+            at += 3;
+        } else {
+            bytes.push(source[at]);
+            at += 1;
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// S10 (Orca's `splitPathLineHash`): a `#L12` fragment at the end of `path`
+/// names its line: where the fragment starts in `path`, and the line. A
+/// line of 0 is no line; no fragment leaves the path whole.
+fn hash_fragment(path: &str) -> Option<(usize, u32)> {
+    let (head, tail) = path.rsplit_once('#')?;
+    if head.is_empty() {
+        return None;
+    }
+    let found = HASH.captures(tail)?;
+    Some((head.len(), line_of(&found[1])?))
+}
+
+/// S10: what the disk says of `path`, read as is: where it points, its
+/// line, and whether it is a folder.
+fn on_disk(path: PathBuf, line: Option<u32>) -> Option<Found> {
+    let dir = std::fs::metadata(&path).ok()?.is_dir();
+    Some((path, line, dir))
 }
 
 /// S8: a word that ends in a file name (Orca's `FILENAME_PATTERN`).
@@ -636,12 +981,19 @@ fn link(
             suffix,
         )
     });
-    let (found, to) = match stripped.as_ref().and_then(|(path, suffix)| {
-        ask(path).map(|found| {
-            (
-                Some((found.0, Some(suffix.line), found.2)),
-                to - suffix.cut + suffix.len,
-            )
+    // S10: a `#L12` fragment at the reading's end names its line: the path
+    // without it is probed, and the fragment's cells are the link's.
+    let hashed = hash_fragment(&candidate).and_then(|(at, line)| {
+        ask(&candidate[..at]).map(|found| (Some((found.0, Some(line), found.2)), to))
+    });
+    let (found, to) = match hashed.or_else(|| {
+        stripped.as_ref().and_then(|(path, suffix)| {
+            ask(path).map(|found| {
+                (
+                    Some((found.0, Some(suffix.line), found.2)),
+                    to - suffix.cut + suffix.len,
+                )
+            })
         })
     }) {
         Some(found) => found,
@@ -897,21 +1249,35 @@ fn follows(next: &LogicalLine, line: &LogicalLine) -> bool {
 /// with its own root (`~/x`, `/x`) is read once, in the first folder. A spaced
 /// guess that is relative is also read joined to the folder (S8).
 fn probe(text: &str, folders: &[PathBuf], home: Option<&Path>) -> Option<Found> {
+    // S10: a `file:` URI names its path itself: no folder is joined to it.
+    if text
+        .get(..5)
+        .is_some_and(|head| head.eq_ignore_ascii_case("file:"))
+    {
+        return file_uri(text).and_then(|(path, line)| on_disk(path, line));
+    }
+    // S3: a known bare name without a dot is read in a folder as is, with
+    // the line a suffix names.
+    let (name, line) = text
+        .rsplit_once(':')
+        .map_or((text, None), |(name, tail)| (name, line_of(tail)));
+    let known = KNOWN.contains(&name);
     // S8: `paths::resolve` reads no relative text with a space. A spaced
     // guess that is relative is read joined to the folder, where it has a
     // root (a rooted one it reads as is).
     let joined = text.contains(' ') && !is_rooted(text);
     folders.iter().find_map(|cwd| {
-        let span = paths::resolve(text, cwd, home).or_else(|| {
-            joined
-                .then(|| {
-                    let joined = cwd.join(text);
-                    paths::resolve(&joined.to_string_lossy(), cwd, home)
-                })
-                .flatten()
-        })?;
-        let dir = std::fs::metadata(&span.path).ok()?.is_dir();
-        Some((span.path, span.line, dir))
+        paths::resolve(text, cwd, home)
+            .or_else(|| {
+                joined
+                    .then(|| {
+                        let joined = cwd.join(text);
+                        paths::resolve(&joined.to_string_lossy(), cwd, home)
+                    })
+                    .flatten()
+            })
+            .and_then(|span| on_disk(span.path, span.line))
+            .or_else(|| known.then(|| on_disk(cwd.join(name), line)).flatten())
     })
 }
 
@@ -1087,7 +1453,8 @@ mod tests {
     #[test]
     fn a_bare_name_needs_a_dot() {
         assert_eq!(shown("readme.txt"), ["readme.txt"]);
-        assert_eq!(shown("Makefile"), Vec::<String>::new());
+        // S3: a known bare name without a dot is a reading.
+        assert_eq!(shown("Makefile"), ["Makefile"]);
         assert_eq!(shown("a"), Vec::<String>::new());
         assert_eq!(shown("see notes.md:3 now"), ["notes.md:3"]);
     }
@@ -1098,7 +1465,7 @@ mod tests {
     fn a_bare_name_that_exists_is_a_link_on_a_row_without_a_separator() {
         let dir = folder("bare", &["readme.txt", "Makefile"]);
         assert_eq!(linked("readme.txt", &dir), [dir.join("readme.txt")]);
-        assert_eq!(linked("Makefile", &dir), Vec::<PathBuf>::new());
+        assert_eq!(linked("Makefile", &dir), [dir.join("Makefile")]);
         assert_eq!(linked("see readme.txt", &dir), [dir.join("readme.txt")]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -2108,5 +2475,311 @@ mod tests {
             let path = text.split([':', ' ', '-']).next().unwrap();
             assert!(read(text, path).is_none(), "{text:?} {path:?}");
         }
+    }
+
+    /// S10: a Markdown link `[label](destination)` is read from its
+    /// destination alone: the label and the brackets are no reading, as
+    /// Orca blanks them before its other detectors (`remainingText`). A
+    /// relative destination resolves in the folders, a line suffix keeps
+    /// its line, and a destination with a web scheme is no reading.
+    #[test]
+    fn a_markdown_link_reads_its_destination_alone() {
+        assert_eq!(shown("[a](src/a.rs)"), ["src/a.rs"]);
+        assert_eq!(
+            shown("[src/b.rs](src/a.rs)"),
+            ["src/a.rs"],
+            "the label is not read"
+        );
+        assert_eq!(shown("see [guide](docs/guide.md) now"), ["docs/guide.md"]);
+        assert_eq!(shown("[a](<docs/guide.md>)"), ["docs/guide.md"]);
+        assert_eq!(
+            shown("[a](docs/guide.md \"the guide\")"),
+            ["docs/guide.md"],
+            "a title is no part of the destination"
+        );
+        assert_eq!(shown("[a](notes.md)"), ["notes.md"]);
+        assert_eq!(
+            shown("[a](https://x/y.rs) and [b](mailto:a@b.c)"),
+            Vec::<String>::new(),
+            "a web destination is no reading"
+        );
+        assert_eq!(
+            shown("[a](docs/guide.md"),
+            ["docs/guide.md"],
+            "an unclosed link is no link: its words are read as any other"
+        );
+        assert_eq!(shown("[a](src/a.rs) and more words"), ["src/a.rs"]);
+        assert_eq!(
+            guessed("[a](src/a.rs) and more words"),
+            Vec::<String>::new()
+        );
+
+        let dir = folder("markdown", &["src/a.rs", "docs/guide.md", "notes.md"]);
+        for (text, path, line, cells) in [
+            ("[a](src/a.rs)", "src/a.rs", None, (4, 8)),
+            ("[a](src/a.rs:12)", "src/a.rs", Some(12), (4, 11)),
+            ("[a](<docs/guide.md>)", "docs/guide.md", None, (5, 13)),
+            (
+                "[a](docs/guide.md \"the guide\")",
+                "docs/guide.md",
+                None,
+                (4, 13),
+            ),
+            ("[notes.md](notes.md)", "notes.md", None, (11, 8)),
+            (
+                "[a](src/missing.rs) [b](notes.md)",
+                "notes.md",
+                None,
+                (24, 8),
+            ),
+        ] {
+            let spans = found(text, &dir);
+            assert_eq!(spans.len(), 1, "{text}");
+            assert_eq!(
+                (spans[0].path.clone(), spans[0].line),
+                (dir.join(path), line)
+            );
+            assert_eq!(
+                spans[0].parts,
+                [(0, cells.0, cells.1)],
+                "the destination's cells, {text}"
+            );
+            assert_eq!(
+                spans[0].target(),
+                Target::Viewer {
+                    path: dir.join(path),
+                    line
+                },
+                "{text}"
+            );
+        }
+        assert!(
+            found("[a](src/a.rs) [b](docs/guide.md)", &dir)
+                .iter()
+                .map(|span| span.path.clone())
+                .eq([dir.join("src/a.rs"), dir.join("docs/guide.md")]),
+            "two links, in order"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S10: a `file://` URI is a link to the path it names, percent-decoded,
+    /// with its `#L` fragment as the line, on the URI's cells: the same
+    /// targets as a path (a folder reveals, a file opens in the viewer).
+    /// Orca's terminal pass rejects a host other than the local one
+    /// (`terminal-file-url-target.ts:52-66`), so `file://host/share/x` is
+    /// no link here either.
+    #[test]
+    fn a_file_uri_links_its_decoded_path_with_its_line() {
+        let dir = folder("fileuri", &["src/a.rs", "a b.txt", "notes/"]);
+        let uri = |tail: &str| format!("file://{}/{tail}", dir.display());
+        assert_eq!(
+            shown(&format!("see {} now", uri("src/a.rs"))),
+            [uri("src/a.rs")]
+        );
+        assert_eq!(
+            shown(&format!("({})", uri("src/a.rs"))),
+            [uri("src/a.rs")],
+            "a closer that nothing opened is left off"
+        );
+        assert_eq!(shown("at file://host/share/x"), Vec::<String>::new());
+        assert_eq!(shown("file:///"), Vec::<String>::new());
+        let file = dir.join("src/a.rs");
+        let spaces = format!("see {}", uri("a%20b.txt"));
+        for (text, path, line, is_dir, cells) in [
+            (uri("src/a.rs"), file.clone(), None, false, (0, None)),
+            (
+                format!("see {}#L12", uri("src/a.rs")),
+                file.clone(),
+                Some(12),
+                false,
+                (4, None),
+            ),
+            (
+                uri("src/a.rs#L12-L30"),
+                file.clone(),
+                Some(12),
+                false,
+                (0, None),
+            ),
+            (
+                uri("src/a.rs#l12c5"),
+                file.clone(),
+                Some(12),
+                false,
+                (0, None),
+            ),
+            (spaces.clone(), dir.join("a b.txt"), None, false, (4, None)),
+            (
+                format!("({})", uri("src/a.rs")),
+                file.clone(),
+                None,
+                false,
+                (1, Some(1)),
+            ),
+            (uri("notes/"), dir.join("notes"), None, true, (0, None)),
+            (
+                format!("file:{}/src/a.rs", dir.display()),
+                file.clone(),
+                None,
+                false,
+                (0, None),
+            ),
+        ] {
+            let spans = found(&text, &dir);
+            assert_eq!(spans.len(), 1, "{text}");
+            assert_eq!((spans[0].path.clone(), spans[0].line), (path.clone(), line));
+            let count = text.chars().count() - cells.0 - cells.1.unwrap_or(0);
+            assert_eq!(spans[0].parts, [(0, cells.0, count)], "the URI's cells");
+            assert_eq!(
+                spans[0].target(),
+                if is_dir {
+                    Target::Reveal(path)
+                } else {
+                    Target::Viewer { path, line }
+                },
+                "{text}"
+            );
+        }
+        assert_eq!(
+            shown(&spaces),
+            [uri("a%20b.txt")],
+            "the cells hold the URI as written"
+        );
+        assert!(
+            found(&uri("src/missing.rs#L12"), &dir).is_empty(),
+            "the path must exist"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S10: a `#L12` fragment at a path's end is its line (a range opens at
+    /// its first line), and the fragment's cells are the link's, as the
+    /// `:42` suffix's are (Orca's `TERMINAL_LINE_HASH_FRAGMENT`). A fragment
+    /// glued to a word (`#L12n-guide`) is taken whole or not at all: it ends
+    /// at the `#`, as before.
+    #[test]
+    fn a_line_hash_fragment_on_a_path_is_its_line() {
+        assert_eq!(shown("src/a.rs#L12"), ["src/a.rs#L12"]);
+        assert_eq!(shown("see src/a.rs#L12-L30 now"), ["src/a.rs#L12-L30"]);
+        assert_eq!(shown("src/a.rs#L12c5: x"), ["src/a.rs#L12c5"]);
+        assert_eq!(
+            shown("src/a.rs#L12n-guide"),
+            ["src/a.rs"],
+            "a fragment glued to a word is no fragment"
+        );
+        assert_eq!(shown("src/a.rs#section"), ["src/a.rs"]);
+        let dir = folder("hash", &["src/a.rs"]);
+        for text in ["src/a.rs#L12", "src/a.rs#L12-L30", "src/a.rs#l12c5"] {
+            let spans = found(text, &dir);
+            assert_eq!(spans.len(), 1, "{text}");
+            assert_eq!(
+                (spans[0].path.clone(), spans[0].line),
+                (dir.join("src/a.rs"), Some(12))
+            );
+            assert_eq!(
+                spans[0].parts,
+                [(0, 0, text.chars().count())],
+                "the fragment's cells are the link's, {text}"
+            );
+        }
+        assert_eq!(found("see src/a.rs#L12 now", &dir)[0].parts, [(0, 4, 12)]);
+        assert!(found("src/missing.rs#L12", &dir).is_empty());
+        assert!(found("src/a.rs#L0", &dir).is_empty(), "line 0 is no line");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S10: Windows roots on any host, as Orca's Windows-host regex reads
+    /// them (`terminal-links.ts:53-60`): a UNC root `\\host\share\`, whose
+    /// host or share may end in `$` (`\\wsl$\Ubuntu`), and a URL-style
+    /// drive `/E:/`. Only the range is read here: the disk of this host
+    /// says the rest. Elsewhere `$` stays shell text.
+    #[test]
+    fn unc_and_rooted_drive_roots_are_read_on_any_host() {
+        for path in [
+            "\\\\host$\\share\\a.txt",
+            "\\\\host\\share\\a.txt",
+            "\\\\wsl$\\Ubuntu\\home\\u\\a.txt",
+            "//host/share/x.rs",
+            "/E:/x/y.rs",
+        ] {
+            assert_eq!(shown(&format!("at {path} now")), [path], "{path}");
+        }
+        assert_eq!(shown("see \\\\host\\C$\\x now"), ["\\\\host\\C", "\\x"]);
+    }
+
+    /// S10: the four CJK path characters of Orca's body
+    /// (`terminal-links.ts:52`) are path characters: a path holding one is
+    /// one reading, and no guess is made around it.
+    #[test]
+    fn a_path_with_a_cjk_path_character_is_one_reading() {
+        for c in ['\u{30FB}', '\u{FF65}', '\u{301C}', '\u{FF5E}'] {
+            let path = format!("src/a{c}b.rs");
+            assert_eq!(shown(&format!("see {path} now")), [path.as_str()], "{path}");
+            assert_eq!(
+                guessed(&format!("see {path} now")),
+                Vec::<String>::new(),
+                "{path}"
+            );
+        }
+    }
+
+    /// S3 (L10): a bare name without a dot is a reading only when it is a
+    /// known one (Orca's list, and this repository's `docs`, `crates` and
+    /// `scripts`), exactly, and a link only when it exists on disk. A line
+    /// suffix is its line.
+    #[test]
+    fn a_known_bare_name_is_a_link_when_it_exists() {
+        let known = [
+            "Makefile",
+            "makefile",
+            "GNUmakefile",
+            "Dockerfile",
+            "Containerfile",
+            "justfile",
+            "Justfile",
+            "Rakefile",
+            "Gemfile",
+            "Procfile",
+            "LICENSE",
+            "README",
+            "CHANGELOG",
+            "AUTHORS",
+            "NOTICE",
+            "CONTRIBUTING",
+            "docs",
+            "crates",
+            "scripts",
+        ];
+        for name in known {
+            assert_eq!(shown(name), [name], "{name}");
+        }
+        assert_eq!(shown("run Makefile:12 now"), ["Makefile:12"]);
+        for text in ["Readme", "a", "src", "xMakefile"] {
+            assert_eq!(shown(text), Vec::<String>::new(), "{text}");
+        }
+        let dir = folder("known", &["Makefile", "docs/", "src/"]);
+        let spans = found("Makefile", &dir);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(
+            (spans[0].path.clone(), spans[0].line, spans[0].parts.clone()),
+            (dir.join("Makefile"), None, vec![(0, 0, 8)])
+        );
+        assert_eq!(
+            found("see docs now", &dir)[0].target(),
+            Target::Reveal(dir.join("docs"))
+        );
+        let spans = found("run Makefile:12 now", &dir);
+        assert_eq!(
+            (spans[0].path.clone(), spans[0].line, spans[0].parts.clone()),
+            (dir.join("Makefile"), Some(12), vec![(0, 4, 11)])
+        );
+        assert!(found("Dockerfile", &dir).is_empty(), "it must exist");
+        assert!(found("crates", &dir).is_empty(), "it must exist");
+        assert!(
+            found("src", &dir).is_empty(),
+            "a name that is not known is no reading, though it exists"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
