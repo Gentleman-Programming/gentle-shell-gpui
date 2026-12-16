@@ -2790,7 +2790,13 @@ mod tests {
     #[test]
     fn a_file_uri_links_its_decoded_path_with_its_line() {
         let dir = folder("fileuri", &["src/a.rs", "a b.txt", "notes/"]);
-        let uri = |tail: &str| format!("file://{}/{tail}", dir.display());
+        // A file URI writes a Windows path with forward slashes and an empty
+        // host (`file:///C:/…`): a path's own `C:\…` after `file://` would
+        // read as a host, another machine.
+        let uri = |tail: &str| {
+            let full = dir.display().to_string().replace('\\', "/");
+            format!("file://{full}/{tail}")
+        };
         assert_eq!(
             shown(&format!("see {} now", uri("src/a.rs"))),
             [uri("src/a.rs")]
