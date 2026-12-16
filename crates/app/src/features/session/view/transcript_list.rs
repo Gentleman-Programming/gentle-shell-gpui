@@ -266,12 +266,12 @@ impl TranscriptList {
     }
 
     /// Whether finished tool calls draw nothing.
-    pub(super) fn tools_hidden(&self) -> bool {
+    pub(in crate::features::session) fn tools_hidden(&self) -> bool {
         self.tools_hidden
     }
 
     /// Whether the reveal-all toggle shows every tool call open.
-    pub(super) fn tools_revealed(&self) -> bool {
+    pub(in crate::features::session) fn tools_revealed(&self) -> bool {
         self.tools_revealed
     }
 

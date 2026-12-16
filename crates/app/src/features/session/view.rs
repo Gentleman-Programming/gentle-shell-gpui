@@ -1018,11 +1018,22 @@ impl SessionView {
     }
 
     fn toggle(&mut self, key: usize, cx: &mut Context<Self>) {
+        let ix = key >> 16;
+        // While every call is revealed, a click on a step or its output
+        // must not flip a fold the person cannot see: the state returns
+        // when the reveal-all toggle goes off.
+        if self.list.tools_revealed()
+            && self
+                .transcript
+                .items
+                .get(ix)
+                .is_some_and(|item| gentle_core::transcript::step_open_by_default(item).is_some())
+        {
+            return;
+        }
         if !self.expanded.remove(&key) {
             self.expanded.insert(key);
         }
-        // Fold keys carry their item index.
-        let ix = key >> 16;
         // A whole-step fold changes the row's estimate too.
         if key & 3 == STEP
             && let Some(item) = self.transcript.items.get(ix)
@@ -1036,6 +1047,9 @@ impl SessionView {
 
     /// Fold or unfold the run of finished steps that starts at `start`.
     fn toggle_group(&mut self, start: usize, cx: &mut Context<Self>) {
+        if self.list.tools_revealed() {
+            return;
+        }
         let key = group_key(start);
         if !self.expanded.remove(&key) {
             self.expanded.insert(key);
@@ -1921,8 +1935,11 @@ impl SessionView {
         let out_key = fold_key(ix, 0, OUTPUT);
         let open = self.expanded.contains(&out_key);
         let has_output = spec.has_output;
-        let show_output =
-            has_output && (spec.always_output || open || spec.status != ToolStatus::Done);
+        let show_output = has_output
+            && (spec.always_output
+                || open
+                || self.list.tools_revealed()
+                || spec.status != ToolStatus::Done);
         let foldable = has_output && !spec.always_output;
         // A subagent run's card would only say "Running": its line opens
         // the Agents panel on that agent instead. A failed run keeps its
@@ -2330,6 +2347,7 @@ impl SessionView {
         });
         let more = lines.saturating_sub(OUTPUT_LINES);
         v_flex()
+            .debug_selector(move || format!("tool-output-{}", key >> 16))
             .w_full()
             .pt_1p5()
             .pb_1()

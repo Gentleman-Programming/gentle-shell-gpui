@@ -19,7 +19,7 @@ pub fn init(cx: &mut App) {
 
 pub fn mode(cx: &App) -> ToolDisplay {
     cx.try_global::<ToolChoice>()
-        .map_or_default(|choice| choice.0)
+        .map_or(ToolDisplay::Quiet, |choice| choice.0)
 }
 
 /// Whether finished tool calls hide in the conversation.

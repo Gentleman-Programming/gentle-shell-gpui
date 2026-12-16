@@ -8130,6 +8130,7 @@ fn hidden_tool_calls_leave_only_the_answer_until_revealed(cx: &mut TestAppContex
         !drawn(cx, "step-row:Read:src/main.rs"),
         "the finished call hides"
     );
+    assert!(!drawn(cx, "tool-output-0"), "its output stays hidden too");
     assert!(
         drawn(cx, "step-row:Read:src/run.rs"),
         "the running call keeps its row"
@@ -8138,12 +8139,28 @@ fn hidden_tool_calls_leave_only_the_answer_until_revealed(cx: &mut TestAppContex
 
     view.update_in(cx, |view, window, cx| {
         view.toggle_tools(&super::ToggleTools, window, cx);
+        assert!(view.list.tools_revealed());
     });
     redraw(cx);
     assert!(
         drawn(cx, "step-row:Read:src/main.rs"),
         "the toggle reveals every call"
     );
+    assert!(
+        drawn(cx, "tool-output-0"),
+        "the revealed card shows the call's output"
+    );
+
+    view.update_in(cx, |view, window, cx| {
+        view.toggle_tools(&super::ToggleTools, window, cx);
+        assert!(!view.list.tools_revealed());
+    });
+    redraw(cx);
+    assert!(
+        !drawn(cx, "step-row:Read:src/main.rs"),
+        "toggling off hides the finished call again"
+    );
+    assert!(drawn(cx, "answer-1-0"), "the answer stays after the toggle");
 
     cx.update(|_, cx| super::tool_display::set_test_mode(ToolDisplay::Quiet, cx));
     redraw(cx);
