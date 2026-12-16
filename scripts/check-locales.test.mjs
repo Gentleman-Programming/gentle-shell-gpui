@@ -271,3 +271,47 @@ test("a clean project passes and says so", () => {
   assert.equal(code, 0);
   assert.match(out, /Catalogs in step: 1 keys in en, es/);
 });
+
+test("a literal in each branch of an if/else or match handed to a text sink fails", () => {
+  const sinks = [
+    ['x.tooltip(if state.paused { "Resume" } else { "Pause" })', ["Resume", "Pause"]],
+    ['x.child(if on {\n "Switch off"\n} else {\n "Switch on"\n})', ["Switch off", "Switch on"]],
+    ['ui::chip(if on { "Active" } else { "Idle" }, c)', ["Active", "Idle"]],
+    ['Notification::info(match s { A => "Went up", B => { "Went down" } })', ["Went up", "Went down"]],
+    ['x.label(if a { "One" } else if b { "Two" } else { "Three" })', ["One", "Two", "Three"]],
+  ];
+  for (const [sink, literals] of sinks) {
+    const { code, err } = check(project({ [UI]: `fn v() { ${sink}; }\n` }));
+    assert.equal(code, 1, sink);
+    for (const literal of literals) assert.match(err, new RegExp(`hardcoded text "${literal}"`), sink);
+  }
+});
+
+test("a translated, non-text or listed branch literal passes", () => {
+  const ok = [
+    'x.tooltip(if paused { language::text(cx, "a.b") } else { language::text(cx, "a.b") })',
+    'x.child(if wide { "·" } else { "42" })',
+    'x.child(if a == "left" { text_one } else { text_two })',
+    'x.child(match s { "x" => text_one, _ => text_two })',
+    'x.child(if wide { "Gentle Shell" } else { "esc" })',
+  ];
+  const root = project({ [UI]: `fn v() {\n${ok.map((s) => `    ${s};`).join("\n")}\n}\n` });
+  const { code, err } = check(root);
+  assert.equal(code, 0, err);
+});
+
+test("branch literals in comments, strings and tests are ignored; an entry suppresses one", () => {
+  const source = [
+    '// x.tooltip(if a { "Resume" } else { "Pause" })',
+    'fn v() { let s = "x.tooltip(if a { \\"Resume\\" } else { \\"Pause\\" })"; }',
+    "#[cfg(test)]",
+    'mod tests { fn t() { x.tooltip(if a { "Resume" } else { "Pause" }); } }',
+  ].join("\n");
+  assert.equal(check(project({ [UI]: source })).code, 0);
+  const live = { [UI]: 'fn v() { x.tooltip(if a { "Resume" } else { "Pause" }); }\n' };
+  const allow = { ...EMPTY_ALLOW, known_untranslated: [{ file: UI, literal: "Resume" }] };
+  const { code, err } = check(project(live, allow));
+  assert.equal(code, 1);
+  assert.match(err, /hardcoded text "Pause"/);
+  assert.doesNotMatch(err, /hardcoded text "Resume"/);
+});

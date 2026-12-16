@@ -8,8 +8,10 @@
 //
 // It also fails on hardcoded user-visible text: a string literal handed straight
 // to a text sink (`.label("…")`, `.child("…")`, `.tooltip("…")`, …) instead of
-// `language::text(cx, "…")`, and a dialog's buttons or a toast's text handed a
-// `label()`-style call that cooks the English itself (umbrella issue #856). What
+// `language::text(cx, "…")`, a literal in the branches of an `if … { "a" } else
+// { "b" }` or `match` handed to a sink (`.tooltip(if p { "Resume" } else { "Pause" })`),
+// and a dialog's buttons or a toast's text handed a `label()`-style call that
+// cooks the English itself (umbrella issue #856). What
 // is allowed to stay a literal (brands, commands, key names, untranslatable text,
 // and the known untranslated debt) lives in `scripts/locale-literals.allow.json`;
 // see the comment in `checkLiterals`.
@@ -337,6 +339,24 @@ function englishText(argument) {
   return null;
 }
 
+/**
+ * The string literals an `if … { "a" } else { "b" }` or `match` argument can
+ * evaluate to: a literal that is the whole of a block (`{ "a" }`) or of a match
+ * arm (`=> "a"`). A literal in a condition or a scrutinee is not one of them.
+ */
+function branchLiterals(masked, strings, from, to) {
+  const out = [];
+  for (const [start, end] of strings) {
+    if (start < from || end > to) continue;
+    const before = masked.slice(from, start).trimEnd();
+    const after = masked.slice(end, to).trimStart();
+    const block = before.endsWith("{") && after.startsWith("}");
+    const arm = before.endsWith("=>") && /^[,}]/.test(after);
+    if (block || arm) out.push([start, end]);
+  }
+  return out;
+}
+
 /** Every text-sink literal in one source file that is not an exception. */
 function scanSource(source, path, allow) {
   const { masked, strings } = lex(source);
@@ -372,6 +392,31 @@ function scanSource(source, path, allow) {
       const literal = unescape(raw);
       if (isException(literal, allow)) continue;
       found.push({ file: path, line: lineOf(source, quote), literal, sink: name });
+    }
+  }
+  // A literal inside an `if`/`match` handed to a sink: the sink regexes above
+  // only see a literal right after `(`.
+  const branchSinks = [
+    ...METHOD_SINKS.map((name) => ({ name: `.${name}(`, re: new RegExp(`\\.${name}\\(`, "g") })),
+    ...FUNCTION_SINKS.map((name) => ({
+      name: `${name}(`,
+      re: new RegExp(`(?<![\\w:])${name.replace(/[.:]/g, "\\$&")}\\(`, "g"),
+    })),
+    ...NOTIFICATION_SINKS.map((name) => ({
+      name: `Notification::${name}(`,
+      re: new RegExp(`(?<!\\w)Notification::${name}\\(`, "g"),
+    })),
+  ];
+  for (const { name, re } of branchSinks) {
+    for (const m of masked.matchAll(re)) {
+      if (skipped.some(([from, to]) => m.index >= from && m.index < to)) continue;
+      const [from, to] = firstArgument(masked, m.index + m[0].length);
+      if (!/^\s*(?:if|match)\b/.test(masked.slice(from, to))) continue;
+      for (const [quote, end] of branchLiterals(masked, strings, from, to)) {
+        const literal = unescape(source.slice(quote + 1, end - 1));
+        if (isException(literal, allow)) continue;
+        found.push({ file: path, line: lineOf(source, quote), literal, sink: name });
+      }
     }
   }
   for (const { name, re } of STRICT_ARGUMENT_SINKS) {
