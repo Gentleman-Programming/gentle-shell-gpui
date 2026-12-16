@@ -394,14 +394,20 @@ pub fn tab_display_order(tabs: &[(bool, TabStamps)], order: TabOrder) -> Vec<usi
 
 /// The tab drawn next to tab `index` (into `tabs`, as for
 /// [`tab_display_order`]) one step up (`-1`) or down (`1`), as an index
-/// into `tabs`; `None` past the edge of its group (pinned or not).
+/// into `tabs`; `None` past the edge of its group (pinned or not). Only
+/// tabs with `listed[i]` count: one a search hides, or that lists
+/// elsewhere, isn't drawn next to anything.
 pub fn drawn_neighbour(
     tabs: &[(bool, TabStamps)],
     order: TabOrder,
+    listed: &[bool],
     index: usize,
     direction: isize,
 ) -> Option<usize> {
-    let drawn = tab_display_order(tabs, order);
+    let drawn: Vec<usize> = tab_display_order(tabs, order)
+        .into_iter()
+        .filter(|&i| i == index || listed.get(i).copied().unwrap_or(false))
+        .collect();
     let at = drawn.iter().position(|&i| i == index)?;
     let next = *drawn.get(at.checked_add_signed(direction)?)?;
     (tabs[next].0 == tabs[index].0).then_some(next)
@@ -1267,13 +1273,43 @@ mod tab_order_tests {
             (false, stamps(4, 30)),
         ];
         let order = TabOrder::Activity;
-        assert_eq!(drawn_neighbour(&tabs, order, 1, -1), Some(3));
-        assert_eq!(drawn_neighbour(&tabs, order, 1, 1), Some(2));
+        let all = [true; 4];
+        assert_eq!(drawn_neighbour(&tabs, order, &all, 1, -1), Some(3));
+        assert_eq!(drawn_neighbour(&tabs, order, &all, 1, 1), Some(2));
         // First unpinned row: nothing above in its group.
-        assert_eq!(drawn_neighbour(&tabs, order, 3, -1), None);
-        assert_eq!(drawn_neighbour(&tabs, order, 2, 1), None);
-        assert_eq!(drawn_neighbour(&tabs, order, 0, 1), None);
-        assert_eq!(drawn_neighbour(&tabs, order, 9, 1), None);
+        assert_eq!(drawn_neighbour(&tabs, order, &all, 3, -1), None);
+        assert_eq!(drawn_neighbour(&tabs, order, &all, 2, 1), None);
+        assert_eq!(drawn_neighbour(&tabs, order, &all, 0, 1), None);
+        assert_eq!(drawn_neighbour(&tabs, order, &all, 9, 1), None);
+    }
+
+    /// A tab the list leaves out (a search hides it, or it lists under
+    /// Machines) is skipped: Move down on A over A, hidden B, C swaps A
+    /// with C, which then draws C, A. The pinned group still stops it.
+    #[test]
+    fn drawn_neighbour_skips_tabs_not_listed() {
+        let tabs = [
+            (true, stamps(1, 0)),
+            (false, stamps(2, 0)),
+            (false, stamps(3, 0)),
+            (false, stamps(4, 0)),
+        ];
+        let order = TabOrder::Manual;
+        let listed = [true, true, false, true];
+        assert_eq!(drawn_neighbour(&tabs, order, &listed, 1, 1), Some(3));
+        assert_eq!(drawn_neighbour(&tabs, order, &listed, 3, -1), Some(1));
+        let moved = order_after_move(&tabs, order, 1, 3).unwrap();
+        let shown: Vec<usize> = moved.into_iter().filter(|&i| listed[i]).collect();
+        assert_eq!(shown, vec![0, 3, 1]);
+        // Never into the pinned group, nor onto a hidden pinned tab.
+        assert_eq!(drawn_neighbour(&tabs, order, &listed, 1, -1), None);
+        let hidden_pin = [false, true, true, true];
+        assert_eq!(drawn_neighbour(&tabs, order, &hidden_pin, 1, -1), None);
+        // Nothing listed past it: no move.
+        assert_eq!(
+            drawn_neighbour(&tabs, order, &[true, true, false, false], 1, 1),
+            None
+        );
     }
 
     /// A moved tab takes the drawn place of the target and the tabs between

@@ -182,7 +182,13 @@ impl Workspace {
     }
 
     /// Move up / Move down: tab `id` swaps with the tab drawn next to it.
-    fn move_tab_by(&mut self, space: usize, id: usize, direction: isize, cx: &mut Context<Self>) {
+    pub(super) fn move_tab_by(
+        &mut self,
+        space: usize,
+        id: usize,
+        direction: isize,
+        cx: &mut Context<Self>,
+    ) {
         let Some(index) = self
             .spaces
             .get(space)

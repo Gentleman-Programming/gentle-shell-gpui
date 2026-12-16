@@ -192,7 +192,8 @@ impl Workspace {
     }
 
     /// The position of the tab drawn one step up (`-1`) or down (`1`) from
-    /// the tab at `index` of workspace `space`, within its pin group.
+    /// the tab at `index` of workspace `space`, within its pin group, among
+    /// the sidebar's rows: a tab a search hides or Machines lists is skipped.
     pub(super) fn drawn_tab_neighbour(
         &self,
         space: usize,
@@ -200,7 +201,8 @@ impl Workspace {
         direction: isize,
         cx: &App,
     ) -> Option<usize> {
-        drawn_neighbour(&self.tab_keys(space), choice(cx), index, direction)
+        let listed = self.sidebar_listed(space, cx);
+        drawn_neighbour(&self.tab_keys(space), choice(cx), &listed, index, direction)
     }
 
     /// Tab `id` of workspace `space` goes where the tab at position `to` is
