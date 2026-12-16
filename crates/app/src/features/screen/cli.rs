@@ -134,13 +134,16 @@ fn drive(op: Op) -> Result<Value, Value> {
     let now = in_front(w, &op, epoch)?;
     let now = confirmed(&now, &op, epoch)?;
     let w = &now;
-    // Before each piece of text and each key chord: the grant still holds
-    // and the target's app is still in front (a window that came forward
-    // meanwhile, such as Gentle Shell asking the user, gets nothing).
-    let go_on = || {
+    // Before a click or scroll, each piece of text and each key chord: the
+    // grant still holds and the target's app is still in front (at the
+    // point, for a click or scroll), so a Stop or a window that came forward
+    // meanwhile, such as Gentle Shell asking the user, gets nothing.
+    let go_on = |at: Option<(f64, f64)>| {
         if !holds(epoch) {
             Err(STOPPED.to_string())
-        } else if !windows().is_ok_and(|now| reaches(&now, w, None, native::focused(w))) {
+        } else if !windows()
+            .is_ok_and(|now| reaches(&now, w, at, at.is_none() && native::focused(w)))
+        {
             Err(COVERED.to_string())
         } else {
             Ok(())
@@ -155,23 +158,23 @@ fn drive(op: Op) -> Result<Value, Value> {
             ..
         } => {
             inside(w, x, y)?;
-            native::click(w, x, y, button, count)
+            go_on(Some((x, y))).and_then(|()| native::click(w, x, y, button, count))
         }
         // Text goes in short pieces, each checked like a key chord.
         Op::Type { text, .. } => type_pieces(&text)
             .into_iter()
-            .try_for_each(|piece| go_on().and_then(|()| native::type_text(w, piece))),
+            .try_for_each(|piece| go_on(None).and_then(|()| native::type_text(w, piece))),
         Op::Key { keys, .. } => parse_keys(&keys)
             .map_err(|e| e.to_string())
             .and_then(|chords| {
                 chords
                     .iter()
-                    .try_for_each(|c| go_on().and_then(|()| native::key(w, c)))
+                    .try_for_each(|c| go_on(None).and_then(|()| native::key(w, c)))
             }),
         Op::Scroll { x, y, dy, .. } => {
             let (x, y) = (x.unwrap_or(w.width / 2.), y.unwrap_or(w.height / 2.));
             inside(w, x, y)?;
-            native::scroll(w, x, y, dy)
+            go_on(Some((x, y))).and_then(|()| native::scroll(w, x, y, dy))
         }
         _ => Ok(()),
     };
@@ -289,14 +292,15 @@ fn drive_screen(op: &Op) -> Result<Value, Value> {
     native::input_ready().map_err(|e| error("permission", e))?;
     point_in_front(&owner, x, y, epoch)?;
     // The risk is read with the owner in front; confirming it brings
-    // Gentle Shell forward, so give the point back again.
+    // Gentle Shell forward. Either way, check the grant and the point again
+    // after the read, right before sending.
     let (under, _) = read_target(&owner, op);
-    if let Some(risk) = op_risk(op, under.as_deref(), None).map(capped) {
-        if authorize(&owner, Some(risk))? != epoch {
-            return Err(stopped());
-        }
-        point_in_front(&owner, x, y, epoch)?;
+    if let Some(risk) = op_risk(op, under.as_deref(), None).map(capped)
+        && authorize(&owner, Some(risk))? != epoch
+    {
+        return Err(stopped());
     }
+    point_in_front(&owner, x, y, epoch)?;
     let done = match *op {
         Op::Click { button, count, .. } => native::click(&screen, x, y, button, count),
         Op::Scroll { dy, .. } => native::scroll(&screen, x, y, dy),
