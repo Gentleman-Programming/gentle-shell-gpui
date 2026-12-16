@@ -13,6 +13,7 @@ use gentle_core::genui::export::{self, Format, Palette};
 use gentle_core::genui::refs::CodeRef;
 use gentle_core::genui::style::Tint;
 use gentle_core::genui::template::Template;
+use gentle_core::locale;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{Icon, h_flex};
@@ -229,9 +230,20 @@ fn save<V: EventEmitter<DiagramEvent>>(
     cx.spawn(async move |this, cx| {
         let notice = match picked.await {
             Ok(Ok(Some(path))) => std::fs::write(&path, &bytes)
-                .map(|()| format!("Saved {}", path.display()))
-                .map_err(|e| format!("Couldn't save {}: {e}", path.display())),
-            Ok(Err(error)) => Err(format!("Couldn't ask where to save: {error}")),
+                .map(|()| saved(&language::text_anywhere, &path))
+                .map_err(|e| {
+                    locale::fill(
+                        &language::text_anywhere("genui.share.save_failed"),
+                        &[
+                            ("path", &path.display().to_string()),
+                            ("error", &e.to_string()),
+                        ],
+                    )
+                }),
+            Ok(Err(error)) => Err(locale::fill(
+                &language::text_anywhere("genui.share.ask_failed"),
+                &[("error", &error.to_string())],
+            )),
             // Cancelled.
             _ => return,
         };
@@ -257,9 +269,18 @@ fn save_template<V>(source: &Source, cx: &mut Context<V>) -> Result<String, Stri
         .ok()
         .and_then(|text| Template::parse(&text).ok())
         .map_or_else(|| source.title.clone(), |t| t.name);
-    Ok(format!(
-        "Saved the template “{name}”; insert it with /ui-template"
+    Ok(locale::fill(
+        &language::text(cx, "genui.share.template_saved"),
+        &[("name", &name)],
     ))
+}
+
+/// "Saved {path}", in the language `text` reads.
+fn saved(text: &dyn Fn(&'static str) -> String, path: &Path) -> String {
+    locale::fill(
+        &text("genui.share.saved"),
+        &[("path", &path.display().to_string())],
+    )
 }
 
 /// The toolbar's pin button and Export menu for view `V`; `source` reads
@@ -501,6 +522,47 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_save_notices_read_in_every_language() {
+        use gentle_core::locale::{Catalog, LANGUAGES, fill};
+        let catalog = Catalog::builtin();
+        for language in LANGUAGES {
+            let text = |key: &'static str| catalog.text(language.code(), key).to_string();
+            let path = std::path::Path::new("/tmp/{n}.png");
+            let lines = [
+                super::saved(&text, path),
+                fill(
+                    &text("genui.share.save_failed"),
+                    &[("path", "/tmp/a.png"), ("error", "denied")],
+                ),
+                fill(&text("genui.share.ask_failed"), &[("error", "denied")]),
+                fill(&text("genui.share.template_saved"), &[("name", "Fails")]),
+            ];
+            for line in lines {
+                assert!(!line.contains("genui."), "{}: {line}", language.code());
+                assert!(
+                    !line.replace("{n}", "").contains('{'),
+                    "{}: {line}",
+                    language.code()
+                );
+            }
+            if language.code() == "es" {
+                assert_eq!(super::saved(&text, path), "Guardado /tmp/{n}.png");
+                assert_eq!(
+                    fill(
+                        &text("genui.share.save_failed"),
+                        &[("path", "a"), ("error", "e")]
+                    ),
+                    "No se pudo guardar a: e"
+                );
+                assert_eq!(
+                    fill(&text("genui.share.template_saved"), &[("name", "Fails")]),
+                    "Se guardó la plantilla «Fails»; insértala con /ui-template"
+                );
+            }
+        }
     }
 
     #[test]
