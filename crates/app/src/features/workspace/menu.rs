@@ -4,9 +4,7 @@
 
 use super::tab_panel::{MultiTabMenu, TabMenu, keyed_menu_item};
 use super::*;
-use crate::features::workspace::workspace_group;
 use crate::shared::language;
-use gentle_core::workspace_groups::WorkspaceGroupBy;
 use gentle_core::workspaces::WorkspaceOrder;
 
 /// A context menu built and positioned by the workspace. Kept here instead
@@ -376,18 +374,27 @@ impl Workspace {
 
     /// The chip's workspace rows: the workspaces it lists (the eight used
     /// last, the current one always — `chip_workspaces`) in the order
-    /// the sidebar draws them, which the numbered shortcuts walk too, so
-    /// the chip's second entry is the workspace workspace 2 opens. Every
-    /// workspace is drawn, so each one's place in that order is known.
-    /// While Group by: Status the chip follows the drawn sections
-    /// ([`Workspace::drawn_grouped_order`]) — the order the keyboard and
-    /// the switcher walk — so every list agrees.
-    fn chip_workspaces_in_sidebar_order(&self, cx: &App) -> Vec<(usize, String)> {
+    /// the numbered shortcuts walk
+    /// ([`Self::keyboard_workspace_order`], what
+    /// [`Workspace::go_to_workspace`] reads), so the chip's second
+    /// entry is the workspace workspace 2 opens: the drawn sections'
+    /// own while the expanded sidebar draws them, the flat drawn order
+    /// on the compact rail, the fresh flat one while no panel draws,
+    /// and with Group by: None the project groups' drawn order. A
+    /// folded section's rows keep their place in the sections
+    /// ([`Self::drawn_grouped_order`]): the chip lists every workspace,
+    /// while the keyboard skips them.
+    fn chip_workspaces_in_sidebar_order(&self, window: &Window, cx: &App) -> Vec<(usize, String)> {
         let last_active: Vec<u64> = self.spaces.iter().map(|s| s.last_active).collect();
-        let drawn = if workspace_group::choice(cx) == WorkspaceGroupBy::Status {
-            self.drawn_grouped_order(cx)
-        } else {
-            self.drawn_sidebar_order(cx)
+        // The keyboard's sections walk skips the folded ones, and the
+        // chip lists every workspace: the flattened sections hold the
+        // walked rows in the same order, the folded ones at their
+        // place beside them.
+        let drawn = match self.grouped_keyboard_walk(window, cx) {
+            Some((walked, _)) if !walked.is_empty() || self.searching(cx) => {
+                self.drawn_grouped_order(cx)
+            }
+            _ => self.keyboard_workspace_order(window, cx),
         };
         let mut place = vec![0; self.spaces.len()];
         for (at, &index) in drawn.iter().enumerate() {
@@ -407,7 +414,7 @@ impl Workspace {
 
     /// Primary workspace menu stays available in either placement. It lists
     /// the workspaces used most recently (the shown one always), in the
-    /// order the sidebar draws them; Search workspaces… reaches the rest. Then the machines
+    /// order the numbered shortcuts walk; Search workspaces… reaches the rest. Then the machines
     /// this computer reaches, each with its sessions in the order they are
     /// drawn, and, when connected, a new one: what the sidebar's Machines
     /// holds, for horizontal tabs. One
@@ -422,7 +429,7 @@ impl Workspace {
         let layout = self.tab_layout;
         let current = self.current;
         let compact = self.sidebar_compact;
-        let names = self.chip_workspaces_in_sidebar_order(cx);
+        let names = self.chip_workspaces_in_sidebar_order(window, cx);
         let selected = self.selected_machine.clone();
         let shown = self.focused_pane().and_then(|pane| {
             let at = self
@@ -1590,32 +1597,51 @@ mod tests {
             // at A's place: A, C, B.
             assert_eq!(ws.drawn_workspace_order(cx), vec![0, 1, 2], "A, B, C");
             assert_eq!(ws.drawn_sidebar_order(cx), vec![0, 2, 1], "A, C, B");
-            assert_eq!(
-                ws.chip_workspaces_in_sidebar_order(cx),
-                vec![(0, "A".into()), (2, "C".into()), (1, "B".into())],
-                "the chip lists A, C, B like the sidebar"
-            );
+        });
+        cx.update(|window, cx| {
+            ws.read_with(cx, |ws, cx| {
+                assert_eq!(
+                    ws.chip_workspaces_in_sidebar_order(window, cx),
+                    vec![(0, "A".into()), (2, "C".into()), (1, "B".into())],
+                    "the chip lists A, C, B like workspace N"
+                );
+            })
         });
     }
 
-    /// While Group by: Status the chip lists the drawn sections' order —
-    /// a Needs you workspace drawn first lists first, the order the
-    /// keyboard and the switcher walk — and Group by: None lists the
-    /// project groups' order.
+    /// The chip lists its workspaces in the order the numbered shortcuts
+    /// walk: with no sidebar panel — horizontal tabs — Group by: Status
+    /// keeps that order the fresh flat one, so the chip keeps A, B, C
+    /// while the sections would draw B first; with the expanded sidebar
+    /// drawing the sections both walk them, B first; and Group by: None
+    /// lists the project groups' order.
     #[::gpui::test]
-    fn the_chip_lists_the_sections_order_while_grouped(cx: &mut TestAppContext) {
+    fn the_chip_lists_the_numbered_shortcuts_order(cx: &mut TestAppContext) {
         use crate::features::workspace::workspace_group;
         use gentle_core::workspace_groups::WorkspaceGroupBy;
 
         if crate::features::workspace::isolate_test_homes(
-            "features::workspace::menu::tests::the_chip_lists_the_sections_order_while_grouped",
+            "features::workspace::menu::tests::the_chip_lists_the_numbered_shortcuts_order",
         ) {
             return;
         }
-        let (ws, mut cx) = workspace_window(cx);
-        cx.update(|_, cx| {
+        use super::super::render::tests::drawn_workspaces;
+
+        cx.update(|cx| {
             cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status));
         });
+        // A 1000 px window with horizontal tabs: no sidebar panel at all.
+        let (ws, mut cx) = drawn_workspaces(
+            cx,
+            vec![
+                Space::new("A".into(), std::env::temp_dir()),
+                Space::new("B".into(), std::env::temp_dir()),
+                Space::new("C".into(), std::env::temp_dir()),
+            ],
+            0,
+            1000.,
+            1.,
+        );
         ws.update(&mut cx, |ws, _| {
             stamped(
                 ws,
@@ -1625,16 +1651,6 @@ mod tests {
         // B's agent waits for an answer, so the sections draw Needs you
         // {B} before Idle {A, C}.
         cx.update(|window, cx| {
-            cx.set_global(PaneFactories {
-                terminal: Some(std::rc::Rc::new(|_, _, cx| PaneItem {
-                    kind: PaneKind::Terminal,
-                    view: cx.new(|_| Invisible).into(),
-                    focus: cx.focus_handle(),
-                    title: std::rc::Rc::new(|_| "Terminal".into()),
-                    unsaved: None,
-                })),
-                ..Default::default()
-            });
             ws.update(cx, |ws, cx| {
                 ws.switch_workspace(1, window, cx);
                 ws.open_tab(
@@ -1650,23 +1666,42 @@ mod tests {
                 ws.switch_workspace(0, window, cx);
             });
         });
-        ws.read_with(&cx, |ws, cx| {
-            assert_eq!(ws.drawn_grouped_order(cx), vec![1, 0, 2], "B, A, C");
-            assert_eq!(
-                ws.chip_workspaces_in_sidebar_order(cx),
-                vec![(1, "B".into()), (0, "A".into()), (2, "C".into())],
-                "Group by: Status lists the sections' order, B, A, C"
-            );
+        // Horizontal tabs draw no sidebar panel, so the shortcuts walk the
+        // fresh flat order — and the chip lists it, the sections' grouping
+        // reaching neither.
+        cx.update(|window, cx| {
+            ws.read_with(cx, |ws, cx| {
+                assert_eq!(
+                    ws.chip_workspaces_in_sidebar_order(window, cx),
+                    vec![(0, "A".into()), (1, "B".into()), (2, "C".into())],
+                    "no panel: the chip lists A, B, C like workspace N"
+                );
+            })
+        });
+        // The expanded sidebar draws the sections: the shortcuts and the
+        // chip both walk them, B first.
+        ws.update(&mut cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx));
+        cx.update(|window, cx| {
+            ws.read_with(cx, |ws, cx| {
+                assert_eq!(ws.drawn_grouped_order(cx), vec![1, 0, 2], "B, A, C");
+                assert_eq!(
+                    ws.chip_workspaces_in_sidebar_order(window, cx),
+                    vec![(1, "B".into()), (0, "A".into()), (2, "C".into())],
+                    "the expanded sidebar: the chip lists B, A, C like workspace N"
+                );
+            })
         });
         cx.update(|_, cx| {
             cx.set_global(workspace_group::Choice(WorkspaceGroupBy::None));
         });
-        ws.read_with(&cx, |ws, cx| {
-            assert_eq!(
-                ws.chip_workspaces_in_sidebar_order(cx),
-                vec![(0, "A".into()), (2, "C".into()), (1, "B".into())],
-                "Group by: None lists the project groups' order, A, C, B"
-            );
+        cx.update(|window, cx| {
+            ws.read_with(cx, |ws, cx| {
+                assert_eq!(
+                    ws.chip_workspaces_in_sidebar_order(window, cx),
+                    vec![(0, "A".into()), (2, "C".into()), (1, "B".into())],
+                    "Group by: None lists the project groups' order, A, C, B"
+                );
+            })
         });
     }
 
