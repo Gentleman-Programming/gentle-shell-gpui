@@ -158,7 +158,7 @@ impl Menu {
 
     /// The current selection: the entry the arrows or the pointer put the
     /// brand rose on.
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(super) fn highlighted(&self) -> Option<Choice> {
         self.selected
             .and_then(|ix| self.entries.get(ix))
