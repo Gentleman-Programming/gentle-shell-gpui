@@ -839,8 +839,8 @@ pub struct Workspace {
     /// the moment it stops, which releases the freeze anyway).
     tab_panel_bounds: Option<Bounds<Pixels>>,
     /// The order a run of Next / Previous workspace is walking, with
-    /// the drawn section each of its rows sits in — as each step's own
-    /// switch leaves them — and
+    /// the drawn section each of its rows sits in — captured when the
+    /// run began, every step keeping that capture — and
     /// the sidebar query and the navigator presentation it began
     /// under: a visit updates the stamps the sorted orders read, so
     /// each step would otherwise re-sort the list under itself

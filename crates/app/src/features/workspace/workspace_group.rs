@@ -430,12 +430,18 @@ impl Workspace {
     /// does counts too — classified as the detached sessions are
     /// ([`GroupStatus::of_session`]): an asleep or quiet one, or a
     /// session no server lists, keeps the workspace idle. A tab a visit
-    /// just built asks the same server over the window its pane's own
-    /// flags have not landed in yet: a built pane that follows a served
-    /// session and whose flags say idle is classified by the tone too,
-    /// so the row never dips out of its section between the build and
-    /// the attach's first snapshot — a dip that would break a Next /
-    /// Previous run walking the sections through the visited workspace.
+    /// just built asks the same server over the attach window — the
+    /// span between the build and the first snapshot its pane's session
+    /// receives, in which the pane's own flags still say idle whatever
+    /// the session is doing: over that window alone a built pane that
+    /// follows a served session is classified by the tone, so the row
+    /// never dips out of its section between the build and the
+    /// snapshot — a dip that would break a Next / Previous run walking
+    /// the sections through the visited workspace. Once the snapshot
+    /// lands the pane's own flags decide, and the tone no longer
+    /// counts: a turn that ended over a background job leaves them
+    /// idle while the server still reports the session working, and
+    /// the row follows the pane — Idle.
     pub(super) fn space_group_status(
         &self,
         index: usize,
@@ -447,11 +453,13 @@ impl Workspace {
         let mut activity = self.space_activity(index, detached, cx);
         // The sessions this workspace's restored tabs follow: a tab not
         // built yet counts its saved pane's served id; a tab the visit
-        // just built counts the served id of its own pane, the pane's
-        // own flags staying idle until the attach's first snapshot
-        // lands — a canvas pane holds no session of its own, its
-        // floating agent read live instead, and a pane whose flags say
-        // waiting or working already counts in `space_activity`.
+        // just built counts the served id of its own pane over the
+        // attach window alone — the pane's own flags staying idle until
+        // the attach's first snapshot lands, and the tone covering only
+        // that window, the pane's flags deciding from the snapshot on —
+        // a canvas pane holds no session of its own, its floating agent
+        // read live instead, and a pane whose flags say waiting or
+        // working already counts in `space_activity`.
         let unbuilt = self.spaces[index]
             .tabs
             .iter()
@@ -465,9 +473,11 @@ impl Workspace {
             .filter_map(|pane| self.panes.get(&pane))
             .filter(|pane| pane.session.is_some() && !pane.needs_you && !pane.running)
             .filter_map(|pane| {
-                pane.session
-                    .as_ref()
-                    .and_then(|session| session.read(cx).served().map(str::to_string))
+                let session = pane.session.as_ref()?;
+                let view = session.read(cx);
+                view.served()
+                    .filter(|_| view.attach_snapshot_due())
+                    .map(str::to_string)
             });
         for served in unbuilt.chain(built) {
             let tone = statuses
@@ -539,15 +549,16 @@ mod tests {
     }
 
     /// This machine's server, connected over a socket whose other end
-    /// stays open for the test's life: nothing is sent on it, so no
-    /// attach snapshot ever lands, but closing it would read as the
-    /// server going away. The sessions it lists are what the status
-    /// lookups read.
+    /// the caller keeps alive for the test's life, as the binding the
+    /// returned stream goes into: nothing is sent on it, so no attach
+    /// snapshot ever lands, but dropping it would read as the server
+    /// going away. The sessions it lists are what the status lookups
+    /// read.
     fn serve_here(
         cx: &mut TestAppContext,
         dir: &std::path::Path,
         sessions: Vec<pi_rpc::remote::relay::SessionInfo>,
-    ) {
+    ) -> std::os::unix::net::UnixStream {
         use pi_rpc::remote::{Connection, Stream};
 
         let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -563,8 +574,8 @@ mod tests {
                 sessions,
                 cx,
             );
-            std::mem::forget(theirs);
         });
+        theirs
     }
 
     /// A restored tab not built yet, following the session `session`.
@@ -632,7 +643,7 @@ mod tests {
         let mut working = SessionInfo::named("b", "b");
         working.cwd = Some(root.to_string_lossy().into_owned());
         working.activity = Some(Wire::Working);
-        serve_here(cx, &scratch.0, vec![working]);
+        let _server_end = serve_here(cx, &scratch.0, vec![working]);
         cx.update(|cx| cx.set_global(Choice(WorkspaceGroupBy::Status)));
         let (ws, mut cx) = drawn_workspaces(cx, spaces, 1, 1000., 1.);
         assert_eq!(
@@ -658,6 +669,69 @@ mod tests {
                 (GroupStatus::Idle, vec![1])
             ],
             "the built pane's idle flags never dip the row out of Working"
+        );
+    }
+
+    /// The tone covers a built pane only over the attach window: once
+    /// the first snapshot lands, the pane's own flags decide the row
+    /// again. A turn that ended over a background job leaves them
+    /// idle while the server still reports the session working, and
+    /// the row follows the pane — Idle, not the server's Working.
+    #[gpui_kit::test]
+    fn after_the_snapshot_the_panes_flags_decide_the_row(cx: &mut TestAppContext) {
+        use pi_rpc::remote::relay::Activity as Wire;
+        use pi_rpc::remote::relay::SessionInfo;
+
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-group-snapshot-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let root = scratch.0.join("B");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(scratch.0.join("A")).unwrap();
+        // B holds a restored tab following the session "b", which this
+        // machine's server reports working — its background job
+        // outlives the turn; A, the current workspace, is idle.
+        let mut b = Space::new("B".into(), root.clone());
+        b.tabs.push(restored(1, "b", root.clone()));
+        let spaces = vec![b, Space::new("A".into(), scratch.0.join("A"))];
+        let mut working = SessionInfo::named("b", "b");
+        working.cwd = Some(root.to_string_lossy().into_owned());
+        working.activity = Some(Wire::Working);
+        let _server_end = serve_here(cx, &scratch.0, vec![working]);
+        cx.update(|cx| cx.set_global(Choice(WorkspaceGroupBy::Status)));
+        let (ws, mut cx) = drawn_workspaces(cx, spaces, 1, 1000., 1.);
+        // The visit builds B's restored tab: no snapshot has landed
+        // yet, so the server's tone keeps the row in Working.
+        cx.update(|window, cx| ws.update(cx, |ws, cx| ws.switch_workspace(0, window, cx)));
+        cx.run_until_parked();
+        ws.read_with(&cx, |ws, _| {
+            assert!(ws.spaces[0].tabs[0].is_built(), "the visit built B's tab");
+        });
+        assert_eq!(
+            drawn(&ws, &cx),
+            vec![
+                (GroupStatus::Working, vec![0]),
+                (GroupStatus::Idle, vec![1])
+            ],
+            "before the snapshot the tone keeps B working"
+        );
+        // The attach's first snapshot lands: the turn it shows is over
+        // — the pane's flags stay idle — while the server still lists
+        // the session working, its background job running.
+        let session = ws.read_with(&cx, |ws, _| {
+            let pane = ws.spaces[0].tabs[0].leaves()[0];
+            ws.panes.get(&pane).unwrap().session.clone().unwrap()
+        });
+        session.update(&mut cx, |session, _| {
+            session.land_attach_snapshot_for_test()
+        });
+        assert!(!session.read_with(&cx, |session, _| session.attach_snapshot_due()));
+        assert_eq!(
+            drawn(&ws, &cx),
+            vec![(GroupStatus::Idle, vec![0, 1])],
+            "after the snapshot the pane's idle flags put B back in Idle"
         );
     }
 
@@ -695,7 +769,7 @@ mod tests {
             info.activity = Some(Wire::Working);
             info
         };
-        serve_here(
+        let _server_end = serve_here(
             cx,
             &scratch.0,
             vec![

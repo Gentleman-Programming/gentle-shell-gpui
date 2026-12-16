@@ -2176,17 +2176,18 @@ mod tests {
         );
     }
 
-    /// A visit can change the visited row's own section in the same
-    /// update it switches: its restored tab builds in the switch, and
-    /// the working session the tab followed only counts through the
-    /// server's tone while the tab is not built — so the workspace
-    /// drops out of Working until the attach's first snapshot lands.
-    /// The run stores the sections as the switch leaves them, so a
-    /// change the step made itself is never read as an outside one on
-    /// the next step: rapid Next presses before any snapshot lands
-    /// keep walking the order the run captured, instead of rebuilding
-    /// the walk and bouncing back to the workspace just left. (The
-    /// socket carries no traffic, so no snapshot ever lands here.)
+    /// A visit never moves the visited row's own section in the update
+    /// it switches: its restored tab builds in the switch, and the
+    /// server's tone keeps classifying the session the tab follows —
+    /// the pane the build carries holds idle flags until the attach's
+    /// first snapshot lands, and the tone covers that window — so the
+    /// workspace stays in Working. The run stores the sections as it
+    /// began with them, so a change the step made itself is never
+    /// read as an outside one on the next step: rapid Next presses
+    /// before any snapshot lands keep walking the order the run
+    /// captured, instead of rebuilding the walk and bouncing back to
+    /// the workspace just left. (The socket carries no traffic, so no
+    /// snapshot ever lands here.)
     #[cfg(all(test, unix))]
     #[gpui_kit::test]
     fn a_visit_building_a_restored_tab_keeps_the_walk(cx: &mut TestAppContext) {
@@ -2256,8 +2257,8 @@ mod tests {
         cx.update(|_, cx| ws.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx)));
         draw(&mut cx);
         // Next reaches B, and the visit itself builds B's restored
-        // tab — its session's snapshot has not landed, so B drops out
-        // of Working the same update.
+        // tab — no snapshot has landed, so the server's tone keeps B
+        // in Working the same update.
         cx.update(|window, cx| {
             ws.update(cx, |ws, cx| {
                 ws.on_next_workspace(&NextWorkspace, window, cx)
@@ -2267,10 +2268,9 @@ mod tests {
             assert_eq!(ws.current, 0);
             assert!(ws.spaces[0].tabs[0].is_built(), "the visit built B's tab");
         });
-        // The next step, still before any snapshot: the section
-        // change the visit made itself is no outside change, so the
-        // run keeps its captured walk and reaches C — not the
-        // rebuild that lands back on A.
+        // The next step, still before any snapshot: the visit made no
+        // section change of its own, so the run keeps its captured
+        // walk and reaches C — not the rebuild that lands back on A.
         cx.update(|window, cx| {
             ws.update(cx, |ws, cx| {
                 ws.on_next_workspace(&NextWorkspace, window, cx)
