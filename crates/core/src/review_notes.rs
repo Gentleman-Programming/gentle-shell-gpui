@@ -226,8 +226,14 @@ pub fn next_order(notes: &[Note]) -> u64 {
 /// A stable name for a repository root, for its file name (FNV-1a, 16 hex
 /// digits; `DefaultHasher` is not stable across releases).
 pub fn repo_key(root: &str) -> String {
+    repo_key_bytes(root.as_bytes())
+}
+
+/// [`repo_key`] over raw path bytes, so roots that are not valid UTF-8 stay
+/// distinct. A UTF-8 root gets the same key as [`repo_key`].
+pub fn repo_key_bytes(root: &[u8]) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in root.as_bytes() {
+    for byte in root {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
@@ -465,6 +471,12 @@ pub fn prompt(repo: &str, batch: u32, notes: &[Note], cap: usize) -> Prompt {
     let mut text = PROMPT_HEADER
         .replace("{repo}", repo)
         .replace("{batch}", &batch.to_string());
+    if text.len() > cap {
+        return Prompt {
+            text: String::new(),
+            fitted: 0,
+        };
+    }
     let mut fitted = 0;
     for (i, note) in sendable(notes).into_iter().enumerate() {
         let item = item(i + 1, note);
@@ -720,8 +732,17 @@ mod tests {
         assert!(!two.text.contains(&format!("{}. [", two.fitted + 1)));
         let none = prompt("r", 1, &notes, 10);
         assert_eq!(none.fitted, 0);
+        assert!(none.text.len() <= 10, "the header obeys the cap too");
+        let bare = prompt("r", 1, &[], 10);
+        assert_eq!((bare.fitted, bare.text.as_str()), (0, ""));
         let empty = prompt("r", 1, &[], usize::MAX);
         assert_eq!(empty.fitted, 0);
+    }
+
+    #[test]
+    fn repo_key_of_bytes_matches_the_text_key_for_utf8() {
+        assert_eq!(repo_key_bytes(b"/some/repo"), repo_key("/some/repo"));
+        assert_ne!(repo_key_bytes(&[b'/', 0xFF]), repo_key_bytes(&[b'/', 0xFE]));
     }
 
     #[test]

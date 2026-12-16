@@ -12,20 +12,37 @@ fn file_for(dir: &Path, root: &Path) -> PathBuf {
     let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     dir.join("review-notes").join(format!(
         "{}.json",
-        review_notes::repo_key(&root.to_string_lossy())
+        review_notes::repo_key_bytes(&path_bytes(&root))
     ))
 }
 
+/// The root's native bytes, so non-UTF-8 roots don't collapse into one key.
+#[cfg(unix)]
+fn path_bytes(path: &Path) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    path.as_os_str().as_bytes().to_vec()
+}
+
+#[cfg(not(unix))]
+fn path_bytes(path: &Path) -> Vec<u8> {
+    path.to_string_lossy().into_owned().into_bytes()
+}
+
 /// The notes saved for the repository at `root` under the app folder `dir`;
-/// none when there is no file. A file that can't be read is kept aside, not
-/// overwritten.
+/// none when there is no file. A file that can't be read as notes is kept
+/// aside, not overwritten.
 pub(crate) fn load_in(dir: &Path, root: &Path) -> Vec<Note> {
     let path = file_for(dir, root);
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        if path.exists() {
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        // Content that isn't text can't be notes: keep it aside.
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
             keep_aside(&path);
+            return Vec::new();
         }
-        return Vec::new();
+        // Missing, or unreadable right now (permissions, I/O): the file stays
+        // where it is; `save_in` refuses to replace it until it reads again.
+        Err(_) => return Vec::new(),
     };
     match review_notes::parse(&text) {
         Ok(notes) => notes,
@@ -33,6 +50,21 @@ pub(crate) fn load_in(dir: &Path, root: &Path) -> Vec<Note> {
             keep_aside(&path);
             Vec::new()
         }
+    }
+}
+
+/// Refuse to replace a file that exists but can't be read as notes (it was
+/// not loaded, or could not be moved aside): saving would destroy it.
+fn guard_existing(path: &Path) -> io::Result<()> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => review_notes::parse(&text).map(drop).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the existing notes file could not be read as notes and was not set aside",
+            )
+        }),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
     }
 }
 
@@ -54,6 +86,7 @@ pub(crate) fn save_in(dir: &Path, root: &Path, notes: &[Note]) -> io::Result<()>
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    guard_existing(&path)?;
     let temp = path.with_extension("json.tmp");
     std::fs::write(&temp, review_notes::to_json(notes))?;
     std::fs::rename(&temp, &path)
@@ -143,6 +176,70 @@ mod tests {
         std::fs::write(&file, "{\"version\":99,\"notes\":[]}").unwrap();
         assert!(load_in(&dir, root).is_empty());
         assert!(file.with_extension("json.corrupt").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_roots_get_distinct_files() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let dir = temp("nonutf8");
+        let a = Path::new(OsStr::from_bytes(b"/repo/\xFF"));
+        let b = Path::new(OsStr::from_bytes(b"/repo/\xFE"));
+        assert_ne!(file_for(&dir, a), file_for(&dir, b));
+        save_in(&dir, a, &[note("a")]).unwrap();
+        assert!(load_in(&dir, b).is_empty());
+        assert_eq!(load_in(&dir, a), [note("a")]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_file_is_not_quarantined_and_is_not_overwritten() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp("unreadable");
+        let root = Path::new("/some/repo");
+        save_in(&dir, root, &[note("a")]).unwrap();
+        let file = file_for(&dir, root);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_to_string(&file).is_ok() {
+            // Running as root: permissions don't apply.
+            std::fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+        assert!(load_in(&dir, root).is_empty());
+        assert!(file.exists(), "not renamed");
+        assert!(!file.with_extension("json.corrupt").exists());
+        assert!(save_in(&dir, root, &[note("b")]).is_err());
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(load_in(&dir, root), [note("a")]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_quarantine_blocks_saving_over_the_original() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp("noaside");
+        let root = Path::new("/some/repo");
+        let file = file_for(&dir, root);
+        let parent = file.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::write(&file, "{\"version\":99,\"notes\":[]}").unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let writable = std::fs::write(parent.join("probe"), "x").is_ok();
+        let loaded = load_in(&dir, root);
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let blocked = save_in(&dir, root, &[note("a")]).is_err();
+        if !writable {
+            assert!(loaded.is_empty());
+            assert!(blocked, "save must not replace the unquarantined original");
+            assert_eq!(
+                std::fs::read_to_string(&file).unwrap(),
+                "{\"version\":99,\"notes\":[]}"
+            );
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

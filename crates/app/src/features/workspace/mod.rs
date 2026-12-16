@@ -1005,6 +1005,7 @@ impl Workspace {
             })
             .detach();
         }
+        this.route_separate_diffs(window, cx);
         this
     }
 
@@ -1205,21 +1206,58 @@ impl Workspace {
     ) {
         self.open_file(path.clone(), window, cx);
         let Some(line) = line else { return };
-        let view = self
-            .panes
-            .iter()
-            .filter(|(_, pane)| pane.path.as_ref() == Some(&path))
-            .max_by_key(|(id, _)| **id)
-            .and_then(|(_, pane)| {
-                pane.item
-                    .view
-                    .clone()
-                    .downcast::<crate::features::files::FileView>()
-                    .ok()
-            });
+        let view = self.cursor_target(&path).and_then(|id| {
+            self.panes[&id]
+                .item
+                .view
+                .clone()
+                .downcast::<crate::features::files::FileView>()
+                .ok()
+        });
         if let Some(view) = view {
             view.update(cx, |view, cx| view.go_to_line(line, window, cx));
         }
+    }
+
+    /// The pane for [`Self::open_file_at`]'s cursor: the one `open_file` just
+    /// focused when it shows `path` (a dirty editor stays, even beside a
+    /// newer diff of the same file), else the newest pane showing it.
+    pub(super) fn cursor_target(&self, path: &Path) -> Option<PaneId> {
+        let shows = |id: &PaneId| {
+            self.panes
+                .get(id)
+                .is_some_and(|pane| pane.path.as_deref() == Some(path))
+        };
+        self.focused_pane()
+            .filter(shows)
+            .or_else(|| self.panes.keys().copied().filter(shows).max())
+    }
+
+    /// Own the ✎ of this window's diffs shown in separate windows: it opens
+    /// the file here (closing a review first, as the review's own ✎ does),
+    /// whether or not the diff's pane or review is still around.
+    pub(crate) fn route_separate_diffs(&self, window: &Window, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        let main = window.window_handle();
+        crate::features::files::FileView::route_separate_diffs(
+            main.window_id(),
+            move |event, cx| {
+                let crate::features::files::FileViewEvent::OpenAt { path, line } = event;
+                let Some(this) = this.upgrade() else {
+                    return false;
+                };
+                main.update(cx, |_, window, cx| {
+                    this.update(cx, |this, cx| {
+                        if matches!(this.overlay, Some((Overlay::Review(_), _))) {
+                            this.close_overlay(window, cx);
+                        }
+                        this.open_file_at(path.clone(), Some(*line), window, cx);
+                    });
+                })
+                .is_ok()
+            },
+            cx,
+        );
     }
 
     /// Show `path`'s changes against HEAD, placed like [`Self::open_file`].
