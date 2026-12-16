@@ -181,7 +181,7 @@ fn review_notes_setup(cx: &mut TestAppContext) {
                 color: "info".into(),
             })
             .collect();
-        crate::features::review::set_kinds(kinds, None, cx);
+        crate::features::review::set_kinds(kinds, None, cx).unwrap();
     });
 }
 
