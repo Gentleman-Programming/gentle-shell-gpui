@@ -130,26 +130,49 @@ fn unfinished(chain: Vec<Element>) -> Option<Vec<Element>> {
 }
 
 /// `w`'s app's focused element and its window's default button, when the
-/// focus is in `w`'s process. `None` when it can't be read.
+/// focus is in `w`'s process. `None` when it can't be read; a failed read
+/// of the default button (its window, the button, or its label) keeps
+/// only a focus that already shows a risk for Return, so a neutral field
+/// over an unread default button reads as unreadable. One that is absent
+/// (no window, no default button) is no failure.
 pub fn focused_in(w: &Window) -> Option<Focus> {
     let (app, pid) = ax_app(w)?;
     let focused = ax_attribute(&app, "AXFocusedUIElement")??;
     ax_check(&focused, pid)?;
     let element = ax_element(&focused)?;
-    // The focused control can identify a send even without window metadata.
-    let default = ax_attribute(&focused, "AXWindow")
-        .flatten()
-        .and_then(|window| {
-            ax_check(&window, pid)?;
-            let button = ax_attribute(&window, "AXDefaultButton")??;
-            ax_check(&button, pid)?;
-            Some(button)
-        });
+    let Some(default) = default_button(&focused, pid) else {
+        // The focused control can identify a send even without window
+        // metadata: keep that risk, otherwise nothing.
+        let focus = Focus {
+            element,
+            is_default_button: false,
+            default_button: None,
+        };
+        return assess(Act::Return(Some(&focus))).is_some().then_some(focus);
+    };
     Some(Focus {
         element,
-        is_default_button: default.as_ref() == Some(&focused),
-        default_button: default.as_ref().and_then(ax_element),
+        is_default_button: default
+            .as_ref()
+            .is_some_and(|(button, _)| *button == focused),
+        default_button: default.map(|(_, label)| label),
     })
+}
+
+/// The default button of `focused`'s window and what it reads as:
+/// `Some(None)` when there is none (no window, or no default button),
+/// `None` when a read failed.
+fn default_button(focused: &CFType, pid: i32) -> Option<Option<(CFType, Element)>> {
+    let Some(window) = ax_attribute(focused, "AXWindow")? else {
+        return Some(None);
+    };
+    ax_check(&window, pid)?;
+    let Some(button) = ax_attribute(&window, "AXDefaultButton")? else {
+        return Some(None);
+    };
+    ax_check(&button, pid)?;
+    let label = ax_element(&button)?;
+    Some(Some((button, label)))
 }
 
 fn ax_app(w: &Window) -> Option<(CFType, i32)> {
@@ -271,10 +294,14 @@ pub fn window_at(x: f64, y: f64) -> Result<Window, String> {
     let pid = receiver_at(x, y).ok_or(
         "couldn't tell which app takes a click there: the app at that point didn't answer, or Gentle Shell isn't allowed in System Settings › Privacy & Security › Accessibility",
     )?;
+    // A pid_t, positive from `receiver_at`; windows know theirs as `u32`.
+    let owner = u32::try_from(pid).map_err(|_| "the app that takes a click there is gone")?;
     let at = list_windows(kCGWindowListOptionOnScreenOnly, false)?
         .into_iter()
         .find(|w| {
-            w.pid == pid && (w.x..w.x + w.width).contains(&x) && (w.y..w.y + w.height).contains(&y)
+            w.pid == owner
+                && (w.x..w.x + w.width).contains(&x)
+                && (w.y..w.y + w.height).contains(&y)
         });
     if let Some(window) = at {
         return Ok(window);
@@ -286,7 +313,7 @@ pub fn window_at(x: f64, y: f64) -> Result<Window, String> {
         .ok_or("the app that takes a click there is gone")?;
     Ok(Window {
         id: 0,
-        pid: pid as u32,
+        pid: owner,
         app: app
             .localizedName()
             .map(|name| name.to_string())
@@ -654,12 +681,23 @@ pub fn key(_w: &Window, chord: &Chord) -> Result<(), String> {
 }
 
 pub fn scroll(w: &Window, x: f64, y: f64, dy: f64) -> Result<(), String> {
+    point_to(w, x, y)?;
+    wheel(dy)
+}
+
+/// The pointer to `x`, `y` of `w`, where a wheel event then goes: `cli`
+/// checks the grant and the target between the two.
+pub fn point_to(w: &Window, x: f64, y: f64) -> Result<(), String> {
     post(CGEvent::new_mouse_event(
         source()?,
         CGEventType::MouseMoved,
         CGPoint::new(w.x + x, w.y + y),
         CGMouseButton::Left,
-    ))?;
+    ))
+}
+
+/// One wheel event of `dy` points where the pointer is.
+pub fn wheel(dy: f64) -> Result<(), String> {
     // Positive wheel values scroll up on macOS.
     post(CGEvent::new_scroll_event(
         source()?,

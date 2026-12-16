@@ -126,6 +126,9 @@ fn drive(op: Op) -> Result<Value, Value> {
         }
         return drive_launched(w, op);
     }
+    if let Op::Scroll { dy, .. } = op {
+        scroll_distance(dy)?;
+    }
     let epoch = authorize(w, None)?;
     if !holds(epoch) {
         return Err(stopped());
@@ -149,16 +152,20 @@ fn drive(op: Op) -> Result<Value, Value> {
             let w = cleared(&w, &op, epoch, &mut approved)?;
             let now = go_on(&w, Some((x, y)), epoch)?;
             // Moved since its risk was read: what is at the point now must
-            // be cleared too. Sent where it was checked.
+            // be cleared too, and the grant still hold after that read (a
+            // Stop during it sends nothing). Sent where it was checked.
             if (now.x, now.y) != (w.x, w.y) {
                 still_cleared(&now, &op, &approved)?;
+                if !holds(epoch) {
+                    return Err(stopped());
+                }
             }
             // Each press goes only where the one before it went (the first
-            // where it was just checked), and a later one only to a control
-            // that is still cleared: the first can open a dialog there.
-            click_on(&now, x, y, button, count, |before, n| {
+            // where it was just checked), and only to a control that is
+            // still cleared: the pointer's arrival can reveal another, and
+            // a press can open a dialog there.
+            click_on(&now, x, y, button, count, |before| {
                 before_press(
-                    n,
                     || {
                         let now = go_on(before, Some((x, y)), epoch)?;
                         if (now.x, now.y) == (before.x, before.y) {
@@ -172,24 +179,27 @@ fn drive(op: Op) -> Result<Value, Value> {
                 )
             })?;
         }
-        // Text goes in short pieces, each assessed against the focus its
-        // earlier input left; paced typing (Windows) checks before each
-        // character.
+        // Text goes in short pieces, the grant checked before each; each
+        // Return or Space in them is assessed against the focus the text
+        // before it left (the last character can move it to a Send
+        // button); paced typing (Windows) checks before each character.
         Op::Type {
             window,
             text,
             foreground,
         } => {
             for piece in type_pieces(&text) {
-                let piece_op = Op::Type {
-                    window,
-                    text: piece.to_string(),
-                    foreground,
-                };
-                let w = cleared(&w, &piece_op, epoch, &mut approved)?;
-                for part in sends(piece, cfg!(windows)) {
-                    go_on(&w, None, epoch)?;
-                    native::type_text(&w, part).map_err(input_error)?;
+                for part in activations(piece, cfg!(target_os = "linux")) {
+                    let part_op = Op::Type {
+                        window,
+                        text: part.to_string(),
+                        foreground,
+                    };
+                    let w = cleared(&w, &part_op, epoch, &mut approved)?;
+                    for one in sends(part, cfg!(windows)) {
+                        go_on(&w, None, epoch)?;
+                        native::type_text(&w, one).map_err(input_error)?;
+                    }
                 }
             }
         }
@@ -222,8 +232,7 @@ fn drive(op: Op) -> Result<Value, Value> {
             inside(&w, x, y)?;
             let mut w = w;
             for step in scroll_steps(dy, cfg!(target_os = "linux")) {
-                w = go_on(&w, Some((x, y)), epoch)?;
-                native::scroll(&w, x, y, step).map_err(input_error)?;
+                w = scroll_on(&w, x, y, step, |before| go_on(before, Some((x, y)), epoch))?;
             }
         }
         _ => {}
@@ -231,6 +240,20 @@ fn drive(op: Op) -> Result<Value, Value> {
     // Let the app react before the agent looks again.
     std::thread::sleep(Duration::from_millis(200));
     Ok(ok(json!({ "done": true, "mode": Mode::Foreground })))
+}
+
+/// Whether input at `at` (a point of `w`, as listed now) reaches `w`'s
+/// app: the window the system finds at that point of the screen
+/// (`window_at`) is its process's. A window the list leaves out (an
+/// untitled one) covering the point would take the input instead, so
+/// anything else, or a point nothing can be told at, is refused. Keys and
+/// text (no point) need no lookup.
+fn receives(
+    w: &Window,
+    at: Option<(f64, f64)>,
+    window_at: impl Fn(f64, f64) -> Result<Window, String>,
+) -> bool {
+    at.is_none_or(|(x, y)| window_at(w.x + x, w.y + y).is_ok_and(|r| r.pid == w.pid))
 }
 
 /// Right before each piece of input: the grant still holds and `w`'s app
@@ -241,11 +264,24 @@ fn go_on(w: &Window, at: Option<(f64, f64)>, epoch: u64) -> Result<Window, Value
     if !holds(epoch) {
         return Err(input_error(STOPPED.into()));
     }
-    windows()
+    let now = windows()
         .ok()
         .filter(|now| reaches(now, w, at, at.is_none() && native::focused(w)))
         .and_then(|now| now.into_iter().find(|n| n.id == w.id))
-        .ok_or_else(|| input_error(COVERED.into()))
+        .ok_or_else(|| input_error(COVERED.into()))?;
+    if at.is_none() {
+        return Ok(now);
+    }
+    // The window that takes input at the point is the granted app's (the
+    // list leaves untitled windows out). The lookup can wait on the app
+    // there (macOS asks it), so the grant is checked again after it.
+    if !receives(&now, at, native::window_at) {
+        return Err(input_error(COVERED.into()));
+    }
+    if !holds(epoch) {
+        return Err(input_error(STOPPED.into()));
+    }
+    Ok(now)
 }
 
 /// Input to a window of an app `launch` started (its blocklist already
@@ -379,8 +415,10 @@ fn in_front(w: &Window, op: &Op, epoch: u64) -> Result<Window, Value> {
             return Err(stopped());
         }
         let list = windows()?;
+        // At a point, the window there must be the app's too (`receives`).
         if reaches(&list, w, at, at.is_none() && native::focused(w))
             && let Some(now) = list.into_iter().find(|n| n.id == w.id)
+            && receives(&now, at, native::window_at)
         {
             return Ok(now);
         }
@@ -417,6 +455,9 @@ fn drive_screen(op: Op) -> Result<Value, Value> {
         }
     };
     inside(&screen, x, y)?;
+    if let Op::Scroll { dy, .. } = op {
+        scroll_distance(dy)?;
+    }
     let owner = native::window_at(x, y).map_err(|e| error("failed", e))?;
     let epoch = authorize(&owner, None)?;
     native::input_ready().map_err(|e| error("permission", e))?;
@@ -457,9 +498,8 @@ fn drive_screen(op: Op) -> Result<Value, Value> {
     match op {
         Op::Click { button, count, .. } => {
             go_on()?;
-            click_on(&screen, x, y, button, count, |screen, n| {
+            click_on(&screen, x, y, button, count, |screen| {
                 before_press(
-                    n,
                     || go_on().map(|()| screen.clone()),
                     |_| still_cleared(&owner, &op, &approved),
                     || holds(epoch),
@@ -468,8 +508,9 @@ fn drive_screen(op: Op) -> Result<Value, Value> {
         }
         Op::Scroll { dy, .. } => {
             for step in scroll_steps(dy, cfg!(target_os = "linux")) {
-                go_on()?;
-                native::scroll(&screen, x, y, step).map_err(input_error)?;
+                scroll_on(&screen, x, y, step, |screen| {
+                    go_on().map(|()| screen.clone())
+                })?;
             }
         }
         _ => {}
@@ -492,36 +533,33 @@ fn click_on(
     y: f64,
     button: Button,
     count: u8,
-    mut next: impl FnMut(&Window, u8) -> Result<Window, Value>,
+    mut next: impl FnMut(&Window) -> Result<Window, Value>,
 ) -> Result<(), Value> {
     native::move_to(w, x, y, button).map_err(input_error)?;
     let mut at = w.clone();
     // A press cut short: the error says how many already went.
     for n in 1..=count.max(1) {
-        at = next(&at, n).map_err(|e| partly_sent(e, n - 1))?;
+        at = next(&at).map_err(|e| partly_sent(e, n - 1))?;
         native::press(&at, x, y, button, n).map_err(|e| partly_sent(input_error(e), n - 1))?;
     }
     Ok(())
 }
 
-/// Right before press `n` of a click: `target` checks the grant and the
-/// target and gives the window to press on. Before a later press (the
-/// first can open a dialog at the same point), `reread` reads the control
-/// there again (an uncleared risk is `changed`, never asked mid-click), and
-/// the grant is checked once more after that read: a Stop during it sends
-/// nothing.
+/// Right before each press of a click: `target` checks the grant and the
+/// target and gives the window to press on. Then `reread` reads the
+/// control there again: the pointer's arrival can reveal another control
+/// before the first press, and a press can open a dialog before the next
+/// (an uncleared risk is `changed`, never asked mid-click). The grant is
+/// checked once more after that read: a Stop during it sends nothing.
 fn before_press(
-    n: u8,
     target: impl FnOnce() -> Result<Window, Value>,
     reread: impl FnOnce(&Window) -> Result<(), Value>,
     holds: impl FnOnce() -> bool,
 ) -> Result<Window, Value> {
     let w = target()?;
-    if n >= 2 {
-        reread(&w)?;
-        if !holds() {
-            return Err(stopped());
-        }
+    reread(&w)?;
+    if !holds() {
+        return Err(stopped());
     }
     Ok(w)
 }
@@ -554,9 +592,45 @@ fn click_on(
     y: f64,
     button: Button,
     count: u8,
-    _next: impl FnMut(&Window, u8) -> Result<Window, Value>,
+    _next: impl FnMut(&Window) -> Result<Window, Value>,
 ) -> Result<(), Value> {
     native::click(w, x, y, button, count).map_err(input_error)
+}
+
+/// One scroll notch of `dy` at `x`, `y` of `w`, after `next` checked the
+/// grant and the target and gave the window as listed now. macOS moves the
+/// pointer there first and posts the wheel event after a wait, so `next`
+/// checks again between the two, and the window must not have moved (the
+/// wheel goes where the pointer is). Gives the window it went to.
+#[cfg(target_os = "macos")]
+fn scroll_on(
+    w: &Window,
+    x: f64,
+    y: f64,
+    dy: f64,
+    mut next: impl FnMut(&Window) -> Result<Window, Value>,
+) -> Result<Window, Value> {
+    let w = next(w)?;
+    native::point_to(&w, x, y).map_err(input_error)?;
+    let now = next(&w)?;
+    if (now.x, now.y) != (w.x, w.y) {
+        return Err(changed());
+    }
+    native::wheel(dy).map_err(input_error)?;
+    Ok(now)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn scroll_on(
+    w: &Window,
+    x: f64,
+    y: f64,
+    dy: f64,
+    mut next: impl FnMut(&Window) -> Result<Window, Value>,
+) -> Result<Window, Value> {
+    let w = next(w)?;
+    native::scroll(&w, x, y, dy).map_err(input_error)?;
+    Ok(w)
 }
 
 /// `op` with the point input goes to: a scroll without one at `w`'s
@@ -633,6 +707,47 @@ fn scroll_steps(dy: f64, whole_notches: bool) -> impl Iterator<Item = f64> {
     (0..notches as u64)
         .map(move |_| sign * NOTCH)
         .chain((rest > 0. || notches == 0.).then_some(sign * rest))
+}
+
+/// The longest scroll one command sends, either way (100 notches): one that
+/// couldn't finish within a grant is refused before any input goes.
+const MAX_SCROLL: f64 = 10_000.;
+
+/// A scroll distance the granted paths can send whole, or why not.
+fn scroll_distance(dy: f64) -> Result<(), Value> {
+    if dy.is_finite() && dy.abs() <= MAX_SCROLL {
+        Ok(())
+    } else {
+        Err(error(
+            "bad_op",
+            format!(
+                "a scroll of {dy} can't be sent: scroll at most {MAX_SCROLL} pixels either way per command"
+            ),
+        ))
+    }
+}
+
+/// A piece of text as the parts each typing step assesses on its own:
+/// each Return (and a carriage return where Linux sends it as Return) and
+/// each Space is a part of its own, read against the focus the text
+/// before it left; the ordinary text between them presses nothing, so it
+/// goes without a read.
+fn activations(piece: &str, cr_is_return: bool) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for (at, c) in piece.char_indices() {
+        if c == '\n' || c == ' ' || (cr_is_return && c == '\r') {
+            if start < at {
+                parts.push(&piece[start..at]);
+            }
+            start = at + c.len_utf8();
+            parts.push(&piece[at..start]);
+        }
+    }
+    if start < piece.len() {
+        parts.push(&piece[start..]);
+    }
+    parts
 }
 
 /// What one native typing call sends of a piece: paced typing (Windows,
@@ -870,7 +985,14 @@ fn launch(
         .spawn()
         .map_err(|e| error("failed", format!("couldn't start {}: {e}", command[0])))?;
     let pid = child.id();
-    if let Err(e) = Launched::add(pid) {
+    let outcome = Launched::add(pid);
+    // Gone before it could be dated: a command that handed off (`open -a`);
+    // its window is still looked for, and its app recorded when found.
+    let handed_off =
+        matches!(outcome, Ok(false)) && child.try_wait().is_ok_and(|exit| exit.is_some());
+    if let Err(e) = recorded(outcome)
+        && !handed_off
+    {
         // Untracked, it would take desktop control and `quit` couldn't stop
         // it: stop it as a refused launch does.
         let stuck = stop(&mut child, vec![(pid, true)]);
@@ -914,7 +1036,7 @@ fn launch(
             }
             // Matched by name only (the command handed off).
             if !Launched::load().contains(w.pid)
-                && let Err(e) = Launched::add(w.pid)
+                && let Err(e) = recorded(Launched::add(w.pid))
             {
                 return Err(error(
                     "failed",
@@ -1005,10 +1127,11 @@ fn launch_trees(snapshot: &[Launch], now: &[Launch], launcher: u32) -> (Vec<u32>
 
 /// The pids `quit` can stop of what a refused launch left running
 /// (`stuck`: a pid, with `true` for the process group it leads): the pid
-/// while it runs; for a group that outlived its leader, the group's live
-/// members, each by its own pid (a gone leader can't be tracked, and a bare
-/// group id is no target). Second, the groups still running whose members
-/// couldn't be listed (`members` gave `None`): untracked, never a clean stop.
+/// while it runs, and for a group its other live members, each by its own
+/// pid (`quit` stops one pid, not the group; a gone leader can't be
+/// tracked, and a bare group id is no target). Second, the groups still
+/// running whose members couldn't be listed (`members` gave `None`): some
+/// of it may run untracked, never a clean stop.
 fn cleanup_targets(
     stuck: &[(u32, bool)],
     alive: impl Fn(u32) -> bool,
@@ -1017,12 +1140,19 @@ fn cleanup_targets(
     let mut left = Vec::new();
     let mut groups = Vec::new();
     for &(target, group) in stuck {
-        let pids = if group && !alive(target) {
-            let Some(pids) = members(target) else {
-                groups.push(target);
-                continue;
-            };
-            pids
+        let pids = if group {
+            let leader = alive(target).then_some(target);
+            match members(target) {
+                // The leader first, then the rest of its group.
+                Some(pids) => leader
+                    .into_iter()
+                    .chain(pids.into_iter().filter(|&p| p != target))
+                    .collect(),
+                None => {
+                    groups.push(target);
+                    leader.into_iter().collect()
+                }
+            }
         } else {
             vec![target]
         };
@@ -1145,17 +1275,31 @@ fn after_refusal(
 ) {
     list.retain(|l| l.pid != launcher || left.contains(&launcher));
     for &pid in left {
-        track(list, pid, &started);
+        // One it can't date stays untracked; the message says so.
+        let _ = track(list, pid, &started);
     }
 }
 
 /// Records `pid` with its start time, once; a process the system can't
-/// date (gone) is not kept.
-fn track(list: &mut Vec<Launch>, pid: u32, started: impl Fn(u32) -> Option<u64>) {
-    if !list.iter().any(|l| l.pid == pid)
-        && let Some(started) = started(pid)
-    {
-        list.push(Launch { pid, started });
+/// date (gone) is not kept. Whether `pid` is in the list now.
+fn track(list: &mut Vec<Launch>, pid: u32, started: impl Fn(u32) -> Option<u64>) -> bool {
+    if list.iter().any(|l| l.pid == pid) {
+        return true;
+    }
+    let Some(started) = started(pid) else {
+        return false;
+    };
+    list.push(Launch { pid, started });
+    true
+}
+
+/// What a launch needs of `Launched::add`'s outcome: recorded, or why not
+/// (a process the system can't date isn't).
+fn recorded(outcome: Result<bool, String>) -> Result<(), String> {
+    match outcome {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("the system couldn't tell when it started".into()),
+        Err(e) => Err(e),
     }
 }
 
@@ -1225,6 +1369,8 @@ fn kill(pid: u32, group: bool) -> bool {
         let _ = group;
         pi_rpc::command("taskkill")
             .args(["/PID", &pid.to_string(), "/T"])
+            // Its `SUCCESS:` line would come before the JSON answer.
+            .stdout(Stdio::null())
             .status()
     };
     status.is_ok_and(|s| s.success())
@@ -1261,9 +1407,12 @@ impl Launched {
         update_at(&path, started, change)
     }
 
-    /// Records `pid` with its start time; a process already gone is not kept.
-    fn add(pid: u32) -> Result<(), String> {
-        Self::update(|list| track(list, pid, started))
+    /// Records `pid` with its start time: whether it is recorded (a process
+    /// the system can't date, gone or not, is not).
+    fn add(pid: u32) -> Result<bool, String> {
+        let mut recorded = false;
+        Self::update(|list| recorded = track(list, pid, started))?;
+        Ok(recorded)
     }
 
     fn contains(&self, pid: u32) -> bool {
@@ -1302,7 +1451,13 @@ fn update_at(
         .open(&lock_path)
         .map_err(no_lock)?;
     lock.lock().map_err(no_lock)?;
-    let mut list = load_at(path, started);
+    // Only a missing list is an empty one: one that can't be read is never
+    // replaced (the apps it holds would lose their place).
+    let mut list = match std::fs::read_to_string(path) {
+        Ok(text) => verified_launches(&text, started),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(format!("couldn't read {}: {e}", path.display())),
+    };
     change(&mut list);
     // Written beside it and renamed over it, so a reader (`load`, without
     // the lock) sees the old list or the new one, never a partial one.
@@ -1592,7 +1747,7 @@ mod tests {
     }
 
     #[test]
-    fn a_later_press_reads_the_control_again_then_the_grant() {
+    fn every_press_reads_the_control_again_then_the_grant() {
         let w = Window {
             id: 6,
             pid: 40,
@@ -1611,34 +1766,42 @@ mod tests {
                 result
             }
         };
-        // The first press: the target check only (it checks the grant).
-        let first = before_press(1, || Ok(w.clone()), read(Err(changed())), || false);
-        assert_eq!(first, Ok(w.clone()));
-        assert_eq!(reads.get(), 0);
-        // A later press whose control has a risk nobody cleared: changed.
-        let later = before_press(2, || Ok(w.clone()), read(Err(changed())), || true);
-        assert_eq!(later, Err(changed()));
+        // The first press included (the pointer's arrival can reveal
+        // another control): a risk nobody cleared is changed.
+        let press = before_press(|| Ok(w.clone()), read(Err(changed())), || true);
+        assert_eq!(press, Err(changed()));
         // Cleared, but the grant ended during the read: stopped.
-        let later = before_press(2, || Ok(w.clone()), read(Ok(())), || false);
-        assert_eq!(later, Err(stopped()));
-        // Cleared and still granted: pressed where checked.
-        let later = before_press(3, || Ok(w.clone()), read(Ok(())), || true);
-        assert_eq!(later, Ok(w.clone()));
+        let press = before_press(|| Ok(w.clone()), read(Ok(())), || false);
+        assert_eq!(press, Err(stopped()));
+        // An unchanged neutral control, still granted: pressed where checked.
+        let press = before_press(|| Ok(w.clone()), read(Ok(())), || true);
+        assert_eq!(press, Ok(w.clone()));
         assert_eq!(reads.get(), 3);
         // A target that fails its check: nothing read.
-        let later = before_press(2, || Err(stopped()), read(Ok(())), || true);
-        assert_eq!(later, Err(stopped()));
+        let press = before_press(|| Err(stopped()), read(Ok(())), || true);
+        assert_eq!(press, Err(stopped()));
         assert_eq!(reads.get(), 3);
     }
 
     #[test]
     fn a_group_that_outlived_its_leader_is_left_by_its_live_members() {
         let alive = |pid| pid != 40;
-        let members = |group| (group == 40).then(|| vec![41, 42]);
-        // A live leader: its pid, which `quit` can check and stop.
+        let members = |group| match group {
+            40 => Some(vec![41, 42]),
+            50 => Some(vec![50, 51]),
+            _ => None,
+        };
+        // A live leader: its pid and the rest of its group, each of which
+        // `quit` can check and stop.
         assert_eq!(
             cleanup_targets(&[(50, true)], alive, members),
-            (vec![50], vec![])
+            (vec![50, 51], vec![])
+        );
+        // A live leader whose group couldn't be listed: its pid, and the
+        // group said to be untracked.
+        assert_eq!(
+            cleanup_targets(&[(60, true)], alive, members),
+            (vec![60], vec![60])
         );
         // A group whose leader is gone: what still runs in it, once.
         assert_eq!(
@@ -1812,6 +1975,130 @@ mod tests {
                 .is_err_and(|e| e.starts_with("couldn't write ")),
             "{updated:?}"
         );
+    }
+
+    #[test]
+    fn window_relative_input_goes_only_where_the_granted_app_receives_it() {
+        let w = Window {
+            id: 6,
+            pid: 40,
+            app: "App".into(),
+            title: "Doc".into(),
+            x: 100.,
+            y: 50.,
+            width: 300.,
+            height: 200.,
+        };
+        let at = |pid: u32| {
+            let seen = std::cell::Cell::new(None);
+            let ok = receives(&w, Some((10., 20.)), |x, y| {
+                seen.set(Some((x, y)));
+                Ok(Window {
+                    id: 9,
+                    pid,
+                    title: String::new(),
+                    ..w.clone()
+                })
+            });
+            (ok, seen.get())
+        };
+        // Its own app at the absolute point: goes.
+        assert_eq!(at(40), (true, Some((110., 70.))));
+        // An untitled window of another app over the point: refused.
+        assert!(!at(77).0);
+        // Nothing could be told there: refused.
+        assert!(!receives(&w, Some((10., 20.)), |_, _| Err("no".into())));
+        // Keys and text have no point: nothing to look up.
+        assert!(receives(&w, None, |_, _| Err("no".into())));
+    }
+
+    #[test]
+    fn a_scroll_distance_it_cant_finish_is_refused_before_input() {
+        for dy in [250., -250., 0., MAX_SCROLL, -MAX_SCROLL] {
+            assert_eq!(scroll_distance(dy), Ok(()), "{dy}");
+        }
+        for dy in [1e30, -1e30, MAX_SCROLL + 1., f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                scroll_distance(dy).unwrap_err()["error"]["kind"],
+                "bad_op",
+                "{dy}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_activation_typed_is_its_own_part_after_the_text_before_it() {
+        assert_eq!(activations("hi there\n", false), ["hi", " ", "there", "\n"]);
+        assert_eq!(activations("a  b", false), ["a", " ", " ", "b"]);
+        assert_eq!(activations("plain", false), ["plain"]);
+        // Linux sends a carriage return as Return; Windows drops it.
+        assert_eq!(activations("a\rb", true), ["a", "\r", "b"]);
+        assert_eq!(activations("a\rb", false), ["a\rb"]);
+        // Ordinary text alone needs no read.
+        let op = |text: &str| Op::Type {
+            window: 1,
+            text: text.into(),
+            foreground: false,
+        };
+        assert_eq!(op_risk(&op("hi"), None, None), None);
+    }
+
+    #[test]
+    fn only_a_dated_process_is_recorded() {
+        let mut list = Vec::new();
+        assert!(track(&mut list, 40, |_| Some(4)));
+        // Already listed: recorded.
+        assert!(track(&mut list, 40, |_| None));
+        // Undated: not recorded, and the caller is told.
+        assert!(!track(&mut list, 41, |_| None));
+        assert_eq!(
+            list,
+            [Launch {
+                pid: 40,
+                started: 4
+            }]
+        );
+        // A launch takes an undated process as unrecorded.
+        assert_eq!(recorded(Ok(true)), Ok(()));
+        assert!(recorded(Ok(false)).is_err());
+        assert_eq!(recorded(Err("locked".into())), Err("locked".into()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_launched_list_that_cant_be_read_is_never_replaced() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("gs-screen-unread-{}", std::process::id()));
+        let path = dir.join("launched.json");
+        let started = |pid: u32| Some(u64::from(pid));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, r#"[{"pid":1,"started":1}]"#).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads it anyway: nothing to prove there.
+        let unreadable = std::fs::read(&path).is_err();
+        let updated = update_at(&path, started, |list| {
+            list.push(Launch { pid: 2, started: 2 });
+        });
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        // A missing list is an empty one.
+        let fresh = dir.join("fresh.json");
+        let created = update_at(&fresh, started, |list| {
+            list.push(Launch { pid: 3, started: 3 });
+        });
+        let fresh_text = std::fs::read_to_string(&fresh).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        if unreadable {
+            assert_eq!(text, r#"[{"pid":1,"started":1}]"#);
+            assert!(
+                updated
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with("couldn't read ")),
+                "{updated:?}"
+            );
+        }
+        assert_eq!(created, Ok(()));
+        assert_eq!(fresh_text, r#"[{"pid":3,"started":3}]"#);
     }
 
     #[test]
