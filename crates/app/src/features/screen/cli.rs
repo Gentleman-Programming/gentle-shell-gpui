@@ -824,12 +824,13 @@ fn launch(
         .map_err(|e| error("failed", format!("couldn't start {}: {e}", command[0])))?;
     let pid = child.id();
     if let Err(e) = Launched::add(pid) {
+        // Untracked, it would take desktop control and `quit` couldn't stop
+        // it: stop it as a refused launch does.
+        let stuck = stop(&mut child, vec![(pid, true)]);
+        let (left, groups) = cleanup_targets(&stuck, native::alive, group_members);
         return Err(error(
             "failed",
-            format!(
-                "{} started (pid {pid}) but couldn't be recorded as launched ({e}): input to it needs desktop control, and `gentle-screen quit` can't stop it",
-                command[0]
-            ),
+            unrecorded_message(&command[0], pid, &e, &left, &groups),
         ));
     }
     let until = Instant::now() + Duration::from_secs_f64(wait.clamp(1., 120.));
@@ -851,37 +852,16 @@ fn launch(
                 // seen gone leaves the list; the rest stays tracked, so
                 // `quit` can try again, and only what `quit` accepts is
                 // named for it.
-                let stuck: Vec<(u32, bool)> = to_stop(pid, w.pid, native::parent)
-                    .into_iter()
-                    .filter(|&(target, group)| {
-                        kill(target, group);
-                        !exited(&mut child, target, group)
-                    })
-                    .collect();
-                let left = cleanup_targets(&stuck, native::alive, group_members);
+                let stuck = stop(&mut child, to_stop(pid, w.pid, native::parent));
+                let (left, groups) = cleanup_targets(&stuck, native::alive, group_members);
                 let tracking = Launched::update(|list| after_refusal(list, pid, &left, started));
-                let now = Launched::load();
-                let quits: Vec<String> = left
-                    .iter()
-                    .filter(|&&p| tracking.is_ok() && now.launches.iter().any(|l| l.pid == p))
-                    .map(u32::to_string)
-                    .collect();
-                let mut message = refused["error"]["message"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string();
-                if !quits.is_empty() {
-                    message += &format!(
-                        "; still running: {} (`gentle-screen quit <pid>` stops it)",
-                        quits.join(", ")
-                    );
-                }
-                if quits.len() < left.len() {
-                    message += "; something it started still runs untracked, so `gentle-screen quit` can't stop it";
-                }
-                if let Err(e) = tracking {
-                    message += &format!(" (the launched-apps list wasn't updated: {e})");
-                }
+                let message = refusal_message(
+                    refused["error"]["message"].as_str().unwrap_or_default(),
+                    &left,
+                    &groups,
+                    &Launched::load().launches,
+                    &tracking,
+                );
                 refused["error"]["message"] = message.into();
                 return Err(refused);
             }
@@ -980,16 +960,22 @@ fn launch_trees(snapshot: &[Launch], now: &[Launch], launcher: u32) -> (Vec<u32>
 /// (`stuck`: a pid, with `true` for the process group it leads): the pid
 /// while it runs; for a group that outlived its leader, the group's live
 /// members, each by its own pid (a gone leader can't be tracked, and a bare
-/// group id is no target).
+/// group id is no target). Second, the groups still running whose members
+/// couldn't be listed (`members` gave `None`): untracked, never a clean stop.
 fn cleanup_targets(
     stuck: &[(u32, bool)],
     alive: impl Fn(u32) -> bool,
-    members: impl Fn(u32) -> Vec<u32>,
-) -> Vec<u32> {
+    members: impl Fn(u32) -> Option<Vec<u32>>,
+) -> (Vec<u32>, Vec<u32>) {
     let mut left = Vec::new();
+    let mut groups = Vec::new();
     for &(target, group) in stuck {
         let pids = if group && !alive(target) {
-            members(target)
+            let Some(pids) = members(target) else {
+                groups.push(target);
+                continue;
+            };
+            pids
         } else {
             vec![target]
         };
@@ -999,31 +985,93 @@ fn cleanup_targets(
             }
         }
     }
-    left
+    (left, groups)
 }
 
 /// The processes in the process group `leader` led (`launch` starts each
-/// command in its own, see `detach`).
+/// command in its own, see `detach`); `None` when they couldn't be listed.
 #[cfg(unix)]
-fn group_members(leader: u32) -> Vec<u32> {
-    std::process::Command::new("pgrep")
+fn group_members(leader: u32) -> Option<Vec<u32>> {
+    let out = std::process::Command::new("pgrep")
         .args(["-g", &leader.to_string()])
         .stderr(Stdio::null())
         .output()
-        .map(|out| {
+        .ok()?;
+    match out.status.code() {
+        Some(0) => Some(
             String::from_utf8_lossy(&out.stdout)
                 .lines()
                 .filter_map(|line| line.trim().parse().ok())
-                .collect()
-        })
-        .unwrap_or_default()
+                .collect(),
+        ),
+        // No process matched: the group is gone.
+        Some(1) => Some(Vec::new()),
+        _ => None,
+    }
 }
 
 /// Windows stops the whole tree with its root (`kill`), and `running`
 /// follows the root alone: no group outlives it here.
 #[cfg(windows)]
-fn group_members(_leader: u32) -> Vec<u32> {
-    Vec::new()
+fn group_members(_leader: u32) -> Option<Vec<u32>> {
+    Some(Vec::new())
+}
+
+/// A refused launch's message (`refused`) with what it left running:
+/// the pids of `left` in the launched list as it is now (`tracked`) are
+/// named for `quit`; the rest of `left`, and each process group in
+/// `groups` (running, its members unlisted), runs untracked.
+fn refusal_message(
+    refused: &str,
+    left: &[u32],
+    groups: &[u32],
+    tracked: &[Launch],
+    tracking: &Result<(), String>,
+) -> String {
+    let quits: Vec<String> = left
+        .iter()
+        .filter(|&&p| tracked.iter().any(|l| l.pid == p))
+        .map(u32::to_string)
+        .collect();
+    let mut message = refused.to_string();
+    if !quits.is_empty() {
+        message += &format!(
+            "; still running: {} (`gentle-screen quit <pid>` stops it)",
+            quits.join(", ")
+        );
+    }
+    if quits.len() < left.len() {
+        message +=
+            "; something it started still runs untracked, so `gentle-screen quit` can't stop it";
+    }
+    for group in groups {
+        message += &format!(
+            "; process group {group} still runs untracked (its processes couldn't be listed), so `gentle-screen quit` can't stop it"
+        );
+    }
+    if let Err(e) = tracking {
+        message += &format!(" (the launched-apps list wasn't updated: {e})");
+    }
+    message
+}
+
+/// Why a launch that couldn't record its process (`pid`, failing with
+/// `e`) failed, after it tried to stop it: what still runs of it (`left`,
+/// and the process groups in `groups`, their members unlisted) is
+/// untracked.
+fn unrecorded_message(command: &str, pid: u32, e: &str, left: &[u32], groups: &[u32]) -> String {
+    let mut message =
+        format!("{command} started (pid {pid}) but couldn't be recorded as launched ({e})");
+    if left.is_empty() && groups.is_empty() {
+        return message + ", so it was stopped";
+    }
+    let mut running: Vec<String> = left.iter().map(u32::to_string).collect();
+    running.extend(groups.iter().map(|g| format!("process group {g}")));
+    message += &format!(
+        " and couldn't be stopped: {} still runs untracked, so input to it needs desktop control and `gentle-screen quit` can't stop it; retrying starts another instance",
+        running.join(", ")
+    );
+    message
 }
 
 /// What a launch refused for its window stops: the process group it
@@ -1096,6 +1144,18 @@ fn running(pid: u32, group: bool) -> bool {
     #[cfg(windows)]
     let _ = group;
     native::alive(pid)
+}
+
+/// Tell each target (a pid, with `true` for the process group it leads) to
+/// stop; the ones still running a second later.
+fn stop(child: &mut std::process::Child, targets: Vec<(u32, bool)>) -> Vec<(u32, bool)> {
+    targets
+        .into_iter()
+        .filter(|&(target, group)| {
+            kill(target, group);
+            !exited(child, target, group)
+        })
+        .collect()
 }
 
 /// Stop `pid` (with `group`, the process group it leads: `launch` starts
@@ -1527,15 +1587,71 @@ mod tests {
     #[test]
     fn a_group_that_outlived_its_leader_is_left_by_its_live_members() {
         let alive = |pid| pid != 40;
-        let members = |group| if group == 40 { vec![41, 42] } else { vec![] };
+        let members = |group| (group == 40).then(|| vec![41, 42]);
         // A live leader: its pid, which `quit` can check and stop.
-        assert_eq!(cleanup_targets(&[(50, true)], alive, members), [50]);
+        assert_eq!(
+            cleanup_targets(&[(50, true)], alive, members),
+            (vec![50], vec![])
+        );
         // A group whose leader is gone: what still runs in it, once.
         assert_eq!(
             cleanup_targets(&[(40, true), (41, false)], alive, members),
-            [41, 42]
+            (vec![41, 42], vec![])
         );
-        assert_eq!(cleanup_targets(&[(41, false)], alive, members), [41]);
+        assert_eq!(
+            cleanup_targets(&[(41, false)], alive, members),
+            (vec![41], vec![])
+        );
+    }
+
+    #[test]
+    fn a_running_group_whose_members_cant_be_listed_is_never_a_clean_stop() {
+        // The leader (40) is gone; its group still runs (it didn't stop),
+        // but listing its members failed.
+        let (left, groups) = cleanup_targets(&[(40, true)], |_| false, |_| None);
+        assert_eq!((left.as_slice(), groups.as_slice()), (&[][..], &[40][..]));
+        let message = refusal_message("Refused", &left, &groups, &[], &Ok(()));
+        assert_eq!(
+            message,
+            "Refused; process group 40 still runs untracked (its processes couldn't be listed), so `gentle-screen quit` can't stop it"
+        );
+        // A group listed as empty ended meanwhile: nothing left.
+        let gone = cleanup_targets(&[(40, true)], |_| false, |_| Some(vec![]));
+        assert_eq!(gone, (vec![], vec![]));
+    }
+
+    #[test]
+    fn a_refusal_names_for_quit_what_the_list_holds_even_if_its_update_failed() {
+        let launch = |pid: u32| Launch { pid, started: 1 };
+        // The update failed, but the launcher (40) was recorded at start and
+        // still runs: `quit` accepts it, so it is named.
+        let failed = Err("couldn't lock it".to_string());
+        assert_eq!(
+            refusal_message("Refused", &[40, 41], &[], &[launch(40)], &failed),
+            "Refused; still running: 40 (`gentle-screen quit <pid>` stops it); something it started still runs untracked, so `gentle-screen quit` can't stop it (the launched-apps list wasn't updated: couldn't lock it)"
+        );
+        // All tracked: named, nothing untracked.
+        assert_eq!(
+            refusal_message("Refused", &[40], &[], &[launch(40)], &Ok(())),
+            "Refused; still running: 40 (`gentle-screen quit <pid>` stops it)"
+        );
+        // Everything stopped: the refusal alone.
+        assert_eq!(
+            refusal_message("Refused", &[], &[], &[launch(50)], &Ok(())),
+            "Refused"
+        );
+    }
+
+    #[test]
+    fn a_launch_it_couldnt_record_is_stopped_or_says_what_still_runs() {
+        assert_eq!(
+            unrecorded_message("app", 40, "disk full", &[], &[]),
+            "app started (pid 40) but couldn't be recorded as launched (disk full), so it was stopped"
+        );
+        assert_eq!(
+            unrecorded_message("app", 40, "disk full", &[41], &[40]),
+            "app started (pid 40) but couldn't be recorded as launched (disk full) and couldn't be stopped: 41, process group 40 still runs untracked, so input to it needs desktop control and `gentle-screen quit` can't stop it; retrying starts another instance"
+        );
     }
 
     #[cfg(unix)]
@@ -1553,12 +1669,15 @@ mod tests {
         assert!(kill(group, true));
         let _ = leader.wait();
         let still = running(group, true);
-        let left = cleanup_targets(&[(group, true)], native::alive, group_members);
+        let (left, groups) = cleanup_targets(&[(group, true)], native::alive, group_members);
         let _ = std::process::Command::new("kill")
             .args(["-KILL", "--", &format!("-{group}")])
             .status();
         assert!(still, "the stubborn member left the group");
-        assert!(!left.is_empty() && !left.contains(&group), "{left:?}");
+        assert!(
+            !left.is_empty() && !left.contains(&group) && groups.is_empty(),
+            "{left:?} {groups:?}"
+        );
     }
 
     #[test]

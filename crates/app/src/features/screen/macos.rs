@@ -198,6 +198,8 @@ fn ax_attribute(element: &CFType, attribute: &str) -> Option<Option<CFType>> {
         AX_SUCCESS if !value.is_null() => {
             Some(Some(unsafe { CFType::wrap_under_create_rule(value) }))
         }
+        // Success without a value: the attribute has none.
+        AX_SUCCESS => Some(None),
         AX_ATTRIBUTE_UNSUPPORTED | AX_NO_VALUE => Some(None),
         _ => None,
     }
