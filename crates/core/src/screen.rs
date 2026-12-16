@@ -413,8 +413,9 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
             // `--screen`: a point of the whole screen, with no window word.
             let screen = has("--screen");
             let (window, at) = if screen {
-                // Exactly x and y: an extra word means a window was meant.
-                if words.len() != 3 {
+                // Exactly x and y: an extra word or a `--window` means a
+                // window was meant.
+                if words.len() != 3 || has("--window") {
                     return Err(usage());
                 }
                 (None, 1)
@@ -465,8 +466,9 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
                 .transpose()?;
             let screen = has("--screen");
             let (window, first) = if screen {
-                // Exactly dy: an extra word means a window was meant.
-                if words.len() != 2 {
+                // Exactly dy: an extra word or a `--window` means a window
+                // was meant.
+                if words.len() != 2 || has("--window") {
                     return Err(usage());
                 }
                 (None, 1)
@@ -837,6 +839,15 @@ mod screen_point_tests {
         );
         assert_eq!(
             parse_args(&args("scroll --screen 42 300")).unwrap_err(),
+            USAGE
+        );
+        // So is a window selector next to `--screen`: it would be dropped.
+        assert_eq!(
+            parse_args(&args("click --screen --window 42 10 20")).unwrap_err(),
+            USAGE
+        );
+        assert_eq!(
+            parse_args(&args("scroll --screen --window 42 300")).unwrap_err(),
             USAGE
         );
     }

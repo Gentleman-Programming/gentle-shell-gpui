@@ -132,7 +132,8 @@ fn unfinished(chain: Vec<Element>) -> Option<Vec<Element>> {
 /// The accessibility element under `x`, `y` (screen pixels) and its
 /// up to eight same-process ancestors, nearest first. A container hit is
 /// refined to the control at the point; when that or the read can't finish
-/// in time, only a chain that already shows a risk is kept.
+/// (out of time, or a UIA call fails), only a chain that already shows a
+/// risk is kept.
 pub fn element_at(w: &Window, x: f64, y: f64) -> Option<Vec<Element>> {
     let deadline = Instant::now() + READ_BUDGET;
     dpi_aware();
@@ -150,7 +151,7 @@ pub fn element_at(w: &Window, x: f64, y: f64) -> Option<Vec<Element>> {
         let mut chain = vec![read_element(&hit, deadline)?.0];
         // SAFETY: the client is live in this thread's COM apartment.
         let Ok(walker) = (unsafe { automation.ControlViewWalker() }) else {
-            return Some(chain);
+            return unfinished(chain);
         };
         let mut current = hit.clone();
         let mut complete = false;
@@ -164,7 +165,8 @@ pub fn element_at(w: &Window, x: f64, y: f64) -> Option<Vec<Element>> {
                     complete = true;
                     break;
                 }
-                Err(_) => break,
+                // A failed read may hide an ancestor's risk.
+                Err(_) => return unfinished(chain),
             };
             match belongs_to(&parent, w.pid) {
                 Some(true) => {}
@@ -172,13 +174,10 @@ pub fn element_at(w: &Window, x: f64, y: f64) -> Option<Vec<Element>> {
                     complete = true;
                     break;
                 }
-                None => break,
+                None => return unfinished(chain),
             }
             let Some((element, _)) = read_element(&parent, deadline) else {
-                if in_time(deadline).is_none() {
-                    return unfinished(chain);
-                }
-                break;
+                return unfinished(chain);
             };
             chain.push(element);
             current = parent;

@@ -540,7 +540,9 @@ fn new_token() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Incoming, OpenRequest, forward, listen};
+    use super::{Incoming, Message, OpenRequest, forward, listen};
+    use std::io::Write as _;
+    use std::net::{SocketAddr, TcpStream};
 
     #[test]
     fn stale_workspace_endpoint_can_be_refused_or_time_out() {
@@ -659,20 +661,27 @@ mod tests {
             .join(format!("gs-screen-gone-test-{}", std::process::id()))
             .join("instance.json");
         let rx = listen(&path).unwrap();
-        let client_path = path.clone();
-        let request = serde_json::json!({ "op": "holds", "epoch": 0 });
-        let client = std::thread::spawn(move || {
-            super::screen_at(
-                &client_path,
-                &request,
-                std::time::Duration::from_millis(300),
-            )
-        });
+        // The requester's socket stays open until the test closes it, so
+        // no client timeout races the first check.
+        let record = super::read_record(&path).unwrap();
+        let mut client =
+            TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], record.port))).unwrap();
+        let message = Message {
+            token: record.token,
+            request: OpenRequest::default(),
+            browser: None,
+            workspace: None,
+            screen: Some(serde_json::json!({ "op": "holds", "epoch": 0 })),
+        };
+        let mut line = serde_json::to_vec(&message).unwrap();
+        line.push(b'\n');
+        client.write_all(&line).unwrap();
         let Incoming::Screen { gone, reply, .. } = rx.recv_blocking().unwrap() else {
             panic!("expected a desktop-control request");
         };
         assert!(!gone.is_closed(), "gone while its requester waits");
-        assert!(client.join().unwrap().is_err(), "the requester gave up");
+        // The requester gives up.
+        drop(client);
         let since = std::time::Instant::now();
         while !gone.is_closed() && since.elapsed() < std::time::Duration::from_secs(5) {
             std::thread::sleep(std::time::Duration::from_millis(20));
