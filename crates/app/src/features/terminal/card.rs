@@ -99,14 +99,31 @@ pub(super) struct LogicalLine {
     pub(super) cells: Vec<(usize, usize, usize)>,
 }
 
+/// S5: a joined line is read for links up to this many rows and this many
+/// characters, as in Orca; over either, it has no links at all.
+const MAX_LINK_ROWS: usize = 200;
+const MAX_LINK_CHARS: usize = 20_000;
+
 /// The visible rows, as logical lines.
 pub(super) fn logical_lines(rows: &[Row<Square>]) -> Vec<LogicalLine> {
+    joined(rows, None)
+}
+
+/// The visible rows as logical lines, for the links: a line that joins
+/// more rows or characters than the caps is left out. The pasted paths
+/// read every row (`logical_lines`).
+pub(super) fn link_lines(rows: &[Row<Square>]) -> Vec<LogicalLine> {
+    joined(rows, Some((MAX_LINK_ROWS, MAX_LINK_CHARS)))
+}
+
+fn joined(rows: &[Row<Square>], cap: Option<(usize, usize)>) -> Vec<LogicalLine> {
     let mut lines = Vec::new();
     let mut first = 0;
     while first < rows.len() {
         let mut text = Vec::new();
         let mut cells = Vec::new();
         let mut last = first;
+        let mut over = false;
         loop {
             for (col, square) in rows[last].inner.iter().enumerate() {
                 if matches!(square.wide(), Wide::Spacer | Wide::LeadingSpacer) {
@@ -122,16 +139,33 @@ pub(super) fn logical_lines(rows: &[Row<Square>]) -> Vec<LogicalLine> {
                 text.push(if c.is_control() { ' ' } else { c });
                 cells.push((last, col, width));
             }
-            let wrapped = rows[last]
+            let mut wrapped = rows[last]
                 .inner
                 .last()
                 .is_some_and(|square| square.wrapline());
             last += 1;
+            if let Some((max_rows, max_chars)) = cap {
+                over = last - first > max_rows || text.len() > max_chars;
+                if over {
+                    // The line has no links at all: its other rows are no
+                    // new line.
+                    while wrapped && last < rows.len() {
+                        wrapped = rows[last]
+                            .inner
+                            .last()
+                            .is_some_and(|square| square.wrapline());
+                        last += 1;
+                    }
+                    break;
+                }
+            }
             if !wrapped || last == rows.len() {
                 break;
             }
         }
-        lines.push(LogicalLine { text, cells });
+        if !over {
+            lines.push(LogicalLine { text, cells });
+        }
         first = last;
     }
     lines
@@ -283,6 +317,34 @@ pub(super) fn paint_card(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// S5: a joined line is read for links up to 200 rows and 20,000
+    /// characters, as in Orca: over either cap it has no links at all,
+    /// while the pasted paths (the hover card) still read every row.
+    #[test]
+    fn a_joined_line_is_linked_up_to_200_rows_and_20000_characters() {
+        let wrapped = |count: usize, width: usize| -> Vec<Row<Square>> {
+            (0..count)
+                .map(|at| {
+                    let mut row = Row::<Square>::new(width);
+                    if at + 1 < count {
+                        row.last_mut().unwrap().set_wrapline(true);
+                    }
+                    row
+                })
+                .collect()
+        };
+        assert_eq!(logical_lines(&wrapped(201, 4)).len(), 1);
+        assert!(link_lines(&wrapped(200, 4)).len() == 1);
+        assert!(link_lines(&wrapped(200, 100)).len() == 1);
+        assert!(link_lines(&wrapped(201, 4)).is_empty());
+        assert!(link_lines(&wrapped(200, 101)).is_empty());
+        // The row after the capped line is a line of its own, not its rest.
+        let mut rows = wrapped(201, 4);
+        rows.push(Row::<Square>::new(4));
+        assert_eq!(link_lines(&rows).len(), 1);
+        assert_eq!(link_lines(&rows)[0].cells[0].0, 201);
+    }
 
     /// The pointer picks the path whose cells hold it, and gets the rectangle
     /// it is on for the card.
