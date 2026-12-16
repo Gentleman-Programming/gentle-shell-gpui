@@ -1956,8 +1956,9 @@ mod tests {
     }
 
     /// This machine's server, connected over a socket whose other end
-    /// stays open for the test's life: nothing is sent on it, but
-    /// closing it would read as the server going away. The sessions it
+    /// the caller keeps alive for the test's life, as the binding the
+    /// returned stream goes into: nothing is sent on it, but dropping
+    /// it would read as the server going away. The sessions it
     /// lists are what the app's status lookups read. (Like the remote
     /// test helpers, this is `unix` only.)
     #[cfg(all(test, unix))]
@@ -1965,7 +1966,7 @@ mod tests {
         cx: &mut TestAppContext,
         dir: &std::path::Path,
         sessions: Vec<pi_rpc::remote::relay::SessionInfo>,
-    ) {
+    ) -> std::os::unix::net::UnixStream {
         use pi_rpc::remote::{Connection, Stream};
 
         use crate::features::remote;
@@ -1982,8 +1983,8 @@ mod tests {
                 sessions,
                 cx,
             );
-            std::mem::forget(theirs);
         });
+        theirs
     }
 
     /// A session left running in the background — its tab closed, its
@@ -2026,7 +2027,7 @@ mod tests {
         waiter.activity = Some(Wire::Waiting);
         let mut sleeper = session("sleeper", &calm_root);
         sleeper.hibernated = true;
-        serve_here(cx, &scratch.0, vec![waiter, sleeper]);
+        let _server_end = serve_here(cx, &scratch.0, vec![waiter, sleeper]);
         cx.update(|cx| cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status)));
         assert_eq!(
             drawn(&workspace, cx),
@@ -2088,7 +2089,7 @@ mod tests {
         failed.cwd = Some(root.to_string_lossy().into_owned());
         failed.activity = Some(Wire::Error);
         failed.error = Some("the agent ended".into());
-        serve_here(cx, &scratch.0, vec![failed]);
+        let _server_end = serve_here(cx, &scratch.0, vec![failed]);
         cx.update(|cx| cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status)));
         assert_eq!(
             drawn(&workspace, cx),
@@ -2162,7 +2163,7 @@ mod tests {
         runner.activity = Some(Wire::Working);
         let mut sleeper = session("sleeper");
         sleeper.hibernated = true;
-        serve_here(cx, &scratch.0, vec![waiter, runner, sleeper]);
+        let _server_end = serve_here(cx, &scratch.0, vec![waiter, runner, sleeper]);
         cx.update(|cx| cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status)));
         assert_eq!(
             drawn(&workspace, cx),
@@ -2179,8 +2180,8 @@ mod tests {
     /// A visit never moves the visited row's own section in the update
     /// it switches: its restored tab builds in the switch, and the
     /// server's tone keeps classifying the session the tab follows —
-    /// the pane the build carries holds idle flags until the attach's
-    /// first snapshot lands, and the tone covers that window — so the
+    /// the pane the build carries holds idle flags, and the tone
+    /// covers a served pane for its whole life — so the
     /// workspace stays in Working. The run stores the sections as it
     /// began with them, so a change the step made itself is never
     /// read as an outside one on the next step: rapid Next presses
@@ -2245,7 +2246,7 @@ mod tests {
         working_b.activity = Some(Wire::Working);
         let mut working_c = session("c", &scratch.0.join("C"));
         working_c.activity = Some(Wire::Working);
-        serve_here(cx, &scratch.0, vec![working_b, working_c]);
+        let _server_end = serve_here(cx, &scratch.0, vec![working_b, working_c]);
         cx.update(|cx| cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status)));
         let (ws, mut cx) = drawn_workspaces(cx, spaces, 2, 1000., 1.);
         let draw = |cx: &mut gpui_kit::VisualTestContext| {
@@ -2257,8 +2258,7 @@ mod tests {
         cx.update(|_, cx| ws.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx)));
         draw(&mut cx);
         // Next reaches B, and the visit itself builds B's restored
-        // tab — no snapshot has landed, so the server's tone keeps B
-        // in Working the same update.
+        // tab — the server's tone keeps B in Working the same update.
         cx.update(|window, cx| {
             ws.update(cx, |ws, cx| {
                 ws.on_next_workspace(&NextWorkspace, window, cx)
@@ -2378,7 +2378,8 @@ mod tests {
         failed.activity = Some(Wire::Error);
         failed.error = Some("the agent ended".into());
         // The drawn-window test's context differs, so it sets the socket
-        // up itself, the same way the helper does.
+        // up itself, the same way the helper does: the binding below
+        // keeps the other end alive, as the helper's caller does.
         let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
         cx.update(|_, cx| {
             remote::load(
@@ -2396,8 +2397,8 @@ mod tests {
                 vec![failed],
                 cx,
             );
-            std::mem::forget(theirs);
         });
+        let _server_end = theirs;
         cx.update(|_, cx| cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status)));
         let sections = workspace.read_with(&cx, |ws, cx| {
             let products = ws.fresh_workspace_products(cx);

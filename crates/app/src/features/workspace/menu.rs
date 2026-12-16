@@ -374,16 +374,16 @@ impl Workspace {
 
     /// The chip's workspace rows: the workspaces it lists (the eight used
     /// last, the current one always — `chip_workspaces`) in the order
-    /// the numbered shortcuts walk
-    /// ([`Self::keyboard_workspace_order`], what
-    /// [`Workspace::go_to_workspace`] reads), so the chip's second
-    /// entry is the workspace workspace 2 opens: the drawn sections'
-    /// own while the expanded sidebar draws them, the flat drawn order
-    /// on the compact rail, the fresh flat one while no panel draws,
-    /// and with Group by: None the project groups' drawn order. A
-    /// folded section's rows keep their place in the sections
+    /// the sidebar draws them for the numbered shortcuts — the drawn
+    /// sections' own while the expanded sidebar draws them, the flat
+    /// drawn order on the compact rail, the fresh flat one while no
+    /// panel draws, and with Group by: None the project groups' drawn
+    /// order ([`Self::keyboard_workspace_order`], what
+    /// [`Workspace::go_to_workspace`] reads) — folded rows included
     /// ([`Self::drawn_grouped_order`]): the chip lists every workspace,
-    /// while the keyboard skips them.
+    /// while the keyboard skips a folded section's rows and the ones a
+    /// search hides, so a row's place in the chip is no promise of the
+    /// shortcut that opens it.
     fn chip_workspaces_in_sidebar_order(&self, window: &Window, cx: &App) -> Vec<(usize, String)> {
         let last_active: Vec<u64> = self.spaces.iter().map(|s| s.last_active).collect();
         // The keyboard's sections walk skips the folded ones, and the
@@ -414,7 +414,8 @@ impl Workspace {
 
     /// Primary workspace menu stays available in either placement. It lists
     /// the workspaces used most recently (the shown one always), in the
-    /// order the numbered shortcuts walk; Search workspaces… reaches the rest. Then the machines
+    /// order the sidebar draws them for the numbered shortcuts, folded
+    /// rows included; Search workspaces… reaches the rest. Then the machines
     /// this computer reaches, each with its sessions in the order they are
     /// drawn, and, when connected, a new one: what the sidebar's Machines
     /// holds, for horizontal tabs. One
@@ -1570,10 +1571,9 @@ mod tests {
     }
 
     /// The chip's menu lists its workspaces in the order the sidebar draws
-    /// them, which the numbered shortcuts walk: with a project group
-    /// whose members aren't adjacent in the sorted order, the chip's
-    /// second entry is the workspace workspace 2 opens, not the plain
-    /// drawn order's second one.
+    /// them for the numbered shortcuts: with a project group
+    /// whose members aren't adjacent in the sorted order, the chip
+    /// follows the sidebar's clustering, not the plain drawn order.
     #[::gpui::test]
     fn the_chip_menu_lists_the_sidebar_order_with_groups(cx: &mut TestAppContext) {
         use crate::features::workspace::workspace_order;
@@ -1609,11 +1609,12 @@ mod tests {
         });
     }
 
-    /// The chip lists its workspaces in the order the numbered shortcuts
-    /// walk: with no sidebar panel — horizontal tabs — Group by: Status
+    /// The chip lists its workspaces in the order the sidebar draws them
+    /// for the numbered shortcuts: with no sidebar panel — horizontal
+    /// tabs — Group by: Status
     /// keeps that order the fresh flat one, so the chip keeps A, B, C
     /// while the sections would draw B first; with the expanded sidebar
-    /// drawing the sections both walk them, B first; and Group by: None
+    /// drawing the sections both follow them, B first; and Group by: None
     /// lists the project groups' order.
     #[::gpui::test]
     fn the_chip_lists_the_numbered_shortcuts_order(cx: &mut TestAppContext) {

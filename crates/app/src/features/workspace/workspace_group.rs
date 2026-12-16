@@ -429,19 +429,17 @@ impl Workspace {
     /// ask, so what its server says the session its saved pane follows
     /// does counts too — classified as the detached sessions are
     /// ([`GroupStatus::of_session`]): an asleep or quiet one, or a
-    /// session no server lists, keeps the workspace idle. A tab a visit
-    /// just built asks the same server over the attach window — the
-    /// span between the build and the first snapshot its pane's session
-    /// receives, in which the pane's own flags still say idle whatever
-    /// the session is doing: over that window alone a built pane that
-    /// follows a served session is classified by the tone, so the row
-    /// never dips out of its section between the build and the
-    /// snapshot — a dip that would break a Next / Previous run walking
-    /// the sections through the visited workspace. Once the snapshot
-    /// lands the pane's own flags decide, and the tone no longer
-    /// counts: a turn that ended over a background job leaves them
-    /// idle while the server still reports the session working, and
-    /// the row follows the pane — Idle.
+    /// session no server lists, keeps the workspace idle. A tab a
+    /// visit just built asks the same server, for the built pane's
+    /// whole life: a built pane that follows a served session and
+    /// whose flags say idle is classified by the tone too, as the
+    /// unbuilt and the detached paths are — the pane's flags stay
+    /// idle until the attach's first snapshot lands, and idle again
+    /// once a turn ends over a running background job, while the
+    /// server keeps saying the session works — so a visit never dips
+    /// its row out of its section, a dip that would break a Next /
+    /// Previous run walking the sections through the visited
+    /// workspace.
     pub(super) fn space_group_status(
         &self,
         index: usize,
@@ -453,13 +451,11 @@ impl Workspace {
         let mut activity = self.space_activity(index, detached, cx);
         // The sessions this workspace's restored tabs follow: a tab not
         // built yet counts its saved pane's served id; a tab the visit
-        // just built counts the served id of its own pane over the
-        // attach window alone — the pane's own flags staying idle until
-        // the attach's first snapshot lands, and the tone covering only
-        // that window, the pane's flags deciding from the snapshot on —
-        // a canvas pane holds no session of its own, its floating agent
-        // read live instead, and a pane whose flags say waiting or
-        // working already counts in `space_activity`.
+        // just built counts the served id of its own pane, the pane's
+        // own flags staying idle until the attach's first snapshot
+        // lands — a canvas pane holds no session of its own, its
+        // floating agent read live instead, and a pane whose flags say
+        // waiting or working already counts in `space_activity`.
         let unbuilt = self.spaces[index]
             .tabs
             .iter()
@@ -473,11 +469,9 @@ impl Workspace {
             .filter_map(|pane| self.panes.get(&pane))
             .filter(|pane| pane.session.is_some() && !pane.needs_you && !pane.running)
             .filter_map(|pane| {
-                let session = pane.session.as_ref()?;
-                let view = session.read(cx);
-                view.served()
-                    .filter(|_| view.attach_snapshot_due())
-                    .map(str::to_string)
+                pane.session
+                    .as_ref()
+                    .and_then(|session| session.read(cx).served().map(str::to_string))
             });
         for served in unbuilt.chain(built) {
             let tone = statuses
@@ -672,13 +666,15 @@ mod tests {
         );
     }
 
-    /// The tone covers a built pane only over the attach window: once
-    /// the first snapshot lands, the pane's own flags decide the row
-    /// again. A turn that ended over a background job leaves them
-    /// idle while the server still reports the session working, and
-    /// the row follows the pane — Idle, not the server's Working.
+    /// The tone covers a built pane for its whole life, not only the
+    /// span before the attach's first snapshot: once that snapshot
+    /// lands the pane's own flags say idle — the turn it showed ended
+    /// over a running background job — while the server still reports
+    /// the session working, and the row stays in Working with the
+    /// server, as the unbuilt and the detached paths read the same
+    /// session's tone.
     #[gpui_kit::test]
-    fn after_the_snapshot_the_panes_flags_decide_the_row(cx: &mut TestAppContext) {
+    fn after_the_snapshot_the_servers_tone_keeps_the_row_working(cx: &mut TestAppContext) {
         use pi_rpc::remote::relay::Activity as Wire;
         use pi_rpc::remote::relay::SessionInfo;
 
@@ -719,7 +715,8 @@ mod tests {
         );
         // The attach's first snapshot lands: the turn it shows is over
         // — the pane's flags stay idle — while the server still lists
-        // the session working, its background job running.
+        // the session working, its background job running, and the
+        // tone keeps classifying the built pane.
         let session = ws.read_with(&cx, |ws, _| {
             let pane = ws.spaces[0].tabs[0].leaves()[0];
             ws.panes.get(&pane).unwrap().session.clone().unwrap()
@@ -730,8 +727,11 @@ mod tests {
         assert!(!session.read_with(&cx, |session, _| session.attach_snapshot_due()));
         assert_eq!(
             drawn(&ws, &cx),
-            vec![(GroupStatus::Idle, vec![0, 1])],
-            "after the snapshot the pane's idle flags put B back in Idle"
+            vec![
+                (GroupStatus::Working, vec![0]),
+                (GroupStatus::Idle, vec![1])
+            ],
+            "after the snapshot the server's tone keeps B working"
         );
     }
 

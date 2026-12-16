@@ -236,8 +236,8 @@ impl Workspace {
     /// A visit never moves a row between sections itself: its
     /// restored tab building keeps the visited workspace in the
     /// section its session's server tone gives — the pane the visit
-    /// builds carries idle flags until the attach's first snapshot
-    /// lands, and the tone covers that window
+    /// builds carries idle flags, and the tone classifies a served
+    /// pane for its whole life
     /// ([`Workspace::space_group_status`]) — so a section change is
     /// always an outside one, and the capture the run began with
     /// survives every step of it.

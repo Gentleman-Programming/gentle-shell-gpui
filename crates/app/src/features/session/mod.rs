@@ -721,18 +721,16 @@ impl SessionView {
     /// Whether the served session this tab follows is still waiting for
     /// the attach's first snapshot: until it lands the tab holds nothing
     /// of the session's conversation, so whatever the session is really
-    /// doing the pane's own flags say idle — the window a workspace
-    /// row classifies by this machine's server tone instead of them
-    /// (`Workspace::space_group_status`).
+    /// doing the pane's own flags say idle.
     pub fn attach_snapshot_due(&self) -> bool {
         self.served.is_some() && self.remote_shown.is_none()
     }
 
     /// Land the attach's first snapshot without the conversation it
     /// would have carried — only the session's own attachment can
-    /// deliver that one: the tab moves past its attach window, its
-    /// own flags what classify it from here on. For tests.
-    #[cfg(test)]
+    /// deliver that one: the tab moves past its attach window. For
+    /// tests.
+    #[cfg(all(test, unix))]
     pub(crate) fn land_attach_snapshot_for_test(&mut self) {
         self.awaiting_workspace_snapshot = false;
         self.remote_shown = Some((0, 0));
