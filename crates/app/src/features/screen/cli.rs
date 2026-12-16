@@ -1,13 +1,13 @@
 //! Running one `gentle-screen` op: the launched-apps list, finding windows,
 //! scaling captures, the input rule, and the JSON answer.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use gentle_core::screen::{
-    Launch, Op, Window, error, is_launched, matches, ok, parse_args, parse_keys, pick, reaches,
-    verified_launches,
+    Button, Launch, Op, Window, error, is_launched, matches, ok, parse_args, parse_keys, pick,
+    reaches, verified_launches,
 };
 use gentle_core::screen_blocklist::AppIdentity;
 use gentle_core::screen_desktop::type_pieces;
@@ -51,13 +51,7 @@ fn answer(op: Op) -> Result<Value, Value> {
             cwd,
             app,
             wait,
-        } => launch(
-            &mut Launched::load(),
-            command,
-            cwd,
-            app.as_deref(),
-            wait.unwrap_or(20.),
-        ),
+        } => launch(command, cwd, app.as_deref(), wait.unwrap_or(20.)),
         Op::Screenshot { window, app, pid } => {
             if window.is_none() && app.is_none() && pid.is_none() {
                 let png = native::capture_screen().map_err(|e| error("failed", e))?;
@@ -74,8 +68,7 @@ fn answer(op: Op) -> Result<Value, Value> {
             save(&png, Some(found))
         }
         Op::Quit { pid } => {
-            let mut launched = Launched::load();
-            if !launched.launches.iter().any(|l| l.pid == pid) {
+            if !Launched::load().launches.iter().any(|l| l.pid == pid) {
                 return Err(error(
                     "not_allowed",
                     "gentle-screen only quits apps it launched",
@@ -85,8 +78,7 @@ fn answer(op: Op) -> Result<Value, Value> {
                 // Still tracked, so `quit` can try again.
                 return Err(error("failed", format!("couldn't stop {pid}")));
             }
-            launched.launches.retain(|l| l.pid != pid);
-            launched.save();
+            Launched::update(|list| list.retain(|l| l.pid != pid));
             Ok(ok(json!({ "quit": pid })))
         }
         input => drive(input),
@@ -155,7 +147,15 @@ fn drive(op: Op) -> Result<Value, Value> {
             if (now.x, now.y) != (w.x, w.y) {
                 still_cleared(&now, &op, &approved)?;
             }
-            native::click(&now, x, y, button, count).map_err(input_error)?;
+            // A further press goes only where the first one went.
+            click_on(&now, x, y, button, count, |before| {
+                let now = go_on(before, Some((x, y)), epoch)?;
+                if (now.x, now.y) == (before.x, before.y) {
+                    Ok(now)
+                } else {
+                    Err(changed())
+                }
+            })?;
         }
         // Text goes in short pieces, each assessed against the focus its
         // earlier input left; paced typing (Windows) checks before each
@@ -381,13 +381,17 @@ fn drive_screen(op: Op) -> Result<Value, Value> {
     {
         return Err(changed());
     }
-    // Right before each send (each scroll notch): the grant holds and the
-    // owner is still the app at the point.
+    // Right before each send (each press, each scroll notch): the grant
+    // holds and the owner is still the app at the point. The lookup can
+    // wait on the app there (macOS asks it), so the grant is checked again
+    // after it: a Stop meanwhile sends nothing.
     let go_on = || {
         if !holds(epoch) {
             Err(input_error(STOPPED.into()))
         } else if !native::window_at(x, y).is_ok_and(|now| now.pid == owner.pid) {
             Err(input_error(COVERED.into()))
+        } else if !holds(epoch) {
+            Err(input_error(STOPPED.into()))
         } else {
             Ok(())
         }
@@ -395,7 +399,9 @@ fn drive_screen(op: Op) -> Result<Value, Value> {
     match op {
         Op::Click { button, count, .. } => {
             go_on()?;
-            native::click(&screen, x, y, button, count).map_err(input_error)?;
+            click_on(&screen, x, y, button, count, |screen| {
+                go_on().map(|()| screen.clone())
+            })?;
         }
         Op::Scroll { dy, .. } => {
             for step in scroll_steps(dy, cfg!(target_os = "linux")) {
@@ -408,6 +414,41 @@ fn drive_screen(op: Op) -> Result<Value, Value> {
     // Let the app react before the agent looks again.
     std::thread::sleep(Duration::from_millis(200));
     Ok(ok(json!({ "done": true })))
+}
+
+/// A click of `count` presses on `w`. macOS spaces the presses out, as a
+/// person's double click, so before each press after the first, `next`
+/// checks the grant and the target again and gives the window to press on;
+/// a press always goes with its release. Elsewhere the presses go in one
+/// send.
+#[cfg(target_os = "macos")]
+fn click_on(
+    w: &Window,
+    x: f64,
+    y: f64,
+    button: Button,
+    count: u8,
+    mut next: impl FnMut(&Window) -> Result<Window, Value>,
+) -> Result<(), Value> {
+    native::click(w, x, y, button, 1).map_err(input_error)?;
+    let mut at = w.clone();
+    for n in 2..=count.max(1) {
+        at = next(&at)?;
+        native::press(&at, x, y, button, n).map_err(input_error)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn click_on(
+    w: &Window,
+    x: f64,
+    y: f64,
+    button: Button,
+    count: u8,
+    _next: impl FnMut(&Window) -> Result<Window, Value>,
+) -> Result<(), Value> {
+    native::click(w, x, y, button, count).map_err(input_error)
 }
 
 /// `op` with the point input goes to: a scroll without one at `w`'s
@@ -695,7 +736,6 @@ fn save(png: &[u8], window: Option<&Window>) -> Result<Value, Value> {
 }
 
 fn launch(
-    launched: &mut Launched,
     command: Vec<String>,
     cwd: Option<String>,
     app: Option<&str>,
@@ -712,11 +752,11 @@ fn launch(
         process.current_dir(cwd);
     }
     detach(&mut process);
-    let child = process
+    let mut child = process
         .spawn()
         .map_err(|e| error("failed", format!("couldn't start {}: {e}", command[0])))?;
     let pid = child.id();
-    launched.add(pid);
+    Launched::add(pid);
     let until = Instant::now() + Duration::from_secs_f64(wait.clamp(1., 120.));
     while Instant::now() < until {
         std::thread::sleep(Duration::from_millis(250));
@@ -724,34 +764,30 @@ fn launch(
             continue;
         };
         // The app's first new window: from the process started or a child
-        // of it, or (when the command hands off, `open -a`) from `app`.
+        // of it (not another launch's), or (when the command hands off,
+        // `open -a`) from `app`.
         let found = list.into_iter().find(|w| {
             !before.contains(&w.id)
-                && (launched.contains(w.pid) || app.is_some_and(|app| matches(w, Some(app), None)))
+                && (is_launched(w.pid, &[pid], native::parent)
+                    || app.is_some_and(|app| matches(w, Some(app), None)))
         });
         if let Some(w) = found {
             // Never keep an app input may not reach, started or adopted.
             if let Some(mut refused) = blocked(&identity(&w)) {
                 // Stop what it started too: its process group and the
-                // window's process when it descends from it, never an app
-                // matched by name only. What doesn't stop stays tracked,
-                // so `quit` can try again.
-                let descends = launched.contains(w.pid);
-                let left: Vec<u32> = to_stop(pid, w.pid, descends)
+                // window's process when it descends from it, never another
+                // launch's app or one matched by name only. Only what is
+                // seen gone leaves the list; the rest stays tracked, so
+                // `quit` can try again.
+                let left: Vec<u32> = to_stop(pid, w.pid, native::parent)
                     .into_iter()
-                    // A process (or group) already gone isn't left running.
-                    .filter(|&(target, group)| !kill(target, group) && native::alive(target))
+                    .filter(|&(target, group)| {
+                        kill(target, group);
+                        !exited(&mut child, target, group)
+                    })
                     .map(|(target, _)| target)
                     .collect();
-                launched
-                    .launches
-                    .retain(|l| l.pid != pid || left.contains(&pid));
-                launched.save();
-                for &target in &left {
-                    if !launched.launches.iter().any(|l| l.pid == target) {
-                        launched.add(target);
-                    }
-                }
+                Launched::update(|list| after_refusal(list, pid, &left, started));
                 if !left.is_empty() {
                     let still: Vec<String> = left.iter().map(u32::to_string).collect();
                     refused["error"]["message"] = format!(
@@ -763,11 +799,12 @@ fn launch(
                 }
                 return Err(refused);
             }
-            if !launched.contains(w.pid) {
+            if !Launched::load().contains(w.pid) {
                 // Matched by name only (the command handed off).
-                launched.add(w.pid);
+                Launched::add(w.pid);
             }
-            return Ok(ok(json!({ "pid": pid, "window": describe(&w, launched) })));
+            let window = describe(&w, &Launched::load());
+            return Ok(ok(json!({ "pid": pid, "window": window })));
         }
     }
     Err(error(
@@ -811,14 +848,75 @@ fn detach(process: &mut std::process::Command) {
 }
 
 /// What a launch refused for its window stops: the process group it
-/// started (`group`), and the window's process when it descends from it.
-/// A window matched by name only belongs to another app: never stopped.
-fn to_stop(launcher: u32, owner: u32, owner_descends: bool) -> Vec<(u32, bool)> {
+/// started (`group`), and the window's process when it descends from that
+/// launch (`parent` walks the tree). A window of another launch, or one
+/// matched by name only, belongs to another app: never stopped.
+fn to_stop(launcher: u32, owner: u32, parent: impl Fn(u32) -> Option<u32>) -> Vec<(u32, bool)> {
     let mut stop = vec![(launcher, true)];
-    if owner_descends && owner != launcher {
+    if owner != launcher && is_launched(owner, &[launcher], parent) {
         stop.push((owner, false));
     }
     stop
+}
+
+/// The launched list after a refused launch tried to stop what it started:
+/// the launcher leaves it unless it is in `left` (still running), and what
+/// else is left becomes tracked, so `quit` can stop it. Launches recorded
+/// by others stay.
+fn after_refusal(
+    list: &mut Vec<Launch>,
+    launcher: u32,
+    left: &[u32],
+    started: impl Fn(u32) -> Option<u64>,
+) {
+    list.retain(|l| l.pid != launcher || left.contains(&launcher));
+    for &pid in left {
+        track(list, pid, &started);
+    }
+}
+
+/// Records `pid` with its start time, once; a process the system can't
+/// date (gone) is not kept.
+fn track(list: &mut Vec<Launch>, pid: u32, started: impl Fn(u32) -> Option<u64>) {
+    if !list.iter().any(|l| l.pid == pid)
+        && let Some(started) = started(pid)
+    {
+        list.push(Launch { pid, started });
+    }
+}
+
+/// Whether `target` (with `group`, its process group) is gone within a
+/// second of being told to stop: a process may ignore the request.
+fn exited(child: &mut std::process::Child, target: u32, group: bool) -> bool {
+    let until = Instant::now() + Duration::from_secs(1);
+    loop {
+        // The command's own process stays listed until this one reaps it.
+        let _ = child.try_wait();
+        if !running(target, group) {
+            return true;
+        }
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Whether `pid` still runs, or with `group` any process of the group it
+/// leads (Unix; Windows stops the whole tree with it).
+fn running(pid: u32, group: bool) -> bool {
+    #[cfg(unix)]
+    if group {
+        // Signal 0 sends nothing: it only tells whether the group exists.
+        return std::process::Command::new("kill")
+            .args(["-0", "--", &format!("-{pid}")])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+    }
+    #[cfg(windows)]
+    let _ = group;
+    native::alive(pid)
 }
 
 /// Stop `pid` (with `group`, the process group it leads: `launch` starts
@@ -864,37 +962,62 @@ impl Launched {
     /// The list, keeping only processes that still run and started when
     /// recorded.
     fn load() -> Self {
-        let text = Self::path()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .unwrap_or_default();
         Self {
-            launches: verified_launches(&text, started),
+            launches: Self::path()
+                .map(|p| load_at(&p, started))
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Change the list as it is now (see `update_at`).
+    fn update(change: impl FnOnce(&mut Vec<Launch>)) {
+        if let Some(path) = Self::path() {
+            update_at(&path, started, change);
         }
     }
 
     /// Records `pid` with its start time; a process already gone is not kept.
-    fn add(&mut self, pid: u32) {
-        if let Some(started) = started(pid) {
-            self.launches.push(Launch { pid, started });
-            self.save();
-        }
-    }
-
-    fn save(&self) {
-        let Some(path) = Self::path() else { return };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(
-            path,
-            serde_json::to_string(&self.launches).unwrap_or_default(),
-        );
+    fn add(pid: u32) {
+        Self::update(|list| track(list, pid, started));
     }
 
     fn contains(&self, pid: u32) -> bool {
         let pids: Vec<u32> = self.launches.iter().map(|l| l.pid).collect();
         is_launched(pid, &pids, native::parent)
     }
+}
+
+/// The launched list at `path`, verified with `started` (see `Launched::load`).
+fn load_at(path: &Path, started: impl Fn(u32) -> Option<u64>) -> Vec<Launch> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    verified_launches(&text, started)
+}
+
+/// Apply `change` to the list at `path` as it is now and write it back,
+/// one change at a time: `gentle-screen` commands run at once (a launch
+/// waiting for its window, another launch, a `quit`), and each keeps what
+/// the others wrote. The lock is a file of its own, so readers never wait
+/// (Windows locks a locked file's contents).
+fn update_at(
+    path: &Path,
+    started: impl Fn(u32) -> Option<u64>,
+    change: impl FnOnce(&mut Vec<Launch>),
+) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_extension("lock"));
+    // Held until it is dropped, after the write.
+    if let Ok(lock) = &lock {
+        let _ = lock.lock();
+    }
+    let mut list = load_at(path, started);
+    change(&mut list);
+    let _ = std::fs::write(path, serde_json::to_string(&list).unwrap_or_default());
 }
 
 /// When the running process `pid` started, in seconds since the epoch;
@@ -996,13 +1119,103 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_launch_stops_its_group_and_only_a_descendant_window() {
+    fn a_refused_launch_stops_its_group_and_only_its_own_descendant_window() {
+        // 41 descends from this launch (40); 77 from an earlier one (70).
+        let parent = |pid| match pid {
+            41 => Some(40),
+            77 => Some(70),
+            _ => Some(1),
+        };
         // The window's process descends from the launch: both go.
-        assert_eq!(to_stop(40, 41, true), [(40, true), (41, false)]);
+        assert_eq!(to_stop(40, 41, parent), [(40, true), (41, false)]);
         // The launcher's own window: once.
-        assert_eq!(to_stop(40, 40, true), [(40, true)]);
-        // Matched by name only: never the other app.
-        assert_eq!(to_stop(40, 77, false), [(40, true)]);
+        assert_eq!(to_stop(40, 40, parent), [(40, true)]);
+        // Another launch's window, or one matched by name only: never.
+        assert_eq!(to_stop(40, 77, parent), [(40, true)]);
+        assert_eq!(to_stop(40, 90, parent), [(40, true)]);
+    }
+
+    #[test]
+    fn a_refusal_drops_only_what_stopped_and_keeps_other_launches() {
+        let started = |pid: u32| Some(u64::from(pid) * 10);
+        let launch = |pid: u32| Launch {
+            pid,
+            started: u64::from(pid) * 10,
+        };
+        // Another launch (50) recorded meanwhile stays; the stopped one goes.
+        let mut list = vec![launch(40), launch(50)];
+        after_refusal(&mut list, 40, &[], started);
+        assert_eq!(list, [launch(50)]);
+        // What still runs stays tracked (the launcher), or becomes so (its
+        // window's process), once.
+        let mut list = vec![launch(40), launch(50)];
+        after_refusal(&mut list, 40, &[40, 41, 50], started);
+        assert_eq!(list, [launch(40), launch(50), launch(41)]);
+        // A process the system can't date is not kept.
+        let mut list = vec![launch(40)];
+        after_refusal(&mut list, 40, &[41], |_| None);
+        assert_eq!(list, []);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_launch_that_ignores_the_stop_is_not_taken_for_gone() {
+        use std::os::unix::process::CommandExt as _;
+        let spawn = |script: &str| {
+            std::process::Command::new("sh")
+                .args(["-c", script])
+                .process_group(0)
+                .spawn()
+                .unwrap()
+        };
+        let mut stubborn = spawn("trap '' TERM; sleep 5");
+        let mut plain = spawn("sleep 5");
+        // Let the shell set its trap.
+        std::thread::sleep(Duration::from_millis(300));
+        let (s, p) = (stubborn.id(), plain.id());
+        assert!(kill(s, true) && kill(p, true));
+        let stubborn_gone = exited(&mut stubborn, s, true);
+        let plain_gone = exited(&mut plain, p, true);
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", "--", &format!("-{s}")])
+            .status();
+        let _ = stubborn.wait();
+        assert!(!stubborn_gone, "a group that ignored the stop read as gone");
+        assert!(plain_gone, "a stopped group read as running");
+    }
+
+    #[test]
+    fn concurrent_changes_to_the_launched_list_all_survive() {
+        let dir = std::env::temp_dir().join(format!("gs-screen-launched-{}", std::process::id()));
+        let path = dir.join("launched.json");
+        let started = |pid: u32| Some(u64::from(pid));
+        // Each change re-reads the list under the lock: none is lost.
+        let changes: Vec<_> = (1..=16u32)
+            .map(|pid| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    update_at(&path, started, |list| {
+                        list.push(Launch {
+                            pid,
+                            started: u64::from(pid),
+                        });
+                        // Widen the window a lost update needs.
+                        std::thread::sleep(Duration::from_millis(5));
+                    });
+                })
+            })
+            .collect();
+        for change in changes {
+            change.join().unwrap();
+        }
+        let mut pids: Vec<u32> = load_at(&path, started).iter().map(|l| l.pid).collect();
+        pids.sort_unstable();
+        // A removal keeps what others added meanwhile.
+        update_at(&path, started, |list| list.retain(|l| l.pid != 3));
+        let left = load_at(&path, started).len();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(pids, (1..=16).collect::<Vec<_>>());
+        assert_eq!(left, 15);
     }
 
     #[test]

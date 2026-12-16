@@ -510,8 +510,41 @@ fn post(event: Result<CGEvent, ()>) -> Result<(), String> {
 }
 
 pub fn click(w: &Window, x: f64, y: f64, button: Button, count: u8) -> Result<(), String> {
+    let (_, _, which) = mouse_events(button);
+    post(CGEvent::new_mouse_event(
+        source()?,
+        CGEventType::MouseMoved,
+        CGPoint::new(w.x + x, w.y + y),
+        which,
+    ))?;
+    // Apps miss a press that comes with the pointer's arrival, or a release
+    // in the same instant as the press: a person takes tens of ms.
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    for n in 1..=count.max(1) {
+        press(w, x, y, button, n)?;
+    }
+    Ok(())
+}
+
+/// One press and its release at `x`, `y` of `w`, the `n`th of a multiple
+/// click (the click state makes the second of two a double click). `cli`
+/// sends the presses after the first one by one, checking between them.
+pub fn press(w: &Window, x: f64, y: f64, button: Button, n: u8) -> Result<(), String> {
     let at = CGPoint::new(w.x + x, w.y + y);
-    let (down, up, which) = match button {
+    let (down, up, which) = mouse_events(button);
+    for kind in [down, up] {
+        let event = CGEvent::new_mouse_event(source()?, kind, at, which)
+            .map_err(|()| "couldn't make an input event".to_string())?;
+        event.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, i64::from(n));
+        post(Ok(event))?;
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+    Ok(())
+}
+
+/// The press and release events of `button`, and the button they name.
+fn mouse_events(button: Button) -> (CGEventType, CGEventType, CGMouseButton) {
+    match button {
         Button::Left => (
             CGEventType::LeftMouseDown,
             CGEventType::LeftMouseUp,
@@ -527,27 +560,7 @@ pub fn click(w: &Window, x: f64, y: f64, button: Button, count: u8) -> Result<()
             CGEventType::OtherMouseUp,
             CGMouseButton::Center,
         ),
-    };
-    post(CGEvent::new_mouse_event(
-        source()?,
-        CGEventType::MouseMoved,
-        at,
-        which,
-    ))?;
-    // Apps miss a press that comes with the pointer's arrival, or a release
-    // in the same instant as the press: a person takes tens of ms.
-    std::thread::sleep(std::time::Duration::from_millis(60));
-    for n in 1..=count.max(1) {
-        for kind in [down, up] {
-            let event = CGEvent::new_mouse_event(source()?, kind, at, which)
-                .map_err(|()| "couldn't make an input event".to_string())?;
-            // The click count makes the second of two a double click.
-            event.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, i64::from(n));
-            post(Ok(event))?;
-            std::thread::sleep(std::time::Duration::from_millis(40));
-        }
     }
-    Ok(())
 }
 
 pub fn type_text(_w: &Window, text: &str) -> Result<(), String> {
