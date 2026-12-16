@@ -1062,6 +1062,39 @@ impl Render for Workspace {
                                                         }
                                                     },
                                                 );
+                                                // Windows never reports the pointer
+                                                // leaving the window as the
+                                                // MouseExitEvent the freeze's release
+                                                // depends on: gpui's backend there
+                                                // answers WM_MOUSELEAVE by flipping
+                                                // its hovered flag alone and
+                                                // dispatches no leave, so a pointer
+                                                // leaving through the sidebar would
+                                                // hold the freeze forever. The flag it
+                                                // does flip, delivered each paint,
+                                                // stands in for the event — and macOS,
+                                                // the only platform whose "hovered"
+                                                // reads window focus instead of the
+                                                // pointer, never runs here, its exits
+                                                // arriving as the event. Deferred,
+                                                // because a notify during paint is
+                                                // dropped.
+                                                #[cfg(not(target_os = "macos"))]
+                                                if !window.is_window_hovered() {
+                                                    let unhovered =
+                                                        workspace_for_bounds.clone();
+                                                    let active = window.is_window_active();
+                                                    window.defer(cx, move |_, cx| {
+                                                        let _ = unhovered.update(
+                                                            cx,
+                                                            |this, cx| {
+                                                                this.workspace_order_window_unhovered(
+                                                                    active, cx,
+                                                                )
+                                                            },
+                                                        );
+                                                    });
+                                                }
                                                 let settle = workspace_for_bounds
                                                     .update(cx, |this, _| {
                                                         this.workspace_order_leave_pending
@@ -1955,6 +1988,126 @@ pub(super) mod tests {
                 "the freeze holds through the keypress"
             );
         });
+    }
+
+    /// On Windows the pointer leaving the window never comes as the
+    /// `MouseExitEvent` the freeze's release depends on: gpui's backend
+    /// there answers `WM_MOUSELEAVE` by flipping its hovered flag alone
+    /// and dispatches no leave, so a pointer leaving through the sidebar
+    /// would hold the freeze forever — no hover or exit ever reports the
+    /// panel again. Each paint of the panel reports the flag instead, and
+    /// the active window losing the pointer takes the exit event's path.
+    /// gpui's test window cannot simulate the platform's hover state (its
+    /// platform window reports neither the pointer nor activation), so
+    /// this drives the report a paint would deliver.
+    #[gpui::test]
+    fn a_window_reporting_the_pointer_gone_releases_the_freeze_without_an_exit_event(
+        cx: &mut TestAppContext,
+    ) {
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        let (workspace, mut cx) = sorted_vertical_workspace(
+            cx,
+            vec![
+                Space::new("A".into(), std::env::temp_dir()),
+                Space::new("B".into(), std::env::temp_dir()),
+            ],
+            WorkspaceOrder::Activity,
+        );
+        // Activity: A answered last, B before it.
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, _| {
+                ws.spaces[0].last_active = 30;
+                ws.spaces[1].last_active = 20;
+            })
+        });
+        let drawn =
+            |cx: &VisualTestContext| workspace.read_with(cx, |ws, cx| ws.drawn_workspace_order(cx));
+        let draw = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        };
+        assert_eq!(drawn(&cx), vec![0, 1]);
+        // The pointer moves onto the tab sidebar: the drawn order freezes.
+        let panel = cx
+            .debug_bounds("tabs-slide-row")
+            .expect("the vertical tab panel")
+            .center();
+        cx.simulate_mouse_move(panel, None, Modifiers::none());
+        cx.run_until_parked();
+        // A background reply makes B the most active workspace: the
+        // freeze holds the rows as drawn.
+        cx.update(|_, cx| workspace.update(cx, |ws, _| ws.spaces[1].last_active = 40));
+        assert_eq!(drawn(&cx), vec![0, 1], "the freeze holds under the pointer");
+
+        // The window reports the pointer gone — no exit event, the report
+        // each paint delivers on Windows — and the freeze releases: rows
+        // move again behind a pointer in another window.
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| ws.workspace_order_window_unhovered(true, cx))
+        });
+        assert_eq!(
+            drawn(&cx),
+            vec![1, 0],
+            "the report releases the freeze the exit event never would"
+        );
+
+        // The report took the exit event's path, so the left-window mark
+        // is set: a repaint hit-testing the pointer's last position —
+        // still on the panel — must not re-freeze behind it.
+        draw(&mut cx);
+        cx.update(|_, cx| workspace.update(cx, |ws, _| ws.spaces[0].last_active = 50));
+        assert_eq!(
+            drawn(&cx),
+            vec![0, 1],
+            "no repaint re-freezes behind a pointer that left the window"
+        );
+
+        // The pointer comes back over the panel: the freeze engages
+        // again, seeded from the order the last frame drew — B, A on
+        // screen — so the change behind it waits.
+        cx.simulate_mouse_move(panel, None, Modifiers::none());
+        cx.run_until_parked();
+        cx.update(|_, cx| workspace.update(cx, |ws, _| ws.spaces[0].last_active = 60));
+        assert_eq!(
+            drawn(&cx),
+            vec![1, 0],
+            "the pointer's return freezes the rows as they are on screen"
+        );
+
+        // A window that is not the active one reports nothing — and
+        // neither does the headless window a test drives, which reports
+        // neither the pointer nor activation — so it releases no freeze
+        // nothing else will.
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| ws.workspace_order_window_unhovered(false, cx))
+        });
+        cx.update(|_, cx| workspace.update(cx, |ws, _| ws.spaces[0].last_active = 70));
+        assert_eq!(
+            drawn(&cx),
+            vec![1, 0],
+            "an inactive window's report holds the freeze"
+        );
+
+        // A drag's freeze is not the hover's to release: the drag's own
+        // mouse-up paths end it, so the report holds it until then.
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| ws.workspace_order_drag_over_panel(true, cx))
+        });
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| ws.workspace_order_window_unhovered(true, cx))
+        });
+        cx.update(|_, cx| workspace.update(cx, |ws, _| ws.spaces[0].last_active = 80));
+        assert_eq!(
+            drawn(&cx),
+            vec![1, 0],
+            "the report holds a drag's freeze until the drag ends"
+        );
+        cx.update(|_, cx| workspace.update(cx, |ws, cx| ws.workspace_order_drag_ended(false, cx)));
+        assert_eq!(drawn(&cx), vec![0, 1], "the drag's end releases the freeze");
     }
 
     /// The compact rail gaps the drawn positions, not the saved indices:

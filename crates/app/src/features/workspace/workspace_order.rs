@@ -33,7 +33,12 @@
 //! the freeze only to make up an entry a repaint reported and was
 //! ignored — never from raw bounds, which under an occluding screen
 //! (the switcher, Configuration, a dialog) or a drag would freeze the
-//! order with nothing left to release it. Manual never freezes: nothing can move a row
+//! order with nothing left to release it. The exit itself arrives as a
+//! `MouseExitEvent` on macOS and Linux; on Windows, whose platform
+//! backend dispatches none, each paint of the panel delivers the
+//! platform window's hovered flag instead, and the active window losing
+//! the pointer takes the exit event's path
+//! ([`Workspace::workspace_order_window_unhovered`]). Manual never freezes: nothing can move a row
 //! there on its own. A run of Next / Previous walks one order, the one
 //! drawn when the run began ([`Workspace::step_workspace`]).
 
@@ -273,12 +278,60 @@ impl Workspace {
         self.workspace_order_pointer_left_window = true;
     }
 
+    /// The platform window reports the pointer no longer over it, as each
+    /// paint of the panel delivers the report, with whether the window is
+    /// the active one. On Windows the pointer leaving the window never
+    /// comes as the `MouseExitEvent` the freeze's release depends on —
+    /// gpui's Windows backend answers `WM_MOUSELEAVE` by flipping its
+    /// hovered flag alone and dispatches no leave — so a pointer leaving
+    /// through the sidebar would hold the freeze forever, no hover or exit
+    /// ever reporting the panel again. The flag stands in for the event:
+    /// the active window — the one a pointer leaving through its sidebar
+    /// can hold a freeze worth releasing — takes the path the exit event's
+    /// handler takes on the platforms that report it (macOS and Linux,
+    /// where the event makes this the same release twice over): the
+    /// left-window mark ([`Self::workspace_order_pointer_left`]) and the
+    /// leave no hover will ever report, applied as a genuine one. A window
+    /// that is not active reports nothing — and neither does the headless
+    /// window a test drives, which reports neither the pointer nor
+    /// activation — so it releases no freeze its paints know nothing
+    /// behind. A drag's freeze is not the hover's to release: the drag's
+    /// own mouse-up paths end it ([`Self::workspace_order_drag_ended`]).
+    /// The leave is applied together with the entry the pointer's return
+    /// owes: gpui still believes the panel hovered — no exit ever told it
+    /// otherwise — so the return's move over the panel reports no entry
+    /// to engage the freeze again, and the move makes it up, as it does a
+    /// repaint's swallowed entry
+    /// ([`Self::workspace_order_pointer_moved`]).
+    ///
+    /// Only the panel's paint outside macOS delivers the report: macOS'
+    /// own hovered reads window focus instead of the pointer, so there
+    /// the method has no caller and waits as dead code the compiler is
+    /// told to forgive.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub(super) fn workspace_order_window_unhovered(
+        &mut self,
+        window_active: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !window_active {
+            return;
+        }
+        self.workspace_order_pointer_left();
+        if self.workspace_order_view.holds() && !self.workspace_order_view.drag_active() {
+            self.workspace_order_hover(false, cx);
+            self.workspace_order_hover_swallowed = true;
+        }
+    }
+
     /// A mouse move arrived within the window: the pointer is really
     /// back — its position is fresh, not the stale one gpui keeps after
     /// the pointer left the window ([`Self::workspace_order_pointer_left`])
     /// — so the left-window flag goes. The move then engages the freeze
     /// only to make up an entry a repaint reported and the handler
-    /// swallowed: gpui's own hover state already says the panel is
+    /// swallowed — or one the window's own report released
+    /// ([`Self::workspace_order_window_unhovered`]): gpui's own hover
+    /// state already says the panel is
     /// hovered, so no hover may ever arrive for the return — and never
     /// otherwise, because raw bounds say nothing about what gpui's own
     /// hover checks: under an occluding screen (the switcher,
