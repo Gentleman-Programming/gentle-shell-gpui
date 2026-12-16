@@ -247,13 +247,17 @@ fn drive(op: Op) -> Result<Value, Value> {
 /// (`window_at`) is its process's. A window the list leaves out (an
 /// untitled one) covering the point would take the input instead, so
 /// anything else, or a point nothing can be told at, is refused. Keys and
-/// text (no point) need no lookup.
+/// text (no point) need no lookup. A lookup that fails gives its reason,
+/// so the caller reports it instead of a window that may not be there.
 fn receives(
     w: &Window,
     at: Option<(f64, f64)>,
     window_at: impl Fn(f64, f64) -> Result<Window, String>,
-) -> bool {
-    at.is_none_or(|(x, y)| window_at(w.x + x, w.y + y).is_ok_and(|r| r.pid == w.pid))
+) -> Result<bool, String> {
+    match at {
+        None => Ok(true),
+        Some((x, y)) => window_at(w.x + x, w.y + y).map(|r| r.pid == w.pid),
+    }
 }
 
 /// Right before each piece of input: the grant still holds and `w`'s app
@@ -275,7 +279,7 @@ fn go_on(w: &Window, at: Option<(f64, f64)>, epoch: u64) -> Result<Window, Value
     // The window that takes input at the point is the granted app's (the
     // list leaves untitled windows out). The lookup can wait on the app
     // there (macOS asks it), so the grant is checked again after it.
-    if !receives(&now, at, native::window_at) {
+    if !receives(&now, at, native::window_at).map_err(|e| error("failed", e))? {
         return Err(input_error(COVERED.into()));
     }
     if !holds(epoch) {
@@ -418,7 +422,7 @@ fn in_front(w: &Window, op: &Op, epoch: u64) -> Result<Window, Value> {
         // At a point, the window there must be the app's too (`receives`).
         if reaches(&list, w, at, at.is_none() && native::focused(w))
             && let Some(now) = list.into_iter().find(|n| n.id == w.id)
-            && receives(&now, at, native::window_at)
+            && receives(&now, at, native::window_at).map_err(|e| error("failed", e))?
         {
             return Ok(now);
         }
@@ -2003,13 +2007,16 @@ mod tests {
             (ok, seen.get())
         };
         // Its own app at the absolute point: goes.
-        assert_eq!(at(40), (true, Some((110., 70.))));
+        assert_eq!(at(40), (Ok(true), Some((110., 70.))));
         // An untitled window of another app over the point: refused.
-        assert!(!at(77).0);
-        // Nothing could be told there: refused.
-        assert!(!receives(&w, Some((10., 20.)), |_, _| Err("no".into())));
+        assert_eq!(at(77).0, Ok(false));
+        // Nothing could be told there: the lookup's own reason comes back.
+        assert_eq!(
+            receives(&w, Some((10., 20.)), |_, _| Err("no".into())),
+            Err("no".to_string())
+        );
         // Keys and text have no point: nothing to look up.
-        assert!(receives(&w, None, |_, _| Err("no".into())));
+        assert_eq!(receives(&w, None, |_, _| Err("no".into())), Ok(true));
     }
 
     #[test]
