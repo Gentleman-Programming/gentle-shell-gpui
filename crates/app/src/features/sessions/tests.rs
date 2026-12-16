@@ -879,18 +879,9 @@ fn a_rename_never_creates_or_corrupts_a_file() {
     assert_eq!(read_summary(&open).unwrap().name.as_deref(), Some("Named"));
 }
 
-/// A process that has exited, for a pid nothing runs.
+/// A positive PID that cannot identify a running process.
 fn exited_pid() -> u32 {
-    let mut child = if cfg!(windows) {
-        std::process::Command::new("cmd")
-            .args(["/C", "exit"])
-            .spawn()
-    } else {
-        std::process::Command::new("true").spawn()
-    }
-    .unwrap();
-    child.wait().unwrap();
-    child.id()
+    u32::MAX
 }
 
 /// A session is deleted only once no tab of the window shows it and no
