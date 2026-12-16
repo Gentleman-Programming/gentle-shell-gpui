@@ -158,13 +158,14 @@ pub struct Launch {
 }
 
 /// The launches in `launched.json`'s `text` whose process still runs and
-/// started when recorded (`started` gives a running process's start time).
-/// Anything else, an older bare list of pids included, counts for nothing.
+/// started when recorded, give or take the second a clock adjustment can
+/// move it (`started` gives a running process's start time). Anything else,
+/// an older bare list of pids included, counts for nothing.
 pub fn verified_launches(text: &str, started: impl Fn(u32) -> Option<u64>) -> Vec<Launch> {
     serde_json::from_str::<Vec<Launch>>(text)
         .unwrap_or_default()
         .into_iter()
-        .filter(|l| started(l.pid) == Some(l.started))
+        .filter(|l| started(l.pid).is_some_and(|now| now.abs_diff(l.started) <= 1))
         .collect()
 }
 
@@ -603,6 +604,12 @@ mod tests {
                 pid: 100,
                 started: 5000
             }]
+        );
+        // The clock can move the start time read later by a second.
+        let drifted = |_| Some(5001);
+        assert_eq!(
+            verified_launches(r#"[{"pid":100,"started":5000}]"#, drifted).len(),
+            1
         );
         // A bare pid list, as older builds or a hand edit write, grants nothing.
         assert!(verified_launches("[100, 200]", started).is_empty());

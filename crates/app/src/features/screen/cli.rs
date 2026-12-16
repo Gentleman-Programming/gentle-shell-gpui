@@ -548,6 +548,8 @@ fn launch(
         if let Some(w) = found {
             // Never keep an app input may not reach, started or adopted.
             if let Some(refused) = blocked(&identity(&w)) {
+                // Stop what it started too, which `quit` could no longer reach.
+                kill(pid);
                 launched.launches.retain(|l| l.pid != pid);
                 launched.save();
                 return Err(refused);
@@ -661,14 +663,18 @@ impl Launched {
     }
 }
 
-/// When the running process `pid` started, in seconds since the epoch.
+/// When the running process `pid` started, in seconds since the epoch;
+/// `None` also when the system won't say (sysinfo gives 0 then).
 fn started(pid: u32) -> Option<u64> {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
     let pid = Pid::from_u32(pid);
     let mut system = System::new();
     system.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), ProcessRefreshKind::new());
-    system.process(pid).map(|p| p.start_time())
+    system
+        .process(pid)
+        .map(|p| p.start_time())
+        .filter(|t| *t != 0)
 }
 
 #[cfg(test)]
