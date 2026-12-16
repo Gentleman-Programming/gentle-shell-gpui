@@ -1039,7 +1039,7 @@ impl SessionView {
 
     pub(super) fn refresh_state(&mut self, cx: &mut Context<Self>) {
         self.set_model_default(None, cx);
-        self.request(json!({"type": "get_state"}), cx, |this, result, _| {
+        self.request(json!({"type": "get_state"}), cx, |this, result, cx| {
             // The backend's answer names the model (or none): the default
             // shown meanwhile goes, even when it failed.
             this.models.provisional = Provisional::Off;
@@ -1049,6 +1049,9 @@ impl SessionView {
                 this.apply_state(&state);
                 this.session_file = state["sessionFile"].as_str().map(PathBuf::from);
             }
+            // A name given while the agent wasn't up goes now, after the
+            // conversation it names is the one shown.
+            this.send_pending_name(cx);
         });
         self.refresh_models(cx);
         self.refresh_thinking_levels(cx);
@@ -1589,14 +1592,44 @@ impl SessionView {
         });
     }
 
-    /// RPC `set_session_name`; the tab title follows.
+    /// Name the conversation (RPC `set_session_name`): the tab title shows
+    /// the name at once. An agent not up yet gets it once it is
+    /// ([`Self::send_pending_name`] after its first `get_state`); a refusal
+    /// puts the name it had back. The name is this conversation's: another
+    /// one shown later on the same backend neither shows nor gets it.
     pub fn rename(&mut self, name: String, cx: &mut Context<Self>) {
-        let name = name.trim().to_string();
-        if name.is_empty() {
+        if !self.pending_name.choose(self.conversation, &name) {
             return;
         }
+        self.send_pending_name(cx);
+        self.sync_chrome(cx);
+        cx.notify();
+    }
+
+    /// Whether the conversation has a name, its agent's or one given here
+    /// still on its way: a model-written title doesn't replace it.
+    fn has_name(&self) -> bool {
+        self.session_name.is_some() || self.pending_name.shown(self.conversation).is_some()
+    }
+
+    /// Send the name given here that waits for the agent, when it is up and
+    /// none is on its way.
+    pub(super) fn send_pending_name(&mut self, cx: &mut Context<Self>) {
+        if self.link().is_none() {
+            return;
+        }
+        let conversation = self.conversation;
+        let Some(name) = self.pending_name.take_to_send(conversation) else {
+            return;
+        };
         let command = json!({"type": "set_session_name", "name": name});
         self.request(command, cx, move |this, result, _| {
+            this.pending_name.answered(conversation, &name);
+            // The tab shows another conversation now: the answer, taken or
+            // refused, was about the one it named.
+            if this.conversation != conversation {
+                return;
+            }
             if this.report(result).is_some() {
                 // `sync_chrome` (after this) tells the window.
                 this.session_name = Some(name);
@@ -1619,7 +1652,7 @@ impl SessionView {
             || text.starts_with('/')
             || text.starts_with('!')
             || !first
-            || self.session_name.is_some()
+            || self.has_name()
             || self.remote.is_some()
             || self.title_asked == Some(self.conversation)
         {
@@ -1643,7 +1676,7 @@ impl SessionView {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                if this.conversation == conversation && this.session_name.is_none() {
+                if this.conversation == conversation && !this.has_name() {
                     this.rename(title, cx);
                 }
             });
