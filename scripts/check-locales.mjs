@@ -11,7 +11,8 @@
 // `language::text(cx, "…")`, a literal in the branches of an `if … { "a" } else
 // { "b" }` or `match` handed to a sink (`.tooltip(if p { "Resume" } else { "Pause" })`),
 // and a dialog's buttons or a toast's text handed a `label()`-style call that
-// cooks the English itself (umbrella issue #856). What
+// cooks the English itself (umbrella issue #856). Raw strings (`r"…"`, `r#"…"#`)
+// count like ordinary ones. What
 // is allowed to stay a literal (brands, commands, key names, untranslatable text,
 // and the known untranslated debt) lives in `scripts/locale-literals.allow.json`;
 // see the comment in `checkLiterals`.
@@ -165,7 +166,8 @@ const ENGLISH_TEXT_CALLS = ["label", "title", "name", "display", "to_string"];
 
 /** Rust source as token ranges: comments blanked, string contents hidden. */
 function lex(source) {
-  const strings = new Map(); // start offset of the opening quote → end offset (exclusive)
+  // opening quote offset → { start (token start, incl. `r#`), end (exclusive), contentEnd }
+  const strings = new Map();
   const chars = source.split("");
   const blank = (from, to) => {
     for (let i = from; i < to; i++) if (chars[i] !== "\n") chars[i] = " ";
@@ -198,15 +200,17 @@ function lex(source) {
       const hashes = /^r(#*)"/.exec(source.slice(i, i + 40))[1].length;
       const open = i + 1 + hashes;
       const close = source.indexOf(`"${"#".repeat(hashes)}`, open + 1);
-      const end = (close < 0 ? n : close + 1 + hashes);
-      strings.set(open, end);
-      hide(open, end);
+      const end = close < 0 ? n : close + 1 + hashes;
+      const contentEnd = close < 0 ? n : close;
+      strings.set(open, { start: i, end, contentEnd, raw: true });
+      // Hide the contents only; the closing `"##` stays so the token still looks like a string.
+      for (let k = open + 1; k < contentEnd; k++) if (chars[k] !== "\n") chars[k] = "_";
       i = end;
     } else if (c === '"') {
       let j = i + 1;
       while (j < n && source[j] !== '"') j += source[j] === "\\" ? 2 : 1;
       const end = Math.min(j + 1, n);
-      strings.set(i, end);
+      strings.set(i, { start: i, end, contentEnd: Math.max(end - 1, i + 1), raw: false });
       hide(i, end);
       i = end;
     } else if (c === "'") {
@@ -290,11 +294,13 @@ function lineOf(source, offset) {
 
 /**
  * The offsets of the first argument of a call whose `(` ends at `from`, in
- * masked source (`from` at the end of the opening `(`).
+ * masked source (`from` at the end of the opening `(`). Commas inside a
+ * turbofish (see `genericSpans`) do not end it.
  */
-function firstArgument(masked, from) {
+function firstArgument(masked, from, generic) {
   let depth = 0;
   for (let i = from; i < masked.length; i++) {
+    if (generic[i]) continue;
     const c = masked[i];
     if (c === "(" || c === "[" || c === "{") depth++;
     else if (c === ")" || c === "]" || c === "}") {
@@ -340,56 +346,230 @@ function englishText(argument) {
 }
 
 /**
- * The string literals an `if … { "a" } else { "b" }` or `match` argument can
- * evaluate to: a literal that is the whole of a block (`{ "a" }`) or of a match
- * arm (`=> "a"`). A literal in a condition or a scrutinee is not one of them.
+ * The `<…>` of every turbofish (`::<A, B>`) in masked source, as a 0/1 mask.
+ *
+ * Only a `<` right after `::` is read as generic: that spelling cannot be a
+ * comparison. A bare `name<A, B>` is left alone, because `a < b, c > d` in an
+ * argument list looks the same and a wrong guess would swallow real argument
+ * commas. A span that hits `;`, `{` or `}` before its closing `>` is dropped.
  */
-function branchLiterals(masked, strings, from, to) {
-  const out = [];
-  for (const [start, end] of strings) {
-    if (start < from || end > to) continue;
-    const before = masked.slice(from, start).trimEnd();
-    const after = masked.slice(end, to).trimStart();
-    const block = before.endsWith("{") && after.startsWith("}");
-    const arm = before.endsWith("=>") && /^[,}]/.test(after);
-    if (block || arm) out.push([start, end]);
+function genericSpans(masked) {
+  const mark = new Uint8Array(masked.length);
+  for (const m of masked.matchAll(/::\s*</g)) {
+    const lt = m.index + m[0].length - 1;
+    let depth = 0;
+    for (let i = lt; i < masked.length; i++) {
+      const c = masked[i];
+      if (c === "<") depth++;
+      else if (c === ">" && masked[i - 1] !== "-") {
+        if (--depth === 0) {
+          mark.fill(1, lt, i + 1);
+          break;
+        }
+      } else if (c === ";" || c === "{" || c === "}") break;
+    }
   }
+  return mark;
+}
+
+/** Offsets in [from, to) at bracket depth 0 (outside turbofish) where `pred(char, i)` holds. */
+function depthZero(masked, generic, from, to, pred) {
+  const hits = [];
+  let depth = 0;
+  for (let i = from; i < to; i++) {
+    if (generic[i]) continue;
+    const c = masked[i];
+    if (depth === 0 && pred(c, i)) hits.push(i);
+    if (c === "(" || c === "[" || c === "{") depth++;
+    else if (c === ")" || c === "]" || c === "}") depth--;
+  }
+  return hits;
+}
+
+/**
+ * The string literals an `if … { "a" } else { "b" }` or `match` argument can
+ * evaluate to, as opening-quote offsets: the tail of an `if`'s then/else blocks
+ * (else-if chains and nested `if`/`match`/blocks included) and the body of a
+ * match arm (`=> "a"`). Only result positions count: a block or literal in a
+ * condition, a scrutinee or a pattern is never one of them.
+ */
+function branchLiterals(masked, strings, generic, from, to) {
+  const starts = new Map(); // token start → opening quote
+  for (const [quote, info] of strings) if (info.start >= from && info.end <= to) starts.set(info.start, quote);
+  const out = [];
+  const isWord = (c) => /\w/.test(c ?? "");
+  const keyword = (i, word) => masked.startsWith(word, i) && !isWord(masked[i + word.length]);
+  const skip = (i) => {
+    while (i < masked.length && /\s/.test(masked[i])) i++;
+    return i;
+  };
+  const close = (open) => {
+    let depth = 0;
+    for (let i = open; i < masked.length; i++) {
+      if ("([{".includes(masked[i])) depth++;
+      else if (")]}".includes(masked[i]) && --depth === 0) return i;
+    }
+    return -1;
+  };
+  /** The offset just after the pattern of a `let` at `p` (past its `=`), or -1. */
+  const afterPattern = (p, b) => {
+    const [eq] = depthZero(
+      masked,
+      generic,
+      p,
+      b,
+      (c, i) => c === "=" && !/[=>]/.test(masked[i + 1]) && !/[=<>!]/.test(masked[i - 1]),
+    );
+    return eq === undefined ? -1 : eq + 1;
+  };
+  /** The offset after a nested `if` chain whose keyword ends at `p`. */
+  const skipIf = (p, b) => {
+    const open = headBlock(p, b);
+    if (open < 0) return b;
+    const end = close(open);
+    if (end < 0) return b;
+    const next = skip(end + 1);
+    if (next < b && keyword(next, "else")) {
+      const k = skip(next + 4);
+      if (keyword(k, "if")) return skipIf(k + 2, b);
+      if (masked[k] === "{" && close(k) >= 0) return close(k) + 1;
+    }
+    return end + 1;
+  };
+  /**
+   * The `{` that opens an if's then-block / a match's arms. The head is walked
+   * as an expression: everything that is part of it is skipped whole, namely a
+   * `let` pattern (up to its `=`, so `Foo { a }` is not a block), nested
+   * `match`/`if` chains, `unsafe`/`loop`/`async`/`const` blocks and
+   * bracketed groups. The first `{` left that follows the end of an operand
+   * (a word, `)`, `]`, a quote or `}`) is the branch; a `{` at the start
+   * or after an operator is a block operand (`if { a } == b {`).
+   */
+  const headBlock = (i, b) => {
+    let p = i;
+    while (p < b) {
+      if (generic[p]) {
+        p++;
+        continue;
+      }
+      const c = masked[p];
+      if (/\s/.test(c)) p++;
+      else if (c === "(" || c === "[") {
+        const end = close(p);
+        if (end < 0) return -1;
+        p = end + 1;
+      } else if (c === "{") {
+        if (/[\w)\]"'}]$/.test(masked.slice(i, p).trimEnd())) return p;
+        const end = close(p);
+        if (end < 0) return -1;
+        p = end + 1;
+      } else if (/[A-Za-z_]/.test(c)) {
+        const word = /^\w+/.exec(masked.slice(p, p + 40))[0];
+        p += word.length;
+        if (word === "let") {
+          const after = afterPattern(p, b);
+          if (after < 0) return -1;
+          p = after;
+        } else if (word === "match") {
+          const open = headBlock(p, b);
+          if (open < 0) return -1;
+          p = close(open) + 1;
+        } else if (word === "if") p = skipIf(p, b);
+        else if (["unsafe", "loop", "async", "const"].includes(word)) {
+          const open = skip(p);
+          if (masked[open] === "{" && close(open) >= 0) p = close(open) + 1;
+        }
+      } else p++;
+    }
+    return -1;
+  };
+  const result = (a, b) => {
+    a = skip(a);
+    while (b > a && /\s/.test(masked[b - 1])) b--;
+    if (a >= b) return;
+    if (starts.has(a)) {
+      if (strings.get(starts.get(a)).end === b) out.push(starts.get(a));
+    } else if (masked[a] === "{") {
+      const end = close(a);
+      if (end > 0) block(a + 1, end);
+    } else if (keyword(a, "if")) ifExpr(a + 2, b);
+    else if (keyword(a, "match")) matchExpr(a + 5, b);
+  };
+  const block = (a, b) => {
+    // The value of a block is what follows its last top-level `;`.
+    const semis = depthZero(masked, generic, a, b, (c) => c === ";");
+    result(semis.length ? semis[semis.length - 1] + 1 : a, b);
+  };
+  const ifExpr = (a, b) => {
+    const open = headBlock(a, b);
+    if (open < 0) return;
+    const end = close(open);
+    block(open + 1, end);
+    const next = skip(end + 1);
+    if (next < b && keyword(next, "else")) result(next + 4, b);
+  };
+  const matchExpr = (a, b) => {
+    const open = headBlock(a, b);
+    if (open < 0) return;
+    const end = close(open);
+    let p = open + 1;
+    while (p < end) {
+      const [arrow] = depthZero(masked, generic, p, end, (c, i) => c === "=" && masked[i + 1] === ">");
+      if (arrow === undefined) break;
+      const body = skip(arrow + 2);
+      if (masked[body] === "{") {
+        const last = close(body);
+        if (last < 0) break;
+        result(body, last + 1);
+        p = last + 1;
+      } else {
+        const [comma = end] = depthZero(masked, generic, body, end, (c) => c === ",");
+        result(body, comma);
+        p = comma + 1;
+      }
+    }
+  };
+  result(from, to);
   return out;
 }
 
 /** Every text-sink literal in one source file that is not an exception. */
 function scanSource(source, path, allow) {
   const { masked, strings } = lex(source);
+  const generic = genericSpans(masked);
   const skipped = testRanges(masked);
+  const textOf = (quote) => {
+    const { end, contentEnd, raw } = strings.get(quote);
+    const text = source.slice(quote + 1, contentEnd);
+    return raw ? text : unescape(text);
+  };
   const found = [];
   const sinks = [
     ...METHOD_SINKS.map((name) => ({
       name: `.${name}(`,
-      re: new RegExp(`\\.${name}\\(\\s*(?:format!\\(\\s*)?"`, "g"),
+      re: new RegExp(`\\.${name}\\(\\s*(?:format!\\(\\s*)?(?:r#*)?"`, "g"),
     })),
     ...FUNCTION_SINKS.map((name) => ({
       name: `${name}(`,
-      re: new RegExp(`(?<![\\w:])${name.replace(/[.:]/g, "\\$&")}\\(\\s*(?:format!\\(\\s*)?"`, "g"),
+      re: new RegExp(`(?<![\\w:])${name.replace(/[.:]/g, "\\$&")}\\(\\s*(?:format!\\(\\s*)?(?:r#*)?"`, "g"),
     })),
     // `Notification::info("text")`, also under the path spelled out in full
     // (`gpui_kit::component::notification::Notification::success(…)`).
     ...NOTIFICATION_SINKS.map((name) => ({
       name: `Notification::${name}(`,
-      re: new RegExp(`(?<!\\w)Notification::${name}\\(\\s*(?:format!\\(\\s*)?"`, "g"),
+      re: new RegExp(`(?<!\\w)Notification::${name}\\(\\s*(?:format!\\(\\s*)?(?:r#*)?"`, "g"),
     })),
     // `ui::hint([keys], "text")`: the text is the second argument.
-    { name: "ui::hint(", re: /(?<![\w:])ui::hint\(\s*\[[^\]]*\]\s*,\s*"/g },
+    { name: "ui::hint(", re: /(?<![\w:])ui::hint\(\s*\[[^\]]*\]\s*,\s*(?:r#*)?"/g },
     // `ui::key_button(id, "text")`: the text is the second argument.
-    { name: "ui::key_button(", re: /(?<![\w:])ui::key_button\(\s*[^,()]+,\s*"/g },
+    { name: "ui::key_button(", re: /(?<![\w:])ui::key_button\(\s*[^,()]+,\s*(?:r#*)?"/g },
   ];
   for (const { name, re } of sinks) {
     for (const m of masked.matchAll(re)) {
       const quote = m.index + m[0].length - 1;
-      const end = strings.get(quote);
-      if (end === undefined) continue;
+      if (!strings.has(quote)) continue;
       if (skipped.some(([from, to]) => quote >= from && quote < to)) continue;
-      const raw = source.slice(quote + 1, end - 1);
-      const literal = unescape(raw);
+      const literal = textOf(quote);
       if (isException(literal, allow)) continue;
       found.push({ file: path, line: lineOf(source, quote), literal, sink: name });
     }
@@ -410,10 +590,10 @@ function scanSource(source, path, allow) {
   for (const { name, re } of branchSinks) {
     for (const m of masked.matchAll(re)) {
       if (skipped.some(([from, to]) => m.index >= from && m.index < to)) continue;
-      const [from, to] = firstArgument(masked, m.index + m[0].length);
+      const [from, to] = firstArgument(masked, m.index + m[0].length, generic);
       if (!/^\s*(?:if|match)\b/.test(masked.slice(from, to))) continue;
-      for (const [quote, end] of branchLiterals(masked, strings, from, to)) {
-        const literal = unescape(source.slice(quote + 1, end - 1));
+      for (const quote of branchLiterals(masked, strings, generic, from, to)) {
+        const literal = textOf(quote);
         if (isException(literal, allow)) continue;
         found.push({ file: path, line: lineOf(source, quote), literal, sink: name });
       }
@@ -422,7 +602,7 @@ function scanSource(source, path, allow) {
   for (const { name, re } of STRICT_ARGUMENT_SINKS) {
     for (const m of masked.matchAll(re)) {
       if (skipped.some(([from, to]) => m.index >= from && m.index < to)) continue;
-      const [from, to] = firstArgument(masked, m.index + m[0].length);
+      const [from, to] = firstArgument(masked, m.index + m[0].length, generic);
       if (englishText(masked.slice(from, to)) === null) continue;
       const expression = source.slice(from, to).trim().replace(/\s+/g, " ");
       const start = from + masked.slice(from, to).search(/\S/);

@@ -339,3 +339,90 @@ test("literals in a condition, a scrutinee or a pattern are not branch text", ()
   const { code, err } = check(project({ [UI]: `fn v() {\n${ok.map((s) => `    ${s};`).join("\n")}\n}\n` }));
   assert.equal(code, 0, err);
 });
+
+const scan = (sinks) => check(project({ [UI]: `fn v() {\n${sinks.map((s) => `    ${s};`).join("\n")}\n}\n` }));
+
+test("a block in a match scrutinee or an if condition is not branch text", () => {
+  const ok = [
+    'x.child(match { "internal-mode" } { _ => language::text(cx, "a.b") })',
+    'x.child(if f({ "internal-mode" }) { a } else { b })',
+    'x.tooltip(if { "internal-mode" } == s { a } else { b })',
+    'x.child(if a { x } else if f({ "internal-mode" }) { y } else { z })',
+  ];
+  for (const sink of ok) {
+    const { code, err } = scan([sink]);
+    assert.equal(code, 0, `${sink}\n${err}`);
+  }
+});
+
+test("literals in else-if chains and nested blocks are still branch text", () => {
+  const { code, err } = scan([
+    'x.child(if a { "First" } else if b { { "Second" } } else { match n { _ => "Third" } })',
+  ]);
+  assert.equal(code, 1);
+  for (const literal of ["First", "Second", "Third"]) assert.match(err, new RegExp(`hardcoded text "${literal}"`));
+});
+
+test("raw strings are judged alone and in branches, like ordinary ones", () => {
+  const pairs = [
+    ['x.tooltip(if p { "Resume" } else { "Pause" })', ["Resume", "Pause"]],
+    ['x.tooltip(if p { r"Resume" } else { r#"Pause"# })', ["Resume", "Pause"]],
+    ['x.child(match s { A => r"Went up", B => { r##"Went down"## } })', ["Went up", "Went down"]],
+    ['x.child("Hi there")', ["Hi there"]],
+    ['x.child(r"Hi there")', ["Hi there"]],
+    ['x.label(r#"Say "hi" now"#)', ['Say \\\\"hi\\\\" now']],
+    ['x.child(format!(r"Hi {name}"))', ["Hi \\{name\\}"]],
+  ];
+  for (const [sink, literals] of pairs) {
+    const { code, err } = scan([sink]);
+    assert.equal(code, 1, sink);
+    for (const literal of literals) assert.match(err, new RegExp(`hardcoded text "${literal}"`), sink);
+  }
+  const quiet = scan(['x.child(r"{}")', 'x.child(match r"scrut" { _ => a })']);
+  assert.equal(quiet.code, 0, quiet.err);
+});
+
+test("a generic call in a branch argument does not hide its literals", () => {
+  const sinks = [
+    'x.tooltip(if ready::<A, B>() { "Resume" } else { "Pause" })',
+    'x.child(match state::<A, Vec<B>>(cx) { _ => "Resume", other => "Pause" })',
+    'x.child(if Foo::<A, B>::ready() { "Resume" } else { "Pause" })',
+  ];
+  for (const sink of sinks) {
+    const { code, err } = scan([sink]);
+    assert.equal(code, 1, sink);
+    assert.match(err, /hardcoded text "Resume"/, sink);
+    assert.match(err, /hardcoded text "Pause"/, sink);
+  }
+});
+
+test("comparison operators are not read as generics: the argument still ends at its comma", () => {
+  const ok = scan(['x.child(if a < b { x } else { y }, c > { "second" })']);
+  assert.equal(ok.code, 0, ok.err);
+  const bad = scan(['x.tooltip(if a < b { "Resume" } else { "Pause" }, c > d)']);
+  assert.equal(bad.code, 1);
+  assert.match(bad.err, /hardcoded text "Resume"/);
+  assert.match(bad.err, /hardcoded text "Pause"/);
+});
+
+test("struct patterns and block-like operands in a head do not hide the branches", () => {
+  const sinks = [
+    'x.tooltip(if let State::Running { .. } = s { "Running" } else { "Idle" })',
+    'x.tooltip(if let Foo { a } = s { "Yes" } else { "No" })',
+    'x.tooltip(if let Some(Foo { a }) = s { "Yes" } else { "No" })',
+    'x.tooltip(match x { Foo { a } => "Yes", _ => "No" })',
+    'x.tooltip(if match a { A => true, _ => false } { "Yes" } else { "No" })',
+    'x.tooltip(if unsafe { f() } { "Yes" } else { "No" })',
+    'x.tooltip(if loop { break true } { "Yes" } else { "No" })',
+    'x.tooltip(if a && let Foo { b } = s { "Yes" } else { "No" })',
+    'x.tooltip(if if a { b } else { c } { "Yes" } else { "No" })',
+  ];
+  for (const sink of sinks) {
+    const { code, err } = scan([sink]);
+    assert.equal(code, 1, sink);
+    const literals = sink.includes("Running") ? ["Running", "Idle"] : ["Yes", "No"];
+    for (const literal of literals) assert.match(err, new RegExp(`hardcoded text "${literal}"`), sink);
+  }
+  const ok = scan(['x.child(if let Foo { a } = { "internal-mode" } { x } else { y })']);
+  assert.equal(ok.code, 0, ok.err);
+});
