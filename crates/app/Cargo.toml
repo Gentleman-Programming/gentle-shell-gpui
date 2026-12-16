@@ -23,6 +23,11 @@ serde_json.workspace = true
 gentle-core = { path = "../core" }
 pi-rpc = { path = "../pi-rpc" }
 gpui-kit = { version = "0.9.1", features = ["syntect"] }
+# Session LaTeX: Rust layout and rasterization with embedded math fonts.
+ratex-layout = { version = "0.1.16", default-features = false }
+ratex-parser = { version = "0.1.16", default-features = false }
+ratex-render = { version = "0.1.16", default-features = false, features = ["embed-fonts"] }
+ratex-types = "0.1.16"
 smol = "2"
 dirs = "7"
 regex.workspace = true
