@@ -6144,6 +6144,29 @@ fn ctrl_shift_r_opens_the_prompt_history_panel(cx: &mut TestAppContext) {
     assert_eq!(sent_prompts(&view, cx), 0);
 }
 
+/// Text selected in the prompt history panel's search well is a field
+/// selection: Ctrl+C copies it instead of interrupting the turn.
+#[gpui::test]
+fn history_panel_search_selection_is_a_field_selection(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let selection =
+        |cx: &mut VisualTestContext| view.read_with(cx, |view, cx| view.field_has_selection(cx));
+    assert!(!selection(cx), "nothing is selected at first");
+
+    cx.update(|window, cx| {
+        let search = view.read(cx).history_panel_search.clone();
+        search.update(cx, |input, cx| {
+            input.set_value("some query", window, cx);
+            input.select_all(window, cx);
+        });
+    });
+
+    assert!(
+        selection(cx),
+        "the panel search's selection is not a field's"
+    );
+}
+
 /// A native command typed next to an attached image is not opened natively:
 /// clearing the composer would drop the `[Image #N]` token while its chip
 /// stays, so both are left for the ordinary send path, as a long paste is.
