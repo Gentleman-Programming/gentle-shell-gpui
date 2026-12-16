@@ -164,14 +164,16 @@ impl SessionView {
         }
         let blocked = matches!(loaded, Loaded::Blocked);
         let empty = matches!(&loaded, Loaded::Prompts(records) if records.is_empty());
-        // A first load that finds nothing, or a hide list it cannot trust,
-        // puts the panel away: the notice says why, once. A scope asked for
-        // while the panel lists another stays as it was when blocked.
+        // A first load that finds nothing in every scope, or a hide list it
+        // cannot trust, puts the panel away: the notice says why, once. An
+        // empty project keeps the panel, empty, with its scope control: the
+        // other scope may hold prompts. A scope asked for while the panel
+        // lists another stays as it was when blocked.
         let first = self
             .history_panel
             .as_ref()
             .is_some_and(|panel| !panel.filled);
-        if first && (empty || blocked) {
+        if first && (blocked || (empty && scope == Scope::Global)) {
             self.history_panel = None;
             self.focus_composer(window, cx);
             let key = if empty {
@@ -227,6 +229,11 @@ impl SessionView {
         }
         // A dialog of the app is modal: its keys are its own.
         if window.has_active_dialog(cx) {
+            return false;
+        }
+        // The keys are the panel's only while this view holds the focus: a
+        // pane beside it keeps its own.
+        if !self.focus_handle.contains_focused(window, cx) {
             return false;
         }
         // The keys are the panel's while it is open, unless the composer
@@ -375,6 +382,11 @@ impl SessionView {
         let Some(panel) = self.history_panel.as_ref() else {
             return;
         };
+        // The scope is the one the rows hold; while another is asked for,
+        // the delete waits for it, so the two never disagree.
+        if panel.wanted != panel.selector.scope() {
+            return;
+        }
         let scope = panel.selector.scope();
         let request = self.history_panel_request;
         let heading = language::text(cx, "session.history_panel.delete_title");
@@ -393,13 +405,14 @@ impl SessionView {
                 .on_ok(move |_, _, cx| {
                     let (cwd, text) = (cwd.clone(), text.clone());
                     let this = this.clone();
+                    let confirmed = text.clone();
                     let task = cx
                         .background_executor()
                         .spawn(async move { prompt_history::delete(scope, &cwd, &text) });
                     cx.spawn(async move |cx| {
                         let deleted = task.await;
                         let _ = this.update(cx, |this, cx| {
-                            this.history_panel_deleted(request, scope, deleted, cx)
+                            this.history_panel_deleted(request, scope, &confirmed, deleted, cx)
                         });
                     })
                     .detach();
@@ -408,12 +421,14 @@ impl SessionView {
         });
     }
 
-    /// What the delete did: one notice when something failed, as the
-    /// selector of the extension does, and the row leaves the list.
+    /// What the delete of `text` did: one notice when something failed, as
+    /// the selector of the extension does. The row leaves the list only once
+    /// every file let its copies go; otherwise it stays, with the notice.
     fn history_panel_deleted(
         &mut self,
         request: u64,
         scope: Scope,
+        text: &str,
         deleted: Deleted,
         cx: &mut Context<Self>,
     ) {
@@ -429,13 +444,15 @@ impl SessionView {
         if let Some(key) = notice {
             self.note(language::text(cx, key), cx);
         }
-        let removed = matches!(deleted, Deleted::Removed { .. });
+        let removed = matches!(deleted, Deleted::Removed { failed: 0, .. });
         if removed
             && request == self.history_panel_request
             && let Some(panel) = self.history_panel.as_mut()
             && panel.selector.scope() == scope
         {
-            panel.selector.remove_selected();
+            // The prompt the confirmation named, which may not be the
+            // selected row.
+            panel.selector.remove_text(text);
             panel.hovered.set(None);
         }
         cx.notify();
@@ -481,6 +498,9 @@ impl SessionView {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_millis() as i64);
         let hovered = panel.hovered.get();
+        // A scope asked for and not loaded yet: its label shows it, while
+        // the rows are still the other scope's, so nothing can be deleted.
+        let pending = panel.wanted != panel.selector.scope();
         let rows = panel
             .selector
             .rows()
@@ -554,6 +574,8 @@ impl SessionView {
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(IconName::Trash))
+                                .debug_selector(move || format!("history-panel-row-delete-{index}"))
+                                .disabled(pending)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.confirm_delete_history_prompt(deletes.clone(), window, cx);
                                 })),
@@ -803,13 +825,13 @@ impl SessionView {
                                     language::text(cx, "session.history_panel.key_delete"),
                                 )
                                 .debug_selector(|| "history-panel-delete".into())
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
+                                .when(!pending, |cap| {
+                                    cap.on_click(cx.listener(|this, _, window, cx| {
                                         if let Some(text) = this.history_panel_selected_prompt() {
                                             this.confirm_delete_history_prompt(text, window, cx);
                                         }
-                                    },
-                                ))],
+                                    }))
+                                })],
                                 language::text(cx, "session.history_panel.legend_delete"),
                             )
                             .debug_selector(|| "history-panel-hint-delete".into()),
@@ -827,14 +849,29 @@ fn summary(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{HistoryPanel, PANEL_PADDING, Scope, Selector, SessionView, summary};
+    use super::{
+        Deleted, HistoryPanel, Loaded, PANEL_PADDING, Scope, Selector, SessionView, summary,
+    };
     use gentle_core::chat_width::ChatWidth;
     use gentle_core::prompt_history::picker::PromptRecord;
     use gpui_kit::component::WindowExt as _;
+    use gpui_kit::component::h_flex;
     use gpui_kit::{
-        AppContext as _, Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext, px,
-        size,
+        AppContext as _, Bounds, Context, Entity, IntoElement, Modifiers, ParentElement as _,
+        Pixels, Render, Styled as _, TestAppContext, VisualTestContext, Window, px, size,
     };
+
+    /// Two session views side by side, as two panes of a workspace.
+    struct Beside(Entity<SessionView>, Entity<SessionView>);
+
+    impl Render for Beside {
+        fn render(&mut self, _: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            h_flex()
+                .w_full()
+                .h_full()
+                .children([self.0.clone(), self.1.clone()])
+        }
+    }
 
     fn panel<'a>(
         cx: &'a mut TestAppContext,
@@ -843,11 +880,11 @@ mod tests {
         panel_records(cx, vec![PromptRecord::new(text), PromptRecord::new("next")])
     }
 
-    /// The same panel over the records given, for the tests that need
-    /// more than `panel`'s two.
-    fn panel_records(
+    /// A session view in a headless window, as `setup` leaves it, with the
+    /// search well focused.
+    fn session_with(
         cx: &mut TestAppContext,
-        records: Vec<PromptRecord>,
+        setup: impl FnOnce(&mut SessionView, &mut Window, &mut Context<SessionView>),
     ) -> (Entity<SessionView>, &mut VisualTestContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
@@ -860,10 +897,7 @@ mod tests {
                 view.backend.started = true;
                 view.usage.context_test_ready = true;
                 view.usage.context_stats_received = true;
-                let mut panel = HistoryPanel::new(Scope::Project);
-                panel.selector = Selector::new(records, Scope::Project);
-                panel.filled = true;
-                view.history_panel = Some(panel);
+                setup(&mut view, window, cx);
                 view
             });
             session = Some(view.clone());
@@ -877,6 +911,20 @@ mod tests {
         });
         cx.run_until_parked();
         (view, cx)
+    }
+
+    /// The same panel over the records given, for the tests that need
+    /// more than `panel`'s two.
+    fn panel_records(
+        cx: &mut TestAppContext,
+        records: Vec<PromptRecord>,
+    ) -> (Entity<SessionView>, &mut VisualTestContext) {
+        session_with(cx, |view, _, _| {
+            let mut panel = HistoryPanel::new(Scope::Project);
+            panel.selector = Selector::new(records, Scope::Project);
+            panel.filled = true;
+            view.history_panel = Some(panel);
+        })
     }
 
     #[::gpui::test]
@@ -1154,6 +1202,222 @@ mod tests {
                 view.history_panel.is_some(),
                 "the panel closed before the dialog was answered"
             );
+        });
+    }
+
+    /// A delete that could not rewrite every file keeps its row, with the
+    /// notice saying copies remain.
+    #[::gpui::test]
+    fn history_delete_that_left_copies_keeps_the_row_and_says_so(cx: &mut TestAppContext) {
+        let (view, cx) = panel(cx, "prompt");
+        view.update_in(cx, |view, _, cx| {
+            let request = view.history_panel_request;
+            let scope = view.history_panel.as_ref().unwrap().selector.scope();
+            view.history_panel_deleted(
+                request,
+                scope,
+                "prompt",
+                Deleted::Removed {
+                    failed: 1,
+                    hidden: true,
+                },
+                cx,
+            );
+        });
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.history_panel.as_ref().unwrap().selector.counts().total,
+                2,
+                "a row whose copies remain left the list"
+            );
+            assert!(matches!(
+                view.transcript.items.last(),
+                Some(gentle_core::transcript::Item::Notice { text, .. })
+                    if text == "Some history files could not be rewritten; the prompt is hidden, but copies may remain on disk."
+            ));
+        });
+    }
+
+    /// The prompt the confirmation named leaves the list, not the selected
+    /// row: A selected, B hovered and deleted, A stays.
+    #[::gpui::test]
+    fn history_deleted_removes_the_confirmed_prompt_not_the_selected_row(cx: &mut TestAppContext) {
+        let (view, cx) = panel(cx, "A");
+        view.update_in(cx, |view, _, cx| {
+            view.history_panel_hover(Some(1), cx);
+            let request = view.history_panel_request;
+            let scope = view.history_panel.as_ref().unwrap().selector.scope();
+            view.history_panel_deleted(
+                request,
+                scope,
+                "next",
+                Deleted::Removed {
+                    failed: 0,
+                    hidden: true,
+                },
+                cx,
+            );
+        });
+        view.read_with(cx, |view, _| {
+            let selector = &view.history_panel.as_ref().unwrap().selector;
+            let listed: Vec<String> = selector.rows().map(|row| row.record.text.clone()).collect();
+            assert_eq!(listed, ["A"], "the wrong prompt left the list");
+            assert_eq!(
+                selector.selected().map(|record| record.text.as_str()),
+                Some("A")
+            );
+        });
+    }
+
+    /// While a scope asked for is still loading, the label shows it and the
+    /// rows are the other scope's: no delete can be asked until they agree.
+    #[::gpui::test]
+    fn history_delete_waits_until_the_rows_match_the_scope_label(cx: &mut TestAppContext) {
+        let (view, cx) = panel(cx, "prompt");
+        view.update(cx, |view, cx| {
+            view.history_panel.as_mut().unwrap().wanted = Scope::Global;
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let del = cx.debug_bounds("history-panel-delete").unwrap();
+        cx.simulate_click(del.center(), Modifiers::none());
+        cx.run_until_parked();
+        let trash = cx.debug_bounds("history-panel-row-delete-0").unwrap();
+        cx.simulate_click(trash.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            !cx.update(|window, cx| window.has_active_dialog(cx)),
+            "a delete was asked under a scope the rows do not hold"
+        );
+
+        // The trash was hit where it sits: with the scopes agreeing it asks.
+        view.update(cx, |view, cx| {
+            view.history_panel.as_mut().unwrap().wanted = Scope::Project;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let trash = cx.debug_bounds("history-panel-row-delete-0").unwrap();
+        cx.simulate_click(trash.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            cx.update(|window, cx| window.has_active_dialog(cx)),
+            "the trash did not ask once the scope settled"
+        );
+    }
+
+    /// A first load that finds nothing in the project keeps the panel,
+    /// empty, with its scope control: the other scope may hold prompts. Only
+    /// an empty global scope puts it away.
+    #[::gpui::test]
+    fn history_first_empty_project_keeps_the_panel_and_an_empty_global_closes_it(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = session_with(cx, |view, _, _| {
+            view.history_panel = Some(HistoryPanel::new(Scope::Project));
+        });
+        view.update_in(cx, |view, window, cx| {
+            let request = view.history_panel_request;
+            view.history_panel_answered(
+                request,
+                Scope::Project,
+                Loaded::Prompts(Vec::new()),
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(
+            view.read_with(cx, |view, _| view.history_panel.is_some()),
+            "the empty project put the panel away"
+        );
+        assert!(
+            cx.debug_bounds("history-panel-scope").is_some(),
+            "the scope control was not drawn"
+        );
+
+        view.update_in(cx, |view, window, cx| {
+            view.history_panel = Some(HistoryPanel::new(Scope::Global));
+            let request = view.history_panel_request;
+            view.history_panel_answered(
+                request,
+                Scope::Global,
+                Loaded::Prompts(Vec::new()),
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(
+                view.history_panel.is_none(),
+                "the empty global kept the panel"
+            );
+            assert!(matches!(
+                view.transcript.items.last(),
+                Some(gentle_core::transcript::Item::Notice { text, .. })
+                    if text == "No prompt history available."
+            ));
+        });
+    }
+
+    /// The keys are the panel's only while its view holds the focus: with
+    /// the focus in the pane beside it, Enter leaves this composer alone.
+    #[::gpui::test]
+    fn history_keys_need_the_focus_in_their_view(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let mut built = None;
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let mut new = |cx: &mut Context<SessionView>, panel: bool| {
+                let mut view = SessionView::new(std::env::temp_dir(), None, window, cx, false);
+                view.backend.started = true;
+                view.usage.context_test_ready = true;
+                view.usage.context_stats_received = true;
+                if panel {
+                    view.history_panel = Some(HistoryPanel::new(Scope::Project));
+                }
+                view
+            };
+            let left = cx.new(|cx| new(cx, true));
+            let right = cx.new(|cx| new(cx, false));
+            built = Some((left.clone(), right.clone()));
+            gpui_kit::base::Root::new(cx.new(|_| Beside(left, right)), window, cx)
+        });
+        let (left, right) = built.unwrap();
+        left.update_in(cx, |view, window, cx| {
+            view.history_panel.as_mut().unwrap().selector =
+                Selector::new(vec![PromptRecord::new("chosen")], Scope::Project);
+            view.history_panel.as_mut().unwrap().filled = true;
+            view.history_panel_search
+                .update(cx, |input, cx| input.focus(window, cx));
+        });
+        right.update_in(cx, |view, window, cx| view.focus_composer(window, cx));
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+
+        left.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.composer.read(cx).value().to_string(),
+                "",
+                "the pane without the focus took the key"
+            );
+            assert!(view.history_panel.is_some(), "the panel closed from afar");
+        });
+        // With the focus back in its search well, the same key picks.
+        left.update_in(cx, |view, window, cx| {
+            view.refocus_history_search(window, cx)
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        left.read_with(cx, |view, cx| {
+            assert_eq!(view.composer.read(cx).value().to_string(), "chosen");
+            assert!(view.history_panel.is_none());
         });
     }
 }

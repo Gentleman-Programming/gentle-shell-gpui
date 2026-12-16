@@ -195,18 +195,23 @@ impl Selector {
         })
     }
 
-    /// The selected prompt left the store: it leaves the list too, and the
-    /// window keeps its length while rows remain to fill it.
-    pub fn remove_selected(&mut self) {
-        let Some(text) = self.selected().map(|record| record.text.clone()) else {
-            return;
-        };
+    /// The prompt whose text is `text` left the store: it leaves the list
+    /// too, the selection stays on its row, and the window keeps its
+    /// length while rows remain to fill it.
+    pub fn remove_text(&mut self, text: &str) {
+        let gone_at = self.matches.iter().position(|record| record.text == text);
         let before = self.records.len();
         self.records.retain(|record| record.text != text);
-        if self.records.len() != before {
-            self.loaded = picker::loaded_count_after_delete(self.loaded, self.records.len());
-            self.filtered();
+        if self.records.len() == before {
+            return;
         }
+        if let Some(gone_at) = gone_at
+            && gone_at < self.selected
+        {
+            self.selected -= 1;
+        }
+        self.loaded = picker::loaded_count_after_delete(self.loaded, self.records.len());
+        self.filtered();
     }
 
     /// The title line's counts.
@@ -567,7 +572,8 @@ mod tests {
             selector.move_selection(Way::Down);
         }
 
-        selector.remove_selected();
+        let prompt = text(&selector);
+        selector.remove_text(&prompt);
 
         let counts = selector.counts();
         assert_eq!(
@@ -576,17 +582,50 @@ mod tests {
         );
         assert_eq!(text(&selector), "prompt 4");
         for _ in 0..26 {
-            selector.last();
-            selector.remove_selected();
+            let prompt = text(&selector);
+            selector.remove_text(&prompt);
+        }
+    }
+
+    #[test]
+    fn removing_a_prompt_by_text_leaves_the_selection_on_its_row() {
+        let mut selector = Selector::new(records(25), Scope::Project);
+        for _ in 0..3 {
+            selector.move_selection(Way::Down);
+        }
+
+        selector.remove_text("prompt 1");
+
+        let counts = selector.counts();
+        assert_eq!(
+            (counts.position, counts.matched, counts.loaded, counts.total),
+            (3, 10, 10, 24),
+            "a row before the selected one leaves: the selection stays on its prompt"
+        );
+        assert_eq!(text(&selector), "prompt 3");
+        selector.remove_text("never sent");
+        assert_eq!(
+            selector.counts().total,
+            24,
+            "an absent prompt changes nothing"
+        );
+
+        selector.remove_text("prompt 3");
+
+        assert_eq!(text(&selector), "prompt 4");
+        assert_eq!(selector.counts().position, 3);
+        for prompt in 2..25 {
+            selector.remove_text(&format!("prompt {prompt}"));
         }
         assert_eq!(
-            selector.counts(),
-            Counts {
-                position: 0,
-                matched: 0,
-                loaded: 0,
-                total: 0
-            }
+            (
+                selector.counts().position,
+                selector.counts().matched,
+                selector.counts().total
+            ),
+            (1, 1, 1),
+            "the selection clamps to the last row left"
         );
+        assert_eq!(text(&selector), "prompt 0");
     }
 }
