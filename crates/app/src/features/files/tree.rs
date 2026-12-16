@@ -326,6 +326,7 @@ impl FileTreeView {
         let changes = cx.new(|cx| {
             let mut changes = ChangesView::new(root.clone(), window, cx);
             changes.offers_stashes = true;
+            changes.shares_notes = true;
             changes
         });
         let refs = cx.new(|cx| RefsView::new(root.clone(), window, cx));
