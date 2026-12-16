@@ -482,7 +482,7 @@ fn confirm_risk(
         ),
         Risk::Unreadable => (language::text(cx, "screen_desktop.risk.unreadable"), ""),
     };
-    let description = sentence.replace("{app}", app).replace("{label}", label);
+    let description = gentle_core::locale::fill(&sentence, &[("{app}", app), ("{label}", label)]);
     let text = [
         language::text(cx, "screen_desktop.risk.title").into(),
         description.into(),

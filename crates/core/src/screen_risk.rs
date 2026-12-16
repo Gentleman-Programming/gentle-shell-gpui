@@ -139,16 +139,25 @@ impl Element {
     }
 }
 
+/// `parts` of a label (an element's name, description and value, or the
+/// labels of an element and those inside it) joined by spaces, without
+/// empty ones or one already said (ignoring case): a menu item named and
+/// described "Delete" reads "Delete", not "Delete Delete".
+pub fn join_label<'a>(parts: impl IntoIterator<Item = &'a str>) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    for part in parts.into_iter().map(str::trim) {
+        if !part.is_empty() && !kept.iter().any(|k| k.to_lowercase() == part.to_lowercase()) {
+            kept.push(part);
+        }
+    }
+    kept.join(" ")
+}
+
 /// A pressable element in `chain` (the one under the point or an ancestor)
 /// whose own text, or the text of the elements inside it, is risky.
 fn risky_click(chain: &[Element]) -> Option<Risk> {
     if let Some(pressable) = chain.iter().position(Element::is_pressable) {
-        let label = chain[..=pressable]
-            .iter()
-            .map(|e| e.label.trim())
-            .filter(|l| !l.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
+        let label = join_label(chain[..=pressable].iter().map(|e| e.label.as_str()));
         if risky_word(&label).is_some() {
             return Some(Risk::Press {
                 role: chain[pressable].role,
@@ -476,6 +485,37 @@ mod op_tests {
         ] {
             assert_eq!(op_risk(&op(line), None, None), None, "{line}");
         }
+    }
+
+    #[test]
+    fn labels_join_their_parts_once() {
+        // A menu item whose name and help text read the same.
+        assert_eq!(
+            join_label(["Eliminar", " eliminar ", "", "Supr"]),
+            "Eliminar Supr"
+        );
+        assert_eq!(join_label(["", "  "]), "");
+    }
+
+    #[test]
+    fn a_pressable_and_its_text_with_the_same_label_show_it_once() {
+        let chain = [
+            Element {
+                role: Role::Other,
+                label: "Eliminar".into(),
+            },
+            Element {
+                role: Role::MenuItem,
+                label: "Eliminar".into(),
+            },
+        ];
+        assert_eq!(
+            op_risk(&op("click 1 10 10"), Some(&chain), None),
+            Some(Risk::Press {
+                role: Role::MenuItem,
+                label: "Eliminar".into()
+            })
+        );
     }
 
     #[test]

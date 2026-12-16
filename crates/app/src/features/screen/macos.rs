@@ -185,7 +185,7 @@ fn ax_attribute(element: &CFType, attribute: &str) -> Option<Option<CFType>> {
 
 fn ax_element(element: &CFType) -> Option<Element> {
     let ax_role = ax_attribute(element, "AXRole")??.downcast_into::<CFString>()?;
-    let mut label = String::new();
+    let mut parts = Vec::new();
     for attribute in ["AXTitle", "AXDescription", "AXValue"] {
         let Some(value) = ax_attribute(element, attribute)? else {
             continue;
@@ -196,18 +196,11 @@ fn ax_element(element: &CFType) -> Option<Element> {
             }
             return None;
         };
-        let text = text.to_string();
-        let text = text.trim();
-        if !text.is_empty() {
-            if !label.is_empty() {
-                label.push(' ');
-            }
-            label.push_str(text);
-        }
+        parts.push(text.to_string());
     }
     Some(Element {
         role: role(&ax_role.to_string()),
-        label,
+        label: gentle_core::screen_risk::join_label(parts.iter().map(String::as_str)),
     })
 }
 

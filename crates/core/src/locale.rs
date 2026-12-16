@@ -51,6 +51,27 @@ pub const LANGUAGES: &[Language] = &[
     },
 ];
 
+/// `template` with each placeholder of `values` (such as `{app}`) replaced
+/// in one pass, so a value that holds another placeholder is left as is.
+pub fn fill(template: &str, values: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while !rest.is_empty() {
+        if let Some((key, value)) = values
+            .iter()
+            .find(|(key, _)| !key.is_empty() && rest.starts_with(key))
+        {
+            out.push_str(value);
+            rest = &rest[key.len()..];
+        } else {
+            let c = rest.chars().next().unwrap_or_default();
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    out
+}
+
 /// The language a saved or inherited value means: `es-AR` and `es_AR` are `es`,
 /// case does not matter, and an empty or unknown value is [`DEFAULT`].
 pub fn normalize(value: &str) -> String {
@@ -137,6 +158,19 @@ impl Catalog {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fill_puts_each_value_in_once() {
+        // A value holding another placeholder stays as written.
+        assert_eq!(
+            super::fill(
+                "In {app}, press {label}.",
+                &[("{app}", "My {label} app"), ("{label}", "Delete")]
+            ),
+            "In My {label} app, press Delete."
+        );
+        assert_eq!(super::fill("{a}{a} {b}", &[("{a}", "x")]), "xx {b}");
+    }
+
     use super::*;
 
     const TITLE: &str = "settings.language.title";

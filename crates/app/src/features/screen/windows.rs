@@ -298,12 +298,7 @@ fn read_element(element: &IUIAutomationElement) -> Option<(Element, UIA_CONTROLT
         String::try_from(help).ok()?,
         String::try_from(value).ok()?,
     ];
-    let label = parts
-        .iter()
-        .map(|part| part.trim())
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let label = gentle_core::screen_risk::join_label(parts.iter().map(String::as_str));
     Some((
         Element {
             role: role(control_type.0),

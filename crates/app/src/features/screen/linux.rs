@@ -628,12 +628,11 @@ impl AtspiApp {
         } else {
             String::new()
         };
-        let label = [name.as_str(), description.as_str(), content.as_str()]
-            .into_iter()
-            .map(str::trim)
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
+        let label = gentle_core::screen_risk::join_label([
+            name.as_str(),
+            description.as_str(),
+            content.as_str(),
+        ]);
         Some(Element { role, label })
     }
 
