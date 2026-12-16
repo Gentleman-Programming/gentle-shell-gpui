@@ -1685,6 +1685,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&rig.data);
     }
 
+    /// CR-48: a reload leaves an open Original-side draft anchored on HEAD's
+    /// lines, not on the working tree's text.
+    #[gpui::test]
+    fn an_original_side_draft_still_anchors_on_head_after_a_reload(cx: &mut TestAppContext) {
+        let Some((rig, cx)) = rig(cx, "notes-draft-original") else {
+            return;
+        };
+        // A note on the file makes the reload read its text.
+        add_note(&rig, cx, Side::Modified, 3, "a\nc\nd\n");
+        rig.view.update(cx, |v, cx| v.set_annotate(true, cx));
+        let r = range(&rig, cx, DiffSide::Original, 2, 2);
+        cx.update(|window, cx| rig.view.update(cx, |v, cx| v.start_note(&r, window, cx)));
+        cx.run_until_parked();
+        std::fs::write(rig.root.join("edit.txt"), "x\na\nc\nd\n").unwrap();
+        reload(&rig, cx);
+        typed_save(&rig, cx, "deleted");
+        let n = rig
+            .model
+            .read_with(cx, |m, _| m.notes().last().unwrap().clone());
+        assert_eq!(n.lines, Some(LineRange { start: 2, end: 2 }));
+        assert_eq!(n.anchor.lines, ["b"]);
+        let _ = std::fs::remove_dir_all(&rig.root);
+        let _ = std::fs::remove_dir_all(&rig.data);
+    }
+
     /// CR-48: when its code is gone the draft keeps its text, on the file,
     /// to save there or cancel.
     #[gpui::test]
