@@ -153,6 +153,7 @@ pub fn run(
         crate::shared::language::init(cx);
         crate::features::session::todo_style::init(cx);
         crate::features::session::thinking_view::init(cx);
+        crate::features::session::tool_display::init(cx);
         crate::shared::vim_keys::init(cx);
         crate::shared::command_key::init(cx);
         crate::features::backend::init(cx);
@@ -651,6 +652,7 @@ crate::app::shortcuts::define_shortcuts! {
     // leader: shift makes it another chord.
     ("Agents", "Toggle voice dictation", "ctrl-shift-space", session::ToggleVoice, Some(session::CONTEXT)),
     ("Agents", "Toggle Agents panel", command("cmd-shift-a", "ctrl-shift-a"), session::ToggleAgents, Some(session::CONTEXT)),
+    ("Agents", "Toggle tool calls", command("cmd-alt-o", "ctrl-alt-o"), session::ToggleTools, Some(session::CONTEXT)),
     // ⌘N in an agent: a new session in a new agent tab, as ⌘T, never in
     // place of the conversation it shows.
     ("Agents", "New session (new tab)", command("cmd-n", "ctrl-n"), NewTab, Some(session::CONTEXT)),

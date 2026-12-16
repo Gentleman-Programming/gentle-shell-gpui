@@ -284,8 +284,13 @@ impl SessionView {
     /// the list's measurements. Only items from the first changed one on
     /// are revisited.
     pub(super) fn sync_view(&mut self, cx: &mut Context<Self>) {
-        // Thinking shown or hidden since: every row derives again.
-        if self.list.set_thinking(super::thinking_view::shown(cx)) {
+        // Thinking shown or hidden since, or tool calls hidden or revealed:
+        // every row derives again.
+        let tools_changed = self
+            .list
+            .set_tools_hidden(super::tool_display::hidden(cx) && !self.tools_revealed)
+            | self.list.set_tools_revealed(self.tools_revealed);
+        if self.list.set_thinking(super::thinking_view::shown(cx)) || tools_changed {
             self.transcript.touch_all();
         }
         let thinking = self.list.thinking();
@@ -1058,20 +1063,26 @@ impl SessionView {
         let mut ix = range.start;
         while ix < range.end {
             let Some(run) = steps::step_run(items, ix, self.list.thinking()) else {
-                if self.list.set_group(ix, None) {
+                let group = (items.get(ix).is_some_and(|item| self.step_hidden(item)))
+                    .then_some(GroupRow::Hidden);
+                if self.list.set_group(ix, group) {
                     mark(ix..ix + 1);
                 }
                 ix += 1;
                 continue;
             };
-            let open = self.expanded.contains(&group_key(run.start));
+            let open = self.list.tools_revealed() || self.expanded.contains(&group_key(run.start));
             let mut touched = false;
             for member in run.clone() {
-                let group = match (member == run.start, open) {
-                    (true, false) => Some(GroupRow::Summary),
-                    (true, true) => Some(GroupRow::Open),
-                    (false, false) => Some(GroupRow::Hidden),
-                    (false, true) => None,
+                let group = if self.list.tools_hidden() {
+                    Some(GroupRow::Hidden)
+                } else {
+                    match (member == run.start, open) {
+                        (true, false) => Some(GroupRow::Summary),
+                        (true, true) => Some(GroupRow::Open),
+                        (false, false) => Some(GroupRow::Hidden),
+                        (false, true) => None,
+                    }
                 };
                 touched |= self.list.set_group(member, group);
             }
@@ -1085,9 +1096,26 @@ impl SessionView {
 
     /// Whether step `ix` shows its quiet one-line row (`Item::Shell` never
     /// does). A failed tool starts open, every other step starts folded;
-    /// a click flips whichever it was (the key inverts the default).
+    /// a click flips whichever it was (the key inverts the default). While
+    /// the reveal-all toggle is on, every step shows open.
     fn step_collapsed(&self, ix: usize, item: &Item) -> bool {
+        if self.list.tools_revealed() {
+            return false;
+        }
         gentle_core::transcript::step_folded(item, self.expanded.contains(&fold_key(ix, 0, STEP)))
+    }
+
+    /// Whether a tool call draws nothing: finished calls hide while
+    /// `toolDisplay` is hidden and the reveal-all toggle is off. Running
+    /// calls keep their quiet row, and `Shell`, extension messages and the
+    /// generative-UI tool are never hidden.
+    fn step_hidden(&self, item: &Item) -> bool {
+        self.list.tools_hidden()
+            && matches!(
+                item,
+                Item::Tool { name, status, .. }
+                    if name != gentle_core::genui::TOOL && *status != ToolStatus::Running
+            )
     }
 
     // ── Empty and error states ─────────────────────────────────────────────
@@ -2971,6 +2999,7 @@ impl Render for SessionView {
             .on_action(cx.listener(Self::abort))
             .on_action(cx.listener(Self::on_stop))
             .on_action(cx.listener(Self::toggle_agents))
+            .on_action(cx.listener(Self::toggle_tools))
             .on_action(cx.listener(Self::on_toggle_voice))
             .capture_action(cx.listener(Self::copy_selection))
             .capture_key_down(cx.listener(Self::on_dialog_key))

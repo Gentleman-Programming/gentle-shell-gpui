@@ -41,6 +41,7 @@ mod state;
 mod submit;
 pub mod thinking_view;
 pub mod todo_style;
+pub mod tool_display;
 mod view;
 mod voice;
 pub use view::todo_styles::{TodoBrief, tab_ring};
@@ -54,7 +55,10 @@ pub(crate) use state::desktop::reads::{
     ReadFailure, ReadOutcome, ReadRequest, ReadSupport, ReadTicket,
 };
 
-actions!(session, [Abort, Stop, ToggleAgents, ToggleVoice]);
+actions!(
+    session,
+    [Abort, Stop, ToggleAgents, ToggleTools, ToggleVoice]
+);
 
 pub const CONTEXT: &str = "GentleSession";
 
@@ -187,6 +191,9 @@ pub struct SessionView {
     /// The `data:` images messages you sent show, decoded once.
     bubble_images: std::sync::Arc<crate::features::files::EmbeddedImages>,
     expanded: HashSet<usize>,
+    /// Every tool call shows expanded, hidden ones included: this tab's
+    /// reveal-all toggle (like Ctrl+O in the terminal).
+    tools_revealed: bool,
     /// Expanded answer code cards, keyed by item, text block and source offset.
     expanded_code: HashSet<(usize, usize, usize)>,
     /// Generative UI surfaces the agent showed (`gentle_ui`), rebuilt
@@ -541,6 +548,8 @@ impl SessionView {
             todo_style::follow(cx),
             // Thinking shown or hidden (the effort card): every tab follows.
             thinking_view::follow(cx),
+            // Tool calls shown quiet or hidden (Configuration › Appearance).
+            tool_display::follow(cx),
             // A language chosen later: the composer and the two pickers keep
             // the prompt they were made with until they are given the new one.
             cx.observe_global_in::<language::InterfaceLanguage>(window, |this, window, cx| {
@@ -564,6 +573,7 @@ impl SessionView {
             diagrams: Default::default(),
             bubble_images: Default::default(),
             expanded: HashSet::new(),
+            tools_revealed: false,
             expanded_code: HashSet::new(),
             genui: Default::default(),
             genui_mode: crate::features::genui::mode::mode(cx),
@@ -1283,6 +1293,14 @@ impl SessionView {
         } else {
             self.open_agents(None, cx);
         }
+    }
+
+    /// Show every tool call expanded, or fold them back (and hide the
+    /// finished ones again while `toolDisplay` is hidden).
+    fn toggle_tools(&mut self, _: &ToggleTools, _: &mut Window, cx: &mut Context<Self>) {
+        self.tools_revealed = !self.tools_revealed;
+        self.sync_view(cx);
+        cx.notify();
     }
 
     /// Esc: close what's open (the session information card, the effort

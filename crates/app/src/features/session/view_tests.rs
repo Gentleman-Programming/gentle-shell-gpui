@@ -8079,6 +8079,77 @@ fn the_task_panel_floats_only_beside_the_reading_column(cx: &mut TestAppContext)
     );
 }
 
+/// Hidden tool calls leave only the answer and a running call, and the
+/// reveal-all toggle shows the finished calls again.
+#[gpui::test]
+fn hidden_tool_calls_leave_only_the_answer_until_revealed(cx: &mut TestAppContext) {
+    use gentle_core::tool_display::ToolDisplay;
+    use gentle_core::transcript::{Block, Item, ToolStatus};
+    use serde_json::json;
+
+    let tool = |path: &str, status: ToolStatus| Item::Tool {
+        call_id: format!("call-{path}"),
+        name: "read".into(),
+        args: json!({ "path": path }),
+        status,
+        output: "done".into(),
+        images: Vec::new(),
+        details: json!({}),
+        duration_ms: Some(10),
+    };
+    let (view, cx) = rooted_tab(cx);
+    view.update_in(cx, |view, _, cx| {
+        view.transcript
+            .items
+            .push(tool("src/main.rs", ToolStatus::Done));
+        view.transcript.items.push(Item::Assistant {
+            blocks: vec![Block::Text("the answer".into())],
+            streaming: false,
+            error: None,
+        });
+        view.transcript
+            .items
+            .push(tool("src/run.rs", ToolStatus::Running));
+        view.transcript.touch_all();
+        view.sync_view(cx);
+    });
+    let redraw = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    };
+    redraw(cx);
+    assert!(drawn(cx, "step-row:Read:src/main.rs"));
+    assert!(drawn(cx, "step-row:Read:src/run.rs"));
+    assert!(drawn(cx, "answer-1-0"));
+
+    cx.update(|_, cx| super::tool_display::set_test_mode(ToolDisplay::Hidden, cx));
+    redraw(cx);
+    assert!(
+        !drawn(cx, "step-row:Read:src/main.rs"),
+        "the finished call hides"
+    );
+    assert!(
+        drawn(cx, "step-row:Read:src/run.rs"),
+        "the running call keeps its row"
+    );
+    assert!(drawn(cx, "answer-1-0"), "the answer stays");
+
+    view.update_in(cx, |view, window, cx| {
+        view.toggle_tools(&super::ToggleTools, window, cx);
+    });
+    redraw(cx);
+    assert!(
+        drawn(cx, "step-row:Read:src/main.rs"),
+        "the toggle reveals every call"
+    );
+
+    cx.update(|_, cx| super::tool_display::set_test_mode(ToolDisplay::Quiet, cx));
+    redraw(cx);
+    assert!(drawn(cx, "step-row:Read:src/main.rs"));
+}
+
 /// Hidden, thinking leaves no header in the conversation, the answer stays,
 /// and the choice applies at once to what is already shown.
 #[gpui::test]
