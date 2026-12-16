@@ -847,7 +847,9 @@ impl Editable for Review {
             .iter()
             .filter(|n| new.note(&n.id).is_none())
             .map(|n| Change::DeleteNote { id: n.id.clone() });
-        decided.chain(notes).chain(gone).collect()
+        // Deletions first: replaying on a review at the notes limit frees the
+        // slot (or the id) before the replacement is added.
+        decided.chain(gone).chain(notes).collect()
     }
 
     fn apply(&mut self, change: &Change) -> Result<(), String> {
@@ -1411,6 +1413,39 @@ mod tests {
             ts.contains(&format!("const REVIEW_NOTES = {MAX_NOTES};")),
             "gentle-ui.ts REVIEW_NOTES must equal MAX_NOTES ({MAX_NOTES})"
         );
+    }
+
+    #[test]
+    fn diff_replays_deletions_before_additions_at_the_notes_limit() {
+        let mut old = sample();
+        for i in 0..MAX_NOTES {
+            old.apply(&Change::AddNote(note(
+                &format!("n{i}"),
+                "a",
+                NoteSide::Modified,
+                None,
+                "x",
+            )))
+            .unwrap();
+        }
+        let mut new = old.clone();
+        new.apply(&Change::DeleteNote { id: "n0".into() }).unwrap();
+        new.apply(&Change::AddNote(note(
+            "fresh",
+            "a",
+            NoteSide::Modified,
+            None,
+            "y",
+        )))
+        .unwrap();
+        let changes = Review::diff(&old, &new);
+        let mut replay = old.clone();
+        for change in &changes {
+            replay.apply(change).unwrap();
+        }
+        assert!(replay.note("n0").is_none());
+        assert!(replay.note("fresh").is_some());
+        assert_eq!(replay.notes.len(), MAX_NOTES);
     }
 
     #[test]

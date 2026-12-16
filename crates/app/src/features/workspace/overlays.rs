@@ -1820,7 +1820,8 @@ mod tests {
             gentle_core::review_notes::default_kinds(["Problem", "Suggestion", "Question", "Nit"]),
             None,
             cx,
-        );
+        )
+        .unwrap();
         let notes = ReviewNotes::for_root_in(root, Some(data.to_path_buf()), cx);
         for text in ["first", "second"] {
             notes.update(cx, |notes, cx| {

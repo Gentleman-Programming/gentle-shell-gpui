@@ -448,14 +448,23 @@ impl ChangesView {
         {
             return;
         }
-        if self.shares_notes
-            && let Some(top) = repo
+        if self.shares_notes {
+            // Only a repository on this computer has notes; another machine's
+            // or none must not keep the last one's (its rows would count them).
+            match repo
                 .as_ref()
                 .map(|r| &r.toplevel)
                 .filter(|t| !t.is_remote())
-        {
-            let model = crate::features::review::ReviewNotes::for_root(top.path(), cx);
-            self.set_notes(model, cx);
+            {
+                Some(top) => {
+                    let model = crate::features::review::ReviewNotes::for_root(top.path(), cx);
+                    self.set_notes(model, cx);
+                }
+                None => {
+                    self.notes = None;
+                    self._notes = None;
+                }
+            }
         }
         let before = self.change_count();
         self.repo = Some(repo);
@@ -497,21 +506,32 @@ impl ChangesView {
 
     /// Highlight `path` (relative to the work tree, or absolute) in the list,
     /// in the first group that lists it; nothing changes when it isn't listed.
-    pub fn select_path(&mut self, path: &Path, cx: &mut Context<Self>) {
-        let Some(top) = self.toplevel() else { return };
+    pub fn select_path(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
+        let Some(top) = self.toplevel() else {
+            return false;
+        };
         let rel = path.strip_prefix(top.path()).unwrap_or(path);
-        let Some(tree) = self.tree() else { return };
-        let found = self.lines.iter().find_map(|line| match line {
-            Line::Entry { group, entry, .. } => {
-                let e = tree.entries.get(*entry)?;
-                (Path::new(&e.path) == rel).then(|| (*group, e.path.clone()))
-            }
-            _ => None,
-        });
-        if found.is_some() {
-            self.selected = found;
-            cx.notify();
-        }
+        let Some(tree) = self.tree() else {
+            return false;
+        };
+        let found = self
+            .lines
+            .iter()
+            .enumerate()
+            .find_map(|(ix, line)| match line {
+                Line::Entry { group, entry, .. } => {
+                    let e = tree.entries.get(*entry)?;
+                    (Path::new(&e.path) == rel).then(|| (ix, (*group, e.path.clone())))
+                }
+                _ => None,
+            });
+        let Some((ix, found)) = found else {
+            return false;
+        };
+        self.selected = Some(found);
+        self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+        cx.notify();
+        true
     }
 
     /// Rebuild the flat row model: per group (Staged, Unstaged, Untracked) a
@@ -642,9 +662,27 @@ impl ChangesView {
     }
 
     /// Fold or unfold a group to its header; staging is left alone.
+    /// While filtering, matches force their groups open: nothing to fold.
     fn toggle_fold(&mut self, group: ChangeGroup, cx: &mut Context<Self>) {
+        if self.filtering() {
+            return;
+        }
         if !self.folded.remove(&group) {
             self.folded.insert(group);
+        }
+        self.relayout();
+        cx.notify();
+    }
+
+    /// Fold or unfold a folder of the by-folder view.
+    /// While filtering, matches force their folders open: nothing to fold.
+    fn toggle_dir(&mut self, group: ChangeGroup, dir: &str, cx: &mut Context<Self>) {
+        if self.filtering() {
+            return;
+        }
+        let key = (group, dir.to_string());
+        if !self.collapsed.remove(&key) {
+            self.collapsed.insert(key);
         }
         self.relayout();
         cx.notify();
@@ -979,6 +1017,9 @@ impl ChangesView {
 
     /// ⌘F or `/` in the list: into the filter field.
     fn focus_filter(&mut self, _: &FocusFilter, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.shows_filter() {
+            return;
+        }
         self.filter.update(cx, |state, cx| state.focus(window, cx));
     }
 
@@ -1476,11 +1517,7 @@ impl ChangesView {
                     .child(count.to_string()),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
-                if !this.collapsed.remove(&key) {
-                    this.collapsed.insert(key.clone());
-                }
-                this.relayout();
-                cx.notify();
+                this.toggle_dir(key.0, &key.1, cx);
             }))
     }
 
@@ -2678,6 +2715,19 @@ mod tests {
                     view.selected,
                     Some((ChangeGroup::Unstaged, "a.rs".to_string()))
                 );
+                let ix = view
+                    .lines
+                    .iter()
+                    .position(|l| matches!(l, Line::Entry { entry, .. } if view.tree().is_some_and(|t| t.entries[*entry].path == "src/c.txt")))
+                    .unwrap();
+                view.select_path(&root.join("src/c.txt"), cx);
+                let pending = view.scroll.0.borrow().deferred_scroll_to_item;
+                assert_eq!(
+                    pending.map(|d| d.item_index),
+                    Some(ix),
+                    "the requested row is scrolled into view"
+                );
+                view.select_path(std::path::Path::new("a.rs"), cx);
                 view.select_path(std::path::Path::new("gone.rs"), cx);
                 assert_eq!(
                     view.selected,
@@ -2857,6 +2907,57 @@ mod tests {
                         "Untracked folded=false",
                     ]
                 );
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn folds_do_nothing_while_filtering_and_apply_once_it_clears(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, cx) = many(cx);
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.set_filter("app", window, cx);
+                view.toggle_fold(ChangeGroup::Unstaged, cx);
+                view.toggle_dir(ChangeGroup::Unstaged, "src/app", cx);
+                assert!(view.folded.is_empty());
+                assert!(view.collapsed.is_empty());
+                view.set_filter("", window, cx);
+                assert!(rows(view).contains(&"Unstaged src/app/main.rs".to_string()));
+                // Whole again: folding works.
+                view.toggle_fold(ChangeGroup::Unstaged, cx);
+                view.toggle_dir(ChangeGroup::Staged, "src/app", cx);
+                assert!(view.folded.contains(&ChangeGroup::Unstaged));
+                assert!(
+                    view.collapsed
+                        .contains(&(ChangeGroup::Staged, "src/app".to_string()))
+                );
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn the_filter_key_leaves_focus_alone_when_the_filter_is_hidden(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, cx) = many(cx);
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.apply(
+                    Some(Repo {
+                        toplevel: Folder::here(std::env::temp_dir()),
+                        tree: parse_status_v2(""),
+                        repository: None,
+                        stashes: 0,
+                    }),
+                    cx,
+                );
+                view.focus.focus(window, cx);
+                assert!(!view.shows_filter());
+                view.focus_filter(&FocusFilter, window, cx);
+                assert!(view.focus.is_focused(window));
+                assert!(!view.filter.read(cx).focus_handle(cx).is_focused(window));
             });
         });
     }
@@ -3257,6 +3358,39 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("change-Untracked-01.rs-notes").is_some());
         assert!(cx.debug_bounds("change-Untracked-00.rs-notes").is_none());
+    }
+
+    /// CR-37: a repository that is gone (or another machine's) must not keep
+    /// the notes of the one before: its rows would show their counts.
+    #[gpui::test]
+    fn the_sidebar_list_drops_the_notes_of_a_repository_it_no_longer_follows(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use crate::features::review::ReviewNotes;
+
+        let repo = ChangesWorktree::new(1);
+        cx.update(gpui_kit::init);
+        let model = cx.update(|cx| ReviewNotes::for_root_in(repo.folder.path(), None, cx));
+        let root = repo.folder.path().to_path_buf();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut view = ChangesView::new(root, window, cx);
+            view.shares_notes = true;
+            view
+        });
+        view.update(cx, |view, cx| {
+            view.show_worktree(repo.folder.clone(), false, cx)
+        });
+        cx.run_until_parked();
+        assert!(
+            view.read_with(cx, |v, _| v.notes.is_some()),
+            "follows the repository"
+        );
+        view.update(cx, |view, cx| view.apply(None, cx));
+        assert!(
+            view.read_with(cx, |v, _| v.notes.is_none() && v._notes.is_none()),
+            "no repository, no notes"
+        );
+        drop(model);
     }
 
     #[gpui::test]

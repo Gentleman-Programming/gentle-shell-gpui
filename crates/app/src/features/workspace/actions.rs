@@ -846,3 +846,72 @@ impl Workspace {
         self.open_palette(Category::Workspaces, window, cx);
     }
 }
+
+#[cfg(test)]
+mod separate_window_tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use gpui_kit::{AppContext as _, TestAppContext};
+
+    use super::super::Invisible;
+    use super::super::view::tests::workspace_window;
+    use crate::features::files::{FileView, FileViewEvent};
+    use crate::shared::pane::{PaneFactories, PaneItem, PaneKind};
+
+    /// The ✎ of a diff in a separate window opens its file once, through the
+    /// main window's own route, whether the diff's host (a pane here, or a
+    /// review that has since closed) still hears it or not.
+    #[gpui::test]
+    fn a_separate_diff_opens_its_file_once_without_its_host(app: &mut TestAppContext) {
+        let (workspace, mut cx) = workspace_window(app);
+        let built = Rc::new(Cell::new(0));
+        let count = built.clone();
+        cx.update(|_, cx| {
+            let factories = PaneFactories::get(cx);
+            cx.set_global(PaneFactories {
+                file: Some(Rc::new(move |_, _, cx| {
+                    count.set(count.get() + 1);
+                    PaneItem {
+                        kind: PaneKind::File,
+                        view: cx.new(|_| Invisible).into(),
+                        focus: cx.focus_handle(),
+                        title: Rc::new(|_| "a.txt".into()),
+                        unsaved: Some(Rc::new(|_| false)),
+                    }
+                })),
+                ..factories
+            });
+        });
+        let dir = std::env::temp_dir();
+        let path = dir.join("a.txt");
+        // A diff nothing hosts: its review is gone.
+        let origin = cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.route_separate_diffs(window, cx));
+            cx.new(|cx| FileView::diff(dir.clone(), path.clone(), window, cx))
+        });
+        // A host that would open the file too, were it the one asked.
+        let hosted = Rc::new(Cell::new(0));
+        let heard = hosted.clone();
+        let _host = cx.update(|_, cx| {
+            cx.subscribe(&origin, move |_, _: &FileViewEvent, _| {
+                heard.set(heard.get() + 1)
+            })
+        });
+        let main = cx.update(|window, _| window.window_handle());
+        // From outside the main window's update, as a separate window's is.
+        app.update(|cx| {
+            FileView::separate_event(
+                &origin,
+                main,
+                &FileViewEvent::OpenAt {
+                    path: path.clone(),
+                    line: 3,
+                },
+                cx,
+            )
+        });
+        assert_eq!(built.get(), 1, "the file opens once, in the main window");
+        assert_eq!(hosted.get(), 0, "the host is not asked as well");
+    }
+}

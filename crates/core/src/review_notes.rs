@@ -189,16 +189,88 @@ pub struct StatusCounts {
 impl Anchor {
     /// The anchor of lines `range` (1-based, inclusive) of `text`.
     pub fn capture(text: &str, range: LineRange) -> Anchor {
-        let all: Vec<&str> = text.lines().collect();
-        let start = (range.start.max(1) as usize - 1).min(all.len());
-        let end = (range.end.max(range.start).max(1) as usize).min(all.len());
-        let own = |slice: &[&str]| slice.iter().map(|l| l.to_string()).collect();
+        let lines = text
+            .lines()
+            .enumerate()
+            .map(|(at, line)| (at as u32 + 1, line.to_string()))
+            .collect();
+        Self::capture_from(&lines, range)
+    }
+
+    /// The anchor of lines `range` (1-based, inclusive) of the `lines` known
+    /// by number (see [`patch_side`]). The context stops where a line isn't
+    /// known: it never joins lines that aren't neighbours.
+    pub fn capture_from(lines: &BTreeMap<u32, String>, range: LineRange) -> Anchor {
+        let (start, end) = (range.start.max(1), range.end.max(range.start).max(1));
+        let own = |numbers: &mut dyn Iterator<Item = u32>| -> Vec<String> {
+            numbers.map_while(|n| lines.get(&n).cloned()).collect()
+        };
+        let mut before = own(&mut (start.saturating_sub(CONTEXT_LINES as u32).max(1)..start).rev());
+        before.reverse();
         Anchor {
-            lines: own(&all[start..end]),
-            before: own(&all[start.saturating_sub(CONTEXT_LINES)..start]),
-            after: own(&all[end..(end + CONTEXT_LINES).min(all.len())]),
+            lines: (start..=end)
+                .filter_map(|n| lines.get(&n).cloned())
+                .collect(),
+            before,
+            after: own(&mut (end + 1..=end + CONTEXT_LINES as u32)),
         }
     }
+}
+
+/// The lines of one side of a unified `patch` (of one file) by line number:
+/// the context and the lines that side owns (`+` for [`Side::Modified`], `-`
+/// for [`Side::Original`]). The text a diff shows, whatever the file holds now.
+pub fn patch_side(patch: &str, side: Side) -> BTreeMap<u32, String> {
+    let mut lines = BTreeMap::new();
+    let (mut original, mut modified) = (0u32, 0u32);
+    let mut in_hunk = false;
+    for line in patch.lines() {
+        if let Some(rest) = line.strip_prefix("@@ -") {
+            let start = |part: &str| -> Option<u32> {
+                part.trim_start_matches('+').split(',').next()?.parse().ok()
+            };
+            let mut parts = rest.split(' ');
+            let (old, new) = (parts.next().and_then(start), parts.next().and_then(start));
+            in_hunk = old.is_some() && new.is_some();
+            (original, modified) = (old.unwrap_or(0), new.unwrap_or(0));
+            continue;
+        }
+        // A new file's header: no hunk content starts with "diff " (it would
+        // have a mark in front).
+        if line.starts_with("diff ") {
+            in_hunk = false;
+        }
+        if !in_hunk {
+            continue;
+        }
+        let (mark, text) = line.split_at(line.chars().next().map_or(0, char::len_utf8));
+        match mark {
+            "-" => {
+                if side == Side::Original {
+                    lines.insert(original, text.to_string());
+                }
+                original += 1;
+            }
+            "+" => {
+                if side == Side::Modified {
+                    lines.insert(modified, text.to_string());
+                }
+                modified += 1;
+            }
+            "\\" => {}
+            _ => {
+                let at = if side == Side::Original {
+                    original
+                } else {
+                    modified
+                };
+                lines.insert(at, text.to_string());
+                original += 1;
+                modified += 1;
+            }
+        }
+    }
+    lines
 }
 
 /// The JSON document for `notes`.
@@ -233,8 +305,14 @@ pub fn next_order(notes: &[Note]) -> u64 {
 /// A stable name for a repository root, for its file name (FNV-1a, 16 hex
 /// digits; `DefaultHasher` is not stable across releases).
 pub fn repo_key(root: &str) -> String {
+    repo_key_bytes(root.as_bytes())
+}
+
+/// [`repo_key`] over raw path bytes, so roots that are not valid UTF-8 stay
+/// distinct. A UTF-8 root gets the same key as [`repo_key`].
+pub fn repo_key_bytes(root: &[u8]) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in root.as_bytes() {
+    for byte in root {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
@@ -555,6 +633,12 @@ pub fn prompt(repo: &str, batch: u32, notes: &[Note], cap: usize) -> Prompt {
     let mut text = PROMPT_HEADER
         .replace("{repo}", repo)
         .replace("{batch}", &batch.to_string());
+    if text.len() > cap {
+        return Prompt {
+            text: String::new(),
+            fitted: 0,
+        };
+    }
     let mut fitted = 0;
     for (i, note) in sendable(notes).into_iter().enumerate() {
         let item = item(i + 1, note);
@@ -962,8 +1046,17 @@ mod tests {
         assert!(!two.text.contains(&format!("{}. [", two.fitted + 1)));
         let none = prompt("r", 1, &notes, 10);
         assert_eq!(none.fitted, 0);
+        assert!(none.text.len() <= 10, "the header obeys the cap too");
+        let bare = prompt("r", 1, &[], 10);
+        assert_eq!((bare.fitted, bare.text.as_str()), (0, ""));
         let empty = prompt("r", 1, &[], usize::MAX);
         assert_eq!(empty.fitted, 0);
+    }
+
+    #[test]
+    fn repo_key_of_bytes_matches_the_text_key_for_utf8() {
+        assert_eq!(repo_key_bytes(b"/some/repo"), repo_key("/some/repo"));
+        assert_ne!(repo_key_bytes(&[b'/', 0xFF]), repo_key_bytes(&[b'/', 0xFE]));
     }
 
     #[test]
@@ -1003,6 +1096,56 @@ mod tests {
         assert!(parse("{\"version\":99,\"notes\":[]}").is_err());
         assert!(parse("{\"notes\":[]}").is_err());
         assert_eq!(parse("{\"version\":1,\"notes\":[]}").unwrap(), vec![]);
+    }
+
+    const PATCH: &str = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,3 +1,4 @@\n a\n-b\n+c\n+d\n e\n@@ -9 +10 @@\n-x\n+y\n\\ No newline at end of file\n";
+
+    /// CR-39: an anchor comes from what the diff showed, not from the file as
+    /// it is now.
+    #[test]
+    fn a_patch_gives_the_lines_each_side_showed_and_anchors_from_them() {
+        let modified = patch_side(PATCH, Side::Modified);
+        let original = patch_side(PATCH, Side::Original);
+        let text = |m: &BTreeMap<u32, String>| m.values().cloned().collect::<Vec<_>>();
+        assert_eq!(text(&modified), ["a", "c", "d", "e", "y"]);
+        assert_eq!(text(&original), ["a", "b", "e", "x"]);
+        assert_eq!(
+            modified.keys().copied().collect::<Vec<_>>(),
+            [1, 2, 3, 4, 10]
+        );
+        assert_eq!(original.keys().copied().collect::<Vec<_>>(), [1, 2, 3, 9]);
+
+        let on = Anchor::capture_from(&modified, LineRange { start: 2, end: 3 });
+        assert_eq!(on.lines, ["c", "d"]);
+        assert_eq!(on.before, ["a"]);
+        assert_eq!(on.after, ["e"]);
+        let on = Anchor::capture_from(&original, LineRange { start: 2, end: 2 });
+        assert_eq!(
+            (on.lines, on.before, on.after),
+            (
+                vec!["b".to_string()],
+                vec!["a".to_string()],
+                vec!["e".to_string()]
+            )
+        );
+        // The context stops at a gap: line 5..9 of the work tree weren't shown.
+        let on = Anchor::capture_from(&modified, LineRange { start: 10, end: 10 });
+        assert_eq!(
+            (on.lines, on.before, on.after),
+            (vec!["y".to_string()], vec![], vec![])
+        );
+        // Same anchors as the whole text gives, where it is all known.
+        let whole = "a\nc\nd\ne\n";
+        let all: BTreeMap<u32, String> = whole
+            .lines()
+            .enumerate()
+            .map(|(i, l)| (i as u32 + 1, l.to_string()))
+            .collect();
+        let range = LineRange { start: 2, end: 3 };
+        assert_eq!(
+            Anchor::capture(whole, range),
+            Anchor::capture_from(&all, range)
+        );
     }
 
     #[test]
