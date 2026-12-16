@@ -3,9 +3,10 @@
 //! gutter dots and soft backgrounds, and the file's own notes above the diff.
 //! The notes themselves live in the shared [`ReviewNotes`] model.
 
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use gentle_core::review_notes::{LineRange, Note, NoteKind, Side as NoteSide};
+use gentle_core::review_notes::{Anchor, LineRange, Note, NoteKind, Side as NoteSide, patch_side};
 use gpui_kit::component::diff::{
     DiffAnnotation, DiffDecoration, DiffGutterMarker, DiffLineRange, DiffSide,
 };
@@ -21,17 +22,22 @@ pub(super) struct NotesHook {
     _observe: Subscription,
 }
 
+impl NotesHook {
+    pub(super) fn model(&self) -> &Entity<ReviewNotes> {
+        &self.model
+    }
+}
+
 /// The editor open in the diff, for a new note or an existing one.
 struct Draft {
     /// `None` is a note on the whole file.
     target: Option<(DiffSide, LineRange)>,
     editing: Option<String>,
     editor: Entity<NoteEditor>,
-    /// The file's text on the note's side, read while the user types, to
-    /// anchor the lines with.
-    source: Option<String>,
+    /// The lines the diff showed on the note's side, to anchor the note with
+    /// (not the file as it is by the time the note is saved).
+    source: Option<BTreeMap<u32, String>>,
     _events: Subscription,
-    _read: Task<()>,
 }
 
 /// What a row under a line shows.
@@ -196,7 +202,7 @@ impl FileView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (Some(source), true) = (self.patch.clone(), self.notes.is_some()) else {
+        let (Some(_), true) = (self.patch.as_ref(), self.notes.is_some()) else {
             return;
         };
         let kinds = review::kinds(cx);
@@ -205,37 +211,22 @@ impl FileView {
         let events = cx.subscribe_in(&editor, window, |this, _, event, window, cx| {
             this.on_editor(event, window, cx)
         });
-        // The anchor needs the file's text on the side the note is on.
-        let read = target.map(|(side, _)| {
-            let (path, rel) = (self.path.clone(), source.rel.clone());
-            let root = source.root.clone();
-            cx.spawn(async move |this, cx| {
-                let text = cx
-                    .background_executor()
-                    .spawn(async move {
-                        match side {
-                            DiffSide::Modified => std::fs::read_to_string(&path).ok(),
-                            DiffSide::Original => {
-                                git::run(&root, &["show", &format!("HEAD:./{rel}")]).ok()
-                            }
-                        }
-                    })
-                    .await;
-                let _ = this.update(cx, |this, _| {
-                    if let Some(draft) = this.notes.as_mut().and_then(|h| h.draft.as_mut()) {
-                        draft.source = text;
-                    }
-                });
-            })
+        // The anchor is taken from the patch this diff shows, on the side the
+        // note is on.
+        let source = target.and_then(|(side, _)| {
+            let side = match side {
+                DiffSide::Modified => NoteSide::Modified,
+                DiffSide::Original => NoteSide::Original,
+            };
+            Some(patch_side(self.patch_text.as_deref()?, side))
         });
         if let Some(hook) = &mut self.notes {
             hook.draft = Some(Draft {
                 target,
                 editing,
                 editor,
-                source: None,
+                source,
                 _events: events,
-                _read: read.unwrap_or_else(|| Task::ready(())),
             });
         }
         cx.notify();
@@ -252,6 +243,10 @@ impl FileView {
                 Some(id) => model.update(cx, |m, cx| m.edit(&id, kind.clone(), text.clone(), cx)),
                 None => {
                     let rel = self.patch.as_ref().map(|p| p.rel.clone());
+                    let anchor = match (&draft.target, &draft.source) {
+                        (Some((_, lines)), Some(source)) => Anchor::capture_from(source, *lines),
+                        _ => Anchor::default(),
+                    };
                     let new = NewNote {
                         path: rel,
                         side: match draft.target {
@@ -261,10 +256,10 @@ impl FileView {
                         lines: draft.target.map(|(_, lines)| lines),
                         kind: kind.clone(),
                         text: text.clone(),
-                        source: draft.source.clone(),
+                        source: None,
                     };
                     model.update(cx, |m, cx| {
-                        m.add(new, cx);
+                        m.add_anchored(new, anchor, cx);
                     });
                 }
             }
@@ -447,7 +442,7 @@ mod tests {
         cx.executor().allow_parking();
         cx.update(gpui_kit::init);
         let model = cx.update(|cx| {
-            set_kinds(kinds(), None, cx);
+            set_kinds(kinds(), None, cx).unwrap();
             ReviewNotes::for_root_in(&root, Some(data.clone()), cx)
         });
         let path = root.join("edit.txt");
@@ -625,6 +620,71 @@ mod tests {
         let n = rig.model.read_with(cx, |m, _| m.notes()[0].clone());
         assert_eq!(n.side, Side::Original);
         assert_eq!(n.anchor.lines, ["b"]);
+        let _ = std::fs::remove_dir_all(&rig.root);
+        let _ = std::fs::remove_dir_all(&rig.data);
+    }
+
+    /// CR-39: the anchor is the text the diff showed, also when the file
+    /// changed on disk after it loaded.
+    #[gpui::test]
+    fn the_anchor_comes_from_the_diff_shown_not_from_the_file_now(cx: &mut TestAppContext) {
+        let Some((rig, cx)) = rig(cx, "notes-shown") else {
+            return;
+        };
+        rig.view.update(cx, |v, cx| v.set_annotate(true, cx));
+        std::fs::write(rig.root.join("edit.txt"), "a x d\n").unwrap();
+        let r = range(&rig, cx, DiffSide::Modified, 2, 2);
+        cx.update(|window, cx| {
+            rig.view.update(cx, |v, cx| v.start_note(&r, window, cx));
+        });
+        typed_save(&rig, cx, "why c?");
+        let n = rig.model.read_with(cx, |m, _| m.notes()[0].clone());
+        assert_eq!(n.anchor.lines, ["c"], "line 2 as the diff showed it");
+        assert_eq!(n.anchor.before, ["a"]);
+        assert_eq!(n.anchor.after, ["d"]);
+        let _ = std::fs::remove_dir_all(&rig.root);
+        let _ = std::fs::remove_dir_all(&rig.data);
+    }
+
+    /// CR-38: the diff shown in its own window takes the same notes (and the
+    /// 💬 toggle that needs them), with an editor of its own.
+    #[gpui::test]
+    fn the_diff_in_its_own_window_shows_the_repositorys_notes(cx: &mut TestAppContext) {
+        let Some((rig, cx)) = rig(cx, "notes-window") else {
+            return;
+        };
+        rig.view.update(cx, |v, cx| v.set_annotate(true, cx));
+        rig.model.update(cx, |m, cx| {
+            m.add(
+                super::NewNote {
+                    path: Some("edit.txt".into()),
+                    side: Side::Modified,
+                    lines: Some(LineRange { start: 2, end: 2 }),
+                    kind: "Problem".into(),
+                    text: "why c?".into(),
+                    source: None,
+                },
+                cx,
+            );
+        });
+        let r = range(&rig, cx, DiffSide::Modified, 2, 2);
+        cx.update(|window, cx| {
+            rig.view.update(cx, |v, cx| v.start_note(&r, window, cx));
+        });
+        assert!(has_draft(&rig, cx));
+        let spec = rig.view.read_with(cx, |v, _| v.separate_diff());
+        let (apart, cx) =
+            cx.add_window_view(move |window, cx| FileView::separate_from(spec, window, cx));
+        cx.run_until_parked();
+        apart.read_with(cx, |v, cx| {
+            assert!(v.offers_notes(), "the toggle is offered");
+            assert!(v.annotating(), "the choice came along");
+            assert_eq!(v.note_count(cx), 1, "the saved note shows");
+            assert!(
+                v.notes.as_ref().is_some_and(|h| h.draft.is_none()),
+                "the open editor stays in the first pane"
+            );
+        });
         let _ = std::fs::remove_dir_all(&rig.root);
         let _ = std::fs::remove_dir_all(&rig.data);
     }

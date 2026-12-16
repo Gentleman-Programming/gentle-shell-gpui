@@ -2356,6 +2356,34 @@ mod tests {
         });
     }
 
+    /// The pencil's cursor goes to the editor `open_file` focused, not to a
+    /// newer diff of the same file beside it.
+    #[gpui::test]
+    fn the_cursor_target_is_the_focused_dirty_editor_not_the_newer_diff(cx: &mut TestAppContext) {
+        let space = Space::new("A".into(), std::env::temp_dir());
+        with_workspace(cx, vec![space], 0, |ws, window, cx| {
+            install_file_factory(cx);
+            install_diff_factory(cx);
+            let path = ws.root().join("a.txt");
+            let editor = file_preview(ws, "a.txt", true, cx);
+            ws.push_pane_tab(editor, window, cx);
+            ws.open_diff(path.clone(), window, cx);
+            let diff = ws
+                .panes
+                .iter()
+                .filter(|(_, p)| p.path.as_ref() == Some(&path))
+                .map(|(id, _)| *id)
+                .max()
+                .unwrap();
+            assert_ne!(diff, editor, "the diff is a newer pane");
+
+            ws.open_file(path.clone(), window, cx);
+
+            assert_eq!(ws.focused_pane(), Some(editor));
+            assert_eq!(ws.cursor_target(&path), Some(editor));
+        });
+    }
+
     #[gpui::test]
     fn opening_a_clean_file_reuses_its_existing_editor(cx: &mut TestAppContext) {
         let space = Space::new("A".into(), std::env::temp_dir());

@@ -53,7 +53,7 @@ impl FileEntry {
     fn name_lower(&self) -> &str {
         self.name_lower
             .as_deref()
-            .unwrap_or(&self.lower[self.name_at..])
+            .unwrap_or_else(|| &self.lower[self.name_at..])
     }
 }
 
@@ -170,6 +170,14 @@ mod tests {
             scored.sort_by_key(|(score, path)| (*score, path.len()));
         }
         scored.into_iter().take(cap).map(|(_, path)| path).collect()
+    }
+
+    /// The Kelvin sign lowercases to a shorter `k`: the file name's offset in
+    /// the original path lands inside `€` in the lowercased one.
+    #[test]
+    fn a_path_whose_lowercase_is_shorter_ranks_without_panicking() {
+        let files = [FileEntry::new("\u{212A}/€.rs".to_string())];
+        assert_eq!(rank_files(&files, "€", 10), [0]);
     }
 
     #[test]

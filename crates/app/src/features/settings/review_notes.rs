@@ -29,6 +29,7 @@ pub(super) struct ReviewNotesUi {
     rows: Vec<KindRow>,
     new_name: Entity<InputState>,
     _new: Subscription,
+    _language: Subscription,
     /// The text key of what the last change refused.
     error: Option<&'static str>,
     /// Where the kinds are kept (`None` without a data dir).
@@ -50,11 +51,16 @@ impl ReviewNotesUi {
                 }
             },
         );
+        let language = cx.observe_global_in::<crate::shared::language::InterfaceLanguage>(
+            window,
+            |this, window, cx| this.refresh_note_kind_language(window, cx),
+        );
         let mut ui = Self {
             kinds: review::kinds(cx),
             rows: Vec::new(),
             new_name,
             _new: new,
+            _language: language,
             error: None,
             settings: themes::store_path(),
         };
@@ -118,14 +124,36 @@ impl SettingsView {
         let mut kinds = self.review_notes.kinds.clone();
         let result = change(&mut kinds);
         self.review_notes.error = result.err().map(refusal);
-        if result.is_ok() {
-            review::set_kinds(kinds.clone(), self.review_notes.settings.as_deref(), cx);
-            self.review_notes.kinds = kinds;
+        let mut kept = result.is_ok();
+        if kept {
+            match review::set_kinds(kinds.clone(), self.review_notes.settings.as_deref(), cx) {
+                Ok(()) => self.review_notes.kinds = kinds,
+                Err(err) => {
+                    eprintln!("gentle-shell-gpui: could not save the note kinds: {err}");
+                    self.review_notes.error = Some("settings.review_notes.error_save");
+                    kept = false;
+                }
+            }
         }
         // Names are shown as kept, also after a refused edit.
         self.review_notes.rebuild_rows(window, cx);
         cx.notify();
-        result.is_ok()
+        kept
+    }
+
+    /// The interface language changed: kinds nobody set are the defaults in
+    /// the new language (the ones the user set keep their names), and the
+    /// field for a new one asks in it.
+    fn refresh_note_kind_language(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let placeholder = language::text(cx, "settings.review_notes.new_placeholder");
+        self.review_notes.new_name.update(cx, |state, cx| {
+            state.set_placeholder(placeholder, window, cx)
+        });
+        if review::follows_default_kinds(cx) {
+            self.review_notes.kinds = review::kinds(cx);
+            self.review_notes.rebuild_rows(window, cx);
+        }
+        cx.notify();
     }
 
     pub(super) fn add_note_kind(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -337,6 +365,77 @@ mod tests {
                 Some("settings.review_notes.error_last")
             );
         });
+        let _ = std::fs::remove_file(&file);
+    }
+
+    /// CR-40: kinds that can't be written are not shown as saved: the reason
+    /// is shown, nothing changes, and a retry after fixing it works.
+    #[gpui::test]
+    fn kinds_that_cannot_be_saved_say_so_and_stay_as_they_were(cx: &mut TestAppContext) {
+        if isolate_test_homes(
+            "features::settings::review_notes::tests::kinds_that_cannot_be_saved_say_so_and_stay_as_they_were",
+        ) {
+            return;
+        }
+        let (settings, mut cx) = settings_capture_window(cx);
+        let dir = std::env::temp_dir().join(format!("gs-kinds-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A file where the settings' folder should be: the write can't land.
+        std::fs::write(dir.join("blocked"), "x").unwrap();
+        let file = dir.join("blocked").join("settings.json");
+        settings.update_in(&mut cx, |s, _, _| {
+            s.review_notes.settings = Some(file.clone())
+        });
+        settings.update_in(&mut cx, |s, window, cx| {
+            s.review_notes
+                .new_name
+                .update(cx, |i, cx| i.set_value("Perf", window, cx));
+            s.add_note_kind(window, cx);
+        });
+        settings.read_with(&cx, |s, cx| {
+            assert_eq!(
+                s.review_notes.error(),
+                Some("settings.review_notes.error_save")
+            );
+            assert_eq!(s.review_notes.kinds().len(), 4, "nothing changed");
+            assert_eq!(
+                s.review_notes.new_name.read(cx).value().as_ref(),
+                "Perf",
+                "the name stays, to retry"
+            );
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// CR-42: while the kinds are the defaults, a language change shows them
+    /// in the new language; kinds the user set keep their names.
+    #[gpui::test]
+    fn default_kinds_follow_the_language_and_set_ones_do_not(cx: &mut TestAppContext) {
+        if isolate_test_homes(
+            "features::settings::review_notes::tests::default_kinds_follow_the_language_and_set_ones_do_not",
+        ) {
+            return;
+        }
+        let (settings, mut cx) = settings_capture_window(cx);
+        let file = std::env::temp_dir().join(format!("gs-kinds-lang-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        settings.update_in(&mut cx, |s, _, _| {
+            s.review_notes.settings = Some(file.clone())
+        });
+        let first = |cx: &mut gpui_kit::VisualTestContext| {
+            settings.read_with(cx, |s, _| s.review_notes.kinds()[0].name.clone())
+        };
+        assert_eq!(first(&mut cx), "Problem");
+        cx.update(|_, cx| crate::shared::language::use_for_test("es", cx));
+        cx.run_until_parked();
+        assert_eq!(first(&mut cx), "Problema", "defaults in the new language");
+        settings.update_in(&mut cx, |s, window, cx| {
+            s.rename_note_kind(1, "Bug", window, cx)
+        });
+        cx.update(|_, cx| crate::shared::language::use_for_test("en", cx));
+        cx.run_until_parked();
+        assert_eq!(first(&mut cx), "Problema", "set kinds keep their names");
         let _ = std::fs::remove_file(&file);
     }
 }

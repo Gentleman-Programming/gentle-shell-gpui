@@ -20,7 +20,7 @@ use crate::shared::{language, ui};
 mod notes;
 pub(crate) mod notes_store;
 
-pub use notes::{NewNote, ReviewNotes, kinds, set_kinds};
+pub use notes::{NewNote, ReviewNotes, follows_default_kinds, kinds, set_kinds};
 
 /// What the workspace does for the review.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,8 +74,9 @@ pub struct ReviewView {
     rail_editor: Option<RailEditor>,
     focus: FocusHandle,
     _changes: Option<Subscription>,
-    /// The shown diff's ✎, which opens the file like the list's menu does.
-    _diff_events: Option<Subscription>,
+    /// The ✎ of the shown diff, and of any earlier diff still alive (a
+    /// separate window keeps one): each opens the file like the list's menu.
+    _diff_events: Vec<(WeakEntity<FileView>, Subscription)>,
     _notes: Option<Subscription>,
     /// Finds the top level; dropped (cancelled) with the review.
     _root: Task<()>,
@@ -147,7 +148,7 @@ impl ReviewView {
             rail_editor: None,
             focus: cx.focus_handle(),
             _changes: None,
-            _diff_events: None,
+            _diff_events: Vec::new(),
             _notes: None,
             _root: root,
         }
@@ -195,8 +196,15 @@ impl ReviewView {
                 ChangesEvent::OpenDiff(path) => {
                     // The first diff the list opens by itself gives way to
                     // the file asked for.
-                    let path = this.select.take().unwrap_or_else(|| path.clone());
-                    changes.update(cx, |changes, cx| changes.select_path(&path, cx));
+                    // A requested file the list no longer holds (restored
+                    // to HEAD meanwhile) keeps the list's own pick.
+                    let wanted = this.select.take();
+                    let path = wanted
+                        .filter(|wanted| changes.update(cx, |c, cx| c.select_path(wanted, cx)))
+                        .unwrap_or_else(|| {
+                            changes.update(cx, |c, cx| c.select_path(path, cx));
+                            path.clone()
+                        });
                     this.show_diff(path, window, cx)
                 }
                 ChangesEvent::OpenFile(path) => cx.emit(ReviewEvent::OpenFile(path.clone(), None)),
@@ -247,11 +255,15 @@ impl ReviewView {
             }
             diff
         });
-        self._diff_events = Some(cx.subscribe(&diff, |_, _, event: &FileViewEvent, cx| {
+        let events = cx.subscribe(&diff, |_, _, event: &FileViewEvent, cx| {
             let FileViewEvent::OpenAt { path, line } = event;
             cx.emit(ReviewEvent::OpenFile(path.clone(), Some(*line)));
-        }));
+        });
+        self._diff_events.push((diff.downgrade(), events));
         self.diff = Some(diff);
+        // Keep the route of a diff only while something still shows it.
+        self._diff_events
+            .retain(|(diff, _)| diff.upgrade().is_some());
         self.shown = Some(path);
         cx.notify();
     }
@@ -616,6 +628,40 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A requested file that is no longer changed gives way to the list's
+    /// own first change, selection and diff alike.
+    #[gpui::test]
+    fn reopening_review_for_an_unchanged_file_shows_the_listed_one(cx: &mut TestAppContext) {
+        let Some(folder) = crate::features::git::tests::stat_dirty_repo("review-gone") else {
+            return;
+        };
+        let dir = std::fs::canonicalize(folder.path()).unwrap();
+        let root = dir.clone();
+        let gone = dir.join("restored.txt");
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (view, window) =
+            cx.add_window_view(move |window, cx| ReviewView::new(root, Some(gone), window, cx));
+        window.update(|window, _| window.activate_window());
+        window.run_until_parked();
+        window.update(|_, cx| {
+            view.update(cx, |review, cx| {
+                review.changes.as_ref().unwrap().update(cx, |changes, cx| {
+                    changes.show_worktree(crate::features::git::Folder::here(&dir), false, cx)
+                });
+            });
+        });
+        window.run_until_parked();
+        view.read_with(window, |review, _| {
+            assert_eq!(review.shown.as_ref(), Some(&dir.join("edit.txt")));
+        });
+        drop(view);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Without a requested file, the review still opens on the first change.
     #[gpui::test]
     fn opening_review_without_selection_still_shows_first_change(cx: &mut TestAppContext) {
@@ -782,7 +828,8 @@ mod tests {
             gentle_core::review_notes::default_kinds(["Problem", "Suggestion", "Question", "Nit"]),
             None,
             cx,
-        );
+        )
+        .unwrap();
     }
 
     fn scratch(name: &str) -> std::path::PathBuf {
@@ -841,5 +888,51 @@ mod tests {
         std::fs::write(&settings, "not json").unwrap();
         assert!(!read_maximized(Some(&settings)));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A diff kept alive past the review's selection (a separate window
+    /// holds it) still opens its file through the review: its ✎ must not
+    /// go quiet when another file is selected.
+    #[gpui::test]
+    fn a_kept_diff_still_opens_its_file_after_another_is_selected(cx: &mut TestAppContext) {
+        use super::{ReviewEvent, ReviewView};
+        use crate::features::files::FileViewEvent;
+        let Some(dir) = crate::features::git::tests::stat_dirty_repo("review-kept-diff") else {
+            return;
+        };
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let cx = cx.add_empty_window();
+        let root = dir.path().to_path_buf();
+        let view =
+            cx.update(|window, cx| cx.new(|cx| ReviewView::new(root.clone(), None, window, cx)));
+        let heard = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = heard.clone();
+        let _sub = cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event: &ReviewEvent, _| {
+                log.borrow_mut().push(event.clone())
+            })
+        });
+        let (first, other) = (dir.join("edit.txt"), dir.join("new.txt"));
+        view.update_in(cx, |view, window, cx| view.show_diff(first, window, cx));
+        let kept = view.read_with(cx, |view, _| view.diff.clone().unwrap());
+        view.update_in(cx, |view, window, cx| view.show_diff(other, window, cx));
+        let path = dir.join("edit.txt");
+        kept.update(cx, |_, cx| {
+            cx.emit(FileViewEvent::OpenAt {
+                path: path.clone(),
+                line: 2,
+            })
+        });
+        assert_eq!(
+            *heard.borrow(),
+            vec![ReviewEvent::OpenFile(path, Some(2))],
+            "the kept diff's pencil must still reach the review"
+        );
+        drop(kept);
+        let _ = std::fs::remove_dir_all(dir.path());
     }
 }
