@@ -52,14 +52,26 @@ pub fn kinds(cx: &mut App) -> Vec<NoteKind> {
         .unwrap_or_else(|| default_kinds_in(cx))
 }
 
+/// Whether the kinds follow the defaults (the user set none), so they change
+/// with the interface language.
+pub fn follows_default_kinds(cx: &mut App) -> bool {
+    kinds(cx);
+    cx.global::<Kinds>().0.is_none()
+}
+
 /// Use `kinds` from now on and keep them in `settings` (when there is one).
-pub fn set_kinds(kinds: Vec<NoteKind>, settings: Option<&Path>, cx: &mut App) {
-    if let Some(path) = settings
-        && let Err(err) = themes::write_key(path, KINDS_KEY, review_notes::kinds_to_value(&kinds))
-    {
-        eprintln!("gentle-shell-gpui: could not save the note kinds: {err}");
+/// A write that fails leaves the kinds as they were, so the change can be
+/// tried again.
+pub fn set_kinds(
+    kinds: Vec<NoteKind>,
+    settings: Option<&Path>,
+    cx: &mut App,
+) -> std::io::Result<()> {
+    if let Some(path) = settings {
+        themes::write_key(path, KINDS_KEY, review_notes::kinds_to_value(&kinds))?;
     }
     cx.set_global(Kinds(Some(kinds), true));
+    Ok(())
 }
 
 /// What a new note says about where it is.
@@ -78,6 +90,9 @@ pub struct ReviewNotes {
     /// The app's folder the notes are kept in; `None` keeps them in memory.
     dir: Option<PathBuf>,
     notes: Vec<Note>,
+    /// The newest `created` ever given out here, so a deleted note's id is
+    /// never given again (an editor may still hold it).
+    last_order: u64,
 }
 
 /// The models alive, by repository root.
@@ -105,10 +120,12 @@ impl ReviewNotes {
         let notes = dir
             .as_deref()
             .map_or_else(Vec::new, |dir| notes_store::load_in(dir, root));
+        let last_order = notes.iter().map(|n| n.created).max().unwrap_or(0);
         let model = cx.new(|_| Self {
             root: root.to_path_buf(),
             dir,
             notes,
+            last_order,
         });
         if !cx.has_global::<Registry>() {
             cx.set_global(Registry::default());
@@ -151,11 +168,18 @@ impl ReviewNotes {
     }
 
     pub fn add(&mut self, new: NewNote, cx: &mut Context<Self>) -> String {
-        let order = review_notes::next_order(&self.notes);
         let anchor = match (&new.lines, &new.source) {
             (Some(range), Some(text)) => Anchor::capture(text, *range),
             _ => Anchor::default(),
         };
+        self.add_anchored(new, anchor, cx)
+    }
+
+    /// [`Self::add`] with the anchor already taken (from the text a diff
+    /// showed); `new.source` is not used.
+    pub fn add_anchored(&mut self, new: NewNote, anchor: Anchor, cx: &mut Context<Self>) -> String {
+        let order = review_notes::next_order(&self.notes).max(self.last_order + 1);
+        self.last_order = order;
         let id = format!("note-{order}");
         self.notes.push(Note {
             id: id.clone(),
@@ -227,9 +251,15 @@ mod tests {
         std::fs::create_dir_all(&repo).unwrap();
         let link = base.join("link");
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&repo, &link).unwrap();
+        let linked = std::os::unix::fs::symlink(&repo, &link);
         #[cfg(windows)]
-        std::os::windows::fs::symlink_dir(&repo, &link).unwrap();
+        let linked = std::os::windows::fs::symlink_dir(&repo, &link);
+        if linked.is_err() {
+            // Windows without the right to make a link: there is no second
+            // spelling to share a model between.
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
         let data = base.join("data");
         let (a, b) = cx.update(|cx| {
             (
@@ -253,6 +283,33 @@ mod tests {
         });
         assert_eq!(b.read_with(cx, |m, _| m.notes().len()), 1);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn new_note(text: &str) -> NewNote {
+        NewNote {
+            path: None,
+            side: Side::Modified,
+            lines: None,
+            kind: "Problem".into(),
+            text: text.into(),
+            source: None,
+        }
+    }
+
+    /// CR-44: a note id is never handed out twice, so an editor still holding
+    /// a deleted note's id can't overwrite the note that replaced it.
+    #[gpui::test]
+    fn a_deleted_notes_id_is_not_given_to_the_next_note(cx: &mut TestAppContext) {
+        let model = cx.update(|cx| ReviewNotes::for_root_in(&scratch("ids"), None, cx));
+        let first = model.update(cx, |m, cx| m.add(new_note("first"), cx));
+        model.update(cx, |m, cx| m.delete(&first, cx));
+        let second = model.update(cx, |m, cx| m.add(new_note("second"), cx));
+        assert_ne!(first, second, "the id of a deleted note stays retired");
+        model.update(cx, |m, cx| m.edit(&first, "Nit".into(), "stale".into(), cx));
+        let notes = model.read_with(cx, |m, _| m.notes().to_vec());
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].text, "second", "the stale editor changes nothing");
+        let _ = std::fs::remove_dir_all(scratch("ids"));
     }
 
     #[test]

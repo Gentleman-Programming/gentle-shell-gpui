@@ -4164,5 +4164,6 @@
   "settings.review_notes.error_empty": "El nombre no puede estar vacío.",
   "settings.review_notes.error_duplicate": "Otro tipo ya tiene ese nombre.",
   "settings.review_notes.error_last": "Debe quedar al menos un tipo.",
-  "settings.review_notes.error_missing": "Ese tipo ya no existe."
+  "settings.review_notes.error_missing": "Ese tipo ya no existe.",
+  "settings.review_notes.error_save": "No se pudo guardar el cambio. Inténtalo de nuevo."
 }

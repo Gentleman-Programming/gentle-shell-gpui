@@ -4164,5 +4164,6 @@
   "settings.review_notes.error_empty": "The name can't be empty.",
   "settings.review_notes.error_duplicate": "Another kind already has that name.",
   "settings.review_notes.error_last": "At least one kind must remain.",
-  "settings.review_notes.error_missing": "That kind no longer exists."
+  "settings.review_notes.error_missing": "That kind no longer exists.",
+  "settings.review_notes.error_save": "The change could not be saved. Try again."
 }

@@ -448,14 +448,23 @@ impl ChangesView {
         {
             return;
         }
-        if self.shares_notes
-            && let Some(top) = repo
+        if self.shares_notes {
+            // Only a repository on this computer has notes; another machine's
+            // or none must not keep the last one's (its rows would count them).
+            match repo
                 .as_ref()
                 .map(|r| &r.toplevel)
                 .filter(|t| !t.is_remote())
-        {
-            let model = crate::features::review::ReviewNotes::for_root(top.path(), cx);
-            self.set_notes(model, cx);
+            {
+                Some(top) => {
+                    let model = crate::features::review::ReviewNotes::for_root(top.path(), cx);
+                    self.set_notes(model, cx);
+                }
+                None => {
+                    self.notes = None;
+                    self._notes = None;
+                }
+            }
         }
         let before = self.change_count();
         self.repo = Some(repo);
@@ -3257,6 +3266,39 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("change-Untracked-01.rs-notes").is_some());
         assert!(cx.debug_bounds("change-Untracked-00.rs-notes").is_none());
+    }
+
+    /// CR-37: a repository that is gone (or another machine's) must not keep
+    /// the notes of the one before: its rows would show their counts.
+    #[gpui::test]
+    fn the_sidebar_list_drops_the_notes_of_a_repository_it_no_longer_follows(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use crate::features::review::ReviewNotes;
+
+        let repo = ChangesWorktree::new(1);
+        cx.update(gpui_kit::init);
+        let model = cx.update(|cx| ReviewNotes::for_root_in(repo.folder.path(), None, cx));
+        let root = repo.folder.path().to_path_buf();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut view = ChangesView::new(root, window, cx);
+            view.shares_notes = true;
+            view
+        });
+        view.update(cx, |view, cx| {
+            view.show_worktree(repo.folder.clone(), false, cx)
+        });
+        cx.run_until_parked();
+        assert!(
+            view.read_with(cx, |v, _| v.notes.is_some()),
+            "follows the repository"
+        );
+        view.update(cx, |view, cx| view.apply(None, cx));
+        assert!(
+            view.read_with(cx, |v, _| v.notes.is_none() && v._notes.is_none()),
+            "no repository, no notes"
+        );
+        drop(model);
     }
 
     #[gpui::test]

@@ -20,7 +20,7 @@ use crate::shared::{language, ui};
 mod notes;
 pub(crate) mod notes_store;
 
-pub use notes::{NewNote, ReviewNotes, kinds, set_kinds};
+pub use notes::{NewNote, ReviewNotes, follows_default_kinds, kinds, set_kinds};
 
 /// What the workspace does for the review.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -782,7 +782,8 @@ mod tests {
             gentle_core::review_notes::default_kinds(["Problem", "Suggestion", "Question", "Nit"]),
             None,
             cx,
-        );
+        )
+        .unwrap();
     }
 
     fn scratch(name: &str) -> std::path::PathBuf {

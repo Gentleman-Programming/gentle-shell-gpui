@@ -135,6 +135,9 @@ pub struct FileView {
     changes: Vec<Change>,
     /// The Local lines the diff's patch covers (the stripe's scale).
     patch_lines: u32,
+    /// The patch the diff shows: what a note's anchor is taken from, whatever
+    /// the file holds by the time the note is written.
+    patch_text: Option<Arc<str>>,
     /// The change the buttons and keys last reached, or the last line
     /// clicked belongs to; `None` until either.
     current: Option<usize>,
@@ -447,6 +450,8 @@ pub(super) struct SeparateDiff {
     path: PathBuf,
     patch: Option<PatchSource>,
     choices: DiffChoices,
+    /// The repository's notes, which the window shares (its editor is its own).
+    notes: Option<Entity<crate::features::review::ReviewNotes>>,
 }
 
 /// What a diff pane runs git for.
@@ -581,6 +586,7 @@ impl FileView {
             diff_wrap: None,
             changes: Vec::new(),
             patch_lines: 0,
+            patch_text: None,
             current: None,
             diff_key: SharedString::default(),
             _diff_ready: None,
@@ -639,6 +645,7 @@ impl FileView {
             diff_wrap: None,
             changes: Vec::new(),
             patch_lines: 0,
+            patch_text: None,
             current: None,
             diff_key: SharedString::default(),
             _diff_ready: None,
@@ -988,6 +995,7 @@ impl FileView {
             diff_wrap: choices.wrap,
             changes: Vec::new(),
             patch_lines: 0,
+            patch_text: None,
             current: None,
             diff_key: SharedString::default(),
             _diff_ready: None,
@@ -1046,6 +1054,7 @@ impl FileView {
                         size: patch.len() as u64,
                         changes: diff_changes::changes(&patch),
                         local_lines: diff_changes::local_lines(&patch),
+                        text: Arc::from(patch),
                         head,
                         full_context,
                     })
@@ -1085,6 +1094,7 @@ impl FileView {
             path: self.path.clone(),
             patch: self.patch.clone(),
             choices: self.choices(),
+            notes: self.notes.as_ref().map(|hook| hook.model().clone()),
         }
     }
 
@@ -1106,6 +1116,9 @@ impl FileView {
             cx,
         );
         this.separate = true;
+        if let Some(model) = spec.notes {
+            this.set_notes(model, cx);
+        }
         this
     }
 
@@ -1426,12 +1439,14 @@ impl FileView {
                 size,
                 changes,
                 local_lines,
+                text,
                 head,
                 full_context,
             }) => {
                 self.full_context = full_context;
                 self.changes = changes;
                 self.patch_lines = local_lines;
+                self.patch_text = Some(text);
                 self.current = None;
                 self.head = head;
                 self.diff_key = file.path().clone();
@@ -3581,6 +3596,8 @@ struct Patch {
     size: u64,
     changes: Vec<Change>,
     local_lines: u32,
+    /// The patch itself (see `FileView::patch_text`).
+    text: Arc<str>,
     head: Option<String>,
     /// The patch holds the whole file as context (see `FileView::full_context`).
     full_context: bool,
