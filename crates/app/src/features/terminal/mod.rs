@@ -3,12 +3,14 @@
 //! painted cell-accurately with GPUI.
 
 mod apc;
+pub mod apps;
 mod boxdrawing;
 mod card;
 mod colors;
 mod images;
 mod keys;
 mod paste;
+pub mod shell;
 
 pub(crate) use keys::{CONTEXT as KEY_CONTEXT, SendKeystroke, shortcut_catalog};
 
@@ -32,6 +34,7 @@ use std::time::Instant;
 
 use gentle_core::box_drawing::{self, Corner, Piece};
 use gentle_core::double_interrupt::{self, DoubleInterrupt, Outcome};
+use gentle_core::terminals::{Choice as ShellChoice, Quoting};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{WindowExt as _, notification::Notification};
@@ -175,24 +178,181 @@ impl Geometry {
     }
 }
 
-/// The program and arguments a PTY of this computer runs when no backend
-/// runs its shell: [`login_shell`], or a test's shell.
-type LocalShell = fn() -> (String, Vec<String>);
-
 // Tests: how many times this thread read a shell's folder from the system.
 #[cfg(test)]
 thread_local! {
     pub(crate) static SHELL_CWD_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Where a local pane's shell comes from.
+enum LocalShellSource {
+    /// A backend's argv replaces this computer's shell.
+    Backend(Vec<String>),
+    /// This computer's shell, already resolved.
+    Local(shell::LocalShell),
+}
+
 enum Launch {
-    Pty(PathBuf, Option<Vec<String>>, LocalShell),
+    Pty(PathBuf, LocalShellSource),
+    /// This computer's chosen shell, looked for off the main thread
+    /// (`platform::terminals`): the PTY starts when the lookup lands.
+    Chosen(PathBuf, ShellChoice),
     Relay(RemoteShell),
 }
 
 /// At most how often a shell of this computer that keeps writing tells
 /// its pane so ([`TerminalEvent::ShellWrote`]).
 const SHELL_WROTE_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Where input given to a pane goes right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sink {
+    /// This computer's PTY takes it.
+    Pty,
+    /// Another machine's shell takes it.
+    Relay,
+    /// No PTY yet: the chosen shell's lookup is still off the main thread, so
+    /// what arrives now waits and is sent when it lands ([`TerminalView::start_pty`]).
+    Buffer,
+    /// Nothing will ever read it: the pane's shell failed to start.
+    Nowhere,
+}
+
+/// Where input given to a pane goes: its PTY, its relay's shell, the waiting
+/// buffer while its chosen shell is looked up, or nowhere once the spawn
+/// failed. A pane waiting for its chosen shell is not a failed one.
+fn input_sink(has_pty: bool, has_relay: bool, start_failed: bool) -> Sink {
+    if has_pty {
+        Sink::Pty
+    } else if has_relay {
+        Sink::Relay
+    } else if start_failed {
+        Sink::Nowhere
+    } else {
+        Sink::Buffer
+    }
+}
+
+/// Input a pane was given before its PTY existed, in the order it arrived.
+#[derive(Default)]
+struct Pending {
+    items: Vec<PendingItem>,
+}
+
+/// One thing a pane was given before its shell started.
+#[derive(Debug, PartialEq, Eq)]
+enum PendingItem {
+    /// Keystrokes: the bytes the shell reads.
+    Input(Vec<u8>),
+    /// Pasted text, kept as text until it is written so the bracketed-paste
+    /// mode in effect at flush time decides its encoding.
+    Paste(String),
+    /// Dropped paths, not yet escaped: the shell's dialect isn't known until
+    /// its lookup lands.
+    Paths(Vec<PathBuf>),
+}
+
+impl Pending {
+    fn push_input(&mut self, bytes: Vec<u8>) {
+        self.items.push(PendingItem::Input(bytes));
+    }
+
+    fn push_paste(&mut self, text: String) {
+        self.items.push(PendingItem::Paste(text));
+    }
+
+    fn push_paths(&mut self, paths: Vec<PathBuf>) {
+        self.items.push(PendingItem::Paths(paths));
+    }
+
+    /// Everything waiting, in order; the buffer is empty afterwards.
+    fn take(&mut self) -> Vec<PendingItem> {
+        std::mem::take(&mut self.items)
+    }
+}
+
+/// `text` encoded as a paste: bracketed when the program asked for it,
+/// otherwise with its line ends as the Return key.
+fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    if bracketed {
+        // Strip ESC so pasted text cannot end the bracket early.
+        let body = text.replace('\x1b', "");
+        format!("\x1b[200~{body}\x1b[201~").into_bytes()
+    } else {
+        text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
+    }
+}
+
+/// Pastes that waited for the chosen shell's lookup are held until its
+/// startup output switches bracketed paste on: writing them the moment the
+/// PTY spawns, before that output is read, would see the mode off and turn
+/// every line into Return. A shell's prompt and bracketed-paste enable
+/// normally arrive in the first output batch or two; after this deadline
+/// without it, a shell that never asks (cmd, PowerShell, some sh) still
+/// receives the paste, encoded for the mode it left on, once. A silent shell
+/// gets no wakeups, so the fallback is elapsed time, not a wakeup count.
+const STARTUP_PASTE_FALLBACK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Pastes buffered during the chosen shell's lookup and everything that
+/// arrived after a still-deferred one, in arrival order, held until the
+/// term's startup output says whether it wants bracketed paste.
+#[derive(Default)]
+struct StartupPastes {
+    items: Vec<PendingItem>,
+    deadline: Option<Instant>,
+}
+
+impl StartupPastes {
+    fn push_paste(&mut self, text: String, now: Instant) {
+        if self.deadline.is_none() {
+            self.deadline = Some(now + STARTUP_PASTE_FALLBACK);
+        }
+        self.items.push(PendingItem::Paste(text));
+    }
+
+    fn push_input(&mut self, bytes: Vec<u8>) {
+        self.items.push(PendingItem::Input(bytes));
+    }
+
+    fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    /// The shell exited before the queue drained: nothing will read it.
+    fn discard(&mut self) {
+        self.items.clear();
+        self.deadline = None;
+    }
+
+    /// Everything queued on this wakeup or deadline, encoded for `mode`, in
+    /// arrival order: none until bracketed paste is on or the deadline has
+    /// passed, then each once.
+    fn take_ready(&mut self, mode: Mode, now: Instant) -> Vec<Vec<u8>> {
+        if self.items.is_empty() {
+            return Vec::new();
+        }
+        let bracketed = mode.contains(Mode::BRACKETED_PASTE);
+        let expired = self.deadline.is_some_and(|deadline| now >= deadline);
+        if !bracketed && !expired {
+            return Vec::new();
+        }
+        self.deadline = None;
+        std::mem::take(&mut self.items)
+            .into_iter()
+            .filter_map(|item| match item {
+                PendingItem::Input(bytes) => (!bytes.is_empty()).then_some(bytes),
+                PendingItem::Paste(text) => Some(paste_bytes(&text, bracketed)),
+                // Dropped paths are escaped to a paste before they join the
+                // deferred queue.
+                PendingItem::Paths(_) => None,
+            })
+            .collect()
+    }
+}
 
 struct RemoteShell {
     machine: String,
@@ -251,14 +411,23 @@ pub struct TerminalView {
     close_hints: u64,
     /// The shell's output repaints at most ~30 times a second.
     stream_pace: ui::StreamPace,
-    /// The shell reads sh syntax, so a dropped path is escaped for it:
-    /// everywhere but this Windows computer's own shell (cmd). A backend's
-    /// (`wsl.exe`, `ssh`) and another machine's are Linux or macOS shells.
-    posix_shell: bool,
-    /// The shell runs on this computer (the floating one), so a dropped
-    /// path is typed as this computer writes it; a pane's shell runs where
-    /// the workspace's agents do and reads it as that backend spells it.
+    /// How a path dropped on the pane is escaped for its shell: the chosen
+    /// shell's dialect, and sh syntax for a backend's (`wsl.exe`, `ssh`) or
+    /// another machine's, which are Linux or macOS shells.
+    quoting: Quoting,
+    /// The shell runs on this computer (the floating one, the login shell or
+    /// the chosen one), so a dropped path is typed as this computer writes
+    /// it; a pane's shell runs where the workspace's agents do and reads it as
+    /// that backend spells it.
     local_shell: bool,
+    /// Input and dropped paths that arrived before the PTY existed (the
+    /// chosen shell's lookup was still off the main thread), in order: sent
+    /// once [`Self::start_pty`] starts the shell.
+    pending: Pending,
+    /// Pastes that arrived with them (and any input after a still-deferred
+    /// paste), held in order until the shell's startup output has switched
+    /// bracketed paste on (or the elapsed-time fallback passed).
+    startup_pastes: StartupPastes,
 }
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
@@ -275,31 +444,6 @@ impl Drop for TerminalView {
             let _ = pty.send(Msg::Shutdown);
         }
     }
-}
-
-/// The local login shell: its program and arguments.
-#[cfg(unix)]
-fn login_shell() -> (String, Vec<String>) {
-    let program = std::env::var("SHELL")
-        .ok()
-        .filter(|s| !s.is_empty() && Path::new(s).exists())
-        .or_else(|| {
-            Path::new("/bin/zsh")
-                .exists()
-                .then(|| "/bin/zsh".to_string())
-        })
-        .unwrap_or_else(|| "/bin/sh".to_string());
-    (program, vec!["-l".to_string()])
-}
-
-/// The local login shell: its program and arguments.
-#[cfg(windows)]
-fn login_shell() -> (String, Vec<String>) {
-    let program = std::env::var("COMSPEC")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "powershell.exe".to_string());
-    (program, Vec::new())
 }
 
 /// macOS GUI launches (`launchd`) inherit no locale variables, leaving shells
@@ -325,27 +469,30 @@ fn spawn_pty(
     term: Arc<FairMutex<Crosswords<Listener>>>,
     listener: Listener,
     size: WindowSize,
-    backend: Option<Vec<String>>,
-    local_shell: LocalShell,
+    source: LocalShellSource,
 ) -> anyhow::Result<(MachineSender<Msg>, Option<ShellIdle>, Option<u32>)> {
     // Where the project's agents run, the backend's login shell in the
     // project folder; there the folder is the backend's, so the PTY starts
     // from the user's home here.
-    let (program, args, working_directory, local) = match backend {
-        Some(argv) => (
+    let (program, args, working_directory, local) = match source {
+        LocalShellSource::Backend(argv) => (
             argv[0].clone(),
             argv[1..].to_vec(),
             dirs::home_dir().unwrap_or_else(std::env::temp_dir),
             false,
         ),
-        None => {
-            let (program, args) = local_shell();
+        LocalShellSource::Local(local_shell) => {
             let working_directory = if cwd.is_dir() {
                 cwd.to_path_buf()
             } else {
                 dirs::home_dir().unwrap_or_else(|| cwd.to_path_buf())
             };
-            (program, args, working_directory, true)
+            (
+                local_shell.program().to_string(),
+                local_shell.args().to_vec(),
+                working_directory,
+                true,
+            )
         }
     };
     let mut env = HashMap::from([
@@ -498,25 +645,49 @@ pub(crate) fn init(cx: &mut App) {
 impl TerminalView {
     pub fn new(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let backend = crate::features::backend::terminal(&cwd);
-        Self::build(Launch::Pty(cwd, backend, login_shell), window, cx)
+        match backend {
+            // A backend supplies the argv that replaces this computer's
+            // program: nothing of this one's is looked up.
+            Some(argv) => Self::build(
+                Launch::Pty(cwd, LocalShellSource::Backend(argv)),
+                window,
+                cx,
+            ),
+            None => Self::build_chosen(cwd, window, cx),
+        }
     }
 
     /// The floating shell runs on this computer, independently of where
     /// the workspace runs its agents and terminal panes.
     pub fn new_local(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::build(Launch::Pty(cwd, None, login_shell), window, cx)
+        Self::build_chosen(cwd, window, cx)
     }
 
-    /// A shell of this computer in `cwd` that runs `shell` instead of the
+    /// This computer's shell in `cwd`. The login shell (nothing chosen) is
+    /// read in place: it looks nothing up. A chosen shell is looked for off
+    /// the main thread, as the lookup reads the disk and can run the login
+    /// shell once for the PATH (`LOGIN_PATH_TIMEOUT`).
+    fn build_chosen(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        match shell::chosen(cx) {
+            None => Self::build(
+                Launch::Pty(cwd, LocalShellSource::Local(shell::login_shell())),
+                window,
+                cx,
+            ),
+            Some(choice) => Self::build(Launch::Chosen(cwd, choice.clone()), window, cx),
+        }
+    }
+
+    /// A shell of this computer in `cwd` that runs `local` instead of the
     /// user's login shell.
     #[cfg(all(test, unix))]
     pub(crate) fn with_shell(
         cwd: PathBuf,
-        shell: LocalShell,
+        local: shell::LocalShell,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::build(Launch::Pty(cwd, None, shell), window, cx)
+        Self::build(Launch::Pty(cwd, LocalShellSource::Local(local)), window, cx)
     }
 
     pub(crate) fn new_remote(
@@ -553,7 +724,16 @@ impl TerminalView {
             columns: 80,
             lines: 24,
         };
-        let posix_shell = !cfg!(windows) || !matches!(launch, Launch::Pty(_, None, _));
+        // A backend's shell and another machine's read sh syntax; a chosen
+        // shell of this computer brings its own dialect, known once its
+        // lookup lands. Until then input and dropped paths wait in `pending`,
+        // which `start_pty` flushes once the dialect is known.
+        let quoting = match &launch {
+            Launch::Pty(_, LocalShellSource::Local(local)) => local.quoting(),
+            Launch::Pty(_, LocalShellSource::Backend(_))
+            | Launch::Chosen(..)
+            | Launch::Relay(_) => Quoting::Sh,
+        };
         let term = Arc::new(FairMutex::new(Crosswords::new(
             geometry.size(),
             DEFAULT_CURSOR,
@@ -565,33 +745,46 @@ impl TerminalView {
         // One cell per code point, as the pane always laid text out; the
         // engine clusters graphemes until told otherwise.
         term.lock().set_grapheme_clustering(false);
-        // A shell of this computer (the login shell, no backend) gets paths
+        // A shell of this computer (the login shell, the chosen one) gets paths
         // typed into it; a backend's or another machine's doesn't.
-        let local_shell = matches!(&launch, Launch::Pty(_, None, _));
+        let local_shell = matches!(
+            &launch,
+            Launch::Pty(_, LocalShellSource::Local(_)) | Launch::Chosen(..)
+        );
         let (cwd, relay, pty, shell_idle, error, shell) = match launch {
-            Launch::Pty(cwd, backend, local_shell_fn) => match spawn_pty(
-                &cwd,
-                term.clone(),
-                listener,
-                geometry.window_size(),
-                backend,
-                local_shell_fn,
-            ) {
-                Ok((sender, shell_idle, shell)) => {
-                    (Some(cwd), None, Some(sender), shell_idle, None, shell)
+            Launch::Pty(cwd, source) => {
+                match spawn_pty(&cwd, term.clone(), listener, geometry.window_size(), source) {
+                    Ok((sender, shell_idle, shell)) => {
+                        (Some(cwd), None, Some(sender), shell_idle, None, shell)
+                    }
+                    Err(err) => (
+                        Some(cwd),
+                        None,
+                        None,
+                        None,
+                        Some(Self::start_error(&err, cx)),
+                        None,
+                    ),
                 }
-                Err(err) => (
-                    Some(cwd),
-                    None,
-                    None,
-                    None,
-                    Some(SharedString::from(format!(
-                        "{} {err}",
-                        language::text(cx, "terminal.error.start.prefix")
-                    ))),
-                    None,
-                ),
-            },
+            }
+            Launch::Chosen(cwd, choice) => {
+                // The lookup reads the disk and can run the login shell once
+                // for the PATH: off the main thread, and the PTY starts when
+                // its answer lands.
+                let dir = cwd.clone();
+                let (term, listener) = (term.clone(), listener.clone());
+                cx.spawn(async move |this, cx| {
+                    let resolved = cx
+                        .background_executor()
+                        .spawn(async move { shell::resolve(Some(&choice)) })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.start_pty(dir, resolved, term, listener, cx);
+                    });
+                })
+                .detach();
+                (Some(cwd), None, None, None, None, None)
+            }
             Launch::Relay(relay) => {
                 Self::read_relay(relay.connection.as_ref().unwrap().incoming(), cx);
                 (None, Some(relay), None, None, None, None)
@@ -655,9 +848,75 @@ impl TerminalView {
             double_interrupt: DoubleInterrupt::default(),
             close_hints: 0,
             stream_pace: Default::default(),
-            posix_shell,
+            quoting,
             local_shell,
+            pending: Pending::default(),
+            startup_pastes: StartupPastes::default(),
         }
+    }
+
+    /// How the pane says its shell didn't start.
+    fn start_error(err: &anyhow::Error, cx: &App) -> SharedString {
+        SharedString::from(format!(
+            "{} {err}",
+            language::text(cx, "terminal.error.start.prefix")
+        ))
+    }
+
+    /// Starts the PTY of a local pane whose shell came back from the lookup
+    /// off the main thread.
+    fn start_pty(
+        &mut self,
+        cwd: PathBuf,
+        local: shell::LocalShell,
+        term: Arc<FairMutex<Crosswords<Listener>>>,
+        listener: Listener,
+        cx: &mut Context<Self>,
+    ) {
+        self.quoting = local.quoting();
+        let size = self.geometry.borrow().window_size();
+        match spawn_pty(&cwd, term, listener, size, LocalShellSource::Local(local)) {
+            Ok((sender, shell_idle, shell)) => {
+                self.pty = Some(sender);
+                self.shell_idle = shell_idle;
+                self.shell = shell;
+                // What arrived while the lookup ran is sent now, in order: a
+                // dropped path is escaped for the dialect just learned.
+                // Pastes are held until the shell's startup output has set
+                // its bracketed-paste mode; before that the term mode still
+                // reads off and each line would become a Return keypress.
+                // From the first deferred paste onward, later input and
+                // dropped paths queue behind it so nothing overtakes it.
+                let now = cx.background_executor().now();
+                for item in self.pending.take() {
+                    match item {
+                        PendingItem::Input(bytes) => self.write(bytes),
+                        PendingItem::Paste(text) => self.startup_pastes.push_paste(text, now),
+                        PendingItem::Paths(paths) => self.paste_dropped(&paths, cx),
+                    }
+                }
+                if let Some(deadline) = self.startup_pastes.deadline() {
+                    let wait = deadline.saturating_duration_since(cx.background_executor().now());
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(wait).await;
+                        let _ = this.update(cx, |this, cx| {
+                            if !this.startup_pastes.is_empty() {
+                                this.flush_startup_pastes(cx);
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            }
+            Err(err) => {
+                // A pane whose shell didn't start has nothing to read what it
+                // was given: it is dropped with the pane's failed session.
+                let _ = self.pending.take();
+                self.error = Some(Self::start_error(&err, cx));
+            }
+        }
+        cx.notify();
     }
 
     fn read_relay(incoming: async_channel::Receiver<serde_json::Value>, cx: &mut Context<Self>) {
@@ -840,6 +1099,13 @@ impl TerminalView {
         self.pty.is_some()
     }
 
+    /// Whether the pane's shell failed to start (the spawn error it shows),
+    /// as opposed to a pane still waiting for its chosen shell's lookup to
+    /// land: a failed pane has no session to keep.
+    pub(crate) fn start_failed(&self) -> bool {
+        self.error.is_some()
+    }
+
     /// The folder this computer's login shell worked in when last read
     /// (after it wrote, or when the pane gained focus: never on a draw);
     /// `None` when that can't be told ([`Self::shell`]), before the first
@@ -967,20 +1233,55 @@ impl TerminalView {
         }
     }
 
-    fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
+    fn write(&mut self, bytes: impl Into<Cow<'static, [u8]>>) {
         let bytes = bytes.into();
         if bytes.is_empty() {
             return;
         }
-        if let Some(pty) = &self.pty {
-            let _ = pty.send(Msg::Input(bytes));
-        } else if let Some(connection) = self
-            .relay
-            .as_ref()
-            .and_then(|relay| relay.connection.as_ref())
-        {
-            let _ = connection.input(&bytes);
+        // A still-deferred startup paste keeps everything after it queued
+        // behind it in arrival order.
+        if !self.startup_pastes.is_empty() {
+            self.startup_pastes.push_input(bytes.into_owned());
+            return;
         }
+        self.write_now(bytes);
+    }
+
+    /// Sends `bytes` to the shell now, bypassing the deferred startup queue.
+    fn write_now(&mut self, bytes: impl Into<Cow<'static, [u8]>>) {
+        let bytes = bytes.into();
+        if bytes.is_empty() {
+            return;
+        }
+        match self.sink() {
+            Sink::Pty => {
+                if let Some(pty) = &self.pty {
+                    let _ = pty.send(Msg::Input(bytes));
+                }
+            }
+            Sink::Relay => {
+                if let Some(connection) = self
+                    .relay
+                    .as_ref()
+                    .and_then(|relay| relay.connection.as_ref())
+                {
+                    let _ = connection.input(&bytes);
+                }
+            }
+            // The chosen shell's lookup is still off the main thread: what is
+            // typed or pasted now waits for the PTY rather than being lost.
+            Sink::Buffer => self.pending.push_input(bytes.into_owned()),
+            Sink::Nowhere => {}
+        }
+    }
+
+    /// Where input given to the pane right now goes ([`Sink`]).
+    fn sink(&self) -> Sink {
+        input_sink(
+            self.pty.is_some(),
+            self.relay.is_some(),
+            self.error.is_some(),
+        )
     }
 
     /// Type `text` at the shell's prompt without pressing Enter, once the
@@ -1014,15 +1315,24 @@ impl TerminalView {
         .detach();
     }
 
-    /// User input: jump back to the live screen, drop the selection, send.
-    fn input(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+    /// Prepare the terminal for user input: jump back to the live screen
+    /// and drop the selection. False once the shell exited.
+    fn begin_input(&mut self) -> bool {
         if self.exited {
-            return;
+            return false;
         }
         {
             let mut term = self.term.lock();
             term.scroll_display(Scroll::Bottom);
             term.selection = None;
+        }
+        true
+    }
+
+    /// User input: jump back to the live screen, drop the selection, send.
+    fn input(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        if !self.begin_input() {
+            return;
         }
         self.write(bytes);
         cx.notify();
@@ -1047,23 +1357,29 @@ impl TerminalView {
                     .read_from_clipboard()
                     .and_then(|item| item.text())
                     .unwrap_or_default();
-                self.write(format(&text).into_bytes());
+                // A reply the shell asked for goes out now, never queued
+                // behind a startup paste held for the shell's mode.
+                self.write_now(format(&text).into_bytes());
             }
             RioEvent::ColorRequest(_, index, format) => {
                 let rgb = colors::for_index(index, self.term.lock().colors());
-                self.write(format(rgb).into_bytes());
+                self.write_now(format(rgb).into_bytes());
             }
-            RioEvent::PtyWrite(_, text) => self.write(text.into_bytes()),
+            RioEvent::PtyWrite(_, text) => self.write_now(text.into_bytes()),
             RioEvent::TextAreaSizeRequest(_, format) => {
                 let size = self.geometry.borrow().window_size();
-                self.write(format(size).into_bytes());
+                self.write_now(format(size).into_bytes());
             }
             RioEvent::UpdateGraphics { queues, .. } => self.images.borrow_mut().update(queues),
             RioEvent::ChildExited(..) | RioEvent::CloseTerminal(_) => self.shell_exited(cx),
             // New content (`TerminalDamaged`, which redraws the pane) tells
             // this computer's shell wrote; the window-level events a pane
-            // doesn't use.
-            RioEvent::TerminalDamaged(_) => self.tell_shell_wrote(cx),
+            // doesn't use. A deferred startup paste is retried here too: the
+            // output may just have switched bracketed paste on.
+            RioEvent::TerminalDamaged(_) => {
+                self.tell_shell_wrote(cx);
+                self.flush_startup_pastes(cx);
+            }
             _ => {}
         }
     }
@@ -1073,6 +1389,7 @@ impl TerminalView {
     fn shell_exited(&mut self, cx: &mut Context<Self>) {
         if !self.exited {
             self.exited = true;
+            self.startup_pastes.discard();
             cx.emit(TerminalEvent::Exited);
         }
     }
@@ -1151,27 +1468,61 @@ impl TerminalView {
             .iter()
             .map(|path| PathBuf::from(self.shell_side_path(path)))
             .collect();
-        let Some(text) = gentle_core::terminal_drop::dropped_paths(&translated, self.posix_shell)
-        else {
-            return;
-        };
         self.drop_first_interrupt(cx);
         window.focus(&self.focus_handle, cx);
+        match self.sink() {
+            // The chosen shell's dialect isn't known until its lookup lands:
+            // the paths wait and are escaped then. A pane that waits here is
+            // one of this computer's chosen shell, which reads the paths as
+            // this computer writes them.
+            Sink::Buffer => self.pending.push_paths(translated),
+            Sink::Pty | Sink::Relay => self.paste_dropped(&translated, cx),
+            Sink::Nowhere => {}
+        }
+    }
+
+    /// The dropped paths typed at the prompt, escaped for this pane's shell.
+    /// A path the shell cannot write literally (a control character for cmd
+    /// or tcsh) is refused and left out; the others are still typed.
+    fn paste_dropped(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        let Some(text) = gentle_core::terminal_drop::dropped_paths(paths, self.quoting) else {
+            return;
+        };
         self.paste_text(&text, cx);
     }
 
     /// `text` to the shell as a paste: bracketed when the program asked for
-    /// it, otherwise with its line ends as the Return key.
+    /// it, otherwise with its line ends as the Return key. While the shell's
+    /// lookup is pending the text waits as text and is encoded when it is
+    /// written, with the mode in effect then.
     fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        let bracketed = self.term.lock().mode().contains(Mode::BRACKETED_PASTE);
-        let bytes = if bracketed {
-            // Strip ESC so pasted text cannot end the bracket early.
-            let body = text.replace('\x1b', "");
-            format!("\x1b[200~{body}\x1b[201~").into_bytes()
+        if !self.begin_input() {
+            return;
+        }
+        if self.sink() == Sink::Buffer {
+            self.pending.push_paste(text.to_string());
+        } else if !self.startup_pastes.is_empty() {
+            let now = cx.background_executor().now();
+            self.startup_pastes.push_paste(text.to_string(), now);
         } else {
-            text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
-        };
-        self.input(bytes, cx);
+            let bracketed = self.modes().contains(Mode::BRACKETED_PASTE);
+            self.write(paste_bytes(text, bracketed));
+        }
+        cx.notify();
+    }
+
+    /// Writes what waited behind a deferred startup paste once its startup
+    /// output has switched bracketed paste on (or the elapsed-time fallback
+    /// has passed), each encoded for the mode in effect, in arrival order.
+    fn flush_startup_pastes(&mut self, cx: &mut Context<Self>) {
+        if self.startup_pastes.is_empty() {
+            return;
+        }
+        let mode = self.modes();
+        let now = cx.background_executor().now();
+        for bytes in self.startup_pastes.take_ready(mode, now) {
+            self.write_now(bytes);
+        }
     }
 
     /// Saves each image where the shell can open it and types the paths, as
@@ -2339,10 +2690,11 @@ mod tests {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn silent_shell() -> (String, Vec<String>) {
-        (
-            "/bin/sh".to_string(),
+    fn silent_shell() -> super::shell::LocalShell {
+        super::shell::LocalShell::new(
+            "/bin/sh",
             vec!["-c".to_string(), "exec sleep 30".to_string()],
+            true,
         )
     }
 
@@ -2356,7 +2708,7 @@ mod tests {
 
         let dir = std::env::temp_dir();
         let (view, mut cx, told, _subscription) = told_view(cx, |window, cx| {
-            super::TerminalView::with_shell(dir, silent_shell, window, cx)
+            super::TerminalView::with_shell(dir, silent_shell(), window, cx)
         });
         wake(&view, &mut cx);
         assert_eq!(told.get(), 1, "not told at once");
@@ -2384,12 +2736,11 @@ mod tests {
         use rio_vt::crosswords::pos::{Column, Line, Pos};
 
         // `cat` keeps the line unsent, so the terminal's echo is all it shows.
-        let shell = || {
-            (
-                "/bin/sh".to_string(),
-                vec!["-c".to_string(), "exec cat".to_string()],
-            )
-        };
+        let shell = super::shell::LocalShell::new(
+            "/bin/sh",
+            vec!["-c".to_string(), "exec cat".to_string()],
+            true,
+        );
         let (view, mut cx, _, _subscription) = told_view(cx, |window, cx| {
             super::TerminalView::with_shell(std::env::temp_dir(), shell, window, cx)
         });
@@ -2589,7 +2940,8 @@ mod tests {
 
         let (view, mut cx, _, _subscription) = told_view(cx, |window, cx| {
             let argv = vec!["/bin/sh".into(), "-c".into(), "exec cat".into()];
-            let launch = super::Launch::Pty(std::env::temp_dir(), Some(argv), super::login_shell);
+            let launch =
+                super::Launch::Pty(std::env::temp_dir(), super::LocalShellSource::Backend(argv));
             super::TerminalView::build(launch, window, cx)
         });
         view.update(&mut cx, |view, _| {
@@ -2645,7 +2997,8 @@ mod tests {
 
         let (view, mut cx, _, _subscription) = told_view(cx, |window, cx| {
             let argv = vec!["/bin/sh".into(), "-c".into(), "exec cat".into()];
-            let launch = super::Launch::Pty(std::env::temp_dir(), Some(argv), super::login_shell);
+            let launch =
+                super::Launch::Pty(std::env::temp_dir(), super::LocalShellSource::Backend(argv));
             super::TerminalView::build(launch, window, cx)
         });
         let host_path = r"C:\Temp\gentle-shell-image-1.png";
@@ -2833,8 +3186,19 @@ mod tests {
     ) {
         let (tx, rx) = channel::channel::<rio_vt::event::Msg>();
         let (host, cx) = drop_window(cx, files, move |window, cx| {
+            let source = match backend {
+                Some(argv) => super::LocalShellSource::Backend(argv),
+                None => {
+                    let (program, args) = waiting_shell();
+                    super::LocalShellSource::Local(super::shell::LocalShell::new(
+                        program,
+                        args,
+                        cfg!(unix),
+                    ))
+                }
+            };
             let mut view = super::TerminalView::build(
-                super::Launch::Pty(std::env::temp_dir(), backend, waiting_shell),
+                super::Launch::Pty(std::env::temp_dir(), source),
                 window,
                 cx,
             );
@@ -3017,7 +3381,8 @@ mod tests {
 
         let (backend, mut backend_cx, backend_told, _backend) = told_view(cx, |window, cx| {
             let argv = vec!["/bin/sh".into(), "-c".into(), "exec sleep 30".into()];
-            let launch = super::Launch::Pty(std::env::temp_dir(), Some(argv), super::login_shell);
+            let launch =
+                super::Launch::Pty(std::env::temp_dir(), super::LocalShellSource::Backend(argv));
             super::TerminalView::build(launch, window, cx)
         });
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3055,10 +3420,11 @@ mod tests {
         std::fs::create_dir_all(&moved).unwrap();
         let opened = dir.clone();
         let (view, mut cx, _, _subscription) = told_view(cx, |window, cx| {
-            let shell = || {
-                let script = "cd moved && exec sleep 30";
-                ("/bin/sh".to_string(), vec!["-c".to_string(), script.into()])
-            };
+            let shell = super::shell::LocalShell::new(
+                "/bin/sh",
+                vec!["-c".to_string(), "cd moved && exec sleep 30".to_string()],
+                true,
+            );
             super::TerminalView::with_shell(opened, shell, window, cx)
         });
         let expected = moved.canonicalize().unwrap();
@@ -3122,9 +3488,13 @@ mod tests {
                 0,
                 0,
             );
-            let shell = || ("/bin/sh".to_string(), Vec::new());
+            let shell = super::shell::LocalShell::new("/bin/sh", Vec::new(), true);
+            let source = match backend {
+                Some(argv) => super::LocalShellSource::Backend(argv),
+                None => super::LocalShellSource::Local(shell),
+            };
             let term = Arc::new(FairMutex::new(term));
-            super::spawn_pty(&dir, term, listener, size, backend, shell).unwrap()
+            super::spawn_pty(&dir, term, listener, size, source).unwrap()
         };
         let (local, _, pid) = spawn(None);
         let pid = pid.expect("the local shell's process");
@@ -3195,8 +3565,7 @@ mod tests {
                 width: 320,
                 height: 64,
             },
-            Some(backend),
-            || ("/bin/sh".to_string(), Vec::new()),
+            super::LocalShellSource::Backend(backend),
         )
         .unwrap();
 
@@ -4229,6 +4598,190 @@ mod tests {
             geometry.cell_at(point(px(0.), px(0.))),
             (0, 0, Side::Left)
         ));
+    }
+
+    /// A paste queued during the shell lookup keeps its text and is encoded
+    /// when it is flushed, with the bracketed-paste mode in effect then.
+    #[test]
+    fn a_paste_buffered_for_the_shell_lookup_is_encoded_when_it_is_flushed() {
+        use super::{Pending, PendingItem, paste_bytes};
+
+        let mut pending = Pending::default();
+        pending.push_paste("one\ntwo".to_string());
+        pending.push_input(b"x".to_vec());
+        assert_eq!(
+            pending.take(),
+            vec![
+                PendingItem::Paste("one\ntwo".to_string()),
+                PendingItem::Input(b"x".to_vec()),
+            ]
+        );
+
+        let bracketed = paste_bytes("one\ntwo", true);
+        assert!(bracketed.starts_with(b"\x1b[200~"));
+        assert!(bracketed.ends_with(b"\x1b[201~"));
+        assert!(
+            std::str::from_utf8(&bracketed)
+                .unwrap()
+                .contains("one\ntwo"),
+            "the whole paste stays inside the bracket"
+        );
+        assert_eq!(paste_bytes("one\r\ntwo\n", false), b"one\rtwo\r");
+    }
+
+    /// A multi-line paste buffered while the chosen shell was looked up
+    /// waits for the shell's startup output to switch bracketed paste on, so
+    /// its lines stay inside the bracket instead of becoming Return presses.
+    #[test]
+    fn a_buffered_paste_waits_for_bracketed_paste_before_it_is_encoded() {
+        use super::{Pending, PendingItem, StartupPastes, paste_bytes};
+        use rio_vt::crosswords::Mode;
+        use std::time::Instant;
+
+        let start = Instant::now();
+        let mut pending = Pending::default();
+        pending.push_paste("one\ntwo".to_string());
+        pending.push_paste("three\nfour".to_string());
+        let mut pastes = StartupPastes::default();
+        for item in pending.take() {
+            match item {
+                PendingItem::Paste(text) => pastes.push_paste(text, start),
+                other => panic!("expected only pastes, got {other:?}"),
+            }
+        }
+
+        let term = term_with(b"\x1b[?2004h");
+        let mode = term.mode();
+        assert!(mode.contains(Mode::BRACKETED_PASTE));
+        let flushed = pastes.take_ready(mode, start);
+        assert_eq!(flushed.len(), 2, "both pastes, in arrival order");
+        assert_eq!(flushed[0], paste_bytes("one\ntwo", true));
+        assert_eq!(flushed[1], paste_bytes("three\nfour", true));
+        let wrapped = String::from_utf8(flushed[0].clone()).unwrap();
+        assert!(wrapped.starts_with("\x1b[200~"));
+        assert!(wrapped.ends_with("\x1b[201~"));
+        assert!(
+            wrapped.contains("one\ntwo"),
+            "lines stay inside the bracket"
+        );
+        assert!(!wrapped.contains('\r'), "no line became a Return press");
+        assert!(pastes.take_ready(mode, start).is_empty(), "sent once");
+    }
+
+    /// A shell that never switches bracketed paste on still gets its
+    /// buffered paste once the elapsed-time fallback has passed, encoded
+    /// for the mode it left on, and exactly once.
+    #[test]
+    fn a_buffered_paste_is_delivered_after_the_bounded_fallback() {
+        use super::{STARTUP_PASTE_FALLBACK, StartupPastes, paste_bytes};
+        use rio_vt::crosswords::Mode;
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        let mut pastes = StartupPastes::default();
+        pastes.push_paste("one\ntwo".to_string(), start);
+        let term = term_with(b"prompt$ ");
+        let mode = term.mode();
+        assert!(!mode.contains(Mode::BRACKETED_PASTE));
+        assert!(pastes.take_ready(mode, start).is_empty(), "held at once");
+        assert!(
+            pastes
+                .take_ready(
+                    mode,
+                    start + STARTUP_PASTE_FALLBACK - Duration::from_millis(1)
+                )
+                .is_empty(),
+            "held before the deadline"
+        );
+        assert_eq!(
+            pastes.take_ready(mode, start + STARTUP_PASTE_FALLBACK),
+            vec![paste_bytes("one\ntwo", false)],
+            "delivered once at the deadline"
+        );
+        assert!(
+            pastes
+                .take_ready(mode, start + STARTUP_PASTE_FALLBACK)
+                .is_empty(),
+            "delivered only once"
+        );
+    }
+
+    /// Input and later pastes that arrive after a deferred startup paste
+    /// wait behind it, and drain in arrival order once it is ready.
+    #[test]
+    fn input_after_a_deferred_paste_stays_behind_it_in_arrival_order() {
+        use super::{StartupPastes, paste_bytes};
+        use rio_vt::crosswords::Mode;
+        use std::time::Instant;
+
+        let start = Instant::now();
+        let mut pastes = StartupPastes::default();
+        pastes.push_paste("one\ntwo".to_string(), start);
+        pastes.push_input(b"\r".to_vec());
+        pastes.push_paste("three\nfour".to_string(), start);
+        let term = term_with(b"\x1b[?2004h");
+        let mode = term.mode();
+        assert!(mode.contains(Mode::BRACKETED_PASTE));
+        assert_eq!(
+            pastes.take_ready(mode, start),
+            vec![
+                paste_bytes("one\ntwo", true),
+                b"\r".to_vec(),
+                paste_bytes("three\nfour", true),
+            ],
+            "the paste is drained before the input that followed it"
+        );
+    }
+
+    /// A deferred startup paste is discarded when the shell exits before it
+    /// is drained, so it is never sent to a dead PTY.
+    #[test]
+    fn a_deferred_paste_is_discarded_when_the_shell_exits_first() {
+        use super::{STARTUP_PASTE_FALLBACK, StartupPastes};
+        use std::time::Instant;
+
+        let start = Instant::now();
+        let mut pastes = StartupPastes::default();
+        pastes.push_paste("one\ntwo".to_string(), start);
+        pastes.discard();
+        let term = term_with(b"prompt$ ");
+        let mode = term.mode();
+        assert!(
+            pastes
+                .take_ready(mode, start + STARTUP_PASTE_FALLBACK)
+                .is_empty(),
+            "the exited shell's paste was still delivered"
+        );
+    }
+
+    /// Input given while the chosen shell's lookup is off the main thread is
+    /// kept for its PTY, not discarded; only a pane whose shell failed to
+    /// start has nowhere to put it.
+    #[test]
+    fn input_waits_while_the_chosen_shell_is_looked_up_and_goes_nowhere_after_a_failure() {
+        use super::{Pending, PendingItem, Sink, input_sink};
+
+        assert_eq!(input_sink(false, false, false), Sink::Buffer);
+        assert_eq!(input_sink(false, false, true), Sink::Nowhere);
+        assert_eq!(input_sink(true, false, false), Sink::Pty);
+        assert_eq!(input_sink(false, true, false), Sink::Relay);
+
+        // What waits keeps its order: typed input before a dropped path is
+        // flushed before it, and the paths are escaped only once the shell's
+        // dialect is known.
+        let mut pending = Pending::default();
+        pending.push_input(b"ls\r".to_vec());
+        pending.push_paths(vec![std::path::PathBuf::from("/tmp/a b")]);
+        pending.push_input(b"x".to_vec());
+        assert_eq!(
+            pending.take(),
+            vec![
+                PendingItem::Input(b"ls\r".to_vec()),
+                PendingItem::Paths(vec![std::path::PathBuf::from("/tmp/a b")]),
+                PendingItem::Input(b"x".to_vec()),
+            ]
+        );
+        assert!(pending.take().is_empty(), "flushed once");
     }
 }
 
