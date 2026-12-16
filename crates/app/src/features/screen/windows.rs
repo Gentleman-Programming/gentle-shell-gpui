@@ -32,7 +32,7 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement,
+    CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement,
     IUIAutomationLegacyIAccessiblePattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
     UIA_ButtonControlTypeId as UIA_BUTTON, UIA_CONTROLTYPE_ID,
     UIA_ComboBoxControlTypeId as UIA_COMBO_BOX, UIA_CustomControlTypeId as UIA_CUSTOM,
@@ -231,9 +231,10 @@ fn refine_at(
 }
 
 /// `w`'s app's focused element and whether it is the default button.
-/// `None` when it can't be read.
+/// `None` when it can't be read. Uses the client that takes the 500 ms
+/// connection and transaction bounds, like `element_at`.
 pub fn focused_in(w: &Window) -> Option<Focus> {
-    with_automation(&CUIAutomation, |automation, _| {
+    with_automation(&CUIAutomation8, |automation, _| {
         // SAFETY: the client is live in this thread's COM apartment.
         let current = unsafe { automation.GetFocusedElement() }.ok()?;
         if !belongs_to(&current, w.pid)? {
