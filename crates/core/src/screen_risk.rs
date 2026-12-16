@@ -1,6 +1,7 @@
 //! Which desktop-control inputs need the user's confirmation first: a click
 //! or key that activates a detected risky action, or Return in a message
-//! composer. Missing accessibility data is not itself a risk signal.
+//! composer. An input that may press something on a target that can't be
+//! read needs confirmation too ([`Risk::Unreadable`]).
 //! Ported from Gentle Dot's risk rules, with neutral roles
 //! the platform readers (macOS AX, Windows UI Automation, Linux AT-SPI) map
 //! theirs to, and a structured [`Risk`] the app words in the user's language.
@@ -131,7 +132,7 @@ pub enum Risk {
     /// A key chord that deletes whatever is selected (Delete, or
     /// cmd+Backspace, which moves files to the Trash on macOS), as written.
     DeleteKey { keys: String },
-    /// Older CLI clients can still send an explicit unreadable risk over IPC.
+    /// It may press something, but the target can't be read.
     Unreadable,
 }
 
@@ -245,23 +246,25 @@ fn risky_return(focus: &Focus) -> Option<Risk> {
 /// Why `act` needs a confirmation, or `None` when it doesn't.
 pub fn assess(act: Act<'_>) -> Option<Risk> {
     match act {
-        Act::Click(chain) => risky_click(chain?),
-        Act::Return(focus) => risky_return(focus?),
-        Act::Space(focus) => risky_space(focus?),
-        Act::Type(text, focus) => {
-            let focus = focus?;
-            text.contains('\n')
-                .then(|| risky_return(focus))
-                .flatten()
-                .or_else(|| text.contains(' ').then(|| risky_space(focus)).flatten())
-        }
+        Act::Click(None) | Act::Return(None) | Act::Space(None) => Some(Risk::Unreadable),
+        Act::Click(Some(chain)) => risky_click(chain),
+        Act::Return(Some(focus)) => risky_return(focus),
+        Act::Space(Some(focus)) => risky_space(focus),
+        // Return or Space typed into something unread.
+        Act::Type(text, None) => text.contains(['\n', ' ']).then_some(Risk::Unreadable),
+        Act::Type(text, Some(focus)) => text
+            .contains('\n')
+            .then(|| risky_return(focus))
+            .flatten()
+            .or_else(|| text.contains(' ').then(|| risky_space(focus)).flatten()),
         Act::Other => None,
     }
 }
 
 /// The risk of a `gentle-screen` input op, given what the platform reader
 /// saw: the element under the click point (then its ancestors) and the
-/// focused element. `None` gives no evidence about the target.
+/// focused element. `None` (nothing read) makes an input that may press
+/// something [`Risk::Unreadable`].
 /// Keys: Return or Space in any chord (`ctrl+enter` sends too) are checked.
 pub fn op_risk(
     op: &crate::screen::Op,
@@ -376,12 +379,14 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_controls_alone_do_not_require_confirmation() {
-        assert_eq!(assess(Act::Click(None)), None);
-        assert_eq!(assess(Act::Return(None)), None);
-        assert_eq!(assess(Act::Space(None)), None);
-        assert_eq!(assess(Act::Type("hi\n", None)), None);
-        assert_eq!(assess(Act::Type("hi there", None)), None);
+    fn input_on_a_target_that_cant_be_read_needs_confirmation() {
+        assert_eq!(assess(Act::Click(None)), Some(Risk::Unreadable));
+        assert_eq!(assess(Act::Return(None)), Some(Risk::Unreadable));
+        assert_eq!(assess(Act::Space(None)), Some(Risk::Unreadable));
+        assert_eq!(assess(Act::Type("hi\n", None)), Some(Risk::Unreadable));
+        assert_eq!(assess(Act::Type("hi there", None)), Some(Risk::Unreadable));
+        // A single word presses nothing, whatever has the focus.
+        assert_eq!(assess(Act::Type("hello", None)), None);
     }
 
     #[test]
@@ -506,15 +511,22 @@ mod op_tests {
     }
 
     #[test]
-    fn unread_clicks_and_keys_do_not_imply_risk() {
+    fn unread_clicks_and_pressing_keys_need_confirmation() {
         for line in [
             "click 1 10 10",
             "key 1 tab enter",
             "key 1 ctrl+enter",
             "key 1 space",
         ] {
-            assert_eq!(op_risk(&op(line), None, None), None, "{line}");
+            assert_eq!(
+                op_risk(&op(line), None, None),
+                Some(Risk::Unreadable),
+                "{line}"
+            );
         }
+        // Keys that press nothing and scrolling don't.
+        assert_eq!(op_risk(&op("key 1 tab"), None, None), None);
+        assert_eq!(op_risk(&op("scroll 1 300"), None, None), None);
     }
 
     #[test]

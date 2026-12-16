@@ -259,7 +259,7 @@ mod tests {
     }
 
     #[test]
-    fn unresolved_or_incomplete_hits_do_not_invent_risk() {
+    fn unresolved_or_incomplete_hits_are_unreadable_not_risky() {
         let root = node(Role::Container, "", &[1]);
         let button = node(Role::Button, "Open", &[]);
         for hit in [
@@ -281,11 +281,11 @@ mod tests {
         ] {
             let chain = resolve(&[root, hit], &[], None);
             assert!(chain.is_none());
-            assert_eq!(risk(chain.as_deref()), None);
+            assert_eq!(risk(chain.as_deref()), Some(Risk::Unreadable));
         }
         assert_eq!(
             risk(resolve(&[root, button], &[], Some(1)).as_deref()),
-            None
+            Some(Risk::Unreadable)
         );
         let unknown_inner = [
             root,
@@ -304,7 +304,10 @@ mod tests {
         ];
         let cycle = [node(Role::Container, "", &[0])];
         for tree in [&unknown_inner[..], &overlap, &unmeasurable, &cycle] {
-            assert_eq!(risk(resolve(tree, &[], None).as_deref()), None);
+            assert_eq!(
+                risk(resolve(tree, &[], None).as_deref()),
+                Some(Risk::Unreadable)
+            );
         }
     }
 
