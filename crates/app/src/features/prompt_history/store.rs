@@ -35,6 +35,20 @@ const HIDDEN: &str = "hidden.json";
 /// own timing, as before.
 static WRITES: Mutex<()> = Mutex::new(());
 
+/// Run `f` under [`WRITES`]: a caller that already holds it must not call
+/// in, and `init::before_capture` runs before [`append_capture`] takes it.
+pub(super) fn with_writes<T>(f: impl FnOnce() -> T) -> T {
+    let _guard = lock_writes();
+    f()
+}
+
+/// Hold [`WRITES`], a poisoned lock included.
+fn lock_writes() -> std::sync::MutexGuard<'static, ()> {
+    WRITES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// The lock of one store's hide list, held across a whole update so two
 /// concurrent hides never lose a tombstone.
 static HIDE_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
@@ -104,6 +118,11 @@ pub(super) fn capture_file(dir: &Path) -> PathBuf {
 /// Append one line to a file only this user can read, in a folder only
 /// this user can open.
 fn append_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    append_with(path, |file| file.write_all(bytes))
+}
+
+/// The same with the write of `write`, which starts from an append handle.
+fn append_with(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         create_private_dir(parent)?;
     }
@@ -115,7 +134,14 @@ fn append_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
         options.mode(0o600);
     }
     let mut file = options.open(path)?;
-    file.write_all(bytes)
+    // A failed write leaves what it wrote: a torn line the next record
+    // would join, so the handle goes first and the tail is cut.
+    if let Err(err) = write(&mut file) {
+        drop(file);
+        trim_torn_tail(path);
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// A folder tree only this user can open.
@@ -414,6 +440,9 @@ pub(super) struct Sweep {
 /// be listed holds nothing, a file that cannot be read or rewritten is
 /// counted, and one that is gone is skipped.
 pub(super) fn sweep(root: &Path, scope: Scope, cwd: &Path, text: &str) -> Sweep {
+    // The files are listed under the lock, so nothing lands between the
+    // listing and the rewrites.
+    let _guard = lock_writes();
     let files = match scope {
         Scope::Project => jsonl_files(&project_dir(root, cwd)).unwrap_or_default(),
         Scope::Global => {
@@ -426,15 +455,19 @@ pub(super) fn sweep(root: &Path, scope: Scope, cwd: &Path, text: &str) -> Sweep 
             files
         }
     };
-    sweep_paths(files, &identity::identity(text))
+    sweep_unlocked(files, &identity::identity(text))
+}
+
+#[cfg(test)]
+/// [`sweep_unlocked`] under [`WRITES`].
+fn sweep_paths(paths: Vec<PathBuf>, key: &str) -> Sweep {
+    with_writes(|| sweep_unlocked(paths, key))
 }
 
 /// Sweep each file; a missing one is skipped and any other failure counted.
-fn sweep_paths(paths: Vec<PathBuf>, key: &str) -> Sweep {
+/// The caller holds [`WRITES`].
+fn sweep_unlocked(paths: Vec<PathBuf>, key: &str) -> Sweep {
     let mut sweep = Sweep::default();
-    let _guard = WRITES
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     for path in paths {
         match sweep_file(&path, key) {
             Ok(0) => {}
@@ -554,6 +587,7 @@ fn hidden_list(root: &Path) -> io::Result<Vec<String>> {
         Err(_) => return Err(io::Error::other("the hide list cannot be read")),
     };
     let Value::Array(items) = serde_json::from_str(&raw)
+        .or_else(|_| serde_json::from_str(&replace_lone_surrogates(&raw)))
         .map_err(|_| io::Error::other("the hide list is not an array"))?
     else {
         return Err(io::Error::other("the hide list is not an array"));
@@ -567,6 +601,53 @@ fn hidden_list(root: &Path) -> io::Result<Vec<String>> {
                 .ok_or_else(|| io::Error::other("the hide list holds something else than a key"))
         })
         .collect()
+}
+
+/// `raw` with every lone surrogate escape replaced by `\ufffd`, scanned
+/// escape by escape: a high surrogate (`\uD800`–`\uDBFF`) followed at
+/// once by a low one (`\uDC00`–`\uDFFF`) is a pair, kept as it is; a
+/// high one without a low one after it, or a low one without a high one
+/// before it, is lone. The parser refuses a lone escape.
+fn replace_lone_surrogates(raw: &str) -> String {
+    const ESCAPE: usize = 6;
+    const HIGH: std::ops::RangeInclusive<u32> = 0xD800..=0xDBFF;
+    const LOW: std::ops::RangeInclusive<u32> = 0xDC00..=0xDFFF;
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let code = escape_at(&bytes[at..]);
+        let pair = code.is_some_and(|code| {
+            HIGH.contains(&code)
+                && escape_at(&bytes[at + ESCAPE..]).is_some_and(|low| LOW.contains(&low))
+        });
+        let lone = match code {
+            Some(code) if LOW.contains(&code) => true,
+            Some(code) if HIGH.contains(&code) => !pair,
+            _ => false,
+        };
+        if pair {
+            out.extend_from_slice(&bytes[at..at + 2 * ESCAPE]);
+            at += 2 * ESCAPE;
+        } else if lone {
+            out.extend_from_slice(b"\\ufffd");
+            at += ESCAPE;
+        } else {
+            out.push(bytes[at]);
+            at += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// The code of the `\uXXXX` escape `bytes` starts with.
+fn escape_at(bytes: &[u8]) -> Option<u32> {
+    const ESCAPE: usize = 6;
+    bytes
+        .get(..ESCAPE)
+        .filter(|head| head.starts_with(b"\\u"))
+        .and_then(|head| std::str::from_utf8(&head[2..]).ok())
+        .and_then(|digits| u32::from_str_radix(digits, 16).ok())
 }
 
 /// `hidden.json`: the keys of deleted prompts, when the file can be trusted.
@@ -1546,6 +1627,90 @@ mod tests {
             panic!("trusted")
         };
         assert_eq!(hidden.len(), 2);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_append_leaves_no_torn_line_for_the_next_one_to_join() {
+        let root = temp("torn-root");
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("capture.jsonl");
+        let head = entry_line(1.0, "first", Some(1.0));
+        fs::write(&file, &head).unwrap();
+
+        let result = append_with(&file, |file| {
+            file.write_all(b"{\"v\":1,\"text\":\"sec")?;
+            Err::<(), _>(io::Error::other("short write"))
+        });
+
+        assert!(result.is_err(), "the failure is the caller's");
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            head,
+            "the torn line is trimmed away"
+        );
+        append_bytes(&file, entry_line(1.0, "second", Some(2.0)).as_bytes()).unwrap();
+        assert_eq!(
+            read_records(&file)
+                .into_iter()
+                .map(|record| record.text)
+                .collect::<Vec<_>>(),
+            ["first", "second"],
+            "the next record stands on its own line"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_lone_surrogate_escape_in_the_hide_list_reads_as_its_replacement() {
+        let root = temp("lone-surrogate");
+        fs::create_dir_all(&root).unwrap();
+
+        fs::write(root.join(HIDDEN), r#"["\ud83dabc"]"#).unwrap();
+        assert_eq!(
+            read_hidden(&root),
+            Hidden::Trusted(HashSet::from(["\u{fffd}abc".to_string()])),
+            "trusted, with the lossy key"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join(HIDDEN)).unwrap(),
+            r#"["\ud83dabc"]"#,
+            "the reader rewrites nothing"
+        );
+
+        fs::write(root.join(HIDDEN), r#"["\ud83d\ude00", "abc"]"#).unwrap();
+        assert_eq!(
+            read_hidden(&root),
+            Hidden::Trusted(HashSet::from(["\u{1f600}".to_string(), "abc".to_string()])),
+            "a surrogate pair is left alone"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_surrogate_pair_survives_the_rewrite_next_to_a_lone_surrogate() {
+        assert_eq!(
+            replace_lone_surrogates(r#""\ud83d\ude00""#),
+            r#""\ud83d\ude00""#,
+            "a well-formed pair stays as it is"
+        );
+        assert_eq!(
+            replace_lone_surrogates(r#""\ud83d\ud83dabc""#),
+            r#""\ufffd\ufffdabc""#,
+            "a high surrogate without a low one is lone"
+        );
+
+        let root = temp("paired-surrogate");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join(HIDDEN), r#"["\ud83dabc", "\ud83d\ude00"]"#).unwrap();
+        assert_eq!(
+            read_hidden(&root),
+            Hidden::Trusted(HashSet::from([
+                "\u{fffd}abc".to_string(),
+                "\u{1f600}".to_string()
+            ])),
+            "the lone escape is replaced, the pair beside it stays"
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 
