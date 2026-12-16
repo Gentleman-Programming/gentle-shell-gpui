@@ -151,9 +151,10 @@ pub(super) struct Readings {
 }
 
 impl Readings {
-    /// The line's first reading, whichever bucket holds it.
+    /// The line's first reading as written, whichever bucket holds it. A
+    /// guess is none of a row's offer: the joins read the separator bucket.
     fn first(&self) -> Option<(usize, usize)> {
-        [&self.paths, &self.guesses, &self.repo_root]
+        [&self.paths, &self.repo_root]
             .into_iter()
             .flatten()
             .copied()
@@ -168,29 +169,76 @@ pub(super) fn cut(text: &[char]) -> Readings {
     let mut readings = Readings::default();
     let string: String = text.iter().collect();
     if string.contains(['/', '\\']) {
-        readings
-            .paths
-            .extend(PATH.find_iter(&string).filter_map(|found| {
-                let mut from = string[..found.start()].chars().count();
-                let path = found.as_str();
-                let mut to = from + path.chars().count();
-                // 'psql:/a.sql': a word's last letter is no drive, and a match
-                // inside a URL scheme is no path.
-                let drive = path.starts_with(|c: char| c.is_ascii_alphabetic())
-                    && path[1..].starts_with(':');
-                let word =
-                    from > 0 && (text[from - 1] == '_' || text[from - 1].is_ascii_alphanumeric());
-                if (drive && word) || SCHEME.is_match(&string[..found.start()]) {
-                    return None;
+        let mut previous_end = 0;
+        for found in PATH.find_iter(&string) {
+            let mut from = string[..found.start()].chars().count();
+            let path = found.as_str();
+            let mut to = from + path.chars().count();
+            let end = to;
+            // 'psql:/a.sql': a word's last letter is no drive, and a match
+            // inside a URL scheme is no path.
+            let drive =
+                path.starts_with(|c: char| c.is_ascii_alphabetic()) && path[1..].starts_with(':');
+            let word =
+                from > 0 && (text[from - 1] == '_' || text[from - 1].is_ascii_alphanumeric());
+            if SCHEME.is_match(&string[..found.start()]) {
+                previous_end = end;
+                continue;
+            }
+            while from < to && LEADS.contains(&text[from]) {
+                from += 1;
+            }
+            while to > from && TRAILS.contains(&text[to - 1]) {
+                to -= 1;
+            }
+            // S7: a word-glued drive is read no lower than the end of the
+            // previous match (Orca's `previousMatchEnd`).
+            let floor = previous_end.max(1);
+            previous_end = end;
+            if from >= to {
+                continue;
+            }
+            if drive && word {
+                // S7 (Orca's `readWordGluedDriveRange`): `-IC:\x`, `fooC:\y`.
+                if let Some(start) = from.checked_sub(2).filter(|&s| s >= floor) {
+                    guess(&mut readings, (start, to));
                 }
-                while from < to && LEADS.contains(&text[from]) {
-                    from += 1;
-                }
-                while to > from && TRAILS.contains(&text[to - 1]) {
-                    to -= 1;
-                }
-                (from < to).then_some((from, to))
-            }));
+                continue;
+            }
+            readings.paths.push((from, to));
+            // S7 (Orca's `trimGluedNonAsciiProse`): prose above U+007F glued
+            // to the end is cut, when a letter or a digit precedes the cut.
+            let mut cut = to;
+            while cut > from && text[cut - 1] as u32 > 0x7F {
+                cut -= 1;
+            }
+            if cut < to && cut > from && text[cut - 1].is_ascii_alphanumeric() {
+                guess(&mut readings, (from, cut));
+            }
+            // S7 (Orca's `trimLeadingGluedCjkProse`): a run of CJK prose at
+            // the start is cut, when a letter, a digit, a dot or an
+            // underscore follows. The body keeps its own CJK characters.
+            let mut start = from;
+            while start < to && is_cjk(text[start]) {
+                start += 1;
+            }
+            if start > from && start < to && starts_a_path(text[start]) {
+                guess(&mut readings, (start, to));
+            }
+            // S7 (Orca's `readScopedPackageRange`): `@scope/pkg` is read
+            // from the `@`, after whitespace, an opener, a quote or the
+            // row's start, and not when a dot follows.
+            let scoped = from
+                .checked_sub(1)
+                .is_some_and(|at| text[at] == '@' && text[from] != '.');
+            if scoped
+                && from
+                    .checked_sub(2)
+                    .is_none_or(|at| text[at].is_whitespace() || LEADS.contains(&text[at]))
+            {
+                guess(&mut readings, (from - 1, to));
+            }
+        }
     }
     // S6: the paths of a git diff's header, read against the repository's
     // root (Orca's `readGitDiffUnprefixedRange`): a line that starts with
@@ -302,6 +350,30 @@ const GIT_PREFIX: [char; 8] = ['a', 'b', 'c', 'i', 'o', 'w', '1', '2'];
 const LEADS: [char; 5] = ['(', '[', '{', '"', '\''];
 const TRAILS: [char; 9] = [')', ']', '}', '"', '\'', ',', ';', '.', ':'];
 
+/// S7: whether `c` starts the path CJK prose glued to: a letter, a digit,
+/// a dot or an underscore (Orca's `trimLeadingGluedCjkProse`).
+fn starts_a_path(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '_')
+}
+
+/// S7: a guess around a match is one reading: one equal to a reading as
+/// written, or to a guess already made, would link the same cells twice.
+fn guess(readings: &mut Readings, range: (usize, usize)) {
+    let known = readings.paths.contains(&range) || readings.guesses.contains(&range);
+    if !known {
+        readings.guesses.push(range);
+    }
+}
+
+/// S7: a CJK character: the CJK punctuation, Hiragana, Katakana, Han and
+/// the fullwidth forms, as Orca's `trimLeadingGluedCjkProse` cuts them.
+fn is_cjk(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3000..=0x30FF | 0x4E00..=0x9FFF | 0xAC00..=0xD7A3 | 0xFF00..=0xFFEF
+    )
+}
+
 /// Whether the file is a web page.
 fn is_web_page(path: &Path) -> bool {
     path.extension()
@@ -337,6 +409,11 @@ pub(super) fn spans(
     let readings: Vec<Readings> = lines.iter().map(|line| cut(&line.text)).collect();
     for (line, readings) in lines.iter().zip(&readings) {
         for reading in &readings.paths {
+            link(&mut spans, line, *reading, folders, None, home, seen);
+        }
+        // S7: a reading around a match is a link the same way: only when
+        // the disk says so.
+        for reading in &readings.guesses {
             link(&mut spans, line, *reading, folders, None, home, seen);
         }
         // S6: a diff header's path is read against the root alone: no root,
@@ -1316,5 +1393,124 @@ mod tests {
         assert_eq!(spans[0].path, root.join("src/main.rs"));
         assert_eq!(spans[0].parts, [(0, 6, 11)]);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// What a line's readings guess, as written.
+    fn guessed(text: &str) -> Vec<String> {
+        let chars: Vec<char> = text.chars().collect();
+        cut(&chars)
+            .guesses
+            .iter()
+            .map(|&(s, e)| chars[s..e].iter().collect())
+            .collect()
+    }
+
+    /// S7: CJK prose glued to a path (Orca's `trimGluedNonAsciiProse` and
+    /// `trimLeadingGluedCjkProse`): prose above U+007F at the end is cut
+    /// when a letter or a digit precedes the cut, and a run of CJK prose at
+    /// the start is cut when a letter, a digit, a dot or an underscore
+    /// follows. The reading as written stays; the guess is narrower.
+    #[test]
+    fn cjk_prose_glued_to_a_path_is_cut_into_a_guess() {
+        assert_eq!(shown("见src/a.rs"), ["见src/a.rs"]);
+        assert_eq!(guessed("见src/a.rs"), ["src/a.rs"]);
+        assert_eq!(guessed("src/a.rs见"), ["src/a.rs"]);
+        assert_eq!(guessed("src/a.rs见，更多"), ["src/a.rs"]);
+        assert_eq!(guessed("のsrc/a.rs"), ["src/a.rs"]);
+        assert_eq!(guessed("\u{D55C}src/a.rs"), ["src/a.rs"]);
+        assert_eq!(guessed("src/ab.rs了，更多"), ["src/ab.rs"]);
+        // Prose on both sides: one guess per side.
+        assert_eq!(guessed("见src/a.rs了"), ["见src/a.rs", "src/a.rs了"]);
+        // Nothing that starts a path follows the leading prose; nothing
+        // but a letter or a digit precedes the trailing cut.
+        assert_eq!(guessed("见/src/a.rs"), Vec::<String>::new());
+        assert_eq!(guessed("src/a.rs-见"), Vec::<String>::new());
+        // The CJK characters the path's body already keeps are no prose.
+        assert_eq!(shown("src/a\u{30FB}b.rs"), ["src/a\u{30FB}b.rs"]);
+        assert_eq!(guessed("src/a\u{30FB}b.rs"), Vec::<String>::new());
+        assert_eq!(shown("error at src/a.rs now"), ["src/a.rs"]);
+        assert!(guessed("error at src/a.rs now").is_empty());
+    }
+
+    /// S7: a guess is a link only when the disk says so: a path glued to
+    /// CJK prose links as its guess, on the guess's cells, while the reading
+    /// as written (with the prose) names nothing.
+    #[test]
+    fn a_path_glued_to_cjk_prose_links_as_its_guess() {
+        let dir = folder("cjk", &["src/a.rs"]);
+        let mut seen = HashMap::new();
+        let spans = spans(
+            &[line("见src/a.rs")],
+            std::slice::from_ref(&dir),
+            None,
+            None,
+            &mut seen,
+        );
+        assert_eq!(spans.len(), 1, "one link, not one per reading");
+        assert_eq!(spans[0].path, dir.join("src/a.rs"));
+        assert_eq!(spans[0].parts, [(0, 1, 8)], "the guess's cells alone");
+        assert!(
+            linked("src/missing.rs见", &dir).is_empty(),
+            "a guess that is not on disk is no link"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S7: `@scope/pkg`, `@src/a.ts` (Orca's `readScopedPackageRange`): a
+    /// guess from the `@`, after whitespace, an opener, a quote or the row's
+    /// start, and not when a dot follows the `@`. A link only when a folder
+    /// so named exists; the `@` is on the link's cells.
+    #[test]
+    fn a_scope_or_relative_path_after_an_at_sign_is_a_guess() {
+        for (text, scope) in [
+            ("@src/a.ts", "@src/a.ts"),
+            ("see @scope/pkg", "@scope/pkg"),
+            ("(@src/a.ts)", "@src/a.ts"),
+            ("{@scope/pkg}", "@scope/pkg"),
+            ("'@src/a.ts'", "@src/a.ts"),
+        ] {
+            assert_eq!(guessed(text), [scope], "{text}");
+        }
+        assert_eq!(shown("@src/a.ts"), ["src/a.ts"]);
+        for text in ["a@src/a.ts", "x_@src/a.ts", "@./x.rs"] {
+            assert!(guessed(text).is_empty(), "{text}");
+        }
+
+        let dir = folder("scoped", &["@src/a.ts", "@scope/pkg"]);
+        assert_eq!(linked("@src/a.ts", &dir), [dir.join("@src/a.ts")]);
+        assert_eq!(linked("see (@scope/pkg)", &dir), [dir.join("@scope/pkg")]);
+        assert!(linked("@src/missing.ts", &dir).is_empty());
+        let mut seen = HashMap::new();
+        let spans = spans(
+            &[line("see @src/a.ts")],
+            std::slice::from_ref(&dir),
+            None,
+            None,
+            &mut seen,
+        );
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].parts, [(0, 4, 9)], "from the `@`");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S7: a drive glued to a word (`-IC:\x`, `fooC:\y`; Orca's
+    /// `readWordGluedDriveRange`): a guess from the character before the
+    /// drive letter, which is no reading as written, and no lower than the
+    /// second column (Orca's `max(1, previousMatchEnd)`). Such text names a
+    /// Windows path: only the range is read here.
+    #[test]
+    fn a_drive_glued_to_a_word_is_read_as_a_guess() {
+        assert_eq!(shown("cl -IC:\\x now"), Vec::<String>::new());
+        assert_eq!(
+            guessed("cl -IC:\\x now"),
+            ["-IC:\\x"],
+            "from the word character"
+        );
+        assert!(guessed("-IC:\\x").is_empty(), "no lower than column 1");
+        assert_eq!(guessed("fooC:\\y"), ["ooC:\\y"]);
+        assert_eq!(shown("a/b.rs fooC:\\y"), ["a/b.rs"]);
+        assert_eq!(guessed("a/b.rs fooC:\\y"), ["ooC:\\y"]);
+        assert!(guessed("C:\\y").is_empty(), "a drive on its own is a path");
+        assert_eq!(shown("C:\\y"), ["C:\\y"]);
     }
 }
