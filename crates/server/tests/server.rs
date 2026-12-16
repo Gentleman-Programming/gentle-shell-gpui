@@ -23,7 +23,7 @@ const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 /// `run` and `settle` with a run's start and end, `say` with the user's
 /// prompt "Fix the titles", `name` with the session named "Auth fixes",
 /// `crash` by exiting with 3, `env` with its `GENTLE_SHELL_SESSION`,
-/// `GENTLE_SHELL_PANE_TOKEN`, `PATH` and each `--append-system-prompt`
+/// `GENTLE_SHELL_PANE_TOKEN`, `GENTLE_SHELL_SERVER_DIR` (`dir`), `PATH` and each `--append-system-prompt`
 /// argument in order (`prompts`), `job` with a background job that runs
 /// and `jobend` with that job done, `latestart` with an `agent_start` a
 /// second after it was written, `held-turn` answering at once and starting
@@ -93,7 +93,7 @@ while IFS= read -r line; do
       cat oversized
       printf '"}\n'
       continue ;;
-    *'"type":"env"'*) data="{\"session\":\"$GENTLE_SHELL_SESSION\",\"token\":\"$GENTLE_SHELL_PANE_TOKEN\",\"path\":\"$PATH\",\"prompts\":[${prompts#,}]}" ;;
+    *'"type":"env"'*) data="{\"session\":\"$GENTLE_SHELL_SESSION\",\"token\":\"$GENTLE_SHELL_PANE_TOKEN\",\"dir\":\"$GENTLE_SHELL_SERVER_DIR\",\"path\":\"$PATH\",\"prompts\":[${prompts#,}]}" ;;
     *'"type":"no-state"'*) [ -d "$GENTLE_SHELL_SERVER_DIR" ] && : > "$GENTLE_SHELL_SERVER_DIR/no-state" ;;
     *'"type":"slow-state"'*) [ -d "$GENTLE_SHELL_SERVER_DIR" ] && : > "$GENTLE_SHELL_SERVER_DIR/slow-state" ;;
     *'"type":"get_state"'*)
@@ -8752,6 +8752,37 @@ fn every_agent_the_server_starts_is_told_how_to_split_its_pane() {
     assert_eq!(
         next(&client, "response")["record"]["data"]["prompts"],
         json!([checked_pane_guidance(&scratch)])
+    );
+}
+
+/// An agent is told its server's state folder, absolute: a managed
+/// install moves the agent's `HOME` and state folders, where `gentle-pane`
+/// would otherwise look for the server, and the agent runs elsewhere.
+#[test]
+fn every_agent_is_told_its_servers_state_folder_absolute() {
+    let scratch = Scratch::new("srvdir");
+    let project = scratch.project().join("project");
+    let mut command = scratch.command("stdio");
+    // Relative to the server's own folder: the agent runs in the project.
+    command
+        .current_dir(&scratch.0)
+        .env("GENTLE_SHELL_SERVER_DIR", "state");
+    let client = Scratch::greet(command).0;
+    client
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.send(&relay::attach(&session)).unwrap();
+    next(&client, "snapshot");
+    client
+        .send(&relay::request(&session, "p1", json!({"type": "env"})))
+        .unwrap();
+    assert_eq!(
+        next(&client, "response")["record"]["data"]["dir"],
+        scratch.0.join("state").to_str().unwrap()
     );
 }
 
