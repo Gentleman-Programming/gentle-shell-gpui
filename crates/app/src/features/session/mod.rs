@@ -1571,11 +1571,13 @@ impl SessionView {
     }
 
     /// Text selected in the composer, a dialog's field, the prompt history,
-    /// model or profile search field: the field copies it.
+    /// model or profile search field, or the history panel's search: the field
+    /// copies it.
     fn field_has_selection(&self, cx: &App) -> bool {
         self.composer.read(cx).is_copyable()
             || self.dialog_input.read(cx).is_copyable()
             || self.history_search.read(cx).is_copyable()
+            || self.history_panel_search.read(cx).is_copyable()
             || self.model_search.read(cx).is_copyable()
             || self.profile_search.read(cx).is_copyable()
     }
