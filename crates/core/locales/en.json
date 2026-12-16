@@ -3304,6 +3304,8 @@
   "setup.error.read": "Couldn't read",
   "setup.error.install": "Couldn't install",
   "setup.error.unpack": "Couldn't unpack",
+  "setup.error.unpack_developer_mode": "If this keeps happening, turn on Developer Mode in Windows Settings (System → For developers) and try again.",
+  "setup.error.unpack_link_skipped": "Skipped a link that points outside the archive or to nothing:",
   "setup.error.start": "Couldn't start",
   "setup.error.didnt_finish": "didn't finish:",
   "setup.error.failed_exit": "failed (exit code",
