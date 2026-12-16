@@ -20,11 +20,13 @@ use gpui_kit::component::input::{
     Editor, EditorState, InputEvent, Position, RangeDecoration, RangeDecorationCollection,
     RangeDecorationStyle,
 };
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{Selectable as _, WindowExt as _, h_flex};
 use gpui_kit::*;
 
 use super::{
-    Body, Editing, FileView, Highlight, Save, content_language, read, read_text, stamp_of,
+    Body, Detail, Editing, FileView, Highlight, Notice, Save, content_language, fits, next_session,
+    read, read_text, stamp_of,
 };
 use crate::shared::button::ActionButton;
 use crate::shared::language;
@@ -47,6 +49,9 @@ pub(super) struct Compare {
     recompute: Task<()>,
     /// Save, then go back to the diff (the leave dialog's Save).
     leave_on_save: bool,
+    /// Discard was chosen while a write was running: go back to the diff
+    /// when it settles, never before.
+    leave_when_settled: bool,
     _scroll: [Subscription; 2],
 }
 
@@ -87,9 +92,23 @@ fn private_diff_dir(parent: &Path, stem: &str) -> Result<PathBuf, String> {
     Err("could not allocate private compare directory".into())
 }
 
+/// `buffer` as git compares it with `head`. HEAD holds the blob as committed
+/// (LF) while a `text eol=crlf` or `autocrlf` checkout holds CRLF, which
+/// `git diff HEAD` reads back as LF; the same here, so only the changed
+/// lines differ. A HEAD that has CRs of its own is compared as it is. Only
+/// the comparison copy changes, never the buffer or the saved bytes.
+fn comparable<'a>(head: &str, buffer: &'a str) -> std::borrow::Cow<'a, str> {
+    if buffer.contains("\r\n") && !head.contains('\r') {
+        buffer.replace("\r\n", "\n").into()
+    } else {
+        buffer.into()
+    }
+}
+
 /// [`diff_texts`] with its temporary files inside a private child of `dir`.
 fn diff_in(dir: &Path, head: &str, buffer: &str, args: &[&str]) -> Result<Vec<Change>, String> {
     static NEXT: AtomicU32 = AtomicU32::new(0);
+    let buffer = &*comparable(head, buffer);
     if head == buffer {
         return Ok(Vec::new());
     }
@@ -151,6 +170,36 @@ fn editor(
         }
     });
     editor
+}
+
+/// Whether HEAD's blob (`git cat-file -s`'s output, `None` when git gave
+/// none: no such blob) is small enough to read.
+fn head_gate(len: Option<String>) -> Result<(), Notice> {
+    match len.and_then(|len| len.trim().parse::<u64>().ok()) {
+        Some(len) => fits(len, preview::FILE, true),
+        None => Ok(()),
+    }
+}
+
+/// What Edit here opens with, HEAD's text, the file's text and its size, or
+/// the notice for why it can't.
+fn edit_inputs(
+    head: Result<Option<String>, Notice>,
+    local: Result<(String, u64), Notice>,
+) -> Result<(String, String, u64), Notice> {
+    let head = head?.unwrap_or_default();
+    let (text, size) = local?;
+    Ok((head, text, size))
+}
+
+/// A notice as one line: its title, then what it says when that is plain text.
+fn notice_line(notice: &Notice, cx: &App) -> String {
+    let title = language::text(cx, notice.title);
+    match &notice.detail {
+        Detail::Text(text) => format!("{title}: {text}"),
+        Detail::Key(key) => format!("{title}: {}", language::text(cx, key)),
+        Detail::TooLarge { .. } => title,
+    }
 }
 
 impl Compare {
@@ -216,6 +265,7 @@ impl FileView {
                 .as_ref()
                 .is_some_and(|source| source.root.is_remote())
             && matches!(self.body, Body::Diff(_) | Body::Compare(_))
+            && !self.meta.link
             && self.edit_blocked().is_none()
     }
 
@@ -238,15 +288,30 @@ impl FileView {
             let loaded = cx
                 .background_executor()
                 .spawn(async move {
+                    let spec = format!("HEAD:./{}", source.rel);
                     // Untracked files and unborn branches have no HEAD text.
-                    let head = read(&source.root, &["show", &format!("HEAD:./{}", source.rel)]);
-                    (head, stamp_of(&path), read_text(&path, true))
+                    // Its size is asked first: never collect a blob past the
+                    // limit.
+                    let head = read(&source.root, &["cat-file", "-s", &spec])
+                        .and_then(head_gate)
+                        .and_then(|()| read(&source.root, &["show", &spec]));
+                    (edit_inputs(head, read_text(&path, true)), stamp_of(&path))
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
-                let (head, stamp, read) = loaded;
-                if let (Body::Diff(_), Ok((text, size)), Ok(head)) = (&this.body, read, head) {
-                    this.show_compare(head.unwrap_or_default(), text, size, stamp, window, cx);
+                let (inputs, stamp) = loaded;
+                if !matches!(this.body, Body::Diff(_)) {
+                    return;
+                }
+                match inputs {
+                    Ok((head, text, size)) => {
+                        this.show_compare(head, text, size, stamp, window, cx)
+                    }
+                    // The read-only diff stays; say why the editor didn't open.
+                    Err(notice) => {
+                        let why = notice_line(&notice, cx);
+                        window.push_notification(Notification::warning(why), cx);
+                    }
                 }
             });
         })
@@ -286,6 +351,7 @@ impl FileView {
             .get(self.current.unwrap_or(0))
             .map(Change::edit_line);
         self.edit = Some(Editing {
+            session: next_session(),
             saved: local.read(cx).text().clone(),
             dirty: stamp.is_none(),
             stamp,
@@ -314,6 +380,7 @@ impl FileView {
             mirror: ScrollMirror::default(),
             recompute: Task::ready(()),
             leave_on_save: false,
+            leave_when_settled: false,
         }));
         if let Some(line) = line {
             local.update(cx, |state, cx| {
@@ -458,6 +525,12 @@ impl FileView {
         let Body::Compare(compare) = &mut self.body else {
             return;
         };
+        if std::mem::take(&mut compare.leave_when_settled) {
+            if ok {
+                self.leave_edit_here_now(window, cx);
+            }
+            return;
+        }
         if !std::mem::take(&mut compare.leave_on_save) || !ok {
             return;
         }
@@ -477,7 +550,13 @@ impl FileView {
 
     /// Back to the read-only diff, loaded again from what is on disk now.
     fn leave_edit_here_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.body, Body::Compare(_)) {
+        let saving = self.edit.as_ref().is_some_and(|edit| edit.saving);
+        let Body::Compare(compare) = &mut self.body else {
+            return;
+        };
+        // The write still holds the buffer's snapshot: leave once it lands.
+        if saving {
+            compare.leave_when_settled = true;
             return;
         }
         self.edit = None;
@@ -802,6 +881,274 @@ mod tests {
             assert!(matches!(view.body, Body::Diff(_)));
             assert_eq!(view.stripe_marks(), read_only);
         });
+    }
+
+    #[test]
+    fn a_crlf_checkout_diffs_by_line_against_an_lf_head() {
+        // `*.txt text eol=crlf`: HEAD's blob has LF, the work tree CRLF, and
+        // `git diff HEAD` marks only the line that changed.
+        let found = diff_texts("a\nb\nc\n", "a\r\nB\r\nc\r\n", &[]).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].original_start, found[0].original_len), (2, 1));
+        assert_eq!((found[0].local_start, found[0].local_len), (2, 1));
+        // A missing final newline still counts as a change of that line.
+        let ends = diff_texts("a\nb", "a\r\nb\r\n", &[]).unwrap();
+        assert_eq!(ends.len(), 1);
+        assert_eq!((ends[0].original_start, ends[0].original_len), (2, 1));
+    }
+
+    #[gpui::test]
+    fn a_pending_save_protects_the_pane_even_when_the_buffer_is_back_to_disk(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::{Body, FileView, Save};
+        use crate::features::git;
+
+        let Some(dir) = git::tests::stat_dirty_repo("compare-save-pending") else {
+            return;
+        };
+        let path = dir.join("edit.txt");
+        let (root, file) = (dir.path().to_path_buf(), path.clone());
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let (view, window) =
+            cx.add_window_view(move |window, cx| FileView::diff(root, file, window, cx));
+        window.run_until_parked();
+        window.update(|window, cx| {
+            view.update(cx, |view, cx| view.toggle_edit_here(window, cx));
+        });
+        window.run_until_parked();
+        let local = view.read_with(window, |view, _| {
+            let Body::Compare(compare) = &view.body else {
+                panic!("expected an editable compare");
+            };
+            compare.local.clone()
+        });
+        window.update(|window, cx| {
+            local.update(cx, |editor, cx| editor.set_value("A\n", window, cx));
+            view.update(cx, |view, cx| {
+                view.refresh_dirty(cx);
+                view.save(&Save, window, cx);
+            });
+            // Undo to what is on disk while the write is still in flight.
+            local.update(cx, |editor, cx| editor.set_value("a\nc\nd\n", window, cx));
+            view.update(cx, |view, cx| view.refresh_dirty(cx));
+        });
+        view.read_with(window, |view, _| {
+            assert!(
+                view.has_unsaved(),
+                "the pane must stay protected until the write settles"
+            );
+        });
+        window.run_until_parked();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "A\n");
+    }
+
+    #[gpui::test]
+    fn discarding_waits_for_the_pending_save(cx: &mut gpui_kit::TestAppContext) {
+        use super::{Body, FileView, Save};
+        use crate::features::git;
+
+        let Some(dir) = git::tests::stat_dirty_repo("compare-discard-pending") else {
+            return;
+        };
+        let path = dir.join("edit.txt");
+        let (root, file) = (dir.path().to_path_buf(), path.clone());
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let (view, window) =
+            cx.add_window_view(move |window, cx| FileView::diff(root, file, window, cx));
+        window.run_until_parked();
+        window.update(|window, cx| {
+            view.update(cx, |view, cx| view.toggle_edit_here(window, cx));
+        });
+        window.run_until_parked();
+        let local = view.read_with(window, |view, _| {
+            let Body::Compare(compare) = &view.body else {
+                panic!("expected an editable compare");
+            };
+            compare.local.clone()
+        });
+        window.update(|window, cx| {
+            local.update(cx, |editor, cx| editor.set_value("A\n", window, cx));
+            view.update(cx, |view, cx| {
+                view.refresh_dirty(cx);
+                view.save(&Save, window, cx);
+                // Discard while the write runs: Edit here must not be dropped
+                // out from under it.
+                view.leave_edit_here_now(window, cx);
+                assert!(matches!(view.body, Body::Compare(_)));
+            });
+        });
+        window.run_until_parked();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "A\n");
+        view.read_with(window, |view, _| {
+            assert!(matches!(view.body, Body::Diff(_)));
+            assert!(!view.has_unsaved());
+        });
+    }
+
+    #[gpui::test]
+    fn a_save_from_another_editing_session_does_not_settle_this_one(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::{Body, FileView, Save};
+        use crate::features::git;
+
+        let Some(dir) = git::tests::stat_dirty_repo("compare-stale-session") else {
+            return;
+        };
+        let path = dir.join("edit.txt");
+        let (root, file) = (dir.path().to_path_buf(), path.clone());
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let (view, window) =
+            cx.add_window_view(move |window, cx| FileView::diff(root, file, window, cx));
+        window.run_until_parked();
+        window.update(|window, cx| {
+            view.update(cx, |view, cx| view.toggle_edit_here(window, cx));
+        });
+        window.run_until_parked();
+        let local = view.read_with(window, |view, _| {
+            let Body::Compare(compare) = &view.body else {
+                panic!("expected an editable compare");
+            };
+            compare.local.clone()
+        });
+        window.update(|window, cx| {
+            local.update(cx, |editor, cx| editor.set_value("A\n", window, cx));
+            view.update(cx, |view, cx| {
+                view.refresh_dirty(cx);
+                view.save(&Save, window, cx);
+                let (session, saved) = {
+                    let edit = view.edit.as_ref().unwrap();
+                    (edit.session, edit.saved.clone())
+                };
+                // A completion of some other session's write.
+                let other = local.read(cx).text().clone();
+                view.finish_save(session + 1, other, Ok(None), window, cx);
+                let edit = view.edit.as_ref().unwrap();
+                assert!(edit.saving);
+                assert!(edit.banner.is_none());
+                assert_eq!(edit.saved, saved);
+            });
+        });
+        window.run_until_parked();
+        view.read_with(window, |view, _| {
+            assert!(!view.edit.as_ref().unwrap().saving);
+        });
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn edit_here_is_not_offered_over_a_symlink_diff(cx: &mut gpui_kit::TestAppContext) {
+        use super::FileView;
+        use crate::features::git;
+
+        let Some(dir) = git::tests::stat_dirty_repo("compare-symlink") else {
+            return;
+        };
+        let git = |args: &[&str]| {
+            let ok = pi_rpc::command("git")
+                .current_dir(dir.path())
+                .args(args)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        let link = dir.join("link.txt");
+        std::os::unix::fs::symlink("same.txt", &link).unwrap();
+        git(&["add", "link.txt"]);
+        git(&["commit", "-q", "-m", "link"]);
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("edit.txt", &link).unwrap();
+        let root = dir.path().to_path_buf();
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let (view, window) =
+            cx.add_window_view(move |window, cx| FileView::diff(root, link, window, cx));
+        window.run_until_parked();
+        view.read_with(window, |view, _| {
+            assert!(!view.offers_edit_here());
+        });
+        // A regular file's diff still offers it.
+        let (root, file) = (dir.path().to_path_buf(), dir.join("edit.txt"));
+        let (view, window) =
+            cx.add_window_view(move |window, cx| FileView::diff(root, file, window, cx));
+        window.run_until_parked();
+        view.read_with(window, |view, _| {
+            assert!(view.offers_edit_here());
+        });
+    }
+
+    #[gpui::test]
+    fn choosing_lines_in_edit_here_keeps_the_inline_preference(cx: &mut gpui_kit::TestAppContext) {
+        use super::{FileView, Highlight};
+        use crate::features::git;
+
+        let Some(dir) = git::tests::stat_dirty_repo("compare-highlight-pref") else {
+            return;
+        };
+        let (root, path) = (dir.path().to_path_buf(), dir.join("edit.txt"));
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let (view, window) =
+            cx.add_window_view(move |window, cx| FileView::diff(root, path, window, cx));
+        window.run_until_parked();
+        window.update(|window, cx| {
+            view.update(cx, |view, cx| view.toggle_edit_here(window, cx));
+        });
+        window.run_until_parked();
+        view.read_with(window, |view, _| {
+            assert_eq!(view.highlight, Highlight::Words)
+        });
+        // Words and Characters draw as Lines in compare: picking Lines there
+        // is no change, and the read-only diff keeps Words.
+        window.update(|_, cx| {
+            view.update(cx, |view, cx| view.set_highlight(Highlight::Lines, cx));
+        });
+        view.read_with(window, |view, _| {
+            assert_eq!(view.highlight, Highlight::Words)
+        });
+    }
+
+    #[test]
+    fn a_head_blob_past_the_hard_limit_is_refused_before_it_is_read() {
+        use super::{edit_inputs, head_gate};
+        // 64 MiB is the hard limit of a file in the viewer.
+        assert!(head_gate(Some("67108865\n".into())).is_err());
+        assert!(head_gate(Some("67108864\n".into())).is_ok());
+        assert!(head_gate(Some("9\n".into())).is_ok());
+        // No blob (untracked file, unborn branch): nothing to refuse.
+        assert!(head_gate(None).is_ok());
+        assert!(head_gate(Some("not a size".into())).is_ok());
+        // A failed read of either side is the reason Edit here didn't open;
+        // an untracked file opens against an empty HEAD.
+        assert_eq!(
+            edit_inputs(Ok(None), Ok(("x\n".into(), 2))),
+            Ok((String::new(), "x\n".into(), 2))
+        );
+        assert!(
+            edit_inputs(
+                Ok(Some("h".into())),
+                Err(super::Notice::new(
+                    gpui_kit::assets::IconName::CircleAlert,
+                    "files.viewer.notice.unreadable",
+                    super::Detail::Text("gone".into()),
+                ))
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn highlighting_in_edit_here_reads_words_and_characters_as_lines() {
+        use crate::features::files::viewer::Highlight;
+        assert_eq!(Highlight::Words.in_compare(), Highlight::Lines);
+        assert_eq!(Highlight::Characters.in_compare(), Highlight::Lines);
+        assert_eq!(Highlight::Lines.in_compare(), Highlight::Lines);
+        assert_eq!(Highlight::None.in_compare(), Highlight::None);
     }
 
     #[test]

@@ -79,9 +79,9 @@ pub(super) fn open(origin: Entity<FileView>, main: AnyWindowHandle, cx: &mut App
         // even after the original pane is closed.
         let host = origin;
         cx.subscribe(&view, move |_, event: &FileViewEvent, cx| {
-            // Bring the main window forward, then let the pane's host act.
-            let _ = main.update(cx, |_, window, _| window.activate_window());
-            host.update(cx, |_, cx| cx.emit(event.clone()));
+            // The main window's own route opens the file; the pane's host
+            // only when there is none.
+            FileView::separate_event(&host, main, event, cx);
         })
         .detach();
         cx.new(|_| DiffWindow { view })
