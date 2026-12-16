@@ -379,13 +379,13 @@ impl Workspace {
     /// the sidebar draws them, which the numbered shortcuts walk too, so
     /// the chip's second entry is the workspace workspace 2 opens. Every
     /// workspace is drawn, so each one's place in that order is known.
-    /// While Group by: Status the chip keeps the flat drawn order the
-    /// sections drew before the project groups existed: they replace
-    /// the project layout, and none of its clustering reaches the chip.
+    /// While Group by: Status the chip follows the drawn sections
+    /// ([`Workspace::drawn_grouped_order`]) — the order the keyboard and
+    /// the switcher walk — so every list agrees.
     fn chip_workspaces_in_sidebar_order(&self, cx: &App) -> Vec<(usize, String)> {
         let last_active: Vec<u64> = self.spaces.iter().map(|s| s.last_active).collect();
         let drawn = if workspace_group::choice(cx) == WorkspaceGroupBy::Status {
-            self.drawn_workspace_order(cx)
+            self.drawn_grouped_order(cx)
         } else {
             self.drawn_sidebar_order(cx)
         };
@@ -1598,25 +1598,22 @@ mod tests {
         });
     }
 
-    /// While Group by: Status the chip keeps the flat drawn order the
-    /// grouping drew before the project groups existed — the sections
-    /// replace the project layout, so none of its clustering reaches
-    /// the chip — and Group by: None lists the project groups' order.
+    /// While Group by: Status the chip lists the drawn sections' order —
+    /// a Needs you workspace drawn first lists first, the order the
+    /// keyboard and the switcher walk — and Group by: None lists the
+    /// project groups' order.
     #[::gpui::test]
-    fn the_chip_keeps_the_flat_order_while_grouped(cx: &mut TestAppContext) {
+    fn the_chip_lists_the_sections_order_while_grouped(cx: &mut TestAppContext) {
         use crate::features::workspace::workspace_group;
-        use crate::features::workspace::workspace_order;
         use gentle_core::workspace_groups::WorkspaceGroupBy;
-        use gentle_core::workspaces::WorkspaceOrder;
 
         if crate::features::workspace::isolate_test_homes(
-            "features::workspace::menu::tests::the_chip_keeps_the_flat_order_while_grouped",
+            "features::workspace::menu::tests::the_chip_lists_the_sections_order_while_grouped",
         ) {
             return;
         }
         let (ws, mut cx) = workspace_window(cx);
         cx.update(|_, cx| {
-            cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity));
             cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status));
         });
         ws.update(&mut cx, |ws, _| {
@@ -1625,11 +1622,40 @@ mod tests {
                 &[("A", 3, Some("g")), ("B", 2, None), ("C", 1, Some("g"))],
             )
         });
+        // B's agent waits for an answer, so the sections draw Needs you
+        // {B} before Idle {A, C}.
+        cx.update(|window, cx| {
+            cx.set_global(PaneFactories {
+                terminal: Some(std::rc::Rc::new(|_, _, cx| PaneItem {
+                    kind: PaneKind::Terminal,
+                    view: cx.new(|_| Invisible).into(),
+                    focus: cx.focus_handle(),
+                    title: std::rc::Rc::new(|_| "Terminal".into()),
+                    unsaved: None,
+                })),
+                ..Default::default()
+            });
+            ws.update(cx, |ws, cx| {
+                ws.switch_workspace(1, window, cx);
+                ws.open_tab(
+                    PaneKind::Terminal,
+                    std::env::temp_dir(),
+                    None,
+                    None,
+                    window,
+                    cx,
+                );
+                let panes: Vec<_> = ws.spaces[1].tabs.iter().flat_map(Tab::leaves).collect();
+                ws.panes.get_mut(&panes[0]).unwrap().needs_you = true;
+                ws.switch_workspace(0, window, cx);
+            });
+        });
         ws.read_with(&cx, |ws, cx| {
+            assert_eq!(ws.drawn_grouped_order(cx), vec![1, 0, 2], "B, A, C");
             assert_eq!(
                 ws.chip_workspaces_in_sidebar_order(cx),
-                vec![(0, "A".into()), (1, "B".into()), (2, "C".into())],
-                "Group by: Status keeps the flat drawn order, A, B, C"
+                vec![(1, "B".into()), (0, "A".into()), (2, "C".into())],
+                "Group by: Status lists the sections' order, B, A, C"
             );
         });
         cx.update(|_, cx| {
