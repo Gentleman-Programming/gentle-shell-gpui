@@ -6,7 +6,8 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use gentle_core::screen::{
-    Op, Window, error, is_launched, matches, ok, parse_args, parse_keys, pick, reaches,
+    Launch, Op, Window, error, is_launched, matches, ok, parse_args, parse_keys, pick, reaches,
+    verified_launches,
 };
 use gentle_core::screen_blocklist::AppIdentity;
 use gentle_core::screen_desktop::type_pieces;
@@ -74,14 +75,14 @@ fn answer(op: Op) -> Result<Value, Value> {
         }
         Op::Quit { pid } => {
             let mut launched = Launched::load();
-            if !launched.pids.contains(&pid) {
+            if !launched.launches.iter().any(|l| l.pid == pid) {
                 return Err(error(
                     "not_allowed",
                     "gentle-screen only quits apps it launched",
                 ));
             }
             kill(pid);
-            launched.pids.retain(|p| *p != pid);
+            launched.launches.retain(|l| l.pid != pid);
             launched.save();
             Ok(ok(json!({ "quit": pid })))
         }
@@ -117,6 +118,10 @@ fn drive(op: Op) -> Result<Value, Value> {
         .find(|w| w.id == id)
         .ok_or_else(|| error("not_found", "no such window (see `gentle-screen windows`)"))?;
     if Launched::load().contains(w.pid) {
+        // Launched or not, input never reaches a blocked app.
+        if let Some(refused) = blocked(&identity(w)) {
+            return Err(refused);
+        }
         return drive_launched(w, op);
     }
     let epoch = authorize(w, None)?;
@@ -522,8 +527,7 @@ fn launch(
         .spawn()
         .map_err(|e| error("failed", format!("couldn't start {}: {e}", command[0])))?;
     let pid = child.id();
-    launched.pids.push(pid);
-    launched.save();
+    launched.add(pid);
     let until = Instant::now() + Duration::from_secs_f64(wait.clamp(1., 120.));
     while Instant::now() < until {
         std::thread::sleep(Duration::from_millis(250));
@@ -537,13 +541,15 @@ fn launch(
                 && (launched.contains(w.pid) || app.is_some_and(|app| matches(w, Some(app), None)))
         });
         if let Some(w) = found {
-            if !launched.contains(w.pid) {
-                // Matched by name only: never adopt an app input may not reach.
-                if let Some(refused) = blocked(&identity(&w)) {
-                    return Err(refused);
-                }
-                launched.pids.push(w.pid);
+            // Never keep an app input may not reach, started or adopted.
+            if let Some(refused) = blocked(&identity(&w)) {
+                launched.launches.retain(|l| l.pid != pid);
                 launched.save();
+                return Err(refused);
+            }
+            if !launched.contains(w.pid) {
+                // Matched by name only (the command handed off).
+                launched.add(w.pid);
             }
             return Ok(ok(json!({ "pid": pid, "window": describe(&w, launched) })));
         }
@@ -602,7 +608,7 @@ fn kill(pid: u32) {
 /// The apps `launch` started: input reaches them (and their children)
 /// without a grant, and `quit` stops only them.
 struct Launched {
-    pids: Vec<u32>,
+    launches: Vec<Launch>,
 }
 
 impl Launched {
@@ -614,14 +620,22 @@ impl Launched {
         )
     }
 
-    /// The list, without processes that ended.
+    /// The list, keeping only processes that still run and started when
+    /// recorded.
     fn load() -> Self {
-        let pids: Vec<u32> = Self::path()
+        let text = Self::path()
             .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_default();
         Self {
-            pids: pids.into_iter().filter(|p| native::alive(*p)).collect(),
+            launches: verified_launches(&text, started),
+        }
+    }
+
+    /// Records `pid` with its start time; a process already gone is not kept.
+    fn add(&mut self, pid: u32) {
+        if let Some(started) = started(pid) {
+            self.launches.push(Launch { pid, started });
+            self.save();
         }
     }
 
@@ -630,12 +644,26 @@ impl Launched {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let _ = std::fs::write(path, serde_json::to_string(&self.pids).unwrap_or_default());
+        let _ = std::fs::write(
+            path,
+            serde_json::to_string(&self.launches).unwrap_or_default(),
+        );
     }
 
     fn contains(&self, pid: u32) -> bool {
-        is_launched(pid, &self.pids, native::parent)
+        let pids: Vec<u32> = self.launches.iter().map(|l| l.pid).collect();
+        is_launched(pid, &pids, native::parent)
     }
+}
+
+/// When the running process `pid` started, in seconds since the epoch.
+fn started(pid: u32) -> Option<u64> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+
+    let pid = Pid::from_u32(pid);
+    let mut system = System::new();
+    system.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), ProcessRefreshKind::new());
+    system.process(pid).map(|p| p.start_time())
 }
 
 #[cfg(test)]

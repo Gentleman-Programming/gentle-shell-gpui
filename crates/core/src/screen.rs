@@ -148,6 +148,26 @@ pub fn is_launched(pid: u32, launched: &[u32], parent: impl Fn(u32) -> Option<u3
     false
 }
 
+/// A process `launch` started, as `launched.json` keeps it: its pid and
+/// when it started (seconds since the epoch), so a reused pid or a pid
+/// written into the file by hand is not taken for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Launch {
+    pub pid: u32,
+    pub started: u64,
+}
+
+/// The launches in `launched.json`'s `text` whose process still runs and
+/// started when recorded (`started` gives a running process's start time).
+/// Anything else, an older bare list of pids included, counts for nothing.
+pub fn verified_launches(text: &str, started: impl Fn(u32) -> Option<u64>) -> Vec<Launch> {
+    serde_json::from_str::<Vec<Launch>>(text)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|l| started(l.pid) == Some(l.started))
+        .collect()
+}
+
 /// The window `windows` names by app (case-insensitive substring of the
 /// app's name) or pid: the first one listed, which is the frontmost.
 pub fn pick<'a>(windows: &'a [Window], app: Option<&str>, pid: Option<u32>) -> Option<&'a Window> {
@@ -565,6 +585,28 @@ mod tests {
         assert!(!is_launched(500, &[], parent));
         // A loop in a broken process table ends.
         assert!(!is_launched(7, &[100], |p| Some(p + 1)));
+    }
+
+    #[test]
+    fn only_launches_whose_process_started_when_recorded_count() {
+        // 100 runs since 5000, 200 since 7000 (a reused pid), 300 ended.
+        let started = |pid: u32| match pid {
+            100 => Some(5000),
+            200 => Some(7000),
+            _ => None,
+        };
+        let text =
+            r#"[{"pid":100,"started":5000},{"pid":200,"started":6000},{"pid":300,"started":1}]"#;
+        assert_eq!(
+            verified_launches(text, started),
+            [Launch {
+                pid: 100,
+                started: 5000
+            }]
+        );
+        // A bare pid list, as older builds or a hand edit write, grants nothing.
+        assert!(verified_launches("[100, 200]", started).is_empty());
+        assert!(verified_launches("not json", started).is_empty());
     }
 
     #[test]
