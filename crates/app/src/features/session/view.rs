@@ -34,6 +34,7 @@ mod composer;
 mod dialogs;
 mod editor_keys;
 mod effort;
+mod find;
 mod history_picker;
 mod links;
 mod live;
@@ -54,6 +55,7 @@ mod voice;
 
 pub(super) use activity::parse_rate_limit;
 pub(super) use cards::{custom_markdown, markdown_custom};
+pub(super) use find::Find;
 use live::{ConfirmedSkill, Span, TICK, label_stamp, ticker_needed, track};
 pub(super) use live::{Live, RateLimit};
 pub(super) use path_menu::PathMenu;
@@ -308,6 +310,7 @@ impl SessionView {
             let from = dirty.from.min(self.transcript.items.len());
             self.segment_plans.get_mut().retain(|&(ix, _), _| ix < from);
             self.sync_markdown(from, cx);
+            self.refresh_find(from, dirty.reset, cx);
             self.track_live(from);
             self.list.prepare(&self.transcript.items, from);
             self.sync_tool_paths(from, dirty.reset, cx);
@@ -2668,6 +2671,8 @@ impl Render for SessionView {
         // A tab starts its backend once shown.
         self.ensure_started(window, cx);
         self.sync_view(cx);
+        // Find's highlights, on answers laid out since.
+        self.paint_find(cx);
         // An `@` reference searches this tab's folder: its files are read once
         // the composer holds one (see `path_menu`).
         self.ensure_path_files(cx);
@@ -2756,6 +2761,32 @@ impl Render for SessionView {
                     .then(|| self.render_todo_line())
                     .flatten(),
                 |main, line| main.child(line),
+            )
+            // The find bar (⌘F), atop the conversation at its reading width.
+            .when_some(
+                self.find
+                    .as_ref()
+                    .filter(|find| find.open && !surface_open)
+                    .map(|find| find.bar.clone()),
+                |main, bar| {
+                    main.child(
+                        h_flex()
+                            .w_full()
+                            .justify_center()
+                            .px(composer_gutter(narrow))
+                            .pt_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .when_some(
+                                        super::chat_width::cap(COMPOSER_MAX, cx),
+                                        |d, max| d.max_w(max),
+                                    )
+                                    .child(bar),
+                            ),
+                    )
+                },
             )
             .map(|main| match expanded {
                 Some(surface) => main.child(
@@ -2971,6 +3002,7 @@ impl Render for SessionView {
             .on_action(cx.listener(Self::abort))
             .on_action(cx.listener(Self::on_stop))
             .on_action(cx.listener(Self::toggle_agents))
+            .on_action(cx.listener(Self::find_in_view))
             .on_action(cx.listener(Self::on_toggle_voice))
             .capture_action(cx.listener(Self::copy_selection))
             .capture_key_down(cx.listener(Self::on_dialog_key))

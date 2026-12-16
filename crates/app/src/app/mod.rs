@@ -454,6 +454,7 @@ pub(crate) fn bind_keys_from(user: keymap::Keymap, cx: &mut App) -> Vec<String> 
     workspace::sidebars::bind_keys(cx);
     crate::features::canvas::bind_keys(cx);
     crate::features::terminal::bind_keys(cx);
+    crate::shared::find_bar::bind_keys(cx);
     // Defaults with no context: a user entry in a context never beats these.
     let globals: Vec<String> = cx
         .key_bindings()
@@ -645,6 +646,13 @@ crate::app::shortcuts::define_shortcuts! {
     ("Navigation", "Close overlay", "escape", workspace::CloseOverlay, Some("GentleWorkspace")),
     ("Navigation", "Restore maximized browser card", "escape", crate::features::browser::RestoreCard, Some(crate::features::browser::CONTEXT)),
     ("Agents", "Dismiss, or press twice to stop the response", "escape", session::Abort, Some("GentleSession && !pane_mode")),
+    // Find in view: each view opens its own find bar. The terminal keeps
+    // Ctrl+F for the shell off macOS (readline's forward-char), so it finds
+    // with Ctrl+Shift+F there, as it copies with Ctrl+Shift+C.
+    ("Navigation", "Find in view", command("cmd-f", "ctrl-f"), crate::shared::find_bar::FindInView, Some(session::CONTEXT)),
+    ("Navigation", "", command("cmd-f", "ctrl-f"), crate::shared::find_bar::FindInView, Some(crate::features::files::FILE_VIEW_CONTEXT)),
+    ("Navigation", "", command("cmd-f", "ctrl-f"), crate::shared::find_bar::FindInView, Some(crate::features::browser::CONTEXT)),
+    ("Navigation", "Find in terminal", command("cmd-f", "ctrl-shift-f"), crate::shared::find_bar::FindInView, Some(crate::features::terminal::KEY_CONTEXT)),
     ("Agents", "Stop response", command("cmd-.", "ctrl-."), session::Stop, Some(session::CONTEXT)),
     // The composer's mic toggle, while the composer has the keyboard (the
     // handler keeps the keys for any other focus). Clear of the ctrl-space

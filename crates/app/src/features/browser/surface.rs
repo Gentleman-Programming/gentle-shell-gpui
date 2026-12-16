@@ -81,6 +81,10 @@ pub struct WebSurface {
     escapes: Option<super::Escapes>,
     #[cfg(target_os = "macos")]
     pub(super) pane_leader: super::PaneLeaderSlot,
+    /// Where the find chord pressed in the page goes; see
+    /// [`Self::relay_find`].
+    #[cfg(target_os = "macos")]
+    finds: Option<super::Finds>,
 }
 
 /// The size a page out of sight is laid out at (an agent's parked page).
@@ -107,6 +111,8 @@ impl WebSurface {
             escapes: None,
             #[cfg(target_os = "macos")]
             pane_leader: Default::default(),
+            #[cfg(target_os = "macos")]
+            finds: None,
         }
     }
 
@@ -133,13 +139,21 @@ impl WebSurface {
         self.escapes = Some(escapes);
     }
 
+    /// Send the find chord pressed in the page to `finds` (the browser card
+    /// opens its find bar): the page keeps the keyboard, and GPUI's focus is
+    /// elsewhere meanwhile. Takes effect on the next native view.
+    #[cfg(target_os = "macos")]
+    pub(super) fn relay_find(&mut self, finds: super::Finds) {
+        self.finds = Some(finds);
+    }
+
     /// Bind (or rebind) the page's pane leader: the live native view, if
     /// any, watches the page now; later views do when they are built.
     #[cfg(target_os = "macos")]
     pub(super) fn set_pane_leader(&mut self, leader: super::PaneLeader) {
         *self.pane_leader.borrow_mut() = Some(leader);
         if let Some(view) = self.view.as_mut() {
-            view.watch_pane_leader(self.pane_leader.clone());
+            view.watch_keys(self.pane_leader.clone(), self.finds.clone());
         }
     }
 
@@ -386,8 +400,8 @@ impl WebSurface {
                     match view {
                         Ok(mut view) => {
                             #[cfg(target_os = "macos")]
-                            if surface.pane_leader.borrow().is_some() {
-                                view.watch_pane_leader(surface.pane_leader.clone());
+                            if surface.pane_leader.borrow().is_some() || surface.finds.is_some() {
+                                view.watch_keys(surface.pane_leader.clone(), surface.finds.clone());
                             }
                             // The page moved on while the view was starting.
                             if surface.url != url {
