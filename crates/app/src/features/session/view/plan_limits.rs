@@ -40,7 +40,7 @@ pub(super) struct PlanRow {
     /// "5-hour limit", "Weekly · all models", "period" (NaN's billing-period
     /// allowance).
     pub(super) label: String,
-    /// "resets at 5:30 p.m." today, "resets Sun 6:00 a.m." later, "" unknown.
+    /// "resets at 5:30 p.m." today, "resets Sun Nov 9, 6:00 a.m." later, "" unknown.
     pub(super) reset: String,
     pub(super) percent: i64,
 }
@@ -701,7 +701,7 @@ mod tests {
         assert_eq!(chip.rows[1].label, "Weekly · all models");
         assert_eq!(chip.rows[1].percent, 10);
         assert_eq!(
-            chip.rows[1].reset, "resets Sun 6:00 a.m.",
+            chip.rows[1].reset, "resets Sun Nov 9, 6:00 a.m.",
             "1_762_668_000_000 is Sunday 06:00 UTC"
         );
         assert_eq!(
