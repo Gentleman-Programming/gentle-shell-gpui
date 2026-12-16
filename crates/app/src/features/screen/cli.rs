@@ -438,6 +438,7 @@ fn capped(risk: gentle_core::screen_risk::Risk) -> gentle_core::screen_risk::Ris
         },
         Risk::DefaultButton { label } => Risk::DefaultButton { label: cut(label) },
         Risk::SendField { label } => Risk::SendField { label: cut(label) },
+        Risk::DeleteKey { keys } => Risk::DeleteKey { keys: cut(keys) },
         Risk::Unreadable => Risk::Unreadable,
     }
 }

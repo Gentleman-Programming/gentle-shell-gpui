@@ -476,6 +476,10 @@ fn confirm_risk(
             language::text(cx, "screen_desktop.risk.send_field"),
             label.as_str(),
         ),
+        Risk::DeleteKey { keys } => (
+            language::text(cx, "screen_desktop.risk.delete_key"),
+            keys.as_str(),
+        ),
         Risk::Unreadable => (language::text(cx, "screen_desktop.risk.unreadable"), ""),
     };
     let description = sentence.replace("{app}", app).replace("{label}", label);

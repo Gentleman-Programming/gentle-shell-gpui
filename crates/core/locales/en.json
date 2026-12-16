@@ -4122,6 +4122,7 @@
   "screen_desktop.risk.press": "In {app}, the agent wants to press “{label}”.",
   "screen_desktop.risk.default_button": "In {app}, the agent wants to press the default button “{label}”.",
   "screen_desktop.risk.send_field": "In {app}, the agent wants to press Return in “{label}”, which may send it.",
+  "screen_desktop.risk.delete_key": "In {app}, the agent wants to press {label}, which deletes whatever is selected.",
   "screen_desktop.risk.unreadable": "In {app}, the agent wants to act on something Gentle Shell can't read, so it can't tell whether it sends, pays or deletes.",
   "screen_desktop.risk.allow": "Allow",
   "screen_desktop.risk.deny": "Don't allow",

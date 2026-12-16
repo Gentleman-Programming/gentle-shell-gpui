@@ -4122,6 +4122,7 @@
   "screen_desktop.risk.press": "En {app}, el agente quiere pulsar «{label}».",
   "screen_desktop.risk.default_button": "En {app}, el agente quiere pulsar el botón predeterminado «{label}».",
   "screen_desktop.risk.send_field": "En {app}, el agente quiere pulsar Intro en «{label}», lo que puede enviarlo.",
+  "screen_desktop.risk.delete_key": "En {app}, el agente quiere pulsar {label}, que borra lo que esté seleccionado.",
   "screen_desktop.risk.unreadable": "En {app}, el agente quiere actuar sobre algo que Gentle Shell no puede leer, así que no sabe si envía, paga o borra.",
   "screen_desktop.risk.allow": "Permitir",
   "screen_desktop.risk.deny": "No permitir",

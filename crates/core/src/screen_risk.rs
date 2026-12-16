@@ -103,6 +103,9 @@ pub enum Risk {
     DefaultButton { label: String },
     /// Return in a field where it may send (a risky or message-like field).
     SendField { label: String },
+    /// A key chord that deletes whatever is selected (Delete, or
+    /// cmd+Backspace, which moves files to the Trash on macOS), as written.
+    DeleteKey { keys: String },
     /// Older CLI clients can still send an explicit unreadable risk over IPC.
     Unreadable,
 }
@@ -239,9 +242,17 @@ pub fn op_risk(
         Op::Key { keys, .. } => parse_keys(keys)
             .ok()?
             .iter()
-            .find_map(|chord| match chord.key {
+            .zip(keys.split_whitespace())
+            .find_map(|(chord, written)| match chord.key {
                 Key::Enter => assess(Act::Return(focus)),
                 Key::Space => assess(Act::Space(focus)),
+                // Deletes the selection whatever has the focus.
+                Key::Delete => Some(Risk::DeleteKey {
+                    keys: written.into(),
+                }),
+                Key::Backspace if chord.modifiers.cmd => Some(Risk::DeleteKey {
+                    keys: written.into(),
+                }),
                 _ => None,
             }),
         _ => None,
@@ -465,6 +476,23 @@ mod op_tests {
         ] {
             assert_eq!(op_risk(&op(line), None, None), None, "{line}");
         }
+    }
+
+    #[test]
+    fn deleting_keys_need_confirmation_even_unread() {
+        for (line, keys) in [
+            ("key 1 delete", "delete"),
+            ("key 1 tab shift+Delete", "shift+Delete"),
+            ("key 1 cmd+backspace", "cmd+backspace"),
+        ] {
+            assert_eq!(
+                op_risk(&op(line), None, None),
+                Some(Risk::DeleteKey { keys: keys.into() }),
+                "{line}"
+            );
+        }
+        // Backspace alone corrects typing.
+        assert_eq!(op_risk(&op("key 1 backspace"), None, None), None);
     }
 
     #[test]
