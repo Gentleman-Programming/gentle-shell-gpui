@@ -170,6 +170,17 @@ pub enum FileViewEvent {
 
 impl EventEmitter<FileViewEvent> for FileView {}
 
+/// What a main window does for the ✎ of a diff shown in a separate window:
+/// `true` once it opened the file.
+type SeparateRoute = std::rc::Rc<dyn Fn(&FileViewEvent, &mut App) -> bool>;
+
+/// Each main window's route for its separate diff windows, so the ✎ there
+/// does not depend on whatever pane or review still hosts the diff.
+#[derive(Default)]
+struct SeparateRoutes(std::collections::HashMap<WindowId, SeparateRoute>);
+
+impl Global for SeparateRoutes {}
+
 /// What a diff highlights, in menu order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Highlight {
@@ -915,6 +926,9 @@ impl FileView {
                 .background_executor()
                 .spawn(async move {
                     let PatchSource { root, rel, commit } = source;
+                    // A patch that is not the whole file reaches only its last
+                    // hunk: the stripe takes the work-tree file's own length.
+                    let work_tree_file = commit.is_none() && !root.is_remote();
                     let head = if commit.is_none() {
                         head_hash(read(&root, &["rev-parse", "--short", "HEAD"]))
                     } else {
@@ -932,11 +946,19 @@ impl FileView {
                         ),
                         None => load_patch(&root, &abs, &rel, ignore, asked),
                     }?;
+                    let mut local_lines = diff_changes::local_lines(&patch);
+                    if work_tree_file && !full_context {
+                        const MAX: u64 = 32 << 20;
+                        let small = std::fs::metadata(&abs).is_ok_and(|m| m.len() <= MAX);
+                        if let Some(bytes) = small.then(|| std::fs::read(&abs).ok()).flatten() {
+                            local_lines = local_lines.max(diff_changes::count_lines(&bytes));
+                        }
+                    }
                     Ok(Patch {
                         file: parse_patch(&patch)?,
                         size: patch.len() as u64,
                         changes: diff_changes::changes(&patch),
-                        local_lines: diff_changes::local_lines(&patch),
+                        local_lines,
                         head,
                         full_context,
                     })
@@ -998,6 +1020,37 @@ impl FileView {
         );
         this.separate = true;
         this
+    }
+
+    /// Make `route` what a diff in a separate window asks of `main`'s window
+    /// when its ✎ is used; it returns `false` when it can't act.
+    pub fn route_separate_diffs(
+        main: WindowId,
+        route: impl Fn(&FileViewEvent, &mut App) -> bool + 'static,
+        cx: &mut App,
+    ) {
+        cx.default_global::<SeparateRoutes>()
+            .0
+            .insert(main, std::rc::Rc::new(route));
+    }
+
+    /// A separate window's ✎: `main`'s own route opens the file; only when it
+    /// has none (or can't act) does the diff's original host get the event, so
+    /// the file never opens twice.
+    pub(crate) fn separate_event(
+        host: &Entity<Self>,
+        main: AnyWindowHandle,
+        event: &FileViewEvent,
+        cx: &mut App,
+    ) {
+        // Bring the main window forward first.
+        let _ = main.update(cx, |_, window, _| window.activate_window());
+        let route = cx
+            .try_global::<SeparateRoutes>()
+            .and_then(|routes| routes.0.get(&main.window_id()).cloned());
+        if !route.is_some_and(|route| route(event, cx)) {
+            host.update(cx, |_, cx| cx.emit(event.clone()));
+        }
     }
 
     /// The ⚙ menu's "Show diff in separate window".

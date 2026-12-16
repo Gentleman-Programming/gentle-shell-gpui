@@ -182,6 +182,14 @@ pub fn local_lines(patch: &str) -> u32 {
         .unwrap_or(0)
 }
 
+/// How many lines a file's bytes hold: its newlines, plus an unterminated
+/// last line. The stripe's length when the patch holds only part of the file.
+pub fn count_lines(bytes: &[u8]) -> u32 {
+    let newlines = bytes.iter().filter(|&&b| b == b'\n').count();
+    let open_last = bytes.last().is_some_and(|&b| b != b'\n');
+    (newlines + usize::from(open_last)) as u32
+}
+
 /// The two start lines of an `@@ -a[,b] +c[,d] @@` header.
 fn hunk_start(line: &str) -> Option<(u32, u32)> {
     let rest = line.strip_prefix("@@ -")?;
@@ -218,6 +226,14 @@ mod tests {
         assert_eq!(local_lines("@@ -1 +1 @@\n-a\n+b\n"), 1);
         assert_eq!(local_lines("@@ -1,5 +0,0 @@\n-a\n"), 0);
         assert_eq!(local_lines(""), 0);
+    }
+
+    #[test]
+    fn a_files_lines_are_counted_with_or_without_a_final_newline() {
+        assert_eq!(count_lines(b""), 0);
+        assert_eq!(count_lines(b"a\nb\n"), 2);
+        assert_eq!(count_lines(b"a\nb"), 2);
+        assert_eq!(count_lines(b"\n"), 1);
     }
 
     #[test]
