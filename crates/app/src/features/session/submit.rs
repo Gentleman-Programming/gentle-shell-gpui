@@ -293,7 +293,9 @@ impl SessionView {
                 self.run_shell(command, cx);
                 cx.notify();
             }
-            None => self.run_prompt(text, cx),
+            None => {
+                self.run_prompt(text, cx);
+            }
         }
     }
 
@@ -331,17 +333,24 @@ impl SessionView {
     }
 
     /// Run a slash command the way typing it would: built-ins and natively
-    /// shown commands run here, the rest goes to Pi.
-    pub fn run_prompt(&mut self, text: String, cx: &mut Context<Self>) {
+    /// shown commands run here, the rest goes to Pi. False when the session
+    /// refused it (a fork is pending): nothing ran and nothing was sent.
+    pub fn run_prompt(&mut self, text: String, cx: &mut Context<Self>) -> bool {
         if self.fork_pending {
             let waiting = language::text(cx, "session.submit.fork_pending");
             self.note(waiting, cx);
-            return;
+            return false;
         }
         if !self.intercept(&text, cx) {
             self.send_prompt(text, cx);
         }
         cx.notify();
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fork_pending_for_test(&mut self, pending: bool) {
+        self.fork_pending = pending;
     }
 
     /// Run `text` here instead of sending it when it is a Pi built-in or a

@@ -1137,6 +1137,10 @@ const LINE_KINDS: Record<string, string> = {
 	add: "add", added: "add", "+": "add", insert: "add", ins: "add",
 	del: "del", delete: "del", deleted: "del", remove: "del", removed: "del", "-": "del",
 };
+// Line and range notes the reviewer leaves (`gentle_core::review_notes`), kept with the review.
+// Must equal MAX_NOTES in crates/core/src/genui/review.rs (pinned by the Rust test
+// `the_extension_limit_is_the_rust_one`): change both together.
+const REVIEW_NOTES = 200;
 const DECISIONS: Record<string, string> = { accepted: "accepted", accept: "accepted", rejected: "rejected", reject: "rejected" };
 // A `wait: true` call gives up after this long (the review stays open).
 const REVIEW_WAIT_MS = 30 * 60 * 1000;
@@ -1299,6 +1303,25 @@ function reviewFromText(file: unknown): unknown {
 	return { ...rest, ...(status === undefined ? {} : { status }), hunks: diffHunks(lines) };
 }
 
+/** The reviewer's notes as the app wrote them: kept as they are, checked for the few fields read here. */
+function reviewNotes(raw: unknown, fail: (message: string) => undefined): Json[] {
+	if (raw === undefined || raw === null) return [];
+	if (!Array.isArray(raw)) return fail("notes must be an array") ?? [];
+	if (raw.length > REVIEW_NOTES) fail(`too many notes (${raw.length}, at most ${REVIEW_NOTES})`);
+	const ids = new Set<string>();
+	const notes: Json[] = [];
+	raw.slice(0, REVIEW_NOTES).forEach((note, i) => {
+		const ok = isObject(note) && typeof note.id === "string" && note.id !== "" && typeof note.kind === "string" && typeof note.text === "string";
+		if (!ok) return fail(`note ${i + 1} needs an id, a kind and a text`);
+		// The app drops a note with an empty kind or text and then refuses the whole review.
+		if ((note.kind as string).trim() === "" || (note.text as string).trim() === "") return fail(`note ${i + 1} needs a non-empty kind and text`);
+		if (ids.has(note.id as string)) return fail(`duplicate note "${note.id}"`);
+		ids.add(note.id as string);
+		notes.push(note as Json);
+	});
+	return notes;
+}
+
 function normalizeReview(raw: unknown): Json {
 	const { fail, check } = problems("review");
 	if (!isObject(raw) || !Array.isArray(raw.files)) throw new Error("spec.files must be an array");
@@ -1385,8 +1408,9 @@ function normalizeReview(raw: unknown): Json {
 		files.push({ path, status, oldPath: status === "renamed" ? oldPath : undefined, language, hunks });
 	});
 	if (totalLines > REVIEW.lines) fail(`too many lines (${totalLines}, at most ${REVIEW.lines})`);
+	const notes = reviewNotes(raw.notes, fail);
 	check();
-	return clone({ summary: optionalText(raw.summary, MAX.text), files });
+	return clone({ summary: optionalText(raw.summary, MAX.text), files, ...(notes.length > 0 ? { notes } : {}) });
 }
 
 /** `applied` marks hunks written; `hunks` merge by id (null clears, e.g.
@@ -1443,8 +1467,9 @@ function summaryReview(surface: Surface): string {
 		`Review "${surface.title}" (${surface.id}, v${surface.version}) is shown to the user: ${plural(files.length, "file")}, ` +
 			`+${all("add")} −${all("del")}, ${decided} of ${plural(hunks.length, "hunk")} decided.`,
 	];
-	const spec = surface.spec as { summary?: string };
+	const spec = surface.spec as { summary?: string; notes?: unknown[] };
 	if (spec.summary) lines.push(cut(spec.summary, 200));
+	if (list(spec.notes).length > 0) lines.push(`The user left ${plural(list(spec.notes).length, "note")} on lines of this review.`);
 	for (const file of files) {
 		lines.push(`- ${file.path} (${file.status}${file.oldPath ? ` from ${file.oldPath}` : ""})`);
 		for (const hunk of file.hunks as Json[]) {
@@ -1465,8 +1490,46 @@ function summaryReview(surface: Surface): string {
 	return lines.join("\n");
 }
 
-/** What the agent is told about a review's newly sent decisions. */
-function reviewDecisions(surface: Surface, changes: unknown[], note: string | undefined): string {
+/** `[Kind] path:line` (`path:a-b` for a range; the side when it is the original one). */
+function noteRef(note: Json): string {
+	const path = typeof note.path === "string" ? note.path : "(review)";
+	const lines = isObject(note.lines) ? note.lines : undefined;
+	const at = lines ? (lines.start === lines.end ? `:${lines.start}` : `:${lines.start}-${lines.end}`) : "";
+	return `[${note.kind}] ${path}${at}${note.side === "original" ? " (original side)" : ""}`;
+}
+
+/** What the agent is told about the notes newly sent with a review's decisions. */
+function reviewNoteLines(surface: Surface, before: Surface | undefined, changes: unknown[]): string[] {
+	const known = (s: Surface | undefined, id: unknown): Json | undefined =>
+		list((s?.spec as { notes?: unknown } | undefined)?.notes).find((n): n is Json => isObject(n) && n.id === id);
+	const ops = changes.filter(isObject);
+	const added = ops.filter((c) => c.op === "note_add");
+	const edited = ops.flatMap((c) => {
+		const found = c.op === "note_edit" ? known(surface, c.id) : undefined;
+		return found ? [{ ...found, kind: c.kind, text: c.text }] : [];
+	});
+	const withdrawn = ops.flatMap((c) => {
+		const found = c.op === "note_delete" ? known(before, c.id) : undefined;
+		return found ? [found] : [];
+	});
+	const lines: string[] = [];
+	const numbered = (title: string, notes: Json[]) => {
+		if (notes.length === 0) return;
+		lines.push(title, ...notes.map((n, i) => `${i + 1}. ${noteRef(n)} — ${quoted(n.text, 400)}`));
+	};
+	numbered(
+		"Notes on the code (address each one: they say what to change, or what to check, at those lines; say which numbers you addressed):",
+		added,
+	);
+	numbered("Notes the user revised (these replace the earlier text of the same notes):", edited);
+	if (withdrawn.length > 0) {
+		lines.push("Notes the user withdrew (ignore them):", ...withdrawn.map((n) => `- ${noteRef(n)}`));
+	}
+	return lines;
+}
+
+/** What the agent is told about a review's newly sent decisions (and notes). */
+function reviewDecisions(surface: Surface, changes: unknown[], note: string | undefined, before?: Surface): string {
 	const files = (surface.spec as { files: Json[] }).files;
 	const placed = files.flatMap((file) => (file.hunks as Json[]).map((hunk) => ({ file, hunk })));
 	const ref = (id: string) => {
@@ -1492,6 +1555,7 @@ function reviewDecisions(surface: Surface, changes: unknown[], note: string | un
 			...commented.map((c) => `- ${c.hunk} (${(c.decision as string | null) ?? "undecided"}): ${quoted(c.comment, 400)}`),
 		);
 	}
+	lines.push(...reviewNoteLines(surface, before, changes));
 	if (undecided.length > 0) lines.push(listed("Still undecided (don't apply these yet; decisions on them arrive later)", undecided));
 	if (note) lines.push(`Note from the user: ${note}`);
 	if (accepted.length > 0) {
@@ -2588,7 +2652,7 @@ export default function gentleUi(pi: ExtensionAPI) {
 					...(shared ? [`Context the page shared: ${contextText(shared.change)}`] : []),
 				].join("\n");
 			} else if (current.kind === "review") {
-				content = `${reviewDecisions(surface, changes, note)}\n${summaryReview(surface)}`;
+				content = `${reviewDecisions(surface, changes, note, current)}\n${summaryReview(surface)}`;
 				// A `wait: true` call gets the decisions as its result instead.
 				const wait = waiting.get(surface.id);
 				if (wait) {

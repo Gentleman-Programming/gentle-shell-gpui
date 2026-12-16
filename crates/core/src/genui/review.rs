@@ -8,6 +8,7 @@ use serde_json::{Map, Value, json};
 
 use super::diagram::{Errors, MAX_TEXT, array, id_of, text, truncate};
 use super::edits::{Editable, Words, counted, list_names};
+use crate::review_notes::{Anchor, LineRange, Note, Side as NoteSide};
 
 pub const MAX_FILES: usize = 50;
 pub const MAX_HUNKS: usize = 300;
@@ -16,6 +17,12 @@ pub const MAX_LINES: usize = 6000;
 pub const MAX_LINE: usize = 1000;
 pub const MAX_PATH: usize = 300;
 pub const MAX_HEADER: usize = 120;
+/// Line and range notes the reviewer may leave on one review. The extension
+/// repeats it as `REVIEW_NOTES` in `crates/app/src/features/genui/gentle-ui.ts`
+/// (pinned by `the_extension_limit_is_the_rust_one`): change both together.
+pub const MAX_NOTES: usize = 200;
+/// The longest kind name a note keeps.
+pub const MAX_KIND: usize = 40;
 
 const FILES: Words = Words {
     one: "genui.review.counts.files.one",
@@ -358,6 +365,9 @@ impl File {
 pub struct Review {
     pub summary: Option<String>,
     pub files: Vec<File>,
+    /// The reviewer's line and range notes (the shared review-notes model).
+    /// They live with the review, not in the repository's notes store.
+    pub notes: Vec<Note>,
 }
 
 /// A non-negative whole line number.
@@ -454,6 +464,7 @@ impl Review {
         let mut review = Review {
             summary: text(spec.get("summary"), MAX_TEXT),
             files: Vec::new(),
+            notes: Vec::new(),
         };
         for (fi, raw) in raw_files.iter().take(MAX_FILES).enumerate() {
             let Some(path) = path_of(raw.get("path")) else {
@@ -586,6 +597,24 @@ impl Review {
                 "too many lines ({total_lines}, at most {MAX_LINES})"
             ));
         }
+        let raw_notes = array(spec.get("notes"));
+        if raw_notes.len() > MAX_NOTES {
+            errors.push(format!(
+                "too many notes ({}, at most {MAX_NOTES})",
+                raw_notes.len()
+            ));
+        }
+        for (i, raw) in raw_notes.iter().take(MAX_NOTES).enumerate() {
+            match serde_json::from_value::<Note>(raw.clone()) {
+                Ok(note) => match clean_note(note) {
+                    Some(note) if !review.notes.iter().any(|n| n.id == note.id) => {
+                        review.notes.push(note)
+                    }
+                    _ => errors.push(format!("note {} is empty or repeats an id", i + 1)),
+                },
+                Err(e) => errors.push(format!("note {} is not valid: {e}", i + 1)),
+            }
+        }
         if !errors.0.is_empty() {
             return Err(errors.0);
         }
@@ -608,6 +637,52 @@ impl Review {
 
     pub fn hunk(&self, id: &str) -> Option<&Hunk> {
         self.hunks().map(|(_, h)| h).find(|h| h.id == id)
+    }
+
+    /// The note `id`.
+    pub fn note(&self, id: &str) -> Option<&Note> {
+        self.notes.iter().find(|n| n.id == id)
+    }
+
+    /// How many notes `path` has.
+    pub fn note_count(&self, path: &str) -> usize {
+        self.notes
+            .iter()
+            .filter(|n| n.path.as_deref() == Some(path))
+            .count()
+    }
+
+    /// The anchor of lines `range` on `side` of `path`: the review only has
+    /// the lines its hunks show, so that is what it quotes (and up to two
+    /// neighbours each side, when the hunk shows them).
+    pub fn anchor(&self, path: &str, side: NoteSide, range: LineRange) -> Anchor {
+        let want = match side {
+            NoteSide::Original => Side::Old,
+            NoteSide::Modified => Side::New,
+        };
+        let mut shown: std::collections::BTreeMap<u32, &str> = Default::default();
+        for hunk in self
+            .files
+            .iter()
+            .filter(|f| f.path == path)
+            .flat_map(|f| &f.hunks)
+        {
+            for ((at, n), line) in hunk.positions().into_iter().zip(&hunk.lines) {
+                if at == want {
+                    shown.insert(n as u32, line.text.as_str());
+                }
+            }
+        }
+        let own = |n: u32| shown.get(&n).map(|t| t.to_string());
+        let (start, end) = (range.start.max(1), range.end.max(range.start));
+        let before: Vec<String> = (start.saturating_sub(2).max(1)..start)
+            .filter_map(own)
+            .collect();
+        Anchor {
+            lines: (start..=end).filter_map(own).collect(),
+            before,
+            after: (end + 1..=end + 2).filter_map(own).collect(),
+        }
     }
 
     fn hunk_mut(&mut self, id: &str) -> Option<&mut Hunk> {
@@ -693,6 +768,24 @@ fn clean_comment(comment: Option<&str>) -> Option<String> {
         .map(|c| truncate(c, MAX_TEXT))
 }
 
+/// A note, trimmed and cut to the limits; `None` when it has no text.
+fn clean_note(mut note: Note) -> Option<Note> {
+    note.text = clean_comment(Some(&note.text))?;
+    note.kind = truncate(note.kind.trim(), MAX_KIND);
+    note.follow_up = None;
+    (!note.id.is_empty() && !note.kind.is_empty()).then_some(note)
+}
+
+/// `src/lib.rs:12`, `src/lib.rs:12-14` or the bare path.
+pub fn note_label(note: &Note) -> String {
+    let path = note.path.as_deref().unwrap_or("(review)");
+    match note.lines {
+        Some(r) if r.start == r.end => format!("{path}:{}", r.start),
+        Some(r) => format!("{path}:{}-{}", r.start, r.end),
+        None => path.to_string(),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Change {
     /// One hunk's decision (`None`: undecided) and comment as they are now:
@@ -708,6 +801,17 @@ pub enum Change {
         hunks: Vec<String>,
         decision: Option<Decision>,
     },
+    /// A new line or range note.
+    AddNote(Note),
+    /// A note's kind and text.
+    EditNote {
+        id: String,
+        kind: String,
+        text: String,
+    },
+    DeleteNote {
+        id: String,
+    },
 }
 
 impl Editable for Review {
@@ -715,18 +819,35 @@ impl Editable for Review {
 
     /// One `Decide` per hunk whose decision or comment changed, in order.
     fn diff(old: &Self, new: &Self) -> Vec<Change> {
-        new.hunks()
-            .filter_map(|(_, hunk)| {
-                let before = old.hunk(&hunk.id)?;
-                (before.decision != hunk.decision || before.comment != hunk.comment).then(|| {
-                    Change::Decide {
-                        hunk: hunk.id.clone(),
-                        decision: hunk.decision,
-                        comment: hunk.comment.clone(),
-                    }
-                })
+        let decided = new.hunks().filter_map(|(_, hunk)| {
+            let before = old.hunk(&hunk.id)?;
+            (before.decision != hunk.decision || before.comment != hunk.comment).then(|| {
+                Change::Decide {
+                    hunk: hunk.id.clone(),
+                    decision: hunk.decision,
+                    comment: hunk.comment.clone(),
+                }
             })
-            .collect()
+        });
+        let notes = new
+            .notes
+            .iter()
+            .filter_map(|note| match old.note(&note.id) {
+                None => Some(Change::AddNote(note.clone())),
+                Some(before) => (before.kind != note.kind || before.text != note.text).then(|| {
+                    Change::EditNote {
+                        id: note.id.clone(),
+                        kind: note.kind.clone(),
+                        text: note.text.clone(),
+                    }
+                }),
+            });
+        let gone = old
+            .notes
+            .iter()
+            .filter(|n| new.note(&n.id).is_none())
+            .map(|n| Change::DeleteNote { id: n.id.clone() });
+        decided.chain(notes).chain(gone).collect()
     }
 
     fn apply(&mut self, change: &Change) -> Result<(), String> {
@@ -756,6 +877,38 @@ impl Editable for Review {
                     }
                 }
             }
+            Change::AddNote(note) => {
+                if self.notes.len() >= MAX_NOTES {
+                    return Err(format!("too many notes (at most {MAX_NOTES})"));
+                }
+                let note = clean_note(note.clone()).ok_or("a note needs a kind and a text")?;
+                if self.note(&note.id).is_some() {
+                    return Err(format!("duplicate note \"{}\"", note.id));
+                }
+                self.notes.push(note);
+            }
+            Change::EditNote { id, kind, text } => {
+                let next = self.notes.iter().map(|n| n.updated).max().unwrap_or(0) + 1;
+                let text = clean_comment(Some(text)).ok_or("a note needs a kind and a text")?;
+                let kind = truncate(kind.trim(), MAX_KIND);
+                if kind.is_empty() {
+                    return Err("a note needs a kind and a text".into());
+                }
+                let note = self
+                    .notes
+                    .iter_mut()
+                    .find(|n| n.id == *id)
+                    .ok_or_else(|| format!("unknown note \"{id}\""))?;
+                note.kind = kind;
+                note.text = text;
+                note.updated = next;
+            }
+            Change::DeleteNote { id } => {
+                if self.note(id).is_none() {
+                    return Err(format!("unknown note \"{id}\""));
+                }
+                self.notes.retain(|n| n.id != *id);
+            }
         }
         Ok(())
     }
@@ -781,6 +934,31 @@ impl Editable for Review {
                 "hunks": hunks,
                 "decision": decision.map(Decision::name),
             }),
+            Change::AddNote(note) => {
+                let mut map = Map::new();
+                map.insert("op".into(), json!("note_add"));
+                map.insert("id".into(), json!(note.id));
+                map.insert("kind".into(), json!(note.kind));
+                if let Some(path) = &note.path {
+                    map.insert("path".into(), json!(path));
+                }
+                map.insert(
+                    "side".into(),
+                    json!(match note.side {
+                        NoteSide::Original => "original",
+                        NoteSide::Modified => "modified",
+                    }),
+                );
+                if let Some(r) = note.lines {
+                    map.insert("lines".into(), json!({"start": r.start, "end": r.end}));
+                }
+                map.insert("text".into(), json!(note.text));
+                Value::Object(map)
+            }
+            Change::EditNote { id, kind, text } => {
+                json!({"op": "note_edit", "id": id, "kind": kind, "text": text})
+            }
+            Change::DeleteNote { id } => json!({"op": "note_delete", "id": id}),
         }
     }
 
@@ -822,6 +1000,22 @@ impl Editable for Review {
                 let names: Vec<String> = hunks.iter().map(|id| after.hunk_name(id)).collect();
                 format!("{verb} {}", list_names(&names, 5))
             }
+            Change::AddNote(note) => {
+                let note = after.note(&note.id).unwrap_or(note);
+                format!("noted {}: “{}”", note_label(note), truncate(&note.text, 80))
+            }
+            Change::EditNote { id, .. } => match after.note(id) {
+                Some(note) => format!(
+                    "edited the note on {}: “{}”",
+                    note_label(note),
+                    truncate(&note.text, 80)
+                ),
+                None => format!("edited note \"{id}\""),
+            },
+            Change::DeleteNote { id } => match before.note(id) {
+                Some(note) => format!("withdrew the note on {}", note_label(note)),
+                None => format!("withdrew note \"{id}\""),
+            },
         }
     }
 
@@ -834,6 +1028,12 @@ impl Editable for Review {
             "files".into(),
             self.files.iter().map(File::to_value).collect(),
         );
+        if !self.notes.is_empty() {
+            map.insert(
+                "notes".into(),
+                serde_json::to_value(&self.notes).expect("notes serialize"),
+            );
+        }
         Value::Object(map)
     }
 }
@@ -842,6 +1042,7 @@ impl Editable for Review {
 mod tests {
     use super::*;
     use crate::genui::edits::Edits;
+    use crate::review_notes::{Anchor, LineRange, Note, Side as NoteSide, Status as NoteStatus};
 
     /// The text each key is drawn with in English: the header's words when the
     /// interface language is the default one.
@@ -1044,5 +1245,275 @@ mod tests {
             Some(Decision::Rejected)
         );
         assert!(review.same_content(&sample()));
+    }
+
+    fn note(id: &str, path: &str, side: NoteSide, lines: Option<(u32, u32)>, text: &str) -> Note {
+        Note {
+            id: id.into(),
+            path: Some(path.into()),
+            side,
+            lines: lines.map(|(start, end)| LineRange { start, end }),
+            kind: "Problem".into(),
+            text: text.into(),
+            anchor: Anchor::default(),
+            status: NoteStatus::Draft,
+            follow_up: None,
+            created: 1,
+            updated: 1,
+        }
+    }
+
+    #[test]
+    fn a_review_without_notes_reads_and_writes_as_before() {
+        let review = sample();
+        assert!(review.notes.is_empty());
+        assert!(review.to_value().get("notes").is_none());
+        assert_eq!(Review::parse(&review.to_value()).unwrap(), review);
+    }
+
+    #[test]
+    fn notes_are_added_edited_deleted_and_undone_through_changes() {
+        let base = sample();
+        let mut edits = Edits::new(base.clone());
+        let n = note(
+            "note-1",
+            "src/auth.rs",
+            NoteSide::Modified,
+            Some((11, 12)),
+            " why? ",
+        );
+        edits.edit(&Change::AddNote(n.clone())).unwrap();
+        let added = &edits.working().notes[0];
+        assert_eq!(added.text, "why?", "trimmed");
+        assert_eq!(edits.pending(), 1);
+        let (values, lines) = edits.summarize();
+        assert_eq!(
+            values,
+            vec![json!({"op": "note_add", "id": "note-1", "kind": "Problem",
+                "path": "src/auth.rs", "side": "modified",
+                "lines": {"start": 11, "end": 12}, "text": "why?"})]
+        );
+        assert_eq!(lines, vec!["noted src/auth.rs:11-12: “why?”"]);
+        // The notes travel in the spec and read back.
+        assert_eq!(
+            &Review::parse(&edits.working().to_value()).unwrap(),
+            edits.working()
+        );
+
+        edits
+            .edit(&Change::EditNote {
+                id: "note-1".into(),
+                kind: "Nit".into(),
+                text: "rename".into(),
+            })
+            .unwrap();
+        assert_eq!(edits.pending(), 1, "still one new note, now edited");
+        assert_eq!(edits.working().notes[0].kind, "Nit");
+        assert_eq!(edits.working().notes[0].updated, 2);
+        edits
+            .edit(&Change::DeleteNote {
+                id: "note-1".into(),
+            })
+            .unwrap();
+        assert_eq!(edits.pending(), 0, "added and deleted again leaves nothing");
+        assert!(edits.undo());
+        assert!(edits.undo());
+        assert!(edits.undo());
+        assert!(!edits.undo());
+        assert_eq!(edits.working(), &base);
+        // Unknown ids and empty texts are refused, leaving the review as it was.
+        assert_eq!(
+            edits
+                .edit(&Change::DeleteNote { id: "x".into() })
+                .unwrap_err(),
+            "unknown note \"x\""
+        );
+        assert!(
+            edits
+                .edit(&Change::AddNote(note(
+                    "n",
+                    "a",
+                    NoteSide::Modified,
+                    None,
+                    "  "
+                )))
+                .is_err()
+        );
+        assert_eq!(edits.working(), &base);
+    }
+
+    #[test]
+    fn sent_notes_edits_and_deletes_are_changes_against_the_base() {
+        let mut spec = sample().to_value();
+        spec["notes"] = json!([note(
+            "note-1",
+            "src/auth.rs",
+            NoteSide::Original,
+            Some((11, 11)),
+            "old text"
+        )]);
+        let base = Review::parse(&spec).unwrap();
+        assert_eq!(base.notes.len(), 1);
+        let mut edits = Edits::new(base);
+        edits
+            .edit(&Change::EditNote {
+                id: "note-1".into(),
+                kind: "Nit".into(),
+                text: "new text".into(),
+            })
+            .unwrap();
+        let (values, _) = edits.summarize();
+        assert_eq!(values[0]["op"], "note_edit");
+        assert_eq!(values[0]["text"], "new text");
+        edits
+            .edit(&Change::DeleteNote {
+                id: "note-1".into(),
+            })
+            .unwrap();
+        let (values, lines) = edits.summarize();
+        assert_eq!(values[0]["op"], "note_delete");
+        assert_eq!(lines, vec!["withdrew the note on src/auth.rs:11"]);
+        // Rebasing on a newer version keeps the pending note changes.
+        let mut other = sample();
+        other.summary = Some("again".into());
+        edits.rebase(other);
+        assert_eq!(edits.pending(), 0, "the deleted note isn't in the new base");
+    }
+
+    #[test]
+    fn editing_a_note_rejects_an_empty_kind_like_adding_one() {
+        let mut review = sample();
+        review
+            .apply(&Change::AddNote(note(
+                "n",
+                "a",
+                NoteSide::Modified,
+                None,
+                "x",
+            )))
+            .unwrap();
+        let before = review.notes.clone();
+        let error = review
+            .apply(&Change::EditNote {
+                id: "n".into(),
+                kind: "   ".into(),
+                text: "y".into(),
+            })
+            .unwrap_err();
+        assert_eq!(error, "a note needs a kind and a text");
+        assert_eq!(review.notes, before, "the note is unchanged");
+    }
+
+    #[test]
+    fn the_extension_limit_is_the_rust_one() {
+        let ts = include_str!("../../../app/src/features/genui/gentle-ui.ts");
+        assert!(
+            ts.contains(&format!("const REVIEW_NOTES = {MAX_NOTES};")),
+            "gentle-ui.ts REVIEW_NOTES must equal MAX_NOTES ({MAX_NOTES})"
+        );
+    }
+
+    #[test]
+    fn notes_have_limits_and_a_bad_note_is_a_readable_error() {
+        let mut review = sample();
+        for i in 0..MAX_NOTES {
+            review
+                .apply(&Change::AddNote(note(
+                    &format!("n{i}"),
+                    "a",
+                    NoteSide::Modified,
+                    None,
+                    "x",
+                )))
+                .unwrap();
+        }
+        assert_eq!(
+            review
+                .apply(&Change::AddNote(note(
+                    "more",
+                    "a",
+                    NoteSide::Modified,
+                    None,
+                    "x"
+                )))
+                .unwrap_err(),
+            format!("too many notes (at most {MAX_NOTES})")
+        );
+        assert!(
+            review
+                .apply(&Change::AddNote(note(
+                    "n0",
+                    "a",
+                    NoteSide::Modified,
+                    None,
+                    "dup"
+                )))
+                .is_err()
+        );
+        let long = "y".repeat(MAX_TEXT + 50);
+        let mut one = sample();
+        one.apply(&Change::AddNote(note(
+            "n",
+            "a",
+            NoteSide::Modified,
+            None,
+            &long,
+        )))
+        .unwrap();
+        assert_eq!(one.notes[0].text.chars().count(), MAX_TEXT);
+        let mut spec = sample().to_value();
+        spec["notes"] = json!([{"id": 3}]);
+        let errors = Review::parse(&spec).unwrap_err();
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].starts_with("note 1 is not valid"), "{errors:?}");
+        spec["notes"] = json!(
+            (0..=MAX_NOTES)
+                .map(|i| serde_json::to_value(note(
+                    &format!("n{i}"),
+                    "a",
+                    NoteSide::Modified,
+                    None,
+                    "x"
+                ))
+                .unwrap())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            Review::parse(&spec).unwrap_err(),
+            vec![format!(
+                "too many notes ({}, at most {MAX_NOTES})",
+                MAX_NOTES + 1
+            )]
+        );
+    }
+
+    #[test]
+    fn the_anchor_is_read_from_the_hunks_lines() {
+        let review = sample();
+        // sig: new 10 " fn main() {", old 11 "-    login(user);", new 11 "+    sign_in(user);", new 12 " }".
+        let anchor = review.anchor(
+            "src/auth.rs",
+            NoteSide::Modified,
+            LineRange { start: 11, end: 11 },
+        );
+        assert_eq!(anchor.lines, ["    sign_in(user);"]);
+        assert_eq!(anchor.before, ["fn main() {"]);
+        assert_eq!(anchor.after, ["}"]);
+        let old = review.anchor(
+            "src/auth.rs",
+            NoteSide::Original,
+            LineRange { start: 11, end: 11 },
+        );
+        assert_eq!(old.lines, ["    login(user);"]);
+        assert!(
+            review
+                .anchor(
+                    "nope.rs",
+                    NoteSide::Modified,
+                    LineRange { start: 1, end: 1 }
+                )
+                .lines
+                .is_empty()
+        );
     }
 }

@@ -269,6 +269,8 @@ This is a composition pattern, not a new component API. Apply `min_w_0()` at eac
 
 The file viewer is a concrete case: Save, Open externally and Close take precedence over change counts, language chips, the path prefix and the mode selector ([#323](https://github.com/Gentleman-Programming/gentle-shell-gpui/issues/323)). The same principle applies to toolbars, footers, cards and overlays. A disabled action may remain visible when its operation is not available.
 
+The diff header (`render_header`, `HeaderBudget` in `features/files/viewer.rs`) follows the same order. Reserved: ↑ ↓ ✎, the ⌄⌃ fold button, *Edit here* when offered, and ⚙. Then, as space allows: the Split · Unified selector, the difference count right after it (it is what the viewer is about), the change counts and status chip, the saved note, the language chip, the facts and the path prefix, which yield first. The ⚙ menu's section titles are small muted labels that cannot be selected (`GearMenu::title`), apart from the items.
+
 ### Workspace space budget and breakpoints
 
 Compute a single effective layout from the available space, the current panes, requested docks and saved presentation. Reserve the primary workspace's usable minimum first, accounting for its split geometry; then allocate the remaining space to auxiliary surfaces. Count all visible rails, sidebars, docked browser/device panels, gaps and handles together. Independent per-panel width caps alone do not guarantee that the center fits.
@@ -339,6 +341,7 @@ Surface order, back to front: window (`window_bg`) → `panel` → `card` (`surf
 | `segmented(id, labels, selected, on_select)` | Text options inside a `well` | Two- or three-option toggles ("This project / All projects"). |
 | `island(cx)` | Opaque floating card, radius 18, `border_strong().opacity(0.8)` border, shadow with `backdrop()` | Composer menus, chip cards, task island, onboarding groups. |
 | `screen(width)` + `screen_header()` | Veil + centered panel; header row | Every overlay screen (see Patterns). |
+| `workspace_screen_maximized()` | The same frame edge to edge: no padding, square, no border or shadow | Only the Review while maximized (⤢ / ⤡ beside its ✕; remembered as `reviewMaximized`); the workspace also drops the rails' inset for it. |
 
 ```rust
 // Card section with a title and sunken content.
@@ -564,6 +567,10 @@ Sequence diagrams, data models (erd), state machines and timelines (`features/ge
 ### Generative UI HTML card
 
 A `gentle_ui` html page (`features/genui/html.rs`) uses the diagram card's shell (`surface`, `rounded_xl`, `border()`): in the conversation a compact card (`CARD_HEIGHT` 104 px at 100 %) with the `CodeXml` icon in `info`, the `champagne` title, the `v<n>` chip, what the page may reach (`ShieldCheck` in `success` "isolated · no network", or `Globe` in `warning` with the origins) and a `primary().xsmall()` Open; below, one `faint` line (or the last send's result in `success`/`danger`). The whole card opens it on click and takes `surface_hover`. Expanded: the same title row with a `ghost` collapse button, the page in a `well` box with `rounded_lg` corners (its height is what the page reports, else the spec's, else the room there is), and a footer like the diagram's (hint in `faint`, a spinner while a message goes, "Sent to the agent" in `success`, errors in `danger` with `ghost` Discard and `primary` Retry when a message didn't reach the agent). A link the page asks to open replaces the page with a centered question (`ExternalLink` in `accent`, the URL in `ui::mono()` on `raised`, `ghost` Cancel, `primary` "Open in the browser card"): the native view can't sit under GPUI content. The page gets the app's look as MCP Apps theme variables (`apps::style_variables`: backgrounds from `well`/`raised`/`panel`, text from `fg`/`muted`/`faint`, borders, `accent` as `--color-ring-primary`, the status tones, the interface font and `ui::mono()`, sizes from the rem) plus a base style (text color, font, `color-scheme`) under its own.
+
+### Review note editor
+
+`shared/note_editor.rs`: the inline editor and saved-note card used under a diff line, in the review's rail and on the agent's review surface. A card with `ui::surface()`, 1 px `ui::border()` above and below (the only lines), kind chips (`ui::chip`, the kind's palette colour; Tab / Shift+Tab cycle them), a `Textarea` in a field well, a muted key hint and Cancel (ghost) / Save (primary) `ActionButton`s. A saved note is the same card tinted with its kind colour at 6 % with kind chip, `Lx`, status chip and edit / delete ghost buttons. `annotate_toggle` is the 💬 icon toggle for a diff header: selected while on, its count only when the header has room.
 
 ### Buttons and footers
 
