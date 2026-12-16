@@ -1,21 +1,23 @@
 //! The prompts a scope lists, drained from the store as the extension
 //! drains it (`store.ts`): the folder's files, or for the global scope
 //! every folder's files with the old global seed and its carry files
-//! last; each by its newest prompt, then its age; each prompt once;
-//! never a hidden one; at most a thousand. `hidden.json` decides first:
+//! last; each by its newest prompt, then its age; each prompt once, by
+//! its whole identity and then by its first 120 UTF-16 units; never a
+//! hidden one; at most a thousand. It only reads: migration and seeding
+//! run before a launch's first capture. `hidden.json` decides first:
 //! while it cannot be trusted, nothing is listed.
 
 use std::collections::HashSet;
 use std::path::Path;
 
 use gentle_core::prompt_history::{
-    drain,
+    drain, identity,
     picker::{PromptRecord, Source},
     selector::Scope,
 };
 
 use super::{
-    init, policy, roots,
+    policy, roots,
     store::{self, Hidden},
 };
 
@@ -63,12 +65,6 @@ pub(super) fn drain_stores(stores: &[(&Path, &Path)], scope: Scope, cwd: &Path) 
         };
         hidden.extend(keys);
     }
-    // What the extension does before a selector's first drain, for each
-    // store: the legacy stores move once, and the folder gets its seed
-    // from that store's own sessions.
-    for (root, agent) in stores {
-        init::before_capture(root, cwd, agent);
-    }
     let files = match scope {
         Scope::Project => store::in_drain_order(
             stores
@@ -86,9 +82,14 @@ pub(super) fn drain_stores(stores: &[(&Path, &Path)], scope: Scope, cwd: &Path) 
         &hidden,
         |key| store::sha256_hex(key.as_bytes()),
     );
+    // The extension's selector dedupes a second time over the drained
+    // list, on the first 120 UTF-16 units of the identity; keep-first, so
+    // the newest copy wins.
+    let mut seen = HashSet::new();
     Loaded::Prompts(
         entries
             .into_iter()
+            .filter(|entry| seen.insert(identity::legacy_dedup_key(&entry.text)))
             .map(|entry| PromptRecord::captured(entry.text, Source::Editor, entry.ts))
             .collect(),
     )
@@ -190,7 +191,7 @@ pub(super) fn compact_in(root: &Path, cwd: &Path, on: bool) -> store::Compacted 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::features::prompt_history::store;
+    use crate::features::prompt_history::{init, store};
     use std::path::{MAIN_SEPARATOR, PathBuf};
 
     fn temp(name: &str) -> PathBuf {
@@ -722,7 +723,32 @@ mod tests {
     }
 
     #[test]
-    fn the_second_store_is_seeded_from_its_own_sessions() {
+    fn two_prompts_sharing_their_first_120_units_list_once_newest_first() {
+        let cwd = folder("two_prompts_sharing_their_first_120_units_list_once_newest_first");
+        let head = "x".repeat(120);
+        let (root, agent) = one_store(
+            "dedupe-120",
+            &cwd,
+            &[
+                (&format!("{head} first"), 1.0),
+                (&format!("{head} SECOND"), 2.0),
+            ],
+        );
+
+        let loaded = drain_stores(&[(&root, &agent)], Scope::Project, &cwd);
+
+        assert_eq!(
+            texts(&loaded),
+            [format!("{head} SECOND")],
+            "keep-first, newest copy wins"
+        );
+        for dir in [root, agent] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_drain_seeds_nothing_from_the_sessions() {
         let cwd = folder("the_second_store_is_seeded_from_its_own_sessions");
         let (a, agent_a) = one_store("seed2-a", &cwd, &[("from a", 2.0)]);
         let (b, agent_b) = one_store("seed2-b", &cwd, &[]);
@@ -742,12 +768,26 @@ mod tests {
         )
         .unwrap();
 
-        let loaded = drain_stores(&[(&a, &agent_a), (&b, &agent_b)], Scope::Project, &cwd);
+        std::fs::write(
+            agent_b.join("editor-history.jsonl"),
+            store::entry_line(1.0, "legacy prompt", Some(40.0)),
+        )
+        .unwrap();
 
-        assert_eq!(texts(&loaded), ["from b's transcript", "from a"]);
+        let loaded = drain_stores(&[(&a, &agent_a), (&b, &agent_b)], Scope::Global, &cwd);
+
+        assert_eq!(
+            texts(&loaded),
+            ["from a"],
+            "only what the stores held: the panel load imports nothing"
+        );
         assert!(
-            store::project_dir(&b, &cwd).join(init::SEED).is_file(),
-            "the second store's seed"
+            !store::project_dir(&b, &cwd).join(init::SEED).exists(),
+            "no seed is written by a drain"
+        );
+        assert!(
+            !b.join(init::GLOBAL_SEED).exists(),
+            "no legacy store is migrated by a drain"
         );
         for dir in [a, b, agent_a, agent_b] {
             std::fs::remove_dir_all(dir).unwrap();
@@ -755,7 +795,7 @@ mod tests {
     }
 
     #[test]
-    fn one_folder_named_twice_lists_its_prompt_once_and_seeds_once() {
+    fn one_folder_named_twice_lists_its_prompt_once() {
         let cwd = folder("one_folder_named_twice_lists_its_prompt_once_and_seeds_once");
         let (root, agent) = one_store("same", &cwd, &[("again", 2.0)]);
 
