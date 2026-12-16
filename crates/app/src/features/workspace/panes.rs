@@ -413,6 +413,18 @@ impl Workspace {
         self.new_factory_pane_at(kind, target, &root, window, cx)
     }
 
+    /// A terminal pane of this computer in `cwd`, wherever new tabs run.
+    pub(super) fn new_local_terminal_pane(
+        &mut self,
+        cwd: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PaneId> {
+        let root = self.root();
+        let factory = PaneFactories::get(cx).local_terminal;
+        self.pane_from_factory(PaneKind::Terminal, factory, cwd, &root, window, cx)
+    }
+
     fn new_factory_pane_at(
         &mut self,
         kind: PaneKind,
@@ -430,6 +442,18 @@ impl Workspace {
             PaneKind::Tower => factories.tower,
             PaneKind::Agent | PaneKind::Browser => None,
         };
+        self.pane_from_factory(kind, factory, target, root, window, cx)
+    }
+
+    fn pane_from_factory(
+        &mut self,
+        kind: PaneKind,
+        factory: Option<crate::shared::pane::PaneFactory>,
+        target: PathBuf,
+        root: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PaneId> {
         let Some(factory) = factory else {
             window.push_notification(
                 Notification::info(format!(

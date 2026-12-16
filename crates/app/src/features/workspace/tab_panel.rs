@@ -1405,8 +1405,10 @@ pub(super) mod tests {
         };
         let (handle, _) = cx
             .update(|cx| {
+                let terminal: crate::shared::pane::PaneFactory = Rc::new(terminal);
                 cx.set_global(PaneFactories {
-                    terminal: Some(Rc::new(terminal)),
+                    terminal: Some(terminal.clone()),
+                    local_terminal: Some(terminal),
                     ..Default::default()
                 });
                 gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {

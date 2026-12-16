@@ -357,7 +357,9 @@ impl Workspace {
         let command = (!split.command.is_empty()).then(|| pane::command_line(&split.command));
         match (split.kind, here) {
             (pane::PaneKind::Terminal, true) => {
-                let Some(new) = self.new_factory_pane(PaneKind::Terminal, cwd, window, cx) else {
+                // Only this computer's agents are served: its panes are
+                // this computer's, wherever new tabs run.
+                let Some(new) = self.new_local_terminal_pane(cwd, window, cx) else {
                     answer.send(Err("Gentle Shell Desktop can't open a terminal here".into()));
                     return;
                 };
@@ -369,6 +371,11 @@ impl Workspace {
             }
             (pane::PaneKind::Agent, true) => {
                 let new = self.new_agent_pane(cwd, None, None, false, window, cx);
+                if let Some(session) = self.panes.get(&new).and_then(|p| p.session.clone()) {
+                    session.update(cx, |session, _| {
+                        session.set_fork_backend(gentle_core::backend::Backend::Local)
+                    });
+                }
                 let placed = self.place_for_agent(target, new, split.direction, window, cx);
                 // Started wherever it went, a tab not shown included; the
                 // focus stays.
@@ -634,6 +641,7 @@ fn end_unshown_terminal(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::path::PathBuf;
     use std::rc::Rc;
     use std::sync::Arc;
@@ -651,6 +659,8 @@ mod tests {
     use super::super::{Invisible, PaneItem, PaneKind, PaneTree, Space, SplitAxis, Workspace};
     use crate::features::remote::{self, PaneAnswer, SavedMachine, SessionRef};
     use crate::features::session::{InertTestBackend, SessionView};
+    use crate::shared::pane::{PaneFactories, PaneFactory};
+    use gentle_core::backend::Backend;
     use gentle_core::remote_machines::THIS_MACHINE;
 
     /// A folder for the test, removed after.
@@ -1159,6 +1169,63 @@ mod tests {
         );
         assert_eq!(starts(&mut cx), before + 2, "in a tab of its own");
         workspace.read_with(&cx, |ws, _| assert_eq!(ws.space().unwrap().active, 0));
+    }
+
+    /// This machine's agent's panes are this computer's whatever new tabs
+    /// run on: its terminal is a shell here and its agent starts here.
+    #[gpui_kit::test]
+    fn this_machines_agent_gets_panes_of_this_computer_whatever_new_tabs_run_on(
+        cx: &mut TestAppContext,
+    ) {
+        // Its own process: the choice is saved in the app's settings.
+        if crate::features::workspace::isolated_with_shell(
+            "features::workspace::agent_panes::tests::this_machines_agent_gets_panes_of_this_computer_whatever_new_tabs_run_on",
+            false,
+        ) {
+            return;
+        }
+        crate::features::backend::save(&Backend::Command {
+            prefix: vec!["false".into()],
+        })
+        .unwrap();
+        let dir = Scratch::new("local");
+        let (workspace, mut cx, _agent, desktop, server) = with_served_agent(cx, &dir);
+        let built: Rc<RefCell<Vec<&str>>> = Rc::default();
+        let factory = |which: &'static str| -> PaneFactory {
+            let built = built.clone();
+            Rc::new(
+                move |_: PathBuf, _: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+                    built.borrow_mut().push(which);
+                    PaneItem {
+                        kind: PaneKind::Terminal,
+                        view: cx.new(|_| Invisible).into(),
+                        focus: cx.focus_handle(),
+                        title: Rc::new(|_| "Terminal".into()),
+                        unsaved: None,
+                    }
+                },
+            )
+        };
+        cx.update(|_, cx| {
+            cx.set_global(PaneFactories {
+                terminal: Some(factory("saved")),
+                local_terminal: Some(factory("local")),
+                ..Default::default()
+            })
+        });
+        let cwd = dir.0.to_str().unwrap();
+        let asked = split(Kind::Terminal, Some(Direction::Right), cwd, &[]);
+        ask_here(&workspace, &desktop, &server, "p1", asked, &mut cx);
+        let asked = split(Kind::Agent, Some(Direction::Down), cwd, &[]);
+        let answered = ask_here(&workspace, &desktop, &server, "p2", asked, &mut cx);
+        assert_eq!(*built.borrow(), ["local"]);
+        let new: super::PaneId = answered["ok"]["pane"].as_str().unwrap()[1..]
+            .parse()
+            .unwrap();
+        workspace.read_with(&cx, |ws, cx| {
+            let agent = ws.panes[&new].session.as_ref().unwrap().read(cx);
+            assert_eq!(agent.credential_backend(), Backend::Local);
+        });
     }
 
     /// Ask `studio`'s server end `server` for an agent beside the pane

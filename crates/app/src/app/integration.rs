@@ -42,6 +42,19 @@ pub fn register(cx: &mut App) {
                 unsaved: None,
             }
         });
+    let local_terminal: crate::shared::pane::PaneFactory =
+        Rc::new(|cwd: PathBuf, window: &mut Window, cx: &mut App| {
+            let view = cx.new(|cx| TerminalView::new_local(cwd, window, cx));
+            let focus = view.focus_handle(cx);
+            let title_view = view.clone();
+            PaneItem {
+                kind: PaneKind::Terminal,
+                view: view.into(),
+                focus,
+                title: Rc::new(move |cx: &App| title_view.read(cx).title()),
+                unsaved: None,
+            }
+        });
     let file: crate::shared::pane::PaneFactory =
         Rc::new(|path: PathBuf, window: &mut Window, cx: &mut App| {
             let view = cx.new(|cx| FileView::open(path, window, cx));
@@ -135,6 +148,7 @@ pub fn register(cx: &mut App) {
         });
     cx.set_global(PaneFactories {
         terminal: Some(terminal),
+        local_terminal: Some(local_terminal),
         file: Some(file),
         diff: Some(diff),
         commit_diff: Some(commit_diff),
