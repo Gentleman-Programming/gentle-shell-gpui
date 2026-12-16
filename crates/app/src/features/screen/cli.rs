@@ -78,8 +78,13 @@ fn answer(op: Op) -> Result<Value, Value> {
                 // Still tracked, so `quit` can try again.
                 return Err(error("failed", format!("couldn't stop {pid}")));
             }
-            Launched::update(|list| list.retain(|l| l.pid != pid));
-            Ok(ok(json!({ "quit": pid })))
+            let mut answer = json!({ "quit": pid });
+            // Stopped all the same; its entry counts for nothing once it is gone.
+            if let Err(e) = Launched::update(|list| list.retain(|l| l.pid != pid)) {
+                answer["warning"] =
+                    format!("{pid} stopped, but the launched-apps list wasn't updated: {e}").into();
+            }
+            Ok(ok(answer))
         }
         input => drive(input),
     }
@@ -147,14 +152,23 @@ fn drive(op: Op) -> Result<Value, Value> {
             if (now.x, now.y) != (w.x, w.y) {
                 still_cleared(&now, &op, &approved)?;
             }
-            // A further press goes only where the first one went.
-            click_on(&now, x, y, button, count, |before| {
-                let now = go_on(before, Some((x, y)), epoch)?;
-                if (now.x, now.y) == (before.x, before.y) {
-                    Ok(now)
-                } else {
-                    Err(changed())
-                }
+            // Each press goes only where the one before it went (the first
+            // where it was just checked), and a later one only to a control
+            // that is still cleared: the first can open a dialog there.
+            click_on(&now, x, y, button, count, |before, n| {
+                before_press(
+                    n,
+                    || {
+                        let now = go_on(before, Some((x, y)), epoch)?;
+                        if (now.x, now.y) == (before.x, before.y) {
+                            Ok(now)
+                        } else {
+                            Err(changed())
+                        }
+                    },
+                    |now| still_cleared(now, &op, &approved),
+                    || holds(epoch),
+                )
             })?;
         }
         // Text goes in short pieces, each assessed against the focus its
@@ -381,6 +395,7 @@ fn drive_screen(op: Op) -> Result<Value, Value> {
     {
         return Err(changed());
     }
+    let approved: Vec<Risk> = risk.into_iter().collect();
     // Right before each send (each press, each scroll notch): the grant
     // holds and the owner is still the app at the point. The lookup can
     // wait on the app there (macOS asks it), so the grant is checked again
@@ -399,8 +414,13 @@ fn drive_screen(op: Op) -> Result<Value, Value> {
     match op {
         Op::Click { button, count, .. } => {
             go_on()?;
-            click_on(&screen, x, y, button, count, |screen| {
-                go_on().map(|()| screen.clone())
+            click_on(&screen, x, y, button, count, |screen, n| {
+                before_press(
+                    n,
+                    || go_on().map(|()| screen.clone()),
+                    |_| still_cleared(&owner, &op, &approved),
+                    || holds(epoch),
+                )
             })?;
         }
         Op::Scroll { dy, .. } => {
@@ -416,11 +436,12 @@ fn drive_screen(op: Op) -> Result<Value, Value> {
     Ok(ok(json!({ "done": true })))
 }
 
-/// A click of `count` presses on `w`. macOS spaces the presses out, as a
-/// person's double click, so before each press after the first, `next`
-/// checks the grant and the target again and gives the window to press on;
-/// a press always goes with its release. Elsewhere the presses go in one
-/// send.
+/// A click of `count` presses on `w`. macOS moves the pointer there and
+/// waits before the first press, and spaces the presses out, as a person's
+/// double click, so before each press (the first included, after the
+/// pointer arrived) `next` checks the grant and the target again and gives
+/// the window to press on; a press always goes with its release. Elsewhere
+/// the presses go in one send.
 #[cfg(target_os = "macos")]
 fn click_on(
     w: &Window,
@@ -428,16 +449,38 @@ fn click_on(
     y: f64,
     button: Button,
     count: u8,
-    mut next: impl FnMut(&Window) -> Result<Window, Value>,
+    mut next: impl FnMut(&Window, u8) -> Result<Window, Value>,
 ) -> Result<(), Value> {
-    native::click(w, x, y, button, 1).map_err(input_error)?;
+    native::move_to(w, x, y, button).map_err(input_error)?;
     let mut at = w.clone();
-    // A later press cut short: the error says how many already went.
-    for n in 2..=count.max(1) {
-        at = next(&at).map_err(|e| partly_sent(e, n - 1))?;
+    // A press cut short: the error says how many already went.
+    for n in 1..=count.max(1) {
+        at = next(&at, n).map_err(|e| partly_sent(e, n - 1))?;
         native::press(&at, x, y, button, n).map_err(|e| partly_sent(input_error(e), n - 1))?;
     }
     Ok(())
+}
+
+/// Right before press `n` of a click: `target` checks the grant and the
+/// target and gives the window to press on. Before a later press (the
+/// first can open a dialog at the same point), `reread` reads the control
+/// there again (an uncleared risk is `changed`, never asked mid-click), and
+/// the grant is checked once more after that read: a Stop during it sends
+/// nothing.
+fn before_press(
+    n: u8,
+    target: impl FnOnce() -> Result<Window, Value>,
+    reread: impl FnOnce(&Window) -> Result<(), Value>,
+    holds: impl FnOnce() -> bool,
+) -> Result<Window, Value> {
+    let w = target()?;
+    if n >= 2 {
+        reread(&w)?;
+        if !holds() {
+            return Err(stopped());
+        }
+    }
+    Ok(w)
 }
 
 /// `e`, for an error after `sent` presses of a click already went: the
@@ -468,7 +511,7 @@ fn click_on(
     y: f64,
     button: Button,
     count: u8,
-    _next: impl FnMut(&Window) -> Result<Window, Value>,
+    _next: impl FnMut(&Window, u8) -> Result<Window, Value>,
 ) -> Result<(), Value> {
     native::click(w, x, y, button, count).map_err(input_error)
 }
@@ -764,6 +807,8 @@ fn launch(
     wait: f64,
 ) -> Result<Value, Value> {
     let before: Vec<u64> = windows().unwrap_or_default().iter().map(|w| w.id).collect();
+    // The launches recorded before this one began (see `launch_trees`).
+    let snapshot = Launched::load().launches;
     let mut process = std::process::Command::new(&command[0]);
     process
         .args(&command[1..])
@@ -778,17 +823,25 @@ fn launch(
         .spawn()
         .map_err(|e| error("failed", format!("couldn't start {}: {e}", command[0])))?;
     let pid = child.id();
-    Launched::add(pid);
+    if let Err(e) = Launched::add(pid) {
+        return Err(error(
+            "failed",
+            format!(
+                "{} started (pid {pid}) but couldn't be recorded as launched ({e}): input to it needs desktop control, and `gentle-screen quit` can't stop it",
+                command[0]
+            ),
+        ));
+    }
     let until = Instant::now() + Duration::from_secs_f64(wait.clamp(1., 120.));
     while Instant::now() < until {
         std::thread::sleep(Duration::from_millis(250));
         let Ok(list) = native::windows() else {
             continue;
         };
-        let tracked: Vec<u32> = Launched::load().launches.iter().map(|l| l.pid).collect();
+        let (earlier, later) = launch_trees(&snapshot, &Launched::load().launches, pid);
         let found = list
             .into_iter()
-            .find(|w| new_window(w, &before, pid, &tracked, app, native::parent));
+            .find(|w| new_window(w, &before, pid, &earlier, &later, app, native::parent));
         if let Some(w) = found {
             // Never keep an app input may not reach, started or adopted.
             if let Some(mut refused) = blocked(&identity(&w)) {
@@ -796,30 +849,53 @@ fn launch(
                 // window's process when it descends from it, never another
                 // launch's app or one matched by name only. Only what is
                 // seen gone leaves the list; the rest stays tracked, so
-                // `quit` can try again.
-                let left: Vec<u32> = to_stop(pid, w.pid, native::parent)
+                // `quit` can try again, and only what `quit` accepts is
+                // named for it.
+                let stuck: Vec<(u32, bool)> = to_stop(pid, w.pid, native::parent)
                     .into_iter()
                     .filter(|&(target, group)| {
                         kill(target, group);
                         !exited(&mut child, target, group)
                     })
-                    .map(|(target, _)| target)
                     .collect();
-                Launched::update(|list| after_refusal(list, pid, &left, started));
-                if !left.is_empty() {
-                    let still: Vec<String> = left.iter().map(u32::to_string).collect();
-                    refused["error"]["message"] = format!(
-                        "{}; still running: {} (`gentle-screen quit <pid>` stops it)",
-                        refused["error"]["message"].as_str().unwrap_or_default(),
-                        still.join(", ")
-                    )
-                    .into();
+                let left = cleanup_targets(&stuck, native::alive, group_members);
+                let tracking = Launched::update(|list| after_refusal(list, pid, &left, started));
+                let now = Launched::load();
+                let quits: Vec<String> = left
+                    .iter()
+                    .filter(|&&p| tracking.is_ok() && now.launches.iter().any(|l| l.pid == p))
+                    .map(u32::to_string)
+                    .collect();
+                let mut message = refused["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                if !quits.is_empty() {
+                    message += &format!(
+                        "; still running: {} (`gentle-screen quit <pid>` stops it)",
+                        quits.join(", ")
+                    );
                 }
+                if quits.len() < left.len() {
+                    message += "; something it started still runs untracked, so `gentle-screen quit` can't stop it";
+                }
+                if let Err(e) = tracking {
+                    message += &format!(" (the launched-apps list wasn't updated: {e})");
+                }
+                refused["error"]["message"] = message.into();
                 return Err(refused);
             }
-            if !Launched::load().contains(w.pid) {
-                // Matched by name only (the command handed off).
-                Launched::add(w.pid);
+            // Matched by name only (the command handed off).
+            if !Launched::load().contains(w.pid)
+                && let Err(e) = Launched::add(w.pid)
+            {
+                return Err(error(
+                    "failed",
+                    format!(
+                        "{}'s window {} opened, but its app couldn't be recorded as launched ({e}): input to it needs desktop control",
+                        w.app, w.id
+                    ),
+                ));
             }
             let window = describe(&w, &Launched::load());
             return Ok(ok(json!({ "pid": pid, "window": window })));
@@ -866,21 +942,88 @@ fn detach(process: &mut std::process::Command) {
 }
 
 /// Whether `w` is the launch's first new window: not listed `before`, and
-/// from the process started (`launcher`) or any tracked launch (a
-/// single-instance app hands the request to its running instance), or a
-/// child of one, or (when the command hands off, `open -a`) from `app`.
+/// from the process started (`launcher`) or a launch tracked before it
+/// began (`earlier`: a single-instance app hands the request to its running
+/// instance), or a child of one, or (when the command hands off, `open -a`)
+/// from `app`. A window of a launch recorded after it began (`later`:
+/// another command's, running at once) is that launch's, never this one's.
 fn new_window(
     w: &Window,
     before: &[u64],
     launcher: u32,
-    tracked: &[u32],
+    earlier: &[u32],
+    later: &[u32],
     app: Option<&str>,
     parent: impl Fn(u32) -> Option<u32>,
 ) -> bool {
-    let launches: Vec<u32> = tracked.iter().copied().chain([launcher]).collect();
     !before.contains(&w.id)
-        && (is_launched(w.pid, &launches, parent)
-            || app.is_some_and(|app| matches(w, Some(app), None)))
+        && (is_launched(w.pid, &[launcher], &parent)
+            || (!is_launched(w.pid, later, &parent)
+                && (is_launched(w.pid, earlier, &parent)
+                    || app.is_some_and(|app| matches(w, Some(app), None)))))
+}
+
+/// The pids of the tracked launches `now`, other than this one
+/// (`launcher`), split as `new_window` takes them: those already in
+/// `snapshot` (recorded before this launch began, same pid and start
+/// time) and those recorded since.
+fn launch_trees(snapshot: &[Launch], now: &[Launch], launcher: u32) -> (Vec<u32>, Vec<u32>) {
+    let (earlier, later): (Vec<&Launch>, Vec<&Launch>) = now
+        .iter()
+        .filter(|l| l.pid != launcher)
+        .partition(|l| snapshot.contains(l));
+    let pids = |list: Vec<&Launch>| list.iter().map(|l| l.pid).collect();
+    (pids(earlier), pids(later))
+}
+
+/// The pids `quit` can stop of what a refused launch left running
+/// (`stuck`: a pid, with `true` for the process group it leads): the pid
+/// while it runs; for a group that outlived its leader, the group's live
+/// members, each by its own pid (a gone leader can't be tracked, and a bare
+/// group id is no target).
+fn cleanup_targets(
+    stuck: &[(u32, bool)],
+    alive: impl Fn(u32) -> bool,
+    members: impl Fn(u32) -> Vec<u32>,
+) -> Vec<u32> {
+    let mut left = Vec::new();
+    for &(target, group) in stuck {
+        let pids = if group && !alive(target) {
+            members(target)
+        } else {
+            vec![target]
+        };
+        for pid in pids {
+            if !left.contains(&pid) {
+                left.push(pid);
+            }
+        }
+    }
+    left
+}
+
+/// The processes in the process group `leader` led (`launch` starts each
+/// command in its own, see `detach`).
+#[cfg(unix)]
+fn group_members(leader: u32) -> Vec<u32> {
+    std::process::Command::new("pgrep")
+        .args(["-g", &leader.to_string()])
+        .stderr(Stdio::null())
+        .output()
+        .map(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter_map(|line| line.trim().parse().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Windows stops the whole tree with its root (`kill`), and `running`
+/// follows the root alone: no group outlives it here.
+#[cfg(windows)]
+fn group_members(_leader: u32) -> Vec<u32> {
+    Vec::new()
 }
 
 /// What a launch refused for its window stops: the process group it
@@ -1005,16 +1148,15 @@ impl Launched {
         }
     }
 
-    /// Change the list as it is now (see `update_at`).
-    fn update(change: impl FnOnce(&mut Vec<Launch>)) {
-        if let Some(path) = Self::path() {
-            update_at(&path, started, change);
-        }
+    /// Change the list as it is now (see `update_at`); why it couldn't.
+    fn update(change: impl FnOnce(&mut Vec<Launch>)) -> Result<(), String> {
+        let path = Self::path().ok_or("no data folder for the launched-apps list")?;
+        update_at(&path, started, change)
     }
 
     /// Records `pid` with its start time; a process already gone is not kept.
-    fn add(pid: u32) {
-        Self::update(|list| track(list, pid, started));
+    fn add(pid: u32) -> Result<(), String> {
+        Self::update(|list| track(list, pid, started))
     }
 
     fn contains(&self, pid: u32) -> bool {
@@ -1033,33 +1175,37 @@ fn load_at(path: &Path, started: impl Fn(u32) -> Option<u64>) -> Vec<Launch> {
 /// one change at a time: `gentle-screen` commands run at once (a launch
 /// waiting for its window, another launch, a `quit`), and each keeps what
 /// the others wrote. The lock is a file of its own, so readers never wait
-/// (Windows locks a locked file's contents).
+/// (Windows locks a locked file's contents). Without the lock nothing is
+/// read or written: the error says why.
 fn update_at(
     path: &Path,
     started: impl Fn(u32) -> Option<u64>,
     change: impl FnOnce(&mut Vec<Launch>),
-) {
+) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
+    let lock_path = path.with_extension("lock");
+    let no_lock = |e: std::io::Error| format!("couldn't lock {}: {e}", lock_path.display());
+    // Held until it is dropped, after the write.
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(path.with_extension("lock"));
-    // Held until it is dropped, after the write.
-    if let Ok(lock) = &lock {
-        let _ = lock.lock();
-    }
+        .open(&lock_path)
+        .map_err(no_lock)?;
+    lock.lock().map_err(no_lock)?;
     let mut list = load_at(path, started);
     change(&mut list);
     // Written beside it and renamed over it, so a reader (`load`, without
     // the lock) sees the old list or the new one, never a partial one.
     let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     let text = serde_json::to_string(&list).unwrap_or_default();
-    if std::fs::write(&tmp, text).is_err() || std::fs::rename(&tmp, path).is_err() {
+    if let Err(e) = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, path)) {
         let _ = std::fs::remove_file(&tmp);
+        return Err(format!("couldn't write {}: {e}", path.display()));
     }
+    Ok(())
 }
 
 /// When the running process `pid` started, in seconds since the epoch;
@@ -1243,7 +1389,8 @@ mod tests {
                         });
                         // Widen the window a lost update needs.
                         std::thread::sleep(Duration::from_millis(5));
-                    });
+                    })
+                    .unwrap();
                 })
             })
             .collect();
@@ -1253,7 +1400,7 @@ mod tests {
         let mut pids: Vec<u32> = load_at(&path, started).iter().map(|l| l.pid).collect();
         pids.sort_unstable();
         // A removal keeps what others added meanwhile.
-        update_at(&path, started, |list| list.retain(|l| l.pid != 3));
+        update_at(&path, started, |list| list.retain(|l| l.pid != 3)).unwrap();
         let left = load_at(&path, started).len();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(pids, (1..=16).collect::<Vec<_>>());
@@ -1288,9 +1435,12 @@ mod tests {
     fn a_launch_finds_its_window_in_any_tracked_tree_but_stops_only_its_own() {
         // 40 is this launch; 70 an earlier one that 77 descends from (a
         // single-instance app that took the request).
+        // 80 is a launch recorded after this one began (another command
+        // running at once), 81 its child.
         let parent = |pid| match pid {
             41 => Some(40),
             77 => Some(70),
+            81 => Some(80),
             _ => Some(1),
         };
         let window = |id, pid: u32| Window {
@@ -1303,18 +1453,112 @@ mod tests {
             width: 10.,
             height: 10.,
         };
-        let tracked = [70, 40];
-        let new = |w: &Window, app| new_window(w, &[5], 40, &tracked, app, parent);
+        let (earlier, later) = ([70], [80]);
+        let new = |w: &Window, app| new_window(w, &[5], 40, &earlier, &later, app, parent);
         assert!(new(&window(6, 41), None));
         assert!(new(&window(6, 77), None));
         // Its own pid counts even if the list couldn't record it.
-        assert!(new_window(&window(6, 40), &[], 40, &[], None, parent));
+        assert!(new_window(&window(6, 40), &[], 40, &[], &[], None, parent));
         // Listed before, or another app: not this launch's window.
         assert!(!new(&window(5, 41), None));
         assert!(!new(&window(6, 90), None));
         assert!(new(&window(6, 90), Some("App90")));
+        // A launch recorded after this one began: its windows are its own,
+        // named or not.
+        assert!(!new(&window(6, 80), None));
+        assert!(!new(&window(6, 81), None));
+        assert!(!new(&window(6, 81), Some("App81")));
         // A refusal of the earlier launch's window stops only this launch.
         assert_eq!(to_stop(40, 77, parent), [(40, true)]);
+    }
+
+    #[test]
+    fn launches_recorded_after_this_one_began_are_told_apart() {
+        let launch = |pid: u32, started| Launch { pid, started };
+        // Recorded before this launch (40) began: 70 and 60.
+        let snapshot = [launch(70, 7), launch(60, 6)];
+        // Now: 60 ended, 80 came, and 70's pid went to a new process.
+        let now = [launch(70, 9), launch(40, 4), launch(80, 8)];
+        assert_eq!(launch_trees(&snapshot, &now, 40), (vec![], vec![70, 80]));
+        let now = [launch(70, 7), launch(40, 4), launch(80, 8)];
+        assert_eq!(launch_trees(&snapshot, &now, 40), (vec![70], vec![80]));
+    }
+
+    #[test]
+    fn a_later_press_reads_the_control_again_then_the_grant() {
+        let w = Window {
+            id: 6,
+            pid: 40,
+            app: "App".into(),
+            title: String::new(),
+            x: 0.,
+            y: 0.,
+            width: 10.,
+            height: 10.,
+        };
+        let reads = std::cell::Cell::new(0);
+        let read = |result: Result<(), Value>| {
+            let reads = &reads;
+            move |_: &Window| {
+                reads.set(reads.get() + 1);
+                result
+            }
+        };
+        // The first press: the target check only (it checks the grant).
+        let first = before_press(1, || Ok(w.clone()), read(Err(changed())), || false);
+        assert_eq!(first, Ok(w.clone()));
+        assert_eq!(reads.get(), 0);
+        // A later press whose control has a risk nobody cleared: changed.
+        let later = before_press(2, || Ok(w.clone()), read(Err(changed())), || true);
+        assert_eq!(later, Err(changed()));
+        // Cleared, but the grant ended during the read: stopped.
+        let later = before_press(2, || Ok(w.clone()), read(Ok(())), || false);
+        assert_eq!(later, Err(stopped()));
+        // Cleared and still granted: pressed where checked.
+        let later = before_press(3, || Ok(w.clone()), read(Ok(())), || true);
+        assert_eq!(later, Ok(w.clone()));
+        assert_eq!(reads.get(), 3);
+        // A target that fails its check: nothing read.
+        let later = before_press(2, || Err(stopped()), read(Ok(())), || true);
+        assert_eq!(later, Err(stopped()));
+        assert_eq!(reads.get(), 3);
+    }
+
+    #[test]
+    fn a_group_that_outlived_its_leader_is_left_by_its_live_members() {
+        let alive = |pid| pid != 40;
+        let members = |group| if group == 40 { vec![41, 42] } else { vec![] };
+        // A live leader: its pid, which `quit` can check and stop.
+        assert_eq!(cleanup_targets(&[(50, true)], alive, members), [50]);
+        // A group whose leader is gone: what still runs in it, once.
+        assert_eq!(
+            cleanup_targets(&[(40, true), (41, false)], alive, members),
+            [41, 42]
+        );
+        assert_eq!(cleanup_targets(&[(41, false)], alive, members), [41]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_members_of_a_group_whose_leader_was_reaped_are_found() {
+        use std::os::unix::process::CommandExt as _;
+        // The leader waits on a child that ignores the stop.
+        let mut leader = std::process::Command::new("sh")
+            .args(["-c", "(trap '' TERM; exec sleep 5) & wait"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let group = leader.id();
+        assert!(kill(group, true));
+        let _ = leader.wait();
+        let still = running(group, true);
+        let left = cleanup_targets(&[(group, true)], native::alive, group_members);
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", "--", &format!("-{group}")])
+            .status();
+        assert!(still, "the stubborn member left the group");
+        assert!(!left.is_empty() && !left.contains(&group), "{left:?}");
     }
 
     #[test]
@@ -1329,7 +1573,7 @@ mod tests {
                 started: u64::from(pid),
             }));
         };
-        update_at(&path, started, fill);
+        update_at(&path, started, fill).unwrap();
         let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let reader = {
             let (path, done) = (path.clone(), std::sync::Arc::clone(&done));
@@ -1345,7 +1589,7 @@ mod tests {
             })
         };
         for _ in 0..300 {
-            update_at(&path, started, fill);
+            update_at(&path, started, fill).unwrap();
         }
         done.store(true, std::sync::atomic::Ordering::Relaxed);
         let torn = reader.join().unwrap();
@@ -1357,6 +1601,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(torn, 0, "reads saw an empty or partial list");
         assert!(left.is_empty(), "temporary files left: {left:?}");
+    }
+
+    #[test]
+    fn the_launched_list_is_not_changed_without_its_lock() {
+        let dir = std::env::temp_dir().join(format!("gs-screen-nolock-{}", std::process::id()));
+        let path = dir.join("launched.json");
+        let started = |pid: u32| Some(u64::from(pid));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, r#"[{"pid":1,"started":1}]"#).unwrap();
+        // A folder where the lock goes: the lock can't be taken.
+        std::fs::create_dir(path.with_extension("lock")).unwrap();
+        let updated = update_at(&path, started, |list| {
+            list.push(Launch { pid: 2, started: 2 });
+        });
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(text, r#"[{"pid":1,"started":1}]"#);
+        assert!(updated.is_err_and(|e| e.starts_with("couldn't lock ")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_launched_list_that_cant_be_written_says_so() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("gs-screen-readonly-{}", std::process::id()));
+        let path = dir.join("launched.json");
+        let started = |pid: u32| Some(u64::from(pid));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, "[]").unwrap();
+        std::fs::write(path.with_extension("lock"), "").unwrap();
+        // The list and its lock are writable; the folder takes no new file.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let updated = update_at(&path, started, |list| {
+            list.push(Launch { pid: 2, started: 2 });
+        });
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(text, "[]");
+        assert!(
+            updated
+                .as_ref()
+                .is_err_and(|e| e.starts_with("couldn't write ")),
+            "{updated:?}"
+        );
     }
 
     #[test]

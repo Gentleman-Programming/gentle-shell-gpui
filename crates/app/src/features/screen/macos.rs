@@ -24,7 +24,7 @@ use core_graphics::window::{
     kCGWindowName, kCGWindowNumber, kCGWindowOwnerName, kCGWindowOwnerPID,
 };
 use gentle_core::screen::{Button, Chord, Key, Window};
-use gentle_core::screen_risk::{Element, Focus, Role};
+use gentle_core::screen_risk::{Act, Element, Focus, Role, assess};
 use std::ptr;
 
 // AXUIElementRef is an opaque Core Foundation reference; check its type ID
@@ -71,7 +71,9 @@ pub fn windows() -> Result<Vec<Window>, String> {
 
 /// The accessibility element under `x`, `y` (a point of the screen, in
 /// input units) and its ancestors, nearest first, when it belongs to `w`'s
-/// process. `None` when it can't be read.
+/// process. `None` when it can't be read; when an ancestor can't be read,
+/// only a chain that already shows a risk is kept (as on Windows), so a
+/// neutral control under an unread parent reads as unreadable.
 pub fn element_at(w: &Window, x: f64, y: f64) -> Option<Vec<Element>> {
     let (x, y) = (x as f32, y as f32);
     if !x.is_finite() || !y.is_finite() {
@@ -90,18 +92,35 @@ pub fn element_at(w: &Window, x: f64, y: f64) -> Option<Vec<Element>> {
     const MAX_PARENTS: usize = 8;
     for depth in 0..=MAX_PARENTS {
         let Some(read) = ax_check(&element, pid).and_then(|_| ax_element(&element)) else {
-            break;
+            // The hit itself (nothing read), or a parent AX gave but
+            // couldn't read.
+            return if chain.is_empty() {
+                None
+            } else {
+                unfinished(chain)
+            };
         };
         chain.push(read);
         if depth == MAX_PARENTS {
             break;
         }
-        let Some(Some(parent)) = ax_attribute(&element, "AXParent") else {
-            break;
-        };
-        element = parent;
+        match ax_attribute(&element, "AXParent") {
+            Some(Some(parent)) => element = parent,
+            // The top of the tree.
+            Some(None) => break,
+            // A failed read may hide an ancestor's risk.
+            None => return unfinished(chain),
+        }
     }
-    (!chain.is_empty()).then_some(chain)
+    Some(chain)
+}
+
+/// What a read that couldn't finish still tells: the chain when it already
+/// shows a risk, otherwise nothing (unreadable, so the click asks first).
+fn unfinished(chain: Vec<Element>) -> Option<Vec<Element>> {
+    assess(Act::Click(Some(chain.as_slice())))
+        .is_some()
+        .then_some(chain)
 }
 
 /// `w`'s app's focused element and its window's default button, when the
@@ -510,6 +529,18 @@ fn post(event: Result<CGEvent, ()>) -> Result<(), String> {
 }
 
 pub fn click(w: &Window, x: f64, y: f64, button: Button, count: u8) -> Result<(), String> {
+    move_to(w, x, y, button)?;
+    for n in 1..=count.max(1) {
+        press(w, x, y, button, n)?;
+    }
+    Ok(())
+}
+
+/// The pointer to `x`, `y` of `w`, and the wait before a press there. Apps
+/// miss a press that comes with the pointer's arrival, or a release in the
+/// same instant as the press: a person takes tens of ms. `cli` checks the
+/// grant and the target after this, before the first press.
+pub fn move_to(w: &Window, x: f64, y: f64, button: Button) -> Result<(), String> {
     let (_, _, which) = mouse_events(button);
     post(CGEvent::new_mouse_event(
         source()?,
@@ -517,25 +548,25 @@ pub fn click(w: &Window, x: f64, y: f64, button: Button, count: u8) -> Result<()
         CGPoint::new(w.x + x, w.y + y),
         which,
     ))?;
-    // Apps miss a press that comes with the pointer's arrival, or a release
-    // in the same instant as the press: a person takes tens of ms.
     std::thread::sleep(std::time::Duration::from_millis(60));
-    for n in 1..=count.max(1) {
-        press(w, x, y, button, n)?;
-    }
     Ok(())
 }
 
 /// One press and its release at `x`, `y` of `w`, the `n`th of a multiple
 /// click (the click state makes the second of two a double click). `cli`
-/// sends the presses after the first one by one, checking between them.
+/// sends the presses one by one, checking before each. Both events are
+/// made before either is posted: a press always goes with its release.
 pub fn press(w: &Window, x: f64, y: f64, button: Button, n: u8) -> Result<(), String> {
     let at = CGPoint::new(w.x + x, w.y + y);
     let (down, up, which) = mouse_events(button);
-    for kind in [down, up] {
+    let event = |kind| {
         let event = CGEvent::new_mouse_event(source()?, kind, at, which)
             .map_err(|()| "couldn't make an input event".to_string())?;
         event.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, i64::from(n));
+        Ok::<_, String>(event)
+    };
+    let (down, up) = (event(down)?, event(up)?);
+    for event in [down, up] {
         post(Ok(event))?;
         std::thread::sleep(std::time::Duration::from_millis(40));
     }
