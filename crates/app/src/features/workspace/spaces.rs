@@ -4,55 +4,6 @@ use super::*;
 use crate::shared::language;
 use gentle_core::workspaces::WorkspaceOrder;
 
-/// The order a drop lands in while the workspaces are sorted: the order
-/// the sidebar is showing (`shown`, the drawn order the freeze holds
-/// through the drag) with the dragged workspace moved to the place the
-/// drop chose for it. `order` names the drop in the plain list's terms:
-/// one workspace moved among the others — every other keeps its place
-/// among them — from its place in `plain` to its place in `order`. The
-/// same move lands in `shown`: the dragged workspace takes the target
-/// row's place in it, exactly as the drag moves in the plain list —
-/// after the row it ends up after on the way down, before the one it
-/// ends up before on the way up.
-/// `order` as it is when no single workspace moved that way (a drop
-/// that only changed a membership can scramble the plain list's order,
-/// and the caller's arrangement is already the one to keep).
-fn drawn_drag_order(shown: &[usize], plain: &[usize], order: &[usize]) -> Vec<usize> {
-    if plain == order {
-        return order.to_vec();
-    }
-    let Some(moved) = (0..shown.len()).find(|&moved| {
-        plain
-            .iter()
-            .copied()
-            .filter(|&index| index != moved)
-            .eq(order.iter().copied().filter(|&index| index != moved))
-    }) else {
-        return order.to_vec();
-    };
-    let Some(at) = order.iter().position(|&index| index == moved) else {
-        return order.to_vec();
-    };
-    // The row the drop chose in the plain list: the moved workspace
-    // ends up after it on the way down, before it on the way up.
-    let Some(target) = plain.get(at).copied() else {
-        return order.to_vec();
-    };
-    let mut landed = shown.to_vec();
-    let Some(here) = landed.iter().position(|&index| index == moved) else {
-        return order.to_vec();
-    };
-    landed.remove(here);
-    // The target's place in the order the sidebar is showing, before
-    // the removal shifts it: landing there puts the moved workspace
-    // after the target when it drew below it, before it when above.
-    let Some(to) = shown.iter().position(|&index| index == target) else {
-        return order.to_vec();
-    };
-    landed.insert(to, moved);
-    landed
-}
-
 impl Workspace {
     /// The shown workspace; `None` before the first one is created (no saved
     /// workspace and no folder at launch: the explorer asks for one).
@@ -637,9 +588,11 @@ impl Workspace {
     /// The shown workspace is tracked by identity and every
     /// workspace-indexed state is remapped (dropped when it has no new
     /// index). Open menus and the badge picker close, since they hold
-    /// workspace indexes. While the list is sorted, the drop first makes
-    /// the shown order the manual one and moves in it, so the drag works
-    /// and the list doesn't jump; the setting goes back to Manual with it.
+    /// workspace indexes. While the list is sorted, applying an order
+    /// switches the setting back to Manual with it: a drop first settles
+    /// the order the sidebar is showing as the new manual one
+    /// ([`Self::settle_drawn_order_for_drop`]), so the arrangement this
+    /// applies is the one on screen.
     pub(super) fn apply_workspace_order(
         &mut self,
         order: &[usize],
@@ -650,24 +603,8 @@ impl Workspace {
         // The list is about to move: a keyboard cycle's captured order no
         // longer describes it.
         self.workspace_cycle = None;
-        // While the order is sorted, the drop first makes the shown order
-        // the manual one and moves in it, so the drag works and the list
-        // doesn't jump; the setting goes back to Manual with it below.
-        // The caller's `order` is the arrangement the drag chose in the
-        // plain list (a project group's members together); the same move
-        // lands in the order the sidebar is showing — the drawn order
-        // the freeze holds through the drag — which is the one that
-        // becomes Manual.
         let sorted = workspace_order::choice(cx) != WorkspaceOrder::Manual;
-        let order: Vec<usize> = if sorted {
-            drawn_drag_order(
-                &self.drawn_workspace_order(cx),
-                &self.workspace_sidebar_order(),
-                order,
-            )
-        } else {
-            order.to_vec()
-        };
+        let order: Vec<usize> = order.to_vec();
         let remap = gentle_core::workspaces::workspace_index_remap(&order);
 
         let mut old: Vec<Option<Space>> = self.spaces.drain(..).map(Some).collect();
@@ -1574,11 +1511,11 @@ mod tests {
         cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Opened)));
         with_workspace(cx, vec![b, a, c], 0, |ws, window, cx| {
             assert_eq!(ws.drawn_workspace_order(cx), vec![1, 0, 2]);
-            // Drag B (saved index 0) onto C (saved index 2): the drop hands
-            // the plain list's order over — as the sidebar's drop handlers
-            // do — and the shown order A, B, C becomes the manual one with
-            // the move applied in it, giving A, C, B.
-            ws.apply_workspace_order(&[1, 2, 0], window, cx);
+            // Drag B (saved index 0) onto C (saved index 2), as the
+            // sidebar's drop handler hands the indices over: the shown
+            // order A, B, C becomes the manual one first, then the move
+            // lands in it, giving A, C, B.
+            ws.drop_workspace_on_row(0, 2, window, cx);
             let names: Vec<&str> = ws.spaces.iter().map(|s| s.name.as_str()).collect();
             assert_eq!(names, ["A", "C", "B"]);
             // The shown workspace moved with its workspace.

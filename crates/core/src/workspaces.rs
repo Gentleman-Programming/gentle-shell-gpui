@@ -292,7 +292,7 @@ impl LastTabClose {
 /// switcher. The user's choice in Configuration, saved in the app's
 /// `settings.json` ([`Self::SETTINGS_KEY`]). Only what is drawn follows
 /// it: the saved workspace list keeps its own order, so a drag switches
-/// back to [`Self::Manual`] first ([`drag_while_sorted`]).
+/// back to [`Self::Manual`] first.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum WorkspaceOrder {
     /// The saved order, as drag leaves it.
@@ -437,20 +437,6 @@ pub fn workspace_display_order(stamps: &[WorkspaceStamps], order: WorkspaceOrder
             stamped_display_order(&stamps.iter().map(|stamp| stamp.opened).collect::<Vec<_>>())
         }
     }
-}
-
-/// A workspace dragged while the list is sorted: the order shown becomes
-/// the manual order and the move applies to it, so a drag never silently
-/// does nothing. `drawn` is the order the workspaces are shown in (indices
-/// into the saved list); `from` and `to` are positions in it. The result
-/// is the new saved order, as old indices.
-pub fn drag_while_sorted(drawn: &[usize], from: usize, to: usize) -> Vec<usize> {
-    let mut order = drawn.to_vec();
-    if from != to && from < order.len() && to < order.len() {
-        let moved = order.remove(from);
-        order.insert(to, moved);
-    }
-    order
 }
 
 /// The order rows are drawn in, frozen while the pointer is over them:
@@ -1720,20 +1706,6 @@ mod workspace_order_tests {
             workspace_display_order(&workspaces, WorkspaceOrder::Opened),
             vec![1, 3, 0, 2]
         );
-    }
-
-    /// A workspace dragged while the list is sorted: the order shown becomes
-    /// the manual order, then the move applies to it.
-    #[test]
-    fn a_drag_while_sorted_makes_the_shown_order_manual_then_moves() {
-        // Shown 2, 0, 1; dragging the first shown row onto the last gives
-        // 0, 1, 2 as the new manual order.
-        assert_eq!(drag_while_sorted(&[2, 0, 1], 0, 2), vec![0, 1, 2]);
-        assert_eq!(drag_while_sorted(&[2, 0, 1], 2, 0), vec![1, 2, 0]);
-        // A drop on its own row keeps the shown order as the manual one.
-        assert_eq!(drag_while_sorted(&[2, 0, 1], 1, 1), vec![2, 0, 1]);
-        // Out of range changes nothing.
-        assert_eq!(drag_while_sorted(&[2, 0, 1], 9, 0), vec![2, 0, 1]);
     }
 
     /// The drawn order freezes while the pointer is over the sidebar, so a

@@ -184,6 +184,28 @@ impl SpaceEntry {
     }
 }
 
+/// What a project group's header shows about its `members` (workspace
+/// indexes): whether any of their agents works or needs you, and — while
+/// the group is folded — whether it holds the current workspace (a folded
+/// group shows the current workspace's highlight for it). The sidebar's
+/// rows (`spaces`) are in drawn order, not indexed by workspace, so each
+/// member resolves by its index, as the rows under the header do.
+fn group_header_activity(
+    members: &[usize],
+    spaces: &[SpaceEntry],
+    expanded: bool,
+) -> (bool, bool, bool) {
+    let member = |index: usize| spaces.iter().find(|entry| entry.index == index);
+    let any = |test: fn(&SpaceEntry) -> bool| {
+        members.iter().any(|&index| member(index).is_some_and(test))
+    };
+    (
+        any(|entry| entry.activity.working > 0),
+        any(|entry| entry.activity.needs_you > 0),
+        !expanded && any(|entry| entry.current),
+    )
+}
+
 /// The navigator's name for a pane kind.
 pub(super) fn pane_kind_name(kind: PaneKind, cx: &App) -> String {
     let key = match kind {
@@ -303,10 +325,7 @@ impl Workspace {
     ) -> AnyElement {
         let title: SharedString = name.to_string().into();
         let hover: SharedString = format!("sidebar-project-{title}").into();
-        let working = members.iter().any(|&i| spaces[i].activity.working > 0);
-        let needs_you = members.iter().any(|&i| spaces[i].activity.needs_you > 0);
-        // A folded group shows the current workspace's highlight for it.
-        let holds_current = !expanded && members.iter().any(|&i| spaces[i].current);
+        let (working, needs_you, holds_current) = group_header_activity(members, spaces, expanded);
         let mark = Mark::group(name, self.project_group_style(name));
         let renaming = self.renaming_group(name);
         let add_tooltip: SharedString = language::text(cx, "workspace.group.new_workspace").into();
@@ -777,5 +796,49 @@ impl Workspace {
                     this.on_new_terminal_tab(&NewTerminalTab, window, cx)
                 }),
             ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // `super::*` brings gpui's `test` too.
+    use core::prelude::v1::test;
+
+    /// A sidebar row as drawn, with only what a group header reads: its
+    /// workspace `index`, its agents' activity, whether it is the current
+    /// workspace.
+    fn entry(index: usize, working: usize, needs_you: usize, current: bool) -> SpaceEntry {
+        let space = Space::new(format!("w{index}"), std::env::temp_dir());
+        SpaceEntry {
+            index,
+            name: space.name.clone().into(),
+            mark: Mark::of(&space),
+            current,
+            activity: Activity { working, needs_you },
+            tabs: 0,
+        }
+    }
+
+    /// A group header shows its own members' activity: the sidebar's rows
+    /// are drawn order, not indexed by workspace, so a group whose members
+    /// sit at drawn places other than their indexes still resolves each
+    /// member to its own row — as the accordion rows below the header do.
+    #[test]
+    fn a_group_header_reads_its_own_members_activity() {
+        // Saved A(g), B, C(g) with the drawn order B, A, C: the members'
+        // indexes (0, 2) point at drawn places neither holds.
+        let spaces = vec![
+            entry(1, 0, 0, false), // B, drawn first
+            entry(0, 0, 1, true),  // A: needs you, current
+            entry(2, 1, 0, false), // C: working
+        ];
+        let (working, needs_you, holds_current) = group_header_activity(&[0, 2], &spaces, false);
+        assert!(working, "member C's agent works");
+        assert!(needs_you, "member A's agent needs you");
+        assert!(holds_current, "member A is the current workspace");
+        // An unfolded group never takes the current workspace's highlight.
+        let (_, _, holds_current) = group_header_activity(&[0, 2], &spaces, true);
+        assert!(!holds_current);
     }
 }
