@@ -5,27 +5,55 @@
 //! `/gentle:changes` open it; Esc or its ✕ closes it.
 
 use crate::shared::button::ActionButton;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use gentle_core::review_notes::Side;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::diff::DiffMode;
-use gpui_kit::component::{Icon, Sizable as _, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 
-use crate::features::files::{ChangesEvent, ChangesView, FileView};
+use crate::features::files::{ChangesEvent, ChangesView, DiffChoices, FileView, FileViewEvent};
+use crate::shared::note_editor::{self, NoteEditor, NoteEditorEvent};
 use crate::shared::pane::CloseViewer;
 use crate::shared::{language, ui};
+
+mod notes;
+pub(crate) mod notes_store;
+
+pub use notes::{NewNote, ReviewNotes, kinds, set_kinds};
 
 /// What the workspace does for the review.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReviewEvent {
     /// The header's ✕.
     Close,
-    /// "Open file" from a change's menu (absolute path).
-    OpenFile(PathBuf),
+    /// "Open file" from a change's menu, or the diff's ✎ with the change's
+    /// 1-based line (absolute path).
+    OpenFile(PathBuf, Option<u32>),
+}
+
+/// The `reviewMaximized` key of the app's `settings.json`.
+const MAXIMIZED_KEY: &str = "reviewMaximized";
+
+/// The saved Maximize choice; anything else, or no file, is restored.
+fn read_maximized(path: Option<&Path>) -> bool {
+    path.and_then(|path| crate::shared::themes::read_key(path, MAXIMIZED_KEY))
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false)
+}
+
+/// The editor of the rail's Notes section.
+struct RailEditor {
+    editor: Entity<NoteEditor>,
+    editing: Option<String>,
+    _events: Subscription,
 }
 
 pub struct ReviewView {
+    /// Fills the window instead of the usual frame; kept in `settings_path`.
+    maximized: bool,
+    /// The app's `settings.json` (`None` when the system has no data dir).
+    settings_path: Option<PathBuf>,
     /// The repository's top level (or the folder, outside one); the folder
     /// until git has named the top level.
     root: PathBuf,
@@ -35,11 +63,20 @@ pub struct ReviewView {
     /// `None` until the repository's top level is known (see
     /// [`ReviewView::new`]).
     changes: Option<Entity<ChangesView>>,
+    /// The file to show first, instead of the list's first, until it is used.
+    select: Option<PathBuf>,
     diff: Option<Entity<FileView>>,
     /// The file `diff` shows; cleared to reload it when the changes move.
     shown: Option<PathBuf>,
+    /// The repository's review notes, shared with the diffs and the list.
+    notes: Option<Entity<ReviewNotes>>,
+    /// The rail's open editor, for a note on the whole review.
+    rail_editor: Option<RailEditor>,
     focus: FocusHandle,
     _changes: Option<Subscription>,
+    /// The shown diff's ✎, which opens the file like the list's menu does.
+    _diff_events: Option<Subscription>,
+    _notes: Option<Subscription>,
     /// Finds the top level; dropped (cancelled) with the review.
     _root: Task<()>,
 }
@@ -67,8 +104,25 @@ impl ReviewView {
     /// The review of the repository `cwd` is in, showing the first changed
     /// file's diff once its status is read. It opens at once: git names the
     /// repository's top level in the background, and the changes list comes
-    /// with it.
-    pub fn new(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// with it. `select`'s diff is shown first instead of the first file's,
+    /// when given.
+    pub fn new(
+        cwd: PathBuf,
+        select: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_in(crate::shared::themes::store_path(), cwd, select, window, cx)
+    }
+
+    /// [`ReviewView::new`] keeping its Maximize choice in `settings_path`.
+    fn new_in(
+        settings_path: Option<PathBuf>,
+        cwd: PathBuf,
+        select: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let folder = cwd.clone();
         let root = cx.spawn_in(window, async move |this, cx| {
             let root = cx
@@ -81,26 +135,71 @@ impl ReviewView {
             let _ = this.update_in(cx, |this, window, cx| this.attach(root, window, cx));
         });
         Self {
+            maximized: read_maximized(settings_path.as_deref()),
+            settings_path,
             root: cwd.clone(),
             opened: cwd,
             changes: None,
+            select,
             diff: None,
             shown: None,
+            notes: None,
+            rail_editor: None,
             focus: cx.focus_handle(),
             _changes: None,
+            _diff_events: None,
+            _notes: None,
             _root: root,
         }
     }
 
+    /// Whether the review fills the whole window.
+    pub fn maximized(&self) -> bool {
+        self.maximized
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_maximized_for_test(&mut self, maximized: bool) {
+        self.maximized = maximized;
+    }
+
+    /// Maximize or restore, and keep the choice for the next opening.
+    fn toggle_maximized(&mut self, cx: &mut Context<Self>) {
+        self.maximized = !self.maximized;
+        if let Some(path) = &self.settings_path
+            && let Err(err) = crate::shared::themes::write_key(
+                path,
+                MAXIMIZED_KEY,
+                serde_json::Value::Bool(self.maximized),
+            )
+        {
+            eprintln!("gentle-shell-gpui: could not save the review size: {err}");
+        }
+        cx.notify();
+    }
+
     /// The changes list of the repository at `root`, now that git named it.
     fn attach(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let changes = cx.new(|cx| ChangesView::new(root.clone(), window, cx));
+        let notes = ReviewNotes::for_root(&root, cx);
+        let changes = cx.new(|cx| {
+            let mut changes = ChangesView::new(root.clone(), window, cx);
+            changes.set_notes(notes.clone(), cx);
+            changes
+        });
+        self._notes = Some(cx.observe(&notes, |_, _, cx| cx.notify()));
+        self.notes = Some(notes);
         let subscription = cx.subscribe_in(
             &changes,
             window,
             |this, changes, event: &ChangesEvent, window, cx| match event {
-                ChangesEvent::OpenDiff(path) => this.show_diff(path.clone(), window, cx),
-                ChangesEvent::OpenFile(path) => cx.emit(ReviewEvent::OpenFile(path.clone())),
+                ChangesEvent::OpenDiff(path) => {
+                    // The first diff the list opens by itself gives way to
+                    // the file asked for.
+                    let path = this.select.take().unwrap_or_else(|| path.clone());
+                    changes.update(cx, |changes, cx| changes.select_path(&path, cx));
+                    this.show_diff(path, window, cx)
+                }
+                ChangesEvent::OpenFile(path) => cx.emit(ReviewEvent::OpenFile(path.clone(), None)),
                 // Files came or went (a commit, a discard, an edit): show
                 // the selected file's diff afresh, else the first one's.
                 ChangesEvent::Changed => {
@@ -117,7 +216,8 @@ impl ReviewView {
                 ChangesEvent::ShowStashes => {}
             },
         );
-        changes.update(cx, |changes, cx| changes.open_diff(cx));
+        // The initial status update emits Changed and opens its first diff.
+        // Pre-queueing another open here would replace a requested selection.
         self.root = root;
         self.changes = Some(changes);
         self._changes = Some(subscription);
@@ -131,13 +231,26 @@ impl ReviewView {
         if self.shown.as_ref() == Some(&path) {
             return;
         }
-        let mode = self
+        let choices = self
             .diff
             .as_ref()
-            .map_or(DiffMode::Unified, |diff| diff.read(cx).diff_mode());
+            .map_or_else(DiffChoices::default, |diff| diff.read(cx).choices());
         let root = self.root.clone();
-        let diff = cx.new(|cx| FileView::diff(root, path.clone(), window, cx));
-        diff.update(cx, |diff, cx| diff.set_diff_mode(mode, cx));
+        let notes = self.notes.clone();
+        let diff = cx.new(|cx| {
+            let mut diff = FileView::diff_with(root, path.clone(), choices, window, cx);
+            // Another file's diff replaces this one when the list changes,
+            // without asking about edits: no "Edit here" in the review.
+            diff.set_edit_here(false);
+            if let Some(notes) = notes {
+                diff.set_notes(notes, cx);
+            }
+            diff
+        });
+        self._diff_events = Some(cx.subscribe(&diff, |_, _, event: &FileViewEvent, cx| {
+            let FileViewEvent::OpenAt { path, line } = event;
+            cx.emit(ReviewEvent::OpenFile(path.clone(), Some(*line)));
+        }));
         self.diff = Some(diff);
         self.shown = Some(path);
         cx.notify();
@@ -156,6 +269,139 @@ impl ReviewView {
         self.diff = None;
         self.shown = None;
         cx.notify();
+    }
+
+    /// The rail's Notes section: the notes on the whole review, and the way
+    /// to add one.
+    fn render_rail(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let notes = self.notes.clone()?;
+        let kinds = kinds(cx);
+        let view = cx.entity().downgrade();
+        let saved: Vec<_> = notes.read(cx).review_notes().cloned().collect();
+        let editing = self.rail_editor.as_ref().and_then(|e| e.editing.clone());
+        let cards = saved
+            .iter()
+            .filter(|n| editing.as_deref() != Some(n.id.as_str()))
+            .map(|n| {
+                let (edit, delete) = (view.clone(), view.clone());
+                let (edit_id, delete_id) = (n.id.clone(), n.id.clone());
+                note_editor::note_card(
+                    n,
+                    note_editor::color_of(&kinds, &n.kind),
+                    cx,
+                    move |window, cx| {
+                        let _ = edit.update(cx, |this, cx| {
+                            this.open_rail_editor(Some(&edit_id), window, cx)
+                        });
+                    },
+                    move |_, cx| {
+                        let _ = delete.update(cx, |this, cx| this.delete_rail_note(&delete_id, cx));
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        let editor = self.rail_editor.as_ref().map(|e| e.editor.clone());
+        Some(
+            v_flex()
+                .flex_none()
+                .w_full()
+                .child(
+                    h_flex()
+                        .px_3()
+                        .py_1p5()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(rems(12. / 16.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ui::muted())
+                                .child(format!(
+                                    "{} · {}",
+                                    language::text(cx, "review_notes.rail.title"),
+                                    saved.len()
+                                )),
+                        )
+                        .child(
+                            ActionButton::new("review-note-add")
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(IconName::Plus))
+                                .tooltip(language::text(cx, "review_notes.rail.add"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_rail_editor(None, window, cx)
+                                })),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .id("review-rail-notes")
+                        .max_h(rems(16.))
+                        .overflow_y_scroll()
+                        .children(cards)
+                        .children(editor),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Open the rail's editor for a new note on the review, or for `id`.
+    fn open_rail_editor(&mut self, id: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(notes) = self.notes.clone() else {
+            return;
+        };
+        let existing =
+            id.and_then(|id| notes.read(cx).notes().iter().find(|n| n.id == id).cloned());
+        let kinds = kinds(cx);
+        let editor = cx.new(|cx| {
+            NoteEditor::new(
+                kinds,
+                existing.as_ref().map(|n| n.kind.as_str()),
+                existing.as_ref().map_or("", |n| n.text.as_str()),
+                window,
+                cx,
+            )
+        });
+        let editing = existing.map(|n| n.id);
+        let target = editing.clone();
+        let events = cx.subscribe_in(&editor, window, move |this, _, event, window, cx| {
+            this.rail_editor = None;
+            if let NoteEditorEvent::Save { kind, text } = event {
+                let (kind, text) = (kind.clone(), text.clone());
+                notes.update(cx, |notes, cx| match &target {
+                    Some(id) => notes.edit(id, kind, text, cx),
+                    None => {
+                        notes.add(
+                            NewNote {
+                                path: None,
+                                side: Side::Modified,
+                                lines: None,
+                                kind,
+                                text,
+                                source: None,
+                            },
+                            cx,
+                        );
+                    }
+                });
+            }
+            window.focus(&this.focus, cx);
+            cx.notify();
+        });
+        self.rail_editor = Some(RailEditor {
+            editor,
+            editing,
+            _events: events,
+        });
+        cx.notify();
+    }
+
+    fn delete_rail_note(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(notes) = &self.notes {
+            notes.update(cx, |notes, cx| notes.delete(id, cx));
+        }
     }
 
     fn render_empty(&self, cx: &App) -> Div {
@@ -206,8 +452,18 @@ impl Render for ReviewView {
                 language::text(cx, "review.changed.other")
             ),
         };
+        let rail = self.render_rail(cx);
         let title = language::text(cx, "review.title");
         let close_tooltip = language::text(cx, "review.close_tooltip");
+        let maximized = self.maximized;
+        let toggle_tooltip = language::text(
+            cx,
+            if maximized {
+                "review.restore_tooltip"
+            } else {
+                "review.maximize_tooltip"
+            },
+        );
         let header = ui::screen_header()
             .child(Icon::new(IconName::Diff).small().text_color(ui::muted()))
             .child(
@@ -227,13 +483,30 @@ impl Render for ReviewView {
                     .text_color(ui::muted())
                     .child(detail),
             )
+            // Both stay at any width: the detail above is what yields.
             .child(
-                ActionButton::new("review-close")
-                    .ghost()
-                    .xsmall()
-                    .icon(Icon::new(IconName::X))
-                    .tooltip(close_tooltip)
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(ReviewEvent::Close))),
+                div().flex_none().child(
+                    ActionButton::new("review-maximize")
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(if maximized {
+                            IconName::Minimize2
+                        } else {
+                            IconName::Maximize2
+                        }))
+                        .tooltip(toggle_tooltip)
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_maximized(cx))),
+                ),
+            )
+            .child(
+                div().flex_none().child(
+                    ActionButton::new("review-close")
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(IconName::X))
+                        .tooltip(close_tooltip)
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(ReviewEvent::Close))),
+                ),
             );
         // No line between the columns: the list sits on its own surface,
         // kept off the panel's edges.
@@ -266,13 +539,26 @@ impl Render for ReviewView {
                             .rounded_xl()
                             .bg(ui::surface())
                             .overflow_hidden()
-                            .children(self.changes.clone()),
+                            .flex()
+                            .flex_col()
+                            .children(rail)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_hidden()
+                                    .children(self.changes.clone()),
+                            ),
                     ),
             );
-        let (backdrop, panel) = ui::workspace_screen(None);
-        // Wider than the other screens: a diff needs the room more than a
-        // form does, side by side above all.
-        let panel = panel.max_w(rems(1800. / 16.));
+        let (backdrop, panel) = if maximized {
+            ui::workspace_screen_maximized()
+        } else {
+            let (backdrop, panel) = ui::workspace_screen(None);
+            // Wider than the other screens: a diff needs the room more than
+            // a form does, side by side above all.
+            (backdrop, panel.max_w(rems(1800. / 16.)))
+        };
         backdrop.occlude().child(ui::pop_in(
             "review-screen",
             panel
@@ -286,8 +572,79 @@ impl Render for ReviewView {
 
 #[cfg(test)]
 mod tests {
-    use super::ReviewView;
+    use super::{MAXIMIZED_KEY, ReviewNotes, ReviewView, read_maximized};
     use gpui_kit::{AppContext as _, TestAppContext};
+
+    /// Reopening the review from a diff's pencil shows the file asked for,
+    /// not the list's first change.
+    #[gpui::test]
+    fn reopening_review_keeps_the_requested_second_file(cx: &mut TestAppContext) {
+        let Some(folder) = crate::features::git::tests::stat_dirty_repo("review-return") else {
+            return;
+        };
+        let dir = std::fs::canonicalize(folder.path()).unwrap();
+        let wanted = dir.join("new.txt");
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (root, selected) = (dir.clone(), wanted.clone());
+        let (view, window) =
+            cx.add_window_view(move |window, cx| ReviewView::new(root, Some(selected), window, cx));
+        window.update(|window, _| window.activate_window());
+        window.run_until_parked();
+        window.update(|_, cx| {
+            view.update(cx, |review, cx| {
+                let changes = review.changes.as_ref().expect("review list attached");
+                changes.update(cx, |changes, cx| {
+                    changes.show_worktree(crate::features::git::Folder::here(&dir), false, cx)
+                });
+            });
+        });
+        window.run_until_parked();
+        view.read_with(window, |review, cx| {
+            assert!(
+                review
+                    .changes
+                    .as_ref()
+                    .is_some_and(|list| list.read(cx).change_count() >= 2)
+            );
+            assert_eq!(review.shown.as_ref(), Some(&wanted));
+        });
+        drop(view);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Without a requested file, the review still opens on the first change.
+    #[gpui::test]
+    fn opening_review_without_selection_still_shows_first_change(cx: &mut TestAppContext) {
+        let Some(folder) = crate::features::git::tests::stat_dirty_repo("review-first") else {
+            return;
+        };
+        let dir = std::fs::canonicalize(folder.path()).unwrap();
+        let root = dir.clone();
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let (view, window) =
+            cx.add_window_view(move |window, cx| ReviewView::new(root, None, window, cx));
+        window.update(|window, _| window.activate_window());
+        window.run_until_parked();
+        window.update(|_, cx| {
+            view.update(cx, |review, cx| {
+                review.changes.as_ref().unwrap().update(cx, |changes, cx| {
+                    changes.show_worktree(crate::features::git::Folder::here(&dir), false, cx)
+                });
+            });
+        });
+        window.run_until_parked();
+        view.read_with(window, |review, cx| {
+            assert!(review.changes.as_ref().unwrap().read(cx).change_count() >= 2);
+            assert_eq!(review.shown.as_ref(), Some(&dir.join("edit.txt")));
+        });
+        drop(view);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// S8: opening the review asks git nothing on the UI thread: it opens on
     /// the folder at once and finds the repository's top level in the
@@ -319,7 +676,8 @@ mod tests {
         let top = std::fs::canonicalize(&dir).unwrap();
 
         let cx = cx.add_empty_window();
-        let view = cx.update(|window, cx| cx.new(|cx| ReviewView::new(sub.clone(), window, cx)));
+        let view =
+            cx.update(|window, cx| cx.new(|cx| ReviewView::new(sub.clone(), None, window, cx)));
         view.read_with(cx, |view, _| {
             assert_eq!(view.opened(), &sub);
             assert_eq!(view.root, sub, "no git read before the UI thread returns");
@@ -338,5 +696,150 @@ mod tests {
         });
         drop(view);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// S5: the rail's Notes section takes a note on the whole review (no path,
+    /// no lines), keeps it, lets it be edited and deleted, and the shown diff
+    /// shares the same notes.
+    #[gpui::test]
+    fn the_rail_takes_review_notes_and_the_diff_shares_them(cx: &mut TestAppContext) {
+        let Some(folder) = crate::features::git::tests::stat_dirty_repo("review-rail") else {
+            return;
+        };
+        let dir = std::fs::canonicalize(folder.path()).unwrap();
+        let data = std::env::temp_dir().join(format!("gs-review-rail-{}", std::process::id()));
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            kinds_for_test(cx);
+        });
+        let model = cx.update(|cx| ReviewNotes::for_root_in(&dir, Some(data.clone()), cx));
+        let root = dir.clone();
+        let (view, window) =
+            cx.add_window_view(move |window, cx| ReviewView::new(root, None, window, cx));
+        window.update(|window, _| window.activate_window());
+        window.run_until_parked();
+        view.update(window, |review, cx| {
+            let changes = review.changes.as_ref().unwrap();
+            changes.update(cx, |changes, cx| {
+                changes.show_worktree(crate::features::git::Folder::here(&dir), false, cx)
+            });
+        });
+        window.run_until_parked();
+        view.read_with(window, |review, cx| {
+            let diff = review.diff.as_ref().expect("a diff is shown");
+            assert!(
+                diff.read(cx).offers_notes(),
+                "the review's diff takes notes"
+            );
+        });
+
+        window.update(|window, cx| {
+            view.update(cx, |review, cx| review.open_rail_editor(None, window, cx))
+        });
+        let editor = view.read_with(window, |r, _| {
+            r.rail_editor.as_ref().unwrap().editor.clone()
+        });
+        window.update(|window, cx| {
+            editor.update(cx, |e, cx| e.set_text("overall: split it", window, cx))
+        });
+        editor.update(window, |e, cx| e.save(cx));
+        let notes = model.read_with(window, |m, _| m.notes().to_vec());
+        assert_eq!(notes.len(), 1);
+        assert_eq!((notes[0].path.clone(), notes[0].lines), (None, None));
+        assert_eq!(notes[0].text, "overall: split it");
+        assert!(view.read_with(window, |r, _| r.rail_editor.is_none()));
+        assert_eq!(
+            super::notes_store::load_in(&data, &dir),
+            notes,
+            "kept in the data dir"
+        );
+
+        window.update(|window, cx| {
+            view.update(cx, |r, cx| {
+                r.open_rail_editor(Some(&notes[0].id), window, cx)
+            })
+        });
+        let editor = view.read_with(window, |r, _| {
+            r.rail_editor.as_ref().unwrap().editor.clone()
+        });
+        window.update(|window, cx| editor.update(cx, |e, cx| e.set_text("changed", window, cx)));
+        editor.update(window, |e, cx| e.save(cx));
+        assert_eq!(
+            model.read_with(window, |m, _| m.notes()[0].text.clone()),
+            "changed"
+        );
+        view.update(window, |r, cx| r.delete_rail_note(&notes[0].id, cx));
+        assert!(model.read_with(window, |m, _| m.notes().is_empty()));
+        drop(view);
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn kinds_for_test(cx: &mut gpui_kit::App) {
+        crate::features::review::set_kinds(
+            gentle_core::review_notes::default_kinds(["Problem", "Suggestion", "Question", "Nit"]),
+            None,
+            cx,
+        );
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("gs-review-max-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// S1/S2: the toggle flips the state, the choice is in `settings.json`
+    /// beside its other keys, and the next opening (a new view) reads it.
+    #[gpui::test]
+    fn maximize_toggles_and_is_remembered_across_openings(cx: &mut TestAppContext) {
+        let dir = scratch("toggle");
+        let settings = dir.join("settings.json");
+        std::fs::write(&settings, "{\"theme\": \"X\"}").unwrap();
+        cx.update(gpui_kit::init);
+        let cx = cx.add_empty_window();
+        let open = |cx: &mut gpui_kit::VisualTestContext| {
+            let (path, folder) = (settings.clone(), dir.clone());
+            cx.update(|window, cx| {
+                cx.new(|cx| ReviewView::new_in(Some(path), folder, None, window, cx))
+            })
+        };
+        let first = open(cx);
+        first.read_with(cx, |view, _| {
+            assert!(!view.maximized(), "restored at first")
+        });
+        first.update(cx, |view, cx| view.toggle_maximized(cx));
+        first.read_with(cx, |view, _| assert!(view.maximized()));
+        assert!(read_maximized(Some(&settings)));
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        assert_eq!(saved[MAXIMIZED_KEY], true);
+        assert_eq!(saved["theme"], "X", "other keys are kept");
+
+        let second = open(cx);
+        second.read_with(cx, |view, _| assert!(view.maximized(), "kept on reopening"));
+        second.update(cx, |view, cx| view.toggle_maximized(cx));
+        second.read_with(cx, |view, _| assert!(!view.maximized()));
+        assert!(!read_maximized(Some(&settings)));
+        let third = open(cx);
+        third.read_with(cx, |view, _| assert!(!view.maximized(), "restore kept too"));
+        drop((first, second, third));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A missing, unreadable or non-boolean value reads as restored.
+    #[test]
+    fn a_missing_or_odd_saved_value_is_restored() {
+        let dir = scratch("odd");
+        let settings = dir.join("settings.json");
+        assert!(!read_maximized(None));
+        assert!(!read_maximized(Some(&settings)));
+        std::fs::write(&settings, "{\"reviewMaximized\": \"yes\"}").unwrap();
+        assert!(!read_maximized(Some(&settings)));
+        std::fs::write(&settings, "not json").unwrap();
+        assert!(!read_maximized(Some(&settings)));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

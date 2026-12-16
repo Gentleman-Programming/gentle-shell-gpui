@@ -15,6 +15,7 @@ pub mod http;
 pub mod keymap;
 pub mod kisses;
 pub mod language;
+pub mod note_editor;
 pub mod overlay;
 pub mod pane;
 pub mod panel_borders;

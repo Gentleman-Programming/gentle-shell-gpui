@@ -41,6 +41,7 @@ mod pages;
 mod previews;
 mod reading_desk;
 mod remote;
+mod review_notes;
 mod runs_on;
 mod services;
 mod shell_config;
@@ -107,6 +108,8 @@ pub struct SettingsView {
     load: loading::SnapshotLoad,
     /// Package input, progress, output and event subscription.
     package: packages::PackageUiState,
+    /// Review notes: the kinds a note can have.
+    review_notes: review_notes::ReviewNotesUi,
     /// Shared task for package, Gentle Shell and Pi commands.
     _job: Task<()>,
     /// The Appearance sliders: transparency, blur, opacity.
@@ -193,6 +196,7 @@ impl SettingsView {
         );
         let layout_profiles = initial.presentation_snapshot(cx);
         let package = packages::PackageUiState::new(window, cx);
+        let review_notes = review_notes::ReviewNotesUi::new(window, cx);
         let settings_search = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(crate::shared::language::text(cx, "settings.nav.find"))
@@ -306,6 +310,7 @@ impl SettingsView {
             compact_categories_open: false,
             snapshot: None,
             package,
+            review_notes,
             load: loading::SnapshotLoad::default(),
             _job: Task::ready(()),
             glass: theme::GlassSliders::new(cx),
