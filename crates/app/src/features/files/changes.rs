@@ -2892,7 +2892,7 @@ mod tests {
             view.update(cx, |view, cx| {
                 view.apply(
                     Some(Repo {
-                        toplevel: Folder::here(&std::env::temp_dir()),
+                        toplevel: Folder::here(std::env::temp_dir()),
                         tree: parse_status_v2(""),
                         repository: None,
                         stashes: 0,
