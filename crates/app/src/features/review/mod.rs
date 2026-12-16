@@ -42,8 +42,9 @@ pub struct ReviewView {
     shown: Option<PathBuf>,
     focus: FocusHandle,
     _changes: Option<Subscription>,
-    /// The shown diff's ✎, which opens the file like the list's menu does.
-    _diff_events: Option<Subscription>,
+    /// The ✎ of the shown diff, and of any earlier diff still alive (a
+    /// separate window keeps one): each opens the file like the list's menu.
+    _diff_events: Vec<(WeakEntity<FileView>, Subscription)>,
     /// Finds the top level; dropped (cancelled) with the review.
     _root: Task<()>,
 }
@@ -99,7 +100,7 @@ impl ReviewView {
             shown: None,
             focus: cx.focus_handle(),
             _changes: None,
-            _diff_events: None,
+            _diff_events: Vec::new(),
             _root: root,
         }
     }
@@ -169,11 +170,15 @@ impl ReviewView {
             diff.set_edit_here(false);
             diff
         });
-        self._diff_events = Some(cx.subscribe(&diff, |_, _, event: &FileViewEvent, cx| {
+        let events = cx.subscribe(&diff, |_, _, event: &FileViewEvent, cx| {
             let FileViewEvent::OpenAt { path, line } = event;
             cx.emit(ReviewEvent::OpenFile(path.clone(), Some(*line)));
-        }));
+        });
+        self._diff_events.push((diff.downgrade(), events));
         self.diff = Some(diff);
+        // Keep the route of a diff only while something still shows it.
+        self._diff_events
+            .retain(|(diff, _)| diff.upgrade().is_some());
         self.shown = Some(path);
         cx.notify();
     }
@@ -479,5 +484,51 @@ mod tests {
         });
         drop(view);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A diff kept alive past the review's selection (a separate window
+    /// holds it) still opens its file through the review: its ✎ must not
+    /// go quiet when another file is selected.
+    #[gpui::test]
+    fn a_kept_diff_still_opens_its_file_after_another_is_selected(cx: &mut TestAppContext) {
+        use super::{ReviewEvent, ReviewView};
+        use crate::features::files::FileViewEvent;
+        let Some(dir) = crate::features::git::tests::stat_dirty_repo("review-kept-diff") else {
+            return;
+        };
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let cx = cx.add_empty_window();
+        let root = dir.path().to_path_buf();
+        let view =
+            cx.update(|window, cx| cx.new(|cx| ReviewView::new(root.clone(), None, window, cx)));
+        let heard = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = heard.clone();
+        let _sub = cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event: &ReviewEvent, _| {
+                log.borrow_mut().push(event.clone())
+            })
+        });
+        let (first, other) = (dir.join("edit.txt"), dir.join("new.txt"));
+        view.update_in(cx, |view, window, cx| view.show_diff(first, window, cx));
+        let kept = view.read_with(cx, |view, _| view.diff.clone().unwrap());
+        view.update_in(cx, |view, window, cx| view.show_diff(other, window, cx));
+        let path = dir.join("edit.txt");
+        kept.update(cx, |_, cx| {
+            cx.emit(FileViewEvent::OpenAt {
+                path: path.clone(),
+                line: 2,
+            })
+        });
+        assert_eq!(
+            *heard.borrow(),
+            vec![ReviewEvent::OpenFile(path, Some(2))],
+            "the kept diff's pencil must still reach the review"
+        );
+        drop(kept);
+        let _ = std::fs::remove_dir_all(dir.path());
     }
 }
