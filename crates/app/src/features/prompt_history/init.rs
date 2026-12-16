@@ -35,10 +35,16 @@ static SEEDED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(Ha
 
 /// Run before a folder's first capture of a launch.
 pub(super) fn before_capture(root: &Path, cwd: &Path, agent: &Path) {
-    if migrate(root, agent).is_ok() {
+    let key = root.to_string_lossy().to_string();
+    let migrated = || {
+        MIGRATED
+            .lock()
+            .is_ok_and(|migrated| migrated.contains(&key))
+    };
+    if !migrated() && migrate(root, agent).is_ok() {
         let _ = MIGRATED
             .lock()
-            .is_ok_and(|mut migrated| migrated.insert(root.to_string_lossy().to_string()));
+            .is_ok_and(|mut migrated| migrated.insert(key));
     }
     let first = SEEDED.lock().is_ok_and(|mut seeded| {
         seeded.insert(store::project_dir(root, cwd).to_string_lossy().to_string())
@@ -69,16 +75,19 @@ fn migrate(root: &Path, agent: &Path) -> io::Result<usize> {
             "another process is migrating the legacy history",
         )
     })?;
-    let result = migrate_locked(&seed, agent);
+    // The seed is read and rewritten under the writer's lock, so a delete
+    // never interleaves with it and restores a removed line.
+    let result = store::with_writes(|| migrate_locked(root, agent));
     let _ = fs::remove_dir(&lock);
     result
 }
 
-fn migrate_locked(seed: &Path, agent: &Path) -> io::Result<usize> {
+fn migrate_locked(root: &Path, agent: &Path) -> io::Result<usize> {
+    let seed = root.join(GLOBAL_SEED);
     // A seed that cannot be read stops the migration here: rewriting it
     // without the prompts it holds would lose them for good.
     let existing: Vec<record::Record> = if seed.exists() {
-        store::records_of(&String::from_utf8_lossy(&fs::read(seed)?))
+        store::records_of(&String::from_utf8_lossy(&fs::read(&seed)?))
     } else {
         Vec::new()
     };
@@ -138,10 +147,17 @@ fn migrate_locked(seed: &Path, agent: &Path) -> io::Result<usize> {
     if collected.is_empty() {
         return Ok(0);
     }
+    // A prompt deleted before is not brought back by its legacy copy.
+    if let Hidden::Trusted(hidden) = store::read_hidden(root) {
+        collected.retain(|entry| !store::is_hidden(&hidden, &entry.text));
+    }
+    if collected.is_empty() {
+        return Ok(0);
+    }
     let moved = collected.len();
     let mut all = existing;
     all.extend(collected);
-    replace_private(seed, &entry_lines(&all))?;
+    replace_private(&seed, &entry_lines(&all))?;
     // The array is immutable once read; the v1 lines stay live for older writers.
     if array.exists() {
         let _ = fs::rename(&array, sibling(&array, ".imported"));
@@ -626,15 +642,80 @@ mod tests {
         .unwrap();
 
         assert_eq!(seed(&root, &project, &sessions).unwrap(), 2);
+        let seeded = fs::read_to_string(store::project_dir(&root, &project).join(SEED)).unwrap();
+        let mut seeded: Vec<&str> = seeded.lines().collect();
+        let mut expected = [
+            "{\"v\":1,\"text\":\"mine\",\"ts\":20}",
+            "{\"v\":1,\"text\":\"no cwd\",\"ts\":30}",
+        ];
+        seeded.sort_unstable();
+        expected.sort_unstable();
         assert_eq!(
-            fs::read_to_string(store::project_dir(&root, &project).join(SEED)).unwrap(),
-            concat!(
-                "{\"v\":1,\"text\":\"mine\",\"ts\":20}\n",
-                "{\"v\":1,\"text\":\"no cwd\",\"ts\":30}\n",
-            ),
-            "only this project's, and a header without a cwd"
+            seeded, expected,
+            "only this project's, and a header without a cwd, whatever the file order"
         );
         for dir in [root, base, sessions] {
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_store_that_migrated_once_is_not_migrated_again_this_launch() {
+        let root = temp("once-root");
+        let agent = temp("once-agent");
+        let project = temp("once-project");
+        fs::create_dir_all(&agent).unwrap();
+        fs::create_dir_all(&project).unwrap();
+
+        before_capture(&root, &project, &agent);
+        fs::write(
+            agent.join(LEGACY_LINES),
+            "{\"v\":1,\"text\":\"late legacy\"}\n",
+        )
+        .unwrap();
+        before_capture(&root, &project, &agent);
+
+        assert!(
+            !root.join(GLOBAL_SEED).exists(),
+            "a store that migrated is left alone for the rest of the launch"
+        );
+        for dir in [root, agent, project] {
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_deleted_legacy_prompt_is_not_imported_again() {
+        use gentle_core::prompt_history::selector::Scope;
+        let root = temp("tombstone-root");
+        let agent = temp("tombstone-agent");
+        let project = temp("tombstone-project");
+        let line = "{\"v\":1,\"text\":\"from v1\"}\n";
+        fs::create_dir_all(&agent).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        fs::write(agent.join(LEGACY_LINES), line).unwrap();
+        before_capture(&root, &project, &agent);
+        let seed = root.join(GLOBAL_SEED);
+        assert_eq!(fs::read_to_string(&seed).unwrap(), line);
+
+        assert_eq!(
+            super::super::load::delete_from(&root, Scope::Global, &project, "from v1"),
+            super::super::load::Deleted::Removed {
+                failed: 0,
+                hidden: true
+            }
+        );
+        assert_eq!(
+            migrate(&root, &agent).unwrap(),
+            0,
+            "a hidden prompt is not collected"
+        );
+        assert!(
+            !fs::read_to_string(&seed).unwrap().contains("from v1"),
+            "the seed lacks the deleted prompt"
+        );
+        assert!(agent.join(LEGACY_LINES).exists(), "the v1 lines stay live");
+        for dir in [root, agent, project] {
             fs::remove_dir_all(dir).unwrap();
         }
     }
