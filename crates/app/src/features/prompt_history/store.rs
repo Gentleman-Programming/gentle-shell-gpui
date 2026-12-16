@@ -578,8 +578,8 @@ pub(super) fn hide(root: &Path, text: &str) -> io::Result<()> {
 }
 
 /// `hidden.json` as written, oldest first; `Err` when it cannot be read
-/// or holds anything but strings: an entry that is not a key means the
-/// file is not the one this writes, so none of it is trusted.
+/// or is not an array, as the extension's `readHiddenPrompts` does. An
+/// entry that is not a key is skipped; the next write leaves it out.
 fn hidden_list(root: &Path) -> io::Result<Vec<String>> {
     let raw = match fs::read_to_string(root.join(HIDDEN)) {
         Ok(raw) => raw,
@@ -592,15 +592,14 @@ fn hidden_list(root: &Path) -> io::Result<Vec<String>> {
     else {
         return Err(io::Error::other("the hide list is not an array"));
     };
-    items
+    Ok(items
         .into_iter()
-        .map(|item| {
+        .filter_map(|item| {
             item.as_str()
                 .filter(|key| !key.is_empty())
                 .map(str::to_string)
-                .ok_or_else(|| io::Error::other("the hide list holds something else than a key"))
         })
-        .collect()
+        .collect())
 }
 
 /// `raw` with every lone surrogate escape replaced by `\ufffd`, scanned
@@ -1612,21 +1611,29 @@ mod tests {
     }
 
     #[test]
-    fn a_hide_list_holding_something_else_than_a_key_is_not_trusted() {
+    fn a_hide_list_skips_what_is_not_a_key_and_stays_trusted() {
         let root = temp("mixed-hidden");
         fs::create_dir_all(&root).unwrap();
 
         fs::write(root.join(HIDDEN), "[123]").unwrap();
-        assert_eq!(read_hidden(&root), Hidden::Untrusted);
-
-        fs::write(root.join(HIDDEN), "[]").unwrap();
         assert_eq!(read_hidden(&root), Hidden::Trusted(HashSet::new()));
 
-        fs::write(root.join(HIDDEN), r#"["key", "sha256:old"]"#).unwrap();
+        fs::write(root.join(HIDDEN), r#"["a", 123]"#).unwrap();
+        let Hidden::Trusted(hidden) = read_hidden(&root) else {
+            panic!("trusted")
+        };
+        assert_eq!(hidden, HashSet::from(["a".to_string()]));
+
+        // The next write drops the entry that is not a key.
+        hide(&root, "prompt").unwrap();
         let Hidden::Trusted(hidden) = read_hidden(&root) else {
             panic!("trusted")
         };
         assert_eq!(hidden.len(), 2);
+        assert!(hidden.contains("a"));
+
+        fs::write(root.join(HIDDEN), "{}").unwrap();
+        assert_eq!(read_hidden(&root), Hidden::Untrusted);
         fs::remove_dir_all(&root).unwrap();
     }
 
