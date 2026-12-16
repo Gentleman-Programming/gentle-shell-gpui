@@ -1744,6 +1744,7 @@
   "files.viewer.stripe_removed": "Eliminado",
   "files.viewer.stripe_modified": "Modificado",
   "files.viewer.stripe_before": "antes de la línea",
+  "files.viewer.edit_unavailable_remote": "El archivo está en otra máquina; ábrelo allí",
   "files.viewer.side_local": "Local",
   "files.viewer.side_no_commit": "Sin commit",
   "files.viewer.collapse_unchanged": "Contraer fragmentos sin cambios",
