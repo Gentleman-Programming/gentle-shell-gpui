@@ -52,6 +52,9 @@ impl Change {
         };
         if len > 0 && (start..start + len).contains(&line) {
             0
+        } else if len > 0 && line >= start + len {
+            // Past the run: measure from its last line, not its start.
+            (line - (start + len - 1)).max(1)
         } else {
             line.abs_diff(start).max(1)
         }
@@ -84,13 +87,19 @@ pub fn nearest(changes: &[Change], side: Side, line: u32) -> Option<usize> {
         .map(|(index, _)| index)
 }
 
-/// Reads `patch` (a unified diff of one file) and returns its changes in order.
+/// Reads `patch` (a unified diff of one file) and returns its changes in
+/// order. Only the first file counts: a pathspec with a glob can make git
+/// emit several, and the viewer shows the first.
 pub fn changes(patch: &str) -> Vec<Change> {
     let mut found = Vec::new();
     let (mut orig, mut local) = (0u32, 0u32);
     let mut in_hunk = false;
     let mut run: Option<Change> = None;
     for line in patch.lines() {
+        // Hunk lines start with ' ', '+', '-' or '\\', so this is a file header.
+        if line.starts_with("diff --git ") && (in_hunk || run.is_some()) {
+            break;
+        }
         if let Some((o, l)) = hunk_start(line) {
             found.extend(run.take());
             (orig, local, in_hunk) = (o, l, true);
@@ -277,6 +286,14 @@ pub fn no_index_changes(code: Option<i32>, stdout: &str) -> Result<Vec<Change>, 
     }
 }
 
+/// How many lines a file's bytes hold: its newlines, plus an unterminated
+/// last line. The stripe's length when the patch holds only part of the file.
+pub fn count_lines(bytes: &[u8]) -> u32 {
+    let newlines = bytes.iter().filter(|&&b| b == b'\n').count();
+    let open_last = bytes.last().is_some_and(|&b| b != b'\n');
+    (newlines + usize::from(open_last)) as u32
+}
+
 /// The two start lines of an `@@ -a[,b] +c[,d] @@` header.
 fn hunk_start(line: &str) -> Option<(u32, u32)> {
     let rest = line.strip_prefix("@@ -")?;
@@ -313,6 +330,14 @@ mod tests {
         assert_eq!(local_lines("@@ -1 +1 @@\n-a\n+b\n"), 1);
         assert_eq!(local_lines("@@ -1,5 +0,0 @@\n-a\n"), 0);
         assert_eq!(local_lines(""), 0);
+    }
+
+    #[test]
+    fn a_files_lines_are_counted_with_or_without_a_final_newline() {
+        assert_eq!(count_lines(b""), 0);
+        assert_eq!(count_lines(b"a\nb\n"), 2);
+        assert_eq!(count_lines(b"a\nb"), 2);
+        assert_eq!(count_lines(b"\n"), 1);
     }
 
     #[test]
@@ -534,5 +559,26 @@ mod tests {
         );
         assert!(no_index_changes(Some(128), "").is_err());
         assert!(no_index_changes(None, &patch).is_err());
+    }
+
+    #[test]
+    fn a_second_file_in_the_patch_adds_no_changes() {
+        // A pathspec with a glob can match several files; only the first is shown.
+        let p = format!(
+            "{HEAD}@@ -1,2 +1,2 @@\n a\n-b\n+B\ndiff --git a/g b/g\nindex 1..2 100644\n--- a/g\n+++ b/g\n@@ -1,2 +1,2 @@\n-x\n+X\n y\n"
+        );
+        assert_eq!(changes(&p), vec![change(2, 1, 2, 1)]);
+    }
+
+    #[test]
+    fn a_clicked_line_is_measured_from_the_nearest_edge_of_a_change() {
+        let all = [change(2, 99, 2, 99), change(110, 1, 110, 1)];
+        // One line past the first change, nine before the second.
+        assert_eq!(nearest(&all, Side::Local, 101), Some(0));
+        assert_eq!(nearest(&all, Side::Local, 106), Some(1));
+        // A line before a change measures to its first line.
+        assert_eq!(nearest(&all, Side::Local, 1), Some(0));
+        // Inside still wins at zero.
+        assert_eq!(nearest(&all, Side::Local, 110), Some(1));
     }
 }

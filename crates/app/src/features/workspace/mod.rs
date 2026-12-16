@@ -1000,6 +1000,7 @@ impl Workspace {
             })
             .detach();
         }
+        this.route_separate_diffs(window, cx);
         this
     }
 
@@ -1215,6 +1216,33 @@ impl Workspace {
         if let Some(view) = view {
             view.update(cx, |view, cx| view.go_to_line(line, window, cx));
         }
+    }
+
+    /// Own the ✎ of this window's diffs shown in separate windows: it opens
+    /// the file here (closing a review first, as the review's own ✎ does),
+    /// whether or not the diff's pane or review is still around.
+    pub(crate) fn route_separate_diffs(&self, window: &Window, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        let main = window.window_handle();
+        crate::features::files::FileView::route_separate_diffs(
+            main.window_id(),
+            move |event, cx| {
+                let crate::features::files::FileViewEvent::OpenAt { path, line } = event;
+                let Some(this) = this.upgrade() else {
+                    return false;
+                };
+                main.update(cx, |_, window, cx| {
+                    this.update(cx, |this, cx| {
+                        if matches!(this.overlay, Some((Overlay::Review(_), _))) {
+                            this.close_overlay(window, cx);
+                        }
+                        this.open_file_at(path.clone(), Some(*line), window, cx);
+                    });
+                })
+                .is_ok()
+            },
+            cx,
+        );
     }
 
     /// Show `path`'s changes against HEAD, placed like [`Self::open_file`].
