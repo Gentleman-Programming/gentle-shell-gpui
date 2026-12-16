@@ -37,6 +37,10 @@ windows = { version = "0.62", features = [
     "Win32_System_Threading",
     "Win32_UI_Shell",
 ] }
+# Unix: the terminal's foreground process group, read from the PTY's master
+# side (`process.rs`). Already in `Cargo.lock` through `rio-vt`.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 pollster = "1.0"
