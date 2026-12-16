@@ -25,15 +25,16 @@ fn sidebar_surface(side: Side, edge: Hsla, content: impl IntoElement) -> Div {
         .child(content)
 }
 
-/// While a screen is open, an invisible cover over the title bar's tabs and
-/// buttons: nothing there takes a click, hover or scroll (#1179). The window
-/// controls beside it stay usable, and the cover still moves the window as
-/// the bar does: Windows asks for its caption area, and elsewhere a press
+/// While a screen is open, an invisible cover over a group of the title
+/// bar's tabs and buttons (`id` names it): nothing there takes a click,
+/// hover or scroll (#1179). The window controls and the desktop-control
+/// button (Stop) stay usable, and the cover still moves the window as the
+/// bar does: Windows asks for its caption area, and elsewhere a press
 /// followed by a move starts the move.
-fn title_bar_cover(window: &mut Window, cx: &mut App) -> impl IntoElement {
-    let pressed = window.use_keyed_state("title-bar-cover", cx, |_, _| false);
+fn title_bar_cover(id: &'static str, window: &mut Window, cx: &mut App) -> impl IntoElement {
+    let pressed = window.use_keyed_state(id, cx, |_, _| false);
     div()
-        .id("title-bar-cover")
+        .id(id)
         .absolute()
         .inset_0()
         .occlude()
@@ -286,6 +287,8 @@ impl Render for Workspace {
         let title_utilities = profile.title_utilities;
         let original_controls = profile.original_controls;
         let profile_has_title = profile.has(ToolPlacement::Title);
+        // A screen is open: the title bar takes no click but Stop (#1179).
+        let screen_open = self.overlay.is_some();
         let navigation_visible = self.tabs_sidebar_visible();
         // Agents is owned by a session but uses the same workspace modal layer.
         let agents_session = if self.overlay.is_none() {
@@ -683,85 +686,88 @@ impl Render for Workspace {
                                                 .bg(ui::border()),
                                         )
                                         .child(self.render_tabs(cx))
-                                    }),
-                            )
-                            .child(
-                                h_flex()
-                                    .debug_selector(|| "title-bar-actions".into())
-                                    .flex_none()
-                                    .gap_1()
-                                    // Without this, Windows answers clicks on these
-                                    // buttons as title-bar drags (HTCAPTION).
-                                    .occlude()
-                                    .on_mouse_down(MouseButton::Right, |_, _, cx| {
-                                        cx.stop_propagation()
                                     })
-                                    // First in this group, which never shrinks: the
-                                    // tabs to its left yield before it does.
-                                    .children(self.render_host_chip(cx))
-                                    // Tern keeps pane layout in the title bar, so
-                                    // panes carry no header: one menu acts on the
-                                    // focused pane, each entry with its shortcut.
-                                    .when(title_utilities && self.tab().is_some(), |d| {
-                                        d.child(self.render_layout_menu(cx)).child(
-                                            div()
-                                                .w(px(1.))
-                                                .h(rems(14. / 16.))
-                                                .mx_1()
-                                                .bg(ui::border()),
-                                        )
-                                    })
-                                    .when(self.pane_mode, |d| {
-                                        d.child(
-                                            h_flex()
-                                                .gap_1()
-                                                .child(ui::chip(
-                                                    language::text(cx, "workspace.pane_mode"),
-                                                    ui::petal(),
-                                                ))
-                                                .child(ui::kbd("esc")),
-                                        )
-                                        .child(
-                                            div()
-                                                .w(px(1.))
-                                                .h(rems(14. / 16.))
-                                                .mx_1()
-                                                .bg(ui::border()),
-                                        )
-                                    })
-                                    .when_some(
-                                        crate::features::app_update::badge(cx),
-                                        |d, (label, tip)| {
-                                            d.child(
-                                                div()
-                                                    .id("app-update-pill")
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.opacity(0.8))
-                                                    .tooltip(move |window, cx| {
-                                                        Tooltip::new(tip.clone()).build(window, cx)
-                                                    })
-                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                        cx.stop_propagation()
-                                                    })
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.open_app_updates(window, cx)
-                                                    }))
-                                                    .child(ui::chip(label, ui::accent())),
-                                            )
-                                        },
-                                    )
-                                    .when(title_utilities || self.music.read(cx).is_open(), |d| {
-                                        d.children(crate::features::music::title_button(
-                                            &self.music,
+                                    .when(screen_open, |row| {
+                                        row.relative().child(title_bar_cover(
+                                            "title-bar-cover-tabs",
+                                            window,
                                             cx,
                                         ))
-                                    })
-                                    .when(title_utilities && original_controls, |d| {
-                                        d.children(self.render_devices_button(cx))
-                                    })
-                                    // Whenever an agent may drive the desktop, even
-                                    // without title utilities: Stop lives there.
-                                    .children(crate::features::screen_desktop::title_button(cx))
+                                    }),
+                            )
+                            .child({
+                                // The buttons before and after desktop control
+                                // each get a cover over a screen; Stop doesn't.
+                                let divider = || {
+                                    div()
+                                        .w(px(1.))
+                                        .h(rems(14. / 16.))
+                                        .mx_1()
+                                        .bg(ui::border())
+                                        .into_any_element()
+                                };
+                                // First in this group, which never shrinks: the
+                                // tabs to its left yield before it does.
+                                let mut before: Vec<AnyElement> =
+                                    self.render_host_chip(cx).into_iter().collect();
+                                // Tern keeps pane layout in the title bar, so
+                                // panes carry no header: one menu acts on the
+                                // focused pane, each entry with its shortcut.
+                                if title_utilities && self.tab().is_some() {
+                                    before.push(self.render_layout_menu(cx).into_any_element());
+                                    before.push(divider());
+                                }
+                                if self.pane_mode {
+                                    before.push(
+                                        h_flex()
+                                            .gap_1()
+                                            .child(ui::chip(
+                                                language::text(cx, "workspace.pane_mode"),
+                                                ui::petal(),
+                                            ))
+                                            .child(ui::kbd("esc"))
+                                            .into_any_element(),
+                                    );
+                                    before.push(divider());
+                                }
+                                if let Some((label, tip)) = crate::features::app_update::badge(cx) {
+                                    before.push(
+                                        div()
+                                            .id("app-update-pill")
+                                            .cursor_pointer()
+                                            .hover(|s| s.opacity(0.8))
+                                            .tooltip(move |window, cx| {
+                                                Tooltip::new(tip.clone()).build(window, cx)
+                                            })
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_app_updates(window, cx)
+                                            }))
+                                            .child(ui::chip(label, ui::accent()))
+                                            .into_any_element(),
+                                    );
+                                }
+                                if title_utilities || self.music.read(cx).is_open() {
+                                    before.extend(crate::features::music::title_button(
+                                        &self.music,
+                                        cx,
+                                    ));
+                                }
+                                if title_utilities && original_controls {
+                                    before.extend(self.render_devices_button(cx));
+                                }
+                                // Whenever an agent may drive the desktop, even
+                                // without title utilities: Stop lives there.
+                                let desktop = crate::features::screen_desktop::title_button(cx)
+                                    .map(|button| {
+                                        div()
+                                            .debug_selector(|| "title-desktop-control".into())
+                                            .child(button)
+                                    });
+                                let after = h_flex()
+                                    .gap_1()
                                     .children(self.render_tray(cx))
                                     .when(title_utilities, |d| {
                                         d.child({
@@ -871,10 +877,33 @@ impl Render for Workspace {
                                                     this.request_sidebar(window, cx)
                                                 })),
                                         )
-                                    }),
-                            )
-                            .when(self.overlay.is_some(), |bar| {
-                                bar.child(title_bar_cover(window, cx))
+                                    });
+                                let cover =
+                                    |group: gpui_kit::Div,
+                                     id: &'static str,
+                                     window: &mut Window,
+                                     cx: &mut App| {
+                                        group.when(screen_open, |group| {
+                                            group.relative().child(title_bar_cover(id, window, cx))
+                                        })
+                                    };
+                                h_flex()
+                                    .debug_selector(|| "title-bar-actions".into())
+                                    .flex_none()
+                                    .gap_1()
+                                    // Without this, Windows answers clicks on these
+                                    // buttons as title-bar drags (HTCAPTION).
+                                    .occlude()
+                                    .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    // An empty group would take a gap.
+                                    .when(!before.is_empty(), |d| {
+                                        let before = h_flex().gap_1().children(before);
+                                        d.child(cover(before, "title-bar-cover-before", window, cx))
+                                    })
+                                    .children(desktop)
+                                    .child(cover(after, "title-bar-cover-after", window, cx))
                             }),
                     ),
             )
@@ -1633,6 +1662,39 @@ pub(super) mod tests {
         workspace.read_with(&cx, |ws, _| {
             assert!(matches!(ws.overlay, Some((Overlay::Palette(_), _))));
         });
+    }
+
+    /// Over a screen, Stop stays reachable: the desktop-control button opens
+    /// its panel while the buttons beside it still take no click.
+    #[gpui_kit::test]
+    fn desktop_control_stays_usable_under_a_screen(cx: &mut TestAppContext) {
+        let (workspace, downs, mut cx) = probed_vertical_workspace(cx);
+        cx.update(|_, cx| crate::features::screen_desktop::grant_for_test(cx));
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.open_docs(window, cx)));
+        draw(&mut cx);
+        let terminal = cx
+            .debug_bounds("title-floating-terminal")
+            .expect("the floating terminal button")
+            .center();
+        cx.simulate_click(terminal, Modifiers::none());
+        draw(&mut cx);
+        workspace.read_with(&cx, |ws, _| {
+            assert!(!ws.floating_terminal_visible(), "a covered button took the click");
+        });
+        let stop = cx
+            .debug_bounds("title-desktop-control")
+            .expect("the desktop-control button")
+            .center();
+        cx.simulate_click(stop, Modifiers::none());
+        draw(&mut cx);
+        assert!(
+            cx.update(|_, cx| crate::features::browser::popovers_open(cx)),
+            "the screen's cover took the click meant for Stop"
+        );
+        workspace.read_with(&cx, |ws, _| {
+            assert!(matches!(ws.overlay, Some((Overlay::Docs(_), _))));
+        });
+        assert_eq!(downs.get(), 0);
     }
 
     /// The other two ways to the same switcher keep working: the Ctrl+Alt+K

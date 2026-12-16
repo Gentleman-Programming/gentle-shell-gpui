@@ -17,8 +17,8 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::{
-    AnyWindowHandle, App, BorrowAppContext as _, ClickEvent, Global, InteractiveElement as _,
-    ParentElement as _, SharedString, Styled as _, Window, div,
+    AnyWindowHandle, App, BorrowAppContext as _, ClickEvent, FocusHandle, Global,
+    InteractiveElement as _, ParentElement as _, SharedString, Styled as _, Window, div,
 };
 use serde_json::Value;
 
@@ -52,6 +52,28 @@ struct DesktopControl {
     ticking: bool,
     /// Notices shown so far, so each hides after its own ten seconds.
     notices: u64,
+    /// The risk question asked under the current grant, in its window, and
+    /// how to take it down unanswered: the grant's end settles it.
+    question: Option<(AnyWindowHandle, Settle)>,
+}
+
+/// Takes a question down unanswered, if it is still open.
+type Settle = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// Who waits for one request's answer: where it goes, until when, and a
+/// channel that closes when the requester disconnects.
+pub struct Requester {
+    pub reply: Sender<Value>,
+    /// The requester's own deadline, never rebuilt from a wait.
+    pub deadline: Instant,
+    pub gone: async_channel::Receiver<()>,
+}
+
+impl Requester {
+    /// Nobody waits for the answer any more.
+    fn left(&self, now: Instant) -> bool {
+        now >= self.deadline || self.gone.is_closed()
+    }
 }
 
 impl Global for DesktopControl {}
@@ -64,6 +86,7 @@ pub fn init(cx: &mut App) {
         window: None,
         ticking: false,
         notices: 0,
+        question: None,
     });
     #[cfg(not(target_os = "linux"))]
     cx.observe_displays(|event, cx| {
@@ -85,6 +108,7 @@ pub fn init(cx: &mut App) {
                 control.session.end(End::Stopped);
                 control.window = None;
             });
+            dismiss_question(cx);
             panic::disarm(cx);
             indicator::close(cx);
         }
@@ -117,11 +141,24 @@ fn grant(window: &mut Window, cx: &mut App) {
     tick(cx);
 }
 
+/// A grant for another feature's test: control on, nothing armed or shown.
+#[cfg(test)]
+pub(crate) fn grant_for_test(cx: &mut App) {
+    if cx.try_global::<DesktopControl>().is_none() {
+        init(cx);
+    }
+    cx.update_global::<DesktopControl, _>(|control, _| {
+        let now = control.now_ms();
+        control.session.grant(now);
+    });
+}
+
 /// End the grant at once (Stop, panic) and take the notice down.
 fn end(why: End, cx: &mut App) {
     cx.update_global::<DesktopControl, _>(|control, _| {
         control.session.end(why);
     });
+    dismiss_question(cx);
     panic::disarm(cx);
     indicator::close(cx);
     notice::ended(cx);
@@ -153,6 +190,7 @@ fn tick(cx: &mut App) {
                     (control.session.is_active(now), control.session.yolo(now))
                 });
                 if !active {
+                    dismiss_question(cx);
                     panic::disarm(cx);
                     indicator::close(cx);
                     notice::ended(cx);
@@ -167,6 +205,17 @@ fn tick(cx: &mut App) {
         }
     })
     .detach();
+}
+
+/// The grant ended: take its risk question down (only that dialog), which
+/// settles it as stopped, so the next request can ask.
+fn dismiss_question(cx: &mut App) {
+    if let Some((window, settle)) = cx.global_mut::<DesktopControl>().question.take() {
+        // Deferred: the window may be the one handling this Stop.
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, cx| settle(window, cx));
+        });
+    }
 }
 
 impl DesktopControl {
@@ -193,33 +242,26 @@ fn answer(request: &Request, cx: &App) -> Answer {
 }
 
 /// Answer one `gentle-screen` request in the main `window`, asking the user
-/// when it needs a grant or a confirmation. Its requester waits `wait` more
-/// at most: a question still open then closes unanswered.
-pub fn request(
-    request: Value,
-    reply: Sender<Value>,
-    wait: Duration,
-    window: &mut Window,
-    cx: &mut App,
-) {
+/// when it needs a grant or a confirmation. A question still open when its
+/// requester stops waiting (deadline or disconnect) closes unanswered.
+pub fn request(request: Value, requester: Requester, window: &mut Window, cx: &mut App) {
     match serde_json::from_value::<Request>(request) {
-        Ok(request) => {
-            let deadline = cx.background_executor().now() + wait;
-            decide(request, reply, deadline, window, cx)
-        }
+        Ok(request) => decide(request, Rc::new(requester), window, cx),
         Err(e) => {
-            let _ = reply.send(gentle_core::screen::error("bad_request", e.to_string()));
+            let _ = requester
+                .reply
+                .send(gentle_core::screen::error("bad_request", e.to_string()));
         }
     }
 }
 
-fn decide(
-    request: Request,
-    reply: Sender<Value>,
-    deadline: Instant,
-    window: &mut Window,
-    cx: &mut App,
-) {
+fn decide(request: Request, requester: Rc<Requester>, window: &mut Window, cx: &mut App) {
+    let reply = requester.reply.clone();
+    // Nobody waits any more: refused before anything comes forward.
+    if requester.left(cx.background_executor().now()) {
+        let _ = reply.send(unanswered());
+        return;
+    }
     let answer = answer(&request, cx);
     let ask = matches!(answer, Answer::AskGrant | Answer::Confirm { .. });
     // One question at a time: an agent asking while the user answers
@@ -234,19 +276,18 @@ fn decide(
     match answer {
         Answer::AskGrant => {
             bring_forward(window, cx);
+            let waiting = requester.clone();
             ask_grant(
                 window,
                 cx,
-                deadline,
+                &requester,
                 move |choice, window, cx| match choice {
                     Choice::Allow => {
                         grant(window, cx);
                         // Granted: the same input may still need its
                         // confirmation, asked once this dialog is gone.
-                        let (request, reply) = (request.clone(), reply.clone());
-                        window.defer(cx, move |window, cx| {
-                            decide(request, reply, deadline, window, cx)
-                        });
+                        let (request, requester) = (request.clone(), waiting.clone());
+                        window.defer(cx, move |window, cx| decide(request, requester, window, cx));
                     }
                     Choice::Decline => {
                         // No more questions from agents for a while.
@@ -268,16 +309,15 @@ fn decide(
                 Request::Holds { .. } => String::new(),
             };
             bring_forward(window, cx);
-            confirm_risk(window, cx, &risk, &app, deadline, move |choice, _, cx| {
+            let settle = confirm_risk(window, cx, &risk, &app, &requester, move |choice, _, cx| {
                 let control = cx.global::<DesktopControl>();
+                let holds = control.session.holds(epoch, control.now_ms());
                 // The grant may have ended while the user read the question.
                 let answer = match choice {
                     Choice::Decline => declined(),
-                    Choice::Expired => unanswered(),
-                    Choice::Allow if control.session.holds(epoch, control.now_ms()) => {
-                        rules::reply(&Answer::Allow { epoch })
-                    }
-                    Choice::Allow => rules::reply(&rules::answer(
+                    Choice::Expired if holds => unanswered(),
+                    Choice::Allow if holds => rules::reply(&Answer::Allow { epoch }),
+                    Choice::Allow | Choice::Expired => rules::reply(&rules::answer(
                         &control.session,
                         control.now_ms(),
                         std::process::id(),
@@ -286,6 +326,7 @@ fn decide(
                 };
                 let _ = reply.send(answer);
             });
+            cx.global_mut::<DesktopControl>().question = Some((window.window_handle(), settle));
         }
         answer => {
             let _ = reply.send(rules::reply(&answer));
@@ -313,7 +354,7 @@ enum Choice {
     Allow,
     /// A click on the other button, or Escape.
     Decline,
-    /// Nobody waits for the answer any more.
+    /// Nobody waits for the answer any more, or its grant ended.
     Expired,
 }
 
@@ -330,19 +371,36 @@ fn clicked(event: &ClickEvent) -> bool {
 
 /// Open an alert and call `answered` once: allow only with a click on its
 /// button once [`ARMS_AFTER`] has passed (Enter does nothing), decline with
-/// the other button or Escape, and [`Choice::Expired`] at `deadline`, when
-/// it closes by itself.
+/// the other button or Escape, and [`Choice::Expired`] when its requester
+/// stops waiting, when it closes by itself. Returns how to settle it that
+/// way from outside (the grant's end).
 fn ask(
     window: &mut Window,
     cx: &mut App,
     text: [SharedString; 4],
     danger: bool,
-    deadline: Instant,
+    requester: &Rc<Requester>,
     answered: impl Fn(Choice, &mut Window, &mut App) + 'static,
-) {
+) -> Settle {
     let executor = cx.background_executor().clone();
     let opened = executor.now();
     let pending = Rc::new(Cell::new(true));
+    // Settled while another dialog was over it: it closes once on top.
+    let stale = Rc::new(Cell::new(false));
+    // Its dialog's focus, set when it opens: a dialog opened over it takes
+    // the focus, and closing that one gives it back.
+    let ours: Rc<Cell<Option<FocusHandle>>> = Rc::default();
+    let on_top = {
+        let ours = ours.clone();
+        move |window: &Window, cx: &App| {
+            let handle = ours.take();
+            let top = handle
+                .as_ref()
+                .is_none_or(|handle| handle.contains_focused(window, cx));
+            ours.set(handle);
+            top
+        }
+    };
     let answer = {
         let (pending, answered) = (pending.clone(), Rc::new(answered));
         Rc::new(move |choice: Choice, window: &mut Window, cx: &mut App| {
@@ -352,12 +410,18 @@ fn ask(
         })
     };
     let build = {
-        let (answer, executor) = (answer.clone(), executor.clone());
-        move |alert: gpui_kit::component::dialog::AlertDialog, _: &mut Window, _: &mut App| {
+        let (answer, executor, waiting) = (answer.clone(), executor.clone(), requester.clone());
+        let (stale, on_top) = (stale.clone(), on_top.clone());
+        move |alert: gpui_kit::component::dialog::AlertDialog, window: &mut Window, cx: &mut App| {
+            if stale.get() && on_top(window, cx) {
+                stale.set(false);
+                window.defer(cx, |window, cx| window.close_dialog(cx));
+            }
             let [title, description, ok, cancel] = text.clone();
             let armed = executor.now() >= opened + ARMS_AFTER;
             let (on_allow, on_deny, on_escape) = (answer.clone(), answer.clone(), answer.clone());
             let clock = executor.clone();
+            let waiting = waiting.clone();
             alert
                 .title(title)
                 .description(description)
@@ -397,7 +461,7 @@ fn ask(
                                         }
                                         window.close_dialog(cx);
                                         // Its requester gone, a yes grants nothing.
-                                        let choice = if now < deadline {
+                                        let choice = if !waiting.left(now) {
                                             Choice::Allow
                                         } else {
                                             Choice::Expired
@@ -410,6 +474,7 @@ fn ask(
         }
     };
     window.open_alert_dialog(cx, build);
+    ours.set(window.focused(cx));
     // Draw the buttons on once they arm.
     let arming = executor.timer(ARMS_AFTER);
     window
@@ -418,25 +483,43 @@ fn ask(
             let _ = cx.update(|window, _| window.refresh());
         })
         .detach();
-    // Close the question unanswered when its requester stops waiting.
-    let expiry = executor.timer(deadline.saturating_duration_since(opened));
-    window
-        .spawn(cx, async move |cx| {
-            expiry.await;
-            let _ = cx.update(|window, cx| {
-                if pending.get() {
-                    window.close_dialog(cx);
-                    answer(Choice::Expired, window, cx);
-                }
-            });
-        })
-        .detach();
+    // Unanswered: close only this question, now if it is on top.
+    let settle: Settle = Rc::new(move |window: &mut Window, cx: &mut App| {
+        if !pending.get() {
+            return;
+        }
+        if on_top(window, cx) {
+            window.close_dialog(cx);
+        } else {
+            stale.set(true);
+        }
+        answer(Choice::Expired, window, cx);
+    });
+    // Settle it when its requester stops waiting: at its deadline, or as
+    // soon as it disconnects.
+    let expiry = executor.timer(requester.deadline.saturating_duration_since(opened));
+    let gone = requester.gone.clone();
+    for wait in [
+        Box::pin(expiry) as std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>,
+        Box::pin(async move {
+            let _ = gone.recv().await;
+        }),
+    ] {
+        let settle = settle.clone();
+        window
+            .spawn(cx, async move |cx| {
+                wait.await;
+                let _ = cx.update(|window, cx| settle(window, cx));
+            })
+            .detach();
+    }
+    settle
 }
 
 fn ask_grant(
     window: &mut Window,
     cx: &mut App,
-    deadline: Instant,
+    requester: &Rc<Requester>,
     answered: impl Fn(Choice, &mut Window, &mut App) + 'static,
 ) {
     // The text names the stop shortcut only when it will work from other
@@ -452,7 +535,7 @@ fn ask_grant(
         language::text(cx, "screen_desktop.grant.allow").into(),
         language::text(cx, "screen_desktop.grant.deny").into(),
     ];
-    ask(window, cx, text, false, deadline, answered);
+    ask(window, cx, text, false, requester, answered);
 }
 
 fn confirm_risk(
@@ -460,9 +543,9 @@ fn confirm_risk(
     cx: &mut App,
     risk: &Risk,
     app: &str,
-    deadline: Instant,
+    requester: &Rc<Requester>,
     answered: impl Fn(Choice, &mut Window, &mut App) + 'static,
-) {
+) -> Settle {
     let (sentence, label) = match risk {
         Risk::Press { label, .. } => (
             language::text(cx, "screen_desktop.risk.press"),
@@ -489,7 +572,7 @@ fn confirm_risk(
         language::text(cx, "screen_desktop.risk.allow").into(),
         language::text(cx, "screen_desktop.risk.deny").into(),
     ];
-    ask(window, cx, text, true, deadline, answered);
+    ask(window, cx, text, true, requester, answered)
 }
 
 #[cfg(test)]
@@ -499,8 +582,8 @@ mod tests {
 
     use gpui_kit::component::WindowExt as _;
     use gpui_kit::{
-        AppContext as _, Context, IntoElement, Modifiers, Render, TestAppContext,
-        VisualTestContext, Window, div,
+        AppContext as _, Context, InteractiveElement as _, IntoElement, Modifiers, Render,
+        Styled as _, TestAppContext, VisualTestContext, Window, div,
     };
     use serde_json::{Value, json};
 
@@ -540,14 +623,45 @@ mod tests {
         });
     }
 
-    /// An agent asks to use Firefox; the requester waits `wait`.
-    fn asks(wait: Duration, cx: &mut VisualTestContext) -> Receiver<Value> {
+    /// A requester that waits `wait` and stays connected while `Waiting`
+    /// lives; dropping it is the requester disconnecting.
+    struct Waiting {
+        answer: Receiver<Value>,
+        _connected: async_channel::Sender<()>,
+    }
+
+    impl std::ops::Deref for Waiting {
+        type Target = Receiver<Value>;
+        fn deref(&self) -> &Receiver<Value> {
+            &self.answer
+        }
+    }
+
+    fn sends(request: Value, wait: Duration, cx: &mut VisualTestContext) -> Waiting {
         let (reply, answer) = channel();
+        let (connected, gone) = async_channel::bounded(1);
+        cx.update(|window, cx| {
+            let deadline = cx.background_executor().now() + wait;
+            let requester = super::Requester {
+                reply,
+                deadline,
+                gone,
+            };
+            super::request(request, requester, window, cx)
+        });
+        Waiting {
+            answer,
+            _connected: connected,
+        }
+    }
+
+    /// An agent asks to use Firefox; the requester waits `wait`.
+    fn asks(wait: Duration, cx: &mut VisualTestContext) -> Waiting {
         let request =
             json!({"op": "authorize", "app": {"pid": 7, "id": "firefox", "name": "Firefox"}});
-        cx.update(|window, cx| super::request(request, reply, wait, window, cx));
+        let waiting = sends(request, wait, cx);
         draw(cx);
-        answer
+        waiting
     }
 
     fn click(selector: &'static str, cx: &mut VisualTestContext) {
@@ -637,5 +751,86 @@ mod tests {
         // Unanswered is not a no: the next request asks again.
         let _again = asks(Duration::from_secs(5), cx);
         assert!(open(cx));
+    }
+
+    /// A requester that disconnects (its tool call was cancelled) takes its
+    /// question down: a later click can't grant control for it.
+    #[gpui::test]
+    fn a_question_closes_when_its_requester_disconnects(cx: &mut TestAppContext) {
+        let cx = window(cx);
+        let Waiting { answer, _connected } = asks(Duration::from_secs(120), cx);
+        cx.executor().advance_clock(super::ARMS_AFTER);
+        draw(cx);
+        assert!(open(cx));
+        drop(_connected);
+        draw(cx);
+        assert!(!open(cx), "the question outlived its requester");
+        assert!(!granted(cx));
+        assert_eq!(answer.try_recv().unwrap()["error"]["kind"], "declined");
+    }
+
+    /// A request the app reaches only after its requester stopped waiting
+    /// is refused at once: nothing comes forward and nothing asks.
+    #[gpui::test]
+    fn a_request_already_given_up_on_is_refused_without_asking(cx: &mut TestAppContext) {
+        let cx = window(cx);
+        let request =
+            json!({"op": "authorize", "app": {"pid": 7, "id": "firefox", "name": "Firefox"}});
+        // Checked before anything runs that could close a question again.
+        let answer = sends(request, Duration::ZERO, cx);
+        assert!(!open(cx), "asked for a request nobody waits for");
+        assert!(!granted(cx));
+        assert_eq!(answer.try_recv().unwrap()["error"]["kind"], "declined");
+    }
+
+    /// Granted, then a risky input asks; Stop ends the grant and takes that
+    /// question down, settling it as stopped, so the next request can ask.
+    #[gpui::test]
+    fn stopping_control_dismisses_its_pending_risk_question(cx: &mut TestAppContext) {
+        let cx = window(cx);
+        let _grant = asks(Duration::from_secs(120), cx);
+        cx.executor().advance_clock(super::ARMS_AFTER);
+        draw(cx);
+        click("desktop-allow", cx);
+        assert!(granted(cx));
+        let risky = json!({
+            "op": "authorize",
+            "app": {"pid": 7, "id": "firefox", "name": "Firefox"},
+            "risk": {"kind": "unreadable"},
+        });
+        let answer = sends(risky, Duration::from_secs(120), cx);
+        draw(cx);
+        assert!(open(cx));
+        cx.update(|_, cx| super::end(gentle_core::screen_desktop::End::Stopped, cx));
+        draw(cx);
+        assert!(!open(cx), "the risk question outlived its grant");
+        assert_eq!(answer.try_recv().unwrap()["error"]["kind"], "stopped");
+    }
+
+    /// A dialog opened over a pending question (Quit) stays when the
+    /// question expires; the expired question closes once it is on top.
+    #[gpui::test]
+    fn expiry_closes_its_own_question_not_one_opened_over_it(cx: &mut TestAppContext) {
+        let cx = window(cx);
+        let answer = asks(Duration::from_secs(5), cx);
+        cx.update(|window, cx| {
+            window.open_alert_dialog(cx, |alert, _, _| {
+                alert.footer(div().debug_selector(|| "over".into()).size_4())
+            })
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("over").is_some());
+        cx.executor().advance_clock(Duration::from_secs(5));
+        draw(cx);
+        assert!(
+            cx.debug_bounds("over").is_some(),
+            "expiry closed the dialog over it"
+        );
+        assert_eq!(answer.try_recv().unwrap()["error"]["kind"], "declined");
+        cx.update(|window, cx| window.close_dialog(cx));
+        draw(cx);
+        draw(cx);
+        assert!(!open(cx), "the expired question stayed once on top");
+        assert!(!granted(cx));
     }
 }

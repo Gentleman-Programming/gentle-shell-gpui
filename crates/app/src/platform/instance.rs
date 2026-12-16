@@ -69,11 +69,13 @@ pub enum Incoming {
         reply: std::sync::mpsc::Sender<serde_json::Value>,
     },
     /// A `gentle-screen` desktop-control request, where its answer goes, and
-    /// when its requester stops waiting for it.
+    /// when its requester stops waiting for it: at `deadline`, or when
+    /// `gone` closes because it disconnected.
     Screen {
         request: serde_json::Value,
         reply: std::sync::mpsc::Sender<serde_json::Value>,
         deadline: Instant,
+        gone: async_channel::Receiver<()>,
     },
 }
 
@@ -455,8 +457,14 @@ fn answer_browser(
 /// How long a desktop-control request may wait for the user's confirmation.
 pub const SCREEN_WAIT: Duration = Duration::from_secs(120);
 
+/// How often a desktop-control request waiting for the user checks that
+/// its requester is still connected.
+const SCREEN_PEER_CHECK: Duration = Duration::from_millis(200);
+
 /// Hand a desktop-control `request` to the app and write its answer back as
-/// one JSON line; no answer in time is a refusal.
+/// one JSON line; no answer in time is a refusal. A requester that
+/// disconnects while it waits (its tool call was cancelled) closes the
+/// request's `gone` channel, which invalidates its question.
 fn answer_screen(
     mut stream: TcpStream,
     request: serde_json::Value,
@@ -464,24 +472,49 @@ fn answer_screen(
 ) {
     let (reply, answer) = std::sync::mpsc::channel();
     let deadline = Instant::now() + SCREEN_WAIT;
+    // Dropped when this returns: the app sees the request as gone.
+    let (_connected, gone) = async_channel::bounded::<()>(1);
     let answer = if tx
         .send_blocking(Incoming::Screen {
             request,
             reply,
             deadline,
+            gone,
         })
         .is_err()
     {
         gentle_core::screen::error("closed", "the app is closing")
     } else {
-        let left = deadline.saturating_duration_since(Instant::now());
-        answer.recv_timeout(left).unwrap_or_else(|_| {
-            gentle_core::screen::error("declined", "the user didn't answer in time")
-        })
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match answer.recv_timeout(left.min(SCREEN_PEER_CHECK)) {
+                Ok(answer) => break answer,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    if !left.is_zero() && !peer_closed(&stream) => {}
+                Err(_) => {
+                    break gentle_core::screen::error("declined", "the user didn't answer in time");
+                }
+            }
+        }
     };
     let mut line = answer.to_string();
     line.push('\n');
     let _ = stream.write_all(line.as_bytes());
+}
+
+/// The requester closed its end: it sends one line and then only reads, so
+/// end of stream (or an error) means it went away.
+fn peer_closed(stream: &TcpStream) -> bool {
+    if stream.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let closed = match stream.peek(&mut [0u8; 1]) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+    };
+    let _ = stream.set_nonblocking(false);
+    closed
 }
 
 /// 128 random bits from the OS clock, pid and address-space layout; enough
@@ -615,6 +648,38 @@ mod tests {
             "the Gentle Shell app isn't running"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A requester that gives up (its tool call was cancelled) and
+    /// disconnects closes its request's `gone` channel well before the
+    /// deadline, so its question can't create a grant.
+    #[test]
+    fn a_desktop_control_request_is_gone_when_its_requester_disconnects() {
+        let path = std::env::temp_dir()
+            .join(format!("gs-screen-gone-test-{}", std::process::id()))
+            .join("instance.json");
+        let rx = listen(&path).unwrap();
+        let client_path = path.clone();
+        let request = serde_json::json!({ "op": "holds", "epoch": 0 });
+        let client = std::thread::spawn(move || {
+            super::screen_at(
+                &client_path,
+                &request,
+                std::time::Duration::from_millis(300),
+            )
+        });
+        let Incoming::Screen { gone, reply, .. } = rx.recv_blocking().unwrap() else {
+            panic!("expected a desktop-control request");
+        };
+        assert!(!gone.is_closed(), "gone while its requester waits");
+        assert!(client.join().unwrap().is_err(), "the requester gave up");
+        let since = std::time::Instant::now();
+        while !gone.is_closed() && since.elapsed() < std::time::Duration::from_secs(5) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(gone.is_closed(), "the request outlived its requester");
+        drop(reply);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]

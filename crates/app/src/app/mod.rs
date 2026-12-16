@@ -299,16 +299,15 @@ pub fn run(
                         request,
                         reply,
                         deadline,
+                        gone,
                     } => {
-                        let wait = deadline.saturating_duration_since(std::time::Instant::now());
+                        let requester = crate::features::screen_desktop::Requester {
+                            reply: reply.clone(),
+                            deadline,
+                            gone,
+                        };
                         let answered = handle.update(cx, |_, window, cx| {
-                            crate::features::screen_desktop::request(
-                                request,
-                                reply.clone(),
-                                wait,
-                                window,
-                                cx,
-                            )
+                            crate::features::screen_desktop::request(request, requester, window, cx)
                         });
                         if answered.is_err() {
                             let _ = reply
