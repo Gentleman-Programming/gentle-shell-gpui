@@ -624,9 +624,27 @@ impl ChangesView {
     }
 
     /// Fold or unfold a group to its header; staging is left alone.
+    /// While filtering, matches force their groups open: nothing to fold.
     fn toggle_fold(&mut self, group: ChangeGroup, cx: &mut Context<Self>) {
+        if self.filtering() {
+            return;
+        }
         if !self.folded.remove(&group) {
             self.folded.insert(group);
+        }
+        self.relayout();
+        cx.notify();
+    }
+
+    /// Fold or unfold a folder of the by-folder view.
+    /// While filtering, matches force their folders open: nothing to fold.
+    fn toggle_dir(&mut self, group: ChangeGroup, dir: &str, cx: &mut Context<Self>) {
+        if self.filtering() {
+            return;
+        }
+        let key = (group, dir.to_string());
+        if !self.collapsed.remove(&key) {
+            self.collapsed.insert(key);
         }
         self.relayout();
         cx.notify();
@@ -961,6 +979,9 @@ impl ChangesView {
 
     /// ⌘F or `/` in the list: into the filter field.
     fn focus_filter(&mut self, _: &FocusFilter, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.shows_filter() {
+            return;
+        }
         self.filter.update(cx, |state, cx| state.focus(window, cx));
     }
 
@@ -1447,11 +1468,7 @@ impl ChangesView {
                     .child(count.to_string()),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
-                if !this.collapsed.remove(&key) {
-                    this.collapsed.insert(key.clone());
-                }
-                this.relayout();
-                cx.notify();
+                this.toggle_dir(key.0, &key.1, cx);
             }))
     }
 
@@ -2812,6 +2829,57 @@ mod tests {
                         "Untracked folded=false",
                     ]
                 );
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn folds_do_nothing_while_filtering_and_apply_once_it_clears(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, cx) = many(cx);
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.set_filter("app", window, cx);
+                view.toggle_fold(ChangeGroup::Unstaged, cx);
+                view.toggle_dir(ChangeGroup::Unstaged, "src/app", cx);
+                assert!(view.folded.is_empty());
+                assert!(view.collapsed.is_empty());
+                view.set_filter("", window, cx);
+                assert!(rows(view).contains(&"Unstaged src/app/main.rs".to_string()));
+                // Whole again: folding works.
+                view.toggle_fold(ChangeGroup::Unstaged, cx);
+                view.toggle_dir(ChangeGroup::Staged, "src/app", cx);
+                assert!(view.folded.contains(&ChangeGroup::Unstaged));
+                assert!(
+                    view.collapsed
+                        .contains(&(ChangeGroup::Staged, "src/app".to_string()))
+                );
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn the_filter_key_leaves_focus_alone_when_the_filter_is_hidden(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, cx) = many(cx);
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.apply(
+                    Some(Repo {
+                        toplevel: Folder::here(&std::env::temp_dir()),
+                        tree: parse_status_v2(""),
+                        repository: None,
+                        stashes: 0,
+                    }),
+                    cx,
+                );
+                view.focus.focus(window, cx);
+                assert!(!view.shows_filter());
+                view.focus_filter(&FocusFilter, window, cx);
+                assert!(view.focus.is_focused(window));
+                assert!(!view.filter.read(cx).focus_handle(cx).is_focused(window));
             });
         });
     }
