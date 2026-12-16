@@ -60,8 +60,32 @@ impl Workspace {
             .px(rems(RAIL_INSET / 16.))
             .gap_1();
 
-        for (position, space) in self.sidebar_spaces(cx).into_iter().enumerate() {
-            let index = space.index;
+        let spaces = self.sidebar_spaces(cx);
+        let sections = self.sidebar_project_sections(cx);
+        let entries = sections.iter().flat_map(|section| {
+            let members = section.visible_members(&self.collapsed_project_groups, false);
+            let header = match section {
+                ProjectSection::Workspace(_) => None,
+                ProjectSection::Group { name, members: all } => {
+                    Some(Err((*name, all.as_slice(), !members.is_empty())))
+                }
+            };
+            header.into_iter().chain(members.iter().copied().map(Ok))
+        });
+        for (position, entry) in entries.enumerate() {
+            let index = match entry {
+                Ok(index) => index,
+                Err((name, members, expanded)) => {
+                    list = list
+                        .child(self.project_group_row(name, members, &spaces, expanded, true, cx));
+                    continue;
+                }
+            };
+            // `spaces` is drawn order ([`Self::sidebar_spaces`]), not
+            // indexed by workspace: find the drawn entry for `index`.
+            let Some(space) = spaces.iter().find(|entry| entry.index == index) else {
+                continue;
+            };
             let color = space.mark.hue();
             let tabs = self.sidebar_tabs(index, cx);
             let open = self.sidebar_space_open(index);

@@ -108,11 +108,42 @@ impl Workspace {
 
     /// A direct workspace creation action, next to the list it affects.
     pub(super) fn workspace_section(&self, cx: &mut Context<Self>) -> Div {
+        let workspace = cx.weak_entity();
         h_flex()
             .px_2()
             .pt_2()
             .pb_1()
             .justify_between()
+            .drag_over::<WorkspaceDrag>(move |style, drag, _, cx| {
+                // The drag carries the workspace's id, not its index: the
+                // list can change while the drag runs, so the grouped
+                // check resolves the id against the live list.
+                let grouped = workspace.upgrade().is_some_and(|ws| {
+                    ws.read(cx)
+                        .spaces
+                        .iter()
+                        .any(|space| space.id == drag.id && space.project_group.is_some())
+                });
+                if grouped {
+                    style.bg(ui::petal().opacity(0.18))
+                } else {
+                    style
+                }
+            })
+            .on_drop(cx.listener(|this, drag: &WorkspaceDrag, window, cx| {
+                // Resolve the dragged workspace by its id against the live
+                // list: the index it began the drag with may belong to
+                // another workspace by the drop, and the drop cancels
+                // rather than ungroup whatever a stale index points at.
+                let Some(from) = this
+                    .spaces
+                    .iter()
+                    .position(|candidate| candidate.id == drag.id)
+                else {
+                    return;
+                };
+                this.drop_workspace_on_section(from, window, cx);
+            }))
             .child(ui::section_label(language::text(
                 cx,
                 "workspace.sidebar.workspaces",
@@ -543,7 +574,7 @@ impl Workspace {
                 else {
                     return;
                 };
-                this.move_workspace(from, to, window, cx);
+                this.drop_workspace_on_row(from, to, window, cx);
             }))
     }
 }

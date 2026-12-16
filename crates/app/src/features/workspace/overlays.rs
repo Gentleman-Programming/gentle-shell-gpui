@@ -95,7 +95,7 @@ impl Workspace {
     /// Every workspace as the switcher lists it, with what its agents do,
     /// in the order they are drawn ([`workspace_order`]).
     pub(super) fn workspace_rows(&self, cx: &App) -> Vec<WorkspaceRow> {
-        self.drawn_workspace_order(cx)
+        self.drawn_sidebar_order(cx)
             .into_iter()
             .map(|index| {
                 let space = &self.spaces[index];
