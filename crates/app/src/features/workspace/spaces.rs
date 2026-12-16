@@ -4,6 +4,55 @@ use super::*;
 use crate::shared::language;
 use gentle_core::workspaces::WorkspaceOrder;
 
+/// The order a drop lands in while the workspaces are sorted: the order
+/// the sidebar is showing (`shown`, the drawn order the freeze holds
+/// through the drag) with the dragged workspace moved to the place the
+/// drop chose for it. `order` names the drop in the plain list's terms:
+/// one workspace moved among the others — every other keeps its place
+/// among them — from its place in `plain` to its place in `order`. The
+/// same move lands in `shown`: the dragged workspace takes the target
+/// row's place in it, exactly as the drag moves in the plain list —
+/// after the row it ends up after on the way down, before the one it
+/// ends up before on the way up.
+/// `order` as it is when no single workspace moved that way (a drop
+/// that only changed a membership can scramble the plain list's order,
+/// and the caller's arrangement is already the one to keep).
+fn drawn_drag_order(shown: &[usize], plain: &[usize], order: &[usize]) -> Vec<usize> {
+    if plain == order {
+        return order.to_vec();
+    }
+    let Some(moved) = (0..shown.len()).find(|&moved| {
+        plain
+            .iter()
+            .copied()
+            .filter(|&index| index != moved)
+            .eq(order.iter().copied().filter(|&index| index != moved))
+    }) else {
+        return order.to_vec();
+    };
+    let Some(at) = order.iter().position(|&index| index == moved) else {
+        return order.to_vec();
+    };
+    // The row the drop chose in the plain list: the moved workspace
+    // ends up after it on the way down, before it on the way up.
+    let Some(target) = plain.get(at).copied() else {
+        return order.to_vec();
+    };
+    let mut landed = shown.to_vec();
+    let Some(here) = landed.iter().position(|&index| index == moved) else {
+        return order.to_vec();
+    };
+    landed.remove(here);
+    // The target's place in the order the sidebar is showing, before
+    // the removal shifts it: landing there puts the moved workspace
+    // after the target when it drew below it, before it when above.
+    let Some(to) = shown.iter().position(|&index| index == target) else {
+        return order.to_vec();
+    };
+    landed.insert(to, moved);
+    landed
+}
+
 impl Workspace {
     /// The shown workspace; `None` before the first one is created (no saved
     /// workspace and no folder at launch: the explorer asks for one).
@@ -203,7 +252,7 @@ impl Workspace {
         let drawn = self
             .workspace_cycle
             .take()
-            .unwrap_or_else(|| self.drawn_workspace_order(cx));
+            .unwrap_or_else(|| self.drawn_sidebar_order(cx));
         let Some(at) = drawn.iter().position(|&index| index == self.current) else {
             return;
         };
@@ -217,15 +266,44 @@ impl Workspace {
         }
     }
 
-    /// Workspace `n` (1-based) in the drawn order; 9 is the last one.
-    /// Nothing happens when there is no such workspace.
+    /// Workspace indexes in the order the sidebar draws them while the
+    /// workspace order applies: the drawn order (the setting and the
+    /// freeze give it) with each project group's members together, at
+    /// its first member's place in it. Next / Previous workspace and
+    /// workspace N walk it.
+    pub(super) fn drawn_sidebar_order(&self, cx: &App) -> Vec<usize> {
+        let drawn = self.drawn_workspace_order(cx);
+        gentle_core::workspaces::sidebar_order(
+            drawn
+                .iter()
+                .map(|&index| self.spaces[index].project_group.as_deref()),
+        )
+        .into_iter()
+        .map(|at| drawn[at])
+        .collect()
+    }
+
+    /// Workspace indexes in the order the plain list gives them, the
+    /// workspace order setting aside: a project group's members
+    /// together, at its first member's place. A drop moves in it.
+    pub(super) fn workspace_sidebar_order(&self) -> Vec<usize> {
+        gentle_core::workspaces::sidebar_order(
+            self.spaces
+                .iter()
+                .map(|space| space.project_group.as_deref()),
+        )
+    }
+
+    /// Workspace `n` (1-based) in the order the sidebar draws them — the
+    /// drawn order with each project group's members together; 9 is the
+    /// last one. Nothing happens when there is no such workspace.
     pub(super) fn go_to_workspace(
         &mut self,
         n: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let drawn = self.drawn_workspace_order(cx);
+        let drawn = self.drawn_sidebar_order(cx);
         let index = if n == 9 {
             drawn.len().saturating_sub(1)
         } else {
@@ -554,39 +632,41 @@ impl Workspace {
             .max_by_key(|i| self.spaces[*i].last_active)
     }
 
-    /// Drag a workspace row in the vertical sidebar to reorder workspaces.
+    /// Drag a workspace row in the vertical sidebar to reorder workspaces:
+    /// put them in `order` (`order[new_index]` is the old index).
     /// The shown workspace is tracked by identity and every
     /// workspace-indexed state is remapped (dropped when it has no new
     /// index). Open menus and the badge picker close, since they hold
     /// workspace indexes. While the list is sorted, the drop first makes
     /// the shown order the manual one and moves in it, so the drag works
     /// and the list doesn't jump; the setting goes back to Manual with it.
-    pub(super) fn move_workspace(
+    pub(super) fn apply_workspace_order(
         &mut self,
-        from: usize,
-        to: usize,
+        order: &[usize],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if from == to || from >= self.spaces.len() || to >= self.spaces.len() {
-            return;
-        }
         self.close_popups(window, cx);
         // The list is about to move: a keyboard cycle's captured order no
         // longer describes it.
         self.workspace_cycle = None;
+        // While the order is sorted, the drop first makes the shown order
+        // the manual one and moves in it, so the drag works and the list
+        // doesn't jump; the setting goes back to Manual with it below.
+        // The caller's `order` is the arrangement the drag chose in the
+        // plain list (a project group's members together); the same move
+        // lands in the order the sidebar is showing — the drawn order
+        // the freeze holds through the drag — which is the one that
+        // becomes Manual.
         let sorted = workspace_order::choice(cx) != WorkspaceOrder::Manual;
-        let order = if sorted {
-            let drawn = self.drawn_workspace_order(cx);
-            // `drawn` holds every workspace, so each one's place in it is
-            // known: the drag moves in the order shown.
-            let mut place = vec![0; self.spaces.len()];
-            for (at, &index) in drawn.iter().enumerate() {
-                place[index] = at;
-            }
-            gentle_core::workspaces::drag_while_sorted(&drawn, place[from], place[to])
+        let order: Vec<usize> = if sorted {
+            drawn_drag_order(
+                &self.drawn_workspace_order(cx),
+                &self.workspace_sidebar_order(),
+                order,
+            )
         } else {
-            gentle_core::workspaces::reorder_workspaces(self.spaces.len(), from, to)
+            order.to_vec()
         };
         let remap = gentle_core::workspaces::workspace_index_remap(&order);
 
@@ -962,6 +1042,23 @@ mod tests {
             assert_eq!(ws.spaces.len(), 1);
             assert_eq!(ws.spaces[ws.current].root, root);
             assert!(ws.overlay.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn grouping_a_folder_targets_its_new_or_existing_workspace(cx: &mut TestAppContext) {
+        let folder = Folder::new("group-folder");
+        let root = folder.0.clone();
+        with_workspace(cx, spaces(&["A"]), 0, move |ws, window, cx| {
+            for group in ["P", "Q"] {
+                ws.show_folder(root.clone(), window, cx);
+                ws.assign_workspace_to_group(ws.current, group, cx);
+                assert_eq!(ws.spaces.len(), 2);
+                assert_eq!(ws.spaces[0].project_group, None);
+                assert_eq!(ws.spaces[ws.current].root, root);
+                assert_eq!(ws.spaces[ws.current].project_group.as_deref(), Some(group));
+                ws.switch_workspace(0, window, cx);
+            }
         });
     }
 
@@ -1477,10 +1574,11 @@ mod tests {
         cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Opened)));
         with_workspace(cx, vec![b, a, c], 0, |ws, window, cx| {
             assert_eq!(ws.drawn_workspace_order(cx), vec![1, 0, 2]);
-            // Drag B (saved index 0) onto C (saved index 2): the shown order
-            // A, B, C becomes the manual one and the move applies in it,
-            // giving A, C, B.
-            ws.move_workspace(0, 2, window, cx);
+            // Drag B (saved index 0) onto C (saved index 2): the drop hands
+            // the plain list's order over — as the sidebar's drop handlers
+            // do — and the shown order A, B, C becomes the manual one with
+            // the move applied in it, giving A, C, B.
+            ws.apply_workspace_order(&[1, 2, 0], window, cx);
             let names: Vec<&str> = ws.spaces.iter().map(|s| s.name.as_str()).collect();
             assert_eq!(names, ["A", "C", "B"]);
             // The shown workspace moved with its workspace.
@@ -2574,7 +2672,16 @@ mod tests {
 
         // Badge… hands the menu's occlusion over to the picker: the rows
         // keep holding, and the leave with them.
-        cx.update(|window, cx| ws.update(cx, |ws, cx| ws.open_badge_picker(0, inside, window, cx)));
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.open_badge_picker(
+                    super::super::badge::BadgeTarget::Workspace(0),
+                    inside,
+                    window,
+                    cx,
+                )
+            })
+        });
         assert_eq!(drawn(&cx), vec![0, 1, 2], "the handover keeps the freeze");
 
         // Dismissed outside: the held leave applies at last — no hover

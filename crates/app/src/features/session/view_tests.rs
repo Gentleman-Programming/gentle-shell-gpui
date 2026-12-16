@@ -6436,7 +6436,6 @@ fn extension_select_long_consent_scrolls_and_returns_original_option(cx: &mut Te
     );
 }
 
-#[cfg(unix)]
 fn user_texts(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> Vec<String> {
     view.read_with(cx, |view, _| {
         view.transcript
@@ -6534,6 +6533,30 @@ fn a_backend_settles_once_it_answers_or_ends(cx: &mut TestAppContext) {
         view.backend.status = super::state::BackendStatus::Failed("not found".into());
     });
     assert!(settled(cx), "failed to start");
+}
+
+#[gpui::test]
+fn local_preload_waits_for_server_history_only_above_one_mib(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let saved = std::env::temp_dir().join(format!("gs-preload-{}.jsonl", std::process::id()));
+    let mut file = br#"{"type":"session","version":3,"id":"s1","cwd":"/w","timestamp":"2026-01-01T00:00:00.000Z"}
+{"type":"message","id":"a","parentId":null,"message":{"role":"user","content":"hello"}}"#
+        .to_vec();
+    file.resize(1024 * 1024 + 1, b' ');
+    view.update(cx, |view, _| {
+        view.runs_on = Some(gentle_core::backend::Backend::Local);
+    });
+    let mut shown = Vec::new();
+    for _ in 0..2 {
+        std::fs::write(&saved, &file).unwrap();
+        view.update(cx, |view, cx| view.preload_session(saved.clone(), cx));
+        cx.run_until_parked();
+        shown.push(user_texts(&view, cx));
+        file.pop();
+    }
+    std::fs::remove_file(saved).unwrap();
+    assert!(shown[0].is_empty(), "oversized file bypassed paging");
+    assert_eq!(shown[1], ["hello"]);
 }
 
 /// A restored tab shows the conversation its session file holds while its
@@ -7994,6 +8017,51 @@ fn a_path_keeps_its_menu_over_an_answer_selection(cx: &mut TestAppContext) {
     let _ = std::fs::remove_file(file);
 }
 
+/// Paging replaces the projection, not the list. Keep the same message at
+/// the same pixel through a prepend and a front eviction, including when
+/// the reader moved after the request was sent.
+#[gpui::test]
+fn history_viewport_keeps_the_scrolled_message_across_pages(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let messages = (0..100)
+        .map(|n| json!({"role":"user", "content":format!("message {n}")}))
+        .collect::<Vec<_>>();
+    let state = view.update(cx, |view, cx| {
+        view.transcript.load_messages(&messages[20..]);
+        view.sync_view(cx);
+        view.list.state().scroll_to(gpui_kit::ListOffset {
+            item_ix: 12,
+            offset_in_item: px(7.),
+        });
+        cx.notify();
+        view.list.state()
+    });
+    cx.run_until_parked();
+    let position = state.viewport_bounds().center();
+    cx.simulate_event(gpui_kit::ScrollEvent {
+        position,
+        delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-6.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    let anchor = state.logical_scroll_top();
+    assert_eq!(anchor.item_ix, 12);
+    assert_eq!(anchor.offset_in_item, px(13.));
+    let y = state.bounds_for_item(12).unwrap().top();
+    for (range, delta, row) in [(0..80, 20, 32), (20..100, -20, 12)] {
+        view.update(cx, |view, cx| {
+            view.history_capture_anchor();
+            view.transcript.load_messages(&messages[range]);
+            view.history_restore_anchor(delta, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(state.logical_scroll_top().item_ix, row);
+        assert_eq!(state.logical_scroll_top().offset_in_item, px(13.));
+        assert_eq!(state.bounds_for_item(row).unwrap().top(), y);
+        assert!(!state.is_following_tail());
+    }
+}
+
 /// A snapshot onto a tab that already shows its conversation (a remote tab
 /// brought up to date after it fell behind, or after a reconnect) continues
 /// that view: the scroll, the cards and code opened, and the composer's
@@ -8381,4 +8449,79 @@ fn the_zai_balance_hint_shows_once_under_the_last_failure(cx: &mut TestAppContex
         assert!(!drawn(cx, retried), "{retried}");
     }
     assert!(drawn(cx, "balance-hint-3"));
+}
+
+/// A screen over the tab (Profiles, Settings…) closed with Esc and handed
+/// the keyboard back to a question the agent is waiting on: the same Esc
+/// held down (its key repeats), or a quick second press, leaves the
+/// question waiting. Only a later, separate Esc cancels it (#1179).
+#[gpui::test]
+fn escape_that_closed_a_screen_never_cancels_the_agents_question(cx: &mut TestAppContext) {
+    let (view, cx) = running_tab_with_escape(cx);
+    show_select(&view, cx, "Pick one".into(), &["First", "Second"]);
+    let waiting =
+        |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.extension.dialogs.len());
+    assert_eq!(waiting(cx), 1);
+    view.update_in(cx, |view, window, cx| {
+        window.focus(&view.keyboard_target(cx), cx);
+        view.escape_closed_over();
+    });
+
+    cx.simulate_keystrokes("escape");
+    cx.simulate_keystrokes("escape");
+    assert_eq!(waiting(cx), 1, "the held Esc's repeats leave the question");
+    release_escape(cx);
+    press_escape(cx);
+    assert_eq!(waiting(cx), 1, "a quick second press leaves it too");
+    assert_eq!(view.read_with(cx, |view, _| view.live.stopping), None);
+
+    view.update(cx, |view, _| view.live.escape_closed = None);
+    press_escape(cx);
+    assert_eq!(waiting(cx), 0, "a later Esc of its own cancels it");
+}
+
+/// With nothing closed before it, one Esc still cancels the question.
+#[gpui::test]
+fn escape_cancels_the_agents_question(cx: &mut TestAppContext) {
+    let (view, cx) = running_tab_with_escape(cx);
+    show_select(&view, cx, "Pick one".into(), &["First", "Second"]);
+    view.update_in(cx, |view, window, cx| {
+        window.focus(&view.keyboard_target(cx), cx)
+    });
+    press_escape(cx);
+    assert!(view.read_with(cx, |view, _| view.extension.dialogs.is_empty()));
+}
+
+/// The model picker's keys belong to it only while this tab has the
+/// keyboard: Esc or Enter typed in a screen over the tab (or in another
+/// tab) neither closes it nor picks a model (#1179).
+#[gpui::test]
+fn model_picker_keys_need_the_tab_focused(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    view.update_in(cx, |view, window, cx| {
+        view.set_model_picker(true, window, cx)
+    });
+    cx.run_until_parked();
+    let elsewhere = cx.update(|window, cx| {
+        let handle = cx.focus_handle();
+        window.focus(&handle, cx);
+        handle
+    });
+    cx.simulate_keystrokes("escape");
+    cx.simulate_keystrokes("enter");
+    assert!(
+        view.read_with(cx, |view, _| view.live.model_picker),
+        "still open"
+    );
+    cx.update(|window, _| assert!(elsewhere.is_focused(window), "focus stays where it was"));
+
+    view.update_in(cx, |view, window, cx| {
+        view.model_search
+            .update(cx, |state, cx| state.focus(window, cx))
+    });
+    cx.simulate_keystrokes("escape");
+    assert!(
+        view.read_with(cx, |view, _| !view.live.model_picker),
+        "its own Esc closes it"
+    );
 }
