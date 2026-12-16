@@ -344,11 +344,14 @@ impl ReviewView {
             return;
         };
         notes.update(cx, |notes, cx| notes.mark_sent(&send.ids, send.batch, cx));
-        let key = match send.mode {
-            SendMode::Send => "review_notes.send.sent",
-            SendMode::Insert => "review_notes.send.inserted",
-        };
-        self.sent_note = Some(self.outcome(send, key, cx));
+        self.sent_note = Some(self.outcome(send, "review_notes.send.sent", cx));
+        cx.notify();
+    }
+
+    /// The prompt is in the agent's composer, not sent: the notes stay Drafts
+    /// until the user sends it ([`Self::notes_sent`]); the rail says so.
+    pub fn notes_inserted(&mut self, send: &NotesToSend, cx: &mut Context<Self>) {
+        self.sent_note = Some(self.outcome(send, "review_notes.send.inserted", cx));
         cx.notify();
     }
 
@@ -1314,7 +1317,7 @@ mod tests {
 
     /// S6: Insert asks for the same prompt, in Insert mode, and says so.
     #[gpui::test]
-    fn insert_marks_sent_and_reports_the_insertion(cx: &mut TestAppContext) {
+    fn insert_leaves_the_notes_drafts_and_sending_the_prompt_marks_them(cx: &mut TestAppContext) {
         use gentle_core::review_notes::Status;
         let (rig, cx) = send_rig(cx, "send-insert");
         note(&rig, cx, "only");
@@ -1323,13 +1326,25 @@ mod tests {
             .read_with(cx, |v, cx| v.prepare_send(super::SendMode::Insert, cx))
             .unwrap();
         assert_eq!(send.mode, super::SendMode::Insert);
+        rig.view.update(cx, |v, cx| v.notes_inserted(&send, cx));
+        assert_eq!(statuses(&rig, cx), [Status::Draft]);
+        assert_eq!(
+            rig.view
+                .read_with(cx, |v, _| v.sent_note.clone())
+                .as_deref(),
+            Some(
+                "Inserted 1 note into the agent's prompt. It is marked sent when you send \
+the prompt."
+            )
+        );
+        // CR-53: the notes of an inserted prompt are Sent once it is sent.
         cx.update(|_, cx| super::deliver(&rig.view, &send, true, cx));
         assert_eq!(statuses(&rig, cx), [Status::Sent { batch: 1 }]);
         assert_eq!(
             rig.view
                 .read_with(cx, |v, _| v.sent_note.clone())
                 .as_deref(),
-            Some("Inserted 1 note into the agent's prompt.")
+            Some("Sent 1 note to the agent (batch 1).")
         );
         clean(rig);
     }

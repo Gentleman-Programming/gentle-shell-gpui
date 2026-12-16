@@ -1031,7 +1031,8 @@ impl Workspace {
             return;
         };
         let cwd = active.read(cx).cwd().clone();
-        match review::target(Some(&cwd), &send.root) {
+        let remote = active.read(cx).is_remote();
+        match review::target(Some(&cwd), remote, &send.root) {
             Target::NoAgent => {}
             Target::Use => self.hand_over_notes(&review, &send, &active, window, cx),
             Target::Ask => {
@@ -1040,7 +1041,8 @@ impl Workspace {
                 ids.sort();
                 let inside = ids.into_iter().find_map(|id| {
                     let session = self.panes.get(&id)?.session.clone()?;
-                    review::inside(session.read(cx).cwd(), &send.root).then_some(session)
+                    let local = !session.read(cx).is_remote();
+                    (local && review::inside(session.read(cx).cwd(), &send.root)).then_some(session)
                 });
                 self.ask_notes_target(review, send, inside.unwrap_or(active), window, cx);
             }
@@ -1093,8 +1095,9 @@ impl Workspace {
         })
     }
 
-    /// Give `session` the notes' prompt (typed into its composer for Insert)
-    /// and, once it has it, mark the notes sent.
+    /// Give `session` the notes' prompt. Send: once it takes it the notes are
+    /// marked sent. Insert: it is typed into the composer and the notes stay
+    /// Drafts until the user sends a prompt carrying it ([`Self::watch_inserted`]).
     fn hand_over_notes(
         &mut self,
         review: &Entity<ReviewView>,
@@ -1109,13 +1112,40 @@ impl Workspace {
             }
             SendMode::Insert => {
                 self.insert_into_session(session, &send.text, window, cx);
-                true
+                self.watch_inserted(review, send, session, cx);
+                return;
             }
         };
         if !review::deliver(review, send, handed, cx) {
             let text = language::text(cx, "review_notes.send.refused");
             review.update(cx, |review, cx| review.say(text, cx));
         }
+    }
+
+    /// The notes' prompt sits in `session`'s composer: mark the notes sent
+    /// when that tab sends a prompt that carries it (edited or not), and not
+    /// if the text is deleted or never sent.
+    fn watch_inserted(
+        &mut self,
+        review: &Entity<ReviewView>,
+        send: &NotesToSend,
+        session: &Entity<SessionView>,
+        cx: &mut Context<Self>,
+    ) {
+        review.update(cx, |review, cx| review.notes_inserted(send, cx));
+        // The prompt's first line names the repository and the batch.
+        let key = send.text.lines().next().unwrap_or_default().to_string();
+        if key.is_empty() {
+            return;
+        }
+        session.update(cx, |session, _| session.watch_prompt(key.clone()));
+        let (review, send) = (review.clone(), send.clone());
+        cx.observe(session, move |_, session, cx| {
+            if session.update(cx, |session, _| session.take_sent_watch(&key)) {
+                review.update(cx, |review, cx| review.notes_sent(&send, cx));
+            }
+        })
+        .detach();
     }
 
     /// The window's active agent tab (`active_session`) is the one the
@@ -1826,8 +1856,9 @@ mod tests {
     }
 
     /// S6: Insert types the prompt exactly into the active agent's composer
-    /// (spaced from what was there) and marks the notes Sent; Send hands the
-    /// prompt to the agent and marks them Sent{batch}.
+    /// (spaced from what was there) and leaves the notes Drafts (CR-53; they
+    /// were marked Sent at insertion before); Send hands the prompt to the
+    /// agent and marks them Sent{batch}.
     #[gpui::test]
     fn insert_and_send_hand_the_notes_to_the_agent_in_the_repository(cx: &mut TestAppContext) {
         use crate::features::review::SendMode;
@@ -1851,13 +1882,125 @@ mod tests {
                 composer.read(cx).value().to_string(),
                 format!("look at this: {} ", insert.text)
             );
+            // Nothing reached the agent yet: they wait (CR-53).
+            assert_eq!(statuses(&notes, cx), [Status::Draft, Status::Draft]);
+            assert!(
+                review.read(cx).prepare_send(SendMode::Send, cx).is_some(),
+                "still waiting until the prompt is sent"
+            );
+        });
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// CR-53: the inserted notes become Sent{batch} only when the composer's
+    /// prompt (edited or not) is sent; the text being deleted or never sent
+    /// leaves them Drafts. The sends happen outside `with_workspace`'s one
+    /// update, so the window's observers run in between.
+    #[gpui::test]
+    fn inserted_notes_are_sent_only_when_that_prompt_is_sent(cx: &mut TestAppContext) {
+        use crate::features::review::SendMode;
+        use gentle_core::review_notes::Status;
+        let (root, data) = (temp("insert-sent"), temp("insert-sent-data"));
+        let space = Space::new("A".into(), root.clone());
+        let (r, d) = (root.clone(), data.clone());
+        let held = Rc::new(RefCell::new(None));
+        let keep = held.clone();
+        with_workspace(cx, vec![space], 0, move |ws, window, cx| {
+            ws.open_workspace_tab(0, PaneKind::Agent, window, cx);
+            let session = ws.active_session().expect("an agent tab");
+            let (review, notes) = review_with_notes(&r, &d, window, cx);
+            let insert = review
+                .read(cx)
+                .prepare_send(SendMode::Insert, cx)
+                .expect("two notes wait");
+            ws.send_review_notes(review.clone(), insert.clone(), window, cx);
+            assert_eq!(statuses(&notes, cx), [Status::Draft, Status::Draft]);
+            *keep.borrow_mut() = Some((cx.entity(), session, review, notes, insert.text));
+        });
+        // The window's workspace stays alive: it watches the prompt.
+        let (_workspace, session, review, notes, text) = held.borrow_mut().take().unwrap();
+        // Another prompt goes out first: the notes are not in it.
+        cx.update(|cx| session.update(cx, |s, cx| s.prompt_sent_for_test("something else", cx)));
+        cx.update(|cx| {
+            assert_eq!(statuses(&notes, cx), [Status::Draft, Status::Draft]);
+        });
+        // The user edited the text around the notes and sent it.
+        let edited = format!("please look: {text} thanks");
+        cx.update(|cx| session.update(cx, |s, cx| s.prompt_sent_for_test(&edited, cx)));
+        cx.update(|cx| {
             assert_eq!(
                 statuses(&notes, cx),
                 [Status::Sent { batch: 1 }, Status::Sent { batch: 1 }]
             );
             assert!(
-                review.read(cx).prepare_send(SendMode::Send, cx).is_none(),
-                "nothing waits after the send"
+                review.read(cx).said().is_some_and(|t| t.contains("Sent 2")),
+                "the rail says they went"
+            );
+        });
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// CR-53: deleting the inserted text leaves the notes Drafts, and a later
+    /// send still carries them.
+    #[gpui::test]
+    fn clearing_the_composer_keeps_the_inserted_notes_as_drafts(cx: &mut TestAppContext) {
+        use crate::features::review::SendMode;
+        use gentle_core::review_notes::Status;
+        let (root, data) = (temp("insert-clear"), temp("insert-clear-data"));
+        let space = Space::new("A".into(), root.clone());
+        let (r, d) = (root.clone(), data.clone());
+        with_workspace(cx, vec![space], 0, move |ws, window, cx| {
+            ws.open_workspace_tab(0, PaneKind::Agent, window, cx);
+            let session = ws.active_session().expect("an agent tab");
+            let (review, notes) = review_with_notes(&r, &d, window, cx);
+            let insert = review
+                .read(cx)
+                .prepare_send(SendMode::Insert, cx)
+                .expect("two notes wait");
+            ws.send_review_notes(review.clone(), insert, window, cx);
+            let composer = session.read(cx).composer();
+            composer.update(cx, |state, cx| state.set_value("", window, cx));
+            session.update(cx, |s, cx| s.prompt_sent_for_test("unrelated", cx));
+            assert_eq!(statuses(&notes, cx), [Status::Draft, Status::Draft]);
+            let send = review
+                .read(cx)
+                .prepare_send(SendMode::Send, cx)
+                .expect("the notes still wait");
+            ws.send_review_notes(review.clone(), send, window, cx);
+            assert_eq!(
+                statuses(&notes, cx),
+                [Status::Sent { batch: 1 }, Status::Sent { batch: 1 }]
+            );
+        });
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// CR-51: an agent tab whose backend is not ready (starting, failed)
+    /// takes no prompt, so the notes stay drafts and the rail says so.
+    #[gpui::test]
+    fn an_agent_without_a_backend_leaves_the_notes_unsent(cx: &mut TestAppContext) {
+        use crate::features::review::SendMode;
+        use gentle_core::review_notes::Status;
+        let (root, data) = (temp("send-nobackend"), temp("send-nobackend-data"));
+        let space = Space::new("A".into(), root.clone());
+        let (r, d) = (root.clone(), data.clone());
+        with_workspace(cx, vec![space], 0, move |ws, window, cx| {
+            ws.open_workspace_tab(0, PaneKind::Agent, window, cx);
+            let session = ws.active_session().expect("an agent tab");
+            session.update(cx, |s, _| s.require_backend_for_test());
+            let (review, notes) = review_with_notes(&r, &d, window, cx);
+            let send = review
+                .read(cx)
+                .prepare_send(SendMode::Send, cx)
+                .expect("two notes wait");
+            ws.send_review_notes(review.clone(), send, window, cx);
+            assert_eq!(statuses(&notes, cx), [Status::Draft, Status::Draft]);
+            assert_eq!(
+                review.read(cx).said(),
+                Some("The agent did not take the notes; they stay as drafts.")
             );
         });
         let _ = std::fs::remove_dir_all(&root);

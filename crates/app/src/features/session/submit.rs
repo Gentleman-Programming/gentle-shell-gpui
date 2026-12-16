@@ -274,6 +274,7 @@ impl SessionView {
         let files = std::mem::take(&mut self.files);
         // What the prompt says: the text, then where the agent reads the files.
         let message = self.prompt_message(&text, &files);
+        self.prompt_taken(&message);
         self.send_prompt_with(message, images, cx);
         cx.notify();
     }
@@ -340,11 +341,63 @@ impl SessionView {
             self.note(waiting, cx);
             return false;
         }
-        if !self.intercept(&text, cx) {
+        // A tab whose backend is not ready (starting, failed) takes no prompt:
+        // `request` drops it. A command run here needs no backend.
+        let sent = if self.intercept(&text, cx) {
+            true
+        } else {
+            let ready = self.backend_takes_prompts();
             self.send_prompt(text, cx);
-        }
+            ready
+        };
         cx.notify();
-        true
+        sent
+    }
+
+    /// Whether a prompt sent now reaches a backend.
+    fn backend_takes_prompts(&self) -> bool {
+        #[cfg(test)]
+        if !self.live.strict_backend {
+            return true;
+        }
+        self.link().is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn require_backend_for_test(&mut self) {
+        self.live.strict_backend = true;
+    }
+
+    /// Ask to be told when a prompt whose first line is `key` is sent from
+    /// the composer (see [`Self::take_sent_watch`]).
+    pub fn watch_prompt(&mut self, key: String) {
+        self.live.watched.push(key);
+    }
+
+    /// Whether a prompt watched under `key` was sent (once per watch).
+    pub fn take_sent_watch(&mut self, key: &str) -> bool {
+        match self.live.sent_watched.iter().position(|k| k == key) {
+            Some(at) => {
+                self.live.sent_watched.remove(at);
+                true
+            }
+            None => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prompt_sent_for_test(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.prompt_taken(text);
+        cx.notify();
+    }
+
+    /// `text` was sent to the agent: the watched prompts it carries are sent.
+    fn prompt_taken(&mut self, text: &str) {
+        let (sent, waiting) = std::mem::take(&mut self.live.watched)
+            .into_iter()
+            .partition(|key| text.contains(key.as_str()));
+        self.live.watched = waiting;
+        self.live.sent_watched.extend(sent);
     }
 
     #[cfg(test)]

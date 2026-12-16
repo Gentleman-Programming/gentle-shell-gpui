@@ -47,11 +47,13 @@ fn canonical(path: &Path) -> PathBuf {
 }
 
 /// Whether the active agent (working in `cwd`, when there is one) may get
-/// the notes of the repository at `root`.
-pub fn target(cwd: Option<&Path>, root: &Path) -> Target {
+/// the notes of the repository at `root`. A tab following another machine's
+/// session (`remote`) has the workspace's folder as its `cwd`, not where it
+/// works, so it is always asked about.
+pub fn target(cwd: Option<&Path>, remote: bool, root: &Path) -> Target {
     match cwd {
         None => Target::NoAgent,
-        Some(cwd) if inside(cwd, root) => Target::Use,
+        Some(cwd) if !remote && inside(cwd, root) => Target::Use,
         Some(_) => Target::Ask,
     }
 }
@@ -83,17 +85,21 @@ mod tests {
 
     #[test]
     fn no_agent_open_means_nothing_to_send_to() {
-        assert_eq!(target(None, Path::new("/repo")), Target::NoAgent);
+        assert_eq!(target(None, false, Path::new("/repo")), Target::NoAgent);
     }
 
     #[test]
     fn an_agent_in_the_repository_or_below_it_gets_the_notes() {
         assert_eq!(
-            target(Some(Path::new("/repo")), Path::new("/repo")),
+            target(Some(Path::new("/repo")), false, Path::new("/repo")),
             Target::Use
         );
         assert_eq!(
-            target(Some(Path::new("/repo/crates/app")), Path::new("/repo")),
+            target(
+                Some(Path::new("/repo/crates/app")),
+                false,
+                Path::new("/repo")
+            ),
             Target::Use
         );
     }
@@ -101,13 +107,24 @@ mod tests {
     #[test]
     fn an_agent_elsewhere_is_asked_about_even_when_the_name_starts_the_same() {
         assert_eq!(
-            target(Some(Path::new("/other")), Path::new("/repo")),
+            target(Some(Path::new("/other")), false, Path::new("/repo")),
             Target::Ask
         );
         assert_eq!(
-            target(Some(Path::new("/repo-two")), Path::new("/repo")),
+            target(Some(Path::new("/repo-two")), false, Path::new("/repo")),
             Target::Ask
         );
         assert!(!inside(Path::new("/"), Path::new("/repo")));
+    }
+
+    /// CR-52: a remote follower's folder is the local workspace's, not where
+    /// its agent works: it never gets the notes without being asked.
+    #[test]
+    fn a_remote_agent_is_always_asked_about() {
+        assert_eq!(
+            target(Some(Path::new("/repo")), true, Path::new("/repo")),
+            Target::Ask
+        );
+        assert_eq!(target(None, true, Path::new("/repo")), Target::NoAgent);
     }
 }

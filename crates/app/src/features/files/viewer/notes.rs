@@ -5,7 +5,7 @@
 
 use std::rc::Rc;
 
-use gentle_core::review_notes::{LineRange, Note, NoteKind, Side as NoteSide};
+use gentle_core::review_notes::{self, Anchor, LineRange, Note, NoteKind, Side as NoteSide};
 use gpui_kit::component::diff::{
     DiffAnnotation, DiffDecoration, DiffGutterMarker, DiffLineRange, DiffSide,
 };
@@ -36,8 +36,32 @@ struct Draft {
     /// The file's text on the note's side, read while the user types, to
     /// anchor the lines with; read when the note is saved if it is not yet.
     source: Option<String>,
+    /// What the lines were while the file reloads: `source` is of the file
+    /// as it was, and the lines are found again in its new text.
+    anchor: Option<Anchor>,
     _events: Subscription,
     _read: Task<()>,
+}
+
+impl Draft {
+    /// The file reads `text` now on the draft's side: follow the lines to
+    /// where their code moved (a draft whose code is gone falls back to the
+    /// file, keeping what was typed) and anchor with this text.
+    fn follow(&mut self, text: &str) {
+        if let (Some(anchor), Some((side, lines))) = (self.anchor.take(), self.target) {
+            self.target = review_notes::locate(text, &anchor, lines).map(|moved| (side, moved));
+        }
+        self.source = Some(text.to_string());
+    }
+
+    /// The file is being read again: what `source` held of the old text
+    /// becomes the anchor the lines are found by.
+    fn release_source(&mut self) {
+        let source = self.source.take();
+        if let (Some(text), Some((DiffSide::Modified, lines))) = (source, self.target) {
+            self.anchor = Some(Anchor::capture(&text, lines));
+        }
+    }
 }
 
 /// An open editor's content, to carry over a reload of the diff.
@@ -47,6 +71,8 @@ pub(super) struct DraftSeed {
     reopen: bool,
     kind: Option<String>,
     text: String,
+    /// The lines' code, to find them again in the new file.
+    anchor: Option<Anchor>,
 }
 
 /// `abs` relative to the repository's top level `root`; `fallback` (relative
@@ -219,6 +245,15 @@ impl FileView {
             reopen: draft.reopen,
             kind: (!draft.reopen).then(|| draft.editor.read(cx).kind().to_string()),
             text,
+            anchor: draft
+                .anchor
+                .clone()
+                .or_else(|| match (&draft.source, draft.target) {
+                    (Some(text), Some((DiffSide::Modified, lines))) => {
+                        Some(Anchor::capture(text, lines))
+                    }
+                    _ => None,
+                }),
         })
     }
 
@@ -239,15 +274,17 @@ impl FileView {
     /// those whose code is gone become Outdated.
     pub(super) fn relocate_notes(&mut self, cx: &mut Context<Self>) {
         let generation = self.begin_relocation();
-        let Some(hook) = &self.notes else { return };
-        if hook.model.read(cx).count(&hook.rel) == 0 {
+        let Some(hook) = &mut self.notes else { return };
+        // Whatever an open editor read before is of the file as it was: its
+        // lines are found again in the new text.
+        let following = hook.draft.as_mut().is_some_and(|draft| {
+            draft.release_source();
+            draft.anchor.is_some()
+        });
+        if !following && hook.model.read(cx).count(&hook.rel) == 0 {
             return;
         }
         let path = self.path.clone();
-        // Whatever an open editor read before is of the file as it was.
-        if let Some(draft) = self.notes.as_mut().and_then(|h| h.draft.as_mut()) {
-            draft.source = None;
-        }
         cx.spawn(async move |this, cx| {
             let text = cx
                 .background_executor()
@@ -294,7 +331,7 @@ impl FileView {
         text: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let Some(hook) = &self.notes else { return };
+        let Some(hook) = &mut self.notes else { return };
         // A newer reload started reading since: its read is the one to use.
         if generation != hook.reloads {
             return;
@@ -307,8 +344,13 @@ impl FileView {
         if text.is_empty() && self.diff_shows_content() {
             return;
         }
+        let Some(hook) = &mut self.notes else { return };
+        if let Some(draft) = hook.draft.as_mut() {
+            draft.follow(&text);
+        }
         let (model, rel) = (hook.model.clone(), hook.rel.clone());
         model.update(cx, |model, cx| model.relocate_file(&rel, &text, cx));
+        cx.notify();
     }
 
     /// The kit's "+" gave a line or a range: open the editor under its end.
@@ -342,6 +384,7 @@ impl FileView {
                 reopen: false,
                 kind: None,
                 text: String::new(),
+                anchor: None,
             },
             window,
             cx,
@@ -358,6 +401,7 @@ impl FileView {
                     reopen: false,
                     kind: None,
                     text: String::new(),
+                    anchor: None,
                 },
                 window,
                 cx,
@@ -400,6 +444,7 @@ impl FileView {
             reopen: false,
             kind: Some(note.kind.clone()),
             text: note.text.clone(),
+            anchor: None,
         };
         self.open_editor(seed, window, cx);
     }
@@ -415,6 +460,7 @@ impl FileView {
             reopen: true,
             kind: None,
             text: note.follow_up.clone().unwrap_or_default(),
+            anchor: None,
         };
         self.open_editor(seed, window, cx);
     }
@@ -429,6 +475,13 @@ impl FileView {
         let (Some(hook), true) = (&self.notes, self.patch.is_some()) else {
             return;
         };
+        // What was typed in the open editor is not replaced: it is saved or
+        // cancelled first. An empty one gives way.
+        if let Some(draft) = &hook.draft
+            && !draft.editor.read(cx).text(cx).trim().is_empty()
+        {
+            return;
+        }
         let (root, rel) = (hook.model.read(cx).root().to_path_buf(), hook.rel.clone());
         let DraftSeed {
             target,
@@ -436,6 +489,7 @@ impl FileView {
             reopen,
             kind,
             text,
+            anchor,
         } = seed;
         let editor = if reopen {
             cx.new(|cx| NoteEditor::follow_up(&text, window, cx))
@@ -456,7 +510,10 @@ impl FileView {
                     .await;
                 let _ = this.update(cx, |this, _| {
                     if let Some(draft) = this.notes.as_mut().and_then(|h| h.draft.as_mut()) {
-                        draft.source = text;
+                        match (text, draft.target) {
+                            (Some(text), Some((DiffSide::Modified, _))) => draft.follow(&text),
+                            (text, _) => draft.source = text,
+                        }
                     }
                 });
             })
@@ -468,6 +525,7 @@ impl FileView {
                 reopen,
                 editor,
                 source: None,
+                anchor,
                 _events: events,
                 _read: read.unwrap_or_else(|| Task::ready(())),
             });
@@ -477,6 +535,41 @@ impl FileView {
 
     fn on_editor(&mut self, event: &NoteEditorEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(hook) = &mut self.notes else { return };
+        // A new note's anchor needs the file's text: the read that was
+        // anchoring the lines may not have finished, so read now. Without a
+        // readable anchor nothing is saved and the editor stays for another try.
+        if matches!(event, NoteEditorEvent::Save { .. })
+            && let Some(draft) = hook.draft.as_mut().filter(|d| d.editing.is_none())
+            && let Some((side, lines)) = draft.target
+        {
+            if draft.source.is_none() {
+                let root = hook.model.read(cx).root().to_path_buf();
+                match read_side(&root, &self.path, &hook.rel, side) {
+                    Some(text) if side == DiffSide::Modified => draft.follow(&text),
+                    text => draft.source = text,
+                }
+            }
+            // `follow` may have moved the lines.
+            let lines = draft.target.map_or(lines, |(_, moved)| moved);
+            let anchored = draft.target.is_none()
+                || draft
+                    .source
+                    .as_deref()
+                    .is_some_and(|text| !Anchor::capture(text, lines).lines.is_empty());
+            if !anchored {
+                // The tests' windows have no notification root.
+                #[cfg(not(test))]
+                {
+                    use gpui_kit::component::WindowExt as _;
+                    use gpui_kit::component::notification::Notification;
+                    let why = language::text(cx, "files.viewer.notes.no_anchor");
+                    window.push_notification(Notification::warning(why), cx);
+                }
+                #[cfg(test)]
+                let _ = &window;
+                return;
+            }
+        }
         let Some(draft) = hook.draft.take() else {
             return;
         };
@@ -488,14 +581,6 @@ impl FileView {
                     model.update(cx, |m, cx| m.edit(&id, kind.clone(), text.clone(), cx))
                 }
                 (None, _) => {
-                    // The read that was anchoring the lines may not have
-                    // finished: read now, so no note is saved without its
-                    // anchor.
-                    let source = draft.source.clone().or_else(|| {
-                        let (side, _) = draft.target?;
-                        let root = model.read(cx).root().to_path_buf();
-                        read_side(&root, &self.path, &hook.rel, side)
-                    });
                     let new = NewNote {
                         path: Some(hook.rel.clone()),
                         side: match draft.target {
@@ -505,7 +590,7 @@ impl FileView {
                         lines: draft.target.map(|(_, lines)| lines),
                         kind: kind.clone(),
                         text: text.clone(),
-                        source,
+                        source: draft.source.clone(),
                     };
                     model.update(cx, |m, cx| {
                         m.add(new, cx);
@@ -1448,6 +1533,141 @@ mod tests {
             lines_of(&rig, cx, &id),
             (Some(LineRange { start: 3, end: 3 }), Status::Draft),
             "the newer read stands"
+        );
+        let _ = std::fs::remove_dir_all(&rig.root);
+        let _ = std::fs::remove_dir_all(&rig.data);
+    }
+
+    /// CR-47: a reload that shows a notice instead of a diff (the file is in
+    /// Changes with no text change) still reads the file and revalidates
+    /// the notes.
+    #[gpui::test]
+    fn a_reload_that_shows_a_notice_still_relocates_the_notes(cx: &mut TestAppContext) {
+        let Some((rig, cx)) = rig(cx, "notes-notice") else {
+            return;
+        };
+        let id = add_note(&rig, cx, Side::Modified, 2, "a\nc\nd\n");
+        std::fs::write(rig.root.join("edit.txt"), "zero\na\nq\nd\n").unwrap();
+        rig.view.update(cx, |v, cx| {
+            v.install_patch(
+                Err(super::super::Notice::new(
+                    gpui_kit::assets::IconName::CircleCheck,
+                    "files.viewer.notice.no_content",
+                    super::super::Detail::Key("files.viewer.notice.mode_only"),
+                )),
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        assert!(
+            matches!(lines_of(&rig, cx, &id).1, Status::Outdated { .. }),
+            "its code is gone from the file"
+        );
+        let _ = std::fs::remove_dir_all(&rig.root);
+        let _ = std::fs::remove_dir_all(&rig.data);
+    }
+
+    fn draft_target(rig: &Rig, cx: &VisualTestContext) -> Option<(DiffSide, LineRange)> {
+        rig.view.read_with(cx, |v, _| {
+            v.notes.as_ref().unwrap().draft.as_ref().unwrap().target
+        })
+    }
+
+    /// CR-48: lines inserted above an open line draft move it with its code:
+    /// saving anchors the code it was opened on, not the line number.
+    #[gpui::test]
+    fn an_open_line_draft_follows_its_code_across_a_reload(cx: &mut TestAppContext) {
+        let Some((rig, cx)) = rig(cx, "notes-draft-follow") else {
+            return;
+        };
+        rig.view.update(cx, |v, cx| v.set_annotate(true, cx));
+        let r = range(&rig, cx, DiffSide::Modified, 2, 2);
+        cx.update(|window, cx| rig.view.update(cx, |v, cx| v.start_note(&r, window, cx)));
+        cx.run_until_parked();
+        std::fs::write(rig.root.join("edit.txt"), "x\na\nc\nd\n").unwrap();
+        reload(&rig, cx);
+        assert_eq!(
+            draft_target(&rig, cx),
+            Some((DiffSide::Modified, LineRange { start: 3, end: 3 }))
+        );
+        typed_save(&rig, cx, "moved");
+        let n = rig
+            .model
+            .read_with(cx, |m, _| m.notes().last().unwrap().clone());
+        assert_eq!(n.lines, Some(LineRange { start: 3, end: 3 }));
+        assert_eq!(n.anchor.lines, ["c"]);
+        let _ = std::fs::remove_dir_all(&rig.root);
+        let _ = std::fs::remove_dir_all(&rig.data);
+    }
+
+    /// CR-48: when its code is gone the draft keeps its text, on the file,
+    /// to save there or cancel.
+    #[gpui::test]
+    fn a_line_draft_whose_code_is_gone_keeps_its_text_as_a_file_note(cx: &mut TestAppContext) {
+        let Some((rig, cx)) = rig(cx, "notes-draft-gone") else {
+            return;
+        };
+        rig.view.update(cx, |v, cx| v.set_annotate(true, cx));
+        let r = range(&rig, cx, DiffSide::Modified, 2, 2);
+        cx.update(|window, cx| rig.view.update(cx, |v, cx| v.start_note(&r, window, cx)));
+        cx.run_until_parked();
+        let editor = draft_editor(&rig, cx);
+        cx.update(|window, cx| editor.update(cx, |e, cx| e.set_text("keep me", window, cx)));
+        std::fs::write(rig.root.join("edit.txt"), "a\nq\nd\n").unwrap();
+        reload(&rig, cx);
+        assert_eq!(draft_target(&rig, cx), None, "no line to stay on");
+        assert_eq!(
+            draft_editor(&rig, cx).read_with(cx, |e, cx| e.text(cx)),
+            "keep me"
+        );
+        let _ = std::fs::remove_dir_all(&rig.root);
+        let _ = std::fs::remove_dir_all(&rig.data);
+    }
+
+    /// CR-49: opening another editor never drops what was typed in this one;
+    /// an empty one is replaced.
+    #[gpui::test]
+    fn another_editor_does_not_replace_a_draft_with_text(cx: &mut TestAppContext) {
+        let Some((rig, cx)) = rig(cx, "notes-draft-guard") else {
+            return;
+        };
+        rig.view.update(cx, |v, cx| v.set_annotate(true, cx));
+        let r = range(&rig, cx, DiffSide::Modified, 2, 2);
+        cx.update(|window, cx| rig.view.update(cx, |v, cx| v.start_note(&r, window, cx)));
+        let first = draft_editor(&rig, cx);
+        // Empty: the file note replaces it.
+        cx.update(|window, cx| rig.view.update(cx, |v, cx| v.start_file_note(window, cx)));
+        assert!(draft_target(&rig, cx).is_none(), "the file note took over");
+        let file_editor = draft_editor(&rig, cx);
+        assert_ne!(first, file_editor);
+        // With text: a line add leaves it alone.
+        cx.update(|window, cx| file_editor.update(cx, |e, cx| e.set_text("typed", window, cx)));
+        cx.update(|window, cx| rig.view.update(cx, |v, cx| v.start_note(&r, window, cx)));
+        assert_eq!(draft_editor(&rig, cx), file_editor);
+        assert_eq!(file_editor.read_with(cx, |e, cx| e.text(cx)), "typed");
+        let _ = std::fs::remove_dir_all(&rig.root);
+        let _ = std::fs::remove_dir_all(&rig.data);
+    }
+
+    /// CR-50: a line note whose anchor cannot be read is not saved: the
+    /// editor stays open with its text to try again.
+    #[gpui::test]
+    fn a_line_note_with_no_readable_anchor_keeps_the_editor_open(cx: &mut TestAppContext) {
+        let Some((rig, cx)) = rig(cx, "notes-no-anchor") else {
+            return;
+        };
+        rig.view.update(cx, |v, cx| v.set_annotate(true, cx));
+        let r = range(&rig, cx, DiffSide::Modified, 2, 2);
+        cx.update(|window, cx| rig.view.update(cx, |v, cx| v.start_note(&r, window, cx)));
+        std::fs::remove_file(rig.root.join("edit.txt")).unwrap();
+        let editor = draft_editor(&rig, cx);
+        cx.update(|window, cx| editor.update(cx, |e, cx| e.set_text("lost", window, cx)));
+        editor.update(cx, |e, cx| e.save(cx));
+        assert!(rig.model.read_with(cx, |m, _| m.notes().is_empty()));
+        assert!(has_draft(&rig, cx), "the editor is still there");
+        assert_eq!(
+            draft_editor(&rig, cx).read_with(cx, |e, cx| e.text(cx)),
+            "lost"
         );
         let _ = std::fs::remove_dir_all(&rig.root);
         let _ = std::fs::remove_dir_all(&rig.data);

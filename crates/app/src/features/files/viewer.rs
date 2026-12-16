@@ -1462,7 +1462,13 @@ impl FileView {
                     self.show_first_change(cx);
                 }
             }
-            Err(notice) => self.show_notice(ignored_notice(notice, self.ignore), cx),
+            Err(notice) => {
+                self.show_notice(ignored_notice(notice, self.ignore), cx);
+                // The file may still have changed under its notes (a mode
+                // change is all that is left of the diff): revalidate them
+                // from a read of the file.
+                self.relocate_notes(cx);
+            }
         }
         cx.notify();
     }

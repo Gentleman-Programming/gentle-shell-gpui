@@ -356,11 +356,7 @@ pub fn relocate(notes: &mut [Note], new_text: &str) {
                         Some(Resting::Draft) | None => Status::Draft,
                     };
                 }
-                let len = (range.end - range.start).max(note.anchor.lines.len().max(1) as u32 - 1);
-                let new = LineRange {
-                    start: start as u32 + 1,
-                    end: start as u32 + 1 + len,
-                };
+                let new = placed(range, &note.anchor, start);
                 if new != range {
                     note.lines = Some(new);
                     note.anchor = Anchor::capture(new_text, new);
@@ -372,6 +368,23 @@ pub fn relocate(notes: &mut [Note], new_text: &str) {
             None => note.status = Status::outdated_from(note.status),
         }
     }
+}
+
+/// The range `old` has once its anchored lines are found at the 0-based
+/// index `start`.
+fn placed(old: LineRange, anchor: &Anchor, start: usize) -> LineRange {
+    let len = (old.end - old.start).max(anchor.lines.len().max(1) as u32 - 1);
+    LineRange {
+        start: start as u32 + 1,
+        end: start as u32 + 1 + len,
+    }
+}
+
+/// Where the lines `anchor` captured at `old` are in `new_text` now, found
+/// as [`relocate`] finds them; `None` when they are gone.
+pub fn locate(new_text: &str, anchor: &Anchor, old: LineRange) -> Option<LineRange> {
+    let file: Vec<&str> = new_text.lines().collect();
+    find(&file, anchor, old.start).map(|start| placed(old, anchor, start))
 }
 
 /// The 0-based index where `anchor.lines` best matches `file`.
@@ -661,6 +674,19 @@ mod tests {
         relocate(&mut notes, "c\nd\ne\nf\ng\n");
         assert_eq!(notes[0].lines, Some(LineRange { start: 2, end: 3 }));
         assert_eq!(notes[0].anchor.before, ["c"]);
+    }
+
+    #[test]
+    fn locate_finds_captured_lines_where_they_moved_or_nowhere() {
+        let old = LineRange { start: 4, end: 5 };
+        let anchor = Anchor::capture(FILE, old);
+        assert_eq!(locate(FILE, &anchor, old), Some(old));
+        assert_eq!(
+            locate(&format!("x\ny\n{FILE}"), &anchor, old),
+            Some(LineRange { start: 6, end: 7 })
+        );
+        assert_eq!(locate("nothing alike\n", &anchor, old), None);
+        assert_eq!(locate("", &anchor, old), None);
     }
 
     #[test]
