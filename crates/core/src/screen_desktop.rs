@@ -289,14 +289,15 @@ pub const TYPE_PIECE: usize = 16;
 /// `text` in the pieces desktop-control typing sends, checking the grant
 /// before each: at most [`TYPE_PIECE`] characters, and each newline or
 /// carriage return (Linux sends both as Return) ends one (Return may send,
-/// so Stop must land before the next line).
+/// so Stop must land before the next line), as does a tab (it can move the
+/// focus to a button the next space presses).
 pub fn type_pieces(text: &str) -> Vec<&str> {
     let mut pieces = Vec::new();
     let (mut start, mut count) = (0, 0);
     for (at, c) in text.char_indices() {
         count += 1;
         let end = at + c.len_utf8();
-        if c == '\n' || c == '\r' || count == TYPE_PIECE {
+        if matches!(c, '\n' | '\r' | '\t') || count == TYPE_PIECE {
             pieces.push(&text[start..end]);
             (start, count) = (end, 0);
         }
@@ -879,6 +880,12 @@ mod type_tests {
     fn a_carriage_return_ends_a_piece() {
         assert_eq!(type_pieces("one\rtwo"), ["one\r", "two"]);
         assert_eq!(type_pieces("a\r\nb"), ["a\r", "\n", "b"]);
+    }
+
+    #[test]
+    fn a_tab_ends_a_piece() {
+        // Tab can move the focus to a button the next space presses.
+        assert_eq!(type_pieces("a\t b"), ["a\t", " b"]);
     }
 
     #[test]
