@@ -102,6 +102,9 @@ struct Meta {
     change: Option<(DiffFileStatus, usize, usize)>,
     /// Too large for syntax colors (see [`preview::colors`]).
     plain: bool,
+    /// The diffed path is a symlink: its patch compares link texts, not the
+    /// target's content, so Edit here is not offered.
+    link: bool,
 }
 
 pub struct FileView {
@@ -218,6 +221,15 @@ impl Highlight {
         (Self::Characters, "files.viewer.highlight_chars"),
         (Self::None, "files.viewer.highlight_none"),
     ];
+
+    /// What Edit here draws for this choice: its two editors only band whole
+    /// lines, so Words and Characters read as Lines there.
+    fn in_compare(self) -> Self {
+        match self {
+            Self::Words | Self::Characters => Self::Lines,
+            other => other,
+        }
+    }
 
     /// What the kit marks inside a changed line.
     fn unit(self) -> Option<DiffInlineUnit> {
@@ -520,6 +532,9 @@ struct Markdown {
 
 /// The editable buffer against the file on disk.
 struct Editing {
+    /// Which editing session this is: a write started by another one (the
+    /// view left Edit here and came back) must not settle this one.
+    session: u64,
     /// The text last read from or written to disk.
     saved: Rope,
     /// The buffer differs from `saved`, or the file is gone from disk.
@@ -534,6 +549,12 @@ struct Editing {
     _changes: Subscription,
     _poll: Task<()>,
     _flash: Task<()>,
+}
+
+/// A fresh id for an editing session (see [`Editing::session`]).
+fn next_session() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// A non-blocking notice above the buffer.
@@ -792,6 +813,7 @@ impl FileView {
             }
             None => {
                 self.edit = Some(Editing {
+                    session: next_session(),
                     saved: editor.read(cx).text().clone(),
                     dirty: stamp.is_none(),
                     stamp,
@@ -1014,6 +1036,8 @@ impl FileView {
                     } else {
                         None
                     };
+                    let link = std::fs::symlink_metadata(&abs)
+                        .is_ok_and(|meta| meta.file_type().is_symlink());
                     let (patch, full_context) = match commit {
                         Some((hash, parent)) => load_commit_patch(
                             &root,
@@ -1033,6 +1057,7 @@ impl FileView {
                         local_lines: diff_changes::local_lines(&patch),
                         head,
                         full_context,
+                        link,
                     })
                 })
                 .await;
@@ -1138,9 +1163,11 @@ impl FileView {
         }
     }
 
-    /// Edits not yet written to disk; closing the pane would lose them.
+    /// Edits not yet written to disk, or a write still running (it may land
+    /// after the buffer was undone to the disk's text); closing or replacing
+    /// the pane would lose them.
     pub fn has_unsaved(&self) -> bool {
-        self.edit.as_ref().is_some_and(|e| e.dirty)
+        self.edit.as_ref().is_some_and(|e| e.dirty || e.saving)
     }
 
     /// Show a diff's sides apart (Split) or in one column (Unified).
@@ -1187,6 +1214,13 @@ impl FileView {
 
     /// Highlight changed lines whole, by word or by character, or not at all.
     fn set_highlight(&mut self, highlight: Highlight, cx: &mut Context<Self>) {
+        // Edit here draws no inline marks: choosing what it already shows
+        // keeps the read-only diff's Words or Characters.
+        if matches!(self.body, Body::Compare(_))
+            && highlight.in_compare() == self.highlight.in_compare()
+        {
+            return;
+        }
         self.highlight = highlight;
         match &self.body {
             Body::Diff(state) => {
@@ -1412,6 +1446,7 @@ impl FileView {
                 local_lines,
                 head,
                 full_context,
+                link,
             }) => {
                 self.full_context = full_context;
                 self.changes = changes;
@@ -1421,6 +1456,7 @@ impl FileView {
                 self.diff_key = file.path().clone();
                 self.meta.change = Some((file.status(), file.additions(), file.deletions()));
                 self.meta.plain = !preview::colors(size);
+                self.meta.link = link;
                 let file = if self.meta.plain {
                     file.with_language("text")
                 } else {
@@ -1661,6 +1697,7 @@ impl FileView {
         // Saving answers every banner: it keeps these edits over the disk.
         edit.banner = None;
         edit.saving = true;
+        let session = edit.session;
         let text = editor.read(cx).text().clone();
         let path = self.path.clone();
         cx.spawn_in(window, async move |this, cx| {
@@ -1670,7 +1707,7 @@ impl FileView {
                 .spawn(async move { save_rope(&path, &job_text) })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.finish_save(text, result, window, cx)
+                this.finish_save(session, text, result, window, cx)
             });
         })
         .detach();
@@ -1679,12 +1716,14 @@ impl FileView {
 
     fn finish_save(
         &mut self,
+        session: u64,
         text: Rope,
         result: io::Result<Option<Stamp>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(edit) = self.edit.as_mut() else {
+        // The write belongs to the session that started it.
+        let Some(edit) = self.edit.as_mut().filter(|edit| edit.session == session) else {
             return;
         };
         edit.saving = false;
@@ -2243,6 +2282,7 @@ impl FileView {
             highlight_title: language::text(cx, "files.viewer.highlight_title"),
             highlights: Highlight::ALL
                 .iter()
+                .filter(|(highlight, _)| !comparing || *highlight == highlight.in_compare())
                 .map(|(highlight, key)| (language::text(cx, key), *highlight))
                 .collect(),
             appearance_title: language::text(cx, "files.viewer.appearance_title"),
@@ -2252,7 +2292,11 @@ impl FileView {
             indent_guides_label: language::text(cx, "files.viewer.show_indent_guides"),
             editor_items: shows_editor_items(comparing),
             ignore: self.ignore,
-            highlight: self.highlight,
+            highlight: if comparing {
+                self.highlight.in_compare()
+            } else {
+                self.highlight
+            },
             line_numbers: self.line_numbers,
             wraps: self.diff_wraps(),
             whitespace: self.whitespace,
@@ -3520,6 +3564,8 @@ struct Patch {
     head: Option<String>,
     /// The patch holds the whole file as context (see `FileView::full_context`).
     full_context: bool,
+    /// The path is a symlink (see [`Meta::link`]).
+    link: bool,
 }
 
 /// The short HEAD hash a read gave, `None` when it gave none (no commit yet,
