@@ -98,11 +98,14 @@ pub(in crate::features::session) struct Live {
     pub(in crate::features::session) escape_down: bool,
     /// Counts the close and stop hints shown, so each one runs its own fade.
     pub(in crate::features::session) close_hints: u64,
-    /// Prompts typed into the composer for the user to send (review notes):
-    /// the first line of each, until a prompt that carries it is sent.
-    pub(in crate::features::session) watched: Vec<String>,
-    /// Watched prompts that were sent, for the window to collect.
-    pub(in crate::features::session) sent_watched: Vec<String>,
+    /// The prompt typed into the composer for the user to send (review
+    /// notes), by its first line, until a prompt that carries it is sent.
+    /// One at a time: a new one replaces it.
+    pub(in crate::features::session) watched: Option<String>,
+    /// The watched prompt that was sent, for the window to collect.
+    pub(in crate::features::session) sent_watched: Option<String>,
+    /// What keeps the window watching `watched`: dropped with it.
+    pub(in crate::features::session) watch_subscriptions: Vec<Subscription>,
     /// Tests: sessions have no backend, so prompts count as taken unless a
     /// test asks for the real answer.
     #[cfg(test)]

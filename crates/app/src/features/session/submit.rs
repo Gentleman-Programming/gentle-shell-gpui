@@ -274,7 +274,10 @@ impl SessionView {
         let files = std::mem::take(&mut self.files);
         // What the prompt says: the text, then where the agent reads the files.
         let message = self.prompt_message(&text, &files);
-        self.prompt_taken(&message);
+        // Only a prompt the backend takes counts as sent.
+        if self.backend_takes_prompts() {
+            self.prompt_taken(&message);
+        }
         self.send_prompt_with(message, images, cx);
         cx.notify();
     }
@@ -369,19 +372,29 @@ impl SessionView {
     }
 
     /// Ask to be told when a prompt whose first line is `key` is sent from
-    /// the composer (see [`Self::take_sent_watch`]).
-    pub fn watch_prompt(&mut self, key: String) {
-        self.live.watched.push(key);
+    /// the composer (see [`Self::take_sent_watch`]). One watch at a time: it
+    /// replaces the previous one, and `subscriptions` (what keeps the window
+    /// watching) go with it.
+    pub fn watch_prompt(&mut self, key: String, subscriptions: Vec<Subscription>) {
+        self.live.watched = Some(key);
+        self.live.sent_watched = None;
+        self.live.watch_subscriptions = subscriptions;
     }
 
-    /// Whether a prompt watched under `key` was sent (once per watch).
+    /// Stop watching: nothing sent from now on is reported.
+    pub fn release_watch(&mut self) {
+        self.live.watched = None;
+        self.live.sent_watched = None;
+        self.live.watch_subscriptions.clear();
+    }
+
+    /// Whether the prompt watched under `key` was sent; the watch ends then.
     pub fn take_sent_watch(&mut self, key: &str) -> bool {
-        match self.live.sent_watched.iter().position(|k| k == key) {
-            Some(at) => {
-                self.live.sent_watched.remove(at);
-                true
-            }
-            None => false,
+        if self.live.sent_watched.as_deref() == Some(key) {
+            self.release_watch();
+            true
+        } else {
+            false
         }
     }
 
@@ -393,11 +406,14 @@ impl SessionView {
 
     /// `text` was sent to the agent: the watched prompts it carries are sent.
     fn prompt_taken(&mut self, text: &str) {
-        let (sent, waiting) = std::mem::take(&mut self.live.watched)
-            .into_iter()
-            .partition(|key| text.contains(key.as_str()));
-        self.live.watched = waiting;
-        self.live.sent_watched.extend(sent);
+        if self
+            .live
+            .watched
+            .as_deref()
+            .is_some_and(|key| text.contains(key))
+        {
+            self.live.sent_watched = self.live.watched.take();
+        }
     }
 
     #[cfg(test)]
@@ -1475,5 +1491,59 @@ mod tests {
             ),
             AfterCheck::Abort
         );
+    }
+
+    /// CR-53: a watched (inserted) prompt is reported as sent only when the
+    /// composer's send hands it to a backend; once.
+    #[gpui::test]
+    fn a_watched_prompt_is_taken_only_with_a_backend(cx: &mut gpui::TestAppContext) {
+        use crate::features::session::SessionView;
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut view = SessionView::new(std::env::temp_dir(), None, window, cx, false);
+            view.backend.started = true;
+            view
+        });
+        let key = "Notes for repo (batch 1)";
+        view.update_in(cx, |view, window, cx| {
+            view.require_backend_for_test();
+            view.watch_prompt(key.into(), Vec::new());
+            view.composer().update(cx, |state, cx| {
+                state.set_value(format!("{key}\n- a"), window, cx)
+            });
+        });
+        // No backend: the send is refused before anything is taken.
+        view.update_in(cx, |view, window, cx| view.submit(window, cx));
+        cx.run_until_parked();
+        assert!(!view.update(cx, |v, _| v.take_sent_watch(key)));
+
+        view.update(cx, |view, cx| view.enable_test_composer(cx));
+        view.update_in(cx, |view, window, cx| view.submit(window, cx));
+        cx.run_until_parked();
+        assert!(view.update(cx, |v, _| v.take_sent_watch(key)));
+        assert!(!view.update(cx, |v, _| v.take_sent_watch(key)), "once");
+    }
+
+    /// A new watch replaces the previous one.
+    #[gpui::test]
+    fn a_new_watch_replaces_the_previous_one(cx: &mut gpui::TestAppContext) {
+        use crate::features::session::SessionView;
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            SessionView::new(std::env::temp_dir(), None, window, cx, false)
+        });
+        view.update(cx, |view, cx| {
+            view.watch_prompt("first".into(), Vec::new());
+            view.watch_prompt("second".into(), Vec::new());
+            view.prompt_sent_for_test("first and second", cx);
+        });
+        assert!(!view.update(cx, |v, _| v.take_sent_watch("first")));
+        assert!(view.update(cx, |v, _| v.take_sent_watch("second")));
     }
 }

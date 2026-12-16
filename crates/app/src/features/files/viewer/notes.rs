@@ -508,10 +508,14 @@ impl FileView {
             return;
         };
         // What was typed in the open editor is not replaced: it is saved or
-        // cancelled first. An empty one gives way.
+        // cancelled first, so the click lands there: that editor takes the
+        // focus. An empty one gives way.
         if let Some(draft) = &hook.draft
             && !draft.editor.read(cx).text(cx).trim().is_empty()
         {
+            let handle = draft.editor.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+            cx.notify();
             return;
         }
         let DraftSeed {
@@ -763,6 +767,8 @@ impl FileView {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+
+    use gpui_kit::Focusable as _;
 
     use gentle_core::review_notes::{LineRange, NoteKind, Side, Status};
     use gpui_kit::component::diff::{DiffLineRange, DiffSide};
@@ -1094,6 +1100,46 @@ mod tests {
         rig.view.update(cx, |v, cx| v.delete_note(&id, cx));
         assert!(rig.model.read_with(cx, |m, _| m.notes().is_empty()));
         assert!(notes_store::load_in(&rig.data, &rig.root).is_empty());
+        let _ = std::fs::remove_dir_all(&rig.root);
+        let _ = std::fs::remove_dir_all(&rig.data);
+    }
+
+    /// CR-53 review: asking for another editor while one holds text is not a
+    /// silent no-op: the open editor takes the focus and keeps its text.
+    #[gpui::test]
+    fn opening_an_editor_over_a_draft_with_text_focuses_it(cx: &mut TestAppContext) {
+        let Some((rig, cx)) = rig(cx, "notes-focus-draft") else {
+            return;
+        };
+        rig.view.update(cx, |v, cx| v.set_annotate(true, cx));
+        cx.update(|window, cx| {
+            rig.view.update(cx, |v, cx| v.start_file_note(window, cx));
+        });
+        cx.run_until_parked();
+        let editor = rig.view.read_with(cx, |v, _| {
+            v.notes
+                .as_ref()
+                .unwrap()
+                .draft
+                .as_ref()
+                .unwrap()
+                .editor
+                .clone()
+        });
+        cx.update(|window, cx| editor.update(cx, |e, cx| e.set_text("half a thought", window, cx)));
+        // The focus is somewhere else (the diff).
+        cx.update(|window, cx| window.focus(&rig.view.read(cx).focus_handle(cx), cx));
+        cx.update(|window, cx| {
+            let handle = editor.read(cx).focus_handle(cx);
+            assert!(!handle.is_focused(window), "the editor starts unfocused");
+            rig.view.update(cx, |v, cx| v.start_file_note(window, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let handle = editor.read(cx).focus_handle(cx);
+            assert!(handle.is_focused(window), "the open editor took the focus");
+            assert_eq!(editor.read(cx).text(cx), "half a thought");
+        });
         let _ = std::fs::remove_dir_all(&rig.root);
         let _ = std::fs::remove_dir_all(&rig.data);
     }

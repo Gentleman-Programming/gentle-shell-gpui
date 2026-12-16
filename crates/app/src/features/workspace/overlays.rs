@@ -1138,14 +1138,32 @@ impl Workspace {
         if key.is_empty() {
             return;
         }
-        session.update(cx, |session, _| session.watch_prompt(key.clone()));
+        // One watch per tab (a new Insert replaces it, observers included).
+        // It ends when that prompt is sent, and when the composer no longer
+        // holds the text: a later prompt is not the notes'.
+        let composer = session.read(cx).composer();
         let (review, send) = (review.clone(), send.clone());
-        cx.observe(session, move |_, session, cx| {
-            if session.update(cx, |session, _| session.take_sent_watch(&key)) {
-                review.update(cx, |review, cx| review.notes_sent(&send, cx));
+        let weak = session.downgrade();
+        let settle = {
+            let key = key.clone();
+            move |cx: &mut App| {
+                let Some(session) = weak.upgrade() else {
+                    return;
+                };
+                if session.update(cx, |session, _| session.take_sent_watch(&key)) {
+                    review.update(cx, |review, cx| review.notes_sent(&send, cx));
+                } else if !session.read(cx).composer().read(cx).value().contains(&key) {
+                    session.update(cx, |session, _| session.release_watch());
+                }
             }
-        })
-        .detach();
+        };
+        let on_session = settle.clone();
+        let on_composer = settle;
+        let subscriptions = vec![
+            cx.observe(session, move |_, _, cx| on_session(cx)),
+            cx.observe(&composer, move |_, _, cx| on_composer(cx)),
+        ];
+        session.update(cx, |session, _| session.watch_prompt(key, subscriptions));
     }
 
     /// The window's active agent tab (`active_session`) is the one the
@@ -1970,6 +1988,97 @@ mod tests {
                 .prepare_send(SendMode::Send, cx)
                 .expect("the notes still wait");
             ws.send_review_notes(review.clone(), send, window, cx);
+            assert_eq!(
+                statuses(&notes, cx),
+                [Status::Sent { batch: 1 }, Status::Sent { batch: 1 }]
+            );
+        });
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// CR-53 review: clearing the composer ends the watch, so a later prompt
+    /// that happens to start with the same line does not mark the notes sent.
+    #[gpui::test]
+    fn a_cleared_insert_is_not_marked_sent_by_a_later_prompt(cx: &mut TestAppContext) {
+        use crate::features::review::SendMode;
+        use gentle_core::review_notes::Status;
+        let (root, data) = (temp("insert-stale"), temp("insert-stale-data"));
+        let space = Space::new("A".into(), root.clone());
+        let (r, d) = (root.clone(), data.clone());
+        let held = Rc::new(RefCell::new(None));
+        let keep = held.clone();
+        with_workspace(cx, vec![space], 0, move |ws, window, cx| {
+            ws.open_workspace_tab(0, PaneKind::Agent, window, cx);
+            let session = ws.active_session().expect("an agent tab");
+            let (review, notes) = review_with_notes(&r, &d, window, cx);
+            let insert = review
+                .read(cx)
+                .prepare_send(SendMode::Insert, cx)
+                .expect("two notes wait");
+            ws.send_review_notes(review.clone(), insert.clone(), window, cx);
+            let composer = session.read(cx).composer();
+            *keep.borrow_mut() = Some((cx.entity(), session, composer, notes, insert.text));
+        });
+        let (_workspace, session, composer, notes, text) = held.borrow_mut().take().unwrap();
+        // The text is deleted (the window's observers run), then another
+        // prompt that starts with the same line goes out.
+        cx.update(|cx| {
+            let window = cx.windows()[0];
+            window
+                .update(cx, |_, window, cx| {
+                    composer.update(cx, |state, cx| state.set_value("", window, cx));
+                })
+                .unwrap();
+        });
+        let first = text.lines().next().unwrap().to_string();
+        cx.update(|cx| session.update(cx, |s, cx| s.prompt_sent_for_test(&first, cx)));
+        cx.update(|cx| {
+            assert_eq!(statuses(&notes, cx), [Status::Draft, Status::Draft]);
+        });
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// CR-53 review: a second Insert replaces the first watch: one send marks
+    /// the notes once.
+    #[gpui::test]
+    fn two_inserts_keep_one_watch_and_one_send_marks_once(cx: &mut TestAppContext) {
+        use crate::features::review::SendMode;
+        use gentle_core::review_notes::Status;
+        let (root, data) = (temp("insert-twice"), temp("insert-twice-data"));
+        let space = Space::new("A".into(), root.clone());
+        let (r, d) = (root.clone(), data.clone());
+        let held = Rc::new(RefCell::new(None));
+        let keep = held.clone();
+        with_workspace(cx, vec![space], 0, move |ws, window, cx| {
+            ws.open_workspace_tab(0, PaneKind::Agent, window, cx);
+            let session = ws.active_session().expect("an agent tab");
+            let (review, notes) = review_with_notes(&r, &d, window, cx);
+            let insert = review
+                .read(cx)
+                .prepare_send(SendMode::Insert, cx)
+                .expect("two notes wait");
+            ws.send_review_notes(review.clone(), insert.clone(), window, cx);
+            ws.send_review_notes(review.clone(), insert.clone(), window, cx);
+            *keep.borrow_mut() = Some((cx.entity(), session, review, notes, insert.text));
+        });
+        let (_workspace, session, review, notes, text) = held.borrow_mut().take().unwrap();
+        cx.update(|cx| session.update(cx, |s, cx| s.prompt_sent_for_test(&text, cx)));
+        cx.update(|cx| {
+            assert_eq!(
+                statuses(&notes, cx),
+                [Status::Sent { batch: 1 }, Status::Sent { batch: 1 }]
+            );
+            assert!(
+                !session.update(cx, |s, _| s.take_sent_watch(text.lines().next().unwrap())),
+                "the watch ended with the send"
+            );
+            assert!(review.read(cx).said().is_some_and(|t| t.contains("Sent 2")));
+        });
+        // A later prompt with the same line changes nothing.
+        cx.update(|cx| session.update(cx, |s, cx| s.prompt_sent_for_test(&text, cx)));
+        cx.update(|cx| {
             assert_eq!(
                 statuses(&notes, cx),
                 [Status::Sent { batch: 1 }, Status::Sent { batch: 1 }]
