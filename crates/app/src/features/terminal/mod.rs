@@ -18,7 +18,7 @@ pub(crate) use keys::{CONTEXT as KEY_CONTEXT, SendKeystroke, shortcut_catalog};
 use card::{Hovered, PastedPaths, PathBounds, PathPaint, PathSpans, hovered_path, paint_card};
 use images::{ImageLayer, ImagePaint, ImageStore, convert, image_paints, paint_images};
 use link_menu::{Choice, Menu, MenuEvent, System, choices, labels};
-use links::Links;
+use links::{Links, ask};
 use paste::{
     ClipboardPaste, MAX_PASTED_IMAGES, PastedImage, SavedImages, TempImages, clipboard_paste,
     paste_sends_ctrl_v, pasted_paths_text, save_images,
@@ -2709,6 +2709,7 @@ impl Render for TerminalView {
         let focus_handle = self.focus_handle.clone();
         let entity = cx.entity();
         let menu_owner = entity.downgrade();
+        let link_owner = entity.downgrade();
 
         let grid = canvas(
             move |bounds, _window, _cx| {
@@ -2774,6 +2775,29 @@ impl Render for TerminalView {
                 }
                 *path_bounds.borrow_mut() = frame.path_bounds.clone();
                 *link_bounds.borrow_mut() = frame.link_bounds.clone();
+                // S11 (orca-hyperlinks T8): the candidates the frame has no
+                // answer for are asked off the UI thread, in one batch; the
+                // answers are kept, and the pane repaints to show them.
+                let batch = links.batch();
+                if !batch.is_empty() {
+                    let owner = link_owner.clone();
+                    let folders = link_cwd.clone();
+                    let home = dirs::home_dir();
+                    _cx.spawn(async move |cx| {
+                        let asked_in = folders.clone();
+                        let answers = cx
+                            .background_executor()
+                            .spawn(async move { ask(batch, asked_in, home) })
+                            .await;
+                        let _ = owner.update(cx, |this, cx| {
+                            this.links
+                                .borrow_mut()
+                                .store(answers, &folders, Instant::now());
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
                 frame
             },
             move |bounds, frame, window, cx| {
@@ -7048,6 +7072,58 @@ bind '"\C-v": "handed\n"'
         );
         view.read_with(&cx, |view, _| assert_eq!(view.hovered_link.get(), None));
         assert_eq!(selection(&view, &cx), (None, false));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S11 (orca-hyperlinks T8): the disk is asked off the UI thread. A
+    /// frame whose row names a path it has no answer for has no link there
+    /// yet; the batch is answered in the background, and the frame after it
+    /// has the link, which a click opens.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_link_is_asked_off_the_ui_thread_and_links_the_next_frame(cx: &mut gpui::TestAppContext) {
+        let dir = linked_folder();
+        let (view, mut cx, rx, events) = linked_pane(cx, &dir);
+        std::fs::create_dir_all(dir.join("new")).unwrap();
+        std::fs::write(dir.join("new/file.rs"), b"fn f() {}\n").unwrap();
+        program_wrote(&view, &mut cx, b"\r\nsee new/file.rs here");
+        // One frame, and nothing after it: the batch is asked, not answered.
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        view.read_with(&cx, |view, _| {
+            assert_eq!(
+                view.link_bounds.borrow().len(),
+                3,
+                "the new path is no link until the disk answered"
+            )
+        });
+        cx.run_until_parked();
+        view.read_with(&cx, |view, _| {
+            assert_eq!(
+                view.link_bounds.borrow().len(),
+                4,
+                "the frame after the answers has the link"
+            )
+        });
+        let at = cell_point(&view, &cx, 1, "see new/fi".len());
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(&cx, |view, _| view.hovered_link.get()),
+            Some(3),
+            "the pointer is on the new link"
+        );
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            *events.borrow(),
+            [super::TerminalEvent::OpenPath {
+                path: dir.join("new/file.rs"),
+                line: None,
+            }],
+            "the click opens the file"
+        );
+        assert!(reports(&rx).is_empty(), "nothing went to the program");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
