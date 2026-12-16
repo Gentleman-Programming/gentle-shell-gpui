@@ -225,6 +225,26 @@ impl PaletteView {
                         }),
                 )
             })
+            .when_some(recent_folder(&row.action), |d, folder| {
+                d.child(
+                    h_flex()
+                        .flex_none()
+                        .invisible()
+                        .when(selected, |d| d.visible())
+                        .group_hover("palette-row", |s| s.visible())
+                        .child(
+                            ActionButton::new(("recent-forget", i))
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(IconName::X))
+                                .tooltip(language::text(cx, "palette.row.forget_folder"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.forget_folder(folder.clone(), cx);
+                                })),
+                        ),
+                )
+            })
     }
 
     fn render_empty(&self, cx: &App) -> AnyElement {
@@ -431,5 +451,13 @@ impl Render for PaletteView {
                 "palette-in",
                 div().flex().max_w_full().max_h_full().child(panel),
             ))
+    }
+}
+
+/// The folder a recent-folder row opens, which its remove button forgets.
+fn recent_folder(action: &PaletteAction) -> Option<std::path::PathBuf> {
+    match action {
+        PaletteAction::OpenFolder(folder) => Some(folder.clone()),
+        _ => None,
     }
 }
