@@ -431,8 +431,9 @@ impl SessionView {
     }
 
     /// What the delete of `text` did: one notice when something failed, as
-    /// the selector of the extension does. The row leaves the list only once
-    /// every file let its copies go; otherwise it stays, with the notice.
+    /// the selector of the extension does. The row leaves the list whenever
+    /// the sweep ran, even when some file kept a copy: the tombstone hides
+    /// it, and the notice says so.
     fn history_panel_deleted(
         &mut self,
         request: u64,
@@ -453,7 +454,7 @@ impl SessionView {
         if let Some(key) = notice {
             self.note(language::text(cx, key), cx);
         }
-        let removed = matches!(deleted, Deleted::Removed { failed: 0, .. });
+        let removed = matches!(deleted, Deleted::Removed { .. });
         if removed
             && request == self.history_panel_request
             && let Some(panel) = self.history_panel.as_mut()
@@ -1215,11 +1216,14 @@ mod tests {
         });
     }
 
-    /// A delete that could not rewrite every file keeps its row, with the
-    /// notice saying copies remain.
+    /// A delete that could not rewrite every file still removes its row,
+    /// with the notice saying copies remain.
     #[::gpui::test]
-    fn history_delete_that_left_copies_keeps_the_row_and_says_so(cx: &mut TestAppContext) {
+    fn history_delete_that_left_copies_removes_the_row_and_says_so(cx: &mut TestAppContext) {
         let (view, cx) = panel(cx, "prompt");
+        let before = view.read_with(cx, |view, _| {
+            view.history_panel.as_ref().unwrap().selector.counts().total
+        });
         view.update_in(cx, |view, _, cx| {
             let request = view.history_panel_request;
             let scope = view.history_panel.as_ref().unwrap().selector.scope();
@@ -1237,8 +1241,8 @@ mod tests {
         view.read_with(cx, |view, _| {
             assert_eq!(
                 view.history_panel.as_ref().unwrap().selector.counts().total,
-                2,
-                "a row whose copies remain left the list"
+                before - 1,
+                "a row whose copies remain stayed listed"
             );
             assert!(matches!(
                 view.transcript.items.last(),
