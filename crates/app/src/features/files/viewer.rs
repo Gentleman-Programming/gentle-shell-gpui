@@ -146,6 +146,9 @@ pub struct FileView {
     /// Another machine's file, shown read-only ([`Self::machine_file`]);
     /// `None` for this computer's.
     remote: Option<Remote>,
+    /// A line [`Self::go_to_line`] was asked for while the editor wasn't
+    /// there yet (loading, or a size notice); applied once it is.
+    pending_line: Option<u32>,
 }
 
 /// A file on another machine a pane shows, read there.
@@ -351,6 +354,21 @@ struct PatchSource {
     commit: Option<(String, Option<String>)>,
 }
 
+/// Why a diff's ✎ is off (see [`FileView::edit_blocked`]). `meta.size` is
+/// display metadata a remote notice also sets, so remoteness is checked
+/// first and never inferred from it.
+fn edit_block(commit: bool, remote: bool, sized: bool, deleted: bool) -> Option<&'static str> {
+    if commit {
+        Some("files.viewer.edit_unavailable_commit")
+    } else if remote {
+        Some("files.viewer.edit_unavailable_remote")
+    } else if !sized || deleted {
+        Some("files.viewer.edit_unavailable_missing")
+    } else {
+        None
+    }
+}
+
 /// A diff pane's Split · Unified toggle, in header order.
 const DIFF_MODES: [DiffMode; 2] = [DiffMode::Split, DiffMode::Unified];
 const DIFF_LABELS: [&str; 2] = ["Split", "Unified"];
@@ -483,6 +501,7 @@ impl FileView {
             collapse_unchanged: true,
             full_context: false,
             remote: None,
+            pending_line: None,
         };
         // Stat before reading: a write in between shows up as a change.
         let stamp = stamp_of(&this.path);
@@ -539,6 +558,7 @@ impl FileView {
                 stamp: None,
                 _poll: Task::ready(()),
             }),
+            pending_line: None,
         };
         this.load_there(false, window, cx);
         this
@@ -741,6 +761,9 @@ impl FileView {
         });
         self.body = Body::Code(editor);
         self.draw_diagrams(drawing, cx);
+        if let Some(line) = self.pending_line.take() {
+            self.go_to_line(line, window, cx);
+        }
     }
 
     // Bind ⌘S (Ctrl+S elsewhere) to saving the focused file pane.
@@ -884,6 +907,7 @@ impl FileView {
             collapse_unchanged: choices.collapsed,
             full_context: false,
             remote: None,
+            pending_line: None,
         };
         this.load_diff(false, window, cx);
         this
@@ -974,15 +998,27 @@ impl FileView {
 
     /// Put the cursor at the start of `line` (1-based), scrolled into view.
     pub fn go_to_line(&mut self, line: u32, window: &mut Window, cx: &mut Context<Self>) {
-        if let Body::Code(editor) = &self.body {
-            let row = line.saturating_sub(1);
-            editor.update(cx, |state, cx| {
-                state.set_cursor_position(
-                    gpui_kit::component::input::Position::new(row, 0),
-                    window,
-                    cx,
-                )
-            });
+        let Body::Code(editor) = &self.body else {
+            // Loading or a size notice: keep the line for when the editor
+            // exists, so "Load anyway" still lands on it.
+            self.pending_line = Some(line);
+            return;
+        };
+        let row = line.saturating_sub(1);
+        editor.update(cx, |state, cx| {
+            state.set_cursor_position(
+                gpui_kit::component::input::Position::new(row, 0),
+                window,
+                cx,
+            )
+        });
+        // A rendered preview hides the editor the cursor just moved in.
+        if self
+            .markdown
+            .as_ref()
+            .is_some_and(|md| md.mode == MdMode::Preview)
+        {
+            self.set_mode(MdMode::Edit, window, cx);
         }
     }
 
@@ -1121,18 +1157,14 @@ impl FileView {
     /// Why the ✎ is off, or `None` when it can open the local file: commit
     /// diffs compare history, and a deleted file has no local side.
     fn edit_blocked(&self) -> Option<&'static str> {
-        if self.commit.is_some() {
-            Some("files.viewer.edit_unavailable_commit")
-        } else if self.meta.size.is_none()
-            || self
-                .meta
+        edit_block(
+            self.commit.is_some(),
+            self.machine_folder().is_some(),
+            self.meta.size.is_some(),
+            self.meta
                 .change
-                .is_some_and(|(status, ..)| status == DiffFileStatus::Deleted)
-        {
-            Some("files.viewer.edit_unavailable_missing")
-        } else {
-            None
-        }
+                .is_some_and(|(status, ..)| status == DiffFileStatus::Deleted),
+        )
     }
 
     /// The ✎: open the local file at the current change.
@@ -3402,10 +3434,10 @@ mod tests {
 
     use super::{
         Detail, EmbeddedImages, FULL_CONTEXT, IgnoreMode, Notice, Outside, Rope, atomic_write,
-        data_image, diff_context, has_scheme, ignored_notice, is_markdown, local_target,
-        looks_binary, offers_gear, offline_image, outside_write, parse_patch, percent_decode,
-        pick_patch, read_text, rope_lines, save_rope, scroll_share, side_hashes, status_key,
-        untracked_patch,
+        data_image, diff_context, edit_block, has_scheme, ignored_notice, is_markdown,
+        local_target, looks_binary, offers_gear, offline_image, outside_write, parse_patch,
+        percent_decode, pick_patch, read_text, rope_lines, save_rope, scroll_share, side_hashes,
+        status_key, untracked_patch,
     };
     use gentle_core::preview;
     use gpui_kit::assets::IconName;
@@ -3518,6 +3550,67 @@ mod tests {
             side_hashes(Some((hash, None)), head, modified),
             (None, Some("0123456".into()))
         );
+    }
+
+    #[test]
+    fn the_pencil_stays_off_for_a_remote_diff_whatever_its_size_says() {
+        // `meta.size` is set by a remote size notice, "Load anyway" included.
+        assert_eq!(
+            edit_block(false, true, true, false),
+            Some("files.viewer.edit_unavailable_remote")
+        );
+        assert_eq!(
+            edit_block(true, true, true, false),
+            Some("files.viewer.edit_unavailable_commit")
+        );
+        assert_eq!(
+            edit_block(false, false, false, false),
+            Some("files.viewer.edit_unavailable_missing")
+        );
+        assert_eq!(
+            edit_block(false, false, true, true),
+            Some("files.viewer.edit_unavailable_missing")
+        );
+        assert_eq!(edit_block(false, false, true, false), None);
+    }
+
+    /// A line asked for while the file shows a size notice is kept, and the
+    /// editor that "Load anyway" brings opens on it; a Markdown preview
+    /// reveals its source for it.
+    #[gpui::test]
+    fn a_requested_line_survives_a_notice_and_reveals_markdown_source(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::{Body, MdMode};
+
+        cx.update(gpui_kit::init);
+        let dir = temp_dir("go-to-line");
+        fs::write(dir.join("blob.bin"), [0u8, 1, 2]).unwrap();
+        fs::write(dir.join("notes.md"), "# One\n\ntwo\nthree\n").unwrap();
+        let blob = dir.join("blob.bin");
+        let (view, cx_blob) =
+            cx.add_window_view(move |window, cx| super::FileView::open(blob.clone(), window, cx));
+        view.update_in(cx_blob, |view, window, cx| {
+            assert!(matches!(view.body, Body::Notice { .. }));
+            view.go_to_line(3, window, cx);
+            assert_eq!(view.pending_line, Some(3));
+            view.show_text("a\nb\nc\nd\n".into(), 8, None, true, window, cx);
+            assert_eq!(view.pending_line, None);
+            let Body::Code(editor) = &view.body else {
+                panic!("the editor should be showing");
+            };
+            assert_eq!(editor.read(cx).cursor_position().line, 2);
+        });
+
+        let notes = dir.join("notes.md");
+        let (view, cx_md) =
+            cx.add_window_view(move |window, cx| super::FileView::open(notes.clone(), window, cx));
+        view.update_in(cx_md, |view, window, cx| {
+            view.set_mode(MdMode::Preview, window, cx);
+            view.go_to_line(3, window, cx);
+            assert_eq!(view.markdown.as_ref().map(|md| md.mode), Some(MdMode::Edit));
+        });
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -3973,11 +4066,30 @@ Binary files a/logo.png and b/logo.png differ
     #[gpui::test]
     fn a_staged_file_without_any_commit_still_opens(cx: &mut gpui_kit::TestAppContext) {
         use super::DiffFileStatus::Added;
-        use crate::features::git::{self, Folder};
+        use crate::features::git::Folder;
 
         if pi_rpc::command("git").arg("--version").output().is_err() {
             return;
         }
+        // Setup git runs without the caller's repository variables (a git
+        // hook exports them), so it can only touch the temp directory.
+        let setup = |dir: &Folder, args: &[&str]| {
+            let mut command = crate::features::backend::git(dir.path(), &[]);
+            for var in [
+                "GIT_DIR",
+                "GIT_WORK_TREE",
+                "GIT_COMMON_DIR",
+                "GIT_INDEX_FILE",
+                "GIT_OBJECT_DIRECTORY",
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                "GIT_NAMESPACE",
+                "GIT_PREFIX",
+            ] {
+                command.env_remove(var);
+            }
+            let out = command.args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
         let dir = Folder::here(std::env::temp_dir().join(format!(
             "gs-viewer-unborn-{}-{}",
             std::process::id(),
@@ -3987,9 +4099,9 @@ Binary files a/logo.png and b/logo.png differ
                 .as_nanos()
         )));
         fs::create_dir_all(dir.path()).unwrap();
-        git::run(&dir, &["init", "-q", "-b", "main"]).unwrap();
+        setup(&dir, &["init", "-q", "-b", "main"]);
         fs::write(dir.join("staged.txt"), "x\ny\n").unwrap();
-        git::run(&dir, &["add", "staged.txt"]).unwrap();
+        setup(&dir, &["add", "staged.txt"]);
         cx.executor().allow_parking();
         cx.update(gpui_kit::init);
         let root = dir.to_path_buf();
