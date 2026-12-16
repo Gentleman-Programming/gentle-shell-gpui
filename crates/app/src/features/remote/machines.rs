@@ -157,6 +157,9 @@ pub struct Machine {
     /// The `open` requests a local tab sent and not answered yet, by id:
     /// the session started, or why not.
     starting: HashMap<String, async_channel::Sender<Result<String, String>>>,
+    /// The `pane_request`s it sent and not answered yet, by id: its
+    /// `pane_cancel` reaches them ([`super::PaneAnswer::cancel`]).
+    panes: HashMap<String, super::PendingPaneRef>,
     /// Why the last session it was asked to start didn't.
     pub open_error: Option<String>,
     connection: Option<Arc<Connection>>,
@@ -698,6 +701,7 @@ impl Machine {
             opening: None,
             browsing: HashMap::new(),
             starting: HashMap::new(),
+            panes: HashMap::new(),
             open_error: None,
             connection: None,
             followers: Vec::new(),
@@ -2124,7 +2128,22 @@ pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
                     wire::pane_wait,
                 );
                 let answer = super::PaneAnswer::new(connection, id, asked, waits);
+                if let Some(machine) = self::machine(fingerprint, cx) {
+                    machine
+                        .panes
+                        .retain(|_, pending| pending.strong_count() > 0);
+                    machine.panes.insert(id.to_string(), answer.pending());
+                }
                 pane_request(fingerprint, message, op.ok(), answer, cx);
+            }
+            return;
+        }
+        // Its server stopped waiting for that answer.
+        Some("pane_cancel") => {
+            if let Some(id) = message["id"].as_str()
+                && let Some(pending) = machine.panes.remove(id)
+            {
+                super::PaneAnswer::cancel(&pending);
             }
             return;
         }
@@ -2828,6 +2847,7 @@ fn unreached(saved: Saved, state: State) -> Machine {
         opening: None,
         browsing: HashMap::new(),
         starting: HashMap::new(),
+        panes: HashMap::new(),
         open_error: None,
         connection: None,
         followers: Vec::new(),

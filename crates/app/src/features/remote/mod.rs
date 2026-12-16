@@ -121,10 +121,16 @@ const PANE_MARGIN_MS: u64 = 2_000;
 #[derive(Clone)]
 pub struct PaneAnswer(std::sync::Arc<std::sync::Mutex<PendingPane>>);
 
+/// A [`PaneAnswer`] its machine can still cancel, while anyone holds it.
+type PendingPaneRef = std::sync::Weak<std::sync::Mutex<PendingPane>>;
+
 struct PendingPane {
     connection: std::sync::Arc<pi_rpc::remote::Connection>,
     id: String,
     answered: bool,
+    /// Its server stopped waiting for it (`pane_cancel`): what it opens
+    /// isn't shown, and nothing more is sent.
+    cancelled: bool,
     /// A workspace showing the session took the request: no other splits.
     claimed: bool,
     /// When it arrived, on the app's clock.
@@ -146,6 +152,7 @@ impl PaneAnswer {
             connection,
             id: id.to_string(),
             answered: false,
+            cancelled: false,
             claimed: false,
             asked,
             waits,
@@ -174,6 +181,26 @@ impl PaneAnswer {
             >= pending
                 .waits
                 .saturating_sub(std::time::Duration::from_millis(PANE_MARGIN_MS))
+    }
+
+    /// What its machine's `pane_cancel` reaches.
+    fn pending(&self) -> PendingPaneRef {
+        std::sync::Arc::downgrade(&self.0)
+    }
+
+    /// Whether its server said it stopped waiting (`pane_cancel`): a pane
+    /// opened for it isn't shown, as one [`PaneAnswer::late`].
+    pub fn cancelled(&self) -> bool {
+        self.0.lock().unwrap().cancelled
+    }
+
+    /// Its server stopped waiting for `pending`'s answer: none is sent.
+    fn cancel(pending: &PendingPaneRef) {
+        if let Some(pending) = pending.upgrade() {
+            let mut pending = pending.lock().unwrap();
+            pending.cancelled = true;
+            pending.answered = true;
+        }
     }
 }
 

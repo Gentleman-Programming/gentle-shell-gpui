@@ -3074,6 +3074,11 @@ impl Server {
         let spawned = self.answer_apart(number, "pane", move |_| {
             let outcome = waiting.recv_timeout(timeout);
             server.panes.lock().unwrap().remove(&wait);
+            // No answer counts any more: the app drops what it still opens
+            // for it. One that left (or an old app) hears nothing.
+            if outcome.is_err() {
+                let _ = chosen.send(&wire::pane_cancel(&wait));
+            }
             let reason = match outcome {
                 Ok(Ok(ok)) => return wire::pane_done(&id, &ok),
                 Ok(Err(reason)) => reason,
@@ -4947,7 +4952,8 @@ mod tests {
     }
 
     /// An app that doesn't answer in time: the command hears so, the wait
-    /// is dropped, and the app's late answer is refused.
+    /// is dropped, the app is told to drop the request (`pane_cancel`), and
+    /// its late answer is refused.
     #[cfg(unix)]
     #[test]
     fn a_pane_split_nobody_answers_in_time_times_out() {
@@ -4966,6 +4972,10 @@ mod tests {
                 "message": "the app didn't answer within 10 seconds"})
         );
         assert!(server.panes.lock().unwrap().is_empty());
+        assert_eq!(
+            plain::first_message(&app, HELLO_DEADLINE).unwrap(),
+            json!({"type": "pane_cancel", "id": request["id"]})
+        );
         app.send(&wire::pane_result(
             request["id"].as_str().unwrap(),
             &Ok(json!({"pane": "p2", "direction": "right"})),

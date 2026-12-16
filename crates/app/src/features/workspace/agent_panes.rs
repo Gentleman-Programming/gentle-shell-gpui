@@ -437,7 +437,7 @@ impl Workspace {
                 Err(why) => return answer.send(Err(format!("{why:#}"))),
             };
             let terminal = connection.id().to_string();
-            let late = answer.late(cx.background_executor().now());
+            let late = answer.late(cx.background_executor().now()) || answer.cancelled();
             // Taken by the pane that shows it; else still here to end it.
             let mut connection = Some(connection);
             let placed = this
@@ -506,7 +506,7 @@ impl Workspace {
                 Ok(session) => session,
                 Err(why) => return answer.send(Err(why)),
             };
-            let late = answer.late(cx.background_executor().now());
+            let late = answer.late(cx.background_executor().now()) || answer.cancelled();
             let placed = this
                 .update_in(cx, |this, window, cx| {
                     if late {
@@ -912,6 +912,38 @@ mod tests {
             up_to_answer(&mut cx, &server).last(),
             Some(&json!({"type":"pane_result", "id":"p1", "error":remote::NO_PANE}))
         );
+        let ended = next_of(&mut cx, &shell, "terminal_close");
+        assert_eq!(ended["terminal"], "t1");
+        assert_eq!(answers_after(&mut cx, &server), Vec::<Value>::new());
+        workspace.read_with(&cx, |ws, cx| {
+            assert!(
+                ws.relay_terminal_pane(&studio().fingerprint, "t1", cx)
+                    .is_none()
+            );
+        });
+    }
+
+    /// Another machine's server stops waiting for the terminal its agent
+    /// asked for (`pane_cancel`) before that machine opened it: the shell
+    /// is ended there, no pane shows it, and the server hears nothing more.
+    #[gpui_kit::test]
+    fn a_remote_terminal_whose_request_was_cancelled_is_ended_there(cx: &mut TestAppContext) {
+        let dir = Scratch::new("remote-terminal-cancelled");
+        let hello = json!({"type":"hello", "version":1, "terminalSessions":true});
+        let (workspace, mut cx, server) = with_studio(cx, &dir, &hello);
+        studio_tab(&workspace, &mut cx, "s1");
+
+        let shell = queue_terminal(&mut cx, &hello);
+        let asked = split(Kind::Terminal, None, "/home/me/app", &["cargo", "test"]);
+        server
+            .send(&wire::pane_request("p1", "s1", &asked))
+            .unwrap();
+        next_of(&mut cx, &shell, "terminal_open");
+        server.send(&wire::pane_cancel("p1")).unwrap();
+        assert_eq!(answers_after(&mut cx, &server), Vec::<Value>::new());
+        shell
+            .send(&json!({"type":"terminal_opened", "id":"open", "terminal":"t1"}))
+            .unwrap();
         let ended = next_of(&mut cx, &shell, "terminal_close");
         assert_eq!(ended["terminal"], "t1");
         assert_eq!(answers_after(&mut cx, &server), Vec::<Value>::new());

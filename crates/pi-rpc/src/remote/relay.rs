@@ -288,6 +288,10 @@
 //!   one client chosen for a `pane`; it answers `pane_result`.
 //! - `{"type":"pane_done","id":"…","ok":{…}}`: the client did what `pane`
 //!   `id` asked; `ok` is its `pane_result`'s, as it sent it.
+//! - `{"type":"pane_cancel","id":"…"}`: to the client asked `pane_request`
+//!   `id` once the host stopped waiting for its answer (it took too long,
+//!   or the host stops): a pane it opens for it isn't shown. A client that
+//!   doesn't know it ignores it.
 //! - `{"type":"error","message":"…"}`, with the `session` and `id` of the
 //!   message it refuses when it has them; nothing changed.
 //! - `{"type":"machines","host":true,"hostMoved":null,"machines":[…]}`:
@@ -3381,6 +3385,12 @@ pub fn pane_result(id: &str, outcome: &Result<Value, String>) -> Value {
         Ok(ok) => json!({"type": "pane_result", "id": id, "ok": ok}),
         Err(error) => json!({"type": "pane_result", "id": id, "error": error}),
     }
+}
+
+/// `pane_cancel`, from the host to the client it asked `pane_request` `id`
+/// once it stopped waiting for the answer.
+pub fn pane_cancel(id: &str) -> Value {
+    json!({"type": "pane_cancel", "id": id})
 }
 
 /// `pane_done`, the host's answer to `pane` `id`: the client's `ok`.
