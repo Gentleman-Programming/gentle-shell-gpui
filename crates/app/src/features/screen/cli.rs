@@ -6,8 +6,8 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use gentle_core::screen::{
-    Button, Launch, Op, Window, error, is_launched, matches, ok, parse_args, parse_keys, pick,
-    reaches, verified_launches,
+    Button, Launch, Mode, Op, Window, error, is_launched, matches, ok, parse_args, parse_keys,
+    pick, reaches, verified_launches,
 };
 use gentle_core::screen_blocklist::AppIdentity;
 use gentle_core::screen_desktop::type_pieces;
@@ -106,8 +106,9 @@ fn describe(w: &Window, launched: &Launched) -> Value {
 }
 
 /// Click, type, key or scroll. Input to an app `launch` started (or one of
-/// its children) goes as it always has; any other app needs the user's
-/// desktop-control grant.
+/// its children) goes as it always has, in the background when the OS can
+/// (`drive_launched`); any other app needs the user's desktop-control grant
+/// and always goes through the front. The answer's `mode` says which.
 fn drive(op: Op) -> Result<Value, Value> {
     let Some(id) = op.input_window() else {
         return drive_screen(op);
@@ -174,11 +175,16 @@ fn drive(op: Op) -> Result<Value, Value> {
         // Text goes in short pieces, each assessed against the focus its
         // earlier input left; paced typing (Windows) checks before each
         // character.
-        Op::Type { window, text } => {
+        Op::Type {
+            window,
+            text,
+            foreground,
+        } => {
             for piece in type_pieces(&text) {
                 let piece_op = Op::Type {
                     window,
                     text: piece.to_string(),
+                    foreground,
                 };
                 let w = cleared(&w, &piece_op, epoch, &mut approved)?;
                 for part in sends(piece, cfg!(windows)) {
@@ -189,12 +195,17 @@ fn drive(op: Op) -> Result<Value, Value> {
         }
         // Each chord is assessed against the focus the chords before it
         // left (a Tab can move it to a Send button).
-        Op::Key { window, keys } => {
+        Op::Key {
+            window,
+            keys,
+            foreground,
+        } => {
             let chords = parse_keys(&keys).map_err(input_error)?;
             for (chord, written) in chords.iter().zip(keys.split_whitespace()) {
                 let chord_op = Op::Key {
                     window,
                     keys: written.to_string(),
+                    foreground,
                 };
                 let w = cleared(&w, &chord_op, epoch, &mut approved)?;
                 go_on(&w, None, epoch)?;
@@ -219,7 +230,7 @@ fn drive(op: Op) -> Result<Value, Value> {
     }
     // Let the app react before the agent looks again.
     std::thread::sleep(Duration::from_millis(200));
-    Ok(ok(json!({ "done": true })))
+    Ok(ok(json!({ "done": true, "mode": Mode::Foreground })))
 }
 
 /// Right before each piece of input: the grant still holds and `w`'s app
@@ -237,37 +248,69 @@ fn go_on(w: &Window, at: Option<(f64, f64)>, epoch: u64) -> Result<Window, Value
         .ok_or_else(|| input_error(COVERED.into()))
 }
 
-/// Input to a window of an app `launch` started: no grant, blocklist or
-/// risk check, exactly as before desktop control existed.
+/// Input to a window of an app `launch` started (its blocklist already
+/// checked by the caller): no grant or risk check, exactly as before desktop
+/// control existed. In the background when the OS can (macOS), else through
+/// the front.
 fn drive_launched(w: &Window, op: Op) -> Result<Value, Value> {
     native::input_ready().map_err(|e| error("permission", e))?;
-    native::focus(w).map_err(|e| error("failed", e))?;
-    let done = match op {
+    // `at_point` gave a scroll its point.
+    if let Op::Click { x, y, .. }
+    | Op::Scroll {
+        x: Some(x),
+        y: Some(y),
+        ..
+    } = op
+    {
+        inside(w, x, y)?;
+    }
+    let mode = if !op.foreground_only() && background(w, &op).map_err(|e| error("failed", e))? {
+        Mode::Background
+    } else {
+        native::focus(w).map_err(|e| error("failed", e))?;
+        foreground(w, op).map_err(|e| error("failed", e))?;
+        Mode::Foreground
+    };
+    // Let the app react before the agent looks again.
+    std::thread::sleep(Duration::from_millis(200));
+    Ok(ok(json!({ "done": true, "mode": mode })))
+}
+
+/// The op without bringing the app forward: whether it was done.
+#[cfg(target_os = "macos")]
+fn background(w: &Window, op: &Op) -> Result<bool, String> {
+    native::background(w, op)
+}
+
+/// Windows and Linux have no background path.
+#[cfg(not(target_os = "macos"))]
+fn background(_: &Window, _: &Op) -> Result<bool, String> {
+    Ok(false)
+}
+
+/// The op through the front (its app brought forward first): events at the
+/// window's place, the pointer moving to it.
+fn foreground(w: &Window, op: Op) -> Result<(), String> {
+    match op {
         Op::Click {
             x,
             y,
             button,
             count,
             ..
-        } => {
-            inside(w, x, y)?;
-            native::click(w, x, y, button, count)
-        }
+        } => native::click(w, x, y, button, count),
         Op::Type { text, .. } => native::type_text(w, &text),
-        Op::Key { keys, .. } => parse_keys(&keys)
-            .map_err(|e| e.to_string())
-            .and_then(|chords| chords.iter().try_for_each(|c| native::key(w, c))),
-        Op::Scroll { x, y, dy, .. } => {
-            let (x, y) = (x.unwrap_or(w.width / 2.), y.unwrap_or(w.height / 2.));
-            inside(w, x, y)?;
-            native::scroll(w, x, y, dy)
+        Op::Key { keys, .. } => {
+            parse_keys(&keys).and_then(|chords| chords.iter().try_for_each(|c| native::key(w, c)))
         }
+        Op::Scroll {
+            x: Some(x),
+            y: Some(y),
+            dy,
+            ..
+        } => native::scroll(w, x, y, dy),
         _ => Ok(()),
-    };
-    done.map_err(|e| error("failed", e))?;
-    // Let the app react before the agent looks again.
-    std::thread::sleep(Duration::from_millis(200));
-    Ok(ok(json!({ "done": true })))
+    }
 }
 
 /// With `w` in front, read the risk of `op` (the readers ask the system for
@@ -433,7 +476,7 @@ fn drive_screen(op: Op) -> Result<Value, Value> {
     }
     // Let the app react before the agent looks again.
     std::thread::sleep(Duration::from_millis(200));
-    Ok(ok(json!({ "done": true })))
+    Ok(ok(json!({ "done": true, "mode": Mode::Foreground })))
 }
 
 /// A click of `count` presses on `w`. macOS moves the pointer there and
@@ -528,6 +571,7 @@ fn at_point(op: Op, w: &Window) -> Op {
             y,
             button,
             count,
+            foreground,
         } => {
             let (x, y) = input_point(x, y, whole);
             Op::Click {
@@ -537,6 +581,7 @@ fn at_point(op: Op, w: &Window) -> Op {
                 y,
                 button,
                 count,
+                foreground,
             }
         }
         Op::Scroll {
@@ -545,6 +590,7 @@ fn at_point(op: Op, w: &Window) -> Op {
             x,
             y,
             dy,
+            foreground,
         } => {
             let (x, y) = input_point(x.unwrap_or(w.width / 2.), y.unwrap_or(w.height / 2.), whole);
             Op::Scroll {
@@ -553,6 +599,7 @@ fn at_point(op: Op, w: &Window) -> Op {
                 x: Some(x),
                 y: Some(y),
                 dy,
+                foreground,
             }
         }
         other => other,
