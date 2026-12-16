@@ -246,7 +246,8 @@ pub struct TerminalView {
     shell_folder: Option<PathBuf>,
     /// The PTY's master side (on Linux and macOS), which tells the program
     /// in the terminal's foreground; `None` for a backend's shell, a PTY
-    /// that didn't start, and on Windows.
+    /// that didn't start.
+    #[cfg(unix)]
     master: Option<Master>,
     /// The foreground program's folder as last read ([`Self::link_folders`]).
     foreground_folder: Option<PathBuf>,
@@ -726,6 +727,9 @@ impl TerminalView {
                 (None, Some(relay), None, None, None, None, None)
             }
         };
+        // Windows keeps no master side ([`TerminalView::master`]).
+        #[cfg(not(unix))]
+        let _ = master;
 
         cx.spawn(async move |this, cx| {
             while let Ok(event) = rx.recv().await {
@@ -766,6 +770,7 @@ impl TerminalView {
             cwd,
             shell,
             shell_folder: None,
+            #[cfg(unix)]
             master,
             foreground_folder: None,
             shell_told: None,
