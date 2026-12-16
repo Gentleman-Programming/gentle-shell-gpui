@@ -243,6 +243,12 @@ fn risky_return(focus: &Focus) -> Option<Risk> {
     })
 }
 
+/// Whether typing `text` presses Return: Linux sends a carriage return as
+/// Return too, Windows drops it.
+fn types_return(text: &str) -> bool {
+    text.contains('\n') || (cfg!(target_os = "linux") && text.contains('\r'))
+}
+
 /// Why `act` needs a confirmation, or `None` when it doesn't.
 pub fn assess(act: Act<'_>) -> Option<Risk> {
     match act {
@@ -251,9 +257,10 @@ pub fn assess(act: Act<'_>) -> Option<Risk> {
         Act::Return(Some(focus)) => risky_return(focus),
         Act::Space(Some(focus)) => risky_space(focus),
         // Return or Space typed into something unread.
-        Act::Type(text, None) => text.contains(['\n', ' ']).then_some(Risk::Unreadable),
-        Act::Type(text, Some(focus)) => text
-            .contains('\n')
+        Act::Type(text, None) => {
+            (types_return(text) || text.contains(' ')).then_some(Risk::Unreadable)
+        }
+        Act::Type(text, Some(focus)) => types_return(text)
             .then(|| risky_return(focus))
             .flatten()
             .or_else(|| text.contains(' ').then(|| risky_space(focus)).flatten()),
@@ -427,6 +434,25 @@ mod tests {
         });
         assert_eq!(assess(Act::Return(Some(&f))), press);
         assert_eq!(assess(Act::Space(Some(&f))), press);
+    }
+
+    /// Linux sends a carriage return as Return; Windows drops it.
+    #[test]
+    fn a_carriage_return_is_return_where_the_backend_sends_it() {
+        let f = focus(element(Role::TextField, "Write a message"));
+        let sends = cfg!(target_os = "linux");
+        assert_eq!(
+            assess(Act::Type("hi\r", Some(&f))),
+            sends.then(|| Risk::SendField {
+                label: "Write a message".into()
+            })
+        );
+        assert_eq!(
+            assess(Act::Type("hi\r", None)),
+            sends.then_some(Risk::Unreadable)
+        );
+        // Ordinary text stays as it was.
+        assert_eq!(assess(Act::Type("hello", Some(&f))), None);
     }
 
     #[test]

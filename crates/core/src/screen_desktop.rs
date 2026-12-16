@@ -287,15 +287,16 @@ pub fn reply(answer: &Answer) -> serde_json::Value {
 pub const TYPE_PIECE: usize = 16;
 
 /// `text` in the pieces desktop-control typing sends, checking the grant
-/// before each: at most [`TYPE_PIECE`] characters, and each newline ends
-/// one (Return may send, so Stop must land before the next line).
+/// before each: at most [`TYPE_PIECE`] characters, and each newline or
+/// carriage return (Linux sends both as Return) ends one (Return may send,
+/// so Stop must land before the next line).
 pub fn type_pieces(text: &str) -> Vec<&str> {
     let mut pieces = Vec::new();
     let (mut start, mut count) = (0, 0);
     for (at, c) in text.char_indices() {
         count += 1;
         let end = at + c.len_utf8();
-        if c == '\n' || count == TYPE_PIECE {
+        if c == '\n' || c == '\r' || count == TYPE_PIECE {
             pieces.push(&text[start..end]);
             (start, count) = (end, 0);
         }
@@ -871,6 +872,13 @@ mod type_tests {
             [TYPE_PIECE, TYPE_PIECE, 3]
         );
         assert_eq!(pieces.concat(), long);
+    }
+
+    /// Linux sends a carriage return as Return, so it ends a piece too.
+    #[test]
+    fn a_carriage_return_ends_a_piece() {
+        assert_eq!(type_pieces("one\rtwo"), ["one\r", "two"]);
+        assert_eq!(type_pieces("a\r\nb"), ["a\r", "\n", "b"]);
     }
 
     #[test]
