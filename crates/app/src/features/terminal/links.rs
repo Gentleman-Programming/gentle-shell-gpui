@@ -2790,14 +2790,12 @@ mod tests {
     #[test]
     fn a_file_uri_links_its_decoded_path_with_its_line() {
         let dir = folder("fileuri", &["src/a.rs", "a b.txt", "notes/"]);
-        // A file URI names its path with forward slashes behind an empty
-        // authority (`file:///C:/…` on Windows, `file:///Users/…` elsewhere):
-        // the path's own `C:\…` after `file://` would read as a host.
-        let uri = |tail: &str| {
-            let full = dir.display().to_string().replace('\\', "/");
-            let full = full.trim_start_matches('/');
-            format!("file:///{full}/{tail}")
-        };
+        // A file URI writes its path with forward slashes (`C:/…` on
+        // Windows, `/Users/…` elsewhere): the path's own `C:\…` after
+        // `file://` would read as a host, and after `file:` no URI at all.
+        let slashed = dir.display().to_string().replace('\\', "/");
+        let full = slashed.trim_start_matches('/').to_string();
+        let uri = |tail: &str| format!("file:///{full}/{tail}");
         // The same form on every system: three slashes, the path behind.
         assert!(
             uri("src/a.rs").starts_with("file:///"),
@@ -2808,6 +2806,11 @@ mod tests {
         assert_eq!(
             file_uri("file:///C:/Users/me/a%20b.rs#L3"),
             Some((PathBuf::from("C:/Users/me/a b.rs"), Some(3)))
+        );
+        // … and the same path behind `file:` alone.
+        assert_eq!(
+            file_uri("file:C:/Users/me/x.rs#L2"),
+            Some((PathBuf::from("C:/Users/me/x.rs"), Some(2)))
         );
         assert_eq!(
             shown(&format!("see {} now", uri("src/a.rs"))),
@@ -2855,7 +2858,8 @@ mod tests {
             ),
             (uri("notes/"), dir.join("notes"), None, true, (0, None)),
             (
-                format!("file:{}/src/a.rs", dir.display()),
+                // The path as written, its root kept (`file:/Users/…`).
+                format!("file:{slashed}/src/a.rs"),
                 file.clone(),
                 None,
                 false,
