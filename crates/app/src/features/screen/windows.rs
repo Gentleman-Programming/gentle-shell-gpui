@@ -8,7 +8,7 @@ use std::sync::Once;
 use std::time::{Duration, Instant};
 
 use gentle_core::screen::{Button, Chord, Key, Window};
-use gentle_core::screen_risk::{Element, Focus, Role, windows::refine_container};
+use gentle_core::screen_risk::{Act, Element, Focus, Role, assess, windows::refine_container};
 use image::RgbaImage;
 use windows::Win32::Foundation::{
     CloseHandle, HWND, LPARAM, POINT, RECT, RPC_E_CHANGED_MODE, STILL_ACTIVE,
@@ -111,23 +111,43 @@ pub fn window_at(x: f64, y: f64) -> Result<Window, String> {
     })
 }
 
+/// How long a whole accessibility read may take: the hit, its ancestors and
+/// any refinement. A hung or paused app can't hold the input back.
+const READ_BUDGET: Duration = Duration::from_millis(500);
+
+/// `Some` while `deadline` hasn't passed: checked between UIA calls, each
+/// bounded by the client's timeouts.
+fn in_time(deadline: Instant) -> Option<()> {
+    (Instant::now() < deadline).then_some(())
+}
+
+/// What a read that couldn't finish still tells: the chain when it already
+/// shows a risk, otherwise nothing (unreadable, so the click asks first).
+fn unfinished(chain: Vec<Element>) -> Option<Vec<Element>> {
+    assess(Act::Click(Some(chain.as_slice())))
+        .is_some()
+        .then_some(chain)
+}
+
 /// The accessibility element under `x`, `y` (screen pixels) and its
-/// up to eight same-process ancestors, nearest first. Keep any known
-/// risk signals even if we cannot refine the hit further.
+/// up to eight same-process ancestors, nearest first. A container hit is
+/// refined to the control at the point; when that or the read can't finish
+/// in time, only a chain that already shows a risk is kept.
 pub fn element_at(w: &Window, x: f64, y: f64) -> Option<Vec<Element>> {
+    let deadline = Instant::now() + READ_BUDGET;
     dpi_aware();
     let point = POINT {
         x: x as i32,
         y: y as i32,
     };
-    // Only attempt Raw View refinement with UIA timeouts in place.
-    with_automation(&CUIAutomation8, |automation, bounded| {
+    with_automation(&CUIAutomation8, |automation| {
         // SAFETY: the client is live in this thread's COM apartment.
         let hit = unsafe { automation.ElementFromPoint(point) }.ok()?;
+        in_time(deadline)?;
         if !belongs_to(&hit, w.pid)? {
             return None;
         }
-        let mut chain = vec![read_element(&hit)?.0];
+        let mut chain = vec![read_element(&hit, deadline)?.0];
         // SAFETY: the client is live in this thread's COM apartment.
         let Ok(walker) = (unsafe { automation.ControlViewWalker() }) else {
             return Some(chain);
@@ -135,6 +155,9 @@ pub fn element_at(w: &Window, x: f64, y: f64) -> Option<Vec<Element>> {
         let mut current = hit.clone();
         let mut complete = false;
         for _ in 0..8 {
+            if in_time(deadline).is_none() {
+                return unfinished(chain);
+            }
             let parent = match parent_element(&walker, &current) {
                 Ok(Some(parent)) => parent,
                 Ok(None) => {
@@ -151,16 +174,23 @@ pub fn element_at(w: &Window, x: f64, y: f64) -> Option<Vec<Element>> {
                 }
                 None => break,
             }
-            let Some((element, _)) = read_element(&parent) else {
+            let Some((element, _)) = read_element(&parent, deadline) else {
+                if in_time(deadline).is_none() {
+                    return unfinished(chain);
+                }
                 break;
             };
             chain.push(element);
             current = parent;
         }
-        if chain[0].role != Role::Container || !bounded || !complete {
+        if chain[0].role != Role::Container {
             return Some(chain);
         }
-        refine_at(automation, hit, chain.clone(), point, w.pid).or(Some(chain))
+        if !complete {
+            return unfinished(chain);
+        }
+        refine_at(automation, hit, chain.clone(), point, w.pid, deadline)
+            .or_else(|| unfinished(chain))
     })
 }
 
@@ -170,11 +200,11 @@ fn refine_at(
     chain: Vec<Element>,
     point: POINT,
     pid: u32,
+    deadline: Instant,
 ) -> Option<Vec<Element>> {
     // Do not continue a slow search between UIA reads, and discard a result
     // arriving late. Synchronous UIA calls also have the client's timeouts.
-    let started = Instant::now();
-    let within_budget = || (started.elapsed() < Duration::from_millis(250)).then_some(());
+    let within_budget = || in_time(deadline);
     // SAFETY: client, walker and elements live in this thread's COM apartment.
     unsafe {
         let walker = automation.RawViewWalker().ok()?;
@@ -212,8 +242,7 @@ fn refine_at(
                 if !belongs_to(element, pid)? {
                     return None;
                 }
-                within_budget()?;
-                let (read, control_type) = read_element(element)?;
+                let (read, control_type) = read_element(element, deadline)?;
                 within_budget()?;
                 // Document maps to TextField for ordinary risk rules, but
                 // it does not identify a concrete input at this point.
@@ -231,26 +260,33 @@ fn refine_at(
 }
 
 /// `w`'s app's focused element and whether it is the default button.
-/// `None` when it can't be read. Uses the client that takes the 500 ms
-/// connection and transaction bounds, like `element_at`.
+/// `None` when it can't be read in time. Uses the client that takes the
+/// 500 ms connection and transaction bounds, like `element_at`.
 pub fn focused_in(w: &Window) -> Option<Focus> {
-    with_automation(&CUIAutomation8, |automation, _| {
+    let deadline = Instant::now() + READ_BUDGET;
+    with_automation(&CUIAutomation8, |automation| {
         // SAFETY: the client is live in this thread's COM apartment.
         let current = unsafe { automation.GetFocusedElement() }.ok()?;
+        in_time(deadline)?;
         if !belongs_to(&current, w.pid)? {
             return None;
         }
-        let (element, _) = read_element(&current)?;
-        // Optional default-button metadata must not discard a known target.
-        let is_default_button = current_pattern::<IUIAutomationLegacyIAccessiblePattern>(
-            &current,
-            UIA_LegacyIAccessiblePatternId,
-        )
-        .ok()
-        .flatten()
-        // SAFETY: the pattern is live in this thread's COM apartment.
-        .and_then(|legacy| unsafe { legacy.CurrentState() }.ok())
-        .is_some_and(|state| state & STATE_SYSTEM_DEFAULT != 0);
+        let (element, _) = read_element(&current, deadline)?;
+        // Optional default-button metadata must not discard a known target,
+        // nor hold the read past its deadline.
+        let is_default_button = in_time(deadline)
+            .and_then(|()| {
+                current_pattern::<IUIAutomationLegacyIAccessiblePattern>(
+                    &current,
+                    UIA_LegacyIAccessiblePatternId,
+                )
+                .ok()
+                .flatten()
+            })
+            .filter(|_| in_time(deadline).is_some())
+            // SAFETY: the pattern is live in this thread's COM apartment.
+            .and_then(|legacy| unsafe { legacy.CurrentState() }.ok())
+            .is_some_and(|state| state & STATE_SYSTEM_DEFAULT != 0);
         Some(Focus {
             element,
             is_default_button,
@@ -278,19 +314,29 @@ fn belongs_to(element: &IUIAutomationElement, pid: u32) -> Option<bool> {
     Some(owner != 0 && owner == pid)
 }
 
-fn read_element(element: &IUIAutomationElement) -> Option<(Element, UIA_CONTROLTYPE_ID)> {
+/// The element's role and label; `None` when a read fails or `deadline`
+/// passes between its reads.
+fn read_element(
+    element: &IUIAutomationElement,
+    deadline: Instant,
+) -> Option<(Element, UIA_CONTROLTYPE_ID)> {
+    in_time(deadline)?;
     // SAFETY: the element is live in this thread's COM apartment.
-    let (control_type, name, help) = unsafe {
-        (
-            element.CurrentControlType().ok()?,
-            element.CurrentName().ok()?,
-            element.CurrentHelpText().ok()?,
-        )
-    };
+    let control_type = unsafe { element.CurrentControlType() }.ok()?;
+    in_time(deadline)?;
+    // SAFETY: the element is live in this thread's COM apartment.
+    let name = unsafe { element.CurrentName() }.ok()?;
+    in_time(deadline)?;
+    // SAFETY: the element is live in this thread's COM apartment.
+    let help = unsafe { element.CurrentHelpText() }.ok()?;
+    in_time(deadline)?;
     let value =
         match current_pattern::<IUIAutomationValuePattern>(element, UIA_ValuePatternId).ok()? {
-            // SAFETY: the pattern is live in this thread's COM apartment.
-            Some(pattern) => unsafe { pattern.CurrentValue() }.ok()?,
+            Some(pattern) => {
+                in_time(deadline)?;
+                // SAFETY: the pattern is live in this thread's COM apartment.
+                unsafe { pattern.CurrentValue() }.ok()?
+            }
             None => Default::default(),
         };
     let parts = [
@@ -345,10 +391,9 @@ unsafe fn optional_interface<T: Interface>(
     Ok((!raw.is_null()).then(|| unsafe { T::from_raw(raw) }))
 }
 
-fn with_automation<T>(
-    class: &GUID,
-    read: impl FnOnce(&IUIAutomation, bool) -> Option<T>,
-) -> Option<T> {
+/// `read` with a UI Automation client whose connection and transaction
+/// timeouts are set; `None` (unreadable) when they can't be.
+fn with_automation<T>(class: &GUID, read: impl FnOnce(&IUIAutomation) -> Option<T>) -> Option<T> {
     // SAFETY: this initializes COM on the calling thread only.
     let status = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     let _apartment = if status == RPC_E_CHANGED_MODE {
@@ -360,21 +405,15 @@ fn with_automation<T>(
     // SAFETY: COM is initialized on this thread and the class is not aggregated.
     let automation: IUIAutomation =
         unsafe { CoCreateInstance(class, None, CLSCTX_INPROC_SERVER) }.ok()?;
-    // A hung or paused app can't stall the read for UIA's default seconds:
-    // past half a second the read fails.
-    let bounded = if let Ok(client) = automation.cast::<IUIAutomation2>() {
-        // SAFETY: the client is live in this thread's COM apartment.
-        let (connection, transaction) = unsafe {
-            (
-                client.SetConnectionTimeout(500),
-                client.SetTransactionTimeout(500),
-            )
-        };
-        connection.is_ok() && transaction.is_ok()
-    } else {
-        false
-    };
-    read(&automation, bounded)
+    // A hung or paused app can't stall a call for UIA's default seconds:
+    // past half a second the call fails. Without these bounds, no read.
+    let client = automation.cast::<IUIAutomation2>().ok()?;
+    // SAFETY: the client is live in this thread's COM apartment.
+    unsafe {
+        client.SetConnectionTimeout(500).ok()?;
+        client.SetTransactionTimeout(500).ok()?;
+    }
+    read(&automation)
 }
 
 struct ComApartment;
@@ -933,8 +972,23 @@ fn send(inputs: &[INPUT]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Role, role};
+    use super::{Element, Role, role, unfinished};
     use windows::Win32::UI::Accessibility::*;
+
+    #[test]
+    fn an_unfinished_read_keeps_only_a_chain_that_shows_a_risk() {
+        let element = |role, label: &str| Element {
+            role,
+            label: label.into(),
+        };
+        let risky = vec![
+            element(Role::Container, ""),
+            element(Role::Button, "Delete account"),
+        ];
+        assert_eq!(unfinished(risky.clone()), Some(risky));
+        // Unresolved and harmless: unreadable, so the click asks first.
+        assert_eq!(unfinished(vec![element(Role::Container, "Main")]), None);
+    }
 
     #[test]
     fn ui_automation_control_types_map_to_risk_roles() {

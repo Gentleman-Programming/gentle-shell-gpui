@@ -40,6 +40,7 @@ unsafe extern "C" {
     fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
     fn AXUIElementGetTypeID() -> CFTypeID;
     fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
+    fn AXUIElementCreateSystemWide() -> AXUIElementRef;
     fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, timeout: f32) -> AXError;
     fn AXUIElementCopyElementAtPosition(
         application: AXUIElementRef,
@@ -234,13 +235,78 @@ pub fn screen_window() -> Result<Window, String> {
     })
 }
 
-/// The frontmost visible window at a point of the screen, the Dock, the
-/// menu bar and the desktop included.
+/// The window that receives a click at a point of the screen, the Dock, the
+/// menu bar and the desktop included. The window server doesn't say which
+/// windows let the mouse through, so the receiving app comes from the
+/// accessibility hit test, which skips them; its frontmost window at the
+/// point is the answer.
 pub fn window_at(x: f64, y: f64) -> Result<Window, String> {
-    list_windows(kCGWindowListOptionOnScreenOnly, false)?
+    let pid = receiver_at(x, y).ok_or(
+        "couldn't tell which app takes a click there: allow Gentle Shell in System Settings › Privacy & Security › Accessibility",
+    )?;
+    let at = list_windows(kCGWindowListOptionOnScreenOnly, false)?
         .into_iter()
-        .find(|w| (w.x..w.x + w.width).contains(&x) && (w.y..w.y + w.height).contains(&y))
-        .ok_or_else(|| "nothing is on screen at that point".to_string())
+        .find(|w| {
+            w.pid == pid && (w.x..w.x + w.width).contains(&x) && (w.y..w.y + w.height).contains(&y)
+        });
+    if let Some(window) = at {
+        return Ok(window);
+    }
+    // The menu bar's window is the window server's, its menus the front
+    // app's: the receiver is that app, with no window of its own there.
+    use objc2_app_kit::NSRunningApplication;
+    let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+        .ok_or("the app that takes a click there is gone")?;
+    Ok(Window {
+        id: 0,
+        pid: pid as u32,
+        app: app
+            .localizedName()
+            .map(|name| name.to_string())
+            .unwrap_or_default(),
+        title: String::new(),
+        x,
+        y,
+        width: 0.,
+        height: 0.,
+    })
+}
+
+/// The process whose accessibility element is at `x`, `y`: the one a click
+/// there reaches. `None` when the hit test fails.
+fn receiver_at(x: f64, y: f64) -> Option<i32> {
+    let (x, y) = (x as f32, y as f32);
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    // SAFETY: CreateSystemWide takes no arguments.
+    let system = unsafe { AXUIElementCreateSystemWide() };
+    if system.is_null() {
+        return None;
+    }
+    // SAFETY: Create returned a non-null owned reference.
+    let system = unsafe { CFType::wrap_under_create_rule(system) };
+    // On the system-wide element this bounds every AX call of this process.
+    // SAFETY: system is a live AX element and 0.5 is a positive timeout in seconds.
+    if unsafe { AXUIElementSetMessagingTimeout(system.as_CFTypeRef(), 0.5) } != AX_SUCCESS {
+        return None;
+    }
+    let mut hit = ptr::null();
+    // SAFETY: system is a live AX element, and hit is a writable out pointer.
+    let status = unsafe { AXUIElementCopyElementAtPosition(system.as_CFTypeRef(), x, y, &mut hit) };
+    if status != AX_SUCCESS || hit.is_null() {
+        return None;
+    }
+    // SAFETY: Copy returned a non-null owned reference on success.
+    let hit = unsafe { CFType::wrap_under_create_rule(hit) };
+    // SAFETY: GetTypeID takes no arguments and returns a CF type ID.
+    if hit.type_of() != unsafe { AXUIElementGetTypeID() } {
+        return None;
+    }
+    let mut pid = 0;
+    // SAFETY: the type check established a live AX element; pid is writable.
+    let status = unsafe { AXUIElementGetPid(hit.as_CFTypeRef(), &mut pid) };
+    (status == AX_SUCCESS && pid > 0).then_some(pid)
 }
 
 /// On-screen windows, frontmost first: only apps' own (layer 0, not tiny)
