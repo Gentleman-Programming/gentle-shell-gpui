@@ -1,5 +1,6 @@
 //! What a process of this computer is doing now, read from the system.
 
+#[cfg(unix)]
 use std::os::fd::RawFd;
 use std::path::PathBuf;
 
