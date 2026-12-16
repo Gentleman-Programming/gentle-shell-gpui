@@ -228,14 +228,19 @@ impl Workspace {
     /// rebuilt when its rows changed, keeping the captured order
     /// when they are the same rows. The same recheck covers the
     /// grouped order beyond the rows: the run captures the drawn
-    /// section each of its rows sits in — as each step's own switch
-    /// leaves them, so a section change the visit itself makes (its
-    /// restored tab building, the visited workspace dropping out of
-    /// Working until its session's snapshot lands) never reads as an
-    /// outside one — and a row whose agents moved it between sections
-    /// rebuilds the walk too — the sections' order changed though the
-    /// rows did not — while a visit's stamps, which only re-sort a
-    /// section's rows, leave the captured order holding.
+    /// section each of its rows sits in when it began, and every step
+    /// keeps that capture — a row whose agents moved it between
+    /// sections rebuilds the walk too, the sections' order changed
+    /// though the rows did not, while a visit's stamps, which only
+    /// re-sort a section's rows, leave the captured order holding.
+    /// A visit never moves a row between sections itself: its
+    /// restored tab building keeps the visited workspace in the
+    /// section its session's server tone gives — the pane the visit
+    /// builds carries idle flags until the attach's first snapshot
+    /// lands, and the tone covers that window
+    /// ([`Workspace::space_group_status`]) — so a section change is
+    /// always an outside one, and the capture the run began with
+    /// survives every step of it.
     /// A workspace the walk doesn't hold — its section folded, its rows
     /// not on screen — is still left: the step nearest in the direction
     /// asked is taken ([`Workspace::step_from_folded`]).
@@ -252,7 +257,7 @@ impl Workspace {
         let query = self.sidebar_query(cx);
         let presentation = self.navigator_presentation(window, cx);
         let (live, live_sections) = self.keyboard_workspace_walk(window, cx);
-        let drawn = match self.workspace_cycle.take() {
+        let (drawn, sections) = match self.workspace_cycle.take() {
             Some((walked, began_sections, began, began_under))
                 if began == query && began_under == presentation =>
             {
@@ -284,32 +289,24 @@ impl Workspace {
                     held == rows
                 };
                 if same_rows && same_sections {
-                    walked
+                    (walked, began_sections)
                 } else {
-                    live
+                    (live, live_sections)
                 }
             }
-            _ => live,
+            _ => (live, live_sections),
         };
         let Some(at) = drawn.iter().position(|&index| index == self.current) else {
             // The current workspace sits in a folded section, its rows
             // not on screen: the walk still leaves it, to the drawn
             // workspace nearest in the direction asked. The switch above
-            // ends the run; this step keeps it going.
+            // ends the run; this step keeps it going, with the sections
+            // it began with — a visit never moves a row between
+            // sections itself, so the capture still describes what the
+            // next step draws.
             if let Some(index) = self.step_from_folded(&drawn, forward, cx) {
                 self.switch_workspace(index, window, cx);
-                // The switch above ends the run; this step keeps it
-                // going — with the sections the switch itself left
-                // behind: a visit can move the visited row's section
-                // in the same update (its restored tab builds, and
-                // the working session it follows drops to Idle until
-                // the attach's first snapshot lands), and a change
-                // the step made itself must not read as an outside
-                // one on the next step, which would rebuild the walk
-                // and bounce a rapid run back to the workspace it
-                // left. The rows keep the captured order.
-                let (_, switched) = self.keyboard_workspace_walk(window, cx);
-                self.workspace_cycle = Some((drawn, switched, query, presentation));
+                self.workspace_cycle = Some((drawn, sections, query, presentation));
             }
             return;
         };
@@ -318,18 +315,11 @@ impl Workspace {
             && let Some(&index) = drawn.get(next)
         {
             self.switch_workspace(index, window, cx);
-            // The switch above ends the run; this step keeps it going —
-            // with the sections the switch itself left behind: a
-            // visit can move the visited row's section in the same
-            // update (its restored tab builds, and the working
-            // session it follows drops to Idle until the attach's
-            // first snapshot lands), and a change the step made
-            // itself must not read as an outside one on the next
-            // step, which would rebuild the walk and bounce a rapid
-            // run back to the workspace it left. The rows keep the
-            // captured order.
-            let (_, switched) = self.keyboard_workspace_walk(window, cx);
-            self.workspace_cycle = Some((drawn, switched, query, presentation));
+            // The switch above ends the run; this step keeps it going,
+            // with the sections it began with — a visit never moves a
+            // row between sections itself, so the capture still
+            // describes what the next step draws.
+            self.workspace_cycle = Some((drawn, sections, query, presentation));
         }
     }
 

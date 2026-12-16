@@ -507,12 +507,17 @@ impl Workspace {
     /// ([`Self::workspace_order_pointer_left`]) and the leave no hover
     /// will ever report, applied as a genuine one. A drag's freeze is
     /// not the hover's to release: the drag's own mouse-up paths end it
-    /// ([`Self::workspace_order_drag_ended`]). The leave is applied
-    /// together with the entry the pointer's return owes: gpui still
-    /// believes the panel hovered — no exit ever told it otherwise —
-    /// so the return's move over the panel reports no entry to engage
-    /// the freeze again, and the move makes it up, as it does a
-    /// repaint's swallowed entry
+    /// ([`Self::workspace_order_drag_ended`]), in either view. The
+    /// release is owed whenever either view holds one — the flat
+    /// order's, or the grouped sections', which freeze under every
+    /// order, Manual included: under Manual the flat view holds
+    /// nothing, and reading it alone would leave the sections held
+    /// until the pointer came back into the window. The leave is
+    /// applied together with the entry the pointer's return owes: gpui
+    /// still believes the panel hovered — no exit ever told it
+    /// otherwise — so the return's move over the panel reports no entry
+    /// to engage the freeze again, and the move makes it up, as it
+    /// does a repaint's swallowed entry
     /// ([`Self::workspace_order_pointer_moved`]).
     ///
     /// Only a Windows panel's paint outside the test build delivers the
@@ -525,7 +530,8 @@ impl Workspace {
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(super) fn workspace_order_window_unhovered(&mut self, cx: &mut Context<Self>) {
         self.workspace_order_pointer_left();
-        if self.workspace_order_view.holds() && !self.workspace_order_view.drag_active() {
+        let held = self.workspace_order_view.holds() || !self.grouped_view.holds_nothing();
+        if held && !self.workspace_order_view.drag_active() && !self.grouped_view.drag_active() {
             self.workspace_order_hover(false, cx);
             self.workspace_order_hover_swallowed = true;
         }

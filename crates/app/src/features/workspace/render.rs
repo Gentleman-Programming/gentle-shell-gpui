@@ -1102,26 +1102,37 @@ impl Render for Workspace {
                                                 // bookkeeping a paint can do inline,
                                                 // whatever is held; the release it
                                                 // owes is deferred — a notify during
-                                                // paint is dropped — and only while a
-                                                // hover-held freeze is outstanding: a
-                                                // drag's freeze waits for the drag's
-                                                // own mouse-up, and with nothing held
-                                                // the mark alone is all it takes, so a
-                                                // repaint while the pointer is
-                                                // elsewhere defers nothing. Out of the
-                                                // test build: the test window's
-                                                // platform cannot simulate the hover
-                                                // state, so its paints would report
-                                                // the pointer gone and release every
-                                                // freeze the tests engage.
+                                                // paint is dropped — and only while
+                                                // a hover-held freeze is outstanding,
+                                                // in either view: the flat order's,
+                                                // or the grouped sections', which
+                                                // freeze under every order, Manual
+                                                // included. A drag's freeze waits
+                                                // for the drag's own mouse-up, in
+                                                // either view, and with nothing
+                                                // held the mark alone is all it
+                                                // takes, so a repaint while the
+                                                // pointer is elsewhere defers
+                                                // nothing. Out of the test build:
+                                                // the test window's platform cannot
+                                                // simulate the hover state, so its
+                                                // paints would report the pointer
+                                                // gone and release every freeze the
+                                                // tests engage.
                                                 #[cfg(all(target_os = "windows", not(test)))]
                                                 if !window.is_window_hovered() {
                                                     let report = workspace_for_bounds
                                                         .update(cx, |this, _| {
                                                             this.workspace_order_pointer_left();
-                                                            this.workspace_order_view.holds()
+                                                            (this.workspace_order_view.holds()
+                                                                || !this
+                                                                    .grouped_view
+                                                                    .holds_nothing())
                                                                 && !this
                                                                     .workspace_order_view
+                                                                    .drag_active()
+                                                                && !this
+                                                                    .grouped_view
                                                                     .drag_active()
                                                         })
                                                         .unwrap_or(false);
@@ -2181,6 +2192,105 @@ pub(super) mod tests {
         );
         cx.update(|_, cx| workspace.update(cx, |ws, cx| ws.workspace_order_drag_ended(false, cx)));
         assert_eq!(drawn(&cx), vec![1, 0], "the drag's end releases the freeze");
+    }
+
+    /// Under Manual order the flat view never freezes, but the grouped
+    /// sections do — an agent's state moves a row between sections on
+    /// its own, whatever orders the rows inside them — so the Windows
+    /// report has to release the grouped freeze too: reading the flat
+    /// view alone, the report would defer nothing under Manual and the
+    /// sections would stay held until the pointer came back into the
+    /// window, exactly while the user works elsewhere, which is when
+    /// the grouping matters most. Like the sorted-order test above, the
+    /// report is driven directly: the paint that delivers it is
+    /// compiled out of the test build.
+    #[gpui::test]
+    fn a_window_reporting_the_pointer_gone_releases_the_grouped_freeze_under_manual(
+        cx: &mut TestAppContext,
+    ) {
+        use gentle_core::workspace_groups::{GroupStatus, WorkspaceGroupBy};
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        use crate::features::workspace::workspace_group;
+        let (workspace, mut cx) = sorted_vertical_workspace(
+            cx,
+            vec![
+                Space::new("A".into(), std::env::temp_dir()),
+                Space::new("B".into(), std::env::temp_dir()),
+            ],
+            WorkspaceOrder::Manual,
+        );
+        cx.update(|_, cx| {
+            cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status));
+        });
+        // A pane in A whose flags can flip to waiting: the status
+        // change the sections have to follow once the freeze releases.
+        // Its flags alone decide A's section — a pane no server lists,
+        // the terminal here, never reads a tone.
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.open_tab(
+                    PaneKind::Terminal,
+                    std::env::temp_dir(),
+                    None,
+                    None,
+                    window,
+                    cx,
+                );
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let sections = |cx: &VisualTestContext| {
+            workspace.read_with(cx, |ws, cx| {
+                let products = ws.fresh_workspace_products(cx);
+                ws.drawn_group_sections(&products, cx)
+                    .into_iter()
+                    .map(|section| (section.status, section.spaces))
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(
+            sections(&cx),
+            vec![(GroupStatus::Idle, vec![0, 1])],
+            "both workspaces idle draw one Idle section"
+        );
+        // The pointer moves onto the tab sidebar: under Manual the flat
+        // order holds nothing, but the grouped sections freeze.
+        let panel = cx
+            .debug_bounds("tabs-slide-row")
+            .expect("the vertical tab panel")
+            .center();
+        cx.simulate_mouse_move(panel, None, Modifiers::none());
+        cx.run_until_parked();
+        // Behind the freeze A's pane turns waiting: the frozen sections
+        // keep the row where it froze.
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, _| {
+                let pane = ws.spaces[0].tabs[0].leaves()[0];
+                ws.panes.get_mut(&pane).unwrap().needs_you = true;
+            })
+        });
+        assert_eq!(
+            sections(&cx),
+            vec![(GroupStatus::Idle, vec![0, 1])],
+            "the grouped freeze holds the sections under the pointer"
+        );
+        // The window reports the pointer gone — the report each paint
+        // delivers on Windows — and the grouped freeze releases with
+        // it: the flat view holds nothing under Manual, so reading it
+        // alone would leave the sections held.
+        cx.update(|_, cx| workspace.update(cx, |ws, cx| ws.workspace_order_window_unhovered(cx)));
+        assert_eq!(
+            sections(&cx),
+            vec![
+                (GroupStatus::NeedsYou, vec![0]),
+                (GroupStatus::Idle, vec![1])
+            ],
+            "the report releases the grouped freeze the exit event never would"
+        );
     }
 
     /// The compact rail gaps the drawn positions, not the saved indices:
