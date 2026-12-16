@@ -615,6 +615,13 @@ fn replace_lone_surrogates(raw: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
     while at < bytes.len() {
+        // An escaped backslash: two bytes, and what follows them is no
+        // escape of this string's.
+        if bytes[at..].starts_with(b"\\\\") {
+            out.extend_from_slice(&bytes[at..at + 2]);
+            at += 2;
+            continue;
+        }
         let code = escape_at(&bytes[at..]);
         let pair = code.is_some_and(|code| {
             HIGH.contains(&code)
@@ -1717,6 +1724,43 @@ mod tests {
                 "\u{1f600}".to_string()
             ])),
             "the lone escape is replaced, the pair beside it stays"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Inside a JSON string, `\\` is one backslash and what follows is six
+    /// plain characters, not an escape: the repair must leave it alone, or
+    /// it rewrites a tombstone that was never broken.
+    #[test]
+    fn an_escaped_backslash_before_a_surrogate_spelling_is_not_an_escape() {
+        assert_eq!(
+            replace_lone_surrogates(r#""a\\ud83db""#),
+            r#""a\\ud83db""#,
+            "an escaped backslash followed by the spelling of an escape stays"
+        );
+        assert_eq!(
+            replace_lone_surrogates(r#""a\\\ud83db""#),
+            r#""a\\\ufffdb""#,
+            "a real lone escape after an escaped backslash is repaired"
+        );
+
+        let root = temp("escaped-backslash");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join(HIDDEN), r#"["a\\ud83db", "\ud83dabc"]"#).unwrap();
+        let expected = HashSet::from(["a\\ud83db".to_string(), "\u{fffd}abc".to_string()]);
+        assert_eq!(
+            read_hidden(&root),
+            Hidden::Trusted(expected.clone()),
+            "the literal key is kept as it is, the lone escape is repaired"
+        );
+        hide(&root, "prompt").unwrap();
+        let Hidden::Trusted(hidden) = read_hidden(&root) else {
+            panic!("trusted")
+        };
+        assert_eq!(hidden.len(), 3);
+        assert!(
+            hidden.contains("a\\ud83db") && hidden.contains("\u{fffd}abc"),
+            "a hide after the repair writes both keys back unchanged: {hidden:?}"
         );
         fs::remove_dir_all(&root).unwrap();
     }
