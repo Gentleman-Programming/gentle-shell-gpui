@@ -617,23 +617,156 @@ fn link(
 ) {
     let (from, to) = reading;
     let candidate: String = line.text[from..to].iter().collect();
-    let key = match against {
-        Some(root) => format!("{candidate}\0{}", root.display()),
-        None => candidate.clone(),
+    let mut ask = |candidate: &str| {
+        let key = match against {
+            Some(root) => format!("{candidate}\0{}", root.display()),
+            None => candidate.to_string(),
+        };
+        seen.entry(key)
+            .or_insert_with(|| probe(candidate, folders, home))
+            .clone()
     };
-    let found = seen
-        .entry(key)
-        .or_insert_with(|| probe(&candidate, folders, home))
-        .clone();
+    // S9: a line a tool prints after the path is read from the suffix, which
+    // is no part of the path: the path without it is probed, and the suffix's
+    // cells are the link's. A path the suffix leaves whole (a file so named)
+    // is probed as written.
+    let stripped = suffix(&line.text, from, to).map(|suffix| {
+        (
+            candidate[..candidate.len() - suffix.cut].to_string(),
+            suffix,
+        )
+    });
+    let (found, to) = match stripped.as_ref().and_then(|(path, suffix)| {
+        ask(path).map(|found| {
+            (
+                Some((found.0, Some(suffix.line), found.2)),
+                to - suffix.cut + suffix.len,
+            )
+        })
+    }) {
+        Some(found) => found,
+        None => (ask(&candidate), to),
+    };
     let Some((path, number, dir)) = found else {
         return;
     };
+    // S9: a line a tool prints before the path (httpd, gfortran, Octave).
+    let number = number.or_else(|| line_before(&line.text[..from]));
     spans.push(LinkSpan {
         path,
         line: number,
         dir,
         parts: runs(&line.cells[from..to]),
     });
+}
+
+/// S9 (Orca's `withEnclosedLineSuffix`): `(12` or `[12` at a reading's end,
+/// which the path took as path characters, and the column and the bracket
+/// or parenthesis that follow: MSBuild `path(12, 5):`, TSLint `path[12, 5]:`,
+/// `path(12)`.
+static PAREN_OPENED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\(\d+$").unwrap());
+static PAREN_CLOSED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:, ?(\d+))?\)(:)?").unwrap());
+static BRACKET_OPENED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[\d+$").unwrap());
+static BRACKET_CLOSED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:, ?(\d+))?\](:)?").unwrap());
+/// S9: the same after a reading that stopped before the parenthesis (a bare
+/// name: `notes.md(3, 4)`).
+static OPENED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\((\d+)(?:, ?(\d+))?\)(:)?").unwrap());
+/// S9 (Orca's `withToolLineSuffix`): `path: line 3`, `path: line 3, col 5`,
+/// `path on line 3` (Babel, JSHint, PHP); the digits end a word.
+static TOOL_LINE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:: ?| on | )line (\d+)(?:,? col(?:umn)? (\d+))?(?:([^\p{L}\p{M}\p{N}_])|$)")
+        .unwrap()
+});
+/// S9: `Line: 3 Column: 5` after the path, with or without a colon: MATLAB's
+/// `File: a.m Line: 3 Column: 5`, `path: Line: 3 Column: 5`.
+static LINE_COLUMN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:: ?| )Line: (\d+) Column: (\d+)(?:([^\p{L}\p{M}\p{N}_])|$)").unwrap()
+});
+/// S9 (Orca's `withRustDoctestLine`): rustdoc's `path - Item::name (line 12)`
+/// and `path - (line 12)`.
+static RUSTDOC: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^ - (?:\S+ )?\(line (\d+)\)").unwrap());
+/// S9 (Orca's `withLineBeforePath`): the line a tool prints before the path,
+/// just before it: httpd `Syntax error on line 12 of path`, gfortran `At
+/// line 12 of file path`, Octave `near line 12 of file path` and `near line
+/// 12, column 5 in file path`, BibTeX `-- line 12 of file path`.
+static BEFORE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:Syntax error on line (\d+) of |(?:At |near |-- ?)line (\d+) of file '?|near line (\d+), column \d+ in file '?)$",
+    )
+    .unwrap()
+});
+
+/// S9: a line a tool prints after a path (Orca's line-suffix readers): how
+/// many characters of the reading's end belong to the suffix, how many
+/// characters after the reading it holds (the link's cells), and the line.
+/// The column is dropped: a link has a line alone. None when no reader
+/// reads one.
+struct Suffix {
+    cut: usize,
+    len: usize,
+    line: u32,
+}
+
+/// A line number: positive digits.
+fn line_of(digits: &str) -> Option<u32> {
+    digits.parse::<u32>().ok().filter(|line| *line > 0)
+}
+
+/// S9: the suffix of the reading `(from, to)` of `text`, as `Suffix` says.
+fn suffix(text: &[char], from: usize, to: usize) -> Option<Suffix> {
+    let path: String = text[from..to].iter().collect();
+    let rest: String = text[to..].iter().collect();
+    for (opened, closed) in [
+        (&*PAREN_OPENED, &*PAREN_CLOSED),
+        (&*BRACKET_OPENED, &*BRACKET_CLOSED),
+    ] {
+        if let Some(opened) = opened.find(&path) {
+            let closed = closed.captures(&rest)?;
+            let digits = &path[opened.start() + 1..];
+            return Some(Suffix {
+                cut: opened.as_str().len(),
+                len: opened.end() + closed[0].chars().count() - opened.start(),
+                line: line_of(digits)?,
+            });
+        }
+    }
+    let whole = |m: &regex::Captures<'_>, line: usize| {
+        Some(Suffix {
+            cut: 0,
+            len: m[0].chars().count(),
+            line: line_of(&m[line])?,
+        })
+    };
+    if let Some(m) = OPENED.captures(&rest) {
+        return whole(&m, 1);
+    }
+    // The last group is the character the digits end at: no part of the link.
+    let read = |pattern: &Regex| {
+        let m = pattern.captures(&rest)?;
+        // The last group is the character the digits end at: no part of the link.
+        let end = m.get(3).map_or(m[0].len(), |after| after.start());
+        Some(Suffix {
+            len: rest[..end].chars().count(),
+            ..whole(&m, 1)?
+        })
+    };
+    read(&TOOL_LINE)
+        .or_else(|| read(&LINE_COLUMN))
+        .or_else(|| RUSTDOC.captures(&rest).and_then(|m| whole(&m, 1)))
+}
+
+/// S9: the line printed just before a path that has none of its own.
+fn line_before(before: &[char]) -> Option<u32> {
+    let before: String = before.iter().collect();
+    let m = BEFORE.captures(&before)?;
+    [1, 2, 3]
+        .into_iter()
+        .filter_map(|group| m.get(group))
+        .find_map(|digits| line_of(digits.as_str()))
 }
 
 /// What a row that starts without a space offers to the row above it: its
@@ -1840,5 +1973,140 @@ mod tests {
         assert!(linked("\"just words\"", &dir).is_empty());
         assert!(linked("\"My Files/b.txt\"", &dir).is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The links of one line in `cwd`, whole: their lines and their cells.
+    fn found(text: &str, cwd: &PathBuf) -> Vec<LinkSpan> {
+        let mut seen = HashMap::new();
+        spans(
+            &[line(text)],
+            std::slice::from_ref(cwd),
+            None,
+            None,
+            &mut seen,
+        )
+        .to_vec()
+    }
+
+    /// S9: an enclosed line and column after a path (MSBuild, TSLint,
+    /// kotlinc): `(l, c)`, `(l,c)`, `[l, c]`, `[l,c]:` and `(l)`. The path
+    /// is probed without the suffix, the column is dropped, and the suffix's
+    /// cells are the link's.
+    #[test]
+    fn an_enclosed_line_and_column_after_a_path_is_its_line() {
+        let dir = folder("enclosed", &["src/a.rs", "notes.md"]);
+        for (text, path, line, cells) in [
+            ("see src/a.rs(12, 5)", "src/a.rs", 12, (4, 15)),
+            ("src/a.rs(12,5)", "src/a.rs", 12, (0, 14)),
+            ("src/a.rs[12, 5]", "src/a.rs", 12, (0, 15)),
+            ("src/a.rs[12,5]: x", "src/a.rs", 12, (0, 15)),
+            ("src/a.rs(12)", "src/a.rs", 12, (0, 12)),
+            ("at notes.md(3, 4) now", "notes.md", 3, (3, 14)),
+        ] {
+            let spans = found(text, &dir);
+            assert_eq!(spans.len(), 1, "{text}");
+            assert_eq!(spans[0].path, dir.join(path), "{text}");
+            assert_eq!(spans[0].line, Some(line), "{text}");
+            assert_eq!(spans[0].parts, [(0, cells.0, cells.1)], "{text}");
+        }
+        for text in ["see src/missing.rs(12, 5)", "see src/missing.rs[12, 5]:"] {
+            assert!(found(text, &dir).is_empty(), "{text}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S9: the line before the path (httpd, gfortran, Octave, BibTeX):
+    /// `Syntax error on line N of path`, `At line N of file path`, `near
+    /// line N of file path`, `-- line N of file path`, and `near line N,
+    /// column M in file path` (the column dropped).
+    #[test]
+    fn a_line_printed_before_the_path_is_its_line() {
+        let dir = folder("before", &["src/a.rs"]);
+        for (head, line) in [
+            ("Syntax error on line 12 of ", 12),
+            ("At line 12 of file ", 12),
+            ("near line 12 of file ", 12),
+            ("-- line 12 of file ", 12),
+            ("near line 12, column 5 in file ", 12),
+        ] {
+            let text = format!("{head}src/a.rs");
+            let spans = found(&text, &dir);
+            assert_eq!(spans.len(), 1, "{text}");
+            assert_eq!(spans[0].path, dir.join("src/a.rs"), "{text}");
+            assert_eq!(spans[0].line, Some(line), "{text}");
+            assert_eq!(spans[0].parts, [(0, head.chars().count(), 8)]);
+        }
+        assert!(
+            found("At line 12 of file src/missing.rs", &dir).is_empty(),
+            "the path must exist"
+        );
+        assert_eq!(
+            found("on line 12 of src/a.rs", &dir)[0].line,
+            None,
+            "a line a listed tool did not print"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S9: rustdoc's doc tests (`path - Item::name (line N)`, `path -
+    /// (line N)`) and Babel, JSHint, PHP and MATLAB (`path: line N, col M`,
+    /// `path on line N`, `path: Line: N Column: M`): the suffix is read
+    /// after the path and its cells are the link's.
+    #[test]
+    fn a_rustdoc_or_babel_line_after_a_path_is_its_line() {
+        let dir = folder("rustdoc", &["src/lib.rs", "src/a.js", "index.php", "a.m"]);
+        for (text, path, line, from) in [
+            ("src/lib.rs - (line 12)", "src/lib.rs", 12, 0),
+            (
+                "src/lib.rs - some::Item::name (line 12)",
+                "src/lib.rs",
+                12,
+                0,
+            ),
+            ("src/a.js: line 3, col 5", "src/a.js", 3, 0),
+            ("error in src/a.js on line 3", "src/a.js", 3, 9),
+            ("index.php on line 3", "index.php", 3, 0),
+            ("src/a.js: Line: 3 Column: 5", "src/a.js", 3, 0),
+            ("File: a.m Line: 3 Column: 5", "a.m", 3, 6),
+        ] {
+            let spans = found(text, &dir);
+            assert_eq!(spans.len(), 1, "{text}");
+            assert_eq!(spans[0].path, dir.join(path), "{text}");
+            assert_eq!(spans[0].line, Some(line), "{text}");
+            assert_eq!(
+                spans[0].parts,
+                [(0, from, text.chars().count() - from)],
+                "the whole text, {text}"
+            );
+        }
+        assert!(
+            found("src/missing.js: line 3, col 5", &dir).is_empty(),
+            "the path must exist"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S9: the suffix after a reading is read alone, with no disk: the
+    /// column is dropped, the digits end at a word's end, and what is not
+    /// one of these forms is no suffix.
+    #[test]
+    fn a_line_suffix_is_read_after_the_reading_alone() {
+        let read = |text: &str, path: &str| {
+            let chars: Vec<char> = text.chars().collect();
+            suffix(&chars, 0, path.chars().count())
+        };
+        let suffix = read("src/a.rs: line 3, col 5", "src/a.rs").unwrap();
+        assert_eq!((suffix.cut, suffix.len, suffix.line), (0, 15, 3));
+        assert_eq!(read("src/a.rs(12, 5)", "src/a.rs(12").unwrap().len, 7);
+        for text in [
+            "src/a.rs: line 3x",
+            "src/a.rs (29 lines)",
+            "src/a.rs:12",
+            "src/a.rs - (line 0)",
+            "src/a.rs (12, 5)",
+        ] {
+            let path = text.split([':', ' ', '-']).next().unwrap();
+            assert!(read(text, path).is_none(), "{text:?} {path:?}");
+        }
     }
 }
