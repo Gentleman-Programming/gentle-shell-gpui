@@ -315,3 +315,27 @@ test("branch literals in comments, strings and tests are ignored; an entry suppr
   assert.match(err, /hardcoded text "Pause"/);
   assert.doesNotMatch(err, /hardcoded text "Resume"/);
 });
+
+test("nested, guarded, if-let and multiline branch literals all fail", () => {
+  const sinks = [
+    ['x.child(match n { k if k > 1 => "Many", 1 => "Single", _ => "None" })', ["Many", "Single", "None"]],
+    ['x.label(if a { if b { "Inner1" } else { "Inner2" } } else { "Outer" })', ["Inner1", "Inner2", "Outer"]],
+    ['x.child(if let Some(n) = name { n } else { "Anonymous" })', ["Anonymous"]],
+    ['x.tooltip(\n        if p {\n            "Resume"\n        } else {\n            "Pause"\n        },\n    )', ["Resume", "Pause"]],
+  ];
+  for (const [sink, literals] of sinks) {
+    const { code, err } = check(project({ [UI]: `fn v() {\n    ${sink};\n}\n` }));
+    assert.equal(code, 1, sink);
+    for (const literal of literals) assert.match(err, new RegExp(`hardcoded text "${literal}"`), sink);
+  }
+});
+
+test("literals in a condition, a scrutinee or a pattern are not branch text", () => {
+  const ok = [
+    'x.child(match s { "pat" => a, _ => b })',
+    'x.child(if a { x } else if s == "cond" { y } else { z })',
+    'x.child(match "scrut" { "scrut" => a, _ => b })',
+  ];
+  const { code, err } = check(project({ [UI]: `fn v() {\n${ok.map((s) => `    ${s};`).join("\n")}\n}\n` }));
+  assert.equal(code, 0, err);
+});
