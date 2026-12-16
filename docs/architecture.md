@@ -55,7 +55,7 @@ flowchart TD
 | `profiles`: routing model, `profiles.json` format, pins, agent frontmatter, notes, the Claude account names and profile bindings of `claude-profile-accounts.json` (never its tokens) | `profiles/`: homes and agent discovery, atomic writes, saved and materialized routing, Pi settings, pin and worktree files, Make default. |
 | `hydration`: the water reminder's settings (`hydration` in the app's `settings.json`) and when the next one is due | `hydration/`: the clock from launch, the timer, saving the setting, the drops animation. |
 | `remote_host`: Remote access's setting (`remoteHost` in the app's `settings.json`: on or off, the listen address and port, the address others reach the machine by), its defaults and what a typed address or port may be; `remote_machines`: the machines this computer reaches (`machines.json`'s format, pairing a host again, a name) | `remote/`: sending the setting to this machine's server (which listens with `pi_rpc::remote::Host`, `crates/server/src/pairing.rs`), asking it for pairing codes and devices and showing its answers, the title bar's Host chip (`workspace/render.rs`); `remote/machines.rs`: pairing with a machine, reading and saving `machines.json`, keeping each machine connected; `settings/remote.rs`: the Remote access page; `shared/qr.rs`: drawing the pairing QR. |
-| `diagnostics`: a recording's lines (header, sample per tab and process tree, each tab's backend startup steps and the login `PATH` read), grouping a process table into the trees under the app, rates, file names and retention, the report that ranks a recording, and a crash log entry | `diagnostics/`: the sampler (`sysinfo`, the tabs, writing the file), each tab's `StartupClock`, `--diagnostics-report`, the panic hook that writes `crash.log` (`crash.rs`); `shared/diagnostics.rs`: the frame, render and poll counters every view calls, and the launch the startup steps count from. |
+| `diagnostics`: a recording's lines (header, sample per tab and process tree, each tab's backend startup steps and the login `PATH` read), grouping a process table into the trees under the app, rates, file names and retention, the report that ranks a recording, and a crash log entry; `crash_report`: a crash's panics and the system's report (`.ips`, `Report.wer`) as a prefilled GitHub issue link | `diagnostics/`: the sampler (`sysinfo`, the tabs, writing the file), each tab's `StartupClock`, `--diagnostics-report`, the panic hook that writes `crash.log` (`crash.rs`), the last run's crash found at launch and offered as an issue (`report.rs`); `shared/diagnostics.rs`: the frame, render and poll counters every view calls, and the launch the startup steps count from. |
 | `markdown`: where the Mermaid blocks are in a document; a sent message as the Markdown its bubble renders (`sent_message`: HTML fragments literal, line breaks kept; `trim_folded`) | `files/mermaid.rs`: drawing them with merman's CLI (installed on demand by `setup`), measured with the system sans font, light or dark theme, and swapping them for images in the file preview and the conversation (`session/view.rs`: `shown_markdown`, `markdown_view`), with the install banner where they can't be drawn yet; `session/view.rs`: the bubble (`BubbleText`, `user_bubble`), its images only from `data:` URLs and local files (`files::offline_image`). |
 | `preview`: the file pane's size limits: what loads at once, what waits for Load anyway, what never loads, what shows without syntax colors | `files/viewer.rs`: reading files and running git off the UI thread, the notice and its Load anyway button, the *Plain text* chip. |
 | `docs`: the skill's `docs-check` report, each document's standing and front-matter title | `docs/`: the Architecture docs screen, installing the skill (`gentle-shell install`), running `docs-check` with Node, listing `docs/`. |
@@ -135,6 +135,7 @@ session/
 ├── agents_dock.rs  # the docked Agents panel's body: helper list, one helper's activity (`features/agents_dock` draws the frame and follows the shown tab's agent)
 ├── builtins.rs     # command classification and capture of extension output (pure)
 ├── attachments.rs  # image validation, payload and decode cache; reading a dropped or picked path (the pure rules live in `core`'s `attachments`)
+├── voice.rs        # dictation actions: toggle, install confirmation, Esc cancel; the slice lives in `state/desktop/voice.rs` over `core`'s `voice` machine
 └── view.rs, view/  # render (see below)
 ```
 
@@ -158,10 +159,13 @@ session/
     ├── effort.rs             # effort control (thinking level) and its slider
     ├── permissions.rs        # permission mode chip and picker
     ├── dialogs.rs            # extension dialogs and their keyboard handling
+    ├── voice.rs              # dictation mic toggle and install confirmation card
     └── todo_island.rs        # todo island over the conversation
 ```
 
 `transcript_list.rs` owns the row shape, the computation of partial updates, the cache of prepared data and the GPUI list state. `view.rs` decides what content to render for each row, but does not directly modify the list's internal structure.
+
+Voice dictation is a composer toggle (mic button or `ctrl-shift-space` while the composer is focused): the `state/desktop/voice.rs` slice drives `core`'s pure `voice` machine over the desktop RPC `voice_*` methods and the `voice_update` event, capabilities-gated like supervision. Start/stop answer immediately; the one-shot transcript arrives in an event and inserts through `submit.rs`'s paste path (long text becomes a paste chip), never auto-sent. Esc cancels; the local model install (~670 MB) asks for confirmation first. The backend side is Gentle Shell's `voice` desktop-rpc domain (`docs/voice.md` in that repo).
 
 The agent tab is one drop target for both a drag from Finder and one from the file tree (`files::FileDrag`): `view.rs` follows the drag (`follow_file_drag`, since GPUI has no drag-leave hook) and veils the tab (`render_drop_veil`) while it lasts, and both payloads go through `submit.rs`'s `attach_paths`, so the rules for folders, duplicates and warnings stay in one place.
 
