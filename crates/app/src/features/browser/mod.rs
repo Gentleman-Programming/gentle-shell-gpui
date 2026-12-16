@@ -453,6 +453,81 @@ fn host_label(url: &str) -> String {
     }
 }
 
+/// What the address field opens for `input`, the way a browser's address bar
+/// reads it: an `http://` or `https://` URL as typed (scheme lowercased), a
+/// bare host (`example.com`, `localhost:3000`, `127.0.0.1/x`, `[::1]:8080`)
+/// with `https://` added, or `http://` for loopback. `None` for any other
+/// scheme (`file:`, `javascript:`, `data:`…), whitespace, or free text.
+fn normalize_address(input: &str) -> Option<String> {
+    let input = input.trim();
+    if input.is_empty() || input.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    if let Some((scheme, rest)) = input.split_once(':') {
+        let starts_alpha = scheme.starts_with(|c: char| c.is_ascii_alphabetic());
+        let scheme_chars = scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'));
+        let port = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+        let is_port = !port.is_empty() && port.chars().all(|c| c.is_ascii_digit());
+        if starts_alpha && scheme_chars && !is_port {
+            let scheme = scheme.to_ascii_lowercase();
+            let web = matches!(scheme.as_str(), "http" | "https");
+            let has_host = rest.strip_prefix("//").is_some_and(|s| !s.is_empty());
+            return (web && has_host).then(|| format!("{scheme}:{rest}"));
+        }
+    }
+    let authority = input.split(['/', '?', '#']).next().unwrap_or(input);
+    let (loopback, port) = match authority.strip_prefix('[') {
+        Some(bracketed) => {
+            let (inner, after) = bracketed.split_once(']')?;
+            let ip = inner.parse::<std::net::Ipv6Addr>().ok()?;
+            let port = match after {
+                "" => None,
+                after => Some(after.strip_prefix(':')?),
+            };
+            (ip.is_loopback(), port)
+        }
+        None => {
+            let (host, port) = match authority.split_once(':') {
+                Some((host, port)) => (host, Some(port)),
+                None => (authority, None),
+            };
+            (bare_host_is_loopback(host)?, port)
+        }
+    };
+    if port.is_some_and(|port| port.parse::<u16>().is_err()) {
+        return None;
+    }
+    let scheme = if loopback { "http" } else { "https" };
+    Some(format!("{scheme}://{input}"))
+}
+
+/// Whether a host typed without brackets is loopback: `Some(true)` for
+/// `localhost` and `127.*`, `Some(false)` for another IPv4 address or a
+/// dotted name ending in a letters-only TLD, `None` for anything else.
+fn bare_host_is_loopback(host: &str) -> Option<bool> {
+    if host.eq_ignore_ascii_case("localhost") {
+        return Some(true);
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return Some(ip.is_loopback());
+    }
+    let dns_char = |c: char| c.is_ascii_alphanumeric() || c == '-';
+    let labels: Vec<&str> = host.split('.').collect();
+    let tld = labels.last()?;
+    let named = labels.len() >= 2
+        && labels.iter().all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.chars().all(dns_char)
+        })
+        && tld.len() >= 2
+        && tld.chars().all(|c| c.is_ascii_alphabetic());
+    named.then_some(false)
+}
+
 /// The card's place when it opens: bottom-right, at the size the user last
 /// gave a floating card. Tiling scales it.
 pub fn opening_frame(cx: &App) -> floating::Frame {
@@ -731,14 +806,15 @@ impl BrowserPanel {
             if this.driven || !matches!(event, InputEvent::PressEnter { .. }) {
                 return;
             }
-            let url = input.read(cx).value();
-            if gentle_core::web_browsers::is_web_url(&url)
-                && url
-                    .parse::<wry::http::Uri>()
-                    .ok()
-                    .is_some_and(|uri| uri.host().is_some_and(|host| !host.is_empty()))
-            {
-                cx.emit(BrowserEvent::OpenAddress(url.to_string()));
+            let url = normalize_address(&input.read(cx).value()).filter(|url| {
+                gentle_core::web_browsers::is_web_url(url)
+                    && url
+                        .parse::<wry::http::Uri>()
+                        .ok()
+                        .is_some_and(|uri| uri.host().is_some_and(|host| !host.is_empty()))
+            });
+            if let Some(url) = url {
+                cx.emit(BrowserEvent::OpenAddress(url));
             } else if let Some(field) = &mut this.address_field {
                 field.invalid = true;
                 cx.notify();
@@ -1678,7 +1754,7 @@ mod tests {
 
     use super::{
         BrowserPanel, CONTEXT, CanvasNotice, PUMP_EVERY, PUMP_IDLE, RestoreCard, canvas_notice,
-        design_slug, host_label, pump_interval,
+        design_slug, host_label, normalize_address, pump_interval,
     };
 
     /// A page holding the keyboard keeps the pump at a display frame even
@@ -1889,5 +1965,92 @@ mod tests {
         assert_eq!(design_slug("http://127.0.0.1:1/tok/"), None);
         assert_eq!(host_label("http://localhost:3000/app"), "localhost:3000");
         assert_eq!(host_label("https://example.com/"), "example.com");
+    }
+
+    /// The address field reads a bare host like a browser's address bar does,
+    /// and still refuses every scheme but http(s).
+    #[test]
+    fn address_field_adds_the_scheme_to_a_bare_host() {
+        // A bare host gets https://; loopback gets http://.
+        assert_eq!(
+            normalize_address("www.google.com.ar").as_deref(),
+            Some("https://www.google.com.ar")
+        );
+        assert_eq!(
+            normalize_address("  example.com/path?q=1 ").as_deref(),
+            Some("https://example.com/path?q=1")
+        );
+        assert_eq!(
+            normalize_address("example.com:8443/x").as_deref(),
+            Some("https://example.com:8443/x")
+        );
+        assert_eq!(
+            normalize_address("10.0.0.5").as_deref(),
+            Some("https://10.0.0.5")
+        );
+        assert_eq!(
+            normalize_address("localhost:3000").as_deref(),
+            Some("http://localhost:3000")
+        );
+        assert_eq!(
+            normalize_address("LocalHost").as_deref(),
+            Some("http://LocalHost")
+        );
+        assert_eq!(
+            normalize_address("127.0.0.1:8080/x").as_deref(),
+            Some("http://127.0.0.1:8080/x")
+        );
+        assert_eq!(
+            normalize_address("[::1]:5173/").as_deref(),
+            Some("http://[::1]:5173/")
+        );
+        assert_eq!(
+            normalize_address("[2001:db8::1]").as_deref(),
+            Some("https://[2001:db8::1]")
+        );
+        // An explicit http(s) URL is kept; only its scheme is lowercased.
+        assert_eq!(
+            normalize_address("https://example.com/a").as_deref(),
+            Some("https://example.com/a")
+        );
+        assert_eq!(
+            normalize_address("HTTPS://Example.com").as_deref(),
+            Some("https://Example.com")
+        );
+        assert_eq!(
+            normalize_address("http://localhost:5173/").as_deref(),
+            Some("http://localhost:5173/")
+        );
+        // Any other scheme stays refused.
+        for refused in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,x",
+            "about:blank",
+            "chrome://settings",
+            "mailto:a@example.com",
+            "http:example.com",
+            "https://",
+        ] {
+            assert_eq!(normalize_address(refused), None, "{refused}");
+        }
+        // Whitespace, empty input, free text and malformed hosts are refused.
+        for refused in [
+            "",
+            "   ",
+            "hello world",
+            "hello",
+            "example.c0m",
+            "example.",
+            "-bad.com",
+            "user@example.com",
+            "localhost:99999",
+            "localhost:",
+            "999.1.1.1",
+            "[::1",
+            "[::1]x",
+        ] {
+            assert_eq!(normalize_address(refused), None, "{refused:?}");
+        }
     }
 }
