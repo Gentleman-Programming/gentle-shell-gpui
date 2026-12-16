@@ -201,10 +201,11 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Next / previous workspace in the order the keyboard walks (the
-    /// drawn order, or the drawn sections' own skipping the folded ones
-    /// and the rows a search hides while grouped), wrapping around; with
-    /// zero or one workspace nothing changes. A run of them walks the
+    /// Next / previous workspace in the order the keyboard walks — the
+    /// drawn sections' own skipping the folded ones and the rows a search
+    /// hides while Group by: Status, the project groups' drawn order with
+    /// Group by: None ([`Self::keyboard_workspace_walk`]) — wrapping
+    /// around; with zero or one workspace nothing changes. A run of them walks the
     /// order drawn when the run began: a visit updates the stamps the
     /// sorted orders read, so each step would otherwise re-sort the list
     /// it is walking (under Last activity, Next, Next would bounce
@@ -215,9 +216,9 @@ impl Workspace {
     /// is drawn: a fold or a compact switch (the toggle, a layout
     /// preset, or the window crossing the width that swaps the panel
     /// for the rail), and a switch between the horizontal strip and
-    /// the vertical sidebar. A change in the sidebar query or in the
-    /// navigator presentation ends the run at the step, from the live
-    /// query and the live presentation — the search filters the rows
+    /// the vertical sidebar. While grouped, a change in the sidebar
+    /// query or in the navigator presentation ends the run at the
+    /// step, from the live query and the live presentation — the search filters the rows
     /// the grouped walk holds (and its lifting folds sections again),
     /// a placement or width switch changes the order the run holds,
     /// and the step can arrive before the frame that paints the
@@ -332,10 +333,41 @@ impl Workspace {
         }
     }
 
-    /// Workspace `n` (1-based) in the order the keyboard walks (the
-    /// drawn order, or the drawn sections' own skipping the folded ones
-    /// and the rows a search hides while grouped); 9 is the last one.
-    /// Nothing happens when there is no such workspace.
+    /// Workspace indexes in the order the sidebar draws them while the
+    /// workspace order applies: the drawn order (the setting and the
+    /// freeze give it) with each project group's members together, at
+    /// its first member's place in it. Next / Previous workspace and
+    /// workspace N walk it with Group by: None — while Group by: Status
+    /// the status sections replace the project layout
+    /// ([`Self::step_workspace`], [`Self::go_to_workspace`]).
+    pub(super) fn drawn_sidebar_order(&self, cx: &App) -> Vec<usize> {
+        let drawn = self.drawn_workspace_order(cx);
+        gentle_core::workspaces::sidebar_order(
+            drawn
+                .iter()
+                .map(|&index| self.spaces[index].project_group.as_deref()),
+        )
+        .into_iter()
+        .map(|at| drawn[at])
+        .collect()
+    }
+
+    /// Workspace indexes in the order the plain list gives them, the
+    /// workspace order setting aside: a project group's members
+    /// together, at its first member's place. A drop moves in it.
+    pub(super) fn workspace_sidebar_order(&self) -> Vec<usize> {
+        gentle_core::workspaces::sidebar_order(
+            self.spaces
+                .iter()
+                .map(|space| space.project_group.as_deref()),
+        )
+    }
+
+    /// Workspace `n` (1-based) in the order the keyboard walks — the
+    /// drawn sections' own while Group by: Status, the project groups'
+    /// drawn order with Group by: None
+    /// ([`Self::keyboard_workspace_order`]); 9 is the last one. Nothing
+    /// happens when there is no such workspace.
     pub(super) fn go_to_workspace(
         &mut self,
         n: usize,
@@ -688,40 +720,28 @@ impl Workspace {
             .max_by_key(|i| self.spaces[*i].last_active)
     }
 
-    /// Drag a workspace row in the vertical sidebar to reorder workspaces.
+    /// Drag a workspace row in the vertical sidebar to reorder workspaces:
+    /// put them in `order` (`order[new_index]` is the old index).
     /// The shown workspace is tracked by identity and every
     /// workspace-indexed state is remapped (dropped when it has no new
     /// index). Open menus and the badge picker close, since they hold
-    /// workspace indexes. While the list is sorted, the drop first makes
-    /// the shown order the manual one and moves in it, so the drag works
-    /// and the list doesn't jump; the setting goes back to Manual with it.
-    pub(super) fn move_workspace(
+    /// workspace indexes. While the list is sorted, applying an order
+    /// switches the setting back to Manual with it: a drop first settles
+    /// the order the sidebar is showing as the new manual one
+    /// ([`Self::settle_drawn_order_for_drop`]), so the arrangement this
+    /// applies is the one on screen.
+    pub(super) fn apply_workspace_order(
         &mut self,
-        from: usize,
-        to: usize,
+        order: &[usize],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if from == to || from >= self.spaces.len() || to >= self.spaces.len() {
-            return;
-        }
         self.close_popups(window, cx);
         // The list is about to move: a keyboard cycle's captured order no
         // longer describes it.
         self.workspace_cycle = None;
         let sorted = workspace_order::choice(cx) != WorkspaceOrder::Manual;
-        let order = if sorted {
-            let drawn = self.drawn_workspace_order(cx);
-            // `drawn` holds every workspace, so each one's place in it is
-            // known: the drag moves in the order shown.
-            let mut place = vec![0; self.spaces.len()];
-            for (at, &index) in drawn.iter().enumerate() {
-                place[index] = at;
-            }
-            gentle_core::workspaces::drag_while_sorted(&drawn, place[from], place[to])
-        } else {
-            gentle_core::workspaces::reorder_workspaces(self.spaces.len(), from, to)
-        };
+        let order: Vec<usize> = order.to_vec();
         let remap = gentle_core::workspaces::workspace_index_remap(&order);
 
         let mut old: Vec<Option<Space>> = self.spaces.drain(..).map(Some).collect();
@@ -1099,6 +1119,23 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    fn grouping_a_folder_targets_its_new_or_existing_workspace(cx: &mut TestAppContext) {
+        let folder = Folder::new("group-folder");
+        let root = folder.0.clone();
+        with_workspace(cx, spaces(&["A"]), 0, move |ws, window, cx| {
+            for group in ["P", "Q"] {
+                ws.show_folder(root.clone(), window, cx);
+                ws.assign_workspace_to_group(ws.current, group, cx);
+                assert_eq!(ws.spaces.len(), 2);
+                assert_eq!(ws.spaces[0].project_group, None);
+                assert_eq!(ws.spaces[ws.current].root, root);
+                assert_eq!(ws.spaces[ws.current].project_group.as_deref(), Some(group));
+                ws.switch_workspace(0, window, cx);
+            }
+        });
+    }
+
     fn spaces(names: &[&str]) -> Vec<Space> {
         names
             .iter()
@@ -1340,6 +1377,83 @@ mod tests {
                 assert_eq!(ws.current, 0);
                 ws.go_to_workspace(3, window, cx);
                 assert_eq!(ws.current, 2, "the third workspace is back too");
+            },
+        );
+    }
+
+    /// Group by: Status replaces the project groups' layout: with groups
+    /// saved, the keyboard walk and the switcher follow the status
+    /// sections' drawn order, none of the project clustering in it; Group
+    /// by: None brings the project groups' layout back, their membership
+    /// intact.
+    #[gpui::test]
+    fn grouped_sections_replace_the_project_groups_in_the_walk(cx: &mut TestAppContext) {
+        use crate::features::workspaces::TabLayout;
+        use gentle_core::workspace_groups::WorkspaceGroupBy;
+
+        use crate::features::workspace::workspace_group;
+        cx.update(|cx| {
+            cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status));
+        });
+        with_workspace(
+            cx,
+            spaces(&["working", "needs", "idle"]),
+            0,
+            |ws, window, cx| {
+                // The saved list holds a project group, G, with the working
+                // and the idle workspace in it, apart.
+                ws.spaces[0].project_group = Some("G".into());
+                ws.spaces[2].project_group = Some("G".into());
+                // The grouped walk belongs to the expanded sidebar, so
+                // the fixture draws vertical tabs.
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+                // A waiting pane in "needs", a running one in "working".
+                for (at, needs_you, running) in [(1, true, false), (0, false, true)] {
+                    ws.switch_workspace(at, window, cx);
+                    ws.open_tab(
+                        PaneKind::Terminal,
+                        std::env::temp_dir(),
+                        None,
+                        None,
+                        window,
+                        cx,
+                    );
+                    let panes: Vec<_> = ws.spaces[at].tabs.iter().flat_map(Tab::leaves).collect();
+                    let pane = ws.panes.get_mut(&panes[0]).unwrap();
+                    pane.needs_you = needs_you;
+                    pane.running = running;
+                }
+                ws.switch_workspace(2, window, cx);
+                // The sections draw Needs you (needs), Working (working),
+                // Idle (idle): the walk and the switcher follow them, not
+                // the project group's clustering of working with idle.
+                assert_eq!(ws.keyboard_workspace_order(window, cx), vec![1, 0, 2]);
+                let rows: Vec<usize> = ws.workspace_rows(cx).iter().map(|r| r.index).collect();
+                assert_eq!(rows, vec![1, 0, 2], "the switcher follows the sections");
+                ws.on_next_workspace(&NextWorkspace, window, cx);
+                assert_eq!(ws.current, 1, "idle's next wraps to the needs-you one");
+                ws.go_to_workspace(1, window, cx);
+                assert_eq!(ws.current, 1, "the first row is the needs-you one");
+                ws.go_to_workspace(2, window, cx);
+                assert_eq!(ws.current, 0, "the second row is the working one");
+                // Group by: None brings the project groups back: G's
+                // members cluster at the first member's place, the walk,
+                // the switcher and the steps follow it, and the membership
+                // the sections never touched is intact.
+                cx.set_global(workspace_group::Choice(WorkspaceGroupBy::None));
+                assert_eq!(ws.drawn_sidebar_order(cx), vec![0, 2, 1]);
+                assert_eq!(ws.spaces[0].project_group.as_deref(), Some("G"));
+                assert_eq!(ws.spaces[2].project_group.as_deref(), Some("G"));
+                assert_eq!(ws.spaces[1].project_group, None);
+                let rows: Vec<usize> = ws.workspace_rows(cx).iter().map(|r| r.index).collect();
+                assert_eq!(rows, vec![0, 2, 1], "the switcher follows the groups");
+                ws.on_next_workspace(&NextWorkspace, window, cx);
+                assert_eq!(
+                    ws.current, 2,
+                    "working's next is the idle one, its group neighbour"
+                );
+                ws.go_to_workspace(2, window, cx);
+                assert_eq!(ws.current, 2, "the second drawn one is the idle one");
             },
         );
     }
@@ -3394,10 +3508,11 @@ mod tests {
         cx.update(|cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Opened)));
         with_workspace(cx, vec![b, a, c], 0, |ws, window, cx| {
             assert_eq!(ws.drawn_workspace_order(cx), vec![1, 0, 2]);
-            // Drag B (saved index 0) onto C (saved index 2): the shown order
-            // A, B, C becomes the manual one and the move applies in it,
-            // giving A, C, B.
-            ws.move_workspace(0, 2, window, cx);
+            // Drag B (saved index 0) onto C (saved index 2), as the
+            // sidebar's drop handler hands the indices over: the shown
+            // order A, B, C becomes the manual one first, then the move
+            // lands in it, giving A, C, B.
+            ws.drop_workspace_on_row(0, 2, window, cx);
             let names: Vec<&str> = ws.spaces.iter().map(|s| s.name.as_str()).collect();
             assert_eq!(names, ["A", "C", "B"]);
             // The shown workspace moved with its workspace.
@@ -4555,7 +4670,16 @@ mod tests {
 
         // Badge… hands the menu's occlusion over to the picker: the rows
         // keep holding, and the leave with them.
-        cx.update(|window, cx| ws.update(cx, |ws, cx| ws.open_badge_picker(0, inside, window, cx)));
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.open_badge_picker(
+                    super::super::badge::BadgeTarget::Workspace(0),
+                    inside,
+                    window,
+                    cx,
+                )
+            })
+        });
         assert_eq!(drawn(&cx), vec![0, 1, 2], "the handover keeps the freeze");
 
         // Dismissed outside: the held leave applies at last — no hover

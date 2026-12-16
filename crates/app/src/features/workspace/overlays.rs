@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::shared::language;
+use gentle_core::workspace_groups::WorkspaceGroupBy;
 
 /// The keymap pop-up: a new one replaces the previous one.
 struct KeymapToast;
@@ -93,10 +94,18 @@ impl Workspace {
     }
 
     /// Every workspace as the switcher lists it, with what its agents do,
-    /// in the order they are drawn ([`workspace_order`]).
+    /// in the order they are drawn ([`workspace_order`]) — while Group by
+    /// is Status, the status sections' own
+    /// ([`Workspace::drawn_grouped_order`]), the project groups' layout
+    /// the sections replace never reaching it.
     pub(super) fn workspace_rows(&self, cx: &App) -> Vec<WorkspaceRow> {
         let detached = self.detached_sessions(cx);
-        self.drawn_workspace_order(cx)
+        let drawn = if workspace_group::choice(cx) == WorkspaceGroupBy::Status {
+            self.drawn_grouped_order(cx)
+        } else {
+            self.drawn_sidebar_order(cx)
+        };
+        drawn
             .into_iter()
             .map(|index| {
                 let space = &self.spaces[index];

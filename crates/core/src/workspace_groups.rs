@@ -6,6 +6,12 @@
 //! (`workspaceGroupFolded`) and the identity-keyed freeze
 //! ([`FrozenSections`], over `workspaces::FrozenOrder`) that keeps the
 //! rows from moving while the pointer is over the sidebar.
+//!
+//! While Status is on, the sections replace the sidebar's project-group
+//! layout — no project header or fold, no workspace drag, the keyboard,
+//! the numbered shortcuts and the switcher following the sections'
+//! order — and each workspace keeps its project membership untouched, so
+//! Group by: None brings the project groups' layout back.
 
 use serde_json::Value;
 

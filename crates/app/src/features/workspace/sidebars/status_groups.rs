@@ -7,6 +7,11 @@
 //! over the sidebar nothing moves: the sections freeze by identity
 //! (each keeping the workspaces it froze with, by id), as the drawn
 //! order does ([`gentle_core::workspace_groups::FrozenSections`]).
+//! While the sections draw they replace the project groups' layout —
+//! no project header or fold among them — and the keyboard, the
+//! numbered shortcuts and the switcher follow the order the sections
+//! draw; Group by: None brings the project groups back, each
+//! workspace's membership intact.
 
 use super::machines::Detached;
 use super::*;

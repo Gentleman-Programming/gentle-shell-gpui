@@ -163,6 +163,7 @@ pub fn run(
         workspace::workspace_order::init(cx);
         workspace::workspace_group::init(cx);
         crate::features::diagnostics::start(cx);
+        crate::features::diagnostics::report::init(cx);
 
         let key_messages = bind_keys(cx);
         cx.on_action(|_: &ZoomIn, cx| step_interface_size(interface_size::bigger, cx));
@@ -234,6 +235,8 @@ pub fn run(
         })
         .expect("failed to open the Gentle Shell window");
         let workspace = built.expect("open_window ran its build closure");
+        // The last run crashed: offer to report it.
+        crate::features::diagnostics::report::offer(handle, cx);
         // ⌘Q / Ctrl+Q and the menu's Quit ask first too. A key's action
         // arrives while the window is busy dispatching it: ask after.
         let quitting = workspace.downgrade();

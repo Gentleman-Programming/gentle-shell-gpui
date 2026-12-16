@@ -8,11 +8,16 @@
 //! counts them in a corner badge and names them on hover. The choice is the
 //! navigator's own folding, saved with the workspace and open by default.
 //! A session's row opens it; only the current workspace has the button to
-//! add one.
+//! add one. While Group by: Status the rail keeps these plain tiles — the
+//! status sections replace the project groups' layout, so no project
+//! header draws here; Group by: None draws the project groups' headers
+//! and their members' tiles.
 
 use super::super::menu::WorkspaceMenuSource;
 use super::*;
+use crate::features::workspace::workspace_group;
 use crate::shared::language;
+use gentle_core::workspace_groups::WorkspaceGroupBy;
 
 // Tiles are smaller than the rail and centered in it, so the column keeps
 // a margin on each side and a badge on a tile's corner stays inside it.
@@ -41,7 +46,51 @@ fn compact_agent_status(running: bool, needs_you: bool, reduce_motion: bool) -> 
     }
 }
 
+/// One thing the compact rail draws: a workspace's tile, or a project
+/// group's header with the members it folds.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum RailEntry<'a> {
+    Space(usize),
+    Group {
+        name: &'a str,
+        members: Vec<usize>,
+        expanded: bool,
+    },
+}
+
 impl Workspace {
+    /// What the rail draws, top to bottom ([`RailEntry`]): the project
+    /// groups' headers and their members' tiles. While Group by: Status
+    /// the status sections replace the project groups' layout, so the
+    /// rail keeps its plain tiles — no group header, the flat drawn
+    /// order — exactly as it drew before the project groups existed.
+    pub(super) fn rail_entries(&self, cx: &App) -> Vec<RailEntry<'_>> {
+        if workspace_group::choice(cx) == WorkspaceGroupBy::Status {
+            return self
+                .sidebar_spaces(cx)
+                .into_iter()
+                .map(|space| RailEntry::Space(space.index))
+                .collect();
+        }
+        self.sidebar_project_sections(cx)
+            .iter()
+            .flat_map(|section| {
+                let members = section.visible_members(&self.collapsed_project_groups, false);
+                let header = match section {
+                    ProjectSection::Workspace(_) => None,
+                    ProjectSection::Group { name, members: all } => Some(RailEntry::Group {
+                        name,
+                        members: all.clone(),
+                        expanded: !members.is_empty(),
+                    }),
+                };
+                header
+                    .into_iter()
+                    .chain(members.iter().copied().map(RailEntry::Space))
+            })
+            .collect()
+    }
+
     pub(super) fn render_compact_sidebar(
         &self,
         can_expand: bool,
@@ -60,8 +109,25 @@ impl Workspace {
             .px(rems(RAIL_INSET / 16.))
             .gap_1();
 
-        for (position, space) in self.sidebar_spaces(cx).into_iter().enumerate() {
-            let index = space.index;
+        let spaces = self.sidebar_spaces(cx);
+        for (position, entry) in self.rail_entries(cx).into_iter().enumerate() {
+            let index = match entry {
+                RailEntry::Space(index) => index,
+                RailEntry::Group {
+                    name,
+                    members,
+                    expanded,
+                } => {
+                    list = list
+                        .child(self.project_group_row(name, &members, &spaces, expanded, true, cx));
+                    continue;
+                }
+            };
+            // `spaces` is drawn order ([`Self::sidebar_spaces`]), not
+            // indexed by workspace: find the drawn entry for `index`.
+            let Some(space) = spaces.iter().find(|entry| entry.index == index) else {
+                continue;
+            };
             let color = space.mark.hue();
             let tabs = self.sidebar_tabs(index, cx);
             let open = self.sidebar_space_open(index);

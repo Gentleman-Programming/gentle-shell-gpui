@@ -8,6 +8,8 @@ use std::cell::{Cell, RefCell};
 use super::super::tab_panel::NavigatorPresentation;
 use super::*;
 use crate::features::palette::TabRow;
+use crate::features::workspace::workspace_group;
+use gentle_core::workspace_groups::WorkspaceGroupBy;
 
 actions!(
     tab_list,
@@ -163,18 +165,46 @@ impl Workspace {
     /// and only the sections' rows, never the flat fallback the
     /// workspace shortcuts take when every section is folded: tab
     /// browsing highlights and opens only tabs the sidebar draws, and a
-    /// folded section draws no row at all.
+    /// folded section draws no row at all. With Group by: None the
+    /// project groups' layout draws instead: the project sections'
+    /// members, a collapsed group's rows off screen.
     fn listed_tabs(&self, window: &Window, cx: &App) -> Vec<TabEntry> {
         let searching = self.searching(cx);
         let spaces = match self.grouped_keyboard_spaces(window, cx) {
             Some(walked) => walked,
-            None => self.drawn_workspace_order(cx),
+            None if workspace_group::choice(cx) == WorkspaceGroupBy::Status => {
+                // The compact rail draws no sections while grouped, so
+                // its rows keep the flat drawn order.
+                self.drawn_workspace_order(cx)
+            }
+            None => self
+                .sidebar_project_sections(cx)
+                .iter()
+                .flat_map(|section| self.section_members(section, searching))
+                .copied()
+                .collect(),
         };
         spaces
             .into_iter()
             .filter(|space| searching || self.sidebar_space_listed(*space))
             .flat_map(|space| self.accordion_tabs(space, cx))
             .collect()
+    }
+
+    /// The workspaces a sidebar section draws. A folded group still draws
+    /// the shown workspace while its tabs are browsed, so the highlight can
+    /// start on the visible tab.
+    pub(super) fn section_members<'a>(
+        &self,
+        section: &'a ProjectSection<'_>,
+        searching: bool,
+    ) -> &'a [usize] {
+        let browsing_current =
+            self.tab_list.browsing() && section.visible_members(&[], true).contains(&self.current);
+        section.visible_members(
+            &self.collapsed_project_groups,
+            searching || browsing_current,
+        )
     }
 
     /// Whether a workspace's tabs are drawn: it is open, or it is the shown
@@ -246,10 +276,17 @@ impl Workspace {
     }
 
     /// Every workspace's tabs, for the palette, then this machine's
-    /// sessions no tab holds, under the workspace the sidebar lists them in.
+    /// sessions no tab holds, under the workspace the sidebar lists them in
+    /// — the status sections' drawn order while Group by: Status
+    /// ([`Workspace::drawn_grouped_order`]), the project groups' layout's
+    /// with Group by: None.
     pub(in super::super) fn palette_tabs(&self, cx: &App) -> Vec<TabRow> {
-        let tabs = self
-            .drawn_workspace_order(cx)
+        let order = if workspace_group::choice(cx) == WorkspaceGroupBy::Status {
+            self.drawn_grouped_order(cx)
+        } else {
+            self.drawn_sidebar_order(cx)
+        };
+        let tabs = order
             .into_iter()
             .flat_map(|space| self.sidebar_tabs(space, cx))
             .map(|tab| TabRow {
@@ -746,6 +783,38 @@ mod tests {
         assert_eq!(shown(&ws, cx), 13);
     }
 
+    /// Tab browsing walks the workspaces as the Accordion draws them: a
+    /// group's members together under its header, none of them while the
+    /// group is folded.
+    #[::gpui::test]
+    fn tab_browsing_follows_project_groups(cx: &mut TestAppContext) {
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        ws.update(cx, |ws, _| {
+            let mut grouped = Space::new("A2".into(), std::env::temp_dir());
+            grouped.tabs = vec![saved(31)];
+            grouped.project_group = Some("A".into());
+            ws.spaces.push(grouped);
+            ws.spaces[0].project_group = Some("A".into());
+        });
+        draw(cx);
+        let listed = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                ws.read_with(cx, |ws, cx| {
+                    ws.listed_tabs(window, cx)
+                        .iter()
+                        .map(|t| t.id)
+                        .collect::<Vec<_>>()
+                })
+            })
+        };
+        // Stored A1, solo, A2; drawn A1, A2 under group A, then solo.
+        assert_eq!(listed(&ws, cx), vec![11, 12, 31, 21, 22]);
+        ws.update(cx, |ws, cx| ws.toggle_sidebar_project("A", cx));
+        draw(cx);
+        assert_eq!(listed(&ws, cx), vec![21, 22]);
+    }
+
     /// Activity in a folded workspace keeps no row: nothing can scroll its
     /// list later when it opens again somewhere else.
     #[::gpui::test]
@@ -1176,6 +1245,160 @@ mod tests {
             assert!(!ws.sidebar_space_listed(0));
             assert!(ws.spaces.iter().all(|s| !s.sidebar_expanded));
         });
+    }
+
+    /// The shown workspace inside a folded group opens only while browsing,
+    /// so the highlight starts on its shown tab and Enter stays there.
+    #[::gpui::test]
+    fn browsing_starts_on_the_shown_tab_in_a_folded_group(cx: &mut TestAppContext) {
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        ws.update(cx, |ws, _| {
+            for space in &mut ws.spaces {
+                space.project_group = Some("G".into());
+                space.sidebar_expanded = false;
+            }
+            ws.collapsed_project_groups = vec!["G".into()];
+        });
+        press(cx, "ctrl-alt-w");
+        assert_eq!(highlighted(&ws, cx), Some(11));
+        press(cx, "enter");
+        ws.read_with(cx, |ws, _| assert_eq!(ws.current, 0));
+        assert_eq!(shown(&ws, cx), 11);
+    }
+
+    /// The switcher and the palette's tabs list workspaces as the sidebar
+    /// draws them, even when the saved order has a group's members apart.
+    #[::gpui::test]
+    fn palette_lists_follow_the_drawn_order(cx: &mut TestAppContext) {
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        ws.update(cx, |ws, _| {
+            let mut third = Space::new("C".into(), std::env::temp_dir());
+            third.tabs = [31].map(saved).into();
+            ws.spaces.push(third);
+            // Saved A(G), B, C(G): drawn A, C, B.
+            ws.spaces[0].project_group = Some("G".into());
+            ws.spaces[2].project_group = Some("G".into());
+        });
+        ws.read_with(cx, |ws, cx| {
+            let names: Vec<_> = ws.workspace_rows(cx).into_iter().map(|r| r.name).collect();
+            assert_eq!(names, ["A", "C", "B"]);
+            let tabs: Vec<_> = ws.palette_tabs(cx).into_iter().map(|t| t.id).collect();
+            assert_eq!(tabs, [11, 12, 31, 21, 22]);
+        });
+    }
+
+    /// Group by: Status replaces the project groups' layout: with groups
+    /// saved, the switcher's rows and the palette's tabs follow the status
+    /// sections' drawn order, no project clustering in them; Group by:
+    /// None brings the project groups' order back.
+    #[::gpui::test]
+    fn the_switcher_follows_the_sections_not_the_project_groups(cx: &mut TestAppContext) {
+        use gentle_core::workspace_groups::WorkspaceGroupBy;
+
+        use crate::features::workspace::workspace_group;
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        ws.update(cx, |ws, _| {
+            let mut third = Space::new("C".into(), std::env::temp_dir());
+            third.tabs = [31].map(saved).into();
+            ws.spaces.push(third);
+            // Saved A(G), B, C(G): the project layout draws A, C, B.
+            ws.spaces[0].project_group = Some("G".into());
+            ws.spaces[2].project_group = Some("G".into());
+        });
+        // A works; B needs you; C stays idle.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.activate(0, window, cx);
+                if let Some(pane) = ws.focused_pane() {
+                    ws.panes.get_mut(&pane).unwrap().running = true;
+                }
+                ws.switch_workspace(1, window, cx);
+                ws.activate(0, window, cx);
+                if let Some(pane) = ws.focused_pane() {
+                    ws.panes.get_mut(&pane).unwrap().needs_you = true;
+                }
+                ws.switch_workspace(0, window, cx);
+            })
+        });
+        cx.update(|_, cx| {
+            cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status));
+        });
+        draw(cx);
+        ws.read_with(cx, |ws, cx| {
+            // The sections draw Needs you (B), Working (A), Idle (C).
+            let names: Vec<_> = ws.workspace_rows(cx).into_iter().map(|r| r.name).collect();
+            assert_eq!(names, ["B", "A", "C"], "the switcher follows the sections");
+            let tabs: Vec<_> = ws.palette_tabs(cx).into_iter().map(|t| t.id).collect();
+            assert_eq!(tabs, [21, 22, 11, 12, 31], "the palette's tabs too");
+        });
+        // Group by: None: the project groups' layout returns, membership
+        // intact.
+        cx.update(|_, cx| {
+            cx.set_global(workspace_group::Choice(WorkspaceGroupBy::None));
+        });
+        draw(cx);
+        ws.read_with(cx, |ws, cx| {
+            let names: Vec<_> = ws.workspace_rows(cx).into_iter().map(|r| r.name).collect();
+            assert_eq!(names, ["A", "C", "B"]);
+            let tabs: Vec<_> = ws.palette_tabs(cx).into_iter().map(|t| t.id).collect();
+            assert_eq!(tabs, [11, 12, 31, 21, 22]);
+        });
+    }
+
+    /// The compact rail draws no project group while Group by: Status is
+    /// on — the status sections replace the project layout — and Group
+    /// by: None draws the groups again, a group's members together.
+    #[::gpui::test]
+    fn the_rail_draws_no_project_groups_while_grouped(cx: &mut TestAppContext) {
+        use super::compact::RailEntry;
+        use gentle_core::workspace_groups::WorkspaceGroupBy;
+
+        use crate::features::workspace::workspace_group;
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        ws.update(cx, |ws, _| {
+            let mut third = Space::new("C".into(), std::env::temp_dir());
+            third.tabs = [31].map(saved).into();
+            ws.spaces.push(third);
+            ws.spaces[0].project_group = Some("G".into());
+            ws.spaces[2].project_group = Some("G".into());
+        });
+        let entries =
+            |ws: &Entity<Workspace>, cx: &mut VisualTestContext, expected: &[RailEntry]| {
+                ws.read_with(cx, |ws, cx| assert_eq!(ws.rail_entries(cx), expected));
+            };
+        // Group by: None: G's header, its members, then B.
+        entries(
+            &ws,
+            cx,
+            &[
+                RailEntry::Group {
+                    name: "G",
+                    members: vec![0, 2],
+                    expanded: true,
+                },
+                RailEntry::Space(0),
+                RailEntry::Space(2),
+                RailEntry::Space(1),
+            ],
+        );
+        // Group by: Status: plain tiles in the drawn order, no group
+        // header.
+        cx.update(|_, cx| {
+            cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status));
+        });
+        entries(
+            &ws,
+            cx,
+            &[
+                RailEntry::Space(0),
+                RailEntry::Space(1),
+                RailEntry::Space(2),
+            ],
+        );
     }
 
     /// With no list on screen the palette lists the tabs and the layout

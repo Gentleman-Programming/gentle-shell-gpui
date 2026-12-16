@@ -210,6 +210,20 @@ impl Workspace {
         self.keyboard_workspace_walk(window, cx).0
     }
 
+    /// Every workspace in the order the drawn status sections hold them,
+    /// flattened — a folded section's workspaces stay in it, the
+    /// switcher lists every workspace ([`Workspace::workspace_rows`],
+    /// [`Workspace::palette_tabs`]), only in the order the sections
+    /// draw, frozen by identity while the pointer is over the sidebar
+    /// like the rows themselves.
+    pub(super) fn drawn_grouped_order(&self, cx: &App) -> Vec<usize> {
+        let products = self.fresh_workspace_products(cx);
+        self.drawn_group_sections(&products, cx)
+            .iter()
+            .flat_map(|section| section.spaces.iter().copied())
+            .collect()
+    }
+
     /// [`Self::keyboard_workspace_order`] beside the drawn section each
     /// of the walked rows sits in, as (row, section) pairs — the
     /// capture a Next / Previous run holds with the walk
@@ -221,6 +235,11 @@ impl Workspace {
     /// only folded away — instead of stopping with nothing left to
     /// walk; a search that leaves no row keeps the empty walk,
     /// because the flat order would name a workspace the search hid.
+    /// With Group by: None the walk is the project groups' drawn
+    /// order ([`Self::drawn_sidebar_order`]) — the compact rail's
+    /// tiles included — and the compact rail while grouped keeps the
+    /// flat drawn order, the status sections replacing the project
+    /// layout there too.
     /// While no panel draws — horizontal tabs, the navigator hidden,
     /// a window too narrow for it — the freezes hold nothing the
     /// keyboard can follow: the fresh order is walked, the one the
@@ -239,10 +258,40 @@ impl Workspace {
                 (walked, sections)
             }
             _ if self.navigator_presentation(window, cx) == NavigatorPresentation::None => {
-                (self.fresh_workspace_products(cx).order, Vec::new())
+                (self.fresh_keyboard_order(cx), Vec::new())
             }
-            _ => (self.drawn_workspace_order(cx), Vec::new()),
+            _ if choice(cx) == WorkspaceGroupBy::Status => {
+                // The compact rail draws no sections while grouped, so its
+                // tiles keep the flat drawn order — the status sections
+                // replace the project groups' layout, none of its
+                // clustering reaching the rail.
+                (self.drawn_workspace_order(cx), Vec::new())
+            }
+            // Group by: None: the project groups' layout draws, and the
+            // keyboard follows it — the same order the sidebar's rows,
+            // the switcher's and the chip's follow.
+            _ => (self.drawn_sidebar_order(cx), Vec::new()),
         }
+    }
+
+    /// The fresh order the keyboard walks while no panel draws — the
+    /// one the next frame draws, the freezes holding nothing it can
+    /// follow: with Group by: None the project groups' clustering of
+    /// the fresh workspace order, with Group by: Status the fresh order
+    /// itself, the sections replacing the project layout.
+    fn fresh_keyboard_order(&self, cx: &App) -> Vec<usize> {
+        let drawn = self.fresh_workspace_products(cx).order;
+        if choice(cx) == WorkspaceGroupBy::Status {
+            return drawn;
+        }
+        gentle_core::workspaces::sidebar_order(
+            drawn
+                .iter()
+                .map(|&index| self.spaces[index].project_group.as_deref()),
+        )
+        .into_iter()
+        .map(|at| drawn[at])
+        .collect()
     }
 
     /// The workspace a Next / Previous step goes to from the current

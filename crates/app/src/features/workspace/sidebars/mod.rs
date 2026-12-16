@@ -7,6 +7,7 @@ use super::tab_panel::TabMenu;
 use super::*;
 use crate::shared::button::ActionButton;
 use crate::shared::language;
+use gentle_core::workspaces::{ProjectSection, project_sections};
 
 mod accordion;
 mod bots;
@@ -186,6 +187,28 @@ impl SpaceEntry {
     }
 }
 
+/// What a project group's header shows about its `members` (workspace
+/// indexes): whether any of their agents works or needs you, and — while
+/// the group is folded — whether it holds the current workspace (a folded
+/// group shows the current workspace's highlight for it). The sidebar's
+/// rows (`spaces`) are in drawn order, not indexed by workspace, so each
+/// member resolves by its index, as the rows under the header do.
+fn group_header_activity(
+    members: &[usize],
+    spaces: &[SpaceEntry],
+    expanded: bool,
+) -> (bool, bool, bool) {
+    let member = |index: usize| spaces.iter().find(|entry| entry.index == index);
+    let any = |test: fn(&SpaceEntry) -> bool| {
+        members.iter().any(|&index| member(index).is_some_and(test))
+    };
+    (
+        any(|entry| entry.activity.working > 0),
+        any(|entry| entry.activity.needs_you > 0),
+        !expanded && any(|entry| entry.current),
+    )
+}
+
 /// The navigator's name for a pane kind.
 pub(super) fn pane_kind_name(kind: PaneKind, cx: &App) -> String {
     let key = match kind {
@@ -288,6 +311,213 @@ impl Workspace {
                 }
             })
             .collect()
+    }
+
+    fn sidebar_project_sections(&self, cx: &App) -> Vec<ProjectSection<'_>> {
+        // The sections follow the drawn order ([`Self::drawn_sidebar_order`]);
+        // `project_sections` names a group's members by their place in the
+        // sequence it walked, so each one maps back to its workspace.
+        let drawn = self.drawn_sidebar_order(cx);
+        project_sections(
+            drawn
+                .iter()
+                .map(|&index| self.spaces[index].project_group.as_deref()),
+        )
+        .into_iter()
+        .map(|section| match section {
+            ProjectSection::Workspace(at) => ProjectSection::Workspace(drawn[at]),
+            ProjectSection::Group { name, members } => ProjectSection::Group {
+                name,
+                members: members.iter().map(|&at| drawn[at]).collect(),
+            },
+        })
+        .collect()
+    }
+
+    fn toggle_sidebar_project(&mut self, name: &str, cx: &mut Context<Self>) {
+        if self
+            .collapsed_project_groups
+            .iter()
+            .any(|entry| entry == name)
+        {
+            self.collapsed_project_groups.retain(|entry| entry != name);
+        } else {
+            self.collapsed_project_groups.push(name.to_string());
+        }
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    /// A project group's header: chevron, its badge or logo, name and
+    /// activity (seen even folded). A click folds it; right-click or the menu
+    /// button opens the group's menu; the plus opens a folder into it;
+    /// dropping a workspace on it adds that workspace.
+    fn project_group_row(
+        &self,
+        name: &str,
+        members: &[usize],
+        spaces: &[SpaceEntry],
+        expanded: bool,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let title: SharedString = name.to_string().into();
+        let hover: SharedString = format!("sidebar-project-{title}").into();
+        let (working, needs_you, holds_current) = group_header_activity(members, spaces, expanded);
+        let mark = Mark::group(name, self.project_group_style(name));
+        let renaming = self.renaming_group(name);
+        let add_tooltip: SharedString = language::text(cx, "workspace.group.new_workspace").into();
+        let menu_tooltip: SharedString = language::text(cx, "workspace.group.menu").into();
+        let action = |id: &'static str, icon: IconName, tooltip: SharedString| {
+            h_flex()
+                .id(SharedString::from(format!("{id}-{title}")))
+                .flex_none()
+                .size(rems(22. / 16.))
+                .justify_center()
+                .rounded_md()
+                .cursor_pointer()
+                .invisible()
+                .group_hover(hover.clone(), |s| s.visible())
+                .hover(|d| d.bg(ui::surface_hover()))
+                .child(Icon::new(icon).xsmall().text_color(ui::muted()))
+                .tooltip(move |window, cx| ui::tooltip(tooltip.clone()).build(window, cx))
+        };
+        let (menu_name, add_name, drop_name, toggle_name, right_name) = (
+            title.clone(),
+            title.clone(),
+            title.clone(),
+            title.clone(),
+            title.clone(),
+        );
+        h_flex()
+            .id(hover.clone())
+            .group(hover.clone())
+            .relative()
+            .flex_none()
+            .rounded_md()
+            .h(rems(26. / 16.))
+            .gap_1p5()
+            .when(compact, |d| d.w(rems(28. / 16.)).justify_center())
+            .when(!compact, |d| d.w_full().min_w_0().pl(rems(4. / 16.)).pr_2())
+            .cursor_pointer()
+            .when(holds_current, |d| d.bg(ui::raised()))
+            .hover(|d| d.bg(ui::surface_hover()))
+            .when(!self.popups_open(), |d| {
+                let title = title.clone();
+                d.tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_sidebar_project(toggle_name.as_ref(), cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.open_project_menu(right_name.to_string(), event.position, window, cx);
+                }),
+            )
+            // Padded like a workspace row's chevron, so both line up.
+            .when(!compact, |d| {
+                d.child(
+                    h_flex().flex_none().px_1().child(
+                        Icon::new(if expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .xsmall()
+                        .text_color(ui::faint()),
+                    ),
+                )
+            })
+            .child(super::badge::workspace_avatar(&mark))
+            .when(!compact, |d| {
+                d.map(|d| {
+                    if renaming {
+                        d.child(self.group_rename_input(cx))
+                    } else {
+                        d.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(rems(ui::SIDEBAR_TEXT_SIZE / 16.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ui::fg())
+                                .child(title.clone()),
+                        )
+                    }
+                })
+            })
+            .children(
+                expanded_agent_status(working, needs_you, cx.reduce_motion()).map(|dot| {
+                    if compact {
+                        dot.absolute().top(px(-2.)).right(px(-2.))
+                    } else {
+                        dot
+                    }
+                }),
+            )
+            .when(!compact, |d| {
+                d.child(
+                    action("project-add", IconName::Plus, add_tooltip.clone())
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.add_workspace_to_group(add_name.to_string(), window, cx);
+                        })),
+                )
+                .child(
+                    action("project-menu", IconName::Ellipsis, menu_tooltip.clone()).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.open_project_menu(
+                                menu_name.to_string(),
+                                event.position,
+                                window,
+                                cx,
+                            );
+                        }),
+                    ),
+                )
+            })
+            // The rail has no room for the field: it floats beside the tile.
+            .when(compact && renaming, |d| {
+                d.child(
+                    deferred(
+                        anchored().snap_to_window_with_margin(px(8.)).child(
+                            h_flex()
+                                .occlude()
+                                .ml(rems(32. / 16.))
+                                .w(rems(180. / 16.))
+                                .p_1()
+                                .rounded_md()
+                                .bg(ui::popover_bg())
+                                .border_1()
+                                .border_color(ui::border())
+                                .child(self.group_rename_input(cx)),
+                        ),
+                    )
+                    .with_priority(1),
+                )
+            })
+            .drag_over::<WorkspaceDrag>(|style, _, _, _| style.bg(ui::petal().opacity(0.18)))
+            .on_drop(cx.listener(move |this, drag: &WorkspaceDrag, window, cx| {
+                // Resolve the dragged workspace by its id against the live
+                // list: the index it began the drag with may belong to
+                // another workspace by the drop, and the drop cancels
+                // rather than group whatever a stale index points at.
+                let Some(from) = this
+                    .spaces
+                    .iter()
+                    .position(|candidate| candidate.id == drag.id)
+                else {
+                    return;
+                };
+                this.drop_workspace_on_group(from, drop_name.as_ref(), window, cx);
+            }))
+            .into_any_element()
     }
 
     /// The machine (its key) whose session a tab follows: such a tab lists
@@ -604,5 +834,49 @@ impl Workspace {
                     this.on_new_terminal_tab(&NewTerminalTab, window, cx)
                 }),
             ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // `super::*` brings gpui's `test` too.
+    use core::prelude::v1::test;
+
+    /// A sidebar row as drawn, with only what a group header reads: its
+    /// workspace `index`, its agents' activity, whether it is the current
+    /// workspace.
+    fn entry(index: usize, working: usize, needs_you: usize, current: bool) -> SpaceEntry {
+        let space = Space::new(format!("w{index}"), std::env::temp_dir());
+        SpaceEntry {
+            index,
+            name: space.name.clone().into(),
+            mark: Mark::of(&space),
+            current,
+            activity: Activity { working, needs_you },
+            tabs: 0,
+        }
+    }
+
+    /// A group header shows its own members' activity: the sidebar's rows
+    /// are drawn order, not indexed by workspace, so a group whose members
+    /// sit at drawn places other than their indexes still resolves each
+    /// member to its own row — as the accordion rows below the header do.
+    #[test]
+    fn a_group_header_reads_its_own_members_activity() {
+        // Saved A(g), B, C(g) with the drawn order B, A, C: the members'
+        // indexes (0, 2) point at drawn places neither holds.
+        let spaces = vec![
+            entry(1, 0, 0, false), // B, drawn first
+            entry(0, 0, 1, true),  // A: needs you, current
+            entry(2, 1, 0, false), // C: working
+        ];
+        let (working, needs_you, holds_current) = group_header_activity(&[0, 2], &spaces, false);
+        assert!(working, "member C's agent works");
+        assert!(needs_you, "member A's agent needs you");
+        assert!(holds_current, "member A is the current workspace");
+        // An unfolded group never takes the current workspace's highlight.
+        let (_, _, holds_current) = group_header_activity(&[0, 2], &spaces, true);
+        assert!(!holds_current);
     }
 }
