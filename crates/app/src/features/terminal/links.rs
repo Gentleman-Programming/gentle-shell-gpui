@@ -15,14 +15,170 @@ use rio_vt::crosswords::square::Square;
 
 use super::card::{LogicalLine, link_lines, runs, spans_key};
 
-/// How long the disk's answer about a candidate stands: a repaint never
-/// asks the disk; a file made after it was asked is a link within this.
-const RECHECK: Duration = Duration::from_secs(5);
+/// S11 (orca-hyperlinks T8; Orca's `terminal-path-exists-cache.ts`): how
+/// long a miss stands. A hit never expires; a file made after a miss is a
+/// link at the first scan after this.
+const MISS_TTL: Duration = Duration::from_secs(10);
+/// S11: the answers kept at most, as Orca's cache keeps them: over it, the
+/// least recently read or written goes first.
 const MAX_SEEN: usize = 1024;
 
 /// What the disk said of a candidate: where it points, and whether it is
 /// a folder.
 type Found = (PathBuf, Option<u32>, bool);
+
+/// The disk's answer about a candidate, and when a miss was asked: a hit
+/// never expires, so it has no time.
+#[derive(Clone, Debug)]
+struct Answer {
+    found: Option<Found>,
+    asked: Option<Instant>,
+    /// The last read or write that touched it: at the cap, the least goes.
+    touched: u64,
+}
+
+impl Answer {
+    /// Whether the answer stands at `now` (S11): a hit always, a miss for
+    /// `MISS_TTL` after it was asked.
+    fn stands(&self, now: Instant) -> bool {
+        self.found.is_some()
+            || self
+                .asked
+                .is_some_and(|at| now.saturating_duration_since(at) < MISS_TTL)
+    }
+}
+
+/// The disk's answers about the candidates the frames named (S11; Orca's
+/// `terminal-path-exists-cache.ts`), per folder set. A pane's defers: a
+/// candidate without a standing answer goes into one batch per scan, asked
+/// off the UI thread by [`ask`], and is no link until its answers are
+/// stored. One made for a frame without an executor (a test's) asks on
+/// the calling thread instead.
+pub(super) struct Seen {
+    answers: HashMap<String, Answer>,
+    /// The time of the scan reading the answers.
+    now: Instant,
+    /// The candidates of the batches asked off the thread, not yet answered.
+    in_flight: Vec<String>,
+    /// The candidates the scan so far found no standing answer for.
+    missing: Vec<String>,
+    /// Whether the disk is asked on the calling thread.
+    blocking: bool,
+    touched: u64,
+}
+
+impl Default for Seen {
+    /// A pane's cache: the disk is asked off the UI thread.
+    fn default() -> Self {
+        Self {
+            answers: HashMap::new(),
+            now: Instant::now(),
+            in_flight: Vec::new(),
+            missing: Vec::new(),
+            blocking: false,
+            touched: 0,
+        }
+    }
+}
+
+impl Seen {
+    /// A cache that asks the disk on the calling thread: for a frame built
+    /// without an executor, as a test's is.
+    #[cfg(test)]
+    fn blocking() -> Self {
+        Self {
+            blocking: true,
+            ..Self::default()
+        }
+    }
+
+    /// A new folder set names other paths (S11): no answer stands, and
+    /// no batch is in flight.
+    fn clear(&mut self) {
+        self.answers.clear();
+        self.in_flight.clear();
+        self.missing.clear();
+    }
+
+    /// A scan reading the answers starts at `now`.
+    fn at(&mut self, now: Instant) -> &mut Self {
+        self.now = now;
+        self.missing.clear();
+        self
+    }
+
+    /// The disk's answer about `key` that stands, or `None` when there is
+    /// none: then the candidate is asked, on the calling thread, or in the
+    /// batch of this scan (S11). A read counts as a touch, as a write does.
+    fn answer(&mut self, key: String, folders: &[PathBuf], home: Option<&Path>) -> Option<Found> {
+        self.touched += 1;
+        let known = self
+            .answers
+            .get_mut(&key)
+            .map(|answer| {
+                answer.touched = self.touched;
+                answer.clone()
+            })
+            .filter(|answer| answer.stands(self.now));
+        if let Some(found) = known.map(|answer| answer.found) {
+            return found;
+        }
+        if self.blocking {
+            let found = probe_key(&key, folders, home);
+            self.keep(key, found.clone());
+            return found;
+        }
+        if !self.missing.contains(&key) && !self.in_flight.contains(&key) {
+            self.missing.push(key);
+        }
+        None
+    }
+
+    /// The candidates the scan waits for, one batch (S11; Orca's
+    /// `terminal-path-existence-batch.ts`): each once, and none still in
+    /// flight from an earlier batch.
+    fn batch(&mut self) -> Vec<String> {
+        let batch = std::mem::take(&mut self.missing);
+        self.in_flight.extend(batch.iter().cloned());
+        batch
+    }
+
+    /// The answers of a batch, asked at `now`: each under its candidate.
+    fn store(&mut self, answers: Vec<(String, Option<Found>)>, now: Instant) {
+        for (key, found) in answers {
+            self.in_flight.retain(|waiting| *waiting != key);
+            self.keep_at(key, found, now);
+        }
+    }
+
+    fn keep(&mut self, key: String, found: Option<Found>) {
+        self.keep_at(key, found, self.now);
+    }
+
+    /// An answer goes in as the most recently touched; over the cap, the
+    /// least recently touched goes out (S11, Orca's LRU).
+    fn keep_at(&mut self, key: String, found: Option<Found>, now: Instant) {
+        self.touched += 1;
+        let asked = found.is_none().then_some(now);
+        self.answers.insert(
+            key,
+            Answer {
+                found,
+                asked,
+                touched: self.touched,
+            },
+        );
+        if self.answers.len() > MAX_SEEN
+            && let Some(oldest) = self
+                .answers
+                .iter()
+                .min_by_key(|(_, answer)| answer.touched)
+                .map(|(key, _)| key.clone())
+        {
+            self.answers.remove(&oldest);
+        }
+    }
+}
 
 /// A path the visible rows name, and the cells they draw it on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,8 +218,8 @@ impl LinkSpan {
     }
 }
 
-/// The links of the last frame: looked for again only when the rows or
-/// the shell's folder change, or the disk's answers are up.
+/// The links of the last frame: looked for again when the rows or the
+/// folders change, or when a batch of the disk's answers is stored (S11).
 #[derive(Default)]
 pub(super) struct Links {
     key: Option<u64>,
@@ -75,60 +231,86 @@ pub(super) struct Links {
     /// The repository root of the first folder inside one (S6), found
     /// again only when the folders change.
     root: Option<PathBuf>,
-    at: Option<Instant>,
-    seen: HashMap<String, Option<Found>>,
+    seen: Seen,
     spans: Vec<LinkSpan>,
 }
 
 impl Links {
     /// Links read in the folder `cwd` alone (none without one): a frame's
-    /// starting point, for a test.
+    /// starting point, for a test, which has no executor to ask the disk
+    /// on: its frames ask on the calling thread.
     #[cfg(test)]
     pub(super) fn in_folder(cwd: Option<PathBuf>) -> Self {
         Self {
             folders: cwd.into_iter().collect(),
+            seen: Seen::blocking(),
             ..Default::default()
         }
     }
 
     /// The links of `rows`: looked for again when the rows or the folders
-    /// change, or when the disk's answers are up.
+    /// change, or since a batch of the disk's answers was stored.
     pub(super) fn get(&mut self, rows: &[Row<Square>]) -> &[LinkSpan] {
         let key = spans_key(rows, &[]);
-        let fresh = self.at.is_some_and(|at| at.elapsed() < RECHECK);
-        if self.key == Some(key) && fresh && self.asked_in == self.folders {
-            return &self.spans;
+        if self.key != Some(key) || self.asked_in != self.folders {
+            self.scan(&link_lines(rows), Instant::now());
+            self.key = Some(key);
         }
-        // Other folders name other paths; answers that are up are asked
-        // again. The repository root belongs to the folders.
+        &self.spans
+    }
+
+    /// The links of `lines`, read at `now` (S11): those the disk's standing
+    /// answers make; the other candidates are the scan's batch, for the
+    /// pane to ask off the UI thread.
+    fn scan(&mut self, lines: &[LogicalLine], now: Instant) -> &[LinkSpan] {
+        // Other folders name other paths: no answer stands, and no batch
+        // asked under them comes back. The repository root belongs to the
+        // folders.
         if self.asked_in != self.folders {
             self.root = self
                 .folders
                 .iter()
                 .find_map(|folder| repository_root(folder));
-        }
-        if self.asked_in != self.folders || !fresh {
-            self.seen.clear();
-        }
-        if self.seen.len() >= MAX_SEEN {
             self.seen.clear();
         }
         self.asked_in = self.folders.clone();
-        self.at = Some(Instant::now());
         self.spans = if self.folders.is_empty() {
             Vec::new()
         } else {
             spans(
-                &link_lines(rows),
+                lines,
                 &self.folders,
                 self.root.as_ref(),
                 dirs::home_dir().as_deref(),
-                &mut self.seen,
+                self.seen.at(now),
             )
         };
-        self.key = Some(key);
         &self.spans
     }
+
+    /// The candidates the last scan found no standing answer for (S11):
+    /// one batch, each once, to ask off the UI thread with [`ask`] under
+    /// the pane's folders.
+    pub(super) fn batch(&mut self) -> Vec<String> {
+        self.seen.batch()
+    }
+
+    /// The answers of a batch asked under `folders` at `now` (S11): kept,
+    /// and the next frame is read again. A batch asked under other folders
+    /// than the pane's now names other paths: dropped.
+    pub(super) fn store(
+        &mut self,
+        answers: Vec<(String, Option<Found>)>,
+        folders: &[PathBuf],
+        now: Instant,
+    ) {
+        if self.folders != folders {
+            return;
+        }
+        self.seen.store(answers, now);
+        self.key = None;
+    }
+
     /// The link the pointer clicked, as the last frame found it.
     pub(super) fn span(&self, index: usize) -> Option<LinkSpan> {
         self.spans.get(index).cloned()
@@ -842,15 +1024,16 @@ fn repository_root(folder: &Path) -> Option<PathBuf> {
 }
 
 /// The links of `lines` under `folders`, and under the repository's `root`
-/// for the readings of a diff's header: each reading that names something
-/// on disk, with the cells it is drawn on. `seen` is the disk's answer to
-/// each candidate asked before.
+/// for the readings of a diff's header: each reading the disk says names
+/// something, with the cells it is drawn on. `seen` is the disk's answers
+/// to the candidates asked before (S11): a candidate without one is no
+/// link yet.
 pub(super) fn spans(
     lines: &[LogicalLine],
     folders: &[PathBuf],
     root: Option<&PathBuf>,
     home: Option<&Path>,
-    seen: &mut HashMap<String, Option<Found>>,
+    seen: &mut Seen,
 ) -> Vec<LinkSpan> {
     let mut spans = Vec::new();
     // Each line is read once: its links as written are its own links, and
@@ -905,10 +1088,7 @@ pub(super) fn spans(
             }
             let word: String = line.text[from..to + usize::from(colon)].iter().collect();
             let joined = format!("{word}{}", head.text);
-            let found = seen
-                .entry(joined.clone())
-                .or_insert_with(|| probe(&joined, folders, home))
-                .clone();
+            let found = seen.answer(joined, folders, home);
             let Some((path, number, dir)) = found else {
                 continue;
             };
@@ -947,10 +1127,11 @@ pub(super) fn spans(
     spans
 }
 
-/// A candidate, the line's `reading` `(from, to)`, as a link when it exists
-/// on disk in one of `folders`. The disk's answers are kept by candidate; one
-/// read under `against` (the repository's root) is kept under that base too,
-/// so the same words read under the pane's folders are another candidate.
+/// A candidate, the line's `reading` `(from, to)`, as a link when the disk
+/// says it exists in one of `folders`. The disk's answers are kept by the
+/// candidate's key; one read under `against` (the repository's root) has
+/// its own, so the same words read under the pane's folders are another
+/// candidate.
 fn link(
     spans: &mut Vec<LinkSpan>,
     line: &LogicalLine,
@@ -958,19 +1139,11 @@ fn link(
     folders: &[PathBuf],
     against: Option<&Path>,
     home: Option<&Path>,
-    seen: &mut HashMap<String, Option<Found>>,
+    seen: &mut Seen,
 ) {
     let (from, to) = reading;
     let candidate: String = line.text[from..to].iter().collect();
-    let mut ask = |candidate: &str| {
-        let key = match against {
-            Some(root) => format!("{candidate}\0{}", root.display()),
-            None => candidate.to_string(),
-        };
-        seen.entry(key)
-            .or_insert_with(|| probe(candidate, folders, home))
-            .clone()
-    };
+    let mut ask = |candidate: &str| seen.answer(key(candidate, against), folders, home);
     // S9: a line a tool prints after the path is read from the suffix, which
     // is no part of the path: the path without it is probed, and the suffix's
     // cells are the link's. A path the suffix leaves whole (a file so named)
@@ -1245,6 +1418,51 @@ fn follows(next: &LogicalLine, line: &LogicalLine) -> bool {
     )
 }
 
+/// S6, S11: a candidate's key in the cache: one read under the repository's
+/// `against` is kept apart from the same words read under the pane's folders.
+fn key(candidate: &str, against: Option<&Path>) -> String {
+    match against {
+        Some(root) => format!("{candidate}\0{}", root.display()),
+        None => candidate.to_string(),
+    }
+}
+
+/// A key of the cache again: the candidate, and the folder it is read
+/// under alone (the repository's root), if any.
+fn unkey(key: &str) -> (&str, Option<PathBuf>) {
+    key.split_once('\0')
+        .map_or((key, None), |(candidate, root)| {
+            (candidate, Some(PathBuf::from(root)))
+        })
+}
+
+/// S11: what a candidate's cache key points to: the candidate, read in the
+/// pane's folders, or in the repository's root alone when the key says so.
+fn probe_key(key: &str, folders: &[PathBuf], home: Option<&Path>) -> Option<Found> {
+    let (candidate, root) = unkey(key);
+    let root = root.as_ref().map(std::slice::from_ref);
+    probe(candidate, root.unwrap_or(folders), home)
+}
+
+/// S11 (Orca's `terminal-path-existence-batch.ts`): the disk's answers
+/// about a `batch` of candidates, read under `folders` and `home`: the work
+/// of one scan, to run off the UI thread. A plain function, with nothing of
+/// the pane: the answers are owned data, handed back to it. The batch has
+/// each candidate once already, as the scan makes it.
+pub(super) fn ask(
+    batch: Vec<String>,
+    folders: Vec<PathBuf>,
+    home: Option<PathBuf>,
+) -> Vec<(String, Option<Found>)> {
+    batch
+        .into_iter()
+        .map(|key| {
+            let found = probe_key(&key, &folders, home.as_deref());
+            (key, found)
+        })
+        .collect()
+}
+
 /// Where `text` points: in the first of `folders` that has it. A path
 /// with its own root (`~/x`, `/x`) is read once, in the first folder. A spaced
 /// guess that is relative is also read joined to the folder (S8).
@@ -1325,7 +1543,7 @@ mod tests {
     /// What a line links, read in `cwd` and, for a diff header, against
     /// the repository's `root`.
     fn linked_at(text: &str, cwd: &PathBuf, root: Option<&PathBuf>) -> Vec<PathBuf> {
-        let mut seen = HashMap::new();
+        let mut seen = Seen::blocking();
         spans(
             &[line(text)],
             std::slice::from_ref(cwd),
@@ -1382,7 +1600,7 @@ mod tests {
         );
         let first = "~/Dev/github/gentle-shell-gpui/tmp/trace-re";
         let over = |first: &str, rest: &str| {
-            let mut seen = HashMap::new();
+            let mut seen = Seen::blocking();
             spans(
                 &[row(first, 0), row(rest, 1)],
                 std::slice::from_ref(&PathBuf::from("/nowhere")),
@@ -1505,7 +1723,7 @@ mod tests {
         let here = folder("ordered-here", &["src/main.rs", "shared.txt"]);
         let there = folder("ordered-there", &["docs/guide.md", "shared.txt"]);
         let folders = vec![here.clone(), there.clone()];
-        let mut seen = HashMap::new();
+        let mut seen = Seen::blocking();
         let found = spans(
             &[line("src/main.rs, docs/guide.md and shared.txt")],
             &folders,
@@ -1531,7 +1749,7 @@ mod tests {
     #[test]
     fn a_tilde_path_links_under_the_home_folder() {
         let home = folder("home", &["notes.txt"]);
-        let mut seen = HashMap::new();
+        let mut seen = Seen::blocking();
         let spans = spans(
             &[line("~/notes.txt")],
             std::slice::from_ref(&PathBuf::from("/nowhere")),
@@ -1564,7 +1782,7 @@ mod tests {
                 (1, 4, 1),
             ],
         };
-        let mut seen = HashMap::new();
+        let mut seen = Seen::blocking();
         let spans = spans(&[folded], std::slice::from_ref(&dir), None, None, &mut seen);
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].path, dir.join("ab/cd.rs"));
@@ -1603,7 +1821,7 @@ mod tests {
         let tail = "al/mod.rs";
         for at in [668, 6356] {
             let rest = format!(" ▎ {tail}:{at}-{}", at + 29);
-            let mut seen = HashMap::new();
+            let mut seen = Seen::blocking();
             let spans = spans(
                 &[row(&format!("{first}  ctrl+o to expand"), 0), row(&rest, 1)],
                 std::slice::from_ref(&PathBuf::from("/nowhere")),
@@ -1640,7 +1858,7 @@ mod tests {
         );
         let first = " ▎ ~/Dev/github/gentle-shell-gpui/crates/app/src/features/terminal/links.rs:";
         let rest = " ▎ 176-310";
-        let mut seen = HashMap::new();
+        let mut seen = Seen::blocking();
         let spans = spans(
             &[row(first, 0), row(rest, 1)],
             std::slice::from_ref(&PathBuf::from("/nowhere")),
@@ -1680,7 +1898,7 @@ mod tests {
             row(&format!(" ▎ {b}"), 1),
             row(&format!(" ▎ {c}"), 2),
         ];
-        let mut seen = HashMap::new();
+        let mut seen = Seen::blocking();
         let spans = spans(
             &lines,
             std::slice::from_ref(&PathBuf::from("/nowhere")),
@@ -1710,7 +1928,7 @@ mod tests {
         );
         let first = "\u{2502} ~/Dev/github/gentle-shell-gpui/crates/app/src/features/termin";
         let over = |rest: &str| {
-            let mut seen = HashMap::new();
+            let mut seen = Seen::blocking();
             spans(
                 &[row(first, 0), row(rest, 1)],
                 std::slice::from_ref(&PathBuf::from("/nowhere")),
@@ -1747,7 +1965,7 @@ mod tests {
     fn two_full_rows_that_make_no_path_are_not_a_link() {
         let dir = folder("tworows", &["src/main.rs"]);
         let over = |first: &str, rest: &str| {
-            let mut seen = HashMap::new();
+            let mut seen = Seen::blocking();
             spans(
                 &two_rows(first, rest),
                 std::slice::from_ref(&dir),
@@ -1782,7 +2000,7 @@ mod tests {
         );
         let path = "~/Dev/github/gentle-shell-gpui/tmp/trace-remove.mjs";
         let text = format!("╭─ + write {path} (29 lines) ─────────── ctrl+o to expand ╮");
-        let mut seen = HashMap::new();
+        let mut seen = Seen::blocking();
         let spans = spans(
             &[line(&text)],
             std::slice::from_ref(&PathBuf::from("/nowhere")),
@@ -1879,7 +2097,7 @@ mod tests {
                 "{text}"
             );
         }
-        let mut seen = HashMap::new();
+        let mut seen = Seen::blocking();
         let spans = spans(
             &[line("+++ b/src/main.rs:12")],
             std::slice::from_ref(&sub),
@@ -1997,7 +2215,7 @@ mod tests {
         let Some(root) = repository("onebucket", &["src/main.rs", "a/src/main.rs"]) else {
             return;
         };
-        let mut seen = HashMap::new();
+        let mut seen = Seen::blocking();
         let spans = spans(
             &[line("--- a/src/main.rs")],
             std::slice::from_ref(&root),
@@ -2054,7 +2272,7 @@ mod tests {
     #[test]
     fn a_path_glued_to_cjk_prose_links_as_its_guess() {
         let dir = folder("cjk", &["src/a.rs"]);
-        let mut seen = HashMap::new();
+        let mut seen = Seen::blocking();
         let spans = spans(
             &[line("见src/a.rs")],
             std::slice::from_ref(&dir),
@@ -2103,7 +2321,7 @@ mod tests {
         assert_eq!(linked("@src/a.ts", &dir), [dir.join("@src/a.ts")]);
         assert_eq!(linked("see (@scope/pkg)", &dir), [dir.join("@scope/pkg")]);
         assert!(linked("@src/missing.ts", &dir).is_empty());
-        let mut seen = HashMap::new();
+        let mut seen = Seen::blocking();
         let spans = spans(
             &[line("see @src/a.ts")],
             std::slice::from_ref(&dir),
@@ -2205,7 +2423,7 @@ mod tests {
     #[test]
     fn a_path_with_spaces_links_when_it_exists() {
         let dir = folder("spaced", &["docs/My Files/a.txt", "notes.md"]);
-        let mut seen = HashMap::new();
+        let mut seen = Seen::blocking();
         let first = spans(
             &[line("see docs/My Files/a.txt now")],
             std::slice::from_ref(&dir),
@@ -2224,7 +2442,7 @@ mod tests {
             linked("see notes.md and more words", &dir),
             [dir.join("notes.md")]
         );
-        let mut seen = HashMap::new();
+        let mut seen = Seen::blocking();
         let found = spans(
             &[line("docs/My Files/a.txt:12 and more")],
             std::slice::from_ref(&dir),
@@ -2249,7 +2467,7 @@ mod tests {
         let home = folder("spaced-home", &["My Files/a.txt"]);
         let path = dir.join("My Files/a.txt");
         let text = format!("at {} and more", path.display());
-        let mut seen = HashMap::new();
+        let mut seen = Seen::blocking();
         let found = spans(
             &[line(&text)],
             std::slice::from_ref(&PathBuf::from("/nowhere")),
@@ -2263,7 +2481,7 @@ mod tests {
             found[0].parts,
             [(0, 3, path.display().to_string().chars().count())]
         );
-        let mut seen = HashMap::new();
+        let mut seen = Seen::blocking();
         let first = spans(
             &[line("see ~/My Files/a.txt now")],
             std::slice::from_ref(&PathBuf::from("/nowhere")),
@@ -2317,7 +2535,7 @@ mod tests {
     fn a_quoted_path_with_spaces_links_without_the_quotes() {
         let dir = folder("quoted", &["My Files/a.txt", "My Folder/a.txt"]);
         for (text, from) in [("see \"My Files/a.txt\"", 5), ("f\"My Files/a.txt\"", 2)] {
-            let mut seen = HashMap::new();
+            let mut seen = Seen::blocking();
             let found = spans(
                 &[line(text)],
                 std::slice::from_ref(&dir),
@@ -2344,7 +2562,7 @@ mod tests {
 
     /// The links of one line in `cwd`, whole: their lines and their cells.
     fn found(text: &str, cwd: &PathBuf) -> Vec<LinkSpan> {
-        let mut seen = HashMap::new();
+        let mut seen = Seen::blocking();
         spans(
             &[line(text)],
             std::slice::from_ref(cwd),
@@ -2781,5 +2999,170 @@ mod tests {
             "a name that is not known is no reading, though it exists"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S11 (orca-hyperlinks T8; Orca's `terminal-path-exists-cache.ts`):
+    /// the disk's answers on an injected clock. A hit never expires: it is
+    /// a link past the TTL, though its file is gone. A miss is asked again
+    /// once the TTL is up, and not before: a file made after a miss is a
+    /// link at the first scan after it. A new folder set clears the answers.
+    #[test]
+    fn a_hit_never_expires_and_a_miss_is_asked_again_after_its_ttl() {
+        let dir = folder("ttl", &["a.txt"]);
+        let start = Instant::now();
+        let after = |secs: u64| start + Duration::from_secs(secs);
+        let mut links = Links::in_folder(Some(dir.clone()));
+        let paths = |links: &mut Links, now: Instant| {
+            links
+                .scan(&[line("a.txt b.txt")], now)
+                .iter()
+                .map(|span| span.path.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(paths(&mut links, start), [dir.join("a.txt")]);
+        std::fs::write(dir.join("b.txt"), b"x").unwrap();
+        std::fs::remove_file(dir.join("a.txt")).unwrap();
+        assert_eq!(
+            paths(&mut links, after(9)),
+            [dir.join("a.txt")],
+            "before the TTL a miss stands"
+        );
+        assert_eq!(
+            paths(&mut links, after(10)),
+            [dir.join("a.txt"), dir.join("b.txt")],
+            "the miss is asked again; the hit is not"
+        );
+        let other = folder("ttl-other", &[]);
+        links.folders = vec![other.clone()];
+        assert!(paths(&mut links, after(11)).is_empty());
+        links.folders = vec![dir.clone()];
+        assert_eq!(
+            paths(&mut links, after(12)),
+            [dir.join("b.txt")],
+            "a new folder set clears the answers"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&other).unwrap();
+    }
+
+    /// S11: at most `MAX_SEEN` answers are kept, as Orca's LRU keeps them:
+    /// a read touches an answer like a write, and the least recently
+    /// touched is evicted first.
+    #[test]
+    fn the_cap_evicts_the_least_recently_touched_answer() {
+        let dir = folder("cap", &["a.txt"]);
+        let start = Instant::now();
+        let mut links = Links::in_folder(Some(dir.clone()));
+        let paths = |links: &mut Links, text: &str| {
+            links
+                .scan(&[line(text)], start)
+                .iter()
+                .map(|span| span.path.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(paths(&mut links, "a.txt"), [dir.join("a.txt")]);
+        // The cap less one other candidates, all missing: the cache is full.
+        let others: Vec<String> = (0..MAX_SEEN - 1).map(|n| format!("m{n}.txt")).collect();
+        assert!(paths(&mut links, &others.join(" ")).is_empty());
+        // A read of the hit touches it: the one answer over the cap evicts
+        // another.
+        assert_eq!(paths(&mut links, "a.txt"), [dir.join("a.txt")]);
+        assert!(paths(&mut links, "last.txt").is_empty());
+        std::fs::write(dir.join("m0.txt"), b"x").unwrap();
+        std::fs::remove_file(dir.join("a.txt")).unwrap();
+        assert_eq!(
+            paths(&mut links, "a.txt m0.txt"),
+            [dir.join("a.txt"), dir.join("m0.txt")],
+            "the hit read last stays, though its file is gone; the first one in is asked again"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S11 (Orca's `terminal-path-existence-batch.ts`): a pane's frame asks
+    /// the disk off the UI thread. Two lines naming the same missing
+    /// candidate ask once, a candidate with an answer is not asked, and
+    /// nothing is asked again while it is in flight or its miss stands; the
+    /// answers of the batch are the links of the next frame. A batch asked
+    /// under other folders than the pane's names other paths: dropped.
+    #[test]
+    fn a_frame_asks_its_missing_candidates_in_one_batch() {
+        let dir = folder("batch", &["a.txt"]);
+        let start = Instant::now();
+        let mut links = Links {
+            folders: vec![dir.clone()],
+            ..Default::default()
+        };
+        let paths = |links: &mut Links, now: Instant| {
+            links
+                .scan(&[line("a.txt b.txt"), line("see b.txt and c.txt")], now)
+                .iter()
+                .map(|span| span.path.clone())
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            paths(&mut links, start).is_empty(),
+            "nothing is a link before the disk answered"
+        );
+        let batch = links.batch();
+        assert_eq!(
+            batch,
+            ["a.txt", "b.txt", "c.txt"],
+            "each missing candidate once"
+        );
+        assert!(links.batch().is_empty(), "one batch per scan");
+        assert!(paths(&mut links, start).is_empty(), "still no link");
+        assert!(
+            links.batch().is_empty(),
+            "a candidate still in flight is not asked twice"
+        );
+        let answers = ask(batch, vec![dir.clone()], None);
+        assert_eq!(
+            answers,
+            [
+                ("a.txt".to_string(), Some((dir.join("a.txt"), None, false))),
+                ("b.txt".to_string(), None),
+                ("c.txt".to_string(), None)
+            ]
+        );
+        links.store(answers, std::slice::from_ref(&dir), start);
+        assert_eq!(
+            paths(&mut links, start),
+            [dir.join("a.txt")],
+            "the answers of the batch are the next frame's links"
+        );
+        assert!(links.batch().is_empty(), "a miss stands for the TTL");
+        std::fs::write(dir.join("c.txt"), b"x").unwrap();
+        // A batch asked under other folders than the pane's names other
+        // paths: dropped, so it makes no link here.
+        let other = folder("batch-other", &["b.txt"]);
+        let stale = ask(vec!["b.txt".to_string()], vec![other.clone()], None);
+        assert_eq!(
+            stale,
+            [(
+                "b.txt".to_string(),
+                Some((other.join("b.txt"), None, false))
+            )]
+        );
+        links.store(stale, std::slice::from_ref(&other), start);
+        assert_eq!(
+            paths(&mut links, start + MISS_TTL),
+            [dir.join("a.txt")],
+            "a batch asked under other folders is dropped"
+        );
+        let batch = links.batch();
+        assert_eq!(
+            batch,
+            ["b.txt", "c.txt"],
+            "a miss that is up is asked again; a candidate with an answer is not"
+        );
+        let answers = ask(batch, vec![dir.clone()], None);
+        links.store(answers, std::slice::from_ref(&dir), start + MISS_TTL);
+        assert_eq!(
+            paths(&mut links, start + MISS_TTL),
+            [dir.join("a.txt"), dir.join("c.txt")],
+            "the file made after the miss is a link"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&other).unwrap();
     }
 }
