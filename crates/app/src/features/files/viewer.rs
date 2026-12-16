@@ -124,6 +124,9 @@ pub struct FileView {
     /// loaded or was expanded (it opens at line 1, not at the first change);
     /// `None` while folded or without changes. Not the current change.
     opened_at: Option<usize>,
+    /// The user loaded this diff past its soft size limit: later reloads of
+    /// the same patch (an ignore change) keep that approval.
+    asked: bool,
     /// The work tree diff's short HEAD hash; `None` without a commit.
     head: Option<String>,
     /// What a diff highlights. Kept across diffs like `diff_mode`.
@@ -225,6 +228,13 @@ impl IgnoreMode {
             "files.viewer.ignore_whitespace_blank",
         ),
     ];
+
+    /// Whether the patch may carry the whole file as context: with the
+    /// blank-line option that patch adds a standalone change for a blank line
+    /// the 3-line one leaves out.
+    fn allows_full_context(self) -> bool {
+        self != Self::WhitespaceAndBlank
+    }
 
     /// The git options that leave those differences out.
     fn args(self) -> &'static [&'static str] {
@@ -465,6 +475,7 @@ impl FileView {
             diff_key: SharedString::default(),
             _diff_ready: None,
             opened_at: None,
+            asked: false,
             head: None,
             highlight: Highlight::default(),
             ignore: IgnoreMode::default(),
@@ -516,6 +527,7 @@ impl FileView {
             diff_key: SharedString::default(),
             _diff_ready: None,
             opened_at: None,
+            asked: false,
             head: None,
             highlight: Highlight::default(),
             ignore: IgnoreMode::default(),
@@ -593,6 +605,12 @@ impl FileView {
     /// Show `notice` in place of content, its text in the interface language.
     fn show_notice(&mut self, notice: Notice, cx: &App) {
         self.meta.size = notice.size.or(self.meta.size);
+        // What the replaced patch said (its counts, status and changes) goes
+        // with it; the ignore choice stays so it can be switched back.
+        self.meta.change = None;
+        self.changes.clear();
+        self.current = None;
+        self.opened_at = None;
         let detail = match &notice.detail {
             Detail::Key(key) => language::text(cx, key),
             Detail::Text(text) => text.clone(),
@@ -858,6 +876,7 @@ impl FileView {
             diff_key: SharedString::default(),
             _diff_ready: None,
             opened_at: None,
+            asked: false,
             head: None,
             highlight: choices.highlight,
             ignore: choices.ignore,
@@ -878,6 +897,8 @@ impl FileView {
         };
         let abs = self.path.clone();
         let ignore = self.ignore;
+        let approved = asked || self.asked;
+        self.asked = approved;
         self.body = Body::Loading;
         cx.spawn_in(window, async move |this, cx| {
             let loaded = cx
@@ -897,9 +918,9 @@ impl FileView {
                             &hash,
                             parent.as_deref(),
                             ignore,
-                            asked,
+                            approved,
                         ),
-                        None => load_patch(&root, &abs, &rel, ignore, asked),
+                        None => load_patch(&root, &abs, &rel, ignore, approved),
                     }?;
                     Ok(Patch {
                         file: parse_patch(&patch)?,
@@ -1011,7 +1032,7 @@ impl FileView {
             return;
         }
         self.ignore = ignore;
-        self.load_diff(false, window, cx);
+        self.load_diff(self.asked, window, cx);
         cx.notify();
     }
 
@@ -1036,24 +1057,27 @@ impl FileView {
         cx.notify();
     }
 
-    /// A diff showing the whole file opens at line 1: bring the first change
-    /// into view, as the first ↓ would expect. It stays unset as the current
-    /// change, so that ↓ goes on to the second.
+    /// A diff showing the whole file opens at line 1: bring the current
+    /// change into view, or the first when none is, as the first ↓ would
+    /// expect. The first stays unset as the current change, so that ↓ goes
+    /// on to the second.
     fn show_first_change(&mut self, cx: &mut Context<Self>) {
         let Body::Diff(state) = &self.body else {
             return;
         };
-        let Some(first) = self.changes.first() else {
+        let at = self.current.filter(|at| *at < self.changes.len());
+        let at = at.unwrap_or(0);
+        let Some(shown) = self.changes.get(at) else {
             return;
         };
-        let (side, line) = first.focus();
+        let (side, line) = shown.focus();
         let side = match side {
             Side::Original => DiffSide::Original,
             Side::Local => DiffSide::Modified,
         };
         let position = DiffLinePosition::new(self.diff_key.clone(), side, line as usize);
         state.update(cx, |state, cx| state.scroll_to_line(position, cx));
-        self.opened_at = Some(0);
+        self.opened_at = Some(at);
     }
 
     /// Move to the next or previous change, wrapping, and scroll to it.
@@ -2969,14 +2993,63 @@ fn patch_fits(size: u64, asked: bool) -> Result<(), Notice> {
 /// on twice the value.
 const FULL_CONTEXT: &str = "--unified=100000000";
 
+/// What reading one patch gave.
+#[derive(Debug, PartialEq)]
+enum Reading {
+    Patch(String),
+    /// git failed (an unborn HEAD, a revision it doesn't know).
+    Missing,
+    /// A full-context response cut by the machine's output limit: the same
+    /// comparison may still fit with ordinary context.
+    Cut,
+}
+
+impl Reading {
+    /// The patch, `None` when there is none to use (a cut one is retried by
+    /// the caller with ordinary context).
+    fn text(self) -> Option<String> {
+        match self {
+            Self::Patch(text) => Some(text),
+            Self::Missing | Self::Cut => None,
+        }
+    }
+}
+
 /// A cut full-context response isn't a usable patch, but a smaller default
 /// patch may still fit the remote machine's output limit. A cut default patch
 /// remains an error; other machine errors are never hidden.
-fn read_patch(root: &Folder, args: &[&str], full: bool) -> Result<Option<String>, Notice> {
+fn read_patch(root: &Folder, args: &[&str], full: bool) -> Result<Reading, Notice> {
     match git::read(root, args) {
-        Err(git::Unread::Cut) if full => Ok(None),
-        result => result.map_err(unread),
+        Ok(Some(patch)) => Ok(Reading::Patch(patch)),
+        Ok(None) => Ok(Reading::Missing),
+        Err(git::Unread::Cut) if full => Ok(Reading::Cut),
+        Err(why) => Err(unread(why)),
     }
+}
+
+/// The tracked file's patch: against HEAD, and only without a HEAD (a
+/// repository with no commit) the staged one, else the unstaged. A cut HEAD
+/// patch gives `None`, never the index's: the caller retries HEAD with
+/// ordinary context. `diff` reads the patch with the extra arguments.
+fn tracked_patch(
+    diff: impl Fn(&[&str]) -> Result<Reading, Notice>,
+) -> Result<Option<String>, Notice> {
+    match diff(&["HEAD"])? {
+        Reading::Patch(patch) => Ok(Some(patch)),
+        Reading::Cut => Ok(None),
+        Reading::Missing => match diff(&["--cached"])? {
+            Reading::Patch(patch) if !patch.trim().is_empty() => Ok(Some(patch)),
+            Reading::Cut => Ok(None),
+            _ => Ok(diff(&[])?.text()),
+        },
+    }
+}
+
+/// Whether the whole file as context is worth asking git for a file of `len`
+/// bytes (`None`: unknown). That patch holds the file at least once, so past
+/// the diff limit it would be refused: not even captured then.
+fn full_context_fits(len: Option<u64>) -> bool {
+    len.is_none_or(|len| len <= preview::PATCH.soft)
 }
 
 /// The patch with the whole file as context while that fits the diff size
@@ -3018,10 +3091,9 @@ const IGNORED_ALL: &str = "files.viewer.notice.ignored_all";
 /// An empty diff under an ignore mode says that mode left nothing; any other
 /// notice stays as it is.
 fn ignored_notice(notice: Notice, ignore: IgnoreMode) -> Notice {
-    let empty = matches!(
-        notice.title,
-        "files.viewer.notice.no_changes" | "files.viewer.notice.no_content"
-    );
+    // Not `no_content` (an empty added file, a mode-only change): the
+    // ignore mode didn't leave that nothing.
+    let empty = notice.title == "files.viewer.notice.no_changes";
     if ignore == IgnoreMode::None || !empty {
         return notice;
     }
@@ -3052,9 +3124,16 @@ fn load_commit_patch(
         };
         args.extend(diff_context(ignore, full));
         args.extend(["--", target.as_ref()]);
-        read_patch(root, &args, full)
+        read_patch(root, &args, full).map(Reading::text)
     };
-    let Some((patch, full)) = pick_patch(run(true)?, || run(false))? else {
+    let len = (!root.is_remote())
+        .then(|| read(root, &["cat-file", "-s", &format!("{commit}:./{rel}")]).ok())
+        .flatten()
+        .flatten()
+        .and_then(|len| len.trim().parse::<u64>().ok());
+    let whole = ignore.allows_full_context() && full_context_fits(len);
+    let full = if whole { run(true)? } else { None };
+    let Some((patch, full)) = pick_patch(full, || run(false))? else {
         return Err(Notice::new(
             IconName::GitBranch,
             "files.viewer.notice.commit_missing",
@@ -3078,23 +3157,21 @@ fn load_patch(
 ) -> Result<(String, bool), Notice> {
     let target = pathspec(root, abs, rel);
     let tracked = |full: bool| {
-        let diff = |extra: &[&str]| {
+        // A repository without commits has no HEAD: staged, else unstaged.
+        tracked_patch(|extra| {
             let mut args = vec!["diff", "--no-color", "--no-ext-diff"];
             args.extend(diff_context(ignore, full));
             args.extend_from_slice(extra);
             args.extend(["--", target.as_ref()]);
             read_patch(root, &args, full)
-        };
-        // A repository without commits has no HEAD: staged, else unstaged.
-        match diff(&["HEAD"])? {
-            Some(patch) => Ok(Some(patch)),
-            None => match diff(&["--cached"])?.filter(|p| !p.trim().is_empty()) {
-                Some(patch) => Ok(Some(patch)),
-                None => diff(&[]),
-            },
-        }
+        })
     };
-    let Some((patch, full)) = pick_patch(tracked(true)?, || tracked(false))? else {
+    let len = (!root.is_remote())
+        .then(|| fs::metadata(abs).ok().map(|m| m.len()))
+        .flatten();
+    let whole = ignore.allows_full_context() && full_context_fits(len);
+    let full = if whole { tracked(true)? } else { None };
+    let Some((patch, full)) = pick_patch(full, || tracked(false))? else {
         return Err(Notice::new(
             IconName::GitBranch,
             "files.not_a_git_repo",
@@ -4064,6 +4141,194 @@ Binary files a/logo.png and b/logo.png differ
             repaints.get() > at_once,
             "the pane was not repainted once the reloaded diff was ready"
         );
+        let _ = fs::remove_dir_all(dir.path());
+    }
+
+    /// A repository with `multi.txt` committed as 40 lines and then changed
+    /// at lines 2, 20 and 38: three distant changes.
+    fn multi_change_repo(test: &str) -> Option<crate::features::git::Folder> {
+        use crate::features::git;
+
+        let dir = git::tests::stat_dirty_repo(test)?;
+        let lines = |edit: bool| -> String {
+            (1..=40)
+                .map(|n| match (edit, n) {
+                    (true, 2 | 20 | 38) => format!("edited {n}\n"),
+                    _ => format!("line {n}\n"),
+                })
+                .collect()
+        };
+        fs::write(dir.join("multi.txt"), lines(false)).unwrap();
+        git::run(&dir, &["add", "multi.txt"]).unwrap();
+        git::run(&dir, &["commit", "-q", "-m", "multi"]).unwrap();
+        fs::write(dir.join("multi.txt"), lines(true)).unwrap();
+        Some(dir)
+    }
+
+    /// Expanding the unchanged code brings the current change into view, not
+    /// the first one while ↓ and the pencil stay on another.
+    #[gpui::test]
+    fn expanding_keeps_the_current_change_in_view(cx: &mut gpui_kit::TestAppContext) {
+        let Some(dir) = multi_change_repo("viewer-expand-current") else {
+            return;
+        };
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let root = dir.to_path_buf();
+        let (view, cx) = cx.add_window_view(move |window, cx| {
+            super::FileView::diff(root.clone(), root.join("multi.txt"), window, cx)
+        });
+        assert!(shown(&view, cx).is_ok());
+        view.update(cx, |view, cx| {
+            assert_eq!(view.changes.len(), 3);
+            view.current = Some(2);
+            view.set_collapse_unchanged(false, cx);
+        });
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.opened_at, Some(2));
+            assert_eq!(view.current, Some(2));
+        });
+        let _ = fs::remove_dir_all(dir.path());
+    }
+
+    /// A notice that replaces a diff takes its statistics and changes with
+    /// it: the header must not keep the old `+1 −1` and status.
+    #[gpui::test]
+    fn a_notice_clears_the_patch_it_replaces(cx: &mut gpui_kit::TestAppContext) {
+        let Some(dir) = multi_change_repo("viewer-notice-clears") else {
+            return;
+        };
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let root = dir.to_path_buf();
+        let (view, cx) = cx.add_window_view(move |window, cx| {
+            super::FileView::diff(root.clone(), root.join("multi.txt"), window, cx)
+        });
+        assert!(shown(&view, cx).is_ok());
+        view.update(cx, |view, cx| {
+            view.show_notice(
+                Notice::new(
+                    IconName::CircleCheck,
+                    super::IGNORED_ALL,
+                    Detail::Key("files.viewer.notice.ignored_all_why"),
+                ),
+                cx,
+            )
+        });
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.meta.change, None);
+            assert!(view.changes.is_empty());
+        });
+        let _ = fs::remove_dir_all(dir.path());
+    }
+
+    /// With the blank-line option the patch is the 3-line one: the whole-file
+    /// patch would add a standalone blank change that option leaves out.
+    #[test]
+    fn ignoring_blank_lines_never_asks_for_the_whole_file() {
+        let Some(dir) = multi_change_repo("viewer-blank-lines") else {
+            return;
+        };
+        let mut lines: Vec<String> = fs::read_to_string(dir.join("multi.txt"))
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        lines.insert(25, String::new());
+        fs::write(dir.join("multi.txt"), lines.join("\n") + "\n").unwrap();
+        let load = |ignore| {
+            super::load_patch(&dir, &dir.join("multi.txt"), "multi.txt", ignore, false).unwrap()
+        };
+        let (patch, full) = load(IgnoreMode::WhitespaceAndBlank);
+        assert!(!full);
+        assert_eq!(gentle_core::diff_changes::changes(&patch).len(), 3);
+        // Without the option the whole file still comes.
+        assert!(load(IgnoreMode::None).1);
+        let _ = fs::remove_dir_all(dir.path());
+    }
+
+    /// Only an empty diff is rewritten by an ignore mode: an empty added
+    /// file (or a mode-only change) keeps its own notice.
+    #[test]
+    fn an_ignore_mode_keeps_the_notice_of_an_empty_file() {
+        let Err(empty_file) = parse_patch(&untracked_patch("new.txt", "")) else {
+            panic!("an empty added file is a notice");
+        };
+        assert_eq!(empty_file.title, "files.viewer.notice.no_content");
+        assert_eq!(
+            ignored_notice(empty_file.clone(), IgnoreMode::Whitespace),
+            empty_file
+        );
+    }
+
+    /// A cut whole-file HEAD patch is retried against HEAD with ordinary
+    /// context; only a HEAD that can't be read falls to the index.
+    #[test]
+    fn a_cut_head_patch_never_falls_to_the_index() {
+        use super::Reading::{Cut, Missing, Patch};
+        use std::cell::RefCell;
+
+        let run = |head: super::Reading| {
+            let asked = RefCell::new(Vec::new());
+            let got = super::tracked_patch(|extra| {
+                asked.borrow_mut().push(extra.join(" "));
+                Ok(match extra {
+                    ["HEAD"] => match &head {
+                        Cut => Cut,
+                        Missing => Missing,
+                        Patch(text) => Patch(text.clone()),
+                    },
+                    ["--cached"] => Patch("staged\n".into()),
+                    _ => Patch("unstaged\n".into()),
+                })
+            });
+            (got.unwrap(), asked.into_inner())
+        };
+        assert_eq!(run(Cut), (None, vec!["HEAD".to_string()]));
+        assert_eq!(
+            run(Patch("head\n".into())),
+            (Some("head\n".into()), vec!["HEAD".to_string()])
+        );
+        // No HEAD yet: the staged patch.
+        assert_eq!(
+            run(Missing),
+            (
+                Some("staged\n".into()),
+                vec!["HEAD".to_string(), "--cached".to_string()]
+            )
+        );
+    }
+
+    /// The whole file as context is only asked for when the patch could
+    /// fit the limit: it holds the file at least once.
+    #[test]
+    fn a_file_over_the_diff_limit_is_not_read_whole() {
+        let soft = preview::PATCH.soft;
+        assert!(super::full_context_fits(None));
+        assert!(super::full_context_fits(Some(soft)));
+        assert!(!super::full_context_fits(Some(soft + 1)));
+    }
+
+    /// Choosing Load anyway on a large diff holds across an ignore change
+    /// of the same view.
+    #[gpui::test]
+    fn the_size_approval_survives_an_ignore_change(cx: &mut gpui_kit::TestAppContext) {
+        let Some(dir) = multi_change_repo("viewer-approval") else {
+            return;
+        };
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let root = dir.to_path_buf();
+        let (view, cx) = cx.add_window_view(move |window, cx| {
+            super::FileView::diff(root.clone(), root.join("multi.txt"), window, cx)
+        });
+        assert!(shown(&view, cx).is_ok());
+        view.read_with(cx, |view, _| assert!(!view.asked));
+        view.update_in(cx, |view, window, cx| view.load_diff(true, window, cx));
+        view.update_in(cx, |view, window, cx| {
+            view.set_ignore(IgnoreMode::Whitespace, window, cx)
+        });
+        view.read_with(cx, |view, _| assert!(view.asked));
         let _ = fs::remove_dir_all(dir.path());
     }
 
