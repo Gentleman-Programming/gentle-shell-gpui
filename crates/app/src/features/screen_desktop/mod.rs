@@ -522,8 +522,9 @@ fn ask_grant(
     requester: &Rc<Requester>,
     answered: impl Fn(Choice, &mut Window, &mut App) + 'static,
 ) {
-    // The text names the stop shortcut only when it will work from other
-    // apps once granted; otherwise it says there is none.
+    // The text names the bound stop shortcut, conditionally (it is only
+    // registered once granted), where it can work from other apps;
+    // otherwise it says there is none.
     let description = if panic::will_work(cx) {
         language::text(cx, "screen_desktop.grant.description").replace("{keys}", &panic::label(cx))
     } else {

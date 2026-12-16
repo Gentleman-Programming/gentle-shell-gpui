@@ -4,13 +4,15 @@
 //! keyboard. While a grant is on they are registered for key-press events:
 //! macOS as a Carbon hot key (`RegisterEventHotKey`, which needs no
 //! permission), Windows as a `RegisterHotKey` hot key on a thread of its own
-//! and X11 as a passive key grab on the root window. The keys come from the
-//! app's keymap, the one place that stores, validates and reports conflicts
-//! for them; a binding that can't be watched (a sequence, a plain key) is
-//! shown as unsupported. The app only shows a chord the system registered,
-//! and only promises the shortcut where it is registered: not under Wayland,
-//! where a grab can't see keys a Wayland app gets, and not when registering
-//! failed (Stop in the title bar still ends control).
+//! and X11 as a passive key grab on every screen's root window. The keys come
+//! from the app's keymap, the one place that stores, validates and reports
+//! conflicts for them; a binding that can't be watched (a sequence, a plain
+//! key) is shown as unsupported. Nothing is registered before a grant: another
+//! app can take a chord between a check and Allow, so the grant prompt only
+//! names the bound chord (never under Wayland, where a grab can't see keys a
+//! Wayland app gets). Once the grant is on, the strip shows a chord only when
+//! the watcher registered it, and says so when registering failed (Stop in the
+//! title bar still ends control).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -82,33 +84,22 @@ pub(crate) fn keymap_changed(bindings: &[keymap::DefaultKey], cx: &mut App) {
     }
 }
 
-/// The name to show of `names`: the first whose index is in `usable` (the
-/// chords registered or registrable now), else the first bound one.
-fn shown<'a>(names: &'a [String], usable: &[usize]) -> Option<&'a String> {
-    usable
+/// The name to show of `names`: the first whose index is in `armed` (the
+/// chords the watcher registered), else the first bound one.
+fn shown<'a>(names: &'a [String], armed: &[usize]) -> Option<&'a String> {
+    armed
         .iter()
         .find_map(|&index| names.get(index))
         .or(names.first())
 }
 
-/// The indices of the stop chords the system registered for the grant on,
-/// or, before one, those it can register now.
-fn usable(cx: &App) -> Vec<usize> {
-    match cx.try_global::<StopKeys>() {
-        Some(keys) => keys
-            .armed
-            .clone()
-            .unwrap_or_else(|| keys::watchable(&keys.stop)),
-        None => keys::watchable(&chords(cx)),
-    }
-}
-
-/// How the stop shortcut reads in the app's text: a chord the system
-/// registered (or can) as Configuration › Keyboard shows it, or the words
-/// for none set / not usable from other apps (see [`is_set`]).
+/// How the stop shortcut reads in the app's text: the chord the watcher
+/// registered for the grant on (before one, the first bound) as
+/// Configuration › Keyboard shows it, or the words for none set / not usable
+/// from other apps (see [`is_set`]).
 pub(super) fn label(cx: &App) -> String {
     match cx.try_global::<StopKeys>() {
-        Some(keys) => match shown(&keys.names, &usable(cx)) {
+        Some(keys) => match shown(&keys.names, keys.armed.as_deref().unwrap_or_default()) {
             Some(shown) => shown.clone(),
             None if keys.bound => language::text(cx, "screen_desktop.stop.unsupported"),
             None => language::text(cx, "screen_desktop.stop.unset"),
@@ -123,11 +114,11 @@ pub(super) fn is_set(cx: &App) -> bool {
         .is_none_or(|keys| !keys.stop.is_empty())
 }
 
-/// Whether the shortcut will stop control from other apps once a grant is
-/// on: a readable binding exists and this system can register it. The
-/// grant prompt only promises the shortcut then.
+/// Whether the grant prompt may name the shortcut: a readable binding exists
+/// and this system can watch it from other apps. Nothing is registered to
+/// decide it, so it says the chord may be taken; the strip says what armed.
 pub(super) fn will_work(cx: &App) -> bool {
-    is_set(cx) && keys::reliable() && !usable(cx).is_empty()
+    is_set(cx) && keys::reliable()
 }
 
 /// Whether the shortcut is watched now and can be counted on: the on-screen
@@ -190,7 +181,6 @@ pub(super) fn arm(cx: &mut App) {
         // the strip says the shortcut doesn't work, and a later grant tries
         // again.
         let _ = ARMED.compare_exchange(id, 0, Ordering::SeqCst, Ordering::SeqCst);
-        // Recorded, so the strip doesn't probe the keys again while it shows.
         set_armed(Some(Vec::new()), cx);
         set_promised(false, cx);
         return;
@@ -336,9 +326,10 @@ mod tests {
 
 #[cfg(target_os = "linux")]
 mod keys {
-    //! A passive grab of each chord on the root window: the X server sends
-    //! the press to this app whichever X11 window has the keyboard. A thread
-    //! of its own waits for those events on its own connection.
+    //! A passive grab of each chord on every screen's root window: the X
+    //! server sends the press to this app whichever X11 window, under any
+    //! root, has the keyboard. A thread of its own waits for those events on
+    //! its own connection.
 
     use std::sync::{Arc, Mutex};
     use std::thread::JoinHandle;
@@ -446,13 +437,13 @@ mod keys {
         }
     }
 
-    /// Grab each chord on `root`, every variant of it or none; the indices
-    /// of the chords grabbed.
-    fn grab(conn: &RustConnection, root: Window, chords: &[Chord]) -> Vec<usize> {
+    /// Grab each chord on every root in `roots`, every variant of it on all
+    /// of them or none; the indices of the chords grabbed.
+    fn grab(conn: &RustConnection, roots: &[Window], chords: &[Chord]) -> Vec<usize> {
         let Some(board) = Board::read(conn) else {
             return Vec::new();
         };
-        let mut held: Vec<(u8, u16)> = Vec::new();
+        let mut held: Vec<(Window, u8, u16)> = Vec::new();
         let mut armed = Vec::new();
         for (index, chord) in chords.iter().enumerate() {
             let Some(grabs) = board.grabs(chord) else {
@@ -460,10 +451,11 @@ mod keys {
             };
             let mut new = Vec::new();
             // Checked one by one: a key another client holds fails here.
-            let all = grabs
+            let all = roots
                 .iter()
+                .flat_map(|&root| grabs.iter().map(move |&(key, mods)| (root, key, mods)))
                 .filter(|grab| !held.contains(grab))
-                .all(|&(key, mods)| {
+                .all(|(root, key, mods)| {
                     let done = conn
                         .grab_key(
                             false,
@@ -475,7 +467,7 @@ mod keys {
                         )
                         .is_ok_and(|cookie| cookie.check().is_ok());
                     if done {
-                        new.push((key, mods));
+                        new.push((root, key, mods));
                     }
                     done
                 });
@@ -483,7 +475,7 @@ mod keys {
                 held.extend(new);
                 armed.push(index);
             } else {
-                for (key, mods) in new {
+                for (root, key, mods) in new {
                     let _ = conn.ungrab_key(key, root, ModMask::from(mods));
                 }
             }
@@ -492,12 +484,14 @@ mod keys {
         armed
     }
 
-    /// Give back every grab of this connection on `root`, waiting until the
+    /// Give back every grab of this connection on `roots`, waiting until the
     /// server has, so a new watcher finds the keys free.
-    fn ungrab_all(conn: &RustConnection, root: Window) {
-        let _ = conn
-            .ungrab_key(Grab::ANY, root, ModMask::ANY)
-            .map(|cookie| cookie.check());
+    fn ungrab_all(conn: &RustConnection, roots: &[Window]) {
+        for &root in roots {
+            let _ = conn
+                .ungrab_key(Grab::ANY, root, ModMask::ANY)
+                .map(|cookie| cookie.check());
+        }
     }
 
     /// Under Wayland a grab only sees keys while an X11 window has the
@@ -507,25 +501,11 @@ mod keys {
         std::env::var_os("WAYLAND_DISPLAY").is_none_or(|display| display.is_empty())
     }
 
-    /// The chords that can be grabbed now (grabbed and given back).
-    pub fn watchable(chords: &[Chord]) -> Vec<usize> {
-        if chords.is_empty() {
-            return Vec::new();
-        }
-        let Ok((conn, screen)) = x11rb::connect(None) else {
-            return Vec::new();
-        };
-        let root = conn.setup().roots[screen].root;
-        let armed = grab(&conn, root, chords);
-        ungrab_all(&conn, root);
-        armed
-    }
-
-    /// The grabbing connection, its root, the window whose message ends its
-    /// thread, and that thread.
+    /// The grabbing connection, the roots it grabbed on, the window whose
+    /// message ends its thread, and that thread.
     struct Watcher {
         conn: Arc<RustConnection>,
-        root: Window,
+        roots: Vec<Window>,
         wake: Window,
         thread: JoinHandle<()>,
     }
@@ -537,8 +517,9 @@ mod keys {
         let mut slot = WATCH.lock().ok()?;
         let (conn, screen) = x11rb::connect(None).ok()?;
         let root = conn.setup().roots[screen].root;
+        let roots: Vec<Window> = conn.setup().roots.iter().map(|s| s.root).collect();
         // Failing from here on drops the connection, and its grabs with it.
-        let armed = grab(&conn, root, chords);
+        let armed = grab(&conn, &roots, chords);
         if armed.is_empty() {
             return None;
         }
@@ -578,7 +559,7 @@ mod keys {
             .ok()?;
         *slot = Some(Watcher {
             conn,
-            root,
+            roots,
             wake,
             thread,
         });
@@ -590,7 +571,7 @@ mod keys {
         let Some(watcher) = WATCH.lock().ok().and_then(|mut slot| slot.take()) else {
             return;
         };
-        ungrab_all(&watcher.conn, watcher.root);
+        ungrab_all(&watcher.conn, &watcher.roots);
         let wake = ClientMessageEvent::new(32, watcher.wake, AtomEnum::NONE, [0u32; 5]);
         // Sent with no mask, it reaches only the window's own connection.
         let woken = watcher
@@ -607,10 +588,12 @@ mod keys {
 
     #[cfg(test)]
     mod tests {
-        use super::{Board, watchable};
+        use super::{Board, Chord, GrabMode, ModMask, RustConnection, watch};
         use crate::features::screen::keysym;
         use gentle_core::screen::Key;
         use gentle_core::screen_desktop::chord::{DEFAULT_STOP, parse_chord};
+        use x11rb::connection::Connection as _;
+        use x11rb::protocol::xproto::ConnectionExt as _;
 
         /// Escape at 9, Control_L at 37, Alt_L at 64, k at 45, Num_Lock at
         /// 77, Super_L at 133; Control, Mod1 (Alt), Mod2 (NumLock) and, with
@@ -677,16 +660,80 @@ mod keys {
             );
         }
 
-        // Grabs on the real display; without one there is nothing to grab.
-        /// A probe gives its grabs back: a second one finds the same keys free.
-        #[test]
-        fn a_probe_gives_the_keys_back() {
-            let chord = parse_chord(DEFAULT_STOP).unwrap();
-            let first = watchable(std::slice::from_ref(&chord));
-            if first.is_empty() {
-                return;
+        /// Grabs each variant of `chord` on each screen's root for `conn`:
+        /// per root, whether every variant was free to grab.
+        fn hold(conn: &RustConnection, chord: &Chord) -> Vec<bool> {
+            let board = Board::read(conn).unwrap();
+            let grabs = board.grabs(chord).unwrap();
+            let roots = &conn.setup().roots;
+            roots
+                .iter()
+                .map(|screen| {
+                    grabs.iter().all(|&(key, mods)| {
+                        conn.grab_key(
+                            false,
+                            screen.root,
+                            ModMask::from(mods),
+                            key,
+                            GrabMode::ASYNC,
+                            GrabMode::ASYNC,
+                        )
+                        .is_ok_and(|cookie| cookie.check().is_ok())
+                    })
+                })
+                .collect()
+        }
+
+        // These grab on the real display when there is one.
+        /// Before a grant the dialog's promise doesn't come from asking the
+        /// system: a chord another client holds now (and might give back
+        /// before Allow, or the reverse) is still the one named.
+        #[gpui::test]
+        fn before_a_grant_nothing_is_registered_to_decide(cx: &mut gpui_kit::TestAppContext) {
+            // With a display, another client holds the chord; without one,
+            // nothing could register it either.
+            let other = x11rb::connect(None).ok().map(|(other, _)| other);
+            if let Some(other) = &other {
+                let held = hold(other, &parse_chord("ctrl-alt-shift-j").unwrap());
+                assert!(held.iter().all(|&free| free));
             }
-            assert_eq!(watchable(&[chord]), first);
+            cx.update(gpui_kit::init);
+            cx.update(|cx| {
+                crate::app::bind_keys_from(
+                    gentle_core::keymap::parse(
+                        r#"{"bindings":[
+                {"keys":"ctrl-alt-escape","action":null},
+                {"keys":"ctrl-alt-shift-j","action":"gentle::StopDesktopControl"}
+            ]}"#,
+                    ),
+                    cx,
+                );
+                assert_eq!(super::super::will_work(cx), super::reliable());
+                assert_eq!(
+                    super::super::label(cx),
+                    super::super::display("ctrl-alt-shift-j")
+                );
+            });
+        }
+
+        /// The watcher holds its chord on every X screen, so a window
+        /// focused under any root can't receive it instead.
+        #[test]
+        fn the_watcher_holds_the_chord_on_every_screen() {
+            let Ok((other, _)) = x11rb::connect(None) else {
+                return;
+            };
+            let chord = parse_chord("ctrl-alt-shift-h").unwrap();
+            let (pressed, _on_pressed) = async_channel::bounded(1);
+            let armed = watch(std::slice::from_ref(&chord), pressed);
+            let free = hold(&other, &chord);
+            super::unwatch();
+            drop(other);
+            assert_eq!(armed, Some(vec![0]));
+            assert!(free.iter().all(|&free| !free), "roots left free: {free:?}");
+            // Given back on every root once unwatched.
+            let (again, _) = x11rb::connect(None).unwrap();
+            assert!(hold(&again, &chord).iter().all(|&free| free));
         }
 
         #[test]
@@ -759,13 +806,6 @@ mod keys {
 
     pub fn reliable() -> bool {
         true
-    }
-
-    /// The chords that can be registered now (registered and given back).
-    pub fn watchable(chords: &[Chord]) -> Vec<usize> {
-        let armed = register(chords);
-        unregister(&armed);
-        armed
     }
 
     /// The watching thread's id (where `WM_QUIT` ends it) and the thread.
@@ -1034,13 +1074,6 @@ mod keys {
         true
     }
 
-    /// The chords that can be registered now (registered and given back).
-    pub fn watchable(chords: &[Chord]) -> Vec<usize> {
-        let (armed, hot_keys) = register(chords);
-        unregister(&hot_keys);
-        armed
-    }
-
     pub fn watch(chords: &[Chord], pressed: async_channel::Sender<()>) -> Option<Vec<usize>> {
         if !handler_installed() {
             return None;
@@ -1089,10 +1122,6 @@ mod keys {
 
     pub fn reliable() -> bool {
         false
-    }
-
-    pub fn watchable(_: &[Chord]) -> Vec<usize> {
-        Vec::new()
     }
 
     pub fn watch(_: &[Chord], _: async_channel::Sender<()>) -> Option<Vec<usize>> {
