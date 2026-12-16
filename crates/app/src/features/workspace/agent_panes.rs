@@ -369,7 +369,15 @@ impl Workspace {
             }
             (pane::PaneKind::Agent, true) => {
                 let new = self.new_agent_pane(cwd, None, None, false, window, cx);
-                answer.send(self.place_for_agent(target, new, split.direction, window, cx));
+                let placed = self.place_for_agent(target, new, split.direction, window, cx);
+                // Started wherever it went, a tab not shown included; the
+                // focus stays.
+                if placed.is_ok()
+                    && let Some(session) = self.panes.get(&new).and_then(|p| p.session.clone())
+                {
+                    session.update(cx, |session, cx| session.ensure_started(window, cx));
+                }
+                answer.send(placed);
             }
             (pane::PaneKind::Terminal, false) => {
                 let cwd = cwd.to_string_lossy().into_owned();
@@ -1103,6 +1111,54 @@ mod tests {
         assert_eq!(next_of(&mut cx, &server, "pane_result")["id"], "p1");
         assert_eq!(answers_after(&mut cx, &server), Vec::<Value>::new());
         workspace.read_with(&cx, |ws, _| assert_eq!(ws.panes.len(), panes + 1));
+    }
+
+    /// This machine's agent gets another agent here: it starts once,
+    /// whether it opens beside it in the shown tab or in a tab of its own
+    /// that isn't shown.
+    #[gpui_kit::test]
+    fn this_machines_new_agent_starts_once_in_the_shown_tab_or_one_of_its_own(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = Scratch::new("starts");
+        let (workspace, mut cx, _agent, desktop, server) = with_served_agent(cx, &dir);
+        let cwd = dir.0.to_str().unwrap();
+        let starts = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|_, cx| cx.global::<InertTestBackend>().0.get())
+        };
+        let ask = |id: &str, asked: PaneOp, cx: &mut VisualTestContext| {
+            let answered = ask_here(&workspace, &desktop, &server, id, asked, cx);
+            answered["ok"]["direction"].clone()
+        };
+        let before = starts(&mut cx);
+        assert_eq!(
+            ask(
+                "p1",
+                split(Kind::Agent, Some(Direction::Right), cwd, &[]),
+                &mut cx
+            ),
+            "right"
+        );
+        assert_eq!(starts(&mut cx), before + 1, "beside it in the shown tab");
+        assert_eq!(
+            ask(
+                "p2",
+                split(Kind::Terminal, Some(Direction::Down), cwd, &[]),
+                &mut cx
+            ),
+            "down"
+        );
+        assert_eq!(
+            ask(
+                "p3",
+                split(Kind::Agent, Some(Direction::Down), cwd, &[]),
+                &mut cx
+            ),
+            "tab"
+        );
+        assert_eq!(starts(&mut cx), before + 2, "in a tab of its own");
+        workspace.read_with(&cx, |ws, _| assert_eq!(ws.space().unwrap().active, 0));
     }
 
     /// Ask `studio`'s server end `server` for an agent beside the pane
