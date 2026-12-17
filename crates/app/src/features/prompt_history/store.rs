@@ -179,7 +179,11 @@ fn hash_path(cwd: &Path, chars: usize) -> String {
 /// on every platform.
 fn path_key(path: &Path) -> String {
     let text = path.to_string_lossy();
-    text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
+    if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
+    }
 }
 
 pub(super) fn sha256_hex(bytes: &[u8]) -> String {
@@ -1512,6 +1516,10 @@ mod tests {
         assert_eq!(project_hash(Path::new(r"\\?\C:\repo")), project_hash(plain));
         assert_eq!(path_key(Path::new(r"\\?\C:\repo")), r"C:\repo");
         assert_eq!(path_key(plain), r"C:\repo");
+        assert_eq!(
+            path_key(Path::new(r"\\?\UNC\server\share\repo")),
+            r"\\server\share\repo"
+        );
         assert_eq!(
             path_key(Path::new("/repo")),
             "/repo",
