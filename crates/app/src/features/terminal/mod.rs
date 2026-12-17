@@ -1173,10 +1173,16 @@ impl TerminalView {
         last_text(&term, lines.saturating_add(term.screen_lines())).contains(text)
     }
 
-    /// Whether its shell is POSIX: not this computer's cmd or PowerShell
-    /// on Windows.
-    pub(crate) fn posix_shell(&self) -> bool {
-        self.shell_kind == ShellKind::Posix
+    /// The shell that reads what is typed into it (`gentle-pane run`, a
+    /// split's command): POSIX, or this computer's cmd or PowerShell on
+    /// Windows.
+    pub(crate) fn typed_shell(&self) -> pi_rpc::remote::pane::TypedShell {
+        use pi_rpc::remote::pane::TypedShell;
+        match self.shell_kind {
+            ShellKind::Posix => TypedShell::Posix,
+            ShellKind::Cmd => TypedShell::Cmd,
+            ShellKind::PowerShell => TypedShell::PowerShell,
+        }
     }
 
     /// Whether its shell ended: [`Self::input`] then sends nothing.

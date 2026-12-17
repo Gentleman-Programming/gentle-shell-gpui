@@ -104,7 +104,7 @@ impl Workspace {
             }
             PaneOp::Run { pane: id, command } => self
                 .tab_terminal(asking, id)
-                .and_then(|terminal| pane::typed_line(command, terminal.read(cx).posix_shell()))
+                .and_then(|terminal| pane::typed_line(command, terminal.read(cx).typed_shell()))
                 .and_then(|line| {
                     self.type_for_agent(asking, id, format!("{line}\r").into_bytes(), cx)
                 }),
@@ -560,7 +560,7 @@ impl Workspace {
         let Some(terminal) = terminal.filter(|_| !command.is_empty()) else {
             return Ok(());
         };
-        let line = pane::typed_line(command, terminal.read(cx).posix_shell())
+        let line = pane::typed_line(command, terminal.read(cx).typed_shell())
             .map_err(|why| format!("{} opened, but {why}", pane_name(pane)))?;
         terminal
             .update(cx, |terminal, cx| terminal.run_when_ready(&line, cx))

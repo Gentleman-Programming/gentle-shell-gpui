@@ -447,19 +447,29 @@ pub fn command_line(command: &[String]) -> String {
         .join(" ")
 }
 
-/// The line typed into a terminal whose shell is POSIX (`posix`) or not
+/// The shell that reads a line typed into a terminal: a POSIX one, or
+/// cmd or PowerShell on Windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypedShell {
+    Posix,
+    Cmd,
+    PowerShell,
+}
+
+/// The line typed into a terminal whose shell is `shell`, POSIX or not
 /// (cmd or PowerShell on Windows): [`command_line`]; for the others,
 /// several words only when none needs quoting, as nothing quotes them there
 /// (a leading `@` is PowerShell's splatting).
-pub fn typed_line(command: &[String], posix: bool) -> Result<String, String> {
+pub fn typed_line(command: &[String], shell: TypedShell) -> Result<String, String> {
     let plain = |word: &String| {
         !word.is_empty()
-            && !word.starts_with('@')
+            // PowerShell splats `@name`.
+            && !(shell == TypedShell::PowerShell && word.starts_with('@'))
             && word
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || "-_./=:+@\\".contains(c))
     };
-    if posix || command.len() < 2 {
+    if shell == TypedShell::Posix || command.len() < 2 {
         return Ok(command_line(command));
     }
     if command.iter().all(plain) {
@@ -918,11 +928,11 @@ mod tests {
 
     #[test]
     fn one_word_is_typed_as_written_into_any_shell() {
-        for posix in [true, false] {
+        for shell in [TypedShell::Posix, TypedShell::Cmd, TypedShell::PowerShell] {
             assert_eq!(
-                typed_line(&["cargo test && cargo run".into()], posix),
+                typed_line(&["cargo test && cargo run".into()], shell),
                 Ok("cargo test && cargo run".to_string()),
-                "posix: {posix}"
+                "{shell:?}"
             );
         }
     }
@@ -930,29 +940,42 @@ mod tests {
     #[test]
     fn several_words_are_quoted_for_a_posix_shell() {
         let words: Vec<String> = vec!["echo".into(), "a b".into(), "x=1".into()];
-        assert_eq!(typed_line(&words, true), Ok("echo 'a b' x=1".to_string()));
+        assert_eq!(
+            typed_line(&words, TypedShell::Posix),
+            Ok("echo 'a b' x=1".to_string())
+        );
     }
 
     #[test]
     fn several_words_for_another_shell_ask_for_one_line() {
         let words: Vec<String> = vec!["C:\\Program Files\\tool.exe".into(), "arg".into()];
-        let why = typed_line(&words, false).unwrap_err();
+        let why = typed_line(&words, TypedShell::Cmd).unwrap_err();
         assert!(why.contains("as one line"), "{why}");
         for special in ["%PATH%", "a^b", "a,b", "it's", ""] {
             let words = vec!["echo".to_string(), special.to_string()];
-            assert!(typed_line(&words, false).is_err(), "{special:?}");
+            assert!(typed_line(&words, TypedShell::Cmd).is_err(), "{special:?}");
         }
     }
 
     /// PowerShell reads a word starting with `@` as splatting (`@args`
     /// passes `$args`), not as the text.
+    /// Only PowerShell splats `@name`: cmd takes a scoped package as it is.
+    #[test]
+    fn a_leading_at_is_plain_for_cmd() {
+        let words: Vec<String> = ["npm", "install", "@types/node"].map(String::from).to_vec();
+        assert_eq!(
+            typed_line(&words, TypedShell::Cmd).as_deref(),
+            Ok("npm install @types/node")
+        );
+    }
+
     #[test]
     fn several_words_for_another_shell_with_a_leading_at_ask_for_one_line() {
         let words: Vec<String> = vec!["echo".into(), "@args".into()];
-        let why = typed_line(&words, false).unwrap_err();
+        let why = typed_line(&words, TypedShell::PowerShell).unwrap_err();
         assert!(why.contains("as one line"), "{why}");
         assert_eq!(
-            typed_line(&words, true).as_deref(),
+            typed_line(&words, TypedShell::Posix).as_deref(),
             Ok("echo @args"),
             "a POSIX shell reads it as written"
         );
@@ -964,7 +987,7 @@ mod tests {
             .map(String::from)
             .to_vec();
         assert_eq!(
-            typed_line(&words, false).as_deref(),
+            typed_line(&words, TypedShell::Cmd).as_deref(),
             Ok("npm run dev --port=3000 C:\\w\\app")
         );
     }
