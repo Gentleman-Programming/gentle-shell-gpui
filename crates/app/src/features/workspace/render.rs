@@ -2298,6 +2298,183 @@ pub(super) mod tests {
         );
     }
 
+    /// The same mouse-up as the sorted-order test below, under Manual +
+    /// Group by: Status, where only the grouped sections freeze — the
+    /// flat view holds nothing under Manual — so the pending leave the
+    /// mouse-up holds has to come from the grouped freeze as well:
+    /// reading the flat view alone, the mouse-up holds no leave, the
+    /// pointer leaving without a hover releases nothing, and a
+    /// workspace whose status changed behind the freeze stays in the
+    /// section it froze in. Workspace rows cannot be dragged while
+    /// grouped, so the drag is a tab's.
+    #[gpui::test]
+    fn a_drag_released_over_the_panel_releases_the_grouped_freeze_when_the_pointer_leaves_without_a_hover(
+        cx: &mut TestAppContext,
+    ) {
+        use gentle_core::workspace_groups::{GroupStatus, WorkspaceGroupBy};
+        use gentle_core::workspaces::WorkspaceOrder;
+        use gpui_kit::{InputEvent as _, MouseMoveEvent, MouseUpEvent};
+
+        use crate::features::workspace::workspace_group;
+        let (workspace, mut cx) = sorted_vertical_workspace(
+            cx,
+            vec![
+                Space::new("A".into(), std::env::temp_dir()),
+                Space::new("B".into(), std::env::temp_dir()),
+            ],
+            WorkspaceOrder::Manual,
+        );
+        cx.update(|_, cx| {
+            cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status));
+        });
+        // A pane in A whose flags can flip to waiting: the status change
+        // the sections have to follow once the freeze releases.
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.open_tab(
+                    PaneKind::Terminal,
+                    std::env::temp_dir(),
+                    None,
+                    None,
+                    window,
+                    cx,
+                );
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let sections = |cx: &VisualTestContext| {
+            workspace.read_with(cx, |ws, cx| {
+                let products = ws.fresh_workspace_products(cx);
+                ws.drawn_group_sections(&products, cx)
+                    .into_iter()
+                    .map(|section| (section.status, section.spaces))
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(
+            sections(&cx),
+            vec![(GroupStatus::Idle, vec![0, 1])],
+            "both workspaces idle draw one Idle section"
+        );
+        let draw = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        };
+        let move_to = |cx: &mut VisualTestContext, at: gpui_kit::Point<Pixels>, pressed: bool| {
+            cx.simulate_mouse_move(at, pressed.then_some(MouseButton::Left), Modifiers::none());
+            cx.run_until_parked();
+        };
+        let panel = cx
+            .debug_bounds("tabs-slide-row")
+            .expect("the vertical tab panel");
+        let inside = panel.center();
+        let tab = cx
+            .debug_bounds("sidebar-tab-0-0")
+            .expect("A's tab row draws")
+            .center();
+        let elsewhere = point(panel.right() + px(200.), inside.y);
+
+        // The pointer enters: under Manual the flat order holds nothing,
+        // but the grouped sections freeze as drawn.
+        move_to(&mut cx, inside, false);
+        // Behind the freeze A's pane turns waiting: the frozen sections
+        // keep the row where it froze.
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, _| {
+                let pane = ws.spaces[0].tabs[0].leaves()[0];
+                ws.panes.get_mut(&pane).unwrap().needs_you = true;
+            })
+        });
+        assert_eq!(
+            sections(&cx),
+            vec![(GroupStatus::Idle, vec![0, 1])],
+            "the grouped freeze holds the sections under the pointer"
+        );
+
+        // A tab drag starts over the panel — the rows cannot be dragged
+        // while grouped — and the freeze holds through it.
+        cx.simulate_mouse_down(tab, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(
+            point(tab.x + px(4.), tab.y),
+            Some(MouseButton::Left),
+            Modifiers::none(),
+        );
+        draw(&mut cx);
+        assert!(
+            workspace.read_with(&cx, |ws, _| ws.grouped_view.drag_active()),
+            "the tab drag holds the grouped freeze open"
+        );
+
+        // The drag ends with the mouse going up inside the panel, over
+        // no row — and the next mouse move already lands outside it,
+        // before any frame runs. gpui's own hover state was false
+        // throughout the drag, so no hover reports the leave; the
+        // pending leave the mouse-up holds settles on the next frame,
+        // against where the pointer really is, and A moves to the
+        // section its waiting pane gives it.
+        move_to(&mut cx, inside, true);
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                MouseUpEvent {
+                    position: inside,
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            let held = workspace.update(cx, |ws, cx| {
+                let products = ws.fresh_workspace_products(cx);
+                ws.drawn_group_sections(&products, cx)
+                    .into_iter()
+                    .map(|section| (section.status, section.spaces))
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(
+                held,
+                vec![(GroupStatus::Idle, vec![0, 1])],
+                "the grouped freeze holds on the mouse-up"
+            );
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position: elsewhere,
+                    pressed_button: None,
+                    modifiers: Modifiers::none(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            let held = workspace.update(cx, |ws, cx| {
+                let products = ws.fresh_workspace_products(cx);
+                ws.drawn_group_sections(&products, cx)
+                    .into_iter()
+                    .map(|section| (section.status, section.spaces))
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(
+                held,
+                vec![(GroupStatus::Idle, vec![0, 1])],
+                "no event releases the grouped freeze before a frame"
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            sections(&cx),
+            vec![
+                (GroupStatus::NeedsYou, vec![0]),
+                (GroupStatus::Idle, vec![1])
+            ],
+            "the next frame settles the leave the mouse-up held; A draws in its new section"
+        );
+    }
+
     /// A drag that ends over the panel holds the freeze on the mouse-up
     /// alone: gpui's own hover state for the panel was false throughout the
     /// drag — it computes hover as no-active-drag — so a mouse move that

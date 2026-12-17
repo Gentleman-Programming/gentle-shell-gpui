@@ -442,7 +442,12 @@ impl Workspace {
     /// holds a pending leave instead, settled against where the pointer
     /// really is on each frame
     /// ([`Self::workspace_order_settled_leave`]) until a genuine hover
-    /// or leave reports the pointer.
+    /// or leave reports the pointer. The pending leave is owed whenever
+    /// either view holds — the flat order's, or the grouped sections',
+    /// which freeze under every order, Manual included: under Manual the
+    /// flat view holds nothing, and reading it alone would hold no
+    /// leave, so the sections would stay frozen after the drag
+    /// released over the panel.
     pub(super) fn workspace_order_drag_ended(&mut self, over: bool, cx: &mut Context<Self>) {
         let dragging = self.workspace_order_view.drag_active()
             || self.grouped_view.drag_active()
@@ -475,7 +480,7 @@ impl Workspace {
         if moved {
             cx.notify();
         }
-        if over && self.workspace_order_view.holds() {
+        if over && (self.workspace_order_view.holds() || !self.grouped_view.holds_nothing()) {
             self.workspace_order_leave_pending = true;
         }
     }
