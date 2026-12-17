@@ -398,9 +398,12 @@ impl Links {
 
     /// The candidates the last scan found no standing answer for (S11):
     /// one batch, each once, to ask off the UI thread with [`ask`] under
-    /// the pane's folders.
-    pub(super) fn batch(&mut self) -> Vec<String> {
-        self.seen.batch()
+    /// the pane's folders; it carries the visit to them.
+    pub(super) fn batch(&mut self) -> Batch {
+        Batch {
+            keys: self.seen.batch(),
+            visit: self.visit,
+        }
     }
 
     /// S20 (PR #1310): the folders whose repository root the pane is to
@@ -432,13 +435,13 @@ impl Links {
     /// The answers of a batch asked under `folders` at `now` (S11): kept,
     /// and the next frame is read again. A batch asked under other folders
     /// than the pane's now names other paths: dropped.
-    pub(super) fn store(
-        &mut self,
-        answers: Vec<(String, Option<Found>)>,
-        folders: &[PathBuf],
-        now: Instant,
-    ) {
-        if self.folders != folders {
+    pub(super) fn store(&mut self, answered: Answered, folders: &[PathBuf], now: Instant) {
+        let Answered { answers, visit } = answered;
+        // S3 (PR #1310): a batch of an earlier visit to the same folders
+        // names the same keys as the current one's; its answer is dropped
+        // before it touches the answers or the in-flight entries, so it
+        // takes no key the current batch still waits for.
+        if self.folders != folders || visit != self.visit {
             return;
         }
         self.seen.store(answers, now);
@@ -1654,18 +1657,40 @@ fn probe_key(key: &str, folders: &[PathBuf], home: Option<&Path>) -> Option<Foun
 /// of one scan, to run off the UI thread. A plain function, with nothing of
 /// the pane: the answers are owned data, handed back to it. The batch has
 /// each candidate once already, as the scan makes it.
-pub(super) fn ask(
-    batch: Vec<String>,
-    folders: Vec<PathBuf>,
-    home: Option<PathBuf>,
-) -> Vec<(String, Option<Found>)> {
-    batch
+pub(super) fn ask(batch: Batch, folders: Vec<PathBuf>, home: Option<PathBuf>) -> Answered {
+    let answers = batch
+        .keys
         .into_iter()
         .map(|key| {
             let found = probe_key(&key, &folders, home.as_deref());
             (key, found)
         })
-        .collect()
+        .collect();
+    Answered {
+        visit: batch.visit,
+        answers,
+    }
+}
+
+/// A scan's candidates to ask the disk about, with the visit to the
+/// folders they were named under (S3 of PR #1310).
+#[derive(Default)]
+pub(super) struct Batch {
+    keys: Vec<String>,
+    visit: u64,
+}
+
+impl Batch {
+    pub(super) fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+}
+
+/// The answers of a [`Batch`], with the visit it was asked under: a batch
+/// of an earlier visit to the same folders is told from the current one's.
+pub(super) struct Answered {
+    visit: u64,
+    answers: Vec<(String, Option<Found>)>,
 }
 
 /// Where `text` points: in the first of `folders` that has it. A path
@@ -3520,7 +3545,7 @@ mod tests {
         );
         let batch = links.batch();
         assert_eq!(
-            batch,
+            batch.keys,
             ["a.txt", "b.txt", "c.txt"],
             "each missing candidate once"
         );
@@ -3532,7 +3557,7 @@ mod tests {
         );
         let answers = ask(batch, vec![dir.clone()], None);
         assert_eq!(
-            answers,
+            answers.answers,
             [
                 ("a.txt".to_string(), Some((dir.join("a.txt"), None, false))),
                 ("b.txt".to_string(), None),
@@ -3550,9 +3575,16 @@ mod tests {
         // A batch asked under other folders than the pane's names other
         // paths: dropped, so it makes no link here.
         let other = folder("batch-other", &["b.txt"]);
-        let stale = ask(vec!["b.txt".to_string()], vec![other.clone()], None);
+        let stale = ask(
+            Batch {
+                keys: vec!["b.txt".to_string()],
+                visit: 0,
+            },
+            vec![other.clone()],
+            None,
+        );
         assert_eq!(
-            stale,
+            stale.answers,
             [(
                 "b.txt".to_string(),
                 Some((other.join("b.txt"), None, false))
@@ -3566,7 +3598,7 @@ mod tests {
         );
         let batch = links.batch();
         assert_eq!(
-            batch,
+            batch.keys,
             ["b.txt", "c.txt"],
             "a miss that is up is asked again; a candidate with an answer is not"
         );
@@ -3602,7 +3634,7 @@ mod tests {
                 .is_empty()
         );
         let answers = ask(links.batch(), vec![dir.clone()], None);
-        assert_eq!(answers, [("a.txt".to_string(), None)]);
+        assert_eq!(answers.answers, [("a.txt".to_string(), None)]);
         links.store(answers, std::slice::from_ref(&dir), start);
         assert!(
             links
@@ -3701,7 +3733,7 @@ mod tests {
         };
         assert!(paths(&mut links).is_empty());
         let stale = ask(links.batch(), vec![dir.clone()], None);
-        assert_eq!(stale, [("a.txt".to_string(), None)]);
+        assert_eq!(stale.answers, [("a.txt".to_string(), None)]);
         let other = folder("generation-other", &[]);
         links.folders = vec![other.clone()];
         assert!(paths(&mut links).is_empty());
@@ -3719,6 +3751,54 @@ mod tests {
             paths(&mut links),
             [dir.join("a.txt")],
             "the older miss does not replace the hit"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&other).unwrap();
+    }
+
+    /// S3 (PR #1310), the other order: the older miss comes back while the
+    /// batch asked since is in flight for the same key. It is dropped
+    /// before it takes the key, and the fresh hit that follows is kept.
+    #[test]
+    fn an_older_miss_stored_before_the_fresh_hit_does_not_take_its_key() {
+        let dir = folder("generation-first", &[]);
+        let start = Instant::now();
+        let mut links = Links {
+            folders: vec![dir.clone()],
+            ..Default::default()
+        };
+        let paths = |links: &mut Links| {
+            links
+                .scan(&[line("a.txt")], start)
+                .iter()
+                .map(|span| span.path.clone())
+                .collect::<Vec<_>>()
+        };
+        assert!(paths(&mut links).is_empty());
+        let stale = ask(links.batch(), vec![dir.clone()], None);
+        let other = folder("generation-first-other", &[]);
+        links.folders = vec![other.clone()];
+        assert!(paths(&mut links).is_empty());
+        links.folders = vec![dir.clone()];
+        assert!(paths(&mut links).is_empty());
+        std::fs::write(dir.join("a.txt"), b"x").unwrap();
+        let fresh = ask(links.batch(), vec![dir.clone()], None);
+        assert_eq!(
+            fresh
+                .answers
+                .iter()
+                .map(|(_, found)| found.is_some())
+                .collect::<Vec<_>>(),
+            [true],
+            "the batch asked since finds the file"
+        );
+        links.store(stale, std::slice::from_ref(&dir), start);
+        assert!(paths(&mut links).is_empty(), "the older miss is no link");
+        links.store(fresh, std::slice::from_ref(&dir), start);
+        assert_eq!(
+            paths(&mut links),
+            [dir.join("a.txt")],
+            "the fresh hit is kept: the older miss did not take its key"
         );
         std::fs::remove_dir_all(&dir).unwrap();
         std::fs::remove_dir_all(&other).unwrap();
