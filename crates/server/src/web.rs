@@ -389,8 +389,12 @@ struct Auth {
 /// This machine as Tailscale says it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Machine {
-    /// Its owner's login; empty for a tagged machine.
+    /// Its owner's login; empty for a tagged machine, and for an untagged
+    /// one whose login Tailscale did not report (see Auth::machine).
     owner: String,
+    /// Tailscale named an owner id for this machine: it is untagged, even
+    /// when `owner` above is empty; a tagged machine has no owner id.
+    has_owner: bool,
     /// Its MagicDNS name, without the trailing dot.
     name: Option<String>,
 }
@@ -403,6 +407,7 @@ impl Auth {
                 .map_err(|error| format!("{error:#}"))?;
             Ok(Machine {
                 owner: status.owner_login,
+                has_owner: status.owner.is_some(),
                 name: status.name,
             })
         })
@@ -477,13 +482,21 @@ fn admit(
     }
     match login {
         Some(login) => {
-            let owner = machine()?.owner;
-            if owner.is_empty() {
-                Err("this machine is tagged in Tailscale, so it has no owner to let in".into())
-            } else if owner == login {
-                Ok(())
+            let machine = machine()?;
+            if !machine.owner.is_empty() {
+                if machine.owner == login {
+                    Ok(())
+                } else {
+                    Err(format!("{login} is not this machine's owner in Tailscale"))
+                }
+            } else if machine.has_owner {
+                // Untagged, but Tailscale reported no owner login (an
+                // empty `User` with `--peers=false`, even after the
+                // `whois` fallback in `Tailscale::status`): refused, but
+                // not as a tagged machine, and never let in on unknown.
+                Err("Tailscale did not report this machine's owner; update Tailscale".into())
             } else {
-                Err(format!("{login} is not this machine's owner in Tailscale"))
+                Err("this machine is tagged in Tailscale, so it has no owner to let in".into())
             }
         }
         None if local => Ok(()),
@@ -1379,9 +1392,10 @@ fn send(
 mod tests {
     use super::*;
 
-    fn machine(owner: &str) -> Result<Machine, String> {
+    fn machine(owner: &str, has_owner: bool) -> Result<Machine, String> {
         Ok(Machine {
             owner: owner.into(),
+            has_owner,
             name: Some("box.tail1.ts.net".into()),
         })
     }
@@ -1389,7 +1403,7 @@ mod tests {
     #[test]
     fn only_this_machine_named_as_itself_or_its_own_tailnet_name_gets_in() {
         let loopback: IpAddr = "127.0.0.1".parse().unwrap();
-        let owner = || machine("me@example.com");
+        let owner = || machine("me@example.com", true);
         let local = Some("127.0.0.1:47472");
         // The owner through tailscale serve.
         assert!(
@@ -1438,8 +1452,23 @@ mod tests {
         let unknown = || Err("tailscale is not running".to_string());
         assert!(admit(loopback, local, Some("me@example.com"), false, unknown).is_err());
         assert!(admit(loopback, Some("box.tail1.ts.net"), None, true, unknown).is_err());
-        let tagged = || machine("");
+        let tagged = || machine("", false);
         assert!(admit(loopback, local, Some(""), false, tagged).is_err());
+        assert_eq!(
+            admit(loopback, local, Some("me@example.com"), false, tagged),
+            Err("this machine is tagged in Tailscale, so it has no owner to let in".into())
+        );
+        // Untagged, but no owner login was reported: still refused,
+        // never let in on unknown, and not with the tagged message.
+        let untagged = || machine("", true);
+        assert_eq!(
+            admit(loopback, local, Some("me@example.com"), false, untagged),
+            Err("Tailscale did not report this machine's owner; update Tailscale".into())
+        );
+        assert_eq!(
+            admit(loopback, local, Some(""), false, untagged),
+            Err("Tailscale did not report this machine's owner; update Tailscale".into())
+        );
     }
 
     #[test]
@@ -1456,7 +1485,7 @@ mod tests {
             let reads = &reads;
             move || {
                 reads.set(reads.get() + 1);
-                machine(owner)
+                machine(owner, true)
             }
         };
         assert_eq!(auth.machine_at(start, read("a@x")).unwrap().owner, "a@x");

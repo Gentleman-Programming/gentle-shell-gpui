@@ -7532,6 +7532,153 @@ fn phone_access_lets_in_only_the_owner_through_tailscale_serve() {
     assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
 }
 
+/// An untagged machine whose login `tailscale status --peers=false` did
+/// not report (an empty `User`: older Tailscale on macOS) gets its owner
+/// in through the login `whois` resolves; when no login can be determined
+/// it is refused with the unknown-owner message, never let in and never
+/// as tagged. A tagged machine still refuses everyone as tagged, and a
+/// machine whose owner login is known still refuses a foreign login
+/// (before its body is read) and lets its owner in.
+#[test]
+fn phone_access_lets_in_the_owner_of_an_untagged_machine_whose_login_status_did_not_report() {
+    let status_with = |scratch: &Scratch, tags: Value, users: Value| {
+        let status = json!({
+            "BackendState": "Running",
+            "Self": {"UserID": 7, "Tags": tags, "TailscaleIPs": ["127.0.0.1"],
+                "DNSName": "box.tail1234.ts.net."},
+            "User": users
+        });
+        std::fs::write(scratch.0.join("status.json"), status.to_string()).unwrap();
+    };
+    let browse = "/api/browse?machine=this";
+    let owner_login = json!({"7": {"ID": 7, "LoginName": "me@example.com"}});
+
+    // Untagged, no login in `User`, but `whois` for its own address
+    // resolves the owner login: the owner gets in through that login,
+    // and a foreign login is refused as not the owner.
+    {
+        let scratch = Scratch::new("wresolved");
+        let tailscale = stand_in_tailscale(&scratch);
+        status_with(&scratch, json!(null), json!({}));
+        let whois = json!({
+            "Node": {"ComputedName": "box"},
+            "UserProfile": {"ID": 7, "LoginName": "me@example.com"}
+        });
+        std::fs::write(scratch.0.join("whois.json"), whois.to_string()).unwrap();
+        let port = free_port();
+        let started = scratch
+            .command("start")
+            .arg(format!("--web={port}"))
+            .env("GENTLE_SHELL_TAILSCALE", &tailscale)
+            .output()
+            .unwrap();
+        assert!(started.status.success(), "{started:?}");
+        let client = scratch.client();
+        client.send(&relay::make_host(&[])).unwrap();
+        let web = web_of(&client);
+        assert_eq!(web.error, None);
+        let phone = (port, web.prefix.as_str());
+        let (status, folder) = http(phone, "GET", browse, Some("me@example.com"), None);
+        assert_eq!((status, &folder["type"]), (200, &json!("folder")));
+        let (status, refused) = http(phone, "GET", browse, Some("user8@example.com"), None);
+        assert_eq!(status, 403);
+        assert_eq!(
+            refused["error"],
+            "user8@example.com is not this machine's owner in Tailscale"
+        );
+    }
+
+    // Untagged, no login in `User` and no `whois` answer either: refused
+    // with the unknown-owner message (no handler is reached), never let
+    // in on unknown and never as tagged.
+    {
+        let scratch = Scratch::new("wuntagged");
+        let tailscale = stand_in_tailscale(&scratch);
+        status_with(&scratch, json!(null), json!({}));
+        let port = free_port();
+        let started = scratch
+            .command("start")
+            .arg(format!("--web={port}"))
+            .env("GENTLE_SHELL_TAILSCALE", &tailscale)
+            .output()
+            .unwrap();
+        assert!(started.status.success(), "{started:?}");
+        let client = scratch.client();
+        client.send(&relay::make_host(&[])).unwrap();
+        let web = web_of(&client);
+        assert_eq!(web.error, None);
+        let phone = (port, web.prefix.as_str());
+        let (status, refused) = http(phone, "GET", browse, Some("me@example.com"), None);
+        assert_eq!(status, 403);
+        assert_eq!(
+            refused["error"],
+            "Tailscale did not report this machine's owner; update Tailscale"
+        );
+    }
+
+    // Tagged: no owner id, so every login gets the tagged refusal.
+    {
+        let scratch = Scratch::new("wtagged");
+        let tailscale = stand_in_tailscale(&scratch);
+        status_with(&scratch, json!(["tag:server"]), json!({}));
+        let port = free_port();
+        let started = scratch
+            .command("start")
+            .arg(format!("--web={port}"))
+            .env("GENTLE_SHELL_TAILSCALE", &tailscale)
+            .output()
+            .unwrap();
+        assert!(started.status.success(), "{started:?}");
+        let client = scratch.client();
+        client.send(&relay::make_host(&[])).unwrap();
+        let web = web_of(&client);
+        assert_eq!(web.error, None);
+        let phone = (port, web.prefix.as_str());
+        for login in ["me@example.com", "you@example.com"] {
+            let (status, refused) = http(phone, "GET", browse, Some(login), None);
+            assert_eq!(status, 403, "{login}");
+            assert_eq!(
+                refused["error"],
+                "this machine is tagged in Tailscale, so it has no owner to let in",
+                "{login}"
+            );
+        }
+    }
+
+    // Owner login known: a foreign login is refused from its head, before
+    // its body is read, and the owner is let in, as before.
+    {
+        let scratch = Scratch::new("wknown");
+        let tailscale = stand_in_tailscale(&scratch);
+        status_with(&scratch, json!(null), owner_login);
+        let port = free_port();
+        let started = scratch
+            .command("start")
+            .arg(format!("--web={port}"))
+            .env("GENTLE_SHELL_TAILSCALE", &tailscale)
+            .output()
+            .unwrap();
+        assert!(started.status.success(), "{started:?}");
+        let client = scratch.client();
+        client.send(&relay::make_host(&[])).unwrap();
+        let web = web_of(&client);
+        assert_eq!(web.error, None);
+        let answer = raw(
+            port,
+            &format!(
+                "POST /{}/api/open HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+                 Tailscale-User-Login: you@example.com\r\nContent-Type: application/json\r\n\
+                 Content-Length: 1000\r\n\r\n",
+                web.prefix
+            ),
+        );
+        assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+        let phone = (port, web.prefix.as_str());
+        let (status, folder) = http(phone, "GET", browse, Some("me@example.com"), None);
+        assert_eq!((status, &folder["type"]), (200, &json!("folder")));
+    }
+}
+
 /// A request a page of another site could send is refused before it does
 /// anything: a body that isn't JSON, or another site's `Origin` or
 /// `Sec-Fetch-Site`; a body is read only once the head is let in, and only

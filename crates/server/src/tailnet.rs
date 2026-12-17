@@ -140,7 +140,20 @@ impl Tailscale {
     }
 
     pub fn status(&self) -> Result<Status> {
-        parse_status(&self.json(&["status", "--json", "--peers=false"])?)
+        let mut status = parse_status(&self.json(&["status", "--json", "--peers=false"])?)?;
+        // With `--peers=false`, some Tailscale versions (1.98 on macOS)
+        // leave this machine's own user out of `User`, so its login is
+        // empty although it is untagged: ask `whois` for its login.
+        if status.owner.is_some()
+            && status.owner_login.is_empty()
+            && let Some(address) = status.addresses.first()
+            && let Ok(who) = self.json(&["whois", "--json", &address.to_string()])
+            && let Some(login) = who["UserProfile"]["LoginName"].as_str()
+            && !login.is_empty()
+        {
+            status.owner_login = login.to_string();
+        }
+        Ok(status)
     }
 
     pub fn whois(&self, caller: SocketAddr) -> Result<Caller> {
