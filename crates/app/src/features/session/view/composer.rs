@@ -428,6 +428,7 @@ impl SessionView {
             )
             .child(
                 Textarea::new(&self.composer)
+                    .aria_label(language::text(cx, "session.tab.composer_label"))
                     .appearance(false)
                     .disabled(!ready)
                     // A pasted text's or an image's `#N` chip, or — in the
@@ -979,6 +980,7 @@ impl SessionView {
             .children(self.render_dialog(cx))
             .children(self.render_review_confirm(cx))
             .children(self.render_voice_confirm(cx))
+            .children(self.render_queue(rem_size, cx))
             .child(self.render_activity(rem_size, window, cx))
             // Drawer: the task list rises from behind the input box, so the
             // sheet goes first and the box paints over its tucked-in edge.
