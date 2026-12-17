@@ -135,27 +135,28 @@ fn publishers(agent: &Path, id: &str) -> Vec<Publisher> {
 }
 
 /// The agent home of the store that keeps a session, where a Gentle Shell
-/// running it publishes its snapshot, and whether that snapshot's pid is a
-/// process of this computer: only when the home is this computer's and so
-/// is the saved backend, both as they were when the home was read. A home
-/// that fell back to this computer's while a WSL distro is saved (the
-/// distro's home wasn't found) may hold that distro's Gentle Shells, whose
-/// pids aren't this computer's.
+/// running it publishes its snapshot, and the backend that home belongs to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SessionHome {
     agent: PathBuf,
-    local_pids: bool,
+    owner: Backend,
 }
 
 impl SessionHome {
-    /// `home` (an agent home and the backend it belongs to), read while
-    /// `saved` was the saved backend.
-    pub(super) fn new(home: (PathBuf, Backend), saved: &Backend) -> Self {
+    /// `home`: an agent home and the backend it belongs to.
+    pub(super) fn new(home: (PathBuf, Backend)) -> Self {
         let (agent, owner) = home;
-        Self {
-            agent,
-            local_pids: owner == Backend::Local && *saved == Backend::Local,
-        }
+        Self { agent, owner }
+    }
+
+    /// Whether a snapshot's pid in this home is a process of this computer,
+    /// with `saved` the backend saved now: only when the home is this
+    /// computer's and so is the saved backend. A home that fell back to this
+    /// computer's while a WSL distro is saved (the distro's home wasn't
+    /// found) may hold that distro's Gentle Shells, whose pids aren't this
+    /// computer's.
+    fn local_pids(&self, saved: &Backend) -> bool {
+        self.owner == Backend::Local && *saved == Backend::Local
     }
 }
 
@@ -163,45 +164,64 @@ impl SessionHome {
 /// shows it (`open`, the tabs' conversation files), or a Gentle Shell that
 /// runs it, publishing its snapshot in `home`, the agent home whose store
 /// keeps the session. A snapshot's pid proves its Gentle Shell gone only
-/// when it is this computer's ([`SessionHome`]): a WSL distro's or a VM's
-/// pids are not. Blocking: call off the UI thread.
+/// when it is this computer's ([`SessionHome::local_pids`], with `saved`,
+/// the backend saved as the check runs): a WSL distro's or a VM's pids are
+/// not. Blocking: call off the UI thread.
 pub(super) fn delete_blocker(
     session: &SessionSummary,
     open: &[PathBuf],
     home: &SessionHome,
+    saved: &Backend,
 ) -> Option<DeleteBlocker> {
     let open_in_tab = open.iter().any(|file| same_file(file, &session.path));
+    let local_pids = home.local_pids(saved);
     manage::delete_blocker(open_in_tab, &publishers(&home.agent, &session.id), |pid| {
-        home.local_pids && !process_exists(pid)
+        local_pids && !process_exists(pid)
     })
 }
 
 /// Move `session`'s file to the trash, checking the guard again right
-/// before, in `home` ([`delete_blocker`]). Blocking: call off the UI thread.
+/// before, in `home` with `saved` read now ([`delete_blocker`]). Blocking:
+/// call off the UI thread.
 pub(super) fn trash_session(
     session: &SessionSummary,
     open: &[PathBuf],
     home: &SessionHome,
+    saved: &Backend,
 ) -> Result<(), DeleteError> {
-    if let Some(blocker) = delete_blocker(session, open, home) {
+    if let Some(blocker) = delete_blocker(session, open, home, saved) {
         return Err(DeleteError::Blocked(blocker));
     }
     crate::platform::trash::move_to_trash(&session.path).map_err(DeleteError::Trash)
 }
 
 /// The listed session's file, with the home of the store that keeps it: a
-/// file row's own, carried from the store it was listed from (`None`: it
-/// wasn't); found by id for one Gentle Shell listed, in the homes `cwd`'s
-/// listing and the app read now. Blocking: call off the UI thread.
+/// file row's own, carried from the store it was listed from, else (none
+/// was) the one `cwd`'s listing reads now; found by id for one Gentle Shell
+/// listed, in the homes `cwd`'s listing and the app read now. Blocking:
+/// call off the UI thread.
 fn locate(target: Target, cwd: &Path) -> Option<(SessionSummary, SessionHome)> {
+    use crate::features::backend::{app_agent_home, for_tab, listing_home};
+    locate_with(
+        target,
+        |id| {
+            let (session, home) = find_session(&app_agent_home(), cwd, id)?;
+            Some((session, SessionHome::new(home)))
+        },
+        || SessionHome::new(listing_home(&for_tab(cwd), &app_agent_home())),
+    )
+}
+
+/// [`locate`]'s rule, with `find` looking a Gentle Shell's session up by id
+/// and `listing` resolving the home `cwd`'s listing reads.
+pub(super) fn locate_with(
+    target: Target,
+    find: impl FnOnce(&str) -> Option<(SessionSummary, SessionHome)>,
+    listing: impl FnOnce() -> SessionHome,
+) -> Option<(SessionSummary, SessionHome)> {
     match target {
-        Target::File(session, home) => Some((*session, home?)),
-        Target::Shell(entry) => {
-            let saved = crate::features::backend::saved();
-            let app = crate::features::backend::app_agent_home();
-            let (session, home) = find_session(&app, cwd, &entry.id)?;
-            Some((session, SessionHome::new(home, &saved)))
-        }
+        Target::File(session, home) => Some((*session, home.unwrap_or_else(listing))),
+        Target::Shell(entry) => find(&entry.id),
     }
 }
 
@@ -419,7 +439,8 @@ impl SessionsView {
                 .background_executor()
                 .spawn(async move {
                     let (session, home) = locate(target, &cwd)?;
-                    let blocker = delete_blocker(&session, &open, &home);
+                    let saved = crate::features::backend::saved();
+                    let blocker = delete_blocker(&session, &open, &home, &saved);
                     Some((session, home, blocker))
                 })
                 .await;
@@ -482,7 +503,10 @@ impl SessionsView {
             let id = session.id.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { trash_session(&session, &open, &home) })
+                .spawn(async move {
+                    let saved = crate::features::backend::saved();
+                    trash_session(&session, &open, &home, &saved)
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 match result {

@@ -22,11 +22,11 @@ use super::discovery::{
     list_sessions,
 };
 use super::manage::{
-    DeleteError, RenameError, SessionHome, append_name, delete_blocker, trash_session,
+    DeleteError, RenameError, SessionHome, append_name, delete_blocker, locate_with, trash_session,
 };
 use super::render::first_message_line;
 use super::summary::{cached_summary_in, summarize};
-use super::view::{Row, choose_source, current_rows, opens_elsewhere, switch_scope};
+use super::view::{Row, Target, choose_source, current_rows, opens_elsewhere, switch_scope};
 use super::{Scope, SessionsEvent, SessionsView, Source};
 use super::{newest_unopened, project_sessions, resolved_open_paths};
 use crate::features::session::{ReadFailure, ReadSupport};
@@ -50,10 +50,13 @@ type Listed = (
     (PathBuf, gentle_core::backend::Backend),
 );
 
-/// `home`'s snapshots guarded while this computer is the saved backend.
+/// `home` as a listed row carries it, whatever backend is saved then.
 fn guarded(home: (PathBuf, gentle_core::backend::Backend)) -> SessionHome {
-    SessionHome::new(home, &gentle_core::backend::Backend::Local)
+    SessionHome::new(home)
 }
+
+/// This computer as the saved backend when a delete is checked.
+const HERE: gentle_core::backend::Backend = gentle_core::backend::Backend::Local;
 
 fn read_summary(path: &Path) -> Option<SessionSummary> {
     summarize(std::fs::File::open(path).ok()?, path)
@@ -1176,7 +1179,10 @@ fn a_delete_waits_for_every_tab_and_gentle_shell_running_the_session() {
         &[header("abc", "/w", "2024-12-03T14:00:00.000Z")],
     );
     let session = read_summary(&path).unwrap();
-    assert_eq!(delete_blocker(&session, &[], &guarded(local(&agent))), None);
+    assert_eq!(
+        delete_blocker(&session, &[], &guarded(local(&agent)), &HERE),
+        None
+    );
 
     // A tab that shows it, under another spelling of the same file.
     let spelled = dir.join(".").join(path.file_name().unwrap());
@@ -1184,7 +1190,8 @@ fn a_delete_waits_for_every_tab_and_gentle_shell_running_the_session() {
         delete_blocker(
             &session,
             &[tmp.0.join("other.jsonl"), spelled],
-            &guarded(local(&agent))
+            &guarded(local(&agent)),
+            &HERE
         ),
         Some(DeleteBlocker::OpenInTab)
     );
@@ -1201,38 +1208,118 @@ fn a_delete_waits_for_every_tab_and_gentle_shell_running_the_session() {
         snapshot("other", std::process::id()),
     )
     .unwrap();
-    assert_eq!(delete_blocker(&session, &[], &guarded(local(&agent))), None);
+    assert_eq!(
+        delete_blocker(&session, &[], &guarded(local(&agent)), &HERE),
+        None
+    );
 
     // A crashed Gentle Shell's snapshot: gone, provably, only on this computer.
     std::fs::write(feeds.join("abc.json"), snapshot("abc", exited_pid())).unwrap();
-    assert_eq!(delete_blocker(&session, &[], &guarded(local(&agent))), None);
     assert_eq!(
-        delete_blocker(&session, &[], &guarded(on_wsl(&agent))),
+        delete_blocker(&session, &[], &guarded(local(&agent)), &HERE),
+        None
+    );
+    assert_eq!(
+        delete_blocker(&session, &[], &guarded(on_wsl(&agent)), &HERE),
         Some(DeleteBlocker::Running)
     );
     // This computer's home, read while a WSL distro is saved (its own home
     // wasn't found): that distro's Gentle Shells may publish here.
     let (_, wsl) = on_wsl(&agent);
     assert_eq!(
-        delete_blocker(&session, &[], &SessionHome::new(local(&agent), &wsl)),
+        delete_blocker(&session, &[], &guarded(local(&agent)), &wsl),
         Some(DeleteBlocker::Running)
     );
     assert!(matches!(
-        trash_session(&session, &[], &SessionHome::new(local(&agent), &wsl)),
+        trash_session(&session, &[], &guarded(local(&agent)), &wsl),
         Err(DeleteError::Blocked(DeleteBlocker::Running))
     ));
 
     // A live one (this test process stands for it) keeps the file.
     std::fs::write(feeds.join("abc.json"), snapshot("abc", std::process::id())).unwrap();
     assert_eq!(
-        delete_blocker(&session, &[], &guarded(local(&agent))),
+        delete_blocker(&session, &[], &guarded(local(&agent)), &HERE),
         Some(DeleteBlocker::Running)
     );
     assert!(matches!(
-        trash_session(&session, &[], &guarded(local(&agent))),
+        trash_session(&session, &[], &guarded(local(&agent)), &HERE),
         Err(DeleteError::Blocked(DeleteBlocker::Running))
     ));
     assert!(path.exists());
+}
+
+/// A snapshot in this computer's home, of a Gentle Shell whose pid isn't
+/// running here.
+fn crashed_here(id: &str) -> (TempDir, SessionSummary) {
+    let tmp = TempDir::new("delete-saved-now");
+    let agent = tmp.0.join("agent");
+    let path = write_session(
+        &agent.join("sessions").join("--w--"),
+        &format!("2024-12-03T14-00-00-000Z_{id}.jsonl"),
+        &[header(id, "/w", "2024-12-03T14:00:00.000Z")],
+    );
+    let feeds = agent.join("desktop").join("sessions");
+    std::fs::create_dir_all(&feeds).unwrap();
+    std::fs::write(
+        feeds.join(format!("{id}.json")),
+        format!(
+            r#"{{"schema":"gentle-shell.desktop-feed/v1","identity":{{"sessionId":"{id}","pid":{},"mode":"interactive"}}}}"#,
+            exited_pid()
+        ),
+    )
+    .unwrap();
+    let session = read_summary(&path).unwrap();
+    (tmp, session)
+}
+
+/// Whether a snapshot's pid is compared with this computer's processes is
+/// decided by the backend saved when the delete is checked, not when the
+/// row was listed: a row listed from this computer's home while this
+/// computer was saved, deleted once a WSL distro (whose home wasn't found)
+/// is saved, keeps a snapshot whose pid isn't running here blocking.
+#[test]
+fn a_delete_compares_pids_with_the_backend_saved_when_it_is_checked() {
+    let (tmp, session) = crashed_here("abc");
+    let agent = tmp.0.join("agent");
+    let listed = guarded(local(&agent));
+    let (_, wsl) = on_wsl(&agent);
+    assert_eq!(
+        delete_blocker(&session, &[], &listed, &wsl),
+        Some(DeleteBlocker::Running)
+    );
+    assert!(matches!(
+        trash_session(&session, &[], &listed, &wsl),
+        Err(DeleteError::Blocked(DeleteBlocker::Running))
+    ));
+    assert!(session.path.exists());
+    // This computer still saved: its gone pid proves the snapshot stale.
+    assert_eq!(delete_blocker(&session, &[], &listed, &HERE), None);
+}
+
+/// A file row that carries no home (none was listed with it) is located in
+/// the home its folder's listing reads, so its delete is still guarded: a
+/// Gentle Shell running it there blocks the delete.
+#[test]
+fn a_file_row_without_a_home_is_guarded_in_its_listings_home() {
+    let (tmp, session) = crashed_here("abc");
+    let agent = tmp.0.join("agent");
+    let target = Target::File(Box::new(session.clone()), None);
+    let (located, home) = locate_with(
+        target,
+        |_| panic!("looked a file row up by id"),
+        || guarded(on_wsl(&agent)),
+    )
+    .expect("a file row without a home is located");
+    assert_eq!(located.path, session.path);
+    assert_eq!(
+        delete_blocker(&located, &[], &home, &HERE),
+        Some(DeleteBlocker::Running)
+    );
+    assert!(matches!(
+        trash_session(&located, &[], &home, &HERE),
+        Err(DeleteError::Blocked(DeleteBlocker::Running))
+    ));
+    assert!(session.path.exists());
 }
 
 /// A session found in a WSL distro's own store is guarded by the Gentle
@@ -1274,11 +1361,11 @@ fn a_distro_sessions_delete_waits_for_the_gentle_shell_in_its_own_home() {
     assert_eq!(home, (distro, wsl));
     let home = guarded(home);
     assert_eq!(
-        delete_blocker(&session, &[], &home),
+        delete_blocker(&session, &[], &home, &HERE),
         Some(DeleteBlocker::Running)
     );
     assert!(matches!(
-        trash_session(&session, &[], &home),
+        trash_session(&session, &[], &home, &HERE),
         Err(DeleteError::Blocked(DeleteBlocker::Running))
     ));
     assert!(path.exists());
@@ -1361,7 +1448,7 @@ fn a_file_rows_delete_waits_for_the_gentle_shell_in_the_home_it_was_listed_from(
     let (view, cx) = listed_view(&tmp.0.join("none.jsonl"), listed, cx);
     cx.update(|window, cx| {
         view.update(cx, |view, cx| {
-            view.files_home = Some(SessionHome::new((distro, wsl), &Backend::Local));
+            view.files_home = Some(SessionHome::new((distro, wsl)));
             let target = view.target(Row::File(&view.sessions[0]));
             view.ask_delete(&target, "Fix".into(), window, cx);
         })

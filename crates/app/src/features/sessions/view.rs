@@ -343,11 +343,10 @@ impl SessionsView {
                 .spawn(async move {
                     // The app's home once it is the saved backend's, with its
                     // owner: it may ask that backend, never on the UI thread.
-                    let saved = crate::features::backend::saved();
                     let app = crate::features::backend::app_agent_home();
                     let (sessions, home) = list_sessions(&app, &cwd, scope);
                     let current_rows = current_rows(current.as_deref(), &sessions);
-                    (sessions, SessionHome::new(home, &saved), current_rows)
+                    (sessions, SessionHome::new(home), current_rows)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
