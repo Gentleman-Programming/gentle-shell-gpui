@@ -1822,7 +1822,12 @@ impl TerminalView {
             }
             links::Target::System(_) => {}
             links::Target::Reveal(path) => cx.reveal_path(&path),
-            links::Target::Viewer { path, line } => cx.emit(TerminalEvent::OpenPath { path, line }),
+            // S7, an ordinary link: the viewer reads the file on the UI
+            // thread, so it too is given a regular file or a folder only.
+            links::Target::Viewer { path, line } if links::regular_or_dir(&path) => {
+                cx.emit(TerminalEvent::OpenPath { path, line })
+            }
+            links::Target::Viewer { .. } => {}
         }
     }
 
@@ -8306,6 +8311,35 @@ bind '"\C-v": "handed\n"'
         assert_eq!(cx.opened_path(), None, "the system's opener got nothing");
         assert!(view.read_with(&cx, |view, _| view.link_menu.is_some()));
         assert!(reports(&rx).is_empty());
+        drop(socket);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S7 (PR #1310, round 2), an ordinary link: a source file the viewer
+    /// would show opens nothing once it is no regular file either: the
+    /// viewer reads a file on the UI thread.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_source_file_that_is_no_regular_file_opens_nothing(cx: &mut gpui::TestAppContext) {
+        use std::os::unix::net::UnixListener;
+
+        let dir = linked_folder();
+        let (view, mut cx, rx, events) = linked_pane(cx, &dir);
+        let file = dir.join("src/main.rs");
+        let at = on("src/main.rs", &cx, &view);
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.run_until_parked();
+        std::fs::remove_file(&file).unwrap();
+        let socket = UnixListener::bind(&file).unwrap();
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            events.borrow().is_empty(),
+            "the click opens nothing in the viewer: {events:?}",
+            events = events.borrow()
+        );
+        assert!(reports(&rx).is_empty(), "the click was not the program's");
         drop(socket);
         std::fs::remove_dir_all(&dir).unwrap();
     }
