@@ -245,23 +245,16 @@ impl LaunchOptions {
 
 /// [`resolve_backend`] with `options` instead of this process's.
 pub fn resolve_backend_with(cwd: &Path, options: &LaunchOptions) -> Result<LaunchSpec> {
-    let path = || search_path_with(&options.extra_path);
-    let launcher = match chosen_launcher() {
-        Some(launcher) => launcher,
-        None => find_on_path_in(path, |path| {
-            which::which_in("gentle-shell", Some(path), cwd).ok()
-        })
-        .ok_or_else(|| {
-            anyhow!(
-                "gentle-shell was not found on your PATH.\n\
+    let launcher = used_launcher(cwd, options).ok_or_else(|| {
+        anyhow!(
+            "gentle-shell was not found on your PATH.\n\
                  Install it with `npm i -g gentle-pi`, or set GENTLE_SHELL_BIN to the launcher."
-            )
-        })?,
-    };
+        )
+    })?;
     Ok(launch_spec(
         launcher,
         cwd,
-        path(),
+        search_path_with(&options.extra_path),
         options.system_prompt.as_deref(),
         &options.extensions,
     ))
@@ -400,6 +393,27 @@ fn chosen_launcher() -> Option<PathBuf> {
     }
 }
 
+/// The launcher the app starts: the one chosen without searching the PATH
+/// ([`chosen_launcher`]), else `gentle-shell` on the search PATH.
+fn used_launcher(cwd: &Path, options: &LaunchOptions) -> Option<PathBuf> {
+    used_launcher_with(chosen_launcher(), cwd, options)
+}
+
+/// [`used_launcher`] with `chosen` as the launcher taken without searching
+/// the PATH: that one, else `gentle-shell` on the search PATH.
+fn used_launcher_with(
+    chosen: Option<PathBuf>,
+    cwd: &Path,
+    options: &LaunchOptions,
+) -> Option<PathBuf> {
+    chosen.or_else(|| {
+        let path = || search_path_with(&options.extra_path);
+        find_on_path_in(path, |path| {
+            which::which_in("gentle-shell", Some(path), cwd).ok()
+        })
+    })
+}
+
 /// gentle-ai's managed install, when it is the launcher chosen without
 /// searching the PATH: the homes and the launcher config follow it.
 pub(crate) fn chosen_managed_install() -> Option<ManagedInstall> {
@@ -411,6 +425,91 @@ pub(crate) fn chosen_managed_install() -> Option<ManagedInstall> {
 /// which its installer replaces whole on an update.
 pub fn managed_install_root() -> Option<PathBuf> {
     chosen_managed_install().map(|install| install.root)
+}
+
+/// Where the backend the app starts runs, as the extensions it loads see
+/// their own process: the home folder of the user it runs as, its
+/// environment, and the self-contained install its launcher starts it
+/// from when it is one. That launcher hands the install down as
+/// `GENTLE_SHELL_PREFIX` (`bin/gentle-shell.mjs`), so an extension asking
+/// its process whether it is bundled is answered yes there; gentle-ai's
+/// managed install is given an environment without the variable, so there
+/// the answer is no.
+#[derive(Debug, Clone)]
+pub struct Backend {
+    /// The home folder of the user the backend runs as.
+    pub home: PathBuf,
+    /// The self-contained install the launcher starts the backend from.
+    pub prefix: Option<PathBuf>,
+    /// The managed install, which is given an environment of its own.
+    managed: Option<ManagedInstall>,
+}
+
+impl Backend {
+    /// A variable of the environment the backend runs with: what a
+    /// managed install is given, else what this process has and passes on.
+    pub fn env(&self, name: &str) -> Option<String> {
+        let own = self.managed.as_ref().and_then(|install| {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            install
+                .env(path.as_os_str())
+                .into_iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value)
+        });
+        own.or_else(|| std::env::var_os(name))
+            .and_then(|value| value.into_string().ok())
+    }
+}
+
+/// The backend the app starts, as its extensions see it.
+pub fn backend() -> Backend {
+    let home = crate::home::home_dir();
+    backend_from(chosen_launcher(), &home, &LaunchOptions::current())
+}
+
+/// [`backend`] for the launcher used, `chosen` being the one taken without
+/// searching the PATH.
+fn backend_from(chosen: Option<PathBuf>, cwd: &Path, options: &LaunchOptions) -> Backend {
+    match used_launcher_with(chosen, cwd, options) {
+        Some(launcher) => backend_with(&launcher),
+        None => Backend {
+            home: crate::home::home_dir(),
+            prefix: None,
+            managed: None,
+        },
+    }
+}
+
+/// [`backend`] for the launcher the app starts.
+fn backend_with(launcher: &Path) -> Backend {
+    match managed_install(launcher) {
+        Some(managed) => Backend {
+            home: managed.home(),
+            prefix: None,
+            managed: Some(managed),
+        },
+        None => Backend {
+            home: crate::home::home_dir(),
+            prefix: bundled_prefix(launcher),
+            managed: None,
+        },
+    }
+}
+
+/// `<prefix>`, the install the self-contained install's launcher at
+/// `<prefix>/bin/gentle-shell[.cmd]` starts the backend from; `None` for
+/// any other launcher, and for gentle-ai's managed install, which is not
+/// one for an extension.
+fn bundled_prefix(launcher: &Path) -> Option<PathBuf> {
+    let install = bundled_install(launcher)?;
+    if install.managed {
+        return None;
+    }
+    launcher
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
 }
 
 /// Gentle Shell installed in its own folder, when present: the self-contained
@@ -833,6 +932,10 @@ impl ManagedInstall {
         }
     }
 
+    fn home(&self) -> PathBuf {
+        self.root.join("home")
+    }
+
     fn agent(&self) -> PathBuf {
         self.agent.clone()
     }
@@ -861,7 +964,7 @@ impl ManagedInstall {
     /// inherited.
     fn env(&self, path: &OsStr) -> Vec<(String, OsString)> {
         let root = &self.root;
-        let (home, agent, config) = (root.join("home"), self.agent(), self.config());
+        let (home, agent, config) = (self.home(), self.agent(), self.config());
         match self.kind {
             ManagedKind::Windows => {
                 let own = [
@@ -2239,6 +2342,69 @@ mod tests {
             ]
         );
         assert_eq!(bundled_candidates(home, None, &[], true).len(), 1);
+    }
+
+    /// A self-contained install whose launcher is only on the PATH (none is
+    /// chosen without the PATH) still runs bundled: the backend's prefix is
+    /// that install.
+    #[test]
+    fn the_backend_prefix_follows_the_launcher_on_the_path() {
+        let dir = login_dir("path-launcher");
+        let prefix = dir.join("prefix");
+        let bin = prefix.join("bin");
+        let runtime = prefix.join("runtime").join("node-1");
+        std::fs::create_dir_all(runtime.join("bin")).unwrap();
+        std::fs::create_dir_all(
+            prefix
+                .join("current")
+                .join("node_modules")
+                .join("gentle-pi"),
+        )
+        .unwrap();
+        File::create(runtime.join("bin").join("node")).unwrap();
+        let launcher = bin.join("gentle-shell");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(
+            &launcher,
+            format!(
+                "#!/bin/sh\n{}\n{BUNDLED_LAUNCHER_MARK}\nexec {}/runtime/node-1/bin/node\n",
+                prefix.display(),
+                prefix.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let options = LaunchOptions {
+            extra_path: vec![bin.clone()],
+            ..Default::default()
+        };
+        let backend = backend_from(None, &dir, &options);
+        assert_eq!(backend.prefix, Some(prefix));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A launcher chosen without the PATH decides the backend on its own:
+    /// one on the PATH never takes over, and an npm-style one has no prefix.
+    #[test]
+    fn a_chosen_launcher_decides_the_backend_over_one_on_the_path() {
+        let dir = login_dir("chosen-launcher");
+        let chosen = dir.join("gentle-shell");
+        std::fs::write(&chosen, "#!/usr/bin/env node").unwrap();
+        let on_path = dir.join("bin");
+        std::fs::create_dir_all(&on_path).unwrap();
+        let other = on_path.join("gentle-shell");
+        std::fs::write(&other, "#!/bin/sh").unwrap();
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let options = LaunchOptions {
+            extra_path: vec![on_path],
+            ..Default::default()
+        };
+
+        let backend = backend_from(Some(chosen), &dir, &options);
+
+        assert_eq!(backend.prefix, None);
+        assert_eq!(backend.home, crate::home::home_dir());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn set_mtime(path: &Path, secs: u64) {
