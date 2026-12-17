@@ -130,7 +130,19 @@ impl<'a> Update<'a> {
     }
 }
 
-pub(super) fn apply(mut updates: Vec<Update<'_>>) -> io::Result<()> {
+/// How a transaction ended once every publication succeeded. A cleanup
+/// failure means the changes are already committed: callers must not treat
+/// it as a failed publication, only surface it as a warning.
+#[derive(Debug)]
+pub(super) enum Commit {
+    Clean,
+    CommittedWithCleanupWarning(String),
+}
+
+pub(super) fn apply_with_cleanup(
+    mut updates: Vec<Update<'_>>,
+    remove_backup: &dyn Fn(&Path) -> io::Result<()>,
+) -> io::Result<Commit> {
     for index in 0..updates.len() {
         if let Err(error) = updates[index].apply() {
             let mut rollback_errors = Vec::new();
@@ -150,17 +162,19 @@ pub(super) fn apply(mut updates: Vec<Update<'_>>) -> io::Result<()> {
         }
     }
     // All publications succeeded. Only now discard the displaced originals.
+    // A failure here cannot unpublish anything; report it as a committed
+    // change with a warning instead of an error.
     let mut cleanup_errors = Vec::new();
     for update in updates.iter().filter(|u| u.displaced) {
         let backup = update.backup();
-        if let Err(e) = fs::remove_file(&backup) {
+        if let Err(e) = remove_backup(&backup) {
             cleanup_errors.push(format!("{}: {e}", backup.display()));
         }
     }
     if cleanup_errors.is_empty() {
-        Ok(())
+        Ok(Commit::Clean)
     } else {
-        Err(io::Error::other(format!(
+        Ok(Commit::CommittedWithCleanupWarning(format!(
             "Desktop entry changes applied, but backup cleanup failed: {}",
             cleanup_errors.join("; ")
         )))

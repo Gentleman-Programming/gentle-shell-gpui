@@ -345,26 +345,49 @@ fn install_lands_at_app_id_desktop_entry_path() {
 
 #[test]
 fn managed_legacy_entry_is_removed_on_install() {
-    // Marked legacy from current template, marked legacy from v1, and the
-    // historical unmarked render for this exe are all ours to migrate.
-    for make in 0..3 {
+    // Marked legacy from the current template and from v1 are ours to migrate.
+    for make in 0..2 {
         let root = DataHome::new();
         let exe = root.exe("Gentle Shell");
         let legacy_path = root.0.join(LEGACY_ENTRY_PATH);
         fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
-        let bytes = match make {
-            0 => launcher(TEMPLATE, &exe).unwrap(),
-            1 => launcher(include_str!("launcher-v1.desktop"), &exe).unwrap(),
-            _ => {
-                let generated = render_launcher(TEMPLATE, exe.to_str().unwrap(), false);
-                generated.split_once('\n').unwrap().1.to_owned()
-            }
+        let bytes = if make == 0 {
+            launcher(TEMPLATE, &exe).unwrap()
+        } else {
+            launcher(include_str!("launcher-v1.desktop"), &exe).unwrap()
         };
         fs::write(&legacy_path, &bytes).unwrap();
         change(&root.0, Some(&exe), true).unwrap();
         assert!(!legacy_path.exists(), "legacy entry {make} must be removed");
         assert!(root.0.join(APP_ID_ENTRY_PATH).is_file());
     }
+}
+
+#[test]
+fn unmarked_legacy_entry_is_preserved_on_install_and_remove() {
+    // A matching unmarked launcher might belong to the user (docs/install.md
+    // promises it is left in place), at the former filename just as at the
+    // current one: never delete it, and install nothing under the new name.
+    let root = DataHome::new();
+    let exe = root.exe("Gentle Shell");
+    let legacy_path = root.0.join(LEGACY_ENTRY_PATH);
+    let icon = root.0.join(ICON);
+    let generated = render_launcher(TEMPLATE, exe.to_str().unwrap(), false);
+    let (_, legacy) = generated.split_once('\n').unwrap();
+    fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
+    fs::create_dir_all(icon.parent().unwrap()).unwrap();
+    fs::write(&legacy_path, legacy).unwrap();
+    fs::write(&icon, ICON_BYTES).unwrap();
+    for install in [true, false] {
+        assert!(matches!(
+            change(&root.0, Some(&exe), install).unwrap(),
+            Change::PreservedUnmarked
+        ));
+        assert_eq!(fs::read_to_string(&legacy_path).unwrap(), legacy);
+        assert!(!root.0.join(APP_ID_ENTRY_PATH).exists());
+    }
+    assert!(change(&root.0, Some(&root.exe("moved")), true).is_err());
+    assert_eq!(fs::read_to_string(&legacy_path).unwrap(), legacy);
 }
 
 #[test]
@@ -402,6 +425,78 @@ fn remove_deletes_new_and_managed_legacy_entries_leaving_foreign_files() {
     assert!(!legacy_path.exists());
     assert!(!root.0.join(ICON).exists());
     assert_eq!(fs::read(&foreign).unwrap(), b"unrelated");
+}
+
+#[test]
+fn backup_cleanup_failure_after_commit_reports_applied_with_warning() {
+    let root = DataHome::new();
+    let exe = root.exe("Gentle Shell");
+    let moved = root.exe("Gentle Shell moved");
+    change(&root.0, Some(&exe), true).unwrap();
+    // The entry replacement displaces the previous file (a backup is made);
+    // simulating its removal failing must not turn the committed
+    // publication into an error: the change reports Applied plus a warning.
+    let failing = |_: &Path| Err(io::Error::other("simulated cleanup failure"));
+    let (reported, warning) = change_report_with_assets(
+        &root.0,
+        Some(&moved),
+        true,
+        TEMPLATE,
+        ICON_BYTES,
+        &failing,
+    )
+    .unwrap();
+    assert!(matches!(reported, Change::Applied));
+    let warning = warning.expect("cleanup warning must be carried");
+    assert!(warning.contains("backup cleanup failed"), "{warning}");
+    assert!(warning.contains("simulated cleanup failure"), "{warning}");
+    assert_eq!(
+        fs::read_to_string(root.0.join(ENTRY)).unwrap(),
+        launcher(TEMPLATE, &moved).unwrap()
+    );
+}
+
+#[test]
+fn hard_failure_before_commit_still_errors_without_warning() {
+    let root = DataHome::new();
+    let exe = root.exe("Gentle Shell");
+    let entry = root.0.join(ENTRY);
+    change(&root.0, Some(&exe), true).unwrap();
+    let edited = launcher(TEMPLATE, &exe)
+        .unwrap()
+        .replace("Name=Gentle Shell", "Name=Custom Shell");
+    fs::write(&entry, &edited).unwrap();
+    assert!(change_report(&root.0, Some(&exe), true).is_err());
+    assert_eq!(fs::read_to_string(&entry).unwrap(), edited);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cleanup_warning_travels_beside_the_notice() {
+    // run() computes the refresh result before building the Outcome, so a
+    // committed-with-warning change still attempts the refresh; the
+    // cleanup failure rides the same warning channel as a refresh failure.
+    let outcome = finish_with_warning(
+        Change::Applied,
+        true,
+        Ok(()),
+        Some("backup cleanup failed".into()),
+    );
+    assert_eq!(outcome.key, "palette.desktop_entry.installed");
+    assert_eq!(
+        outcome.refresh_error.as_deref(),
+        Some("backup cleanup failed")
+    );
+    let outcome = finish_with_warning(
+        Change::Applied,
+        false,
+        Err("exit status: 1".into()),
+        Some("backup cleanup failed".into()),
+    );
+    assert_eq!(outcome.key, "palette.desktop_entry.removed");
+    let error = outcome.refresh_error.expect("both warnings carried");
+    assert!(error.contains("backup cleanup failed"), "{error}");
+    assert!(error.contains("exit status: 1"), "{error}");
 }
 
 #[cfg(target_os = "linux")]
