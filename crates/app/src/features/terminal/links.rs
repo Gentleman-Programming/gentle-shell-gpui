@@ -260,7 +260,10 @@ pub(super) fn system_opens(path: &Path) -> bool {
         return false;
     };
     let dir = meta.is_dir();
-    !executable(&meta)
+    // Asked on a click, when the file may no longer be what it was read to
+    // be: only a regular file or a folder goes on.
+    (dir || meta.is_file())
+        && !executable(&meta)
         && safe_to_open(path, dir)
         && std::fs::canonicalize(path).is_ok_and(|target| safe_to_open(&target, dir))
 }
@@ -3762,6 +3765,14 @@ mod tests {
             !system_opens(&dir.join("Tool.app")),
             "a folder an opener would launch"
         );
+        // A link hit never expires: a page swapped for something that is no
+        // regular file since the scan may still be clicked.
+        let swapped = dir.join("swapped.html");
+        std::fs::write(&swapped, b"x").unwrap();
+        assert!(system_opens(&swapped), "a page while it is one");
+        std::fs::remove_file(&swapped).unwrap();
+        std::os::unix::net::UnixListener::bind(&swapped).unwrap();
+        assert!(!system_opens(&swapped), "a socket that kept a page's name");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
