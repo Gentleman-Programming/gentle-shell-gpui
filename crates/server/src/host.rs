@@ -233,19 +233,7 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
     paths.create()?;
     // Keep the lock file stable: the OS releases its lock when the last
     // holder closes it, including after an unexpected process exit.
-    let lock_path = paths.dir.join("server.lock");
-    let ownership = Arc::new(
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-            .with_context(|| format!("could not open {}", lock_path.display()))?,
-    );
-    ownership
-        .try_lock()
-        .with_context(|| format!("could not lock {}", lock_path.display()))?;
+    let ownership = Arc::new(local::InstanceLock::acquire(paths)?);
     // An older server may not participate in the lock but can still answer.
     // Check without publishing our endpoint before fallible initialization.
     local::ensure_available(paths)?;
@@ -282,7 +270,7 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
             eprintln!("could not save the phone access switch: {error:#}");
         }
     }
-    let listener = local::Listener::bind(paths)?;
+    let listener = local::Listener::bind_with_lock(paths, ownership.clone())?;
     eprintln!(
         "gentle-shell-server {} listening at {}",
         crate::VERSION,
@@ -510,7 +498,7 @@ struct Server {
     /// Sign-in helpers ([`crate::login`]), for the same clients.
     logins: Arc<crate::login::Logins>,
     // Drop last: detached client workers and other fields may still write.
-    _ownership: Option<Arc<std::fs::File>>,
+    _ownership: Option<Arc<local::InstanceLock>>,
 }
 
 /// Phone access: how it is switched, and while it serves, where.
@@ -1711,7 +1699,7 @@ impl Server {
                 self.state.lock().unwrap().stopping = true;
                 // The accept loop is blocked: one more connection wakes it,
                 // and it stops the server.
-                let _ = local::connect(&self.paths);
+                local::wake(&self.paths);
                 break;
             }
             if !self.handle(number, &message) {
@@ -5187,20 +5175,15 @@ mod tests {
     #[test]
     fn ownership_outlives_server_references() {
         let dir = std::env::temp_dir().join(format!("gss-arc-lock-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(dir.join("server.lock"))
-            .unwrap();
-        file.try_lock().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::in_dir(&dir);
+        paths.create().unwrap();
+        let ownership = Arc::new(local::InstanceLock::acquire(&paths).unwrap());
         #[cfg(unix)]
         let mut server = test_server("arc-lock", None);
         #[cfg(not(unix))]
         let mut server = test_server("arc-lock");
-        Arc::get_mut(&mut server).unwrap()._ownership = Some(Arc::new(file));
+        Arc::get_mut(&mut server).unwrap()._ownership = Some(ownership);
         let worker = server.clone();
         drop(server);
         let contender = std::fs::OpenOptions::new()

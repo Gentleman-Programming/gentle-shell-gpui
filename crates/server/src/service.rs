@@ -33,6 +33,10 @@ const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 /// How long the server may take to answer a client here.
 const ANSWER_DEADLINE: Duration = Duration::from_secs(10);
 
+/// How long `stop` waits for the server to shut down its sessions and release
+/// `<state>/server.lock`.
+const STOP_DEADLINE: Duration = Duration::from_secs(20);
+
 /// What an SSH session sets to say "you are inside me". The server outlives
 /// whatever started it, which is often `stdio` run over SSH by another
 /// machine's Desktop, so it never keeps them: its sessions, local ones
@@ -45,13 +49,47 @@ const SSH_SESSION_ENV: [&str; 4] = [
     "SSH_ORIGINAL_COMMAND",
 ];
 
+enum ExistingServer {
+    Alive,
+    Gone,
+}
+
+fn wait_for_existing(paths: &Paths, until: Instant) -> Result<ExistingServer> {
+    let mut last_error = None;
+    while let Some(remaining) = until
+        .checked_duration_since(Instant::now())
+        .filter(|dur| !dur.is_zero())
+    {
+        match local::probe_hello(paths, remaining.min(local::PROBE_DEADLINE)) {
+            Ok(()) => return Ok(ExistingServer::Alive),
+            Err(err) => last_error = Some(err),
+        }
+        if !local::is_locked(paths) && !local::is_reachable(paths) {
+            return Ok(ExistingServer::Gone);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let message = format!(
+        "the server did not start listening at {}; see {}",
+        paths.endpoint.display(),
+        paths.log.display()
+    );
+    match last_error {
+        Some(error) => Err(error).context(message),
+        None => bail!(message),
+    }
+}
+
 /// Start a server with `options` in the background unless one answers at
 /// the endpoint (whatever its options). `true` when this started one; it
 /// listens once this returns.
 pub fn start(paths: &Paths, options: &Options) -> Result<bool> {
     paths.create()?;
-    if local::connect(paths).is_ok() {
-        return Ok(false);
+    if local::is_locked(paths) || local::is_reachable(paths) {
+        let until = Instant::now() + ANSWER_DEADLINE;
+        if matches!(wait_for_existing(paths, until)?, ExistingServer::Alive) {
+            return Ok(false);
+        }
     }
     let log = std::fs::OpenOptions::new()
         .create(true)
@@ -71,11 +109,28 @@ pub fn start(paths: &Paths, options: &Options) -> Result<bool> {
     }
     let mut child = spawn_detached(&mut command).context("could not start the server")?;
     let until = Instant::now() + ANSWER_DEADLINE;
-    while Instant::now() < until {
-        if local::connect(paths).is_ok() {
-            return Ok(true);
+    let mut last_error = None;
+    while let Some(remaining) = until
+        .checked_duration_since(Instant::now())
+        .filter(|dur| !dur.is_zero())
+    {
+        match local::probe_hello(paths, remaining.min(local::PROBE_DEADLINE)) {
+            Ok(()) => {
+                if child.try_wait()?.is_some() {
+                    return Ok(false);
+                }
+                return Ok(local::lock_owner_pid(paths) == Some(child.id()));
+            }
+            Err(err) => last_error = Some(err),
         }
         if let Some(status) = child.try_wait()? {
+            // Another concurrent `start` may have won the single-instance lock
+            // just before our child ran; wait for that winner to finish boot.
+            if (local::is_locked(paths) || local::is_reachable(paths))
+                && matches!(wait_for_existing(paths, until)?, ExistingServer::Alive)
+            {
+                return Ok(false);
+            }
             bail!(
                 "the server stopped at once ({status}); see {}",
                 paths.log.display()
@@ -83,7 +138,15 @@ pub fn start(paths: &Paths, options: &Options) -> Result<bool> {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    bridge::wait_for(paths, Duration::ZERO).map(|_| true)
+    let message = format!(
+        "the server did not start listening at {}; see {}",
+        paths.endpoint.display(),
+        paths.log.display()
+    );
+    match last_error {
+        Some(error) => Err(error).context(message),
+        None => bail!(message),
+    }
 }
 
 /// Start `command` so that it outlives what started it: an SSH session or a
@@ -144,21 +207,78 @@ fn keep_std_handles_here() {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum StopOutcome {
+    Stopped,
+    NotRunning,
+}
+
 /// Ask the server to stop its sessions and exit, and wait until it has.
 pub fn stop(paths: &Paths) -> Result<()> {
-    let Ok(connection) = connect(paths) else {
-        println!("not running");
-        return Ok(());
+    match stop_within(paths, ANSWER_DEADLINE, STOP_DEADLINE)? {
+        StopOutcome::Stopped => println!("stopped"),
+        StopOutcome::NotRunning => println!("not running"),
+    }
+    Ok(())
+}
+
+fn stop_within(
+    paths: &Paths,
+    connect_deadline: Duration,
+    stop_deadline: Duration,
+) -> Result<StopOutcome> {
+    let until = Instant::now() + stop_deadline;
+    let connection = match connect_within(paths, connect_deadline.min(stop_deadline)) {
+        Ok(connection) => connection,
+        Err(_) => {
+            if !local::is_locked(paths) {
+                return Ok(StopOutcome::NotRunning);
+            }
+            let Some(connection) = wait_for_locked_server(paths, until, stop_deadline)? else {
+                return Ok(StopOutcome::Stopped);
+            };
+            connection
+        }
     };
     connection.send(&json!({"type": "stop_server"}))?;
-    let until = Instant::now() + ANSWER_DEADLINE;
-    while local::connect(paths).is_ok() {
-        if Instant::now() >= until {
-            bail!("the server did not stop within {ANSWER_DEADLINE:?}");
+    wait_for_stop(paths, stop_deadline)?;
+    Ok(StopOutcome::Stopped)
+}
+
+fn wait_for_locked_server(
+    paths: &Paths,
+    until: Instant,
+    deadline: Duration,
+) -> Result<Option<Connection>> {
+    while let Some(remaining) = until
+        .checked_duration_since(Instant::now())
+        .filter(|dur| !dur.is_zero())
+    {
+        if !local::is_locked(paths) && !local::is_reachable(paths) {
+            return Ok(None);
+        }
+        if let Ok(connection) = connect_within(paths, remaining.min(local::PROBE_DEADLINE)) {
+            return Ok(Some(connection));
+        }
+        if !local::is_locked(paths) && !local::is_reachable(paths) {
+            return Ok(None);
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    println!("stopped");
+    if !local::is_locked(paths) && !local::is_reachable(paths) {
+        return Ok(None);
+    }
+    bail!("the server did not stop within {deadline:?}")
+}
+
+fn wait_for_stop(paths: &Paths, deadline: Duration) -> Result<()> {
+    let until = Instant::now() + deadline;
+    while local::is_locked(paths) || local::is_reachable(paths) {
+        if Instant::now() >= until {
+            bail!("the server did not stop within {deadline:?}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
     Ok(())
 }
 
@@ -316,14 +436,27 @@ pub fn list(paths: &Paths, json: bool) -> Result<()> {
 
 /// A client connection to the running server, past `hello`.
 fn connect(paths: &Paths) -> Result<Connection> {
-    join(local::connect(paths)?)
+    connect_within(paths, ANSWER_DEADLINE)
+}
+
+fn connect_within(paths: &Paths, deadline: Duration) -> Result<Connection> {
+    let until = Instant::now() + deadline;
+    let socket = local::connect_with_timeout(paths, deadline)?;
+    let remaining = until
+        .checked_duration_since(Instant::now())
+        .filter(|dur| !dur.is_zero())
+        .ok_or_else(|| anyhow!("the server did not answer"))?;
+    join_within(socket, remaining)
 }
 
 /// A client connection over `socket`, the server's endpoint, past `hello`.
 pub fn join(socket: local::LocalStream) -> Result<Connection> {
+    join_within(socket, ANSWER_DEADLINE)
+}
+
+fn join_within(socket: local::LocalStream, deadline: Duration) -> Result<Connection> {
     let connection = Connection::plain(local::relay_stream(socket), "local".into())?;
-    plain::greet(&connection, ANSWER_DEADLINE)?
-        .ok_or_else(|| anyhow!("the server did not answer"))?;
+    plain::greet(&connection, deadline)?.ok_or_else(|| anyhow!("the server did not answer"))?;
     Ok(connection)
 }
 
@@ -332,7 +465,7 @@ pub fn join(socket: local::LocalStream) -> Result<Connection> {
 /// would keep the endpoint.
 pub fn install(paths: &Paths, options: &Options) -> Result<()> {
     let exe = dunce_exe()?;
-    if local::connect(paths).is_ok() {
+    if local::is_reachable(paths) || local::is_locked(paths) {
         stop(paths)?;
     }
     paths.create()?;
@@ -370,7 +503,7 @@ pub fn uninstall(paths: &Paths) -> Result<()> {
         Some(what) => println!("removed {what}"),
         None => println!("no service installed"),
     }
-    if local::connect(paths).is_ok() {
+    if local::is_reachable(paths) || local::is_locked(paths) {
         stop(paths)?;
     }
     Ok(())
@@ -766,5 +899,191 @@ mod tests {
             strip_verbatim(Path::new(r"\\?\C:\Tools\gss.exe")),
             PathBuf::from(r"C:\Tools\gss.exe")
         );
+    }
+
+    fn bind_raw_endpoint(paths: &Paths) -> Box<dyn std::any::Any + Send> {
+        let _ = std::fs::remove_file(&paths.endpoint);
+        #[cfg(unix)]
+        {
+            Box::new(std::os::unix::net::UnixListener::bind(&paths.endpoint).unwrap())
+        }
+        #[cfg(not(unix))]
+        {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let record = json!({
+                "port": listener.local_addr().unwrap().port(),
+                "token": local::token().unwrap(),
+            });
+            std::fs::write(&paths.endpoint, record.to_string()).unwrap();
+            Box::new(listener)
+        }
+    }
+
+    #[test]
+    fn wait_for_existing_rejects_hung_reachable_listener_without_hello() {
+        let dir = std::env::temp_dir().join(format!("gss-svc-hang-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::in_dir(&dir);
+        paths.create().unwrap();
+
+        let _listener = bind_raw_endpoint(&paths);
+        assert!(local::is_reachable(&paths));
+        let err = wait_for_existing(&paths, Instant::now() + Duration::from_millis(120))
+            .err()
+            .expect("a reachable listener that never answers hello must fail");
+        assert!(
+            format!("{err:#}").contains("did not start listening"),
+            "unexpected error: {err:#}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wait_for_stop_waits_for_both_lock_release_and_endpoint_close() {
+        let dir = std::env::temp_dir().join(format!("gss-svc-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::in_dir(&dir);
+        paths.create().unwrap();
+
+        // Legacy server (no lock): must wait until the endpoint closes even
+        // when it no longer answers `hello`.
+        let legacy_listener = bind_raw_endpoint(&paths);
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            drop(legacy_listener);
+        });
+        let started = Instant::now();
+        wait_for_stop(&paths, Duration::from_secs(2)).unwrap();
+        assert!(
+            started.elapsed() >= Duration::from_millis(100),
+            "legacy stop returned before endpoint closed: {:?}",
+            started.elapsed()
+        );
+        closer.join().unwrap();
+
+        // Locked server: must wait until `server.lock` is released.
+        let lock = local::InstanceLock::acquire(&paths).unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            drop(lock);
+        });
+        let started = Instant::now();
+        wait_for_stop(&paths, Duration::from_secs(2)).unwrap();
+        assert!(
+            started.elapsed() >= Duration::from_millis(100),
+            "locked stop returned before lock released: {:?}",
+            started.elapsed()
+        );
+        releaser.join().unwrap();
+
+        // Transient lock released before a legacy endpoint closes: must keep
+        // waiting until the endpoint closes as well.
+        let transient_lock = local::InstanceLock::acquire(&paths).unwrap();
+        let slow_listener = bind_raw_endpoint(&paths);
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            drop(transient_lock);
+            std::thread::sleep(Duration::from_millis(120));
+            drop(slow_listener);
+        });
+        let started = Instant::now();
+        wait_for_stop(&paths, Duration::from_secs(2)).unwrap();
+        assert!(
+            started.elapsed() >= Duration::from_millis(140),
+            "stop returned prematurely after transient lock release while endpoint remained open: {:?}",
+            started.elapsed()
+        );
+        stopper.join().unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_within_handles_absent_stopping_stuck_and_starting_locked_servers() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+
+        let dir = std::env::temp_dir().join(format!("gss-svc-stop-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::in_dir(&dir);
+        paths.create().unwrap();
+
+        // 1. No server running: preserves existing NotRunning success behavior.
+        assert_eq!(
+            stop_within(
+                &paths,
+                Duration::from_millis(100),
+                Duration::from_millis(200)
+            )
+            .unwrap(),
+            StopOutcome::NotRunning
+        );
+
+        // 2. Server already shutting down (endpoint gone, lock still held):
+        // waits until lock releases and reports Stopped.
+        let lock = local::InstanceLock::acquire(&paths).unwrap();
+        let started = Instant::now();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            drop(lock);
+        });
+        assert_eq!(
+            stop_within(&paths, Duration::from_millis(100), Duration::from_secs(2)).unwrap(),
+            StopOutcome::Stopped
+        );
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        releaser.join().unwrap();
+
+        // 3. Server holds lock past deadline without becoming ready or exiting:
+        // returns an error so callers like `install` do not proceed.
+        let stuck_lock = local::InstanceLock::acquire(&paths).unwrap();
+        let err = stop_within(
+            &paths,
+            Duration::from_millis(50),
+            Duration::from_millis(150),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("did not stop within"),
+            "unexpected error: {err:#}"
+        );
+        drop(stuck_lock);
+
+        // 4. Server holds lock before binding, then binds and answers `hello`:
+        // waits for readiness, sends `stop_server`, and waits until shutdown completes.
+        let starting_lock = local::InstanceLock::acquire(&paths).unwrap();
+        let server_paths = paths.clone();
+        let server = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            let listener =
+                local::Listener::bind_with_lock(&server_paths, std::sync::Arc::new(starting_lock))
+                    .unwrap();
+            let has_token = listener.token().is_some();
+            let mut stream = listener.accept().unwrap();
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            if has_token {
+                let _ = lines.next().unwrap().unwrap();
+            }
+            let hello_line = lines.next().unwrap().unwrap();
+            let hello_msg: serde_json::Value = serde_json::from_str(&hello_line).unwrap();
+            assert_eq!(hello_msg["type"], "hello");
+            writeln!(stream, "{}", plain::hello()).unwrap();
+            stream.flush().unwrap();
+            let stop_line = lines.next().unwrap().unwrap();
+            let stop_msg: serde_json::Value = serde_json::from_str(&stop_line).unwrap();
+            assert_eq!(stop_msg["type"], "stop_server");
+            drop(lines);
+            drop(stream);
+            std::thread::sleep(Duration::from_millis(80));
+            drop(listener);
+        });
+        assert_eq!(
+            stop_within(&paths, Duration::from_millis(100), Duration::from_secs(2)).unwrap(),
+            StopOutcome::Stopped
+        );
+        assert!(!local::is_locked(&paths));
+        assert!(!local::is_reachable(&paths));
+        server.join().unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
