@@ -370,8 +370,7 @@ fn floating_backend(cwd: &Path) -> Option<Vec<String>> {
 /// starting folder.
 fn is_unc_folder(cwd: &Path) -> bool {
     let text = cwd.to_string_lossy();
-    text.starts_with(r"\\?\UNC\")
-        || (text.starts_with(r"\\") && !text.starts_with(r"\\?"))
+    text.starts_with(r"\\?\UNC\") || (text.starts_with(r"\\") && !text.starts_with(r"\\?"))
 }
 
 /// Where a shell of this computer starts for `cwd`: the folder itself
