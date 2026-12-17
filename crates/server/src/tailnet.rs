@@ -28,7 +28,9 @@ const CLI_DEADLINE: Duration = Duration::from_secs(10);
 /// with the `status` call itself, so the pair takes at most the one
 /// deadline the startup caller already allows, never a second full one.
 fn remaining_budget(elapsed: Duration, budget: Duration) -> Option<Duration> {
-    budget.checked_sub(elapsed).filter(|left| *left > Duration::ZERO)
+    budget
+        .checked_sub(elapsed)
+        .filter(|left| *left > Duration::ZERO)
 }
 
 /// Whether the server listens on the tailnet, and on which port, as this

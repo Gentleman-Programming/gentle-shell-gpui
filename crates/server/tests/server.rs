@@ -7724,13 +7724,23 @@ fn phone_access_refuses_as_unknown_when_the_whois_fallback_exhausts_its_budget()
     assert_eq!(web.error, None);
     let phone = (port, web.prefix.as_str());
     let asked = std::time::Instant::now();
-    let (status, refused) = http(phone, "GET", "/api/browse?machine=this", Some("me@example.com"), None);
+    let (status, refused) = http(
+        phone,
+        "GET",
+        "/api/browse?machine=this",
+        Some("me@example.com"),
+        None,
+    );
     assert_eq!(status, 403);
     assert_eq!(
         refused["error"],
         "Tailscale did not report this machine's owner; update Tailscale"
     );
-    assert!(asked.elapsed() < Duration::from_secs(13), "{:?}", asked.elapsed());
+    assert!(
+        asked.elapsed() < Duration::from_secs(13),
+        "{:?}",
+        asked.elapsed()
+    );
 }
 
 /// A request a page of another site could send is refused before it does
