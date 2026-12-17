@@ -1091,3 +1091,52 @@ fn a_server_started_by_stdio_over_ssh_keeps_no_ssh_environment() {
         "the server's shell sees SSH_*: {output:?}"
     );
 }
+
+/// Six simultaneous `start` commands leave a single server running, with
+/// exactly one reporting `started` and the losers reporting `already running`.
+#[test]
+fn concurrent_starts_report_one_started_and_leave_one_server() {
+    let state = State::new("race");
+    let handles: Vec<_> = (0..6)
+        .map(|_| {
+            let command = state.command("start");
+            std::thread::spawn(move || finish(command))
+        })
+        .collect();
+    let results: Vec<_> = handles
+        .into_iter()
+        .map(|handle| handle.join().unwrap())
+        .collect();
+    let outputs: Vec<String> = results
+        .into_iter()
+        .map(|result| {
+            let output = result
+                .unwrap_or_else(|| panic!("concurrent start did not finish within {DEADLINE:?}"));
+            assert!(
+                output.status.success(),
+                "concurrent start failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        })
+        .collect();
+    let started = outputs
+        .iter()
+        .filter(|out| out.starts_with("started;"))
+        .count();
+    let already_running = outputs
+        .iter()
+        .filter(|out| out.starts_with("already running;"))
+        .count();
+    assert_eq!(started, 1, "expected exactly one started: {outputs:?}");
+    assert_eq!(
+        already_running, 5,
+        "expected five already running: {outputs:?}"
+    );
+    let log = std::fs::read_to_string(state.0.join("server.log")).unwrap();
+    assert_eq!(
+        log.matches("listening at").count(),
+        1,
+        "expected one listening server in log:\n{log}"
+    );
+}
