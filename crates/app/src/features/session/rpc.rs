@@ -653,6 +653,17 @@ impl SessionView {
         self.send_desktop(applied.sends, cx);
     }
 
+    /// Ask for the whole-account subscription usage again (a window it
+    /// reported has reset), only while no other request is in flight. True
+    /// once the ask is settled: sent, or refused because the Shell cannot
+    /// take it; false while it has to wait.
+    pub(crate) fn subscription_reask(&mut self, cx: &mut Context<Self>) -> bool {
+        let applied = self.desktop.subscription_reask();
+        let settled = !applied.sends.is_empty() || applied.report.is_some();
+        self.send_desktop(applied.sends, cx);
+        settled
+    }
+
     /// Refresh the whole-account subscription usage (the Usage screen's
     /// refresh button).
     pub(crate) fn subscription_refresh(&mut self, cx: &mut Context<Self>) {

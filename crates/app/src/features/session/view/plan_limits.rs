@@ -12,8 +12,8 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
 use gentle_core::usage::subscription::{
-    LimitTone, ProviderUsage, UsageWindow, limit_tone, reset_clock_label, same_subscription,
-    scope_usage, window_display_label, windows_by_length,
+    LimitTone, ProviderUsage, UsageWindow, legacy_notice_cleared, limit_tone, reset_clock_label,
+    same_subscription, scope_usage, window_display_label, window_is_expired, windows_by_length,
 };
 use pi_rpc::desktop_rpc::{ProviderUsage as RpcProviderUsage, UsageStatus};
 
@@ -64,6 +64,9 @@ pub(super) struct PlanChip {
     /// A profile routed to several providers: one entry each, most pressing
     /// first. Empty for a single provider, whose windows are `rows`.
     pub(super) providers: Vec<PlanProvider>,
+    /// The latest reset time among the windows that have already reset
+    /// (shown as available): the chip asks for the usage again once for it.
+    pub(super) expired_reset: Option<i64>,
 }
 
 /// One provider of a mixed profile's card: its most-used window.
@@ -125,10 +128,23 @@ pub(super) fn plan_chip(
                 .any(|scoped| same_subscription(scoped, &provider.provider))
         })
         .collect();
-    let usages: Vec<ProviderUsage> = reported
+    let mut usages: Vec<ProviderUsage> = reported
         .iter()
         .map(|provider| rpc_provider_to_core(provider, now))
         .collect();
+    // A window past its reset time reports the window that ended: it reads
+    // as available (0%, calm, no reset clock), never as today's usage.
+    let mut expired_reset: Option<i64> = None;
+    for window in usages
+        .iter_mut()
+        .flat_map(|usage| usage.limits.iter_mut())
+        .flat_map(|limit| limit.windows.iter_mut())
+    {
+        if window_is_expired(window.reset_at, now) {
+            window.used_percent = 0.0;
+            expired_reset = expired_reset.max(window.reset_at);
+        }
+    }
     let entries = scope_usage(scope, &usages);
     let percent = |value: f64| value.round().clamp(0.0, 100.0) as i64;
     let row = |window: &UsageWindow| PlanRow {
@@ -154,6 +170,7 @@ pub(super) fn plan_chip(
                 rows: windows_by_length(&core.limits).iter().map(row).collect(),
                 fallback_line: None,
                 providers: Vec::new(),
+                expired_reset,
             });
         }
         [first, ..] => {
@@ -178,6 +195,7 @@ pub(super) fn plan_chip(
                         }
                     })
                     .collect(),
+                expired_reset,
             });
         }
     }
@@ -187,7 +205,10 @@ pub(super) fn plan_chip(
     if legacy_chips_shown {
         return None;
     }
-    let percent = rate_limits.values().map(|notice| notice.percent).max()?;
+    let percent = live_rate_limits(rate_limits, providers, now)
+        .into_iter()
+        .map(|(_, notice)| notice.percent)
+        .max()?;
     Some(PlanChip {
         percent: i64::from(percent),
         plan: None,
@@ -199,7 +220,36 @@ pub(super) fn plan_chip(
             NO_DATA_KEY
         }),
         providers: Vec::new(),
+        expired_reset: None,
     })
+}
+
+/// The legacy limit notices that still describe a live window, in window
+/// order: a notice whose reset time has passed is gone, and so is one a
+/// newer Claude snapshot reports as reset or below the warning threshold
+/// for the same window. Providers without a fetched time are never newer.
+pub(super) fn live_rate_limits<'a>(
+    rate_limits: &'a BTreeMap<String, RateLimit>,
+    providers: &[RpcProviderUsage],
+    now: i64,
+) -> Vec<(&'a String, &'a RateLimit)> {
+    if rate_limits.is_empty() {
+        return Vec::new();
+    }
+    let fetched: Vec<ProviderUsage> = providers
+        .iter()
+        .filter(|provider| provider.fetched_at.is_some())
+        .map(|provider| rpc_provider_to_core(provider, now))
+        .collect();
+    rate_limits
+        .iter()
+        .filter(|(window, notice)| {
+            !window_is_expired(notice.reset_at, now)
+                && !fetched.iter().any(|usage| {
+                    legacy_notice_cleared(window, notice.received_at, usage, now)
+                })
+        })
+        .collect()
 }
 
 /// A row's meter fill and percent color, from the shared 80/95 thresholds.
@@ -300,6 +350,10 @@ impl SessionView {
             }
             return None;
         };
+        // A window has reset since the last snapshot: ask for a fresh one.
+        if let Some(reset_at) = chip.expired_reset {
+            self.reask_plan_usage(reset_at, cx);
+        }
         let weak = cx.entity().downgrade();
         let color = row_color(chip.percent);
         let more = chip.providers.len().saturating_sub(1);
@@ -456,6 +510,36 @@ impl SessionView {
             let _ = weak.update(cx, |this, cx| this.subscription_seed(cx));
         });
     }
+
+    /// A window the chip shows has reset (`reset_at`): ask for the usage
+    /// again, outside the render pass, once per reset time. While another
+    /// request is in flight the ask waits for a later frame; once it is sent,
+    /// or the Shell cannot take it, that reset is settled.
+    fn reask_plan_usage(&self, reset_at: i64, cx: &mut Context<Self>) {
+        let settled = move |asked: Option<i64>| asked.is_some_and(|asked| asked >= reset_at);
+        // Asking a sleeping session starts its agent (`sleep.rs`).
+        if !self.asks_on_its_own() || settled(self.plan_reasked.get()) {
+            return;
+        }
+        let weak = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let _ = weak.update(cx, |this, cx| {
+                if !settled(this.plan_reasked.get()) && this.subscription_reask(cx) {
+                    this.plan_reasked.set(Some(reset_at));
+                }
+            });
+        });
+    }
+
+    /// The legacy limit notices to show now ([`live_rate_limits`]): the
+    /// activity line's limit chips and the composer read the same ones.
+    pub(super) fn shown_rate_limits(&self, cx: &App) -> Vec<(&String, &RateLimit)> {
+        if self.extension.rate_limits.is_empty() {
+            return Vec::new();
+        }
+        let snapshot = self.subscription_snapshot(cx);
+        live_rate_limits(&self.extension.rate_limits, &snapshot.providers, now_ms())
+    }
 }
 
 #[cfg(test)]
@@ -465,7 +549,9 @@ mod tests {
     use pi_rpc::desktop_rpc::UsageWindow as RpcUsageWindow;
     use pi_rpc::desktop_rpc::{UsageLimit as RpcUsageLimit, UsageResetAt, UsageStatus};
 
-    use super::{PlanStatus, RpcProviderUsage, plan_chip};
+    use gentle_core::usage::subscription::{LimitTone, limit_tone};
+
+    use super::{PlanStatus, RpcProviderUsage, live_rate_limits, plan_chip};
     use crate::features::session::view::live::RateLimit;
 
     const NOW: i64 = 1_762_400_000_000;
@@ -525,6 +611,8 @@ mod tests {
                     RateLimit {
                         percent: *percent,
                         text: format!("{percent}% used ({window})"),
+                        received_at: NOW - 60_000,
+                        reset_at: None,
                     },
                 )
             })
@@ -868,6 +956,103 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn a_window_past_its_reset_reads_as_available() {
+        // The 5-hour window hit 100% and has since reset; the week is at 30%.
+        let claude = |reset_at: f64| {
+            vec![provider(
+                "claude",
+                UsageStatus::Ok,
+                None,
+                Some(NOW as f64),
+                vec![limit(
+                    "prompts",
+                    vec![
+                        window("5h", 100.0, UsageResetAt::At(reset_at)),
+                        window_with("week", 30.0, 604_800.0, UsageResetAt::Null),
+                    ],
+                )],
+            )]
+        };
+        let show = |providers: &[RpcProviderUsage]| {
+            plan_chip(
+                providers,
+                false,
+                false,
+                &BTreeMap::new(),
+                &scope("claude"),
+                0,
+                NOW,
+            )
+            .expect("chip shown")
+        };
+        for reset_at in [NOW - 1, NOW] {
+            let chip = show(&claude(reset_at as f64));
+            assert_eq!(chip.percent, 30, "the live week drives the trigger");
+            assert_eq!(limit_tone(chip.percent as f64), LimitTone::Calm);
+            assert_eq!(chip.rows[0].label, "5-hour limit");
+            assert_eq!(chip.rows[0].percent, 0, "the ended window is available");
+            assert_eq!(chip.rows[0].reset, "");
+            assert_eq!(chip.expired_reset, Some(reset_at), "it asks again once");
+        }
+        // Until its reset time the window still counts.
+        let chip = show(&claude((NOW + 1) as f64));
+        assert_eq!(chip.percent, 100);
+        assert_eq!(limit_tone(chip.percent as f64), LimitTone::Danger);
+        assert_eq!(chip.expired_reset, None);
+    }
+
+    #[test]
+    fn legacy_notices_past_their_reset_are_gone() {
+        let mut notices = notices(&[("five_hour", 97), ("seven_day", 57)]);
+        notices.get_mut("five_hour").unwrap().reset_at = Some(NOW);
+        let live: Vec<&str> = live_rate_limits(&notices, &[], NOW)
+            .into_iter()
+            .map(|(window, _)| window.as_str())
+            .collect();
+        assert_eq!(live, ["seven_day"]);
+        let chip = plan_chip(&[], true, false, &notices, &scope("claude"), 0, NOW).unwrap();
+        assert_eq!(chip.percent, 57, "the reset notice no longer drives it");
+
+        // Before its reset it still shows.
+        notices.get_mut("five_hour").unwrap().reset_at = Some(NOW + 1);
+        assert_eq!(live_rate_limits(&notices, &[], NOW).len(), 2);
+
+        // Every notice over: the chip hides.
+        notices.get_mut("five_hour").unwrap().reset_at = Some(NOW - 1);
+        notices.get_mut("seven_day").unwrap().reset_at = Some(NOW - 1);
+        assert!(plan_chip(&[], true, false, &notices, &scope("claude"), 0, NOW).is_none());
+    }
+
+    #[test]
+    fn a_newer_calm_claude_snapshot_clears_the_legacy_notice() {
+        let notices = notices(&[("five_hour", 97), ("seven_day", 57)]);
+        let claude = |fetched_at: Option<f64>, percent: f64| {
+            vec![provider(
+                "claude",
+                UsageStatus::Ok,
+                None,
+                fetched_at,
+                vec![limit(
+                    "prompts",
+                    vec![window("5h", percent, UsageResetAt::Null)],
+                )],
+            )]
+        };
+        let live = |providers: &[RpcProviderUsage]| -> Vec<String> {
+            live_rate_limits(&notices, providers, NOW)
+                .into_iter()
+                .map(|(window, _)| window.clone())
+                .collect()
+        };
+        // Fetched after the notices, 5h back under the threshold.
+        assert_eq!(live(&claude(Some(NOW as f64), 12.0)), ["seven_day"]);
+        // Still high, older than the notices, or with no fetched time: kept.
+        assert_eq!(live(&claude(Some(NOW as f64), 96.0)).len(), 2);
+        assert_eq!(live(&claude(Some((NOW - 120_000) as f64), 12.0)).len(), 2);
+        assert_eq!(live(&claude(None, 12.0)).len(), 2);
     }
 
     #[test]

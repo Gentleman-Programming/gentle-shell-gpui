@@ -338,11 +338,25 @@ impl SessionView {
                 let error = level == NoticeLevel::Error;
                 // Usage warnings repeat every turn: keep them as a composer chip.
                 if !error && let Some((percent, window_key)) = view::parse_rate_limit(&message) {
+                    // Its reset time, when the notice gives one, expires the
+                    // chip once the window is over.
+                    let received_at = crate::features::usage::now_ms();
+                    let offset = *self
+                        .local_offset
+                        .get_or_init(crate::features::usage::local_offset_secs);
+                    let reset_at = gentle_core::usage::subscription::notice_reset_at(
+                        &message,
+                        &window_key,
+                        received_at,
+                        offset,
+                    );
                     self.extension.rate_limits.insert(
                         window_key,
                         view::RateLimit {
                             percent,
                             text: message,
+                            received_at,
+                            reset_at,
                         },
                     );
                 } else {
