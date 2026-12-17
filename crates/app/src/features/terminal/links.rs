@@ -23,6 +23,10 @@ const MISS_TTL: Duration = Duration::from_secs(10);
 /// S11: the answers kept at most, as Orca's cache keeps them: over it, the
 /// least recently read or written goes first.
 const MAX_SEEN: usize = 1024;
+/// S3 (PR #1310, round 2): how many rows a hard wrap joins a path over at
+/// most. Each row joined is a candidate asked of the disk, so a frame's
+/// candidates stay bounded by its rows, not by their squares.
+const MAX_JOINED_ROWS: usize = 4;
 
 /// What the disk said of a candidate: where it points, and whether it is
 /// a folder.
@@ -120,7 +124,6 @@ impl Seen {
     /// batch of this scan (S11). A read counts as a touch, as a write does.
     fn answer(&mut self, key: String, folders: &[PathBuf], home: Option<&Path>) -> Option<Found> {
         self.touched += 1;
-        self.scan.insert(key.clone());
         let known = self
             .answers
             .get_mut(&key)
@@ -130,17 +133,23 @@ impl Seen {
             })
             .filter(|answer| answer.stands(self.now));
         if let Some(found) = known.map(|answer| answer.found) {
+            self.scan.insert(key);
             return found;
         }
         // An answer that no longer stands is no answer: a miss whose time
         // is up is asked again, and until then stands for no expiry.
         self.answers.remove(&key);
         if self.blocking {
+            self.scan.insert(key.clone());
             let found = probe_key(&key, folders, home);
             self.keep(key, found.clone());
             return found;
         }
-        if !self.missing.contains(&key) && !self.in_flight.contains(&key) {
+        // S3 (PR #1310, round 2): a candidate named already by this scan
+        // without a standing answer is in the scan's batch: `scan` says so
+        // by key, where the pending vector was scanned. One in flight from
+        // an earlier batch is asked by neither.
+        if self.scan.insert(key.clone()) && !self.in_flight.contains(&key) {
             self.missing.push(key);
         }
         None
@@ -155,12 +164,15 @@ impl Seen {
         batch
     }
 
-    /// When the earliest standing miss stops standing (S2), or `None`
-    /// without one: the next frame after it reads the rows again.
+    /// When the earliest miss the last scan reads stops standing (S2; S1
+    /// of PR #1310, round 2: a miss it does not read, scrolled out of
+    /// view, sets no deadline), or `None` without one: the next frame
+    /// after it reads the rows again.
     fn next_expiry(&self) -> Option<Instant> {
         self.answers
-            .values()
-            .filter_map(|answer| answer.asked)
+            .iter()
+            .filter(|(key, _)| self.scan.contains(*key))
+            .filter_map(|(_, answer)| answer.asked)
             .min()
             .map(|at| at + MISS_TTL)
     }
@@ -1224,15 +1236,18 @@ pub(super) fn spans(
             }
             let word: String = line.text[from..to + usize::from(colon)].iter().collect();
             let mut pieces = Vec::new();
-            let mut taken = 0;
             // S5: a shorter continuation is tried before a longer one, so a
             // row after the path's end (`src/ma`, `in.rs`, `done.rs`) cannot
-            // hide the two-row path by its own offer.
+            // hide the two-row path by its own offer. S4 (PR #1310, round
+            // 2): the candidate grows by the row's characters, never by a
+            // cell count read as a byte offset. S3: at most `MAX_JOINED_ROWS`
+            // rows are joined, bounding the candidates asked.
+            let mut candidate = word.clone();
             let mut found = None;
-            for &(index, from, to) in &head.pieces {
+            for &(index, from, to) in head.pieces.iter().take(MAX_JOINED_ROWS) {
                 pieces.push((index, from, to));
-                taken += to - from;
-                found = seen.answer(format!("{word}{}", &head.text[..taken]), folders, home);
+                candidate.extend(&lines[index].text[from..to]);
+                found = seen.answer(candidate.clone(), folders, home);
                 if found.is_some() {
                     break;
                 }
@@ -2123,6 +2138,55 @@ mod tests {
             [dir.join("src/main/done.rs")]
         );
         assert_eq!(whole[0].parts, [(0, 0, 6), (1, 0, 5), (2, 0, 5)]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S4 (PR #1310, round 2): a continuation holding a letter above ASCII
+    /// (`a/\u{754c}`) is joined by its characters: a byte offset cut inside
+    /// the letter would panic in the frame.
+    #[test]
+    fn a_joined_path_whose_continuation_holds_a_multibyte_letter_is_read_by_its_characters() {
+        let dir = folder("multibyte", &["src/maa/\u{754c}"]);
+        let joined = |first: &str, rest: &str| {
+            let mut seen = Seen::blocking();
+            spans(
+                &[row(first, 0), row(rest, 1)],
+                std::slice::from_ref(&dir),
+                None,
+                None,
+                &mut seen,
+            )
+        };
+        assert!(joined("src/mb", "a/\u{754c}").is_empty(), "no such path");
+        let spans = joined("src/ma", "a/\u{754c}");
+        assert_eq!(
+            spans
+                .iter()
+                .map(|span| span.path.clone())
+                .collect::<Vec<_>>(),
+            [dir.join("src/maa/\u{754c}")]
+        );
+        assert_eq!(spans[0].parts, [(0, 0, 6), (1, 0, 3)]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S3 (PR #1310, round 2): a hard wrap is joined over at most
+    /// `MAX_JOINED_ROWS` rows (and each row's own reading is one candidate
+    /// more), so the candidates a frame asks of the disk stay bounded by its
+    /// rows, not by their squares.
+    #[test]
+    fn a_hard_wrap_joins_a_bounded_number_of_rows() {
+        let dir = folder("bound", &[]);
+        let mut lines = vec![row("src/ma", 0)];
+        lines.extend((1..=100).map(|at| row(&format!("d{at}/x"), at)));
+        let mut seen = Seen::default();
+        spans(&lines, std::slice::from_ref(&dir), None, None, &mut seen);
+        let batch = seen.batch();
+        assert!(
+            batch.len() <= lines.len() * (MAX_JOINED_ROWS + 1),
+            "{} candidates asked",
+            batch.len()
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -3563,6 +3627,40 @@ mod tests {
                 .collect::<Vec<_>>(),
             [dir.join("a.txt")],
             "the file made after the miss is a link"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S1 (PR #1310, round 2): the deadline comes from the misses the scan
+    /// reads: one scrolled out of view schedules no rescan, and a visible
+    /// miss still does when it is up.
+    #[test]
+    fn a_miss_out_of_the_viewport_schedules_no_rescan() {
+        let dir = folder("viewport", &[]);
+        let start = Instant::now();
+        let mut links = Links {
+            folders: vec![dir.clone()],
+            ..Default::default()
+        };
+        let scan = |links: &mut Links, text: &str, now: Instant| {
+            assert!(links.scan(&[line(text)], now).is_empty());
+            let answers = ask(links.batch(), vec![dir.clone()], None);
+            links.store(answers, std::slice::from_ref(&dir), now);
+        };
+        // `b.txt` is asked at `start` and scrolled out of view; the others
+        // are asked again when their misses are up, and stand at `later`.
+        scan(&mut links, "a.txt b.txt", start);
+        scan(&mut links, "a.txt c.txt", start + MISS_TTL);
+        let later = start + MISS_TTL + Duration::from_secs(1);
+        scan(&mut links, "a.txt c.txt", later);
+        links.key = Some(1);
+        assert!(
+            !links.outdated(1, start + 2 * MISS_TTL - Duration::from_nanos(1)),
+            "the miss out of view sets no deadline"
+        );
+        assert!(
+            links.outdated(1, start + 2 * MISS_TTL),
+            "the visible misses are asked again when they are up"
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
