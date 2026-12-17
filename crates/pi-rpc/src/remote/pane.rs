@@ -449,10 +449,12 @@ pub fn command_line(command: &[String]) -> String {
 
 /// The line typed into a terminal whose shell is POSIX (`posix`) or not
 /// (cmd or PowerShell on Windows): [`command_line`]; for the others,
-/// several words only when none needs quoting, as nothing quotes them there.
+/// several words only when none needs quoting, as nothing quotes them there
+/// (a leading `@` is PowerShell's splatting).
 pub fn typed_line(command: &[String], posix: bool) -> Result<String, String> {
     let plain = |word: &String| {
         !word.is_empty()
+            && !word.starts_with('@')
             && word
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || "-_./=:+@\\".contains(c))
@@ -940,6 +942,20 @@ mod tests {
             let words = vec!["echo".to_string(), special.to_string()];
             assert!(typed_line(&words, false).is_err(), "{special:?}");
         }
+    }
+
+    /// PowerShell reads a word starting with `@` as splatting (`@args`
+    /// passes `$args`), not as the text.
+    #[test]
+    fn several_words_for_another_shell_with_a_leading_at_ask_for_one_line() {
+        let words: Vec<String> = vec!["echo".into(), "@args".into()];
+        let why = typed_line(&words, false).unwrap_err();
+        assert!(why.contains("as one line"), "{why}");
+        assert_eq!(
+            typed_line(&words, true).as_deref(),
+            Ok("echo @args"),
+            "a POSIX shell reads it as written"
+        );
     }
 
     #[test]
