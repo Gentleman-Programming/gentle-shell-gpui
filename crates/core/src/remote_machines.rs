@@ -232,15 +232,16 @@ pub fn merge_shared(base: &[Machine], local: &[Machine], host: &[Machine]) -> Ve
     let base = deduped(base.to_vec());
     let local = deduped(local.to_vec());
     let host = deduped(host.to_vec());
-    fn find<'a>(list: &'a [Machine], fingerprint: &str) -> Option<&'a Machine> {
-        list.iter()
-            .find(|machine| machine.fingerprint == fingerprint)
+    // Reconciled by identity, not spelling: the same machine arriving
+    // as different-but-equivalent addresses is one entry (#1332).
+    fn find<'a>(list: &'a [Machine], probe: &Machine) -> Option<&'a Machine> {
+        list.iter().find(|machine| same_machine(machine, probe))
     }
     let mut merged: Vec<Machine> = host
         .iter()
         .filter_map(|theirs| {
-            let before = find(&base, &theirs.fingerprint);
-            match find(&local, &theirs.fingerprint) {
+            let before = find(&base, theirs);
+            match find(&local, theirs) {
                 Some(ours) if before != Some(ours) => Some(ours.clone()),
                 Some(_) => Some(theirs.clone()),
                 None if before.is_some() => None,
@@ -251,10 +252,7 @@ pub fn merge_shared(base: &[Machine], local: &[Machine], host: &[Machine]) -> Ve
     merged.extend(
         local
             .iter()
-            .filter(|ours| {
-                find(&host, &ours.fingerprint).is_none()
-                    && find(&base, &ours.fingerprint).is_none()
-            })
+            .filter(|ours| find(&host, ours).is_none() && find(&base, ours).is_none())
             .cloned(),
     );
     merged
@@ -446,9 +444,8 @@ impl SshAddress {
         if !plain(host) || user.is_some_and(|user| !plain(user)) {
             return Err(BAD);
         }
-        // A host name's case and its trailing dot spell the same host
-        // (a Windows machine name above all); the user is as typed.
-        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        // The destination is kept as typed: ssh may read it as a config
+        // `Host` alias, whose spelling selects the alias (#1332).
         let destination = match user {
             Some(user) => format!("{user}@{host}"),
             None => host.to_string(),
@@ -488,47 +485,65 @@ pub fn parse(text: &str) -> Result<Vec<Machine>, String> {
     Ok(deduped(list))
 }
 
-/// `machine` with its address spelled as its address parses: an ssh or
-/// tailnet fingerprint in the one canonical form, its host as dialed.
-/// A paired machine's fingerprint is its host key, already exact.
-fn canonical(mut machine: Machine) -> Machine {
-    if let Some(ssh) = machine.ssh() {
-        machine.host = ssh.destination.clone();
-        machine.fingerprint = ssh.to_url();
-    } else if let Some(tailnet) = machine.tailnet() {
-        machine.host = tailnet.host.clone();
-        machine.fingerprint = tailnet.to_url();
-    }
-    machine
-}
-
-/// What tells `machine` apart from every other: its fingerprint, with an
-/// ssh address's own port left unsaid. `None` when it has none, so such
-/// machines are never merged together.
-fn identity_key(machine: &Machine) -> Option<String> {
-    if machine.fingerprint.is_empty() {
+/// What tells the machine with `fingerprint` apart from every other:
+/// its fingerprint as an address parses, when it is one. An ssh
+/// destination is compared exactly as typed — ssh may read it as a
+/// config `Host` alias, whose case and trailing dot select the alias —
+/// with an omitted port told apart from an explicit one (omitted means
+/// ssh's config, not port 22) and an IPv6 host bracketed, so a bare
+/// `fd00::1:2222` is not the host-and-port `[fd00::1]:2222`. A tailnet
+/// address parses to one form (host lowercased, port always said).
+/// Anything else is its fingerprint exact. `None` when it has none, so
+/// such machines are never merged together.
+fn identity_of(fingerprint: &str) -> Option<String> {
+    if fingerprint.is_empty() {
         return None;
     }
-    if let Some(ssh) = machine.ssh() {
-        return Some(match ssh.port.filter(|port| *port != 22) {
-            Some(port) => format!("ssh://{}:{port}", ssh.destination),
-            None => format!("ssh://{}", ssh.destination),
-        });
+    if fingerprint.starts_with(SSH_SCHEME) {
+        if let Ok(ssh) = SshAddress::parse(fingerprint) {
+            let host = ssh.host();
+            let user = &ssh.destination[..ssh.destination.len() - host.len()];
+            let host = if host.contains(':') {
+                format!("[{host}]")
+            } else {
+                host.to_string()
+            };
+            let port = ssh.port.map_or_else(|| "-".to_string(), |port| port.to_string());
+            return Some(format!("{SSH_SCHEME}{user}{host}:{port}"));
+        }
     }
-    Some(
-        machine
-            .tailnet()
-            .map_or_else(|| machine.fingerprint.clone(), |tailnet| tailnet.to_url()),
-    )
+    if fingerprint.starts_with(TAILNET_SCHEME) {
+        if let Ok(tailnet) = TailnetAddress::parse(fingerprint) {
+            return Some(tailnet.to_url());
+        }
+    }
+    Some(fingerprint.to_string())
 }
 
-/// `list` with one entry per machine: the first saved of each, in order.
+/// Whether two fingerprint strings name the same machine: the same
+/// [`identity_of`], or the same non-empty fingerprint where neither
+/// parses as an address.
+pub fn same_fingerprint(a: &str, b: &str) -> bool {
+    match (identity_of(a), identity_of(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => !a.is_empty() && a == b,
+    }
+}
+
+/// Whether `a` and `b` are the same machine (see [`same_fingerprint`]),
+/// whatever spelling each list saved it under.
+pub fn same_machine(a: &Machine, b: &Machine) -> bool {
+    same_fingerprint(&a.fingerprint, &b.fingerprint)
+}
+
+/// `list` with one entry per machine: the first saved of each, in order,
+/// spelled as saved — no fingerprint is rewritten, so references to it
+/// (the saved host above all) stay valid.
 fn deduped(list: Vec<Machine>) -> Vec<Machine> {
     let mut seen: Vec<String> = Vec::new();
     let mut machines = Vec::new();
     for machine in list {
-        let machine = canonical(machine);
-        match identity_key(&machine) {
+        match identity_of(&machine.fingerprint) {
             Some(key) if seen.contains(&key) => {}
             Some(key) => {
                 seen.push(key);
@@ -550,17 +565,11 @@ pub fn to_text(list: &[Machine]) -> String {
 /// Add `machine` to `list`. A machine paired again (the same host key)
 /// takes the new address and port and keeps the name it had.
 pub fn add(list: &mut Vec<Machine>, machine: Machine) {
-    let machine = canonical(machine);
     *list = deduped(std::mem::take(list));
-    let key = identity_key(&machine);
-    match list
-        .iter_mut()
-        .find(|known| key.is_some() && identity_key(known) == key)
-    {
+    match list.iter_mut().find(|known| same_machine(known, &machine)) {
         Some(known) => {
             known.host = machine.host;
             known.port = machine.port;
-            known.fingerprint = machine.fingerprint;
         }
         None => list.push(machine),
     }
@@ -974,33 +983,41 @@ mod tests {
 
     #[test]
     fn the_same_machine_saved_twice_loads_once() {
-        // The Windows duplicate (#1241): `devbox` saved twice, its host
-        // spelled with another case, a trailing dot and ssh's own port
-        // made plain, collapses to the one machine it is.
+        // The Windows duplicate (#1241): `devbox` saved twice loads once,
+        // with its fingerprint as saved: nothing is respelled, so a saved
+        // host reference to it stays valid.
         let text = concat!(
-            "[{\"name\":\"devbox\",\"host\":\"me@DEVBOX\",\"port\":22,",
-            "\"fingerprint\":\"ssh://me@DEVBOX\"},",
-            "{\"name\":\"devbox\",\"host\":\"me@devbox.\",\"port\":22,",
-            "\"fingerprint\":\"ssh://me@devbox.:22\"},",
+            "[{\"name\":\"devbox\",\"host\":\"me@devbox\",\"port\":22,",
+            "\"fingerprint\":\"ssh://me@devbox\"},",
+            "{\"name\":\"devbox\",\"host\":\"me@devbox\",\"port\":22,",
+            "\"fingerprint\":\"ssh://me@devbox\"},",
             "{\"name\":\"other\",\"host\":\"other\",\"port\":47470,",
             "\"fingerprint\":\"SHA256:b\"}]"
         );
         let list = parse(text).unwrap();
         assert_eq!(list.len(), 2);
-        assert_eq!(list[0].name, "devbox");
         assert_eq!(list[0].fingerprint, "ssh://me@devbox");
         assert_eq!(list[1].fingerprint, "SHA256:b");
-        // A tailnet host's trailing dot is the same host too.
-        assert_eq!(
-            TailnetAddress::parse("tailscale://devbox.").unwrap().host,
-            "devbox"
+        // A tailnet machine saved under two spellings of the same
+        // address (its default port said or not, a trailing dot) is one.
+        let text = concat!(
+            "[{\"name\":\"devbox\",\"host\":\"devbox\",\"port\":47471,",
+            "\"fingerprint\":\"tailscale://devbox\"},",
+            "{\"name\":\"devbox\",\"host\":\"devbox.\",\"port\":47471,",
+            "\"fingerprint\":\"tailscale://devbox.:47471\"}]"
         );
+        let list = parse(text).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].fingerprint, "tailscale://devbox");
     }
 
     #[test]
     fn genuinely_distinct_machines_stay_distinct() {
         // Another user or another host key is another machine, however
         // alike the names read: dedup never merges across identities.
+        // An omitted ssh port means ssh's config, not port 22, so the
+        // two spellings stay apart; and a bare IPv6 address is not the
+        // host-and-port its colons suggest.
         let text = concat!(
             "[{\"name\":\"a\",\"host\":\"Alice@devbox\",\"port\":22,",
             "\"fingerprint\":\"ssh://Alice@devbox\"},",
@@ -1009,9 +1026,42 @@ mod tests {
             "{\"name\":\"c\",\"host\":\"devbox\",\"port\":47470,",
             "\"fingerprint\":\"SHA256:a\"},",
             "{\"name\":\"d\",\"host\":\"devbox\",\"port\":47470,",
-            "\"fingerprint\":\"SHA256:b\"}]"
+            "\"fingerprint\":\"SHA256:b\"},",
+            "{\"name\":\"e\",\"host\":\"box\",\"port\":22,",
+            "\"fingerprint\":\"ssh://box\"},",
+            "{\"name\":\"f\",\"host\":\"box\",\"port\":22,",
+            "\"fingerprint\":\"ssh://box:22\"},",
+            "{\"name\":\"g\",\"host\":\"fd00::1\",\"port\":2222,",
+            "\"fingerprint\":\"ssh://[fd00::1]:2222\"},",
+            "{\"name\":\"h\",\"host\":\"fd00::1:2222\",\"port\":22,",
+            "\"fingerprint\":\"ssh://[fd00::1:2222]\"}]"
         );
-        assert_eq!(parse(text).unwrap().len(), 4);
+        assert_eq!(parse(text).unwrap().len(), 8);
+    }
+
+    #[test]
+    fn ssh_config_alias_spellings_are_preserved() {
+        // The destination goes to ssh, where it may be a config `Host`
+        // alias: its case and trailing dot select the alias, so they
+        // are kept exactly as typed.
+        let address = SshAddress::parse("me@BuildBox.").unwrap();
+        assert_eq!(address.destination, "me@BuildBox.");
+        assert_eq!(address.to_url(), "ssh://me@BuildBox.");
+        // And two aliases differing only so stay two machines.
+        let mut list = vec![ServerAddress::parse("me@BuildBox").unwrap().machine()];
+        add(&mut list, ServerAddress::parse("me@buildbox").unwrap().machine());
+        assert_eq!(list.len(), 2);
+    }
+
+    #[test]
+    fn merge_reconciles_by_identity_not_spelling() {
+        // Local and host spell the same tailnet machine differently
+        // (its default port said or not): the merge returns it once.
+        let local = machine("devbox", "devbox", "tailscale://devbox");
+        let host = machine("devbox", "devbox", "tailscale://devbox:47471");
+        assert_eq!(merge_shared(&[], &[local.clone()], &[host]).len(), 1);
+        assert!(same_machine(&local, &host));
+        assert!(!same_machine(&local, &machine("x", "devbox", "tailscale://other")));
     }
 
     #[test]
@@ -1039,11 +1089,14 @@ mod tests {
         ];
         add(&mut list, machine("devbox", "new", "SHA256:a"));
         assert_eq!(list, [machine("devbox", "new", "SHA256:a")]);
-        // Spelled as the same ssh address another way, it adds nothing.
-        let mut list = vec![ServerAddress::parse("me@DEVBOX").unwrap().machine()];
-        add(&mut list, ServerAddress::parse("me@devbox.:22").unwrap().machine());
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].fingerprint, "ssh://me@devbox:22");
+        // An omitted ssh port is not port 22: adding the explicit
+        // spelling adds a second machine, and neither fingerprint is
+        // respelled.
+        let mut list = vec![ServerAddress::parse("me@box").unwrap().machine()];
+        add(&mut list, ServerAddress::parse("me@box:22").unwrap().machine());
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].fingerprint, "ssh://me@box");
+        assert_eq!(list[1].fingerprint, "ssh://me@box:22");
     }
 
     #[test]

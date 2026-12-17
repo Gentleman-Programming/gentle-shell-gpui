@@ -252,6 +252,17 @@ impl Machines {
                 Vec::new()
             }
         };
+        // The saved host reference follows its machine's fingerprint
+        // (#1332): saved under an equivalent spelling, it is rewritten
+        // to the one the list carries, so the host stays findable.
+        if let Some(host) = machines.host.clone()
+            && let Some(saved) = saved.iter().find(|saved| {
+                remote_machines::same_fingerprint(&host, &saved.fingerprint)
+            })
+            && saved.fingerprint != host
+        {
+            machines.set_host(Some(saved.fingerprint.clone()));
+        }
         let identity = if saved.is_empty() {
             None
         } else {
@@ -2419,24 +2430,27 @@ fn adopt(heard: Vec<Saved>, cx: &mut App) {
     };
     // The host is never one this computer added: kept here, never sent
     // to it for that.
-    if let Some(own) = local
+    if let Some(own) = local.iter().find(|saved| {
+        host.as_ref()
+            .is_some_and(|host| remote_machines::same_fingerprint(host, &saved.fingerprint))
+    }) && !base
         .iter()
-        .find(|saved| Some(&saved.fingerprint) == host.as_ref())
-        && !base
-            .iter()
-            .any(|saved| saved.fingerprint == own.fingerprint)
+        .any(|saved| remote_machines::same_machine(saved, own))
     {
         base.push(own.clone());
     }
     let shared = remote_machines::merge_shared(&base, &local, &heard);
     let mut list = shared.clone();
     let kept = machines.list.iter().find(|machine| {
-        !machine.saved.is_this_machine() && Some(&machine.saved.fingerprint) == host.as_ref()
+        !machine.saved.is_this_machine()
+            && host.as_ref().is_some_and(|host| {
+                remote_machines::same_fingerprint(host, &machine.saved.fingerprint)
+            })
     });
     if let Some(kept) = kept
         && !list
             .iter()
-            .any(|saved| saved.fingerprint == kept.saved.fingerprint)
+            .any(|saved| remote_machines::same_machine(saved, &kept.saved))
     {
         list.push(kept.saved.clone());
     }
@@ -2453,7 +2467,7 @@ fn adopt(heard: Vec<Saved>, cx: &mut App) {
         machine.saved.is_this_machine()
             || list
                 .iter()
-                .any(|saved| saved.fingerprint == machine.saved.fingerprint)
+                .any(|saved| remote_machines::same_machine(saved, &machine.saved))
     };
     for machine in &mut machines.list {
         if !listed(machine) {
@@ -2477,7 +2491,7 @@ fn adopt(heard: Vec<Saved>, cx: &mut App) {
             !machines
                 .list
                 .iter()
-                .any(|machine| machine.saved.fingerprint == saved.fingerprint)
+                .any(|machine| remote_machines::same_machine(&machine.saved, saved))
         })
         .collect();
     let identity = if new.is_empty() {
@@ -3594,7 +3608,7 @@ fn added(
         Ok(list) => {
             let saved = list
                 .iter()
-                .find(|saved| saved.fingerprint == new.fingerprint)
+                .find(|saved| remote_machines::same_machine(saved, &new))
                 .cloned()
                 .unwrap_or(new);
             (saved, list)
@@ -3611,12 +3625,13 @@ fn added(
     machines.added = Some(format!("Added {}.", saved.name));
     machines.adds += 1;
     share(&shared, cx);
-    let fingerprint = saved.fingerprint.clone();
     let mut machine = Machine::follow(saved, Some(identity), Some(connection), cx);
     let list = &mut cx.global_mut::<Remote>().machines.list;
+    // The live entry this add replaces, found by identity: its saved
+    // fingerprint may be spelled differently (#1332).
     match list
         .iter_mut()
-        .find(|known| known.saved.fingerprint == fingerprint)
+        .find(|known| remote_machines::same_machine(&known.saved, &machine.saved))
     {
         Some(known) => {
             machine.followers = std::mem::take(&mut known.followers);

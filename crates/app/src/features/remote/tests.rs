@@ -419,6 +419,40 @@ fn a_machine_saved_twice_shows_once(cx: &mut TestAppContext) {
     });
 }
 
+/// The saved host reference follows its machine's fingerprint (#1332):
+/// spelled as the equivalent tailnet address with its default port, it
+/// is rewritten on load to the fingerprint the machine list carries.
+#[gpui_kit::test]
+fn the_saved_host_reference_migrates_with_its_fingerprint(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("host-reference");
+    std::fs::create_dir_all(scratch.0.join("remote")).unwrap();
+    std::fs::write(
+        scratch.0.join("remote/machines.json"),
+        concat!(
+            "[{\"name\":\"devbox\",\"host\":\"devbox\",\"port\":47471,",
+            "\"fingerprint\":\"tailscale://devbox\"}]"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        scratch.0.join("remote/machines-host"),
+        "tailscale://devbox:47471",
+    )
+    .unwrap();
+    scratch.start(cx);
+    cx.update(|cx| {
+        assert_eq!(
+            get(cx).unwrap().host(),
+            Some("tailscale://devbox"),
+            "the host reference names the machine as the list spells it"
+        );
+    });
+    assert_eq!(
+        std::fs::read_to_string(scratch.0.join("remote/machines-host")).unwrap(),
+        "tailscale://devbox"
+    );
+}
+
 /// A `tailscale://host` without a port dials where `--tailnet` listens.
 #[test]
 fn a_tailnet_address_defaults_to_the_servers_tailnet_port() {
