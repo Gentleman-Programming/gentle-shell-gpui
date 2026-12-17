@@ -81,8 +81,7 @@ fn portaudio_missing(place: &Backend, cx: &App) -> String {
         return language::text(cx, "settings.integrations.music.portaudio_missing_here");
     }
     let name = place.label_text(&|key| language::text(cx, key));
-    language::text(cx, "settings.integrations.music.portaudio_missing")
-        .replace("{}", &name)
+    language::text(cx, "settings.integrations.music.portaudio_missing").replace("{}", &name)
 }
 
 impl SettingsView {
@@ -142,10 +141,9 @@ impl SettingsView {
                 this.music.status = Some(status);
                 this.music.portaudio = portaudio;
                 this.music.note = Some(match (result, silent) {
-                    (Ok(()), Some(place)) => (
-                        format!("{label}: {}", portaudio_missing(&place, cx)),
-                        false,
-                    ),
+                    (Ok(()), Some(place)) => {
+                        (format!("{label}: {}", portaudio_missing(&place, cx)), false)
+                    }
                     (Ok(()), None) => (
                         format!(
                             "{label}: {}",
