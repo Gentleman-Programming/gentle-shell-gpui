@@ -74,6 +74,9 @@ const BAD_CODE: &str = "The pairing code is wrong, expired or already used. Crea
 const NO_DIR: &str = "This system has no data folder for the machine list.";
 const GONE: &str = "This machine is no longer in the list of machines.";
 const OPEN: &str = "This session is already open in a tab.";
+/// Why nothing can be asked of a machine: it isn't connected right now, and
+/// what was asked of it is lost with its connection.
+pub const NOT_CONNECTED: &str = "That machine isn't connected right now.";
 
 /// What a machine's folder holds, from `browse`: its absolute path (`/`
 /// between parts) and entries; why not, otherwise.
@@ -781,6 +784,22 @@ impl Machine {
             connection: None,
             followers: Vec::new(),
             _follow: follow,
+        }
+    }
+
+    /// The tab for the session `session`, as this machine last listed it:
+    /// its name and the title it listed (the id, when it listed none).
+    fn session_ref(&self, session: &str) -> SessionRef {
+        let title = self
+            .sessions
+            .iter()
+            .find(|listed| listed.id == session)
+            .map_or_else(|| session.to_string(), |listed| listed.title.clone());
+        SessionRef {
+            machine: self.saved.fingerprint.clone(),
+            machine_name: self.saved.name.clone(),
+            session: session.to_string(),
+            title,
         }
     }
 
@@ -2178,17 +2197,7 @@ pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
         Some("opened") if machine.opening.is_some() && message["id"] == json!(machine.opening) => {
             machine.opening = None;
             let session = message["session"].as_str().unwrap_or_default();
-            let title = machine
-                .sessions
-                .iter()
-                .find(|listed| listed.id == session)
-                .map_or_else(|| session.to_string(), |listed| listed.title.clone());
-            let at = SessionRef {
-                machine: machine.saved.fingerprint.clone(),
-                machine_name: machine.saved.name.clone(),
-                session: session.to_string(),
-                title,
-            };
+            let at = machine.session_ref(session);
             // Where the person asked for it: the window in front.
             if let Some(window) = cx.active_window().or_else(|| cx.windows().first().copied()) {
                 let _ = window.update(cx, |_, window, cx| {
@@ -2700,10 +2709,7 @@ pub fn open_session(fingerprint: &str, folder: &str, cx: &mut App) -> Result<(),
         .iter_mut()
         .find(|machine| machine.saved.fingerprint == fingerprint)
         .ok_or(GONE)?;
-    let connection = machine
-        .connection
-        .as_ref()
-        .ok_or("That machine isn't connected right now.")?;
+    let connection = machine.connection.as_ref().ok_or(NOT_CONNECTED)?;
     connection
         .send(&pi_rpc::remote::relay::open(&id, folder))
         .map_err(|err| format!("{err:#}"))?;
@@ -2711,6 +2717,41 @@ pub fn open_session(fingerprint: &str, folder: &str, cx: &mut App) -> Result<(),
     machine.open_error = None;
     cx.refresh_windows();
     Ok(())
+}
+
+/// Start a session in `folder` on the machine whose key is `fingerprint`
+/// (one running `gentle-shell-server`) for a pane that opens beside another:
+/// its id comes on the receiver when its machine started it, or why it
+/// didn't; the receiver closes unanswered when its connection drops. Why
+/// not, when it can't be asked.
+pub fn start_session(
+    fingerprint: &str,
+    folder: &str,
+    cx: &mut App,
+) -> Result<async_channel::Receiver<Result<String, String>>, String> {
+    let folder = folder.trim();
+    if folder.is_empty() {
+        return Err("Enter a folder on that machine, like ~/code/app.".into());
+    }
+    if !cx.has_global::<Remote>() {
+        return Err(GONE.into());
+    }
+    let machines = &mut cx.global_mut::<Remote>().machines;
+    machines.opens += 1;
+    let id = format!("beside-{}", machines.opens);
+    let machine = machines
+        .list
+        .iter_mut()
+        .find(|machine| machine.saved.fingerprint == fingerprint)
+        .ok_or(GONE)?;
+    let connection = machine.connection.clone().ok_or(NOT_CONNECTED)?;
+    let (answer, answered) = async_channel::bounded(1);
+    machine.starting.insert(id.clone(), answer);
+    if let Err(err) = connection.send(&pi_rpc::remote::relay::open(&id, folder)) {
+        machine.starting.remove(&id);
+        return Err(format!("{err:#}"));
+    }
+    Ok(answered)
 }
 
 /// Whether the machine whose key is `fingerprint` last listed session
@@ -2765,10 +2806,7 @@ pub fn close(
     cx: &mut App,
 ) -> Result<(), String> {
     let machine = machine(fingerprint, cx).ok_or(GONE)?;
-    let connection = machine
-        .connection
-        .as_ref()
-        .ok_or("That machine isn't connected right now.")?;
+    let connection = machine.connection.as_ref().ok_or(NOT_CONNECTED)?;
     let Some(secs) = undo else {
         return connection
             .send(&pi_rpc::remote::relay::close(session))
@@ -2836,10 +2874,7 @@ pub fn browse(
         .iter_mut()
         .find(|machine| machine.saved.fingerprint == fingerprint)
         .ok_or(GONE)?;
-    let connection = machine
-        .connection
-        .as_ref()
-        .ok_or("That machine isn't connected right now.")?;
+    let connection = machine.connection.as_ref().ok_or(NOT_CONNECTED)?;
     connection
         .send(&pi_rpc::remote::relay::browse(&id, path))
         .map_err(|err| format!("{err:#}"))?;
@@ -3114,6 +3149,20 @@ pub(crate) fn run_over(fingerprint: &str, connection: Connection, cx: &mut App) 
 /// didn't. Its past conversations (`/resume`) are that folder's there.
 pub fn session_cwd(at: &SessionRef, cx: &App) -> Option<std::path::PathBuf> {
     listed_folder(at, |_| true, cx).map(|folder| folder.path().to_path_buf())
+}
+
+/// The tab for the session `session` of the machine whose key is
+/// `fingerprint`, as that machine last listed it. Why not, when the machine
+/// is gone.
+pub fn session_ref(fingerprint: &str, session: &str, cx: &App) -> Result<SessionRef, String> {
+    let remote = cx.try_global::<Remote>().ok_or(GONE)?;
+    let machine = remote
+        .machines
+        .list
+        .iter()
+        .find(|machine| machine.saved.fingerprint == fingerprint)
+        .ok_or(GONE)?;
+    Ok(machine.session_ref(session))
 }
 
 /// `at`'s folder on its machine, when the machine `can` and listed it.
