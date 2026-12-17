@@ -1,11 +1,11 @@
 //! Modifier-click links in terminal output.
 //!
 //! The rule favors opening nothing over guessing: an OSC 8 hyperlink
-//! opens its explicit destination — unless its visible label is itself
-//! an HTTP(S) URL on another host, where the pane shows one site and
-//! would open another — and plain text opens only a whole
-//! whitespace-delimited token that is unmistakably a single HTTP(S)
-//! URL. These pure URL rules live here rather than in gentle-core
+//! opens its explicit destination — unless any word of its visible
+//! label names, after `://`, a host other than the destination's,
+//! where the pane shows one site and would open another — and plain
+//! text opens only a whole whitespace-delimited token that is
+//! unmistakably a single HTTP(S) URL. These pure URL rules live here rather than in gentle-core
 //! because they parse with the `http` crate's authority type, which
 //! core doesn't depend on.
 
@@ -233,6 +233,14 @@ pub(super) struct FoundLink {
     /// past it, when the token ends at a wrapping row's right edge, is
     /// one below it.
     pub(super) token_last: Line,
+    /// Whether the widened leading row — the row above the token's own
+    /// first, which a soft wrap into the token's left edge widens the
+    /// span past — ends in a wide character's spacer: the character at
+    /// that row's right edge bounds the token, and a wide one's lead
+    /// sits one column further left, which its window must cover. An
+    /// OSC 8 link's span never widens past its label's own rows, so it
+    /// never reads this.
+    lead_spacer: bool,
 }
 
 impl FoundLink {
@@ -246,8 +254,12 @@ impl FoundLink {
     /// leading delimiter's own start column and its last row through
     /// the trailing delimiter's column, the rows between compare whole
     /// (every character on them belongs to the token), and the rows a
-    /// soft-wrap boundary widens the span past compare only the single
-    /// cell at their edge that bounds the token. An OSC 8 label, whose
+    /// soft-wrap boundary widens the span past compare only the
+    /// character at their edge that bounds the token — reaching one
+    /// column further left on the leading row when that character is
+    /// wide, since its spacer, which the painted-row reader skips,
+    /// stands in the edge cell and only its lead shows a rewrite. An
+    /// OSC 8 label, whose
     /// run lives in its own cells' hyperlinks, compares its own bounds
     /// — from the cell before its first cell to the cell just past its
     /// last — on its first and last rows: a rewrite can shrink or grow
@@ -257,9 +269,19 @@ impl FoundLink {
     pub(super) fn window(&self, line: Line, columns: usize) -> (usize, usize) {
         if line.0 < self.token_first.0 {
             // The widened leading row: the token starts at the left edge
-            // of the row below, so only this row's last cell — the one
-            // that wraps into it — bounds it.
-            (columns.saturating_sub(1), usize::MAX)
+            // of the row below, so only this row's bounding character —
+            // the one at its right edge, which wraps into it — bounds
+            // it, and a wide one's spacer standing in that edge cell
+            // leaves its lead one column further left, which the window
+            // must cover too.
+            (
+                if self.lead_spacer {
+                    columns.saturating_sub(2)
+                } else {
+                    columns.saturating_sub(1)
+                },
+                usize::MAX,
+            )
         } else if line.0 > self.token_last.0 {
             // The widened trailing row: the token ends at the right edge
             // of the row above, so only this row's first cell bounds it.
@@ -522,6 +544,7 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<FoundLi
             start_col: label_span.1.saturating_sub(1),
             end_col: label_span.3 + 1,
             token_last: Line(label_span.2),
+            lead_spacer: false,
         });
     }
     let columns = term.columns();
@@ -660,6 +683,15 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<FoundLi
         } else {
             last_col + 1
         };
+    // Whether the widened leading row ends in a wide character's
+    // spacer: the character at that row's right edge bounds the token,
+    // and a wide one's lead sits one column further left, which its
+    // window must cover. The row above only widens the span past the
+    // token's own first when it wraps into it, and a wide character
+    // ending it puts its spacer in that edge cell.
+    let lead_spacer = token_first < first_row
+        && grid[Pos::new(Line(first.0 + token_first as i32), Column(columns - 1))].wide()
+            == Wide::Spacer;
     Some(FoundLink {
         url: token.to_owned(),
         first: Line(first.0 + token_first as i32),
@@ -668,6 +700,7 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<FoundLi
         start_col,
         end_col,
         token_last: Line(first.0 + last_row as i32),
+        lead_spacer,
     })
 }
 

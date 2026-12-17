@@ -167,10 +167,11 @@ struct LinkPress {
     absolute: i64,
     /// The frame's painted rows for the link's span at the press, keyed
     /// by their absolute grid lines, each narrowed to the window of
-    /// columns the link compares — itself and the characters right
-    /// around it — with that window's bounds, so the release narrows the
-    /// grid's own rows the same way. The rows a scrolled-back view holds
-    /// in history are absent: the press itself never compared them (see
+    /// columns the link compares — its own characters plus one
+    /// character on each side of it, keeping the row's wrap boundary —
+    /// with that window's bounds, so the release narrows the grid's own
+    /// rows the same way. The rows a scrolled-back view holds in
+    /// history are absent: the press itself never compared them (see
     /// [`TerminalView::painted_link`]).
     painted: Vec<(i64, PaintedRow, usize, usize)>,
     /// The alt screen or not, and the grid's columns and lines, at the
@@ -4206,6 +4207,109 @@ mod tests {
             cx.opened_url(),
             None,
             "a write on the wide character before the URL still refuses"
+        );
+    }
+
+    /// The row above a wrapped URL can end in a wide character — its
+    /// spacer the row's last cell — and the window the painted check
+    /// narrows that row to covers only that last cell, which the
+    /// painted-row reader skips: the wide character's lead, one column
+    /// further left, must be in the window too, or a rewrite of it the
+    /// pane hasn't painted goes unnoticed — the URL the frame shows
+    /// glued to it standing alone in the grid now.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_click_on_a_url_whose_leading_row_ends_in_a_rewritten_wide_char_opens_nothing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::InputEvent as _;
+
+        // 日 ends the row above the URL and wraps into it.
+        let (view, mut cx, origin, cell) = link_pane(cx, "");
+        let columns = cx.update(|_, cx| view.read(cx).geometry.borrow().columns);
+        assert!(columns > 24, "the pane is wide enough for the URL");
+        let screen = format!("{}日https://example.test/x", "a".repeat(columns - 2));
+        cx.update(|_, cx| {
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(&mut *term, screen.as_bytes());
+        });
+        cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        // The URL wraps onto the pane's second row, the row above it
+        // ending in 日's lead and spacer, which carries the wrap.
+        let (lead, spacer, wraps) = cx.update(|_, cx| {
+            use rio_vt::crosswords::pos::{Column, Line};
+            use rio_vt::crosswords::square::Wide;
+            let term = view.read(cx).term.lock();
+            (
+                term.grid[Line(0)][Column(columns - 2)].c(),
+                term.grid[Line(0)][Column(columns - 1)].wide() == Wide::Spacer,
+                term.grid[Line(0)][Column(columns - 1)].wrapline(),
+            )
+        });
+        assert_eq!(lead, '日', "the wide character ends the row above the URL");
+        assert!(spacer && wraps, "its spacer carries the wrap onto the URL");
+        cx.update(|_, cx| {
+            // The write replaces 日 with an ideographic space — wide, and
+            // whitespace — printing the URL again so the wrap stays, all
+            // before the repaint: the pane still shows 日 glued to the
+            // URL, while the grid holds the URL standing alone.
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(
+                &mut *term,
+                format!("\x1b[1;{}H\u{3000}https://example.test/x", columns - 1).as_bytes(),
+            );
+            drop(term);
+            view.update(cx, |view, cx| {
+                view.on_term_event(RioEvent::TerminalDamaged(0), cx)
+            });
+        });
+        let (space, wraps) = cx.update(|_, cx| {
+            use rio_vt::crosswords::pos::{Column, Line};
+            let term = view.read(cx).term.lock();
+            (
+                term.grid[Line(0)][Column(columns - 2)].c() == '\u{3000}',
+                term.grid[Line(0)][Column(columns - 1)].wrapline(),
+            )
+        });
+        assert!(space && wraps, "the rewrite kept the wrap onto the URL");
+        // A press on the second row, over the URL, and its release.
+        let at = cell_center(origin, cell, 3.) + point(px(0.), cell.height);
+        let modifier = link_modifier(&mut cx);
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                gpui_kit::MouseDownEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::MouseUpEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url(),
+            None,
+            "a rewrite of the wide character the wrapped URL's row above ends in still refuses"
         );
     }
 
