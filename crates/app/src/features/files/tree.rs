@@ -814,8 +814,12 @@ impl FileTreeView {
 
     /// Re-list the root and every open folder: here each on its own; on
     /// another machine in one round, one folder after another, and none
-    /// while a round is under way.
+    /// while a round is under way. A closed folder's cached listing is
+    /// dropped, so opening it again lists it as it is now rather than
+    /// serving what it held when it was last open (#1305).
     fn reload_listings(&mut self, cx: &mut Context<Self>) {
+        self.children
+            .retain(|dir, _| dir == &self.root || self.expanded.contains(dir));
         let mut dirs: Vec<PathBuf> = self.expanded.iter().cloned().collect();
         dirs.push(self.root.clone());
         if self.there.is_none() {
@@ -3582,6 +3586,102 @@ mod remote_tests {
         assert_eq!(rows(&tree, cx), vec![second.join("two.rs")]);
         tree.update(cx, |tree, cx| tree.follow_files(None, cx));
         assert_eq!(rows(&tree, cx), here, "as it was left");
+        let _ = std::fs::remove_dir_all(&local);
+    }
+
+    /// A folder expanded once, then collapsed, must not serve its stale
+    /// cached listing after a refresh: a file added outside while it was
+    /// closed appears when it is opened again (#1305).
+    #[gpui::test]
+    fn a_collapsed_folder_relists_on_expand_after_refresh(cx: &mut TestAppContext) {
+        let local = scratch("stale-collapsed");
+        std::fs::create_dir_all(local.join("docs")).unwrap();
+        std::fs::write(local.join("docs/old.txt"), "x").unwrap();
+        std::fs::write(local.join("top.txt"), "x").unwrap();
+        let (tree, cx) = open_tree(local.clone(), cx);
+        let docs = local.join("docs");
+        assert_eq!(rows(&tree, cx), vec![docs.clone(), local.join("top.txt")]);
+        cx.update(|_, cx| tree.update(cx, |tree, cx| tree.toggle_dir(&docs, cx)));
+        assert_eq!(
+            rows(&tree, cx),
+            vec![docs.clone(), docs.join("old.txt"), local.join("top.txt")]
+        );
+        // Collapse it, add a file outside the app, then refresh.
+        cx.update(|_, cx| tree.update(cx, |tree, cx| tree.toggle_dir(&docs, cx)));
+        assert_eq!(rows(&tree, cx), vec![docs.clone(), local.join("top.txt")]);
+        std::fs::write(docs.join("new.txt"), "x").unwrap();
+        tree.update(cx, |tree, cx| tree.refresh(cx));
+        assert_eq!(
+            rows(&tree, cx),
+            vec![docs.clone(), local.join("top.txt")],
+            "still collapsed after the refresh"
+        );
+        // Opening it again lists the folder as it is now.
+        cx.update(|_, cx| tree.update(cx, |tree, cx| tree.toggle_dir(&docs, cx)));
+        assert_eq!(
+            rows(&tree, cx),
+            vec![
+                docs.clone(),
+                docs.join("new.txt"),
+                docs.join("old.txt"),
+                local.join("top.txt"),
+            ],
+            "the file added outside shows after refresh and expand"
+        );
+        let _ = std::fs::remove_dir_all(&local);
+    }
+
+    /// An expanded folder still reloads on refresh, showing a file added
+    /// outside while it stayed open.
+    #[gpui::test]
+    fn an_expanded_folder_reloads_on_refresh(cx: &mut TestAppContext) {
+        let local = scratch("stale-expanded");
+        std::fs::create_dir_all(local.join("docs")).unwrap();
+        std::fs::write(local.join("docs/old.txt"), "x").unwrap();
+        std::fs::write(local.join("top.txt"), "x").unwrap();
+        let (tree, cx) = open_tree(local.clone(), cx);
+        let docs = local.join("docs");
+        cx.update(|_, cx| tree.update(cx, |tree, cx| tree.toggle_dir(&docs, cx)));
+        assert_eq!(
+            rows(&tree, cx),
+            vec![docs.clone(), docs.join("old.txt"), local.join("top.txt")]
+        );
+        std::fs::write(docs.join("new.txt"), "x").unwrap();
+        tree.update(cx, |tree, cx| tree.refresh(cx));
+        assert_eq!(
+            rows(&tree, cx),
+            vec![
+                docs.clone(),
+                docs.join("new.txt"),
+                docs.join("old.txt"),
+                local.join("top.txt"),
+            ],
+            "the open folder re-reads on refresh"
+        );
+        let _ = std::fs::remove_dir_all(&local);
+    }
+
+    /// A folder never opened loads as it is on its first expand.
+    #[gpui::test]
+    fn a_never_opened_folder_loads_on_first_expand(cx: &mut TestAppContext) {
+        let local = scratch("stale-never");
+        std::fs::create_dir_all(local.join("docs")).unwrap();
+        std::fs::write(local.join("docs/old.txt"), "x").unwrap();
+        std::fs::write(local.join("top.txt"), "x").unwrap();
+        let (tree, cx) = open_tree(local.clone(), cx);
+        let docs = local.join("docs");
+        std::fs::write(docs.join("new.txt"), "x").unwrap();
+        cx.update(|_, cx| tree.update(cx, |tree, cx| tree.toggle_dir(&docs, cx)));
+        assert_eq!(
+            rows(&tree, cx),
+            vec![
+                docs.clone(),
+                docs.join("new.txt"),
+                docs.join("old.txt"),
+                local.join("top.txt"),
+            ],
+            "the first expand lists the folder as it is now"
+        );
         let _ = std::fs::remove_dir_all(&local);
     }
 }
