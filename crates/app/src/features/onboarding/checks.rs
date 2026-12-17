@@ -86,6 +86,19 @@ pub(super) fn push_lines(log: &mut Vec<String>, chunk: &str) {
     }
 }
 
+/// What "Copy log" puts on the clipboard: the kept output, one line each,
+/// then the failure that ended it.
+pub(super) fn log_text(log: &[String], failure: &str) -> String {
+    let mut text =
+        String::with_capacity(log.iter().map(|line| line.len() + 1).sum::<usize>() + failure.len());
+    for line in log {
+        text.push_str(line);
+        text.push('\n');
+    }
+    text.push_str(failure);
+    text
+}
+
 /// The provider check as Gentle Shell's own model registry answers it
 /// (`get_auth_status` of the active agent tab), over what the files and
 /// environment suggested: signed in when it has credentials for any

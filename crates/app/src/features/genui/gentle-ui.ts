@@ -462,6 +462,16 @@ function problems(noun: string) {
 	};
 }
 
+/**
+ * An option's value: what the answer carries back, so it is cut like an answer
+ * (MAX.text, the app's MAX_VALUE), not like an id. Options given as plain
+ * strings are their own label too, and cutting them cuts what people read.
+ */
+function optionValue(value: unknown): string | undefined {
+	const text = typeof value === "number" ? String(value) : typeof value === "string" ? value.trim() : "";
+	return text === "" ? undefined : Array.from(text).slice(0, MAX.text).join("");
+}
+
 /** A trimmed non-empty string or a number, cut to MAX.id. */
 function idText(value: unknown): string | undefined {
 	const id = typeof value === "number" ? String(value) : typeof value === "string" ? value.trim() : "";
@@ -686,7 +696,7 @@ function normalizeForm(raw: unknown): Json {
 		const type = f.type === undefined || f.type === null ? "text" : lower(f.type);
 		if (!FIELD_TYPES.includes(type)) return fail(`field "${id}": unknown type ${JSON.stringify(f.type)} (one of ${FIELD_TYPES.join(", ")})`);
 		const options = list(f.options).slice(0, LIMITS.options).flatMap((o) => {
-			const value = isObject(o) ? idText(o.value) : idText(o);
+			const value = isObject(o) ? optionValue(o.value) : optionValue(o);
 			// Labels are questions and answers people read whole (the app's limit too).
 			return value === undefined ? [] : [{ value, label: (isObject(o) && optionalText(o.label, MAX.text)) || value }];
 		});
@@ -2186,7 +2196,8 @@ const KIND_EXAMPLES = [
 // deactivates the tool, so its rules go with it).
 const POLICY: Record<Exclude<Mode, "off">, string[]> = {
 	proactive: [
-		"Use gentle_ui on your own initiative, without being asked, whenever a surface clearly beats prose: a system with 4+ interacting parts you explain or propose → diagram (with refs to the code); calls between components over time → sequence; a schema or migration → erd; a workflow or lifecycle → state; dated work with dependencies → timeline; a plan of 4+ steps or work you are about to execute → checklist with run: true; 3+ options or items compared on 2+ attributes → table; 2+ decisions you need from the user at once → one form instead of a string of questions; numbers over time or by category → chart; multi-file or risky edits → review before writing them.",
+		"Use gentle_ui on your own initiative, without being asked, whenever a surface clearly beats prose: a system with 4+ interacting parts you explain or propose → diagram (with refs to the code); calls between components over time → sequence; a schema or migration → erd; a workflow or lifecycle → state; dated work with dependencies → timeline; a plan of 4+ steps or work you are about to execute → checklist with run: true; 3+ options or items compared on 2+ attributes → table; 2+ decisions you need from the user at once → one form instead of a string of questions; numbers over time or by category → chart.",
+		"In YOLO and Super YOLO, open a new gentle_ui review only when the user explicitly requests a review or review mode. In other permission modes, offer a review before multi-file or risky edits when it clearly beats prose. In all modes, honor pending decisions, update existing reviews as usual and obtain required consent.",
 		"Don't use gentle_ui for simple answers, one-liners, small edits, when the user wants text only, or to decorate. When a gentle_ui surface for the same thing is already open, update it instead of showing another. At most one new gentle_ui surface per reply unless the user asks for more; keep the prose around it short.",
 	],
 	asked: [

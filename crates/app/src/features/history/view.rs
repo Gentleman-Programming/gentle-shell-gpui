@@ -264,6 +264,8 @@ impl HistoryView {
             .child(
                 h_flex()
                     .id("git-history-change-folder")
+                    .role(Role::Button)
+                    .aria_label(language::text(cx, "history.change_folder"))
                     .flex_1()
                     .min_w_0()
                     .h(rems(26. / 16.))
@@ -286,7 +288,8 @@ impl HistoryView {
                     .tooltip(|window, cx| {
                         ui::tooltip(language::text(cx, "history.change_folder")).build(window, cx)
                     })
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(super::ChooseGitFolder))),
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(super::ChooseGitFolder)))
+                    .test_support(),
             )
             .child(self.refresh_button(cx))
     }
@@ -301,8 +304,11 @@ impl HistoryView {
             .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
     }
 
-    fn render_git_sections(&self, cx: &mut Context<Self>) -> Div {
+    fn render_git_sections(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         h_flex()
+            .id("history-git-sections")
+            .role(Role::TabList)
+            .aria_label(language::text(cx, "history.git_sections"))
             .flex_none()
             .px_2()
             .pb_1p5()
@@ -314,7 +320,8 @@ impl HistoryView {
                     0,
                     false,
                 )
-                .on_click(cx.listener(|_, _, _, cx| cx.emit(GitSection::Changes))),
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(GitSection::Changes)))
+                .test_support(),
             )
             .child(
                 ui::sidebar_section_tab(
@@ -323,14 +330,18 @@ impl HistoryView {
                     0,
                     false,
                 )
-                .on_click(cx.listener(|_, _, _, cx| cx.emit(GitSection::Branches))),
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(GitSection::Branches)))
+                .test_support(),
             )
-            .child(ui::sidebar_section_tab(
-                IconName::GitGraph,
-                language::text(cx, "files.tree.tab.history"),
-                0,
-                true,
-            ))
+            .child(
+                ui::sidebar_section_tab(
+                    IconName::GitGraph,
+                    language::text(cx, "files.tree.tab.history"),
+                    0,
+                    true,
+                )
+                .test_support(),
+            )
     }
 
     fn render_graph_modes(&self, cx: &mut Context<Self>) -> Div {
@@ -362,7 +373,8 @@ impl HistoryView {
                     }),
             )
             .child(div().flex_1())
-            .when(self.docked, |d| {
+            // The full pane reads this computer's folders only.
+            .when(self.docked && !self.toplevel.is_remote(), |d| {
                 d.child(
                     ActionButton::new("git-open-full")
                         .ghost()
@@ -370,7 +382,10 @@ impl HistoryView {
                         .icon(Icon::new(IconName::Maximize2))
                         .tooltip(language::text(cx, "history.open_full"))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            cx.emit(OpenFullHistory(this.toplevel.clone(), this.scope.clone()));
+                            cx.emit(OpenFullHistory(
+                                this.toplevel.to_path_buf(),
+                                this.scope.clone(),
+                            ));
                         })),
                 )
             })
@@ -597,7 +612,10 @@ impl HistoryView {
             let weak = weak.clone();
             let lfs = self.lfs;
             let ides = self.ides.clone();
-            let root = self.toplevel.clone();
+            let root = self.toplevel.to_path_buf();
+            // Known now, so a click never opens another machine's path here,
+            // even once the view is gone.
+            let remote = self.toplevel.is_remote();
             ActionButton::new("git-more")
                 .ghost()
                 .xsmall()
@@ -654,7 +672,7 @@ impl HistoryView {
                         |this, window, cx| this.open_terminal(window, cx),
                     ));
                     for ide in ides.iter() {
-                        let (ide, root) = (ide.clone(), root.clone());
+                        let (ide, root, weak) = (ide.clone(), root.clone(), weak.clone());
                         menu = menu.item(
                             PopupMenuItem::new(format!(
                                 "{} {}",
@@ -663,6 +681,12 @@ impl HistoryView {
                             ))
                             .icon(Icon::new(IconName::CodeXml))
                             .on_click(move |_, window, cx| {
+                                // An editor here can't open another machine's folder.
+                                if remote {
+                                    let _ = weak
+                                        .update(cx, |this, cx| this.say_why_not_here(window, cx));
+                                    return;
+                                }
                                 if let Err(err) = ides::open(&ide, &root) {
                                     window.push_notification(
                                         Notification::error(format!(
@@ -1002,6 +1026,8 @@ impl HistoryView {
                     .into_any_element()
             }
             Line::Earlier(count) => row
+                .role(Role::Button)
+                .aria_label(language::text(cx, "history.row.earlier"))
                 .cursor_pointer()
                 .hover(|s| s.bg(ui::surface_hover()))
                 .on_click(cx.listener(|this, _, _, cx| this.load_earlier(cx)))
@@ -1055,6 +1081,7 @@ impl HistoryView {
                 .when(self.loading, |d| {
                     d.child(Spinner::new().xsmall().color(ui::muted()))
                 })
+                .test_support()
                 .into_any_element(),
             Line::Commit(i, graph_index) => {
                 self.render_commit(row, i, graph_index, lanes, window, cx)
@@ -1244,7 +1271,10 @@ impl HistoryView {
                 .child(refs)
                 .into_any_element()
         };
-        row.cursor_pointer()
+        row.role(Role::ListBoxOption)
+            .aria_label(commit.subject.clone())
+            .aria_selected(selected)
+            .cursor_pointer()
             .when(selected, |d| d.bg(ui::raised()))
             .when(!selected, |d| d.hover(|s| s.bg(ui::surface_hover())))
             .on_click(cx.listener(move |this, _, _, cx| this.select(hash.clone(), cx)))
@@ -1799,6 +1829,8 @@ impl HistoryView {
         let color = status_color(file.status);
         h_flex()
             .id(("git-file", ix))
+            .role(Role::Button)
+            .aria_label(file.path.clone())
             .h(rems(24. / 16.))
             .px_1p5()
             .gap_2()
@@ -1874,6 +1906,7 @@ impl HistoryView {
                         ),
                     }),
             )
+            .test_support()
             .into_any_element()
     }
 
@@ -2039,6 +2072,7 @@ impl HistoryView {
             )
             .child(ui::segmented(
                 "git-activity-source",
+                language::text(cx, "history.activity.source"),
                 &switcher,
                 Some(usize::from(source == Source::GitHub)),
                 move |choice, _, cx| {
@@ -2171,6 +2205,18 @@ impl HistoryView {
 
 impl Render for HistoryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(reason) = self.unavailable.clone() {
+            return v_flex()
+                .track_focus(&self.focus)
+                .size_full()
+                .min_h_0()
+                .p_4()
+                .gap_2()
+                .text_xs()
+                .text_color(ui::muted())
+                .child(Icon::new(IconName::Monitor).small())
+                .child(reason);
+        }
         let width = self.width.clone();
         let view = cx.entity_id();
         v_flex()

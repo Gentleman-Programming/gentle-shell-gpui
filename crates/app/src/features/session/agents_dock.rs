@@ -12,6 +12,7 @@ use super::agents::{Helper, empty_state, now_ms, status_color};
 use crate::shared::language;
 use crate::shared::ui;
 use crate::shared::ui::ScrollArea as _;
+use gpui_kit::component::scroll::ScrollableElement as _;
 
 impl SessionView {
     /// The docked panel's body: the helper it shows (back to the list), or
@@ -46,6 +47,13 @@ impl SessionView {
                 v_flex()
                     .id(SharedString::from(selector.clone()))
                     .debug_selector(move || selector.clone())
+                    .role(Role::Button)
+                    .aria_label(match helper.label() {
+                        Some(label) if !label.is_empty() => {
+                            format!("{} {label}", helper.agent())
+                        }
+                        _ => helper.agent().to_string(),
+                    })
                     .px_2()
                     .py_1p5()
                     .gap_0p5()
@@ -82,6 +90,7 @@ impl SessionView {
                             }),
                     )
                     .child(figures_line(helper, now))
+                    .test_support()
                     .into_any_element()
             }))
             .into_any_element()
@@ -153,6 +162,9 @@ impl SessionView {
                 .child(empty_state(IconName::MessageSquare, elsewhere))
                 .into_any_element()
         } else {
+            // New output of the helper keeps the panel's view at the
+            // thread's end, however long it runs (issue #622).
+            self.agents_dock.follow.follow();
             self.render_helper_activity(helper, cx)
         };
         v_flex()
@@ -163,12 +175,15 @@ impl SessionView {
             .child(
                 div()
                     .id("agents-dock-thread")
+                    .debug_selector(|| "agents-dock-thread".into())
                     .flex_1()
                     .min_h_0()
-                    .scroll_y()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.agents_dock.follow.scroll)
                     .px_2()
                     .pb_2()
-                    .child(body),
+                    .child(body)
+                    .vertical_scrollbar(&self.agents_dock.follow.scroll),
             )
             .into_any_element()
     }

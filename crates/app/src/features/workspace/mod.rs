@@ -54,6 +54,7 @@ mod badge;
 mod browser_pane;
 mod closed;
 mod commands;
+mod continue_last;
 mod floating_terminal;
 pub(crate) mod last_tab;
 mod layout;
@@ -63,6 +64,7 @@ mod overlays;
 mod panes;
 mod persistence;
 mod quit;
+pub(crate) mod remote_close;
 mod render;
 mod responsive;
 mod right_sidebar;
@@ -108,6 +110,7 @@ actions!(
         NewTerminalPane,
         ClosePane,
         ReopenClosed,
+        ContinueLastSession,
         FocusNextPane,
         FocusPrevPane,
         ToggleSidebar,
@@ -204,7 +207,9 @@ struct Pane {
     session: Option<Entity<SessionView>>,
     /// Folder of a terminal; parent folder of a file.
     cwd: PathBuf,
-    /// The file a file pane shows.
+    /// The file of this computer's a file pane shows; `None` for another
+    /// machine's diff or file ([`Pane::machine_folder`]), whose path isn't
+    /// one here.
     path: Option<PathBuf>,
     /// Last conversation file seen, to save when it changes.
     session_file: Option<PathBuf>,
@@ -225,6 +230,34 @@ struct Pane {
 }
 
 impl Pane {
+    fn terminal_view(&self) -> Option<Entity<crate::features::terminal::TerminalView>> {
+        (self.item.kind == PaneKind::Terminal)
+            .then(|| self.item.view.clone().downcast().ok())
+            .flatten()
+    }
+
+    /// The folder on another machine a diff pane reads
+    /// ([`Workspace::on_open_machine_diff`]), a file pane was opened from
+    /// ([`Workspace::on_open_machine_file`]) or a shell of that machine runs
+    /// in (as the machine listed it); `None` for every other pane.
+    fn machine_folder(&self, cx: &App) -> Option<crate::features::git::Folder> {
+        if let Some(view) = self.terminal_view() {
+            let view = view.read(cx);
+            let (machine, id) = view.relay_terminal()?;
+            return crate::features::remote::terminal_folder(machine, id, cx);
+        }
+        let view = (self.item.kind == PaneKind::File)
+            .then(|| {
+                self.item
+                    .view
+                    .clone()
+                    .downcast::<crate::features::files::FileView>()
+                    .ok()
+            })
+            .flatten()?;
+        view.read(cx).machine_folder().cloned()
+    }
+
     /// Re-read the title and activity; whether any changed.
     fn sync_chrome(&mut self, cx: &App) -> bool {
         let title = (self.item.title)(cx);
@@ -402,8 +435,18 @@ impl Tab {
     }
 }
 
+/// A per-space identity that survives reordering and renaming while the app
+/// runs; tabs, panes and menus that look a workspace up later compare it.
+static NEXT_SPACE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_space_id() -> u64 {
+    NEXT_SPACE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// One named workspace.
 struct Space {
+    /// Stable while the app runs, across reorder and rename; not saved.
+    id: u64,
     name: String,
     root: PathBuf,
     last_active: u64,
@@ -416,11 +459,13 @@ struct Space {
     badge: Badge,
     /// Whether this workspace's sessions are visible in the sidebar.
     sidebar_expanded: bool,
+    project_group: Option<String>,
 }
 
 impl Space {
     fn new(name: String, root: PathBuf) -> Self {
         Self {
+            id: next_space_id(),
             name,
             root,
             last_active: workspaces::now(),
@@ -429,6 +474,7 @@ impl Space {
             previous: None,
             badge: Badge::default(),
             sidebar_expanded: true,
+            project_group: None,
         }
     }
 }
@@ -454,6 +500,14 @@ struct SidebarDrag {
     owner: gpui::EntityId,
     revision: std::rc::Rc<std::cell::Cell<u64>>,
     gesture: std::cell::RefCell<gentle_core::workspaces::SidebarGesture>,
+}
+
+struct SidebarGitCheck {
+    source: crate::features::git::Folder,
+    next: Option<(
+        crate::features::git::Observation,
+        Vec<crate::features::git::Folder>,
+    )>,
 }
 
 impl SidebarDrag {
@@ -562,7 +616,10 @@ pub struct Workspace {
         Subscription,
     )>,
     sidebar_history_active: bool,
-    sidebar_history: Option<(PathBuf, Entity<crate::features::history::HistoryView>)>,
+    sidebar_history: Option<(
+        crate::features::git::Folder,
+        Entity<crate::features::history::HistoryView>,
+    )>,
     sidebar_visible: bool,
     layout_profiles: LayoutProfiles,
     tabs_sidebar_motion: sidebar_motion::SidebarMotion,
@@ -576,7 +633,10 @@ pub struct Workspace {
     /// Width of the right Files sidebar (px at 100 % interface size).
     files_sidebar_width: f32,
     /// The workspace whose badge picker is open, and where it opened.
-    badge_picker: Option<(usize, Point<Pixels>)>,
+    badge_picker: Option<(badge::BadgeTarget, Point<Pixels>)>,
+    /// The sidebar's bots: which show their assignments, what is being
+    /// typed or started, and their sheets.
+    bots: crate::features::bots::Bots,
     /// A right-click context menu owned by the workspace so its open state
     /// can suppress tooltips and hide native web views under it.
     open_menu: Option<OpenMenu>,
@@ -633,6 +693,11 @@ pub struct Workspace {
     /// The machine selected in the sidebar's Machines (its key): ⌘O browses
     /// its folders instead of this computer's.
     selected_machine: Option<String>,
+    /// A folder of another machine picked in its explorer (⌘O or the Files
+    /// header) for a tab working there, by tab id: that tab's Files and Git
+    /// show it instead of its own folder there while its focus is on that
+    /// machine, until it closes or another folder is picked.
+    tab_remote_roots: HashMap<usize, crate::features::git::Folder>,
     /// The which-key panel for a sequence GPUI holds pending (`gg`); the
     /// leader and pane mode draw their own.
     which_key: Option<which_key::WhichKey>,
@@ -643,6 +708,12 @@ pub struct Workspace {
     /// Folders last opened or closed as workspaces (canonical), most recent
     /// first; saved with the workspaces.
     recent_folders: Vec<PathBuf>,
+    collapsed_project_groups: Vec<String>,
+    /// Each project group's badge or logo, by group name.
+    project_group_styles: Vec<workspaces::ProjectGroupStyle>,
+    group_logos: badge::GroupLogos,
+    /// The inline rename field of a project group being renamed.
+    group_rename: Option<menu::GroupRename>,
     /// gentle-stream, behind the title bar's ♪ button.
     music: Entity<Music>,
     /// Simulators and emulators, docked at the right or floating.
@@ -670,6 +741,18 @@ pub struct Workspace {
 impl EventEmitter<WorkspaceEvent> for Workspace {}
 
 impl Workspace {
+    /// A screen's field that took the keyboard can vanish when it closes
+    /// (Profiles' model search when its picker closes, its name field):
+    /// nothing in the window has focus then, so the screen's own handle takes
+    /// the keyboard back and Esc still reaches CloseOverlay.
+    fn watch_lost_focus(window: &mut Window, cx: &mut Context<Self>) -> Subscription {
+        cx.on_focus_lost(window, |this, window, cx| {
+            if this.overlay.is_some() {
+                this.focus.focus(window, cx);
+            }
+        })
+    }
+
     /// Restores the saved workspaces. `folder` (the command-line argument)
     /// selects the workspace rooted there, creating it when new; `prompt`
     /// opens in a new agent tab.
@@ -690,6 +773,7 @@ impl Workspace {
             .map(|w| {
                 restored.push((w.tabs, w.active_tab));
                 Space {
+                    id: next_space_id(),
                     name: w.name,
                     root: w.root,
                     last_active: w.last_active,
@@ -698,6 +782,7 @@ impl Workspace {
                     previous: None,
                     badge: w.badge,
                     sidebar_expanded: w.sidebar_expanded,
+                    project_group: w.project_group,
                 }
             })
             .collect();
@@ -780,6 +865,7 @@ impl Workspace {
             }),
         );
         lifecycle.push(leader::watch_leader_keys(cx.weak_entity(), cx));
+        lifecycle.push(Self::watch_lost_focus(window, cx));
         // The which-key panel follows the window's pending key sequence.
         lifecycle.push(cx.observe_pending_input(window, |this, window, cx| {
             let hint = which_key::pending_hint(window, cx);
@@ -820,6 +906,7 @@ impl Workspace {
                 presentation.files_width,
             ),
             badge_picker: None,
+            bots: Default::default(),
             open_menu: None,
             workspace_rename: None,
             tab_selection: None,
@@ -841,10 +928,15 @@ impl Workspace {
             pane_mode_focus: cx.focus_handle(),
             leader: None,
             selected_machine: None,
+            tab_remote_roots: HashMap::new(),
             which_key: None,
             tab_list: sidebars::TabList::new(cx),
             closed: Vec::new(),
             recent_folders: saved.recent_folders,
+            collapsed_project_groups: saved.collapsed_project_groups,
+            group_logos: badge::GroupLogos::restored(&saved.project_groups),
+            project_group_styles: saved.project_groups,
+            group_rename: None,
             music,
             devices,
             focus: cx.focus_handle(),
@@ -1012,6 +1104,45 @@ impl Workspace {
             tree.select_sidebar_tool(git, window, cx);
             tree.set_visible(visible, cx);
         });
+        // One running verification and at most one successor per source.
+        let checks = Rc::new(std::cell::RefCell::new(Vec::<SidebarGitCheck>::new()));
+        cx.subscribe(
+            &view,
+            move |this, tree, read: &crate::features::git::Observation, cx| {
+                if this.sidebar.as_ref() != Some(&tree) {
+                    return;
+                }
+                let mut folders = Vec::new();
+                for session in this.sessions() {
+                    session.update(cx, |tab, cx| {
+                        tab.observe_sidebar_git(read, cx);
+                        if let Some(cwd) = tab.sidebar_git_candidate(read, cx)
+                            && !folders.contains(&cwd)
+                        {
+                            folders.push(cwd);
+                        }
+                    });
+                }
+                let mut pending = checks.borrow_mut();
+                if let Some(active) = pending.iter_mut().find(|check| check.source == read.cwd) {
+                    active.next = Some((read.clone(), folders));
+                } else if !folders.is_empty() {
+                    pending.push(SidebarGitCheck {
+                        source: read.cwd.clone(),
+                        next: None,
+                    });
+                    drop(pending);
+                    this.verify_sidebar_git(
+                        tree.entity_id(),
+                        read.clone(),
+                        folders,
+                        checks.clone(),
+                        cx,
+                    );
+                }
+            },
+        )
+        .detach();
         self.sidebar = Some(view);
         self.sidebar_cwd = None;
         self.sidebar_memory = None;
@@ -1019,11 +1150,80 @@ impl Workspace {
         if self.sidebar_memory_active {
             self.ensure_sidebar_memory(window, cx);
         } else if self.sidebar_history_active {
-            self.ensure_sidebar_history(self.root(), window, cx);
+            self.ensure_sidebar_history(self.history_folder(cx), window, cx);
         } else if self.sidebar_agents_active {
             self.ensure_sidebar_agents(window, cx);
         }
         cx.notify();
+    }
+
+    /// Resolve each distinct candidate once, off the UI thread, without
+    /// requesting another inventory. A subfolder may now be its own repo.
+    fn verify_sidebar_git(
+        &self,
+        tree: EntityId,
+        read: crate::features::git::Observation,
+        mut folders: Vec<crate::features::git::Folder>,
+        checks: Rc<std::cell::RefCell<Vec<SidebarGitCheck>>>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let (read, folders) = cx
+                .background_executor()
+                .spawn(async move {
+                    folders.retain(|cwd| read.still_covers(cwd));
+                    (read, folders)
+                })
+                .await;
+            let next = {
+                let mut pending = checks.borrow_mut();
+                let Some(index) = pending.iter().position(|check| check.source == read.cwd) else {
+                    return;
+                };
+                let next = pending[index].next.take();
+                if next
+                    .as_ref()
+                    .is_none_or(|(_, candidates)| candidates.is_empty())
+                {
+                    pending.swap_remove(index);
+                }
+                next
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.sidebar.as_ref().is_none_or(|s| s.entity_id() != tree) {
+                    return;
+                }
+                // Never reuse a folder check for a newer observation. The
+                // folder can become a nested repo between the two polls.
+                if let Some((newer, candidates)) = &next {
+                    if candidates.is_empty() {
+                        return;
+                    }
+                    this.verify_sidebar_git(tree, newer.clone(), candidates.clone(), checks, cx);
+                    if !read.same_inventory(newer) {
+                        return;
+                    }
+                }
+                if folders.is_empty() || !read.matches_backend(&read.cwd) {
+                    return;
+                }
+                for session in this.sessions() {
+                    let Some(cwd) = session.read(cx).sidebar_git_candidate(&read, cx) else {
+                        continue;
+                    };
+                    if folders.contains(&cwd)
+                        && next
+                            .as_ref()
+                            .is_none_or(|(_, candidates)| candidates.contains(&cwd))
+                    {
+                        let mut verified = read.clone();
+                        verified.cwd = cwd;
+                        session.update(cx, |tab, cx| tab.observe_sidebar_git(&verified, cx));
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     /// Point the sidebar's Changes and Branches at the focused tab's folder
@@ -1031,20 +1231,68 @@ impl Workspace {
     /// changed): a tab working in another worktree of the root's repository
     /// shows that worktree. Runs on render, which every focus change brings;
     /// git only runs once the folder differs.
+    /// A tab following another machine's session whose server runs git
+    /// shows its Changes and Branches there instead; its Files list its
+    /// folder there, read-only, when that server reads files, and say why
+    /// they don't otherwise. Files there without git there: Files list and
+    /// only Git says why it shows nothing.
     pub(super) fn sync_sidebar_cwd(&mut self, cx: &mut App) {
+        self.follow_focused_shell(cx);
         let Some(sidebar) = self.sidebar.clone() else {
             return;
         };
-        let unavailable = self
-            .focused_remote(cx)
-            .map(|machine| crate::features::remote::conversation_only(&machine));
-        sidebar.update(cx, |tree, cx| tree.set_unavailable(unavailable, cx));
+        let files = self.focused_remote_files(cx);
+        let (unavailable, there) = match self.focused_remote_git(cx) {
+            None => (None, None),
+            Some(Ok(folder)) if files.is_some() => (None, Some(folder)),
+            Some(Ok(folder)) => {
+                let machine = folder.machine().map_or("", |machine| machine.name());
+                let memory = self.focused_remote_memory(cx).is_some();
+                let reason = crate::features::remote::git_only(machine, memory, cx);
+                (Some(reason), Some(folder))
+            }
+            Some(Err(reason)) => match &files {
+                Some(folder) => {
+                    let machine = folder.machine().map_or("", |machine| machine.name());
+                    (Some(crate::features::remote::files_only(machine, cx)), None)
+                }
+                None => (Some(reason), None),
+            },
+        };
+        let remote_git = there.is_some();
+        sidebar.update(cx, |tree, cx| {
+            tree.set_unavailable(unavailable, cx);
+            tree.follow_remote(there, cx);
+            tree.follow_files(files, cx);
+        });
+        if remote_git {
+            // Back on a tab here, Changes and Branches follow it again.
+            self.sidebar_cwd = None;
+            return;
+        }
         let cwd = self.active_cwd(cx);
         if self.sidebar_cwd.as_ref() == Some(&cwd) {
             return;
         }
         self.sidebar_cwd = Some(cwd.clone());
         sidebar.update(cx, |tree, cx| tree.follow_cwd(cwd, cx));
+    }
+
+    /// A focused shell of another machine: ask that machine where its
+    /// shells are now once one wrote (a `cd`), at most once a second
+    /// ([`crate::features::remote::follow_shell_folders`]); the answer
+    /// redraws, and the docked panels follow. A shell of this computer needs
+    /// nothing here: it reads its folder when it writes or gains focus, and
+    /// its pane syncs the docked panels then ([`Self::pane_cwd`]).
+    fn follow_focused_shell(&self, cx: &mut App) {
+        let machine = self
+            .focused_pane()
+            .and_then(|id| self.panes.get(&id))
+            .and_then(Pane::terminal_view)
+            .and_then(|view| view.read(cx).relay_machine().map(str::to_owned));
+        if let Some(machine) = machine {
+            crate::features::remote::follow_shell_folders(&machine, cx);
+        }
     }
 
     /// The shown workspace's root folder; the launch folder (where the
@@ -1130,7 +1378,7 @@ impl Workspace {
                 self.place_preview(id, window, cx);
             }
         } else {
-            self.show_sidebar_history(cwd, window, cx);
+            self.show_sidebar_history(crate::features::git::Folder::here(cwd), window, cx);
         }
     }
 

@@ -65,8 +65,9 @@ impl Workspace {
     }
 
     /// Every tab without stamps was just opened: stamp it now, in list
-    /// order; closed tabs are forgotten. Runs before drawing, so a tab is
-    /// stamped wherever it was created.
+    /// order; closed tabs are forgotten, with the folder of another machine
+    /// picked for them. Runs before drawing, so a tab is stamped wherever it
+    /// was created.
     pub(super) fn sync_tab_stamps(&mut self) {
         let ids: HashSet<usize> = self
             .spaces
@@ -74,6 +75,7 @@ impl Workspace {
             .flat_map(|space| space.tabs.iter().map(|tab| tab.id))
             .collect();
         self.tab_stamps.retain(|id, _| ids.contains(id));
+        self.tab_remote_roots.retain(|id, _| ids.contains(id));
         let new: Vec<usize> = self
             .spaces
             .iter()

@@ -21,15 +21,17 @@ impl std::fmt::Display for Unreachable {
 }
 
 /// Pair `identity` with the host in `link` under the device name `name`,
-/// spending the link's code, and return the authenticated connection. While
-/// the host's owner confirms this device, `show` gets the code it is to
-/// show, the one the owner sees next to its name.
+/// spending the link's code, and return the authenticated connection with
+/// the host's `hello` (a server's says what it does, as
+/// [`super::plain`]'s helpers read it). While the host's owner confirms
+/// this device, `show` gets the code it is to show, the one the owner sees
+/// next to its name.
 pub fn pair(
     link: &PairingLink,
     name: &str,
     identity: &Identity,
     show: impl FnOnce(&str),
-) -> Result<Connection> {
+) -> Result<(Connection, Value)> {
     let mut session = open(&link.host, link.port, &link.fingerprint, identity)?;
     session.send(&json!({"type": "pair", "code": link.code, "name": name}))?;
     let mut reply = session.receive_line()?;
@@ -47,13 +49,14 @@ pub fn pair(
 }
 
 /// Connect `identity` to a host it paired with, at `host`:`port`, accepting
-/// it only when its key's fingerprint is `fingerprint`.
+/// it only when its key's fingerprint is `fingerprint`; the connection
+/// with the host's `hello`, as [`pair`] gives it.
 pub fn connect(
     host: &str,
     port: u16,
     fingerprint: &str,
     identity: &Identity,
-) -> Result<Connection> {
+) -> Result<(Connection, Value)> {
     hello(open(host, port, fingerprint, identity)?)
 }
 
@@ -93,7 +96,7 @@ pub(super) fn connect_any(addresses: &[SocketAddr], deadline: Instant) -> Result
     Err(failure)
 }
 
-fn hello(mut session: Handshake) -> Result<Connection> {
+fn hello(mut session: Handshake) -> Result<(Connection, Value)> {
     session.send(&json!({"type": "hello", "version": PROTOCOL_VERSION}))?;
     let reply = session.receive_line()?;
     expect(&reply, "hello")?;
@@ -101,7 +104,7 @@ fn hello(mut session: Handshake) -> Result<Connection> {
         bail!("the host speaks protocol version {}", reply["version"]);
     }
     let key = session.peer_key()?;
-    session.into_connection(key, LIMITS)
+    Ok((session.into_connection(key, LIMITS)?, reply))
 }
 
 /// `reply` must be of type `kind`; a refusal becomes its reason.

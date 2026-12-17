@@ -9,7 +9,6 @@
 //! (`github.com/users/<login>/contributions`); private contributions count
 //! when the user lets their profile show them.
 
-use std::path::Path;
 use std::time::Duration;
 
 use gentle_core::git::activity::{
@@ -40,7 +39,7 @@ pub struct Words {
 /// The calendar, or why it can't be shown. `github` is the repository's
 /// `(owner, repo)` when known; otherwise `origin` is read for it.
 pub fn read(
-    toplevel: &Path,
+    toplevel: &git::Folder,
     github: Option<(String, String)>,
     words: &Words,
 ) -> Result<Contributions, String> {
@@ -68,7 +67,7 @@ pub fn read(
 }
 
 fn login(
-    toplevel: &Path,
+    toplevel: &git::Folder,
     github: Option<&(String, String)>,
     agent: &ureq::Agent,
 ) -> Option<String> {

@@ -3,8 +3,8 @@
 //! `gentle-open`; with "Agents can use devices" on, simulators and
 //! emulators open in the device panel with `gentle-device` and are driven
 //! with `agent-device`; and app themes go in the app's themes folder. The
-//! point is that the user watches everything inside the app; nothing opens
-//! a separate browser, Simulator or emulator window.
+//! point is that the user can watch the default workflow inside the app;
+//! browser validation can use alternatives when requested or needed.
 
 use std::path::{Path, PathBuf};
 
@@ -16,9 +16,9 @@ const PAGES: &str = "\
 You run inside the Gentle Shell desktop app, where the user watches what you open.
 
 - Web pages (a dev server, a preview, docs): run `gentle-open <url>`; the page opens where the user \
-chose (the app's browser unless they picked their own). Never use `open`, `xdg-open`, `start` or \
-launch a browser yourself.
-- To use a page yourself (check a UI, fill a form, read what it shows), drive it in the app with \
+chose (the app's browser unless they picked their own). Never use `open`, `xdg-open` or `start` \
+to open pages for the user.
+- To use a page yourself (check a UI, fill a form, read what it shows), prefer driving it in the app with \
 `gentle-browser` (or the `browser` tool when you have it): `gentle-browser open <url> --name app`, \
 then `snapshot app` (an outline with refs like e12), `click app e12`, `fill app e5 \"text\"`, \
 `press app Enter`, `wait app \"text/Saved\"`, `eval app \"document.title\"`, `screenshot app` (a PNG \
@@ -26,9 +26,11 @@ path to look at). Targets are refs, `text/…`, `aria/[role/]name`, `xpath/…` 
 use the Agent profile, apart from the user's sign-ins; `--profile shared` uses theirs. \
 `gentle-browser tabs` lists every page, the user's too; `release <tab>` hands one back. After a \
 click in a single-page app, `wait` for what you expect before reading the page. Run \
-`gentle-browser` alone for every command. To look at or use a page yourself, don't start Playwright, \
-Puppeteer or a browser of your own; the project's own test suites (`npx playwright test`, Cypress) run \
-as usual.
+`gentle-browser` alone for every command. If the user requests another browser validation tool, or \
+the integrated browser cannot meet the task's needs, use an available suitable alternative while \
+respecting user sessions and existing security boundaries. If no suitable tool is available, say so \
+instead of claiming the validation passed. The project's own test suites \
+(`npx playwright test`, Cypress) run as usual.
 - To check a desktop app you build (a GUI, an Electron or native app), use the `screen` tool or \
 `gentle-screen`: `gentle-screen launch -- <command>` starts it and prints its window, `screenshot \
 --window <id>` shows it to you, `click <id> <x> <y>` (pixels of that screenshot), `type <id> \"text\"`, \

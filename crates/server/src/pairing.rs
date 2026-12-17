@@ -37,12 +37,14 @@ pub struct Pairing {
     listener: Option<Listener>,
     /// Why it isn't listening although it should.
     error: Option<String>,
+    /// What the server answers a device's `hello` with ([`crate::host::hello`]).
+    hello: Value,
 }
 
 impl Pairing {
     /// The saved setting in `state` (off when there is none); not
-    /// listening yet ([`Self::apply`]).
-    pub fn load(state: &Path) -> Self {
+    /// listening yet ([`Self::apply`]). Devices are answered `hello`.
+    pub fn load(state: &Path, hello: Value) -> Self {
         let file = state.join("host.json");
         let setting = std::fs::read_to_string(&file)
             .ok()
@@ -60,6 +62,7 @@ impl Pairing {
             setting,
             listener: None,
             error: None,
+            hello,
         }
     }
 
@@ -78,6 +81,8 @@ impl Pairing {
             return Ok(host.clone());
         }
         let host = Host::open(&self.dir).map_err(|err| format!("{err:#}"))?;
+        // A paired device hears what the server does as its other clients do.
+        host.answer_hello_with(self.hello.clone());
         self.host = Some(host.clone());
         Ok(host)
     }

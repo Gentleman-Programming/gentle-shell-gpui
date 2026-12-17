@@ -2,6 +2,8 @@
 //! directory show, in what order, for a filter, which folder a typed or
 //! pasted absolute path names, and how a folder in a WSL distro reads.
 
+use std::path::{Component, Path, PathBuf};
+
 use crate::backend::Backend;
 
 /// One directory entry as the explorer lists it.
@@ -105,6 +107,34 @@ pub struct Crumb {
     pub path: String,
 }
 
+/// `dir`'s segments as this computer reads them, one crumb per folder:
+/// the whole root first — `C:\` on Windows, `/` elsewhere — then each
+/// folder. A drive prefix on its own (`C:`) is drive-relative: it names the
+/// process's current folder on that drive rather than the drive's root, so
+/// it never stands as a crumb of its own and merges with the root that
+/// follows it.
+pub fn local_crumbs(dir: &Path) -> Vec<Crumb> {
+    let mut path = PathBuf::new();
+    let mut crumbs = Vec::new();
+    let mut components = dir.components().peekable();
+    while let Some(component) = components.next() {
+        path.push(component);
+        let mut label = component.as_os_str().to_string_lossy().into_owned();
+        if matches!(component, Component::Prefix(_))
+            && matches!(components.peek(), Some(Component::RootDir))
+        {
+            components.next();
+            path.push(Component::RootDir);
+            label.push(std::path::MAIN_SEPARATOR);
+        }
+        crumbs.push(Crumb {
+            label,
+            path: path.to_string_lossy().into_owned(),
+        });
+    }
+    crumbs
+}
+
 /// `dir`'s segments as `backend`'s WSL distro reads them, when `dir` is in
 /// its share: the distro's name for its root (`/`), then each folder of the
 /// Linux path, the way an editor attached to WSL shows it. `None` for any
@@ -133,7 +163,8 @@ pub fn distro_crumbs(dir: &str, backend: &Backend) -> Option<Vec<Crumb>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Crumb, Entry, distro_crumbs, typed_parent, typed_path, typed_remote_path, visible,
+        Crumb, Entry, distro_crumbs, local_crumbs, typed_parent, typed_path, typed_remote_path,
+        visible,
     };
     use crate::backend::Backend;
 
@@ -146,6 +177,58 @@ mod tests {
         assert_eq!(typed_parent("~/co"), Some(("~/", "co")));
         assert_eq!(typed_parent(r"C:\Us"), Some((r"C:\", "Us")));
         assert_eq!(typed_parent("src"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_path_merges_its_drive_root_into_one_crumb() {
+        let crumb = |label: &str, path: &str| Crumb {
+            label: label.into(),
+            path: path.into(),
+        };
+        // `C:` alone is drive-relative: it would go to the process's
+        // current folder on that drive, not the drive's root.
+        assert_eq!(
+            local_crumbs(std::path::Path::new(r"C:\Users\me")),
+            vec![
+                crumb(r"C:\", r"C:\"),
+                crumb("Users", r"C:\Users"),
+                crumb("me", r"C:\Users\me"),
+            ]
+        );
+        assert_eq!(
+            local_crumbs(std::path::Path::new(r"E:\doc\repositorios")),
+            vec![
+                crumb(r"E:\", r"E:\"),
+                crumb("doc", r"E:\doc"),
+                crumb("repositorios", r"E:\doc\repositorios"),
+            ]
+        );
+        // A share's prefix carries its own root too.
+        assert_eq!(
+            local_crumbs(std::path::Path::new(r"\\server\share\docs")),
+            vec![
+                crumb(r"\\server\share\", r"\\server\share\"),
+                crumb("docs", r"\\server\share\docs"),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_local_path_shows_one_crumb_per_folder_from_the_root() {
+        let crumb = |label: &str, path: &str| Crumb {
+            label: label.into(),
+            path: path.into(),
+        };
+        assert_eq!(
+            local_crumbs(std::path::Path::new("/home/me")),
+            vec![
+                crumb("/", "/"),
+                crumb("home", "/home"),
+                crumb("me", "/home/me")
+            ]
+        );
     }
 
     fn entry(name: &str, is_dir: bool) -> Entry {

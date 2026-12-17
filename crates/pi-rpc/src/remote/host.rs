@@ -129,6 +129,8 @@ pub struct Host {
     /// The connections admitted, by device key, so revoking a device closes
     /// them. Entries of closed connections go when the next one is added.
     live: Mutex<Vec<(String, Weak<Wire>)>>,
+    /// The `hello` a device is answered with ([`Self::answer_hello_with`]).
+    hello: Mutex<Value>,
 }
 
 impl Host {
@@ -153,7 +155,18 @@ impl Host {
             answered: Condvar::new(),
             requests: AtomicU64::new(0),
             live: Mutex::default(),
+            hello: Mutex::new(json!({"type": "hello", "version": PROTOCOL_VERSION})),
         }))
+    }
+
+    /// Answer each device's `hello` with `hello` from now on: what the
+    /// server behind this host does (its version, `closeUndo`, `exec`…),
+    /// as its other clients hear it. Its `type` and `version` stay this
+    /// protocol's.
+    pub fn answer_hello_with(&self, mut hello: Value) {
+        hello["type"] = json!("hello");
+        hello["version"] = json!(PROTOCOL_VERSION);
+        *self.hello.lock().unwrap() = hello;
     }
 
     pub fn identity(&self) -> &Identity {
@@ -468,7 +481,8 @@ impl Host {
                 &format!("this host speaks protocol version {PROTOCOL_VERSION}"),
             ));
         }
-        session.send(&json!({"type": "hello", "version": PROTOCOL_VERSION}))?;
+        let hello = self.hello.lock().unwrap().clone();
+        session.send(&hello)?;
         session.into_connection(key, self.limits)
     }
 

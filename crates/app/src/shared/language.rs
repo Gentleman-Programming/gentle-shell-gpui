@@ -17,7 +17,7 @@ pub(crate) struct InterfaceLanguage(String);
 impl Global for InterfaceLanguage {}
 
 /// Every language's text, read once.
-fn catalog() -> &'static Catalog {
+pub(crate) fn catalog() -> &'static Catalog {
     static CATALOG: OnceLock<Catalog> = OnceLock::new();
     CATALOG.get_or_init(Catalog::builtin)
 }
@@ -62,6 +62,13 @@ pub fn set_language(language: &str, cx: &mut App) {
     // is not drawn per frame is re-read by its own observer.
     cx.refresh_windows();
     save(crate::shared::themes::store_path().as_deref(), &language);
+}
+
+/// Draw in `language` without saving it: for view tests, which must not
+/// write the user's settings.
+#[cfg(test)]
+pub(crate) fn use_for_test(language: &str, cx: &mut App) {
+    cx.set_global(InterfaceLanguage(locale::normalize(language)));
 }
 
 /// The language `path`'s settings ask for; English when the file, the key or

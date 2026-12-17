@@ -1,5 +1,6 @@
-//! GitHub requests: the `releases/latest` lookup, `SHA256SUMS`, and the
-//! archive download, hashed while it streams to disk.
+//! GitHub requests: the `releases/latest` lookup (or a version's own
+//! release), `SHA256SUMS`, and the archive download, hashed while it
+//! streams to disk.
 
 use std::fs;
 use std::io::{Read as _, Write as _};
@@ -9,8 +10,8 @@ use std::time::Duration;
 use super::release::{Release, hex, parse_release};
 use super::{Phase, Problem, Words, fail};
 
-const LATEST_API: &str =
-    "https://api.github.com/repos/Gentleman-Programming/gentle-shell-gpui/releases/latest";
+const RELEASES_API: &str =
+    "https://api.github.com/repos/Gentleman-Programming/gentle-shell-gpui/releases";
 const USER_AGENT: &str = concat!("gentle-shell-gpui/", env!("CARGO_PKG_VERSION"));
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -48,8 +49,17 @@ fn get(
 }
 
 pub(super) fn fetch_release(words: &Words) -> Result<Release, Problem> {
+    fetch_release_at(&format!("{RELEASES_API}/latest"), words)
+}
+
+/// The release tagged `v<version>`, read as the latest one is.
+pub(super) fn fetch_tagged_release(version: &str, words: &Words) -> Result<Release, Problem> {
+    fetch_release_at(&format!("{RELEASES_API}/tags/v{version}"), words)
+}
+
+fn fetch_release_at(url: &str, words: &Words) -> Result<Release, Problem> {
     let mut response = agent(false)
-        .get(LATEST_API)
+        .get(url)
         .header("User-Agent", USER_AGENT)
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")

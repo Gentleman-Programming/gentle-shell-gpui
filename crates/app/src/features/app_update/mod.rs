@@ -22,11 +22,13 @@ mod install;
 mod network;
 mod relaunch;
 mod release;
+mod repair;
 
 // The extraction functions are `crate::features`'s: the setup installs unpack
 // their downloads with the same code, and their words are read here.
 pub(in crate::features) use archive::{extract_tar_gz, extract_tar_xz, extract_zip};
 pub use release::{Release, expected_digest, is_dev};
+pub use repair::repair_server;
 
 use cache::{check_blocking, skip_blocking};
 use install::install_blocking;
@@ -139,9 +141,9 @@ impl Words {
         }
     }
 
-    /// The words in English, as the catalog ships them: a job is exercised
-    /// without an `&App` to read the interface language from.
-    #[cfg(test)]
+    /// The words in English, as the catalog ships them: for a job with no
+    /// `&App` to read the interface language from (a test, or the server's
+    /// repair, which says why in the English of `remote_machines`).
     pub(super) fn english() -> Self {
         let catalog = gentle_core::locale::Catalog::builtin();
         let text = |key: &'static str| catalog.text("en", key).to_string();
@@ -213,9 +215,8 @@ impl Extraction {
         }
     }
 
-    /// The words in English, as the catalog ships them: extraction is
-    /// exercised without an `&App` to read the interface language from.
-    #[cfg(test)]
+    /// The words in English, as the catalog ships them, for extraction
+    /// without an `&App` to read the interface language from.
     pub(super) fn english() -> Self {
         let catalog = gentle_core::locale::Catalog::builtin();
         Self::of(|key| catalog.text("en", key).to_string())

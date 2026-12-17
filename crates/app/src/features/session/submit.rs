@@ -6,7 +6,10 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use gpui_kit::component::input::{InlineToken, InputContent, Position};
+use gpui_kit::component::input::{
+    BufferPoint, DisplayPoint, InlineToken, InputContent, Position, RopeExt as _,
+};
+use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
 use serde_json::json;
 
@@ -14,6 +17,7 @@ use super::attachments::Kind;
 use super::{SessionEvent, SessionView, attachments, builtins};
 use crate::shared::language;
 use gentle_core::commands::PiBuiltin;
+use gentle_core::composer_rows;
 
 /// What a `!` shell command still carrying a file or an image is told: no
 /// shell answer would show the attachment.
@@ -52,6 +56,16 @@ impl SessionView {
         if self.fork_pending {
             let waiting = language::text(cx, "session.submit.fork_pending");
             self.note(waiting, cx);
+            return;
+        }
+        // A send while recording cuts the transcription: the recognized text
+        // commits over the provisional region and submits once its decode
+        // lands. A second send while the cut awaits starts nothing.
+        if self.desktop.voice().recording() {
+            self.voice_send_cut(cx);
+            return;
+        }
+        if self.voice_send_pending {
             return;
         }
         let typed = self.composer.read(cx).value().trim().to_string();
@@ -242,6 +256,12 @@ impl SessionView {
     /// sends is what is on screen, which [`after_check`] guarantees is what the
     /// press asked for.
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // An edit of a queued message waits for `clear_queue`: a send now
+        // could queue ahead of the messages it queues again, so the draft
+        // stays, unsent, for another Enter once the edit is done.
+        if self.edit_waiting() {
+            return;
+        }
         let typed = self.composer.read(cx).value().trim().to_string();
         let shell = typed.starts_with('!');
         let text = attachments::expand(&typed, &self.pasted);
@@ -310,24 +330,25 @@ impl SessionView {
         if command.is_empty() {
             return;
         }
-        let index = self.transcript.start_shell(command.clone());
+        let index = self.live_transcript().start_shell(command.clone());
         self.active_shell = Some(index);
         self.request(
             json!({"type": "bash", "command": command, "excludeFromContext": exclude}),
             cx,
-            move |this, result, _| {
+            move |this, result, cx| {
                 this.active_shell = None;
                 match result {
-                    Ok(data) => this.transcript.finish_shell(
+                    Ok(data) => this.live_transcript().finish_shell(
                         index,
                         data["exitCode"].as_i64(),
                         data["output"].as_str().map(str::to_string),
                     ),
                     Err(error) => {
-                        this.transcript
-                            .finish_shell(index, None, Some(format!("{error:#}")))
+                        let error = format!("{error:#}");
+                        this.live_transcript().reject_shell(index, error)
                     }
                 }
+                this.bound_live_history(cx);
             },
         );
     }
@@ -671,6 +692,124 @@ impl SessionView {
         true
     }
 
+    /// Commit the finished decode into the draft: over the provisional
+    /// region while voice owns it, else at the cursor. A long transcript
+    /// keeps the paste path's chip semantics. Returns whether text was
+    /// committed; an empty outcome removes the provisional and notifies.
+    /// Never sends by itself — the caller decides.
+    pub(super) fn commit_dictation(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if text.is_empty() {
+            self.voice_remove_provisional(window, cx);
+            let note = language::text(cx, "session.voice.error.no_speech");
+            self.toast(Notification::warning(note), cx);
+            return false;
+        }
+        let region = self.voice_provisional_range(cx);
+        self.voice_provisional = None;
+        self.voice_writing = true;
+        if attachments::is_long_paste(&text) {
+            if let Some((start, len)) = region {
+                // The chip replaces exactly the region voice owned.
+                self.pasted.push(attachments::PastedText::new(text));
+                let n = self.pasted.len();
+                self.composer.update(cx, |state, cx| {
+                    state.set_selected_range(start..start + len, cx);
+                    if state
+                        .replace_with_token(chip(Kind::Pasted, n), window, cx)
+                        .is_err()
+                    {
+                        state.replace(attachments::token(Kind::Pasted, n), window, cx);
+                    }
+                    state.insert(" ", window, cx);
+                });
+            } else {
+                self.paste_text(text, window, cx);
+            }
+        } else {
+            self.composer.update(cx, |state, cx| {
+                if let Some((start, len)) = region {
+                    state.set_selected_range(start..start + len, cx);
+                    state.replace(text, window, cx);
+                } else {
+                    state.insert(text, window, cx);
+                }
+            });
+        }
+        self.voice_writing = false;
+        cx.notify();
+        true
+    }
+
+    /// Write a live partial into the draft: the first inserts at the cursor
+    /// and starts the provisional region; each later one replaces exactly
+    /// that region. A region the user edited into is detached, never
+    /// clobbered: the partial inserts at the cursor instead.
+    pub(super) fn voice_write_partial(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let region = self.voice_provisional_range(cx);
+        if region.is_none() {
+            self.voice_provisional = None;
+        }
+        let cursor = self.composer.read(cx).cursor();
+        self.voice_writing = true;
+        self.composer.update(cx, |state, cx| {
+            if let Some((start, len)) = region {
+                state.set_selected_range(start..start + len, cx);
+                state.replace(text.clone(), window, cx);
+            } else {
+                state.insert(text.clone(), window, cx);
+            }
+        });
+        self.voice_writing = false;
+        let start = region.map_or(cursor, |(start, _)| start);
+        self.voice_provisional = Some(super::voice::Provisional {
+            start,
+            len: text.len(),
+            text,
+        });
+        cx.notify();
+    }
+
+    /// Remove the provisional region from the draft, leaving every other
+    /// byte as it was. A detached or mismatched region is left as-is.
+    pub(super) fn voice_remove_provisional(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(provisional) = self.voice_provisional.take() else {
+            return;
+        };
+        let value = self.composer.read(cx).value();
+        let end = provisional.start + provisional.len;
+        if value.get(provisional.start..end) != Some(provisional.text.as_str()) {
+            return;
+        }
+        self.voice_writing = true;
+        self.composer.update(cx, |state, cx| {
+            state.set_selected_range(provisional.start..end, cx);
+            state.replace("", window, cx);
+        });
+        self.voice_writing = false;
+        cx.notify();
+    }
+
+    /// The tracked region, verified against the draft's current text: a
+    /// user edit inside (or before) it no longer matches, and the tracking
+    /// detaches instead of ever clobbering their text.
+    fn voice_provisional_range(&self, cx: &App) -> Option<(usize, usize)> {
+        let provisional = self.voice_provisional.as_ref()?;
+        let value = self.composer.read(cx).value();
+        let end = provisional.start + provisional.len;
+        (value.get(provisional.start..end) == Some(provisional.text.as_str()))
+            .then_some((provisional.start, provisional.len))
+    }
+
     /// Type attachment `n`'s token of `kind` at the cursor as its chip,
     /// spaced from the word before it and followed by a space.
     fn type_token(&mut self, kind: Kind, n: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -855,13 +994,14 @@ impl SessionView {
         references
     }
 
-    /// ↑ on the composer's first line recalls the prompt sent before, newest
-    /// first; ↓ on its last line walks back toward the newest, then to the
-    /// draft that was being written. Nothing is sent. Lines in between move
-    /// the cursor as usual, the `/` menu keeps its ↑/↓ until history is
-    /// entered, and a composer holding long pastes or images is left alone (a
-    /// recalled prompt would drop their tokens). Files wait beside the text,
-    /// not in it, so they stay attached.
+    /// ↑ on the composer's first visual row recalls the prompt sent before,
+    /// newest first; ↓ on its last visual row walks back toward the newest,
+    /// then to the draft that was being written. Nothing is sent. A draft
+    /// that wraps by width has several visual rows on one logical line: the
+    /// rows in between move the cursor as usual, the `/` menu keeps its ↑/↓
+    /// until history is entered, and a composer holding long pastes or images
+    /// is left alone (a recalled prompt would drop their tokens). Files wait
+    /// beside the text, not in it, so they stay attached.
     pub(in crate::features::session) fn history_key(
         &mut self,
         keystroke: &Keystroke,
@@ -883,21 +1023,45 @@ impl SessionView {
         {
             return false;
         }
-        let (text, line) = {
+        let (text, row, rows) = {
             let state = self.composer.read(cx);
-            (state.value().to_string(), state.cursor_position().line)
+            let map = state.display_map();
+            let point = state.text().offset_to_point(state.cursor());
+            let at = BufferPoint::new(point.row, point.column);
+            let mut row = map.buffer_pos_to_display_pos(at).row;
+            // A soft-wrap boundary is one offset shared by the end of one
+            // visual row and the start of the next; the map opens the next
+            // row. The painted caret says which side the user sees, when it
+            // sits on either of the two.
+            if row > 0
+                && map.display_pos_to_buffer_pos(DisplayPoint::new(row, 0)) == at
+                && map.display_pos_to_buffer_pos(DisplayPoint::new(row - 1, state.text().len()))
+                    == at
+            {
+                let painted = state.cursor_layout().zip(state.text_bounds()).and_then(
+                    |((caret, line_height), text)| {
+                        composer_rows::row_from_bounds(
+                            f32::from(caret.top()),
+                            f32::from(text.top()),
+                            f32::from(line_height),
+                        )
+                    },
+                );
+                row = composer_rows::wrap_boundary_row(row, painted);
+            }
+            (state.value().to_string(), row, map.display_row_count())
         };
         let browsing = self.prompt_history.browsing();
         if !browsing && self.slash_menu_open(cx) {
             return false;
         }
         let recalled = if up {
-            if line != 0 {
+            if !composer_rows::permits_recall(row, rows, true, browsing) {
                 return false;
             }
             self.prompt_history.older(&text)
         } else {
-            if !browsing || line as usize != text.matches('\n').count() {
+            if !composer_rows::permits_recall(row, rows, false, browsing) {
                 return false;
             }
             self.prompt_history.newer()
