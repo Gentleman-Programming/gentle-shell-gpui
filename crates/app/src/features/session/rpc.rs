@@ -2110,8 +2110,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        ALREADY_PROCESSING, already_processing, discovers_desktop, export_file_stem,
-        parse_commands,
+        ALREADY_PROCESSING, already_processing, discovers_desktop, export_file_stem, parse_commands,
     };
 
     #[test]

@@ -4804,9 +4804,7 @@ fn a_busy_refusal_after_a_conversation_switch_is_not_resent(cx: &mut TestAppCont
         // the generation moves on while the refusal is still in flight.
         view.conversation += 1;
     });
-    backend.settle(&view, cx, |read| {
-        read.iter().any(|kind| kind == "prompt")
-    });
+    backend.settle(&view, cx, |read| read.iter().any(|kind| kind == "prompt"));
     // A second marker: the refusal's answer is applied by now too.
     backend.settle(&view, cx, |_| true);
     let prompts = logged_prompts(&backend);
@@ -4817,7 +4815,11 @@ fn a_busy_refusal_after_a_conversation_switch_is_not_resent(cx: &mut TestAppCont
     });
     backend.stop(&view, cx);
 
-    assert_eq!(prompts.len(), 1, "no resend into the new conversation: {prompts:?}");
+    assert_eq!(
+        prompts.len(),
+        1,
+        "no resend into the new conversation: {prompts:?}"
+    );
     assert_eq!(prompts[0]["message"], "old conversation");
     assert!(
         prompts[0].get("streamingBehavior").is_none(),
