@@ -2,7 +2,7 @@
 //! cut from the line's text and kept when it exists on disk, with the
 //! cells it is drawn on and where a click opens it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use regex::Regex;
 
 use gentle_core::markdown::paths;
+use gentle_core::system_open::safe_to_open;
 use rio_vt::crosswords::grid::row::Row;
 use rio_vt::crosswords::square::Square;
 
@@ -62,6 +63,10 @@ pub(super) struct Seen {
     in_flight: Vec<String>,
     /// The candidates the scan so far found no standing answer for.
     missing: Vec<String>,
+    /// The candidates the scan so far asked the disk about, hit or miss
+    /// (S24 of PR #1310): their answers stay past the cap, so a viewport
+    /// with more candidates than the cache keeps settles after one batch.
+    scan: HashSet<String>,
     /// Whether the disk is asked on the calling thread.
     blocking: bool,
     touched: u64,
@@ -75,6 +80,7 @@ impl Default for Seen {
             now: Instant::now(),
             in_flight: Vec::new(),
             missing: Vec::new(),
+            scan: HashSet::new(),
             blocking: false,
             touched: 0,
         }
@@ -98,12 +104,14 @@ impl Seen {
         self.answers.clear();
         self.in_flight.clear();
         self.missing.clear();
+        self.scan.clear();
     }
 
     /// A scan reading the answers starts at `now`.
     fn at(&mut self, now: Instant) -> &mut Self {
         self.now = now;
         self.missing.clear();
+        self.scan.clear();
         self
     }
 
@@ -112,6 +120,7 @@ impl Seen {
     /// batch of this scan (S11). A read counts as a touch, as a write does.
     fn answer(&mut self, key: String, folders: &[PathBuf], home: Option<&Path>) -> Option<Found> {
         self.touched += 1;
+        self.scan.insert(key.clone());
         let known = self
             .answers
             .get_mut(&key)
@@ -187,10 +196,14 @@ impl Seen {
                 touched: self.touched,
             },
         );
+        // S24 (PR #1310): an answer the scan named stays past the cap, or
+        // the frame after would ask for it again without end; of the others
+        // the least recently touched goes.
         if self.answers.len() > MAX_SEEN
             && let Some(oldest) = self
                 .answers
                 .iter()
+                .filter(|(key, _)| !self.scan.contains(*key))
                 .min_by_key(|(_, answer)| answer.touched)
                 .map(|(key, _)| key.clone())
         {
@@ -237,6 +250,35 @@ impl LinkSpan {
     }
 }
 
+/// S16 (PR #1310): whether the system's default app may open `path`, as
+/// the session's path links check it (`probe_path`): not an executable
+/// file, and a name and a target (a link opens what it points to) the
+/// system's apps only show ([`safe_to_open`]). Asked on a click, never in
+/// a frame.
+pub(super) fn system_opens(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    let dir = meta.is_dir();
+    !executable(&meta)
+        && safe_to_open(path, dir)
+        && std::fs::canonicalize(path).is_ok_and(|target| safe_to_open(&target, dir))
+}
+
+/// A file with an execute permission bit: opening it may run it.
+fn executable(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
 /// The links of the last frame: looked for again when the rows or the
 /// folders change, or when a batch of the disk's answers is stored (S11).
 #[derive(Default)]
@@ -253,6 +295,9 @@ pub(super) struct Links {
     /// The repository root of the first folder inside one (S6), found
     /// again only when the folders change.
     root: Option<PathBuf>,
+    /// Whether the folders changed and the root is still to be found, off
+    /// the UI thread (S20 of PR #1310).
+    root_pending: bool,
     seen: Seen,
     spans: Vec<LinkSpan>,
 }
@@ -298,10 +343,20 @@ impl Links {
         // asked under them comes back. The repository root belongs to the
         // folders.
         if self.asked_in != self.folders {
+            // S20 (PR #1310): a pane asks for the root off the UI thread,
+            // with its next batch ([`Self::pending_root`]), never while a
+            // frame holds the terminal; a frame that asks the disk on the
+            // calling thread (a test's) finds it now.
             self.root = self
-                .folders
-                .iter()
-                .find_map(|folder| repository_root(folder));
+                .seen
+                .blocking
+                .then(|| {
+                    self.folders
+                        .iter()
+                        .find_map(|folder| repository_root(folder))
+                })
+                .flatten();
+            self.root_pending = !self.seen.blocking;
             self.seen.clear();
         }
         self.asked_in = self.folders.clone();
@@ -327,6 +382,29 @@ impl Links {
         self.seen.batch()
     }
 
+    /// S20 (PR #1310): the folder whose repository root the pane is to find
+    /// off the UI thread, once per folder set until it is told
+    /// ([`Self::found_root`]); `None` while none is pending.
+    pub(super) fn pending_root(&mut self) -> Option<PathBuf> {
+        if !self.root_pending {
+            return None;
+        }
+        self.root_pending = false;
+        self.folders.first().cloned()
+    }
+
+    /// S20: the root found for `folders`. Kept when they are still the
+    /// pane's (else it is another folder set's, and not theirs), and read
+    /// in from the next frame on: a diff header's links depend on it.
+    pub(super) fn found_root(&mut self, root: Option<PathBuf>, folders: &[PathBuf]) {
+        if self.folders != folders {
+            return;
+        }
+        self.root = root;
+        self.root_pending = false;
+        self.key = None;
+    }
+
     /// The answers of a batch asked under `folders` at `now` (S11): kept,
     /// and the next frame is read again. A batch asked under other folders
     /// than the pane's now names other paths: dropped.
@@ -341,6 +419,12 @@ impl Links {
         }
         self.seen.store(answers, now);
         self.key = None;
+    }
+
+    /// The repository root as last found, for a test.
+    #[cfg(test)]
+    pub(super) fn root(&self) -> Option<&Path> {
+        self.root.as_deref()
     }
 
     /// The link the pointer clicked, as the last frame found it.
@@ -956,8 +1040,13 @@ fn hash_fragment(path: &str) -> Option<(usize, u32)> {
 /// S10: what the disk says of `path`, read as is: where it points, its
 /// line, and whether it is a folder.
 fn on_disk(path: PathBuf, line: Option<u32>) -> Option<Found> {
-    let dir = std::fs::metadata(&path).ok()?.is_dir();
-    Some((path, line, dir))
+    let meta = std::fs::metadata(&path).ok()?;
+    // S17 (PR #1310): a folder or a regular file is a link; anything else
+    // (a named pipe, a socket, a device) is none, as reading it can wait.
+    if !meta.is_dir() && !meta.is_file() {
+        return None;
+    }
+    Some((path, line, meta.is_dir()))
 }
 
 /// S8: a word that ends in a file name (Orca's `FILENAME_PATTERN`).
@@ -1056,7 +1145,7 @@ fn is_web_page(path: &Path) -> bool {
 /// S6: the repository root of `folder`: the topmost of its folders that
 /// holds a `.git` entry, or none outside a repository. Found by the entry
 /// alone: git never runs at link time.
-fn repository_root(folder: &Path) -> Option<PathBuf> {
+pub(super) fn repository_root(folder: &Path) -> Option<PathBuf> {
     folder
         .ancestors()
         .filter(|dir| dir.join(".git").exists())
@@ -3517,5 +3606,162 @@ mod tests {
         );
         std::fs::remove_dir_all(&dir).unwrap();
         std::fs::remove_dir_all(&other).unwrap();
+    }
+
+    /// S17 (PR #1310): a file that is no regular file and no folder (a
+    /// socket here, as a named pipe) is no link: reading it could wait.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_is_no_regular_file_is_no_link() {
+        let dir = folder("nonregular", &[]);
+        let _socket = std::os::unix::net::UnixListener::bind(dir.join("pipe.txt")).unwrap();
+        assert!(linked("see pipe.txt here", &dir).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S20 (PR #1310): a pane's scan looks for no repository root: the root
+    /// is asked for with the frame's batch, and found it is read in from
+    /// the next frame on; one found for folders the pane left is not kept.
+    /// A frame that asks on the calling thread (a test's) finds it at once.
+    #[test]
+    fn a_panes_scan_asks_for_the_repository_root_and_takes_it_when_told() {
+        let Some(root) = repository("root-off-thread", &["src/main.rs"]) else {
+            return;
+        };
+        let start = Instant::now();
+        let lines = [line("--- a/src/main.rs")];
+        let paths = |links: &mut Links| {
+            links
+                .scan(&lines, start)
+                .iter()
+                .map(|span| span.path.clone())
+                .collect::<Vec<_>>()
+        };
+        let mut links = Links {
+            folders: vec![root.clone()],
+            ..Default::default()
+        };
+        assert!(paths(&mut links).is_empty(), "no root, no link yet");
+        assert!(
+            links.root.is_none(),
+            "the scan looks for no root: the pane asks off the UI thread"
+        );
+        assert_eq!(links.pending_root(), Some(root.clone()));
+        assert!(
+            links.pending_root().is_none(),
+            "asked for once, until the folders change"
+        );
+        links.found_root(Some(root.clone()), std::slice::from_ref(&root));
+        // The next frame reads the header against the root, and asks.
+        assert!(paths(&mut links).is_empty());
+        let folders = vec![root.clone()];
+        let answers = ask(links.batch(), folders.clone(), None);
+        links.store(answers, &folders, start);
+        assert_eq!(
+            paths(&mut links),
+            [root.join("src/main.rs")],
+            "the root told is read in from the next frame on"
+        );
+        // The frame that asks on the calling thread finds the root at once.
+        let mut blocking = Links::in_folder(Some(root.clone()));
+        assert_eq!(
+            paths(&mut blocking),
+            [root.join("src/main.rs")],
+            "a frame asking on the calling thread finds the root at once"
+        );
+        let other = folder("root-off-thread-other", &[]);
+        links.folders = vec![other.clone()];
+        assert!(paths(&mut links).is_empty());
+        // A root found for folders the pane left is not the pane's.
+        links.found_root(Some(root.clone()), std::slice::from_ref(&root));
+        assert!(links.root.is_none(), "not kept for other folders");
+        assert_eq!(links.pending_root(), Some(other.clone()), "asked for again");
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&other).unwrap();
+    }
+
+    /// S24 (PR #1310): a viewport naming more candidates than the cache
+    /// keeps settles: the answers of the scan stay past the cap, so the
+    /// next scan asks for none of them again; answers a scan no longer
+    /// names still go first once the cap is passed.
+    #[test]
+    fn a_viewport_with_more_candidates_than_the_cap_settles_after_one_batch() {
+        let dir = folder("settles", &[]);
+        let start = Instant::now();
+        let mut seen = Seen::default();
+        let folders = [dir.clone()];
+        let keys: Vec<String> = (0..MAX_SEEN + 1).map(|n| format!("k{n}.txt")).collect();
+        // One scan over a viewport naming more candidates than the cap keeps.
+        seen.at(start);
+        for key in &keys {
+            assert!(seen.answer(key.clone(), &folders, None).is_none());
+        }
+        let asked = seen.batch();
+        assert_eq!(asked.len(), MAX_SEEN + 1);
+        seen.store(asked.into_iter().map(|key| (key, None)).collect(), start);
+        // The same viewport again: nothing is asked for.
+        seen.at(start);
+        for key in &keys {
+            seen.answer(key.clone(), &folders, None);
+        }
+        assert!(
+            seen.batch().is_empty(),
+            "no answer the viewport needs was evicted"
+        );
+        assert_eq!(seen.answers.len(), MAX_SEEN + 1);
+        // A new scan: its answers go in, and the ones it no longer names go out.
+        seen.at(start);
+        assert!(seen.answer("new.txt".to_string(), &folders, None).is_none());
+        assert_eq!(seen.batch(), ["new.txt".to_string()]);
+        seen.store(vec![("new.txt".to_string(), None)], start);
+        assert_eq!(seen.answers.len(), MAX_SEEN + 1, "the cap still holds");
+        assert!(
+            !seen.answers.contains_key("k0.txt"),
+            "the answer the last scan touched first goes"
+        );
+        assert!(seen.answers.contains_key("new.txt"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S16 (PR #1310): the system's opener may have a page it only shows,
+    /// not an executable one, nor a link to a file it would run or does
+    /// not only show; nor a source file, which the viewer shows.
+    #[cfg(unix)]
+    #[test]
+    fn the_system_opener_may_have_a_page_it_only_shows() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = folder("system-opens", &["page.html", "tool.sh", "src/main.rs"]);
+        let page = dir.join("page.html");
+        assert!(system_opens(&page), "a page is shown by its default app");
+        assert!(
+            !system_opens(&dir.join("src/main.rs")),
+            "a source file is the viewer's"
+        );
+        assert!(!system_opens(&dir.join("missing.html")), "nothing");
+        let set = |name: &str, mode: u32| {
+            std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(mode))
+                .unwrap();
+        };
+        set("page.html", 0o755);
+        assert!(!system_opens(&page), "an executable page may run");
+        set("page.html", 0o644);
+        std::os::unix::fs::symlink("tool.sh", dir.join("link.html")).unwrap();
+        assert!(
+            !system_opens(&dir.join("link.html")),
+            "a page that points to a file the opener may not have"
+        );
+        std::os::unix::fs::symlink("page.html", dir.join("alias.html")).unwrap();
+        assert!(
+            system_opens(&dir.join("alias.html")),
+            "one that points to a page"
+        );
+        assert!(system_opens(&dir), "a folder is the file manager's");
+        std::fs::create_dir_all(dir.join("Tool.app")).unwrap();
+        assert!(
+            !system_opens(&dir.join("Tool.app")),
+            "a folder an opener would launch"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -18,7 +18,7 @@ pub(crate) use keys::{CONTEXT as KEY_CONTEXT, SendKeystroke, shortcut_catalog};
 use card::{Hovered, PastedPaths, PathBounds, PathPaint, PathSpans, hovered_path, paint_card};
 use images::{ImageLayer, ImagePaint, ImageStore, convert, image_paints, paint_images};
 use link_menu::{Choice, Menu, MenuEvent, System, choices, labels};
-use links::{Links, ask};
+use links::{Links, ask, repository_root};
 use paste::{
     ClipboardPaste, MAX_PASTED_IMAGES, PastedImage, SavedImages, TempImages, clipboard_paste,
     paste_sends_ctrl_v, pasted_paths_text, save_images,
@@ -204,6 +204,21 @@ impl Geometry {
     }
 }
 
+/// Whether a read that found the shell in `folder` and the foreground
+/// program in `foreground` changes the folders kept: the shell's folder is
+/// another one, or the foreground program's is, including when none can be
+/// told any more (S8 of PR #1310). A read that found no shell folder is no
+/// change: both folders kept are the last known ones, as a foreground folder
+/// read `None` may then be only one that could not be told.
+fn folders_changed(
+    folder: &Option<PathBuf>,
+    foreground: &Option<PathBuf>,
+    shell_folder: &Option<PathBuf>,
+    foreground_folder: &Option<PathBuf>,
+) -> bool {
+    folder.is_some() && (folder != shell_folder || foreground != foreground_folder)
+}
+
 /// The program and arguments a PTY of this computer runs when no backend
 /// runs its shell: [`login_shell`], or a test's shell.
 type LocalShell = fn() -> (String, Vec<String>);
@@ -283,9 +298,10 @@ pub struct TerminalView {
     /// S12: the menu over the link under the pointer, while the pointer is
     /// on the link or on the menu.
     link_menu: Option<LinkMenu>,
-    /// The link a plain press went down on, and the cell it went down on:
-    /// released on the same link without leaving that cell, it opens.
-    pressed_link: Option<(usize, Pos, Side)>,
+    /// The link a plain press went down on, what it opens, and the cell it
+    /// went down on: released on the same link, opening the same thing,
+    /// without leaving that cell, it opens (S15 of PR #1310).
+    pressed_link: Option<(usize, links::Target, Pos, Side)>,
     /// Where the pointer is, while it is over the pane: the hover follows
     /// a path that moves under it.
     pointer: Rc<Cell<Option<Point<Pixels>>>>,
@@ -1012,8 +1028,12 @@ impl TerminalView {
         SHELL_CWD_READS.with(|reads| reads.set(reads.get() + 1));
         let folder = pi_rpc::process_cwd(pid);
         let foreground = self.foreground_folder_of(pid, folder.clone());
-        let changed = (folder.is_some() && folder != self.shell_folder)
-            || (foreground.is_some() && foreground != self.foreground_folder);
+        let changed = folders_changed(
+            &folder,
+            &foreground,
+            &self.shell_folder,
+            &self.foreground_folder,
+        );
         if changed {
             self.shell_folder = folder;
             self.foreground_folder = foreground;
@@ -1039,20 +1059,28 @@ impl TerminalView {
     }
 
     /// The folders a relative link is read in, in order (S14): the
-    /// foreground program's, the shell's, the pane's starting one; each once.
+    /// foreground program's; then, while one is known, the pane's starting
+    /// one and the shell's (S10 of PR #1310); else the shell owns the
+    /// terminal, and its folder comes first, before the pane's starting one.
+    /// Each once.
     fn link_folders(&self) -> Vec<PathBuf> {
         let starting = self.cwd.clone();
         let shell = self.shell_cwd();
         let foreground = self.foreground_folder.clone().filter(|_| !self.exited);
-        [foreground, shell, starting].into_iter().flatten().fold(
-            Vec::new(),
-            |mut folders, folder| {
+        let (second, third) = if foreground.is_some() {
+            (starting, shell)
+        } else {
+            (shell, starting)
+        };
+        [foreground, second, third]
+            .into_iter()
+            .flatten()
+            .fold(Vec::new(), |mut folders, folder| {
                 if !folders.contains(&folder) {
                     folders.push(folder);
                 }
                 folders
-            },
-        )
+            })
     }
 
     /// The pane gained focus: this computer's shell's folder is read
@@ -1081,7 +1109,12 @@ impl TerminalView {
         });
         if wait.is_zero() {
             self.shell_told = Some(now);
-            self.read_shell_cwd();
+            // S9 (PR #1310): the folders the frame resolves links in may
+            // have moved: the pane repaints, whatever its host does with
+            // the event.
+            if self.read_shell_cwd() {
+                cx.notify();
+            }
             cx.emit(TerminalEvent::ShellWrote);
             return;
         }
@@ -1593,7 +1626,12 @@ impl TerminalView {
             self.pressed_link = (event.click_count == 1 && !event.modifiers.shift)
                 .then(|| hovered_path(&self.link_bounds.borrow(), event.position))
                 .flatten()
-                .map(|(link, _)| (link, point, side));
+                .and_then(|(link, _)| {
+                    self.links
+                        .borrow()
+                        .span(link)
+                        .map(|span| (link, span.target(), point, side))
+                });
             let mut term = self.term.lock();
             match term.selection.as_mut() {
                 Some(selection) if event.modifiers.shift => selection.update(point, side),
@@ -1700,7 +1738,8 @@ impl TerminalView {
         // A drag off the cell the press went down on is not a click on a link.
         if self
             .pressed_link
-            .is_some_and(|(_, at, on)| (at, on) != (point, side))
+            .as_ref()
+            .is_some_and(|(_, _, at, on)| (*at, *on) != (point, side))
         {
             self.pressed_link = None;
         }
@@ -1732,9 +1771,17 @@ impl TerminalView {
             return;
         }
         self.selecting = false;
-        let link = self.pressed_link.take().filter(|(link, ..)| {
-            hovered_path(&self.link_bounds.borrow(), event.position)
-                .is_some_and(|(over, _)| over == *link)
+        let link = self.pressed_link.take().filter(|(link, target, ..)| {
+            // The link in the pressed cell is the pressed one only while it
+            // opens what the pressed one opened.
+            hovered_path(&self.link_bounds.borrow(), event.position).is_some_and(|(over, _)| {
+                over == *link
+                    && self
+                        .links
+                        .borrow()
+                        .span(over)
+                        .is_some_and(|span| span.target() == *target)
+            })
         });
         let mut term = self.term.lock();
         if term.selection.as_ref().is_some_and(|s| s.is_empty()) {
@@ -1754,8 +1801,12 @@ impl TerminalView {
         let Some(span) = self.links.borrow().span(link) else {
             return;
         };
+        let line = span.line;
         match span.target() {
-            links::Target::System(path) => cx.open_with_system(&path),
+            links::Target::System(path) if links::system_opens(&path) => cx.open_with_system(&path),
+            // S16 (PR #1310): a page the system's opener may not have is
+            // shown in the viewer, as the session's links show it.
+            links::Target::System(path) => cx.emit(TerminalEvent::OpenPath { path, line }),
             links::Target::Reveal(path) => cx.reveal_path(&path),
             links::Target::Viewer { path, line } => cx.emit(TerminalEvent::OpenPath { path, line }),
         }
@@ -1771,18 +1822,26 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.link_menu.as_ref().map(|open| open.link) == hovered.map(|(link, _)| link) {
+        let hovered = hovered.and_then(|(link, bounds)| {
+            self.links
+                .borrow()
+                .span(link)
+                .map(|span| (link, span.target(), span, bounds))
+        });
+        // The one open stays while it is for the same link: its place in the
+        // row's links and what it opens (S15 of PR #1310).
+        if let Some(open) = self.link_menu.as_ref()
+            && hovered
+                .as_ref()
+                .is_some_and(|(link, target, ..)| *link == open.link && target == &open.target)
+        {
             return;
         }
         self.close_link_menu(window, cx);
-        let Some((link, bounds)) = hovered else {
+        let Some((link, target, span, bounds)) = hovered else {
             return;
         };
-        let Some(span) = self.links.borrow().span(link) else {
-            return;
-        };
-        // What the entries open, as the link was when its menu opened: the
-        // rows may change under an open menu.
+        // What the entries open, as the link was when its menu opened.
         let (path, line, dir) = (span.path, span.line, span.dir);
         let system = System::here();
         let menu = cx.new(|cx| {
@@ -1790,10 +1849,16 @@ impl TerminalView {
                 .iter()
                 .copied()
                 .zip(labels(dir, system, cx))
+                // S16 (PR #1310): no entry hands the path to the system's
+                // opener unless it may have it.
+                .filter(|(choice, _)| *choice != Choice::System || links::system_opens(&path))
                 .map(|(choice, label)| (choice, SharedString::from(label)))
                 .collect();
             Menu::new(entries, cx)
         });
+        // S18 (PR #1310): the control that held the keyboard before the menu
+        // takes it gets it back when the menu closes.
+        let previous = window.focused(cx);
         menu.focus_handle(cx).focus(window, cx);
         let events = cx.subscribe_in(
             &menu,
@@ -1809,6 +1874,8 @@ impl TerminalView {
         self.link_menu = Some(LinkMenu {
             menu,
             link,
+            target,
+            previous,
             position: point(bounds.left(), bounds.bottom()),
             frame: Rc::new(RefCell::new(None)),
             reach: self.geometry.borrow().cell.height,
@@ -1825,7 +1892,10 @@ impl TerminalView {
                 path: path.to_path_buf(),
                 line,
             }),
-            Choice::System => cx.open_with_system(path),
+            Choice::System if links::system_opens(path) => cx.open_with_system(path),
+            // S16 (PR #1310): what the opener may not have opens nothing:
+            // its menu had no entry for it.
+            Choice::System => {}
             Choice::Reveal => cx.reveal_path(path),
         }
     }
@@ -1853,15 +1923,18 @@ impl TerminalView {
         }
     }
 
-    /// S12: closes the link menu, giving the focus back to the pane if the
-    /// menu holds it.
+    /// S12: closes the link menu, giving the focus back if the menu holds
+    /// it: to the control that had it before the menu took it, when another
+    /// did (S18 of PR #1310), else to the pane.
     fn close_link_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(open) = self.link_menu.take() else {
             return;
         };
-        let focused = open.menu.focus_handle(cx).is_focused(window);
-        if focused {
-            self.focus_handle.focus(window, cx);
+        if open.menu.focus_handle(cx).is_focused(window) {
+            open.previous
+                .filter(|previous| previous != &self.focus_handle)
+                .unwrap_or_else(|| self.focus_handle.clone())
+                .focus(window, cx);
         }
         cx.notify();
     }
@@ -1874,6 +1947,20 @@ impl TerminalView {
             .get()
             .and_then(|position| hovered_path(&self.link_bounds.borrow(), position));
         self.hovered_link.set(hovered.map(|(link, _)| link));
+        self.show_link_menu(hovered, window, cx);
+    }
+
+    /// S15 (PR #1310): an open menu is for the link under the pointer as
+    /// this frame shows it: another link in its place gets another menu. A
+    /// closed one stays closed until the pointer moves.
+    fn refit_link_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.link_menu.is_none() {
+            return;
+        }
+        let hovered = self
+            .pointer
+            .get()
+            .and_then(|position| hovered_path(&self.link_bounds.borrow(), position));
         self.show_link_menu(hovered, window, cx);
     }
 
@@ -2118,6 +2205,8 @@ struct Frame {
     hovered: Option<Hovered>,
     /// Where the frame painted each link, with its link.
     link_bounds: PathBounds,
+    /// The link under the pointer, as this frame's hitboxes have it.
+    hovered_link: Option<usize>,
     /// Images the engine dropped since the last repaint; their textures
     /// are freed when this frame is painted.
     freed: Vec<Arc<RenderImage>>,
@@ -2240,11 +2329,13 @@ struct Paths<'a> {
 }
 
 /// What the pointer is on: a pasted image's path (for its card) and a link
-/// (painted in the accent).
+/// (painted in the accent); and where it is, for the link under it to be
+/// this frame's (S23 of PR #1310).
 #[derive(Clone, Copy, Default)]
 struct Pointer {
     pasted: Option<Hovered>,
     link: Option<usize>,
+    at: Option<Point<Pixels>>,
 }
 
 fn build_frame(
@@ -2296,6 +2387,7 @@ fn build_frame(
         paths: Vec::new(),
         path_bounds: Vec::new(),
         link_bounds: Vec::new(),
+        hovered_link: None,
         hovered: hovered.pasted,
         freed: std::mem::take(&mut images.dropped),
     };
@@ -2332,19 +2424,46 @@ fn build_frame(
         }
     }
     // Each link's cells: underlined, in the accent under the pointer; and
-    // where each is painted, for the pointer.
+    // where each is painted, for the pointer. A concealed cell (SGR 8) is
+    // none of a link's, to the eye and to the pointer: its text stays
+    // invisible and is under no pointer (S21 of PR #1310).
+    let concealed =
+        |row: usize, col: usize| row_styles[row][col].flags.contains(StyleFlags::HIDDEN);
     let mut link_of = HashMap::new();
     for (link, span) in paths.links.get(&rows).iter().enumerate() {
         for &(row, col, count) in &span.parts {
-            let at = origin + gpui_kit::point(cell.width * col as f32, cell.height * row as f32);
-            frame.link_bounds.push((
-                Bounds::new(at, size(cell.width * count as f32, cell.height)),
-                link,
-            ));
-            for column in col..col + count {
-                link_of.insert((row, column), (link, hovered.link == Some(link)));
+            // Each run of shown cells of the link's run, `from` to `column`.
+            let mut from = None;
+            for column in col..=col + count {
+                if column < col + count && !concealed(row, column) {
+                    from.get_or_insert(column);
+                    continue;
+                }
+                let Some(start) = from.take() else {
+                    continue;
+                };
+                let at =
+                    origin + gpui_kit::point(cell.width * start as f32, cell.height * row as f32);
+                frame.link_bounds.push((
+                    Bounds::new(at, size(cell.width * (column - start) as f32, cell.height)),
+                    link,
+                ));
+                for shown in start..column {
+                    link_of.insert((row, shown), (link, false));
+                }
             }
         }
+    }
+    // The link under the pointer is this frame's, from its hitboxes (S23 of
+    // PR #1310): one the disk just made a link is hovered by the frame that
+    // shows it, not by the one after the pointer moves.
+    let hovered_link = match hovered.at {
+        Some(at) => hovered_path(&frame.link_bounds, at).map(|(link, _)| link),
+        None => hovered.link,
+    };
+    frame.hovered_link = hovered_link;
+    for (link, under) in link_of.values_mut() {
+        *under = hovered_link == Some(*link);
     }
     let columns = rows.first().map_or(0, |cells| cells.inner.len());
     let hidden = vec![vec![false; columns]; rows.len()];
@@ -2671,11 +2790,18 @@ fn paint_boxes(frame: &Frame, font_size: Pixels, window: &mut Window) {
     }
 }
 
-/// S12: the menu over a link: its items, the link they are for, where it
-/// opened, where it was last drawn and the focus to give back.
+/// S12: the menu over a link: its items, the link they are for and what
+/// it opens, where it opened, where it was last drawn and the focus to
+/// give back.
 struct LinkMenu {
     menu: Entity<Menu>,
     link: usize,
+    /// What the link opened as the menu opened: another link in its place
+    /// gets another menu (S15 of PR #1310).
+    target: links::Target,
+    /// The control that held the keyboard before the menu took it (S18 of
+    /// PR #1310).
+    previous: Option<FocusHandle>,
     position: Point<Pixels>,
     /// The menu's bounds in the window, as the last frame drew it.
     frame: Rc<RefCell<Option<Bounds<Pixels>>>>,
@@ -2729,6 +2855,11 @@ fn link_menu_frame(
                     .id("terminal-link-menu")
                     .debug_selector(|| "terminal-link-menu".into())
                     .on_hover(left)
+                    // S22 (PR #1310): Tab and Shift-Tab end here too while
+                    // the menu is open: the terminal binds them, and a
+                    // matched action runs before a key-down listener.
+                    .on_action(|_: &keys::Complete, _, _| {})
+                    .on_action(|_: &keys::BackTab, _, _| {})
                     .on_key_down(|_, _, cx| cx.stop_propagation())
                     .child(menu),
             ),
@@ -2801,22 +2932,6 @@ impl Render for TerminalView {
                 // Pasted pictures the budget let go since the last frame, the
                 // oldest first: their textures are freed with it.
                 let evicted = std::mem::take(&mut images.pasted_evicted);
-                let hovered_link = pointer
-                    .get()
-                    .and_then(|position| hovered_path(&link_bounds.borrow(), position))
-                    .map(|(link, _)| link);
-                // S12: the menu follows a link that moves under a resting
-                // pointer, once this frame says where the link is now. A
-                // pointer the pane no longer knows moves nothing.
-                if pointer.get().is_some()
-                    && link_hovered.replace(hovered_link) != hovered_link
-                    && !selecting
-                {
-                    _window.defer(_cx, move |window, cx| {
-                        let _ =
-                            menu_owner.update(cx, |this, cx| this.link_under_pointer(window, cx));
-                    });
-                }
                 let mut pasted = pasted.borrow_mut();
                 images
                     .dropped
@@ -2830,7 +2945,8 @@ impl Render for TerminalView {
                 };
                 let hovered_at = Pointer {
                     pasted: *hovered.borrow(),
-                    link: hovered_link,
+                    link: link_hovered.get(),
+                    at: pointer.get(),
                 };
                 let mut frame = build_frame(
                     &mut term,
@@ -2841,6 +2957,23 @@ impl Render for TerminalView {
                     metrics,
                     focused,
                 );
+                // S12, S23 (PR #1310): the menu follows a link that moves under
+                // a resting pointer, and opens for one the disk just made
+                // under it, once this frame says where the links are. A
+                // pointer the pane no longer knows moves nothing.
+                let hovered_link = frame.hovered_link;
+                let moved_link = link_hovered.replace(hovered_link) != hovered_link;
+                if pointer.get().is_some() && !selecting && (moved_link || hovered_link.is_some()) {
+                    _window.defer(_cx, move |window, cx| {
+                        let _ = menu_owner.update(cx, |this, cx| {
+                            if moved_link {
+                                this.link_under_pointer(window, cx);
+                            } else {
+                                this.refit_link_menu(window, cx);
+                            }
+                        });
+                    });
+                }
                 // A path that moved under a pointer that didn't is hovered
                 // where it is now.
                 let moved = *path_bounds.borrow() != frame.path_bounds;
@@ -2854,20 +2987,28 @@ impl Render for TerminalView {
                 // answer for are asked off the UI thread, in one batch; the
                 // answers are kept, and the pane repaints to show them.
                 let batch = links.batch();
-                if !batch.is_empty() {
+                // S20 (PR #1310): the folders' repository root is found in
+                // the batch's wake, never while the frame holds the terminal.
+                let root = links.pending_root();
+                if !batch.is_empty() || root.is_some() {
                     let owner = link_owner.clone();
                     let folders = link_cwd.clone();
                     let home = dirs::home_dir();
                     _cx.spawn(async move |cx| {
                         let asked_in = folders.clone();
-                        let answers = cx
+                        let (root, answers) = cx
                             .background_executor()
-                            .spawn(async move { ask(batch, asked_in, home) })
+                            .spawn(async move {
+                                let root = root.map(|folder| repository_root(&folder));
+                                (root, ask(batch, asked_in, home))
+                            })
                             .await;
                         let _ = owner.update(cx, |this, cx| {
-                            this.links
-                                .borrow_mut()
-                                .store(answers, &folders, Instant::now());
+                            let mut links = this.links.borrow_mut();
+                            if let Some(root) = root {
+                                links.found_root(root, &folders);
+                            }
+                            links.store(answers, &folders, Instant::now());
                             cx.notify();
                         });
                     })
@@ -4676,9 +4817,17 @@ mod tests {
             0,
         );
         // An interactive shell gives its jobs a process group of their own.
+        // S25 (PR #1310): no startup file of the developer's moves it.
         let term = Arc::new(FairMutex::new(term));
         let (local, _, pid, master) = super::spawn_pty(&dir, term, listener, size, None, || {
-            ("/bin/bash".to_string(), vec!["-i".to_string()])
+            (
+                "/bin/bash".to_string(),
+                vec![
+                    "--noprofile".to_string(),
+                    "--norc".to_string(),
+                    "-i".to_string(),
+                ],
+            )
         })
         .unwrap();
         let pid = pid.expect("the local shell's process");
@@ -5972,6 +6121,68 @@ mod tests {
         };
         assert_eq!(title, gpui_kit::SharedString::from(expected));
     }
+    /// S8 (PR #1310): a read that finds the shell where it was and the
+    /// foreground program gone is a change: the foreground folder is
+    /// cleared, so the shell's folder is the first a relative link is read
+    /// in. A read that fails changes nothing: the folders kept stand.
+    #[test]
+    fn a_foreground_folder_that_can_no_longer_be_told_is_cleared() {
+        let some = |name: &str| Some(std::path::PathBuf::from(name));
+        let changed = super::folders_changed;
+        assert!(
+            changed(&some("b"), &None, &some("b"), &some("a")),
+            "the foreground folder went from a folder to none"
+        );
+        assert!(
+            changed(&some("b"), &some("c"), &some("b"), &some("a")),
+            "the foreground program moved"
+        );
+        assert!(
+            changed(&some("b"), &some("b"), &some("a"), &some("a")),
+            "the shell moved"
+        );
+        assert!(
+            !changed(&some("b"), &some("a"), &some("b"), &some("a")),
+            "nothing moved"
+        );
+        assert!(
+            !changed(&None, &None, &some("b"), &some("a")),
+            "a read that failed keeps the shell's folder and the foreground's"
+        );
+    }
+
+    /// S9 (PR #1310): the shell's folder read a second after it wrote can
+    /// move the pane's folders; the pane is told to repaint then, so its
+    /// links resolve again (a floating terminal's host ignores `ShellWrote`,
+    /// which is still told).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_delayed_folder_read_that_moved_the_shell_repaints_the_pane(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir();
+        let (view, mut cx, told, _subscription) = told_view(cx, |window, cx| {
+            super::TerminalView::with_shell(dir.clone(), silent_shell, window, cx)
+        });
+        let notified = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = notified.clone();
+        let _observer =
+            cx.update(|_, cx| cx.observe(&view, move |_, _| count.set(count.get() + 1)));
+        // What was kept for the shell is another folder: the read is a change.
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.shell_folder = Some(dir.join("elsewhere"));
+                view.shell_told = None;
+                view.tell_shell_wrote(cx);
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(told.get(), 1, "the host is told the shell wrote");
+        assert_eq!(
+            notified.get(),
+            1,
+            "and the pane repaints: its links resolve in the folder read"
+        );
+        assert_eq!(view.read_with(&cx, |view, _| view.shell_cwd()), Some(dir));
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -7182,7 +7393,9 @@ bind '"\C-v": "handed\n"'
                     })
             })
         };
-        // From nothing highlighted, four Down go round the three entries.
+        // From nothing highlighted, Down goes through the entries: two for a
+        // source file, whose menu has no entry for the system's opener (S16
+        // of PR #1310), and back to the first, which Enter chooses.
         cx.simulate_mouse_move(at, None, Modifiers::none());
         cx.run_until_parked();
         assert!(link_menu_focused(&view, &mut cx));
@@ -7193,7 +7406,7 @@ bind '"\C-v": "handed\n"'
             rose_on(&cx),
             "the arrow's highlight is drawn in the brand rose"
         );
-        cx.simulate_keystrokes("down down down enter");
+        cx.simulate_keystrokes("down down enter");
         cx.run_until_parked();
         assert_eq!(
             *events.borrow(),
@@ -7201,7 +7414,7 @@ bind '"\C-v": "handed\n"'
                 path: dir.join("src/main.rs"),
                 line: Some(12),
             }],
-            "Down wrapped to the first entry, and Enter chose it"
+            "Down went round the two entries to the first, and Enter chose it"
         );
         assert!(closed(&cx), "choosing closes the menu");
         assert!(
@@ -7743,6 +7956,477 @@ bind '"\C-v": "handed\n"'
         };
         checked(None);
         checked(Some(1));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S10 (PR #1310; S14 of mouse-hyperlinks): a relative link of a
+    /// foreground job is read in the job's folder, then in the pane's
+    /// starting folder, and in the shell's only after those.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_foreground_jobs_link_opens_in_the_panes_folder_before_the_shells(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = linked_folder();
+        let (view, mut cx, rx, events) = linked_pane(cx, &dir);
+        // The shell's folder and the pane's starting folder each hold a
+        // `src/main.rs` of their own; the foreground job's holds none.
+        let shell = dir.join("shell");
+        let starting = dir.join("starting");
+        let job = dir.join("job");
+        for own in [&shell, &starting] {
+            std::fs::create_dir_all(own.join("src")).unwrap();
+            std::fs::write(own.join("src/main.rs"), b"fn main() {}\n").unwrap();
+        }
+        view.update(&mut cx, |view, cx| {
+            view.cwd = Some(starting.clone());
+            view.shell_folder = Some(shell.clone());
+            view.foreground_folder = Some(job.clone());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.read_with(&cx, |view, _| {
+            assert_eq!(
+                view.link_folders(),
+                [job.clone(), starting.clone(), shell.clone()],
+                "the job's folder, the pane's starting folder, then the shell's"
+            );
+            assert_eq!(view.link_bounds.borrow().len(), 1, "one link in the row");
+        });
+        let at = on("src/main.rs", &cx, &view);
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.run_until_parked();
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            *events.borrow(),
+            [super::TerminalEvent::OpenPath {
+                path: starting.join("src/main.rs"),
+                line: Some(12),
+            }],
+            "the pane's starting folder is read before the shell's"
+        );
+        assert_eq!(selection(&view, &cx), (None, false));
+        assert!(reports(&rx).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S15 (PR #1310): a link's index is its place in its frame's links: a
+    /// release after output put another link in that place opens nothing.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_release_opens_only_the_link_the_press_went_down_on(cx: &mut gpui::TestAppContext) {
+        let dir = linked_folder();
+        let (view, mut cx, rx, events) = linked_pane(cx, &dir);
+        std::fs::write(dir.join("other.rs"), b"fn other() {}\n").unwrap();
+        let at = on("src/main.rs", &cx, &view);
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.run_until_parked();
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        // The row is redrawn: another file's link is under the pressed cell,
+        // at the pressed link's index.
+        program_wrote(&view, &mut cx, b"\r\x1b[2Ksee other.rs here");
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        view.read_with(&cx, |view, _| {
+            assert_eq!(
+                super::hovered_path(&view.link_bounds.borrow(), at).map(|(link, _)| link),
+                Some(0),
+                "another link holds the pressed cell at index 0"
+            );
+        });
+        cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            events.borrow().is_empty(),
+            "the release opens the link the press went down on, not the one in its place"
+        );
+        assert_eq!(selection(&view, &cx), (None, false));
+        assert!(reports(&rx).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S15 (PR #1310): the menu over a link is for the link under the
+    /// pointer, not for what opened it: when output puts another link in
+    /// its place, the menu is the new link's.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn the_link_menu_is_rebuilt_for_the_link_that_took_its_place(cx: &mut gpui::TestAppContext) {
+        let dir = linked_folder();
+        let (view, mut cx, _rx, events) = linked_pane(cx, &dir);
+        std::fs::write(dir.join("other.rs"), b"fn other() {}\n").unwrap();
+        let at = on("src/main.rs", &cx, &view);
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.run_until_parked();
+        assert!(link_menu_focused(&view, &mut cx), "the menu is open");
+        program_wrote(&view, &mut cx, b"\r\x1b[2Ksee other.rs here");
+        // The pointer stays: the frames after the redraw give the new link
+        // its menu, under the same index and cell.
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        let menu_is_for = |cx: &VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                view.link_menu
+                    .as_ref()
+                    .and_then(|open| view.links.borrow().span(open.link))
+                    .map(|span| span.path)
+            })
+        };
+        assert!(
+            link_menu_focused(&view, &mut cx),
+            "a menu is open under the still pointer"
+        );
+        assert_eq!(
+            menu_is_for(&cx),
+            Some(dir.join("other.rs")),
+            "rebuilt for the link that took the pressed one's place"
+        );
+        cx.simulate_keystrokes("down enter");
+        cx.run_until_parked();
+        assert_eq!(
+            *events.borrow(),
+            [super::TerminalEvent::OpenPath {
+                path: dir.join("other.rs"),
+                line: None,
+            }],
+            "the menu's entry opens the link under the pointer"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S16 (PR #1310): a web page that may run (an executable, or a link
+    /// to a file the system's apps only show none of) never reaches the
+    /// system's opener: a click shows it in the viewer, and its menu has no
+    /// entry for the opener.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn an_unsafe_web_page_never_reaches_the_system_opener(cx: &mut gpui::TestAppContext) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = linked_folder();
+        let (view, mut cx, rx, events) = linked_pane(cx, &dir);
+        let page = dir.join("page.html");
+        // An executable page: a click shows it in the pane's viewer instead.
+        std::fs::set_permissions(&page, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let at = on("page.html", &cx, &view);
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.run_until_parked();
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            *events.borrow(),
+            [super::TerminalEvent::OpenPath {
+                path: page.clone(),
+                line: None
+            }],
+            "a page that may run opens in the viewer"
+        );
+        assert_eq!(cx.opened_path(), None, "the system's opener got nothing");
+        assert_eq!(selection(&view, &cx), (None, false));
+        assert!(reports(&rx).is_empty());
+        // A page that is a link to a script the opener would run: the menu
+        // has no entry for the opener, so Up twice from nothing is back at
+        // "Open file".
+        std::fs::remove_file(&page).unwrap();
+        std::fs::write(dir.join("tool.sh"), b"#!/bin/sh\n").unwrap();
+        std::os::unix::fs::symlink("tool.sh", &page).unwrap();
+        events.borrow_mut().clear();
+        cx.simulate_mouse_move(point(px(-200.), px(-200.)), None, Modifiers::none());
+        cx.run_until_parked();
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.run_until_parked();
+        cx.simulate_keystrokes("up up enter");
+        cx.run_until_parked();
+        assert_eq!(
+            *events.borrow(),
+            [super::TerminalEvent::OpenPath {
+                path: page.clone(),
+                line: None
+            }],
+            "the redirected page's menu offers the viewer, never the opener"
+        );
+        assert_eq!(cx.opened_path(), None, "the system's opener got nothing");
+        assert!(view.read_with(&cx, |view, _| view.link_menu.is_none()));
+        assert!(reports(&rx).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S17 (PR #1310): a file that is not a regular one (a socket here, as
+    /// a named pipe) is no link: the viewer, which reads synchronously,
+    /// never gets it, by a click or by the menu.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_file_that_is_not_a_regular_file_is_no_link(cx: &mut gpui::TestAppContext) {
+        use std::os::unix::net::UnixListener;
+
+        let dir = linked_folder();
+        let (view, mut cx, rx, events) = linked_pane(cx, &dir);
+        let _socket = UnixListener::bind(dir.join("pipe.txt")).unwrap();
+        program_wrote(&view, &mut cx, b"\r\x1b[2Ksee pipe.txt here");
+        in_folder(&view, &mut cx, &dir);
+        let at = cell_point(&view, &cx, 0, "see pip".len());
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.run_until_parked();
+        view.read_with(&cx, |view, _| {
+            assert!(
+                view.link_bounds.borrow().is_empty(),
+                "the socket is no link"
+            );
+            assert_eq!(view.hovered_link.get(), None);
+            assert!(view.link_menu.is_none(), "and shows no menu");
+        });
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert!(events.borrow().is_empty(), "nothing is opened");
+        assert_eq!(selection(&view, &cx), (None, false));
+        assert!(reports(&rx).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S18 (PR #1310): the link menu gives the keyboard back to the control
+    /// that held it before the pointer reached the link, not to the pane.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn closing_the_link_menu_gives_the_focus_back_to_its_previous_owner(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = linked_folder();
+        let (view, mut cx, _rx, _events) = linked_pane(cx, &dir);
+        // Another control of the window held the keyboard.
+        let other = cx.update(|window, cx| {
+            let handle = cx.focus_handle();
+            handle.focus(window, cx);
+            handle
+        });
+        assert!(cx.update(|window, _| other.is_focused(window)));
+        let at = on("src/main.rs", &cx, &view);
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            link_menu_focused(&view, &mut cx),
+            "the menu takes the focus"
+        );
+        cx.simulate_mouse_move(point(px(-200.), px(-200.)), None, Modifiers::none());
+        cx.run_until_parked();
+        assert!(view.read_with(&cx, |view, _| view.link_menu.is_none()));
+        assert!(
+            cx.update(|window, _| other.is_focused(window)),
+            "the control that held the keyboard has it back"
+        );
+        assert!(
+            !cx.update(
+                |window, cx| view.read_with(cx, |view, _| view.focus_handle.is_focused(window))
+            ),
+            "not the pane"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S20 (PR #1310): the repository root is not looked for while a frame
+    /// is built (the terminal's lock is held then): the frame goes on
+    /// without it, and the root is found off the UI thread, with the
+    /// frame's batch.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn the_repository_root_is_found_off_the_ui_thread(cx: &mut gpui::TestAppContext) {
+        let dir = linked_folder();
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        let (view, mut cx, _rx, _events) = linked_pane(cx, &dir);
+        program_wrote(&view, &mut cx, b"\r\x1b[2K--- a/src/main.rs");
+        // Another folder set from the one the pane showed: its root is to be
+        // found. One frame, and nothing after it.
+        view.update(&mut cx, |view, _| {
+            view.shell_folder = Some(dir.join("pane"))
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        view.read_with(&cx, |view, _| {
+            assert!(
+                view.links.borrow().root().is_none(),
+                "the frame does not look for the root"
+            );
+            assert!(view.link_bounds.borrow().is_empty());
+        });
+        cx.run_until_parked();
+        view.read_with(&cx, |view, _| {
+            assert_eq!(view.links.borrow().root(), Some(dir.as_path()));
+            assert_eq!(
+                view.link_bounds.borrow().len(),
+                1,
+                "the diff header's path is a link once the root is known"
+            );
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S21 (PR #1310): a path printed with ANSI conceal keeps its secret:
+    /// its cells are neither underlined nor a link to the pointer, in
+    /// every frame; shown again, it is a link as any other.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_concealed_path_is_no_link_to_the_pointer(cx: &mut gpui::TestAppContext) {
+        let dir = linked_folder();
+        let (view, mut cx, rx, events) = linked_pane(cx, &dir);
+        program_wrote(
+            &view,
+            &mut cx,
+            b"\r\x1b[2Ksee \x1b[8msrc/main.rs\x1b[0m and page.html",
+        );
+        in_folder(&view, &mut cx, &dir);
+        let concealed = on("src/main.rs", &cx, &view);
+        cx.simulate_mouse_move(concealed, None, Modifiers::none());
+        cx.run_until_parked();
+        view.read_with(&cx, |view, _| {
+            assert_eq!(
+                view.link_bounds.borrow().len(),
+                1,
+                "only the page shown is a link to the pointer"
+            );
+            assert!(super::hovered_path(&view.link_bounds.borrow(), concealed).is_none());
+            assert_eq!(view.hovered_link.get(), None);
+            assert!(view.link_menu.is_none());
+        });
+        // Another frame changes nothing.
+        cx.simulate_mouse_move(concealed, None, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(view.read_with(&cx, |view, _| view.hovered_link.get()), None);
+        // Shown again, the path is a link as any other.
+        program_wrote(&view, &mut cx, b"\r\x1b[2Ksee src/main.rs and page.html");
+        in_folder(&view, &mut cx, &dir);
+        cx.simulate_mouse_move(concealed, None, Modifiers::none());
+        cx.run_until_parked();
+        view.read_with(&cx, |view, _| {
+            assert_eq!(view.hovered_link.get(), Some(0));
+            assert_eq!(view.link_menu.as_ref().map(|open| open.link), Some(0));
+        });
+        assert!(events.borrow().is_empty());
+        assert!(reports(&rx).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S22 (PR #1310): while the link menu has the focus, Tab and Shift-Tab
+    /// reach neither the program nor the pane: the menu stays open. Once it
+    /// is closed, Tab is the shell's again.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn tab_stays_in_the_link_menu_and_reaches_no_program(cx: &mut gpui::TestAppContext) {
+        let dir = linked_folder();
+        let (view, mut cx, rx, events) = linked_pane(cx, &dir);
+        cx.update(|_, cx| crate::app::bind_keys_from(Default::default(), cx));
+        let at = on("src/main.rs", &cx, &view);
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.run_until_parked();
+        assert!(link_menu_focused(&view, &mut cx));
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("shift-tab");
+        cx.run_until_parked();
+        assert!(
+            reports(&rx).is_empty(),
+            "Tab and Shift-Tab reached no program"
+        );
+        assert!(
+            link_menu_focused(&view, &mut cx),
+            "the menu keeps the focus"
+        );
+        assert!(events.borrow().is_empty(), "and chose nothing");
+        // Closed, the pane has Tab back.
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        assert_eq!(reports(&rx), ["\t"], "the pane's Tab is the shell's again");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S23 (PR #1310): a link the disk's answer adds under a pointer that
+    /// stayed still is hovered in the frame that shows it, with its menu.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_link_the_disk_just_answered_is_hovered_under_a_still_pointer(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = linked_folder();
+        let (view, mut cx, _rx, _events) = linked_pane(cx, &dir);
+        std::fs::create_dir_all(dir.join("new")).unwrap();
+        std::fs::write(dir.join("new/file.rs"), b"fn f() {}\n").unwrap();
+        // The pointer rests where the path is printed next.
+        let at = cell_point(&view, &cx, 1, "see new/fi".len());
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.run_until_parked();
+        program_wrote(&view, &mut cx, b"\r\nsee new/file.rs here");
+        // One frame, and nothing after it: the answer is asked for, not in.
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        view.read_with(&cx, |view, _| {
+            assert_eq!(view.link_bounds.borrow().len(), 3);
+            assert_eq!(view.hovered_link.get(), None);
+        });
+        cx.run_until_parked();
+        view.read_with(&cx, |view, _| {
+            assert_eq!(view.link_bounds.borrow().len(), 4);
+            assert_eq!(view.hovered_link.get(), Some(3), "the new link is hovered");
+            assert_eq!(view.link_menu.as_ref().map(|open| open.link), Some(3));
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S23 (PR #1310): the link under the pointer is the one this frame's
+    /// hitboxes hold, wherever the frame before put it: a frame told where
+    /// the pointer is accents that link, and no other.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn the_accent_follows_the_pointer_through_the_frames_own_hitboxes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::{ImageStore, PastedPaths, PathSpans, build_frame};
+        let dir = linked_folder();
+        let (view, cx, _rx, _events) = linked_pane(cx, &dir);
+        // The link the frame says is under `at`, and whether one run is in the accent.
+        let hovered = |at: Option<gpui::Point<gpui::Pixels>>| {
+            view.read_with(&cx, |view, _| {
+                let metrics = view.cell.as_ref().unwrap().2;
+                let frame = build_frame(
+                    &mut view.term.lock(),
+                    &mut ImageStore::default(),
+                    &mut Paths {
+                        pasted: PastedPaths::new(&[], &mut PathSpans::default()),
+                        links: &mut Links::in_folder(Some(dir.clone())),
+                    },
+                    Pointer {
+                        at,
+                        ..Default::default()
+                    },
+                    // Where the pane's frames are painted, as `at` is.
+                    view.geometry.borrow().origin,
+                    metrics,
+                    true,
+                );
+                let accented = frame
+                    .batches
+                    .iter()
+                    .flat_map(|batch| &batch.runs)
+                    .any(|run| run.color == super::ui::accent());
+                (frame.hovered_link, accented)
+            })
+        };
+        let middle = |text: &str| {
+            let column = LINKED_ROW.find(text).unwrap() + text.len() / 2;
+            Some(cell_point(&view, &cx, 0, column))
+        };
+        assert_eq!(hovered(None), (None, false), "no pointer, no accent");
+        assert_eq!(hovered(middle("see")), (None, false));
+        assert_eq!(
+            hovered(middle("notes/")),
+            (Some(1), true),
+            "the folder's link is under the pointer, in the accent"
+        );
+        assert_eq!(
+            hovered(middle("page.html")),
+            (Some(2), true),
+            "and the page's where it is"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
