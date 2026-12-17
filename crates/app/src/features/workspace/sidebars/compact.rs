@@ -183,7 +183,7 @@ impl Workspace {
             let mut number = 0;
             for tab in tabs {
                 if tab.panes > 1 {
-                    let model = &self.spaces[index].tabs[tab.index];
+                    let model = &self.spaces[tab.space].tabs[tab.index];
                     let entries: Vec<_> = match &model.state {
                         TabState::Built { tree, .. } => tree
                             .leaves()

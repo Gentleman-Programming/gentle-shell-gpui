@@ -3,9 +3,30 @@ use std::path::PathBuf;
 use super::store::{load_from, save_to};
 use super::{
     Badge, BadgeColor, BadgeIcon, ProjectGroupStyle, SavedPane, SavedState, SavedTab,
-    SavedWorkspace, TabLayout, TabStamps, VERSION,
+    SavedWorkspace, TabLayout, TabStamps, VERSION, workspace_for_cwd,
 };
 use crate::shared::pane::{PaneKind, PaneTree, SplitAxis};
+
+/// The workspace an agent's folder belongs to: its own root, a folder
+/// inside it, and the innermost root when roots nest. A folder in no
+/// workspace matches none.
+#[test]
+fn workspace_for_cwd_picks_the_innermost_containing_root() {
+    let roots = [
+        PathBuf::from("/tmp"),
+        PathBuf::from("/tmp/project"),
+        PathBuf::from("/var/other"),
+    ];
+    let at = |cwd: &str| workspace_for_cwd(roots.iter(), &PathBuf::from(cwd));
+    assert_eq!(at("/tmp/project"), Some(1));
+    assert_eq!(at("/tmp/project/src/deep"), Some(1));
+    assert_eq!(at("/tmp"), Some(0));
+    assert_eq!(at("/tmp/sibling"), Some(0));
+    assert_eq!(at("/var/other"), Some(2));
+    assert_eq!(at("/elsewhere"), None);
+    // A name that merely starts with a root's name is not inside it.
+    assert_eq!(at("/tmp/project-b"), Some(0));
+}
 
 fn sample() -> SavedState {
     let agent = SavedPane {

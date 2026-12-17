@@ -83,11 +83,11 @@ impl Workspace {
             tabs.retain(|tab| {
                 workspace_matches
                     || tab.title.to_lowercase().contains(&query)
-                    || self.spaces[index].tabs[tab.index]
+                    || self.spaces[tab.space].tabs[tab.index]
                         .leaves()
                         .iter()
                         .any(|id| self.pane_title(*id).to_lowercase().contains(&query))
-                    || self.spaces[index].tabs[tab.index]
+                    || self.spaces[tab.space].tabs[tab.index]
                         .state
                         .unbuilt()
                         .is_some_and(|saved| {

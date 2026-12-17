@@ -151,13 +151,18 @@ impl Workspace {
     /// following another machine's session and relay terminals list under
     /// Machines instead.
     pub(super) fn accordion_tab_count(&self, index: usize, cx: &App) -> usize {
-        self.spaces[index]
-            .tabs
-            .iter()
-            .filter(|tab| {
-                self.tab_machine(&tab.state, cx).is_none()
-                    && !self.tab_lists_under_machine(&tab.state, cx)
-            })
-            .count()
+        // Counted as listed ([`Self::attributed_space`]), as drawn.
+        self.spaces.iter().enumerate().fold(0, |count, (storage, space)| {
+            count
+                + space
+                    .tabs
+                    .iter()
+                    .filter(|tab| {
+                        self.tab_machine(&tab.state, cx).is_none()
+                            && !self.tab_lists_under_machine(&tab.state, cx)
+                            && self.attributed_space(storage, &tab.state, cx) == index
+                    })
+                    .count()
+        })
     }
 }

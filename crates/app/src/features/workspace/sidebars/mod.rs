@@ -241,11 +241,18 @@ impl Workspace {
                 mark: Mark::of(space),
                 current: index == self.current && self.selected_machine.is_none(),
                 activity: self.space_activity(space),
-                tabs: space
-                    .tabs
-                    .iter()
-                    .filter(|tab| self.tab_machine(&tab.state, cx).is_none())
-                    .count(),
+                // The count is the listing's: a tab lists under the
+                // workspace its agent runs in, not only where it is stored.
+                tabs: self.spaces.iter().enumerate().fold(0, |count, (storage, s)| {
+                    count
+                        + s.tabs
+                            .iter()
+                            .filter(|tab| {
+                                self.tab_machine(&tab.state, cx).is_none()
+                                    && self.attributed_space(storage, &tab.state, cx) == index
+                            })
+                            .count()
+                }),
             })
             .collect()
     }
@@ -446,27 +453,82 @@ impl Workspace {
         session.remote_session().map(|at| at.machine.clone())
     }
 
+    /// The workspace a tab lists under: the one matching the folder its
+    /// agent session actually runs in, when a workspace contains that
+    /// folder, else the workspace the tab is stored in. A tab with no
+    /// live agent session (unbuilt, or holding no agent) keeps its stored
+    /// workspace (#1090). The entry still names its stored workspace and
+    /// position, so its actions act there.
+    pub(super) fn attributed_space(
+        &self,
+        storage: usize,
+        state: &TabState,
+        cx: &App,
+    ) -> usize {
+        let TabState::Built { tree, .. } = state else {
+            return storage;
+        };
+        let cwd = tree
+            .leaves()
+            .into_iter()
+            .find_map(|id| self.pane_agent(id, cx))
+            .map(|agent| agent.read(cx).cwd().clone());
+        let Some(cwd) = cwd else {
+            return storage;
+        };
+        let matched = workspaces::workspace_for_cwd(self.spaces.iter().map(|s| &s.root), &cwd);
+        match matched {
+            // No workspace contains the folder; or the stored one contains
+            // it at least as deeply as any other (ordinary and tied
+            // roots): the listing is unchanged.
+            None => storage,
+            Some(m) if m == storage => storage,
+            Some(m) => {
+                let storage_root = workspaces::root_key(self.spaces[storage].root.clone());
+                let storage_holds = gentle_core::paths::within(
+                    &workspaces::root_key(cwd).to_string_lossy(),
+                    &storage_root.to_string_lossy(),
+                    cfg!(windows),
+                );
+                if storage_holds
+                    && workspaces::root_key(self.spaces[m].root.clone())
+                        .as_os_str()
+                        .len()
+                        <= storage_root.as_os_str().len()
+                {
+                    storage
+                } else {
+                    m
+                }
+            }
+        }
+    }
+
     /// The tabs of workspace `index`: built ones with their panes' titles and
     /// state, unbuilt ones from what was saved (idle, no live pane). Tabs
-    /// following another machine's session list under that machine.
+    /// following another machine's session list under that machine; an
+    /// agent tab lists under the workspace its session runs in
+    /// ([`Self::attributed_space`]), wherever it is stored.
     /// They come in the order they are drawn ([`tab_order`]).
     pub(super) fn sidebar_tabs(&self, index: usize, cx: &App) -> Vec<TabEntry> {
-        let Some(space) = self.spaces.get(index) else {
+        if self.spaces.get(index).is_none() {
             return Vec::new();
-        };
-        let current = index == self.current && self.selected_machine.is_none();
+        }
         let failed = self.failed_here(cx);
-        let mut entries: Vec<Option<TabEntry>> = space
-            .tabs
-            .iter()
-            .enumerate()
-            .map(|(i, tab)| {
+        let mut listed = Vec::new();
+        for (storage, space) in self.spaces.iter().enumerate() {
+            let current = storage == self.current && self.selected_machine.is_none();
+            let mut entries: Vec<Option<TabEntry>> = space
+                .tabs
+                .iter()
+                .enumerate()
+                .map(|(i, tab)| {
                 let shown = current && i == space.active;
                 match &tab.state {
                     TabState::Unbuilt(saved) => {
                         let focused = tab.state.saved_focused();
                         TabEntry {
-                            space: index,
+                            space: storage,
                             index: i,
                             id: tab.id,
                             pane: None,
@@ -487,7 +549,7 @@ impl Workspace {
                     TabState::Built { tree, focused, .. } => {
                         let leaves = tree.leaves();
                         TabEntry {
-                            space: index,
+                            space: storage,
                             index: i,
                             id: tab.id,
                             pane: Some(*focused),
@@ -515,20 +577,26 @@ impl Workspace {
                         }
                     }
                 }
-            })
-            .map(Some)
-            .collect();
-        // Another machine's tabs list under it, not here; `entries` stays
-        // indexed by tab, as the display order reads it.
-        for (entry, tab) in entries.iter_mut().zip(&space.tabs) {
-            if self.tab_machine(&tab.state, cx).is_some() {
-                *entry = None;
+                })
+                .map(Some)
+                .collect();
+            // Another machine's tabs list under it, not here; `entries` stays
+            // indexed by tab, as the display order reads it.
+            for (entry, tab) in entries.iter_mut().zip(&space.tabs) {
+                if self.tab_machine(&tab.state, cx).is_some() {
+                    *entry = None;
+                }
+            }
+            for i in self.tab_display_order(storage, cx) {
+                if self.attributed_space(storage, &space.tabs[i].state, cx) != index {
+                    continue;
+                }
+                if let Some(entry) = entries.get_mut(i).and_then(Option::take) {
+                    listed.push(entry);
+                }
             }
         }
-        self.tab_display_order(index, cx)
-            .into_iter()
-            .filter_map(|i| entries.get_mut(i)?.take())
-            .collect()
+        listed
     }
 
     /// The expanded Workspaces rows. Palette and rail navigation keep every
@@ -536,7 +604,7 @@ impl Workspace {
     fn accordion_tabs(&self, index: usize, cx: &App) -> Vec<TabEntry> {
         let mut tabs = self.visible_tabs(index, cx);
         tabs.retain(|tab| {
-            !self.tab_lists_under_machine(&self.spaces[index].tabs[tab.index].state, cx)
+            !self.tab_lists_under_machine(&self.spaces[tab.space].tabs[tab.index].state, cx)
         });
         tabs
     }

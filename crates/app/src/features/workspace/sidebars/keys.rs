@@ -260,11 +260,17 @@ impl Workspace {
         let tabs = self
             .workspace_sidebar_order()
             .into_iter()
-            .flat_map(|space| self.sidebar_tabs(space, cx))
-            .map(|tab| TabRow {
+            .flat_map(|space| {
+                self.sidebar_tabs(space, cx)
+                    .into_iter()
+                    .map(move |tab| (space, tab))
+            })
+            .map(|(space, tab)| TabRow {
                 id: tab.id,
                 title: tab.title.to_string(),
-                workspace: self.spaces[tab.space].name.clone(),
+                // The workspace it lists under, which may differ from the
+                // one it is stored in ([`Self::attributed_space`]).
+                workspace: self.spaces[space].name.clone(),
                 icon: tab.kind.icon(),
                 current: tab.shown,
                 detached: None,

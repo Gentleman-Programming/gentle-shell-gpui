@@ -942,6 +942,68 @@ mod tests {
         });
     }
 
+    /// An agent tab stored under workspace A whose session runs in
+    /// workspace B's folder lists under B in the sidebar, with B's count;
+    /// a tab whose session runs in its own workspace and a tab with no
+    /// live session yet keep the listing they had (#1090).
+    #[gpui::test]
+    fn a_tab_lists_under_the_workspace_its_agent_runs_in(cx: &mut TestAppContext) {
+        let a = Folder::new("listed-a");
+        let b = Folder::new("listed-b");
+        let (a_root, b_root) = (a.0.clone(), b.0.clone());
+        let spaces = vec![
+            Space::new("A".into(), a_root.clone()),
+            Space::new("B".into(), b_root.clone()),
+        ];
+        with_workspace(cx, spaces, 0, move |ws, window, cx| {
+            cx.set_global(crate::features::session::InertTestBackend(Default::default()));
+            // Stored under A (the shown workspace) but running in B.
+            let mismatched = ws.new_agent_pane(b_root.clone(), None, None, false, window, cx);
+            // Stored under A and running in A: unchanged.
+            let matching = ws.new_agent_pane(a_root.clone(), None, None, false, window, cx);
+            let built = |id, pane| Tab {
+                id,
+                pinned: false,
+                state: TabState::Built {
+                    zoomed: false,
+                    tree: PaneTree::Leaf(pane),
+                    focused: pane,
+                },
+            };
+            let (mismatched_id, matching_id) = (9001, 9002);
+            ws.spaces[0].tabs = vec![built(mismatched_id, mismatched), built(matching_id, matching)];
+            // No live session yet: an unbuilt tab keeps its listing even
+            // though the folder it saved could belong to B.
+            ws.spaces[0].tabs.push(Tab {
+                id: 9003,
+                pinned: false,
+                state: TabState::Unbuilt(SavedTab {
+                    stamps: Default::default(),
+                    layout: PaneTree::Leaf(SavedPane {
+                        kind: PaneKind::Agent,
+                        cwd: b_root.clone(),
+                        path: None,
+                        session: None,
+                        title: None,
+                        served: None,
+                    }),
+                    pinned: false,
+                    focused: 0,
+                }),
+            });
+            let listed = |space: usize, cx: &gpui_kit::App| {
+                let mut ids: Vec<usize> =
+                    ws.sidebar_tabs(space, cx).iter().map(|t| t.id).collect();
+                ids.sort_unstable();
+                ids
+            };
+            assert_eq!(listed(0, cx), [matching_id, 9003]);
+            assert_eq!(listed(1, cx), [mismatched_id]);
+            let counts: Vec<usize> = ws.sidebar_spaces(cx).iter().map(|s| s.tabs).collect();
+            assert_eq!(counts, [2, 1]);
+        });
+    }
+
     /// The agent tabs of the shown workspace are the ones whose focused pane
     /// is an agent, as the sidebar marks them, built or not: terminals,
     /// files, canvases and a split whose focused pane is a terminal are not.
