@@ -149,13 +149,16 @@ fn parse_clock(text: &str) -> Option<i64> {
     if minute > 59 || second > 59 {
         return None;
     }
-    let word: String = tail
-        .trim_start()
-        .chars()
-        .take_while(|c| c.is_alphabetic() || *c == '.')
-        .filter(|c| *c != '.')
-        .collect::<String>()
-        .to_lowercase();
+    let tail = tail.trim_start();
+    let (word, rest) = tail.split_at(
+        tail.find(|c: char| !(c.is_alphabetic() || c == '.'))
+            .unwrap_or(tail.len()),
+    );
+    // Nothing readable may follow the meridiem: `2:40 PM EST` names a zone.
+    if rest.chars().any(char::is_alphanumeric) {
+        return None;
+    }
+    let word = word.replace('.', "").to_lowercase();
     let hour = match word.as_str() {
         "" if hour <= 23 => hour,
         "am" if (1..=12).contains(&hour) => hour % 12,
@@ -188,9 +191,12 @@ pub fn notice_reset_at(
     if !legacy_window_seconds(window_key).is_some_and(|length| length <= DAY) {
         return None;
     }
-    let midnight = (local_day(received_at, offset_secs) * DAY - offset_secs) * 1000;
+    // From the day of the earliest instant that still counts, so a reset a
+    // minute before a midnight receipt is yesterday's.
+    let earliest = received_at - RESET_SKEW_MS;
+    let midnight = (local_day(earliest, offset_secs) * DAY - offset_secs) * 1000;
     let mut reset = midnight + seconds * 1000;
-    while reset < received_at - RESET_SKEW_MS {
+    while reset < earliest {
         reset += DAY * 1000;
     }
     Some(reset)
@@ -868,9 +874,43 @@ mod tests {
         );
         assert_eq!(read(&warning("unknown")), None);
         assert_eq!(read(&warning("14:40 UTC")), None, "a zone is not guessed");
+        assert_eq!(
+            read(&warning("2:40 PM EST")),
+            None,
+            "nor one after the meridiem"
+        );
+        assert_eq!(read(&warning("2:40:00\u{202f}PM EST")), None);
+        assert_eq!(read(&warning("2:40 p.m. (UTC)")), None);
+        assert_eq!(read(&warning("2:40 PM.")), Some(at(14, 40)));
+        assert_eq!(read(&warning("2:40 am")), Some(at(24 + 2, 40)));
         assert_eq!(read(&warning("13:00 PM")), None);
         assert_eq!(read(&warning("24:00")), None);
         assert_eq!(read(&warning("2:4 PM")), None);
+    }
+
+    #[test]
+    fn a_reset_clock_just_before_midnight_is_yesterdays_reset() {
+        // Received on 2025-11-06 at 00:01 UTC: "23:59" is two minutes ago.
+        let midnight = days_from_civil(2025, 11, 6) * DAY * 1000;
+        let received = midnight + MINUTE * 1000;
+        let warning = |time: &str| {
+            format!("Claude rate limit warning: 92% used (five_hour) \u{2014} resets at {time}")
+        };
+        assert_eq!(
+            notice_reset_at(&warning("11:59 PM"), "five_hour", received, 0),
+            Some(midnight - MINUTE * 1000)
+        );
+        // Beyond the allowance it is tonight's reset.
+        assert_eq!(
+            notice_reset_at(&warning("11:50 PM"), "five_hour", received, 0),
+            Some(midnight + (DAY - 10 * MINUTE) * 1000)
+        );
+        // Same across a local midnight: 00:01 at UTC+2 is 22:01 UTC.
+        let local_received = received - 2 * HOUR * 1000;
+        assert_eq!(
+            notice_reset_at(&warning("23:59"), "five_hour", local_received, 2 * HOUR),
+            Some(midnight - (2 * HOUR + MINUTE) * 1000)
+        );
     }
 
     #[test]

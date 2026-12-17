@@ -359,6 +359,8 @@ impl SessionView {
                             reset_at,
                         },
                     );
+                    // Its reset time may be the next one to wait for.
+                    self.sync_plan_limits(cx);
                 } else {
                     // An extension command's output also lands in the
                     // conversation, as one result card.
@@ -531,6 +533,8 @@ impl SessionView {
                     }
                     _ => self.apply_subscription(applied, cx),
                 }
+                // A new snapshot may clear legacy notices or move the next reset.
+                self.sync_plan_limits(cx);
                 self.sync_design(cx);
                 self.sync_config(cx);
                 self.sync_output(cx);

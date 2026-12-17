@@ -252,6 +252,42 @@ pub(super) fn live_rate_limits<'a>(
         .collect()
 }
 
+/// Drop the legacy limit notices that no longer describe a live window
+/// ([`live_rate_limits`]): once a newer snapshot has cleared one, a later
+/// snapshot must not bring its old percent back. True if any was dropped.
+pub(super) fn prune_rate_limits(
+    rate_limits: &mut BTreeMap<String, RateLimit>,
+    providers: &[RpcProviderUsage],
+    now: i64,
+) -> bool {
+    let live: Vec<String> = live_rate_limits(rate_limits, providers, now)
+        .into_iter()
+        .map(|(window, _)| window.clone())
+        .collect();
+    let before = rate_limits.len();
+    rate_limits.retain(|window, _| live.contains(window));
+    rate_limits.len() != before
+}
+
+/// The earliest reset still ahead of `now`, among the snapshot's windows and
+/// the legacy notices: when the chips next have to be drawn again.
+pub(super) fn next_reset_at(
+    providers: &[RpcProviderUsage],
+    rate_limits: &BTreeMap<String, RateLimit>,
+    now: i64,
+) -> Option<i64> {
+    providers
+        .iter()
+        .map(|provider| rpc_provider_to_core(provider, now))
+        .flat_map(|usage| usage.limits)
+        .flat_map(|limit| limit.windows)
+        .map(|window| window.reset_at)
+        .chain(rate_limits.values().map(|notice| notice.reset_at))
+        .flatten()
+        .filter(|at| *at > now)
+        .min()
+}
+
 /// A row's meter fill and percent color, from the shared 80/95 thresholds.
 fn row_color(percent: i64) -> Hsla {
     match limit_tone(percent as f64) {
@@ -524,10 +560,44 @@ impl SessionView {
         let weak = cx.entity().downgrade();
         cx.defer(move |cx| {
             let _ = weak.update(cx, |this, cx| {
-                if !settled(this.plan_reasked.get()) && this.subscription_reask(cx) {
+                // It may have gone to sleep since the frame that asked.
+                if this.asks_on_its_own()
+                    && !settled(this.plan_reasked.get())
+                    && this.subscription_reask(cx)
+                {
                     this.plan_reasked.set(Some(reset_at));
                 }
             });
+        });
+    }
+
+    /// Keep the limit chips in step with time and the latest snapshot: drop
+    /// the legacy notices that are over ([`prune_rate_limits`]) and keep one
+    /// timer for the next reset ([`next_reset_at`]), so an idle tab redraws
+    /// (and asks again) when a window resets. A newer reset time replaces the
+    /// timer; with none ahead there is no timer.
+    pub(in crate::features::session) fn sync_plan_limits(&mut self, cx: &mut Context<Self>) {
+        let now = now_ms();
+        let snapshot = self.subscription_snapshot(cx);
+        if prune_rate_limits(&mut self.extension.rate_limits, &snapshot.providers, now) {
+            cx.notify();
+        }
+        let next = next_reset_at(&snapshot.providers, &self.extension.rate_limits, now);
+        if self.plan_reset_timer.as_ref().map(|(at, _)| *at) == next {
+            return;
+        }
+        self.plan_reset_timer = next.map(|at| {
+            // A little past the reset, so the frame it wakes sees it over.
+            let wait = std::time::Duration::from_millis((at - now) as u64 + 250);
+            let task = cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.plan_reset_timer = None;
+                    this.sync_plan_limits(cx);
+                    cx.notify();
+                });
+            });
+            (at, task)
         });
     }
 
@@ -551,7 +621,9 @@ mod tests {
 
     use gentle_core::usage::subscription::{LimitTone, limit_tone};
 
-    use super::{PlanStatus, RpcProviderUsage, live_rate_limits, plan_chip};
+    use super::{
+        PlanStatus, RpcProviderUsage, live_rate_limits, next_reset_at, plan_chip, prune_rate_limits,
+    };
     use crate::features::session::view::live::RateLimit;
 
     const NOW: i64 = 1_762_400_000_000;
@@ -1053,6 +1125,91 @@ mod tests {
         assert_eq!(live(&claude(Some(NOW as f64), 96.0)).len(), 2);
         assert_eq!(live(&claude(Some((NOW - 120_000) as f64), 12.0)).len(), 2);
         assert_eq!(live(&claude(None, 12.0)).len(), 2);
+    }
+
+    #[test]
+    fn a_cleared_legacy_notice_does_not_come_back() {
+        let mut notices = notices(&[("five_hour", 97), ("seven_day", 57)]);
+        notices.get_mut("seven_day").unwrap().reset_at = Some(NOW - 1);
+        let claude = |fetched_at: i64, percent: f64| {
+            vec![provider(
+                "claude",
+                UsageStatus::Ok,
+                None,
+                Some(fetched_at as f64),
+                vec![limit(
+                    "prompts",
+                    vec![window("5h", percent, UsageResetAt::Null)],
+                )],
+            )]
+        };
+        // A newer calm snapshot clears the 5-hour notice; the week is over.
+        assert!(prune_rate_limits(&mut notices, &claude(NOW, 20.0), NOW));
+        assert!(notices.is_empty());
+        // A later snapshot above the threshold but below the old 97% never
+        // brings the old notice back.
+        let later = claude(NOW + 60_000, 85.0);
+        assert!(!prune_rate_limits(&mut notices, &later, NOW + 60_000));
+        assert!(live_rate_limits(&notices, &later, NOW + 60_000).is_empty());
+        assert!(
+            plan_chip(&[], true, false, &notices, &scope("claude"), 0, NOW).is_none(),
+            "no 97% from a cleared notice"
+        );
+
+        // A still-live notice stays, and nothing changes.
+        let mut live = notices_with_reset(Some(NOW + 1));
+        assert!(!prune_rate_limits(&mut live, &claude(NOW, 96.0), NOW));
+        assert_eq!(live.len(), 1);
+    }
+
+    fn notices_with_reset(reset_at: Option<i64>) -> BTreeMap<String, RateLimit> {
+        let mut notices = notices(&[("five_hour", 97)]);
+        notices.get_mut("five_hour").unwrap().reset_at = reset_at;
+        notices
+    }
+
+    #[test]
+    fn the_next_reset_is_the_earliest_one_still_ahead() {
+        let claude = |resets: [UsageResetAt; 2]| {
+            let [short, week] = resets;
+            vec![provider(
+                "claude",
+                UsageStatus::Ok,
+                None,
+                Some(NOW as f64),
+                vec![limit(
+                    "prompts",
+                    vec![
+                        window("5h", 40.0, short),
+                        window_with("week", 30.0, 604_800.0, week),
+                    ],
+                )],
+            )]
+        };
+        let none = BTreeMap::new();
+        // The structured windows: the earliest future one, past ones skipped.
+        let both = claude([
+            UsageResetAt::At((NOW + 3_600_000) as f64),
+            UsageResetAt::At((NOW + 86_400_000) as f64),
+        ]);
+        assert_eq!(next_reset_at(&both, &none, NOW), Some(NOW + 3_600_000));
+        let past = claude([
+            UsageResetAt::At((NOW - 1) as f64),
+            UsageResetAt::At((NOW + 86_400_000) as f64),
+        ]);
+        assert_eq!(next_reset_at(&past, &none, NOW), Some(NOW + 86_400_000));
+        let unknown = claude([UsageResetAt::Null, UsageResetAt::Null]);
+        assert_eq!(next_reset_at(&unknown, &none, NOW), None);
+        // A legacy notice's reset counts too, when it comes first.
+        let soon = notices_with_reset(Some(NOW + 60_000));
+        assert_eq!(next_reset_at(&both, &soon, NOW), Some(NOW + 60_000));
+        assert_eq!(next_reset_at(&[], &soon, NOW), Some(NOW + 60_000));
+        assert_eq!(
+            next_reset_at(&[], &notices_with_reset(Some(NOW)), NOW),
+            None,
+            "a reset already here is not ahead"
+        );
+        assert_eq!(next_reset_at(&[], &notices_with_reset(None), NOW), None);
     }
 
     #[test]

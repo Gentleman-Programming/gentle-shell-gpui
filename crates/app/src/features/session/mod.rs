@@ -384,6 +384,9 @@ pub struct SessionView {
     /// The latest reset time the plan-limits chip asked for fresh usage
     /// after: one ask per window that has reset.
     plan_reasked: std::cell::Cell<Option<i64>>,
+    /// The next window reset the limit chips wait for, and the timer that
+    /// redraws them then (`sync_plan_limits`); dropping it cancels it.
+    plan_reset_timer: Option<(i64, Task<()>)>,
 }
 
 impl EventEmitter<SessionEvent> for SessionView {}
@@ -655,6 +658,7 @@ impl SessionView {
             local_offset: std::cell::OnceCell::new(),
             plan_seed_asked: std::cell::Cell::new(None),
             plan_reasked: std::cell::Cell::new(None),
+            plan_reset_timer: None,
         };
         if start_now {
             this.ensure_started(window, cx);
