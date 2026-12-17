@@ -140,10 +140,12 @@ pub const PORTAUDIO_PROBE: &str =
 
 /// Whether the `ldconfig -p` listing in `listing` ([`PORTAUDIO_PROBE`]) has
 /// PortAudio (`libportaudio.so.2`, which gentle-stream's `sounddevice`
-/// needs to play). `None` when it is not a cache listing at all (no
-/// `ldconfig`, a musl or Nix system), so nothing is claimed missing.
-pub fn portaudio_listed(listing: &str) -> Option<bool> {
-    if !listing.contains("found in cache") {
+/// needs to play). `None` when the probe did not succeed (`succeeded`
+/// false: a partial listing proves nothing) or it is not a cache listing
+/// at all (no `ldconfig`, a musl or Nix system), so nothing is claimed
+/// missing.
+pub fn portaudio_listed(succeeded: bool, listing: &str) -> Option<bool> {
+    if !succeeded || !listing.contains("found in cache") {
         return None;
     }
     Some(listing.lines().any(|line| {
@@ -160,20 +162,27 @@ mod tests {
     #[test]
     fn finds_portaudio_in_an_ldconfig_listing() {
         let with = "1234 libs found in cache `/etc/ld.so.cache'\n\tlibpulse.so.0 (libc6,x86-64) => /lib/x86_64-linux-gnu/libpulse.so.0\n\tlibportaudio.so.2 (libc6,x86-64) => /lib/x86_64-linux-gnu/libportaudio.so.2\n";
-        assert_eq!(portaudio_listed(with), Some(true));
+        assert_eq!(portaudio_listed(true, with), Some(true));
     }
 
     #[test]
     fn a_listing_without_portaudio_is_missing() {
         // A stock Ubuntu WSL distro: PulseAudio is there, PortAudio is not.
         let without = "1234 libs found in cache `/etc/ld.so.cache'\n\tlibpulse.so.0 (libc6,x86-64) => /lib/x86_64-linux-gnu/libpulse.so.0\n\tlibportaudiocpp.so.0 (libc6,x86-64) => /lib/x86_64-linux-gnu/libportaudiocpp.so.0\n";
-        assert_eq!(portaudio_listed(without), Some(false));
+        assert_eq!(portaudio_listed(true, without), Some(false));
+    }
+
+    #[test]
+    fn a_failed_probe_claims_nothing_even_with_a_partial_listing() {
+        // The header made it out, then the runner failed: can't tell.
+        let partial = "1234 libs found in cache `/etc/ld.so.cache'\n\tlibpulse.so.0 (libc6,x86-64) => /lib/x86_64-linux-gnu/libpulse.so.0\n";
+        assert_eq!(portaudio_listed(false, partial), None);
     }
 
     #[test]
     fn no_listing_claims_nothing() {
-        assert_eq!(portaudio_listed(""), None);
-        assert_eq!(portaudio_listed("sh: ldconfig: not found"), None);
+        assert_eq!(portaudio_listed(true, ""), None);
+        assert_eq!(portaudio_listed(true, "sh: ldconfig: not found"), None);
     }
 
     #[test]

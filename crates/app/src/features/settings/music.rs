@@ -30,6 +30,8 @@ pub(super) struct Music {
     portaudio: Option<PortAudio>,
     job: Option<String>,
     log: Vec<String>,
+    /// The last job's own result ([`job_note`]). PortAudio's warning is not
+    /// here: the chip and its row show it live, so "Check again" clears it.
     note: Option<(String, bool)>,
     task: Option<Task<()>>,
 }
@@ -53,7 +55,7 @@ fn portaudio() -> Option<PortAudio> {
     }
     let place = backend::saved();
     let probe = gentle_core::music::PORTAUDIO_PROBE;
-    let listing = if place == Backend::Local {
+    let (succeeded, listing) = if place == Backend::Local {
         if !cfg!(target_os = "linux") {
             return None;
         }
@@ -62,11 +64,11 @@ fn portaudio() -> Option<PortAudio> {
             .args(["-c", probe])
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        pi_rpc::output_within(&mut command, std::time::Duration::from_secs(10))?.1
+        pi_rpc::output_within(&mut command, std::time::Duration::from_secs(10))?
     } else {
-        backend::run(&place, "sh", &["-c", probe])?.1
+        backend::run(&place, "sh", &["-c", probe])?
     };
-    let found = gentle_core::music::portaudio_listed(&listing)?;
+    let found = gentle_core::music::portaudio_listed(succeeded, &listing)?;
     Some(PortAudio { place, found })
 }
 
@@ -75,7 +77,18 @@ fn look() -> (MusicStatus, Option<PortAudio>) {
     (music::status(), portaudio())
 }
 
-/// "PortAudio is missing in WSL · Ubuntu: run sudo apt install libportaudio2".
+/// The note a finished job leaves: what the job itself did, never the
+/// playback readiness (a removal or a sample download succeeded even when
+/// PortAudio is missing; the chip and the PortAudio row say that).
+fn job_note(label: &str, result: Result<(), String>, done: &str) -> (String, bool) {
+    match result {
+        Ok(()) => (format!("{label}: {done}"), true),
+        Err(error) => (error, false),
+    }
+}
+
+/// "PortAudio is missing in WSL · Ubuntu: on Debian or Ubuntu, run sudo apt
+/// install libportaudio2".
 fn portaudio_missing(place: &Backend, cx: &App) -> String {
     if *place == Backend::Local {
         return language::text(cx, "settings.integrations.music.portaudio_missing_here");
@@ -133,26 +146,10 @@ impl SettingsView {
             let (status, portaudio) = cx.background_executor().spawn(async { look() }).await;
             let _ = this.update(cx, |this, cx| {
                 this.music.job = None;
-                // Installed, but it can't play: where PortAudio is missing.
-                let silent = portaudio
-                    .as_ref()
-                    .filter(|p| status.usable() && !p.found)
-                    .map(|p| p.place.clone());
                 this.music.status = Some(status);
                 this.music.portaudio = portaudio;
-                this.music.note = Some(match (result, silent) {
-                    (Ok(()), Some(place)) => {
-                        (format!("{label}: {}", portaudio_missing(&place, cx)), false)
-                    }
-                    (Ok(()), None) => (
-                        format!(
-                            "{label}: {}",
-                            language::text(cx, "settings.integrations.music.done")
-                        ),
-                        true,
-                    ),
-                    (Err(error), _) => (error, false),
-                });
+                let done = language::text(cx, "settings.integrations.music.done");
+                this.music.note = Some(job_note(&label, result, &done));
                 // The title bar's ♪ appears or goes.
                 cx.emit(SettingsEvent::MusicChanged);
                 cx.notify();
@@ -350,5 +347,26 @@ impl SettingsView {
                         .child(note(if ok { Tone::Success } else { Tone::Danger }, text)),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::job_note;
+
+    #[test]
+    fn a_finished_job_reports_its_own_result() {
+        assert_eq!(
+            job_note("Install", Ok(()), "Done"),
+            ("Install: Done".to_string(), true)
+        );
+    }
+
+    #[test]
+    fn a_failed_job_reports_its_error() {
+        assert_eq!(
+            job_note("Remove", Err("no access".to_string()), "Done"),
+            ("no access".to_string(), false)
+        );
     }
 }
