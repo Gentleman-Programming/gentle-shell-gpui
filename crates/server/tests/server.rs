@@ -8833,6 +8833,42 @@ fn hibernating_stops_the_agent_keeps_the_session_listed_and_a_prompt_wakes_it() 
     assert_eq!(listed["sessions"][0]["state"], "idle");
 }
 
+/// A paged attachment that stays attached through hibernation gets a paged
+/// snapshot of the agent that wakes, not one refused as stale (#1173).
+#[test]
+fn a_paged_attachment_keeps_its_history_pages_after_a_wake() {
+    let scratch = Scratch::new("hib-paged");
+    let client = scratch.client();
+    let cwd = scratch.project().join("project");
+    let session = open_for_sweep(&client, &cwd);
+    let messages = vec![json!({"role":"user","content":"hello"}); 51];
+    std::fs::write(cwd.join("pages"), serde_json::to_vec(&messages).unwrap()).unwrap();
+    let first = history_attach(&client, &session);
+    assert!(first["historyPage"].is_object(), "{first}");
+    client
+        .send(&relay::request(
+            &session,
+            "p1",
+            json!({"type": "prompt", "message": "hi"}),
+        ))
+        .unwrap();
+    next(&client, "response");
+    waiting_for_its_file(&scratch);
+    quiet();
+    hibernated(&client, &session);
+
+    client
+        .send(&relay::request(
+            &session,
+            "p2",
+            json!({"type": "prompt", "message": "again"}),
+        ))
+        .unwrap();
+    let woken = next(&client, "snapshot");
+    assert_eq!(woken.get("historyError"), None, "{woken}");
+    assert!(woken["historyPage"].is_object(), "{woken}");
+}
+
 fn client_with_production_idle_floor(scratch: &Scratch) -> Connection {
     let mut command = scratch.command("stdio");
     command.env_remove("GENTLE_SHELL_SERVER_TEST_IDLE_FLOOR_SECS");

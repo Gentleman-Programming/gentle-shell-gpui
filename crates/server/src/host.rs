@@ -3116,6 +3116,9 @@ impl Server {
                 self.unforwarded(number, serial, id);
                 continue;
             };
+            // Its paged history already took a refresh at this attachment's
+            // serial: the new snapshot pages with a later one.
+            let refresh = self.next();
             let forwarder = Forwarder {
                 session: id.to_string(),
                 tag: serial,
@@ -3132,7 +3135,7 @@ impl Server {
                 std::thread::Builder::new()
                     .name("forward".into())
                     .spawn(move || {
-                        let end = forwarder.run(&messages, &state_id);
+                        let end = forwarder.run(&messages, &state_id, refresh);
                         server.ended(number, serial, end);
                     })
             {
@@ -4115,7 +4118,7 @@ impl Server {
         std::thread::Builder::new()
             .name("forward".into())
             .spawn(move || {
-                let end = forwarder.run(&messages, &state_id);
+                let end = forwarder.run(&messages, &state_id, serial);
                 server.ended(number, serial, end);
             })
             .map(|_| ())
@@ -4254,9 +4257,11 @@ struct Forwarder {
 impl Forwarder {
     /// Send the snapshot, then every record, until the client falls behind
     /// or the agent stops. `messages` and `state` are the ids of the
-    /// `get_messages` and `get_state` requests sent after the tap began.
-    fn run(self, messages: &str, state: &str) -> End {
-        if let Err(end) = self.join(messages, state) {
+    /// `get_messages` and `get_state` requests sent after the tap began. `refresh`
+    /// is the history refresh serial its snapshot pages with: the attachment's
+    /// on attach, a fresh one on a wake, which a stale refresh never beats.
+    fn run(self, messages: &str, state: &str, refresh: u64) -> End {
+        if let Err(end) = self.join(messages, state, refresh) {
             return end;
         }
         loop {
@@ -4273,7 +4278,7 @@ impl Forwarder {
     /// Records before the `get_messages` answer are in it, except the
     /// questions, which go in the snapshot; those after it wait until the
     /// `get_state` answer completes the snapshot, then follow it.
-    fn join(&self, messages: &str, state: &str) -> Result<(), End> {
+    fn join(&self, messages: &str, state: &str, refresh: u64) -> Result<(), End> {
         let mut questions: Vec<Value> = Vec::new();
         let mut conversation = None;
         let mut held = Vec::new();
@@ -4304,7 +4309,7 @@ impl Forwarder {
                         questions,
                     );
                     if let Some(history) = &self.paging
-                        && history.refresh(self.tag, &mut snapshot).is_err()
+                        && history.refresh(refresh, &mut snapshot).is_err()
                     {
                         // Keep the bounded fallback usable, but distinguish a storage
                         // failure from a complete, unpaged conversation.
