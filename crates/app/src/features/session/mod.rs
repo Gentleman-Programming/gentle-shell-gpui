@@ -825,14 +825,25 @@ impl SessionView {
         self.reconnecting
     }
 
-    /// What the tab is called: "<session> · <machine>" for another
-    /// machine's session; else, as the agent names chosen in Configuration
-    /// say, [`Self::named_title`] or the tab's own label, else the folder.
+    /// What the tab is called: its [`Self::name`], followed by " · <machine>"
+    /// for another machine's session.
     pub fn title(&self, cx: &App) -> String {
+        let name = self.name(cx);
+        match &self.remote {
+            Some(at) => format!("{name} · {}", at.machine_name),
+            None => name,
+        }
+    }
+
+    /// The name a person edits when renaming the tab: as the agent names
+    /// chosen in Configuration say, [`Self::named_title`] or the tab's own
+    /// label, else the folder (another machine's session: what its machine
+    /// lists).
+    pub fn name(&self, cx: &App) -> String {
         let names = crate::features::workspace::agent_names::choice(cx);
         if let Some(at) = &self.remote {
             // Named after its folder, it follows what its machine lists.
-            let name = match names {
+            return match names {
                 gentle_core::workspaces::AgentNames::Folder => self
                     .label
                     .clone()
@@ -840,7 +851,6 @@ impl SessionView {
                     .unwrap_or_else(|| at.title.clone()),
                 gentle_core::workspaces::AgentNames::Conversation => at.title.clone(),
             };
-            return format!("{name} · {}", at.machine_name);
         }
         names.title(
             self.label.as_deref(),
