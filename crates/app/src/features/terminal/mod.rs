@@ -1829,15 +1829,17 @@ impl TerminalView {
     /// clearing that row unglues the token before the pane repaints
     /// and the press disarms.
     ///
-    /// An OSC 8 hyperlink is the exception: its destination lives in the
-    /// pressed cell's extras, not in the text a wrap rebuilds, so when
-    /// the pressed cell (or the wide lead it completes) carries one, the
-    /// span it gets is the pressed row alone — a link on a line that
-    /// continues outside the view, or whose other wrapped rows changed
-    /// since the frame, still opens while its own row shows what the
-    /// frame painted. A plain-text token, rebuilt across the wrap,
-    /// compares every row it occupies, and the rows that delimit it at
-    /// the wrap.
+    /// An OSC 8 link's span is its label's own rows — the contiguous
+    /// cells carrying its destination, across the soft wraps a narrow
+    /// pane cuts the label over — compared, like a plain-text token's,
+    /// in the window of its own cells plus the one beside each end of
+    /// it: a rewrite that de-linked a cell at the label's edge before
+    /// the repaint lands in that margin — or severs the label from the
+    /// rows it rewrote, shrinking the span away from them — so a run
+    /// whose bounds the frame never painted refuses, while a write
+    /// elsewhere on a row it spans leaves the link alone. A
+    /// plain-text token, rebuilt across the wrap, compares every row
+    /// it occupies, and the rows that delimit it at the wrap.
     ///
     /// The pressed cell's own blank-run verdict compares as well, for
     /// an OSC 8 press: a run the frame painted inert — every cell
@@ -4630,10 +4632,12 @@ mod tests {
     }
 
     /// An OSC 8 link on the first row of a wrapped line whose next row the
-    /// shell rewrote before the repaint still opens: the destination the
-    /// pressed cells carry doesn't depend on the wrap, so the painted
-    /// check compares the pressed row alone — a plain-text token
-    /// compares every row its token occupies, delimiter rows included.
+    /// shell rewrote before the repaint still opens: the rewrite
+    /// de-linked the boundary cell the label continued through, so the
+    /// label the press resolves — the span its painted check compares —
+    /// is the pressed row alone, which still shows what the frame
+    /// painted. A plain-text token compares every row its token
+    /// occupies, delimiter rows included.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[gpui::test]
     fn a_click_on_an_osc_8_link_whose_continuation_row_changed_opens_it(
@@ -4765,13 +4769,159 @@ mod tests {
         );
     }
 
+    /// A clock — or another pane sharing the row — writing in a far
+    /// column of an OSC 8 link's own row after the frame painted it
+    /// leaves the label and the cells beside it untouched, so the click
+    /// still opens: an OSC 8 link's painted check compares its label's
+    /// own cells plus the one beside each end of it, not everything on
+    /// its row — before the press and between it and the release alike.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_click_on_an_osc_8_link_whose_row_changed_elsewhere_opens_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::InputEvent as _;
+
+        let url = "https://example.test/login";
+        let screen = format!("\x1b]8;;{url}\x1b\\{url}\x1b]8;;\x1b\\");
+        let (view, mut cx, origin, cell) = link_pane(cx, &screen);
+        let columns = cx.update(|_, cx| view.read(cx).geometry.borrow().columns);
+        let at = cell_center(origin, cell, 16.);
+        let modifier = link_modifier(&mut cx);
+        cx.update(|window, cx| {
+            // A write lands in a far column of the link's own row before
+            // the repaint — the pane still shows the frame's row, while
+            // the grid's holds the write — and another lands between the
+            // press and the release: both stay outside the label and the
+            // cells beside it, which is all the painted check compares.
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(&mut *term, format!("\x1b[1;{}Hx", columns - 1).as_bytes());
+            drop(term);
+            view.update(cx, |view, cx| {
+                view.on_term_event(RioEvent::TerminalDamaged(0), cx)
+            });
+            window.dispatch_event(
+                gpui_kit::MouseDownEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(&mut *term, format!("\x1b[1;{}Hy", columns - 2).as_bytes());
+            drop(term);
+            view.update(cx, |view, cx| {
+                view.on_term_event(RioEvent::TerminalDamaged(0), cx)
+            });
+            window.dispatch_event(
+                gpui_kit::MouseUpEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some(url),
+            "writes in far columns of the link's row don't move the link"
+        );
+    }
+
+    /// A wrapped OSC 8 label the shell de-linked part of on its first
+    /// row before the repaint — the rewrite prints the label's `:`
+    /// back as an unlinked space, so the label's run now starts one
+    /// cell further right than the one the frame painted — opens
+    /// nothing pressed on its second row: the painted check compares
+    /// every row the label spans, each in the window of the label's
+    /// own cells plus the one beside each end of it, and the de-linked
+    /// cell sits in the first row's window — the run whose bounds the
+    /// frame never painted refuses.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_press_on_a_wrapped_osc_8_label_an_unpainted_rewrite_de_linked_opens_nothing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::InputEvent as _;
+
+        // Long enough to wrap over several rows at any pane width.
+        let url = format!("https://example.test/wrapped{}", "l".repeat(400));
+        let screen = format!("\x1b]8;;{url}\x1b\\{url}\x1b]8;;\x1b\\");
+        let (view, mut cx, origin, cell) = link_pane(cx, &screen);
+        let columns = cx.update(|_, cx| view.read(cx).geometry.borrow().columns);
+        let wraps = cx.update(|_, cx| {
+            use rio_vt::crosswords::pos::{Column, Line};
+            let term = view.read(cx).term.lock();
+            term.grid[Line(0)][Column(columns - 1)].wrapline()
+        });
+        assert!(wraps, "the link's label wraps onto a second row");
+        // The press lands on the label's second row, over the `l`s it
+        // continues into across the wrap.
+        let at = cell_center(origin, cell, 3.) + point(px(0.), cell.height);
+        let modifier = link_modifier(&mut cx);
+        cx.update(|window, cx| {
+            // The rewrite prints the first row's `:` back as an unlinked
+            // space before the repaint: the pressed row still shows the
+            // label the frame painted, but the label's run now starts
+            // one cell right of where the frame painted it.
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(&mut *term, b"\x1b[1;6H ");
+            drop(term);
+            view.update(cx, |view, cx| {
+                view.on_term_event(RioEvent::TerminalDamaged(0), cx)
+            });
+            window.dispatch_event(
+                gpui_kit::MouseDownEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::MouseUpEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url(),
+            None,
+            "a label whose run the frame never painted opens nothing"
+        );
+    }
+
     /// An OSC 8 link the shell re-divided before the repaint — the
     /// rewrite prints the label's `https://` prefix back as plain,
     /// unlinked text, so the pressed cell's run starts eight cells
-    /// further right than the one the frame painted — opens nothing: an
-    /// OSC 8 link vouches for its whole painted row, not just the run
-    /// the press resolves, so a run whose bounds the frame never painted
-    /// refuses.
+    /// further right than the one the frame painted — opens nothing:
+    /// the painted check compares the label's own cells plus the one
+    /// beside each end of them, and the cell just left of the shrunken
+    /// run — still linked in the frame — is one the rewrite de-linked,
+    /// so a run whose bounds the frame never painted refuses.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[gpui::test]
     fn a_press_on_an_osc_8_link_an_unpainted_rewrite_shrank_opens_nothing(
