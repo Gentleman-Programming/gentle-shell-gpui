@@ -3623,6 +3623,7 @@ mod tests {
                 "diff",
                 "--no-color",
                 "--no-ext-diff",
+                "--unified=100000000",
                 "HEAD",
                 "--",
                 "edit.txt"
