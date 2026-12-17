@@ -1177,7 +1177,11 @@ impl SessionView {
             {
                 self.unseed_history(file);
             }
+            // A command still in flight is answered after the snapshot (the
+            // agent that woke for it): its output still goes to its card.
+            let capture = self.capture.take();
             self.reset_conversation();
+            self.capture = capture;
         }
         self.extension.dialogs.clear();
         self.apply_state(&snapshot["state"]);

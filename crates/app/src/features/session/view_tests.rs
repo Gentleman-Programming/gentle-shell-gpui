@@ -437,6 +437,39 @@ fn a_snapshot_starts_the_desktop_channel_over(cx: &mut TestAppContext) {
     assert_eq!(ids, ["agent-2"]);
 }
 
+/// A command typed into an empty tab whose session slept is answered by the
+/// agent that wakes for it, after that agent's snapshot: the snapshot keeps
+/// gathering the command's output for its result card.
+#[gpui::test]
+fn a_snapshot_keeps_the_output_of_a_command_in_flight(cx: &mut TestAppContext) {
+    use pi_rpc::Incoming;
+
+    let (view, cx) = tab(cx);
+    view.update(cx, |view, _| {
+        view.capture_seq = 1;
+        view.capture = Some(super::builtins::Capture::new(1, "/gentle:status"));
+    });
+    let snapshot = json!({"type": pi_rpc::remote::SNAPSHOT, "messages": [],
+        "state": {"sessionName": "s", "isStreaming": false}});
+    let notify = Incoming::Ui(UiRequest {
+        id: "n1".into(),
+        timeout: None,
+        method: UiMethod::Notify {
+            message: "all good".into(),
+            notify_type: Some("info".into()),
+        },
+    });
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch([Incoming::Event(snapshot), notify], window, cx);
+    });
+    let gathered = view.read_with(cx, |view, _| {
+        view.capture
+            .as_ref()
+            .map(|capture| (capture.id, capture.notices.len()))
+    });
+    assert_eq!(gathered, Some((1, 1)));
+}
+
 /// A tab beside the docked Agents panel, as the workspace's right sidebar
 /// shows it, with the Agents window's modal layer over both.
 struct DockHost {
