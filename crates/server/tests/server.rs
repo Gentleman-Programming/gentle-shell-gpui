@@ -7539,11 +7539,17 @@ fn phone_access_lets_in_only_the_owner_through_tailscale_serve() {
 #[test]
 fn phone_access_refuses_what_a_page_elsewhere_sends_and_reads_a_body_only_once_let_in() {
     let scratch = Scratch::new("webcsrf");
+    // A stand-in `tailscale` (#796): the fake owner is `me@example.com`
+    // (see `tailnet_status`), so a request naming `you@example.com` below
+    // is refused on every host, not by whatever the host's Tailscale says.
+    let tailscale = stand_in_tailscale(&scratch);
+    tailnet_status(&scratch, json!(null));
     let port = free_port();
     let started = scratch
         .command("start")
         .arg(format!("--web={port}"))
         .arg("--web-local")
+        .env("GENTLE_SHELL_TAILSCALE", &tailscale)
         .output()
         .unwrap();
     assert!(started.status.success(), "{started:?}");

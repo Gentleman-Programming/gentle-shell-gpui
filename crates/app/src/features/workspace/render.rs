@@ -1511,7 +1511,10 @@ pub(super) mod tests {
     }
 
     /// An empty vertical-tabs workspace under [`DragProbe`], its root focus
-    /// holding the keyboard as a real empty workspace does.
+    /// holding the keyboard as a real empty workspace does. The window is
+    /// deliberately wide (#796): a narrow fixture lets the responsive plan
+    /// compact the navigation, and the expanded sidebar's `+` is then not
+    /// rendered at all, which made the result depend on the host.
     fn probed_vertical_workspace(
         cx: &mut TestAppContext,
     ) -> (Entity<Workspace>, Rc<Cell<usize>>, VisualTestContext) {
@@ -1538,7 +1541,7 @@ pub(super) mod tests {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                 point(px(0.), px(0.)),
-                size(px(1000.), px(600.)),
+                size(px(2000.), px(600.)),
             ))),
             ..Default::default()
         };
