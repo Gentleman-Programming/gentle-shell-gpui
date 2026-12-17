@@ -2300,8 +2300,8 @@ mod tests {
             bundled: None,
         };
         let prompt = "line one\nline two secret-prompt-text\n";
-        let command = spec
-            .print_command_with_piped_stdin(["--print", "--no-session", "--no-tools"]);
+        let command =
+            spec.print_command_with_piped_stdin(["--print", "--no-session", "--no-tools"]);
         let args: Vec<_> = command.get_args().map(|a| a.to_string_lossy()).collect();
         assert_eq!(args, ["--print", "--no-session", "--no-tools"]);
         assert!(args.iter().all(|a| !a.contains('\n')));
@@ -2376,24 +2376,14 @@ mod tests {
         let script = "cat; printf 'diagnostics on stderr' >&2";
         let prompt = "asked line one\nasked line two\n";
         let discarded = spec
-            .run_print_with_stdin_prompt(
-                [script],
-                prompt,
-                Some(Duration::from_secs(10)),
-                false,
-            )
+            .run_print_with_stdin_prompt([script], prompt, Some(Duration::from_secs(10)), false)
             .unwrap()
             .unwrap();
         assert!(discarded.status.success());
         assert_eq!(discarded.stdout, prompt.as_bytes());
         assert!(discarded.stderr.is_empty());
         let captured = spec
-            .run_print_with_stdin_prompt(
-                [script],
-                prompt,
-                Some(Duration::from_secs(10)),
-                true,
-            )
+            .run_print_with_stdin_prompt([script], prompt, Some(Duration::from_secs(10)), true)
             .unwrap()
             .unwrap();
         assert!(captured.status.success());
