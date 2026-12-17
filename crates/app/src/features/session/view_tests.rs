@@ -8292,6 +8292,76 @@ fn a_link_that_is_not_a_web_page_opens_as_the_system_does(cx: &mut TestAppContex
     assert_eq!(cx.opened_url().as_deref(), Some("mailto:hello@example.com"));
 }
 
+/// A local file link in an answer opens as a path under the tab's
+/// folder, through the system opener. Handed to the URL opener as text
+/// (`./docs/example.md` is no URL) macOS answers Finder error -50 and
+/// nothing opens.
+#[gpui::test]
+fn a_local_file_link_opens_as_a_path_under_the_tab_folder(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Block, Item};
+
+    let dir = std::env::temp_dir().join(format!("gs-link-path-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("docs")).unwrap();
+    std::fs::write(dir.join("docs/example.md"), "# Example\n").unwrap();
+    let (view, cx) = rooted_tab(cx);
+    let file_url = format!("file://{}", dir.join("docs/example.md").display());
+    view.update_in(cx, |view, _, cx| {
+        view.cwd = dir.clone();
+        view.transcript.items.push(Item::Assistant {
+            blocks: vec![Block::Text(
+                "[Open document](./docs/example.md#example) first".into(),
+            )],
+            streaming: false,
+            error: None,
+        });
+        view.transcript.items.push(Item::Assistant {
+            blocks: vec![Block::Text(format!("[Again]({file_url}) then"))],
+            streaming: false,
+            error: None,
+        });
+        view.transcript.items.push(Item::Assistant {
+            blocks: vec![Block::Text("[Missing](./docs/missing.md) last".into())],
+            streaming: false,
+            error: None,
+        });
+        view.sync_view(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let click = |cx: &mut VisualTestContext, block: usize| {
+        // `debug_bounds` takes a `'static` selector.
+        let selector = format!("answer-{block}-0").leak() as &'static str;
+        let answer = cx.debug_bounds(selector).expect("answer drawn");
+        let link = point(answer.left() + px(12.), answer.top() + px(8.));
+        cx.simulate_click(link, Modifiers::none());
+    };
+    click(cx, 0);
+    assert_eq!(
+        cx.opened_path(),
+        Some(dir.join("docs/example.md")),
+        "a relative file link opens the file under the tab's folder"
+    );
+    assert_eq!(cx.opened_url(), None, "a path is not opened as a URL");
+    click(cx, 1);
+    assert_eq!(
+        cx.opened_path(),
+        Some(dir.join("docs/example.md")),
+        "a file:// link opens the same file"
+    );
+    assert_eq!(cx.opened_url(), None, "a file path is not opened as a URL");
+    click(cx, 2);
+    assert_eq!(
+        cx.opened_path(),
+        Some(dir.join("docs/example.md")),
+        "a link to a missing file opens nothing new"
+    );
+    assert_eq!(cx.opened_url(), None, "a missing file is not a URL either");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A path in an answer keeps its own right-click menu while text is
 /// selected: the click on it opens the path's menu, not the answer's Copy.
 #[gpui::test]

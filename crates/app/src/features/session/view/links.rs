@@ -8,6 +8,8 @@
 //! button is released, after the answer's selection menu has already
 //! looked for something to offer.
 
+use std::path::{Path, PathBuf};
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
@@ -28,8 +30,9 @@ pub(in crate::features::session) struct LinkMenu {
 /// The answer text's link handler: a secondary click opens the link menu,
 /// any other the link (a middle click too, as the text does by default). A
 /// web page goes where the pages agents open go: a card in the app, shown
-/// at once, or the browser outside it. Anything else (`mailto:`, a file)
-/// opens as the system does.
+/// at once, or the browser outside it. A local file opens as a path,
+/// through the system opener ([`local_link_path`]); anything else
+/// (`mailto:`, …) opens as the system does.
 pub(super) fn on_link_click(
     view: WeakEntity<SessionView>,
 ) -> impl Fn(&SharedString, &ClickEvent, &mut Window, &mut App) + Send + Sync + 'static {
@@ -40,13 +43,24 @@ pub(super) fn on_link_click(
                 this.open_link_menu(url, position, window, cx)
             });
         } else if event.standard_click() || event.is_middle_click() {
-            if !gentle_core::web_browsers::is_web_url(url) {
-                cx.open_url(url);
-            } else if external::agent_pages(cx).outside() {
-                external::open(url, cx);
+            if gentle_core::web_browsers::is_web_url(url) {
+                if external::agent_pages(cx).outside() {
+                    external::open(url, cx);
+                } else {
+                    let url = url.to_string();
+                    let _ = view.update(cx, |_, cx| cx.emit(SessionEvent::OpenWeb(url)));
+                }
             } else {
                 let url = url.to_string();
-                let _ = view.update(cx, |_, cx| cx.emit(SessionEvent::OpenWeb(url)));
+                let _ = view.update(cx, |this, cx| {
+                    if let Some(path) = local_link_path(&url, this.cwd()) {
+                        if path.exists() {
+                            cx.open_with_system(&path);
+                        }
+                    } else if has_scheme(&url) {
+                        cx.open_url(&url);
+                    }
+                });
             }
         }
     }
@@ -119,4 +133,62 @@ impl SessionView {
             .into_any_element(),
         )
     }
+}
+
+/// A clicked link as a local place, relative ones against the tab's
+/// folder (`./docs/example.md`, `/abs/path`, `file://…`), as the file
+/// viewer's preview links resolve theirs. The system opener takes a
+/// path: the link's text handed to it as a URL is malformed, and macOS
+/// answers with Finder error -50 instead of opening anything. `None`
+/// for a URL with a scheme (`mailto:`, …), which stays a URL, and for
+/// a bare anchor, which goes nowhere. A fragment or query is not part
+/// of the place.
+fn local_link_path(url: &str, cwd: &Path) -> Option<PathBuf> {
+    let url = url.trim();
+    let rest = match url.strip_prefix("file://") {
+        Some(rest) => rest,
+        None if has_scheme(url) => return None,
+        None => url,
+    };
+    let end = rest.find(['?', '#']).unwrap_or(rest.len());
+    let path = percent_decode(&rest[..end]);
+    // An absolute path replaces `cwd`.
+    (!path.is_empty()).then(|| cwd.join(path))
+}
+
+/// `url` starts with a URL scheme (`https:`, `mailto:`). A single letter
+/// is a Windows drive, not a scheme.
+fn has_scheme(url: &str) -> bool {
+    let Some((scheme, _)) = url.split_once(':') else {
+        return false;
+    };
+    scheme.len() > 1
+        && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+/// `%XX` escapes decoded; text that doesn't decode to UTF-8 stays as is.
+fn percent_decode(text: &str) -> String {
+    if !text.contains('%') {
+        return text.to_string();
+    }
+    let hex = |b: Option<&u8>| b.and_then(|b| char::from(*b).to_digit(16));
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match (bytes[i], hex(bytes.get(i + 1)), hex(bytes.get(i + 2))) {
+            (b'%', Some(high), Some(low)) => {
+                out.push((high * 16 + low) as u8);
+                i += 3;
+            }
+            (byte, _, _) => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
 }
