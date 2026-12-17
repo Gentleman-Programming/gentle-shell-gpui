@@ -328,6 +328,82 @@ fn notices_say_what_happened() {
     );
 }
 
+const LEGACY_ENTRY_PATH: &str = "applications/gentle-shell-gpui.desktop";
+const APP_ID_ENTRY_PATH: &str = "applications/dev.gentle-shell.gpui.desktop";
+
+#[test]
+fn install_lands_at_app_id_desktop_entry_path() {
+    let root = DataHome::new();
+    let exe = root.exe("Gentle Shell");
+    change(&root.0, Some(&exe), true).unwrap();
+    let entry = root.0.join(APP_ID_ENTRY_PATH);
+    assert_eq!(
+        fs::read_to_string(&entry).unwrap(),
+        launcher(TEMPLATE, &exe).unwrap()
+    );
+}
+
+#[test]
+fn managed_legacy_entry_is_removed_on_install() {
+    // Marked legacy from current template, marked legacy from v1, and the
+    // historical unmarked render for this exe are all ours to migrate.
+    for make in 0..3 {
+        let root = DataHome::new();
+        let exe = root.exe("Gentle Shell");
+        let legacy_path = root.0.join(LEGACY_ENTRY_PATH);
+        fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
+        let bytes = match make {
+            0 => launcher(TEMPLATE, &exe).unwrap(),
+            1 => launcher(include_str!("launcher-v1.desktop"), &exe).unwrap(),
+            _ => {
+                let generated = render_launcher(TEMPLATE, exe.to_str().unwrap(), false);
+                generated.split_once('\n').unwrap().1.to_owned()
+            }
+        };
+        fs::write(&legacy_path, &bytes).unwrap();
+        change(&root.0, Some(&exe), true).unwrap();
+        assert!(!legacy_path.exists(), "legacy entry {make} must be removed");
+        assert!(root.0.join(APP_ID_ENTRY_PATH).is_file());
+    }
+}
+
+#[test]
+fn foreign_legacy_entry_conflicts_and_is_preserved_without_installing() {
+    let root = DataHome::new();
+    let exe = root.exe("Gentle Shell");
+    let legacy_path = root.0.join(LEGACY_ENTRY_PATH);
+    fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
+    let foreign = launcher(TEMPLATE, &exe)
+        .unwrap()
+        .replace("Name=Gentle Shell", "Name=Custom Shell");
+    fs::write(&legacy_path, &foreign).unwrap();
+    for install in [true, false] {
+        let err = change(&root.0, Some(&exe), install).unwrap_err();
+        assert_eq!(err.to_string(), conflict(&legacy_path).to_string());
+        assert_eq!(fs::read_to_string(&legacy_path).unwrap(), foreign);
+        assert!(!root.0.join(APP_ID_ENTRY_PATH).exists());
+        assert!(!root.0.join(ICON).exists());
+    }
+}
+
+#[test]
+fn remove_deletes_new_and_managed_legacy_entries_leaving_foreign_files() {
+    let root = DataHome::new();
+    let exe = root.exe("Gentle Shell");
+    change(&root.0, Some(&exe), true).unwrap();
+    let entry = root.0.join(APP_ID_ENTRY_PATH);
+    assert!(entry.is_file());
+    let legacy_path = root.0.join(LEGACY_ENTRY_PATH);
+    fs::write(&legacy_path, launcher(TEMPLATE, &exe).unwrap()).unwrap();
+    let foreign = root.0.join("applications/other.desktop");
+    fs::write(&foreign, "unrelated").unwrap();
+    change(&root.0, None, false).unwrap();
+    assert!(!entry.exists());
+    assert!(!legacy_path.exists());
+    assert!(!root.0.join(ICON).exists());
+    assert_eq!(fs::read(&foreign).unwrap(), b"unrelated");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_failed_cache_refresh_travels_beside_the_notice() {

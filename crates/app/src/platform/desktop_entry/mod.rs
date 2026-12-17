@@ -4,9 +4,13 @@ use std::{fs, io, path::Path};
 mod transaction;
 use transaction::Update;
 
-const ENTRY: &str = "applications/gentle-shell-gpui.desktop";
+const ENTRY: &str = "applications/dev.gentle-shell.gpui.desktop";
+/// Pre-#714 install name. An owned entry left there is migrated away; a
+/// foreign file there blocks the change instead of being replaced.
+const LEGACY_ENTRY: &str = "applications/gentle-shell-gpui.desktop";
 const ICON: &str = "icons/hicolor/512x512/apps/gentle-shell-gpui.png";
-const TEMPLATE: &str = include_str!("../../../../../packaging/linux/gentle-shell-gpui.desktop");
+const TEMPLATE: &str =
+    include_str!("../../../../../packaging/linux/dev.gentle-shell.gpui.desktop");
 const ICON_BYTES: &[u8] = include_bytes!("../../../../../packaging/icons/icon-512.png");
 // Keep the original bundle frozen, just like launcher-v1.desktop. Ownership
 // requires an exact match to a marked release, not merely a PNG with the marker.
@@ -113,9 +117,11 @@ fn change_with_assets(
         None
     };
     let entry_path = data.join(ENTRY);
+    let legacy_path = data.join(LEGACY_ENTRY);
     let icon_path = data.join(ICON);
     let icon = marked_icon(bundle);
     let previous_entry = existing(&entry_path)?;
+    let previous_legacy = existing(&legacy_path)?;
     let previous_icon = existing(&icon_path)?;
 
     let mut outcome = Change::Applied;
@@ -125,17 +131,21 @@ fn change_with_assets(
     {
         // Match the historical unmarked output for this executable only. It
         // may belong to the user: leave it unchanged on both install and remove.
-        let matches_unmarked = exe
-            .filter(|p| p.is_absolute())
-            .and_then(Path::to_str)
-            .filter(|p| !p.contains(['%', '\n', '\r']))
-            .map(|p| render_launcher(template, p, false))
-            .is_some_and(|entry| entry.split_once('\n').unwrap().1.as_bytes() == previous);
-        if !matches_unmarked {
+        if !matches_unmarked(template, exe, previous) {
             return Err(conflict(&entry_path));
         }
         outcome = Change::PreservedUnmarked;
     }
+    // A legacy entry is ours only when it is a marked render (current
+    // template or the frozen v1) or the unmarked render for this
+    // executable. Anything else conflicts before any update is applied,
+    // so it stays untouched and no duplicate install is left behind.
+    let owned_legacy = match previous_legacy.as_deref() {
+        None => false,
+        Some(bytes) if managed_entry(template, bytes) => true,
+        Some(bytes) if matches_unmarked(template, exe, bytes) => true,
+        Some(_) => return Err(conflict(&legacy_path)),
+    };
     let previous_icon = previous_icon.as_deref();
     let owned_icon = match previous_icon {
         None => false,
@@ -158,7 +168,21 @@ fn change_with_assets(
                 Some(generated.as_bytes()),
             )?);
         }
+        if owned_legacy {
+            updates.push(Update::prepare(
+                &legacy_path,
+                previous_legacy.as_deref(),
+                None,
+            )?);
+        }
     } else {
+        if owned_legacy {
+            updates.push(Update::prepare(
+                &legacy_path,
+                previous_legacy.as_deref(),
+                None,
+            )?);
+        }
         if let Some(previous) = previous_entry.filter(|_| owned_destination) {
             updates.push(Update::prepare(&entry_path, Some(previous), None)?);
         }
@@ -197,6 +221,14 @@ fn finish(change: Change, install: bool, refresh: Result<(), String>) -> Outcome
         key,
         refresh_error: refresh.err(),
     }
+}
+
+fn matches_unmarked(template: &str, exe: Option<&Path>, previous: &[u8]) -> bool {
+    exe.filter(|p| p.is_absolute())
+        .and_then(Path::to_str)
+        .filter(|p| !p.contains(['%', '\n', '\r']))
+        .map(|p| render_launcher(template, p, false))
+        .is_some_and(|entry| entry.split_once('\n').unwrap().1.as_bytes() == previous)
 }
 
 fn managed_entry(template: &str, bytes: &[u8]) -> bool {
