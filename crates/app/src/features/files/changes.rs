@@ -1974,6 +1974,7 @@ fn generate_message(toplevel: &Folder) -> Result<(String, String), String> {
             ["--print", "--no-session", "--no-tools"],
             &prompt,
             None,
+            true,
         )
         .map_err(|e| {
             if e.kind() == std::io::ErrorKind::InvalidInput {

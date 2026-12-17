@@ -152,23 +152,28 @@ impl LaunchSpec {
 
     /// Run [`Self::print_command_with_piped_stdin`] with `prompt` as the
     /// child's piped stdin (Pi's first prompt under `--print`) and
-    /// capture its stdout and stderr, like `Command::output` but with an
-    /// optional deadline: past `timeout` the child is killed and the run
-    /// is `Ok(None)`, as in [`output_within`]; `None` waits without a
-    /// deadline, as `Command::output` does. The prompt is written from
-    /// its own thread while both output pipes are drained on theirs, so
-    /// a prompt (or reply) larger than a pipe buffer cannot deadlock
-    /// against a full stdout. A spawn failure is the `Err` (an
-    /// [`std::io::ErrorKind::InvalidInput`] from a batch launcher keeps
-    /// its kind for the caller to map).
+    /// capture its stdout, like `Command::output` but with an optional
+    /// deadline: past `timeout` the child is killed and the run is
+    /// `Ok(None)`, as in [`output_within`]; `None` waits without a
+    /// deadline, as `Command::output` does. Stderr is captured into the
+    /// returned [`Output`](std::process::Output) only when
+    /// `capture_stderr`; otherwise it goes to the null sink, so a
+    /// launcher's diagnostics the caller discards (the automatic title
+    /// run) never accumulate in this process's memory. The prompt is
+    /// written from its own thread while the output pipes are drained
+    /// on theirs, so a prompt (or reply) larger than a pipe buffer
+    /// cannot deadlock against a full stdout. A spawn failure is the
+    /// `Err` (an [`std::io::ErrorKind::InvalidInput`] from a batch
+    /// launcher keeps its kind for the caller to map).
     pub fn run_print_with_stdin_prompt<S: AsRef<OsStr>>(
         &self,
         sub: impl IntoIterator<Item = S>,
         prompt: &str,
         timeout: Option<Duration>,
+        capture_stderr: bool,
     ) -> std::io::Result<Option<std::process::Output>> {
         let mut command = self.print_command_with_piped_stdin(sub);
-        run_captured_with_stdin(&mut command, prompt.as_bytes(), timeout)
+        run_captured_with_stdin(&mut command, prompt.as_bytes(), timeout, capture_stderr)
     }
 
     /// Start the RPC backend this spec describes once, with no session and
@@ -1653,17 +1658,20 @@ pub fn output_within(
     Some((status.success(), String::from_utf8_lossy(&out).into_owned()))
 }
 
-/// Run `command` (stdin already piped by the caller) with stdout and
-/// stderr piped and captured, writing `prompt` to its stdin from a
-/// thread, and return what it printed; `Ok(None)` when it outlives
-/// `timeout` (it is killed then), as [`output_within`]. Deadline, drain
-/// grace and busy-spawn retry are [`output_within`]'s; the writer thread
-/// is what a stdin prompt adds, so a prompt larger than the stdin pipe
-/// buffer is written while the readers drain stdout, not before them.
+/// Run `command` (stdin already piped by the caller) with stdout piped
+/// and captured — and stderr likewise, unless `capture_stderr` sends it
+/// to the null sink instead of buffering it here — writing `prompt` to
+/// its stdin from a thread, and return what it printed; `Ok(None)` when
+/// it outlives `timeout` (it is killed then), as [`output_within`].
+/// Deadline, drain grace and busy-spawn retry are [`output_within`]'s;
+/// the writer thread is what a stdin prompt adds, so a prompt larger
+/// than the stdin pipe buffer is written while the readers drain
+/// stdout, not before them.
 fn run_captured_with_stdin(
     command: &mut std::process::Command,
     prompt: &[u8],
     timeout: Option<Duration>,
+    capture_stderr: bool,
 ) -> std::io::Result<Option<std::process::Output>> {
     use std::io::Write as _;
     use std::sync::mpsc::{self, RecvTimeoutError};
@@ -1672,11 +1680,16 @@ fn run_captured_with_stdin(
     let started = Instant::now();
     let deadline = timeout.map(|timeout| started + timeout);
     let spawn_by = deadline.unwrap_or_else(|| started + BUSY_SPAWN_GRACE);
+    let stderr_stdio = if capture_stderr {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    };
     let mut child = spawn_retrying_busy(
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped()),
+            .stderr(stderr_stdio),
         spawn_by,
     )?;
     // A run killed at its deadline may leave processes it started; they end
@@ -1702,14 +1715,18 @@ fn run_captured_with_stdin(
             "child stdout unavailable",
         ));
     };
-    spawn_reader(stdout, false, tx.clone());
-    let Some(stderr) = child.stderr.take() else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::BrokenPipe,
-            "child stderr unavailable",
-        ));
-    };
-    spawn_reader(stderr, true, tx);
+    if capture_stderr {
+        spawn_reader(stdout, false, tx.clone());
+        let Some(stderr) = child.stderr.take() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "child stderr unavailable",
+            ));
+        };
+        spawn_reader(stderr, true, tx);
+    } else {
+        spawn_reader(stdout, false, tx);
+    }
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let mut exited: Option<(std::process::ExitStatus, Instant)> = None;
@@ -2272,7 +2289,7 @@ mod tests {
         };
         let prompt = "prompt line\n".repeat(20_000);
         let out = spec
-            .run_print_with_stdin_prompt(["cat"], &prompt, Some(Duration::from_secs(10)))
+            .run_print_with_stdin_prompt(["cat"], &prompt, Some(Duration::from_secs(10)), true)
             .unwrap()
             .unwrap();
         assert!(out.status.success());
@@ -2298,10 +2315,54 @@ mod tests {
                 ["sleep 30"],
                 "ignored prompt\n",
                 Some(Duration::from_millis(300)),
+                false,
             )
             .unwrap();
         assert!(out.is_none());
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// A run that does not need stderr discards it at the OS sink instead
+    /// of buffering it here: a talkative launcher's diagnostics (the
+    /// automatic title run's, discarded since before stdin prompts)
+    /// never accumulate in this process's memory. Capturing it, when
+    /// asked, still returns it as before.
+    #[test]
+    fn a_stdin_prompt_run_can_discard_stderr_instead_of_buffering_it() {
+        let spec = LaunchSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into()],
+            cwd: PathBuf::from("/tmp"),
+            env: Vec::new(),
+            launcher: "/bin/sh".into(),
+            bundled: None,
+        };
+        let script = "cat; printf 'diagnostics on stderr' >&2";
+        let prompt = "asked line one\nasked line two\n";
+        let discarded = spec
+            .run_print_with_stdin_prompt(
+                [script],
+                prompt,
+                Some(Duration::from_secs(10)),
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(discarded.status.success());
+        assert_eq!(discarded.stdout, prompt.as_bytes());
+        assert!(discarded.stderr.is_empty());
+        let captured = spec
+            .run_print_with_stdin_prompt(
+                [script],
+                prompt,
+                Some(Duration::from_secs(10)),
+                true,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(captured.status.success());
+        assert_eq!(captured.stdout, prompt.as_bytes());
+        assert_eq!(captured.stderr, b"diagnostics on stderr");
     }
 
     /// The tab's variables (the design canvas's browser switch among them)

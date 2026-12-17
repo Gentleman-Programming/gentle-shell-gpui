@@ -2051,9 +2051,10 @@ fn title_reply(cwd: &std::path::Path, model: Option<&str>, asked: &str) -> Optio
     }
     // The prompt goes on stdin, never argv: as an argument a multi-line
     // first prompt is rejected by std's Windows batch-file escaper for
-    // the `.cmd` launcher, which silently left the tab untitled.
+    // the `.cmd` launcher, which silently left the tab untitled. Stderr
+    // is discarded at the null sink, as before: only stdout is read.
     let out = spec
-        .run_print_with_stdin_prompt(args, asked, Some(TITLE_TIMEOUT))
+        .run_print_with_stdin_prompt(args, asked, Some(TITLE_TIMEOUT), false)
         .ok()
         .flatten()?;
     out.status
