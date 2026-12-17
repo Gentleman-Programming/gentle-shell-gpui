@@ -118,14 +118,30 @@ fn label_host(after_scheme: &str) -> &str {
         .trim_end_matches(|c: char| {
             matches!(
                 c,
-                ')' | ',' | '.' | ';' | '!' | '?' | '\'' | '"' | ']' | '>'
-            ) || matches!(
-                c as u32,
-                0x3000..=0x303F
-                    | 0xFF01..=0xFF0F
-                    | 0xFF1A..=0xFF20
-                    | 0xFF3B..=0xFF40
-                    | 0xFF5B..=0xFF65
+                ')' | ']'
+                    | '>'
+                    | ','
+                    | '.'
+                    | ';'
+                    | ':'
+                    | '!'
+                    | '?'
+                    | '\''
+                    | '"'
+                    | '、'
+                    | '。'
+                    | '，'
+                    | '．'
+                    | '：'
+                    | '；'
+                    | '！'
+                    | '？'
+                    | '」'
+                    | '』'
+                    | '）'
+                    | '】'
+                    | '〉'
+                    | '》'
             )
         })
 }
@@ -523,15 +539,30 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<FoundLi
                 }
             }
             // Every `://` the label shows, lowercased, names a host:
-            // the first one in each whitespace-delimited word, read the
-            // way `http_host` reads one — the later ones in a word
-            // belong to the path the first already vouched for.
+            // the first one in each word, read the way `http_host`
+            // reads one — the later ones in a word belong to the path
+            // the first already vouched for. A word ends at whitespace
+            // and at any character that is neither ASCII graphic nor
+            // a letter or number — a Braille blank or a `│` divider
+            // sets two URLs apart the way a space does — while a
+            // letter or number that is not ASCII graphic (U+3007
+            // `〇`) is a hostname character: it stays in its word,
+            // the trim never strips it, and the host it sits in is
+            // not the destination's. A fully qualified hostname
+            // ends in the DNS root dot, so one trailing `.` leaves
+            // both hosts before they are compared.
             let dest_host = http_host(destination);
+            let dest = dest_host
+                .as_deref()
+                .map(|h| h.strip_suffix('.').unwrap_or(h));
             let lower = label.to_ascii_lowercase();
-            for word in lower.split_whitespace() {
+            for word in lower.split(|c: char| {
+                c.is_whitespace() || (!c.is_ascii_graphic() && !c.is_alphanumeric())
+            }) {
                 let Some(at) = word.find("://") else { continue };
                 let host = label_host(&word[at + 3..]);
-                if host.is_empty() || Some(host) != dest_host.as_deref() {
+                let host = host.strip_suffix('.').unwrap_or(host);
+                if host.is_empty() || Some(host) != dest {
                     return None;
                 }
             }
@@ -1098,6 +1129,54 @@ mod tests {
                 Some("https://app.test/x"),
                 "{col}"
             );
+        }
+    }
+
+    #[test]
+    fn a_braille_blank_run_separates_label_words() {
+        // U+2800 paints no blank and is no whitespace, so the row
+        // shows two URLs set apart; a word ends at anything the
+        // terminal cannot print as ASCII graphic, so the second URL
+        // is its own word and names its own host.
+        let label = "a://evil.test/\u{2800}\u{2800}\u{2800}https://good.bank/login";
+        let term = terminal(&osc("https://evil.test/", label), 120);
+        for col in 0..label.chars().count() {
+            assert_eq!(at(&term, 0, col), None, "{col}");
+        }
+    }
+
+    #[test]
+    fn a_visual_divider_separates_label_words() {
+        // The URLs read as two — a `\u{2502}` divider is no ASCII
+        // graphic — so the second one must name the destination too;
+        // the port on the first is not part of its host.
+        let label = "https://dest.test:443\u{2502}https://other.test/";
+        let term = terminal(&osc("https://dest.test/", label), 120);
+        for col in 0..label.chars().count() {
+            assert_eq!(at(&term, 0, col), None, "{col}");
+        }
+    }
+
+    #[test]
+    fn an_ideographic_number_zero_is_part_of_the_host() {
+        // U+3007 `\u{3007}` is a hostname character, not prose
+        // punctuation, so the host it ends is not the destination's.
+        let label = "https://dest.test\u{3007}/";
+        let term = terminal(&osc("https://dest.test/", label), 120);
+        for col in 0..label.chars().count() {
+            assert_eq!(at(&term, 0, col), None, "{col}");
+        }
+    }
+
+    #[test]
+    fn a_trailing_dns_root_dot_opens_its_own_label() {
+        // A fully qualified hostname ends in the DNS root dot: the
+        // same host with it as without, on either side of the
+        // comparison.
+        let label = "https://example.test./";
+        let term = terminal(&osc(label, label), 120);
+        for col in 0..label.chars().count() {
+            assert_eq!(at(&term, 0, col).as_deref(), Some(label), "{col}");
         }
     }
 
