@@ -90,6 +90,7 @@ fn existing(path: &Path) -> io::Result<Option<Vec<u8>>> {
     }
 }
 
+#[derive(Debug)]
 enum Change {
     Applied,
     /// Everything was already in the requested state; nothing was written.
