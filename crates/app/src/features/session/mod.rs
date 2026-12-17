@@ -363,6 +363,10 @@ pub struct SessionView {
     _provisional: Task<()>,
     /// Starts the backend once setup stops installing (`start_after_setup`).
     _after_setup: Task<()>,
+    /// Watches this computer's Engram after a start that found it down (or
+    /// an attached backend whose status says memory is disabled), and
+    /// reloads once it answers (`engram_watch`).
+    _engram_watch: Task<()>,
     _subscriptions: Vec<Subscription>,
     /// View-only state: live timers, the prompt in flight, picker highlights.
     live: view::Live,
@@ -642,6 +646,7 @@ impl SessionView {
             _preload: Task::ready(()),
             _provisional: Task::ready(()),
             _after_setup: Task::ready(()),
+            _engram_watch: Task::ready(()),
             _subscriptions: subscriptions,
             live: view::Live::default(),
             model_search,

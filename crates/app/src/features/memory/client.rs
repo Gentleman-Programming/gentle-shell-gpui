@@ -116,6 +116,19 @@ pub(super) fn current_project(folder: &Folder, words: &Words) -> Result<Option<S
         .map(str::to_string))
 }
 
+/// Whether this computer's Engram answers at all: the reachability probe
+/// a session watcher polls after its backend started while Engram was
+/// down. The error's words are discarded, so they are left empty.
+pub(crate) fn reachable(folder: &Folder) -> bool {
+    let words = Words {
+        not_running: String::new(),
+        no_answer: String::new(),
+        answered: String::new(),
+        without_json: String::new(),
+    };
+    current_project(folder, &words).is_ok()
+}
+
 /// The `shown` newest observations for an empty search, else `/search`'s best
 /// matches, and whether Engram holds more to browse. Neither route takes an
 /// offset; `/search` also stops at Engram's result cap, so only the empty
@@ -298,6 +311,33 @@ mod tests {
             return;
         }
         run_apart(TEST, &format!("http://127.0.0.1:{}", nothing_listening()));
+    }
+
+    /// The reachability probe the session watcher uses: nothing listening
+    /// means unreachable.
+    #[test]
+    fn unreachable_when_nothing_listens() {
+        const TEST: &str = "features::memory::client::tests::unreachable_when_nothing_listens";
+        if std::env::var_os(CHILD).is_some() {
+            let folder = Folder::here(std::env::temp_dir());
+            assert!(!super::reachable(&folder));
+            return;
+        }
+        run_apart(TEST, &format!("http://127.0.0.1:{}", nothing_listening()));
+    }
+
+    /// The reachability probe the session watcher uses: an answering
+    /// Engram means reachable.
+    #[test]
+    fn reachable_when_engram_answers() {
+        const TEST: &str = "features::memory::client::tests::reachable_when_engram_answers";
+        if std::env::var_os(CHILD).is_some() {
+            let folder = Folder::here(std::env::temp_dir());
+            assert!(super::reachable(&folder));
+            return;
+        }
+        let (engram, _) = listening();
+        run_apart(TEST, &format!("http://127.0.0.1:{engram}"));
     }
 
     /// This computer's Engram is asked at `ENGRAM_URL` (trimmed as the

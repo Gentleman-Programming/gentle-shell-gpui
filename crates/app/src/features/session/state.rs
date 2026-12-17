@@ -134,6 +134,12 @@ pub(super) struct Backend {
     pub(super) launching_session: Option<PathBuf>,
     /// A new Gentle Shell was installed mid-turn: restart on it once idle.
     pub(super) restart_pending: bool,
+    /// Engram was probed since this start (`engram_probed`), and was
+    /// unreachable then (`engram_down_at_start`): the watcher reloads once
+    /// it answers, so a backend started while Engram was down picks its
+    /// tools up without a manual `/reload` (issue #1245). Reset by every start.
+    pub(super) engram_probed: bool,
+    pub(super) engram_down_at_start: bool,
     /// How far its last start got, for the diagnostics.
     pub(super) startup: crate::features::diagnostics::StartupClock,
     /// The resumed conversation, read from its session file while the
@@ -183,6 +189,8 @@ impl Backend {
             pending_session: None,
             launching_session: None,
             restart_pending: false,
+            engram_probed: false,
+            engram_down_at_start: false,
             startup: Default::default(),
             preload: Preload::Off,
         }

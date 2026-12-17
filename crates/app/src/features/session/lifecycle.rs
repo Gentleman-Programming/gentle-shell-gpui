@@ -26,6 +26,43 @@ use gentle_core::transcript::{NoticeLevel, Transcript};
 /// How often a tab waiting for setup looks whether it is done.
 const SETUP_POLL: Duration = Duration::from_millis(500);
 
+/// How often the Engram watcher re-probes while Engram is down: one loopback
+/// GET per local tab that started while it was unreachable, none at all
+/// for tabs that started with it up.
+const ENGRAM_POLL: Duration = Duration::from_secs(20);
+
+/// How often the Engram watcher re-checks while its backend is starting.
+const ENGRAM_READY_POLL: Duration = Duration::from_secs(1);
+
+/// Whether a probe answer means this tab's backend should reload now:
+/// Engram answers, and it was down at this start or the backend's stored
+/// status says its memory tools are disabled (an attached backend this tab
+/// never started, spawned while Engram was down).
+fn engram_reload_due(down_at_start: bool, memory_disabled: bool, reachable: bool) -> bool {
+    reachable && (down_at_start || memory_disabled)
+}
+
+/// Whether the extension statuses say Engram's tools are disabled: the
+/// stored `engram` status text gentle-engram sets when its server was
+/// unreachable at load (`\u{1f9e0} memory disabled`, core's `status_target`
+/// doc). No other key or text counts.
+fn memory_disabled(statuses: &std::collections::BTreeMap<String, String>) -> bool {
+    statuses
+        .get("engram")
+        .is_some_and(|status| status.contains("memory disabled"))
+}
+
+/// What one Engram watcher step does next.
+enum EngramProbe {
+    /// Probe this folder's Engram now.
+    Probe(crate::features::backend::Folder),
+    /// The backend is still starting: check again shortly.
+    Wait,
+    /// Nothing left to watch: not a local tab, the backend stopped, or it
+    /// probed reachable with active tools.
+    Stop,
+}
+
 /// What a `reload_credentials` answer means for the tab.
 #[derive(Debug, PartialEq, Eq)]
 enum Settled {
@@ -323,6 +360,106 @@ impl SessionView {
         self.in_window(cx, |this, window, cx| this.restart_backend(window, cx));
     }
 
+    /// Whether this tab's Engram is this computer's, on loopback: not a
+    /// tab following another machine's session, and not a WSL or command
+    /// backend (whose Engram is not the one the probe would ask).
+    fn engram_local(&self) -> bool {
+        self.remote.is_none()
+            && !matches!(
+                self.runs_on,
+                Some(
+                    gentle_core::backend::Backend::Wsl { .. }
+                        | gentle_core::backend::Backend::Command { .. }
+                )
+            )
+    }
+
+    /// One watcher step's probe decision: probe only a ready local backend
+    /// that has not answered reachable with active tools yet.
+    fn engram_probe_input(&self) -> EngramProbe {
+        if !self.engram_local() {
+            return EngramProbe::Stop;
+        }
+        match &self.backend.status {
+            BackendStatus::Ready(_) => {
+                if self.backend.engram_probed
+                    && !self.backend.engram_down_at_start
+                    && !memory_disabled(&self.extension.statuses)
+                {
+                    EngramProbe::Stop
+                } else {
+                    EngramProbe::Probe(crate::features::backend::Folder::here(self.cwd.clone()))
+                }
+            }
+            BackendStatus::Starting => EngramProbe::Wait,
+            _ => EngramProbe::Stop,
+        }
+    }
+
+    /// Apply one probe answer. The first answer since the start seeds
+    /// whether Engram was down then; a due answer (`engram_reload_due`)
+    /// clears that and reloads through the usual `/reload` path (deferred
+    /// mid-turn, a fresh backend that re-probes at its own load). Returns
+    /// whether the watcher should keep watching.
+    fn engram_apply_probe(
+        &mut self,
+        reachable: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.backend.engram_probed {
+            self.backend.engram_probed = true;
+            self.backend.engram_down_at_start = !reachable;
+        }
+        if engram_reload_due(
+            self.backend.engram_down_at_start,
+            memory_disabled(&self.extension.statuses),
+            reachable,
+        ) {
+            self.backend.engram_down_at_start = false;
+            self.reload(cx);
+            return false;
+        }
+        !(self.backend.engram_probed
+            && !self.backend.engram_down_at_start
+            && !memory_disabled(&self.extension.statuses))
+    }
+
+    /// Watch this computer's Engram after a start: probe until a backend
+    /// that started while it was down (or whose stored status says its
+    /// memory tools are disabled) can reload onto it now being reachable,
+    /// then stop. A backend that started with Engram up seeds that on its
+    /// first probe and stops without reloading.
+    fn engram_watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.engram_local() {
+            return;
+        }
+        self._engram_watch = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let folder = match this.update_in(cx, |this, _, _| this.engram_probe_input()) {
+                    Ok(EngramProbe::Probe(folder)) => folder,
+                    Ok(EngramProbe::Wait) => {
+                        cx.background_executor().timer(ENGRAM_READY_POLL).await;
+                        continue;
+                    }
+                    _ => return,
+                };
+                let reachable = cx
+                    .background_executor()
+                    .spawn(async move { crate::features::memory::client::reachable(&folder) })
+                    .await;
+                match this.update_in(cx, |this, window, cx| {
+                    this.engram_apply_probe(reachable, window, cx)
+                }) {
+                    Ok(true) => {
+                        cx.background_executor().timer(ENGRAM_POLL).await;
+                    }
+                    _ => return,
+                }
+            }
+        });
+    }
+
     /// Switch this session to `mode`. When the backend offers
     /// `set_permission_mode`, the picker's selection is the consent and the
     /// request switches the live session over RPC (`persist: true`); the
@@ -456,6 +593,10 @@ impl SessionView {
         self.backend.started = true;
         self.backend.status = BackendStatus::Starting;
         self.backend.launching_session = None;
+        // This start's Engram reachability is unprobed again: the watcher
+        // seeds it from its first probe and reloads once Engram answers.
+        self.backend.engram_probed = false;
+        self.backend.engram_down_at_start = false;
         self.history.clear();
         self.awaiting_workspace_snapshot = false;
         self.reconnecting = false;
@@ -464,6 +605,7 @@ impl SessionView {
             inert.0.set(inert.0.get() + 1);
             return;
         }
+        self.engram_watch(window, cx);
         // Asked again of the new backend: until it answers, the tab runs no
         // known version.
         self.backend.version = None;
@@ -1159,6 +1301,136 @@ mod tests {
                 truncated: false,
             },
         })
+    }
+
+    /// Engram unreachable when the backend started (or its stored status
+    /// says memory is disabled on an attached backend) and reachable now:
+    /// reload once. Reachable at start with no disabled status, or still
+    /// unreachable: never.
+    #[test]
+    fn engram_reload_due_covers_down_at_start_and_attached_disabled() {
+        use super::engram_reload_due;
+        // Down at start, up now: due. Still down: not due.
+        assert!(engram_reload_due(true, false, true));
+        assert!(!engram_reload_due(true, false, false));
+        // Attached backend whose status says disabled, server up: due.
+        assert!(engram_reload_due(false, true, true));
+        assert!(!engram_reload_due(false, true, false));
+        // Up at start, tools active: unchanged, never due.
+        assert!(!engram_reload_due(false, false, true));
+        assert!(!engram_reload_due(false, false, false));
+    }
+
+    /// Only the extension's own stored `engram` status saying memory is
+    /// disabled counts; a ready status or another key's text does not.
+    #[test]
+    fn memory_disabled_reads_the_stored_engram_status() {
+        use super::memory_disabled;
+        use std::collections::BTreeMap;
+        let disabled: BTreeMap<String, String> = [(
+            "engram".to_string(),
+            "\u{1f9e0} memory disabled".to_string(),
+        )]
+        .into();
+        assert!(memory_disabled(&disabled));
+        let ready: BTreeMap<String, String> = [(
+            "engram".to_string(),
+            "\u{1f9e0} shop \u{00b7} ready".to_string(),
+        )]
+        .into();
+        assert!(!memory_disabled(&ready));
+        let other: BTreeMap<String, String> =
+            [("other".to_string(), "memory disabled".to_string())].into();
+        assert!(!memory_disabled(&other));
+        assert!(!memory_disabled(&BTreeMap::new()));
+    }
+
+    /// A headless inert tab: `start` only counts, so a reload the watcher
+    /// asks for shows as one more start. Returns the starts counter.
+    fn inert_tab(
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        gpui_kit::Entity<super::SessionView>,
+        &mut gpui::VisualTestContext,
+        std::rc::Rc<std::cell::Cell<usize>>,
+    ) {
+        let starts = std::rc::Rc::new(std::cell::Cell::new(0));
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            cx.set_global(super::super::InertTestBackend(starts.clone()));
+        });
+        let (view, visual) = cx.add_window_view(|window, cx| {
+            let mut view = super::SessionView::new(std::env::temp_dir(), None, window, cx, false);
+            // Marked started, so drawing it does not start it either: the
+            // test's own `start` is the counted first start.
+            view.backend.started = true;
+            view
+        });
+        (view, visual, starts)
+    }
+
+    /// Down at spawn: probing still-down keeps watching without restarting;
+    /// the first up answer reloads exactly once (one more start), and the
+    /// fresh backend's own first up probe does not reload again.
+    #[gpui::test]
+    fn engram_down_at_start_reloads_once_when_the_server_comes_up(cx: &mut gpui::TestAppContext) {
+        let (view, cx, starts) = inert_tab(cx);
+        view.update_in(cx, |view, window, cx| view.start(window, cx));
+        assert_eq!(starts.get(), 1);
+        let apply = |cx: &mut gpui::VisualTestContext, reachable: bool| {
+            view.update_in(cx, |view, window, cx| {
+                view.engram_apply_probe(reachable, window, cx)
+            })
+        };
+        // First probe seeds down-at-start; still down: keep watching.
+        assert!(apply(cx, false));
+        assert_eq!(starts.get(), 1);
+        assert!(apply(cx, false));
+        assert_eq!(starts.get(), 1, "stays down must not reload");
+        // Up now: exactly one reload (one more start), watching stops.
+        // `reload` reaches its restart through `in_window`'s spawn.
+        assert!(!apply(cx, true));
+        cx.run_until_parked();
+        assert_eq!(starts.get(), 2);
+        // The restarted backend probes up at its start: no further reload.
+        assert!(!apply(cx, true));
+        assert_eq!(starts.get(), 2);
+    }
+
+    /// Up at spawn: the first probe seeds reachable and watching stops;
+    /// no reload ever.
+    #[gpui::test]
+    fn engram_up_at_start_never_reloads(cx: &mut gpui::TestAppContext) {
+        let (view, cx, starts) = inert_tab(cx);
+        view.update_in(cx, |view, window, cx| view.start(window, cx));
+        assert_eq!(starts.get(), 1);
+        let keep = view.update_in(cx, |view, window, cx| {
+            view.engram_apply_probe(true, window, cx)
+        });
+        assert!(!keep);
+        assert_eq!(starts.get(), 1);
+    }
+
+    /// Attached backend (spawned while Engram was down, this tab never
+    /// started it): the stored disabled status plus a reachable probe
+    /// reloads once, even though this start probed up.
+    #[gpui::test]
+    fn engram_disabled_status_with_server_up_reloads(cx: &mut gpui::TestAppContext) {
+        let (view, cx, starts) = inert_tab(cx);
+        view.update_in(cx, |view, window, cx| view.start(window, cx));
+        assert_eq!(starts.get(), 1);
+        view.update(cx, |view, _| {
+            view.extension
+                .statuses
+                .insert("engram".into(), "\u{1f9e0} memory disabled".into());
+        });
+        let keep = view.update_in(cx, |view, window, cx| {
+            view.engram_apply_probe(true, window, cx)
+        });
+        assert!(!keep);
+        cx.run_until_parked();
+        assert_eq!(starts.get(), 2, "disabled status + reachable must reload");
     }
 
     /// Only a registry Gentle Shell rebuilt keeps the tab running; anything
