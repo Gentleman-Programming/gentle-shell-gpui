@@ -776,9 +776,15 @@ mod tests {
 
     #[test]
     fn a_window_expires_at_its_reset_time() {
-        assert!(!window_is_expired(None, NOW), "an unknown reset never expires");
+        assert!(
+            !window_is_expired(None, NOW),
+            "an unknown reset never expires"
+        );
         assert!(!window_is_expired(Some(NOW + 1), NOW));
-        assert!(window_is_expired(Some(NOW), NOW), "the reset instant itself");
+        assert!(
+            window_is_expired(Some(NOW), NOW),
+            "the reset instant itself"
+        );
         assert!(window_is_expired(Some(NOW - 1), NOW));
     }
 
@@ -810,7 +816,11 @@ mod tests {
         assert_eq!(read(&warning("2:40:00\u{202f}PM")), Some(at(14, 40)));
         assert_eq!(read(&warning("2:40 p.m.")), Some(at(14, 40)));
         assert_eq!(read(&warning("14:40")), Some(at(14, 40)));
-        assert_eq!(read(&warning("12:15 AM")), Some(at(24, 15)), "after midnight");
+        assert_eq!(
+            read(&warning("12:15 AM")),
+            Some(at(24, 15)),
+            "after midnight"
+        );
         assert_eq!(read(&warning("12:15 PM")), Some(at(12, 15)));
         // Earlier in the day than the notice: tomorrow.
         assert_eq!(read(&warning("9:00 AM")), Some(at(24 + 9, 0)));
@@ -852,7 +862,10 @@ mod tests {
             None
         );
         // No reset, or one that cannot be read: nothing.
-        assert_eq!(read("Claude rate limit warning: 92% used (five_hour)"), None);
+        assert_eq!(
+            read("Claude rate limit warning: 92% used (five_hour)"),
+            None
+        );
         assert_eq!(read(&warning("unknown")), None);
         assert_eq!(read(&warning("14:40 UTC")), None, "a zone is not guessed");
         assert_eq!(read(&warning("13:00 PM")), None);
@@ -891,7 +904,12 @@ mod tests {
         };
         assert!(!legacy_notice_cleared("five_hour", received, &codex, NOW));
         // A scoped key has no length to match.
-        assert!(!legacy_notice_cleared("seven_day_opus", received, &calm, NOW));
+        assert!(!legacy_notice_cleared(
+            "seven_day_opus",
+            received,
+            &calm,
+            NOW
+        ));
         // A week matches by label as well as by length.
         let week = claude(NOW, vec![window("7d", 10.0)]);
         assert!(legacy_notice_cleared("seven_day", received, &week, NOW));

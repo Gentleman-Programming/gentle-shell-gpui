@@ -245,9 +245,9 @@ pub(super) fn live_rate_limits<'a>(
         .iter()
         .filter(|(window, notice)| {
             !window_is_expired(notice.reset_at, now)
-                && !fetched.iter().any(|usage| {
-                    legacy_notice_cleared(window, notice.received_at, usage, now)
-                })
+                && !fetched
+                    .iter()
+                    .any(|usage| legacy_notice_cleared(window, notice.received_at, usage, now))
         })
         .collect()
 }

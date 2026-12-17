@@ -1160,9 +1160,7 @@ pub(in crate::features::session) mod desktop {
         }
 
         /// Ask again for the whole-account subscription usage when idle.
-        pub(in crate::features::session) fn subscription_reask(
-            &mut self,
-        ) -> subscription::Applied {
+        pub(in crate::features::session) fn subscription_reask(&mut self) -> subscription::Applied {
             self.subscription.reask(&mut self.session)
         }
 
