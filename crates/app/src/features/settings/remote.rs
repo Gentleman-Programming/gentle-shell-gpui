@@ -357,6 +357,10 @@ pub(super) struct RemoteUi {
     renaming: Option<String>,
     /// Why the name typed was refused.
     name_refused: Option<&'static str>,
+    /// The default folder typed for the machine whose folder is being
+    /// edited, whose key is `folder_editing`; empty clears it.
+    machine_folder: Entity<InputState>,
+    folder_editing: Option<String>,
     /// The add count last seen: a newer one clears `machine_add`.
     seen_adds: u64,
     /// ntfy's topic URL and access token, as typed.
@@ -405,6 +409,12 @@ impl RemoteUi {
             state
         });
         let machine_name = cx.new(|cx| InputState::new(window, cx));
+        let machine_folder = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(language::text(
+                cx,
+                "settings.remote.machines.default_folder_placeholder",
+            ))
+        });
         let ntfy_url = cx.new(|cx| {
             InputState::new(window, cx).placeholder(language::text(
                 cx,
@@ -447,6 +457,13 @@ impl RemoteUi {
             }),
         );
         subscriptions.push(
+            cx.subscribe(&machine_folder, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    this.apply_machine_folder(cx);
+                }
+            }),
+        );
+        subscriptions.push(
             cx.observe_global_in::<remote::Remote>(window, |this, window, cx| {
                 this.clear_added_field(window, cx);
                 this.show_ntfy_url(window, cx);
@@ -470,6 +487,8 @@ impl RemoteUi {
             machine_name,
             renaming: None,
             name_refused: None,
+            machine_folder,
+            folder_editing: None,
             seen_adds: remote::get(cx).map_or(0, |state| state.adds()),
             ntfy_url,
             ntfy_token,
@@ -1327,6 +1346,18 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// Set the default folder typed for the machine being edited; empty
+    /// clears it, so new sessions on that machine ask for a folder again.
+    fn apply_machine_folder(&mut self, cx: &mut Context<Self>) {
+        let Some(fingerprint) = self.remote.folder_editing.clone() else {
+            return;
+        };
+        let folder = self.remote.machine_folder.read(cx).value().to_string();
+        remote::set_machine_default_folder(&fingerprint, &folder, cx);
+        self.remote.folder_editing = None;
+        cx.notify();
+    }
+
     pub(super) fn remote_machines_section(&self, cx: &mut Context<Self>) -> Div {
         let section = section(
             IconName::Monitor,
@@ -1524,6 +1555,7 @@ impl SettingsView {
     ) -> Div {
         let fingerprint = saved.fingerprint.clone();
         let renaming = self.remote.renaming.as_deref() == Some(fingerprint.as_str());
+        let folder_editing = self.remote.folder_editing.as_deref() == Some(fingerprint.as_str());
         let (label, color, reason) = match connection {
             remote::MachineState::Connecting => {
                 ("settings.remote.machines.connecting", ui::muted(), None)
@@ -1581,6 +1613,20 @@ impl SettingsView {
                 cx.notify();
             })
         };
+        let edit_folder = {
+            let (fingerprint, current) = (
+                fingerprint.clone(),
+                saved.default_folder.clone().unwrap_or_default(),
+            );
+            cx.listener(move |this, _, window, cx| {
+                this.remote.folder_editing = Some(fingerprint.clone());
+                this.remote.machine_folder.update(cx, |state, cx| {
+                    state.set_value(current.clone(), window, cx);
+                    state.focus(window, cx);
+                });
+                cx.notify();
+            })
+        };
         h_flex()
             .py_1()
             .gap_2()
@@ -1597,6 +1643,34 @@ impl SettingsView {
                             saved.address()
                         },
                     ))
+                    .when(!saved.is_this_machine(), |col| {
+                        if folder_editing {
+                            col.child(
+                                ui::field().w_full().h(rems(30. / 16.)).child(
+                                    Input::new(&self.remote.machine_folder)
+                                        .appearance(false)
+                                        .small(),
+                                ),
+                            )
+                        } else {
+                            col.child(div().truncate().text_xs().text_color(ui::faint()).child(
+                                match &saved.default_folder {
+                                    Some(folder) => format!(
+                                        "{}: {}",
+                                        language::text(
+                                            cx,
+                                            "settings.remote.machines.default_folder"
+                                        ),
+                                        folder
+                                    ),
+                                    None => language::text(
+                                        cx,
+                                        "settings.remote.machines.no_default_folder",
+                                    ),
+                                },
+                            ))
+                        }
+                    })
                     .children(reason.map(|why| {
                         if matches!(connection, remote::MachineState::Refused(_)) {
                             error_notice(why.clone())
@@ -1627,6 +1701,17 @@ impl SettingsView {
                                 .icon(Icon::new(IconName::Pencil))
                                 .tooltip(language::text(cx, "settings.remote.machines.rename"))
                                 .on_click(rename),
+                        )
+                        .child(
+                            Button::new(("remote-default-folder-machine", ix))
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(IconName::Folder))
+                                .tooltip(language::text(
+                                    cx,
+                                    "settings.remote.machines.default_folder",
+                                ))
+                                .on_click(edit_folder),
                         )
                         .child(
                             Button::new(("remote-remove-machine", ix))

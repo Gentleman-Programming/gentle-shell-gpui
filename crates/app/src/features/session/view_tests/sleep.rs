@@ -83,6 +83,7 @@ fn tab(
                 host: "studio".into(),
                 port: 22,
                 fingerprint: KEY.into(),
+                default_folder: None,
             },
             machine_side,
             &json!({"version": 1}),

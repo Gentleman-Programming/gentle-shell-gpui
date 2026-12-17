@@ -19,6 +19,11 @@ pub struct Machine {
     /// SSH pins the host key itself, in `known_hosts`. Either way, what
     /// tells machines apart.
     pub fingerprint: String,
+    /// Folder on that machine where new sessions start without asking,
+    /// when the person set one; `None` asks each time. Absent in lists
+    /// saved before this setting existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_folder: Option<String>,
 }
 
 impl Machine {
@@ -29,6 +34,7 @@ impl Machine {
             host: address.destination.clone(),
             port: address.port.unwrap_or(22),
             fingerprint: address.to_url(),
+            default_folder: None,
         }
     }
 
@@ -45,6 +51,7 @@ impl Machine {
             host: host.clone(),
             port: address.port,
             fingerprint: address.to_url(),
+            default_folder: None,
         }
     }
 
@@ -56,6 +63,7 @@ impl Machine {
             host: String::new(),
             port: 0,
             fingerprint: THIS_MACHINE.into(),
+            default_folder: None,
         }
     }
 
@@ -491,9 +499,20 @@ pub fn add(list: &mut Vec<Machine>, machine: Machine) {
         Some(known) => {
             known.host = machine.host;
             known.port = machine.port;
+            // A default folder set here is kept, as the name is, unless
+            // the machine being added again brings one.
+            if machine.default_folder.is_some() {
+                known.default_folder = machine.default_folder;
+            }
         }
         None => list.push(machine),
     }
+}
+
+/// A default folder as typed, trimmed; empty clears it (`None`).
+pub fn parse_default_folder(text: &str) -> Option<String> {
+    let folder = text.trim();
+    (!folder.is_empty()).then(|| folder.to_string())
 }
 
 /// A name as typed, trimmed; why not when it is empty.
@@ -703,6 +722,7 @@ mod tests {
             host: host.into(),
             port: 47470,
             fingerprint: fingerprint.into(),
+            default_folder: None,
         }
     }
 
@@ -906,6 +926,44 @@ mod tests {
     fn a_name_is_trimmed_and_never_empty() {
         assert_eq!(parse_name("  studio "), Ok("studio".into()));
         assert_eq!(parse_name(" \t"), Err("Enter a name."));
+    }
+
+    #[test]
+    fn a_default_folder_is_trimmed_and_empty_clears_it() {
+        assert_eq!(
+            parse_default_folder("  ~/code/app "),
+            Some("~/code/app".into())
+        );
+        assert_eq!(parse_default_folder(""), None);
+        assert_eq!(parse_default_folder("  \t "), None);
+    }
+
+    #[test]
+    fn a_default_folder_round_trips_and_absent_means_none() {
+        let mut with = machine("studio", "studio.local", "SHA256:a");
+        with.default_folder = Some("~/code/app".into());
+        let list = vec![with];
+        assert_eq!(parse(&to_text(&list)), Ok(list));
+        // A list saved before the setting existed parses with none.
+        let before =
+            r#"[{"name":"studio","host":"studio.local","port":47471,"fingerprint":"SHA256:a"}]"#;
+        assert_eq!(
+            parse(before).map(|list| list[0].default_folder.clone()),
+            Ok(None)
+        );
+        // And none is not written out.
+        assert!(
+            !to_text(&[machine("studio", "studio.local", "SHA256:a")]).contains("default_folder")
+        );
+    }
+
+    #[test]
+    fn pairing_again_keeps_a_set_default_folder() {
+        let mut list = vec![machine("studio", "studio.local", "SHA256:a")];
+        list[0].default_folder = Some("~/code/app".into());
+        add(&mut list, machine("10.0.0.9", "10.0.0.9", "SHA256:a"));
+        assert_eq!(list[0].default_folder, Some("~/code/app".into()));
+        assert_eq!(list[0].port, machine("studio", "10.0.0.9", "SHA256:a").port);
     }
 
     #[test]
