@@ -2790,11 +2790,16 @@ mod tests {
     #[test]
     fn a_file_uri_links_its_decoded_path_with_its_line() {
         let dir = folder("fileuri", &["src/a.rs", "a b.txt", "notes/"]);
-        // A file URI writes its path with forward slashes (`C:/…` on
-        // Windows, `/Users/…` elsewhere): the path's own `C:\…` after
-        // `file://` would read as a host, and after `file:` no URI at all.
-        let slashed = dir.display().to_string().replace('\\', "/");
-        let full = slashed.trim_start_matches('/').to_string();
+        // A file URI writes its path with forward slashes, and at least one
+        // slash follows `file:` (Orca's `FILE_URI_TOKEN`; Java's
+        // `File.toURI()` prints `file:/C:/a.html`): the path's own `C:\…`
+        // after `file://` would read as a host, and after `file:` no URI.
+        let full = dir
+            .display()
+            .to_string()
+            .replace('\\', "/")
+            .trim_start_matches('/')
+            .to_string();
         let uri = |tail: &str| format!("file:///{full}/{tail}");
         // The same form on every system: three slashes, the path behind.
         assert!(
@@ -2807,11 +2812,21 @@ mod tests {
             file_uri("file:///C:/Users/me/a%20b.rs#L3"),
             Some((PathBuf::from("C:/Users/me/a b.rs"), Some(3)))
         );
-        // … and the same path behind `file:` alone.
+        // … and behind one slash, the form Java prints for a drive path.
         assert_eq!(
-            file_uri("file:C:/Users/me/x.rs#L2"),
+            file_uri("file:/C:/Users/me/x.rs#L2"),
             Some((PathBuf::from("C:/Users/me/x.rs"), Some(2)))
         );
+        // The detector reads that form too, on any system: one slash is enough.
+        let text = "see file:/C:/Users/me/x.rs";
+        let chars: Vec<char> = text.chars().collect();
+        let readings = cut(&chars);
+        let read: Vec<String> = readings
+            .paths
+            .iter()
+            .map(|&(a, b)| chars[a..b].iter().collect())
+            .collect();
+        assert_eq!(read, ["file:/C:/Users/me/x.rs"]);
         assert_eq!(
             shown(&format!("see {} now", uri("src/a.rs"))),
             [uri("src/a.rs")]
@@ -2858,8 +2873,8 @@ mod tests {
             ),
             (uri("notes/"), dir.join("notes"), None, true, (0, None)),
             (
-                // The path as written, its root kept (`file:/Users/…`).
-                format!("file:{slashed}/src/a.rs"),
+                // One slash (`file:/C:/…`, `file:/Users/…`), as Java prints it.
+                format!("file:/{full}/src/a.rs"),
                 file.clone(),
                 None,
                 false,
