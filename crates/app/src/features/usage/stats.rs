@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::io::BufRead as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, Once};
 use std::time::{Duration, Instant};
 
 use gentle_core::usage::stats::{SessionRecord, UNKNOWN, text_or, usage_record};
@@ -217,19 +217,73 @@ fn cached_offset(
 }
 
 /// Asks the system for the local UTC offset; `None` when it cannot tell.
+/// The first failure is logged, so a UTC fallback is visible.
 fn probe_offset_secs() -> Option<i64> {
-    #[cfg(not(windows))]
-    {
-        let output = pi_rpc::command("date").arg("+%z").output();
-        if let Ok(output) = output {
-            let text = String::from_utf8_lossy(&output.stdout);
-            let t = text.trim().as_bytes();
-            if t.len() == 5 && matches!(t[0], b'+' | b'-') && t[1..].iter().all(u8::is_ascii_digit)
-            {
-                let n = |i: usize| (t[i] - b'0') as i64;
-                let secs = ((n(1) * 10 + n(2)) * 60 + n(3) * 10 + n(4)) * 60;
-                return Some(if t[0] == b'-' { -secs } else { secs });
-            }
+    let offset = system_offset_secs();
+    if offset.is_none() {
+        static LOGGED: Once = Once::new();
+        LOGGED.call_once(|| {
+            eprintln!(
+                "gentle-shell-gpui: could not read the local UTC offset; \
+                 times fall back to the last known offset or UTC"
+            );
+        });
+    }
+    offset
+}
+
+/// `GetDynamicTimeZoneInformation`'s answer when it fails.
+#[cfg(any(windows, test))]
+const TIME_ZONE_ID_INVALID: u32 = u32::MAX;
+/// `GetDynamicTimeZoneInformation`'s answer while daylight saving time is in
+/// effect (declared here: the `windows` crate keeps it under `SystemServices`).
+#[cfg(any(windows, test))]
+const TIME_ZONE_ID_DAYLIGHT: u32 = 2;
+
+/// The local UTC offset in seconds from Windows' time zone answer: `id` is
+/// what `GetDynamicTimeZoneInformation` returned and the biases are its minutes
+/// *west* of UTC (`UTC = local + bias`). `None` when the call failed.
+#[cfg(any(windows, test))]
+fn offset_from_time_zone(
+    id: u32,
+    bias: i32,
+    standard_bias: i32,
+    daylight_bias: i32,
+) -> Option<i64> {
+    if id == TIME_ZONE_ID_INVALID {
+        return None;
+    }
+    let extra = if id == TIME_ZONE_ID_DAYLIGHT {
+        daylight_bias
+    } else {
+        standard_bias
+    };
+    Some(-(i64::from(bias) + i64::from(extra)) * 60)
+}
+
+#[cfg(windows)]
+fn system_offset_secs() -> Option<i64> {
+    use windows::Win32::System::Time::{
+        DYNAMIC_TIME_ZONE_INFORMATION, GetDynamicTimeZoneInformation,
+    };
+
+    let mut info = DYNAMIC_TIME_ZONE_INFORMATION::default();
+    // SAFETY: `info` is a valid, writable DYNAMIC_TIME_ZONE_INFORMATION.
+    let id = unsafe { GetDynamicTimeZoneInformation(&mut info) };
+    offset_from_time_zone(id, info.Bias, info.StandardBias, info.DaylightBias)
+}
+
+#[cfg(not(windows))]
+fn system_offset_secs() -> Option<i64> {
+    let output = pi_rpc::command("date").arg("+%z").output();
+    if let Ok(output) = output {
+        let text = String::from_utf8_lossy(&output.stdout);
+        let t = text.trim().as_bytes();
+        if t.len() == 5 && matches!(t[0], b'+' | b'-') && t[1..].iter().all(u8::is_ascii_digit)
+        {
+            let n = |i: usize| (t[i] - b'0') as i64;
+            let secs = ((n(1) * 10 + n(2)) * 60 + n(3) * 10 + n(4)) * 60;
+            return Some(if t[0] == b'-' { -secs } else { secs });
         }
     }
     None
@@ -237,9 +291,31 @@ fn probe_offset_secs() -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_SESSION_BYTES, OFFSET_REFRESH, cached_offset, load_sessions};
+    use super::{
+        MAX_SESSION_BYTES, OFFSET_REFRESH, TIME_ZONE_ID_DAYLIGHT, TIME_ZONE_ID_INVALID,
+        cached_offset, load_sessions, offset_from_time_zone,
+    };
     use std::cell::Cell;
     use std::time::{Duration, Instant};
+
+    const UNKNOWN_ID: u32 = 0;
+    const STANDARD_ID: u32 = 1;
+
+    #[test]
+    fn windows_time_zone_biases_become_utc_offsets() {
+        // Central Europe: bias -60, daylight bias -60.
+        assert_eq!(offset_from_time_zone(STANDARD_ID, -60, 0, -60), Some(3_600));
+        assert_eq!(offset_from_time_zone(TIME_ZONE_ID_DAYLIGHT, -60, 0, -60), Some(7_200));
+        // UTC, with no daylight saving time.
+        assert_eq!(offset_from_time_zone(UNKNOWN_ID, 0, 0, 0), Some(0));
+        // US Eastern: bias 300, daylight bias -60.
+        assert_eq!(offset_from_time_zone(STANDARD_ID, 300, 0, -60), Some(-18_000));
+        assert_eq!(offset_from_time_zone(TIME_ZONE_ID_DAYLIGHT, 300, 0, -60), Some(-14_400));
+        // India: bias -330, no daylight saving time.
+        assert_eq!(offset_from_time_zone(UNKNOWN_ID, -330, 0, 0), Some(19_800));
+        // A failed call has no offset.
+        assert_eq!(offset_from_time_zone(TIME_ZONE_ID_INVALID, -60, 0, -60), None);
+    }
 
     #[test]
     fn the_local_offset_is_probed_at_most_once_a_minute() {
