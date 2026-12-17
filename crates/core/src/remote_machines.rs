@@ -508,7 +508,9 @@ fn identity_of(fingerprint: &str) -> Option<String> {
             } else {
                 host.to_string()
             };
-            let port = ssh.port.map_or_else(|| "-".to_string(), |port| port.to_string());
+            let port = ssh
+                .port
+                .map_or_else(|| "-".to_string(), |port| port.to_string());
             return Some(format!("{SSH_SCHEME}{user}{host}:{port}"));
         }
     }
@@ -1049,7 +1051,10 @@ mod tests {
         assert_eq!(address.to_url(), "ssh://me@BuildBox.");
         // And two aliases differing only so stay two machines.
         let mut list = vec![ServerAddress::parse("me@BuildBox").unwrap().machine()];
-        add(&mut list, ServerAddress::parse("me@buildbox").unwrap().machine());
+        add(
+            &mut list,
+            ServerAddress::parse("me@buildbox").unwrap().machine(),
+        );
         assert_eq!(list.len(), 2);
     }
 
@@ -1061,12 +1066,17 @@ mod tests {
         let host = machine("devbox", "devbox", "tailscale://devbox:47471");
         assert_eq!(merge_shared(&[], &[local.clone()], &[host]).len(), 1);
         assert!(same_machine(&local, &host));
-        assert!(!same_machine(&local, &machine("x", "devbox", "tailscale://other")));
+        assert!(!same_machine(
+            &local,
+            &machine("x", "devbox", "tailscale://other")
+        ));
     }
 
     #[test]
     fn a_shared_list_with_the_same_machine_twice_merges_to_one() {
-        let host_side = ServerAddress::parse("tailscale://devbox").unwrap().machine();
+        let host_side = ServerAddress::parse("tailscale://devbox")
+            .unwrap()
+            .machine();
         let mut host_dup = host_side.clone();
         host_dup.name = "devbox again".into();
         // The host lists it twice, and so does this computer: one entry.
@@ -1093,7 +1103,10 @@ mod tests {
         // spelling adds a second machine, and neither fingerprint is
         // respelled.
         let mut list = vec![ServerAddress::parse("me@box").unwrap().machine()];
-        add(&mut list, ServerAddress::parse("me@box:22").unwrap().machine());
+        add(
+            &mut list,
+            ServerAddress::parse("me@box:22").unwrap().machine(),
+        );
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].fingerprint, "ssh://me@box");
         assert_eq!(list[1].fingerprint, "ssh://me@box:22");

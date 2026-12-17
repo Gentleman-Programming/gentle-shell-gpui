@@ -256,9 +256,9 @@ impl Machines {
         // (#1332): saved under an equivalent spelling, it is rewritten
         // to the one the list carries, so the host stays findable.
         if let Some(host) = machines.host.clone()
-            && let Some(saved) = saved.iter().find(|saved| {
-                remote_machines::same_fingerprint(&host, &saved.fingerprint)
-            })
+            && let Some(saved) = saved
+                .iter()
+                .find(|saved| remote_machines::same_fingerprint(&host, &saved.fingerprint))
             && saved.fingerprint != host
         {
             machines.set_host(Some(saved.fingerprint.clone()));
