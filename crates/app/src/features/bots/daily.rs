@@ -195,11 +195,7 @@ impl BotSheet {
             None => None,
         };
         let expected = match &set {
-            Some(Some(daily)) => Some((
-                daily.text.clone(),
-                daily.time.clone(),
-                daily.days.clone(),
-            )),
+            Some(Some(daily)) => Some((daily.text.clone(), daily.time.clone(), daily.days.clone())),
             _ => None,
         };
         self.send_error = remote::request_bot_daily(&self.target, &self.bot, set, cx).err();
@@ -359,7 +355,10 @@ impl BotSheet {
         // below; a settle with neither (a reconnect read of the old
         // rule) says the work is unavailable instead of confirming.
         let failed = refused.is_some() || self.send_error.is_some();
-        if self.daily_save.settle(pending, failed, rule.as_ref(), Instant::now()) {
+        if self
+            .daily_save
+            .settle(pending, failed, rule.as_ref(), Instant::now())
+        {
             if self.daily_save.confirmed.is_some() {
                 self.wake_after(CONFIRMED_FOR, cx);
             } else if refused.is_none() && self.send_error.is_none() {
@@ -413,8 +412,8 @@ impl BotSheet {
                     .child(message)
             });
         let Some(rule) = rule else {
-            let loading = pending_visible
-                .then(|| label("loading", language::text(cx, "bots.daily.loading")));
+            let loading =
+                pending_visible.then(|| label("loading", language::text(cx, "bots.daily.loading")));
             return Some((section.children(loading).children(error), h_flex()));
         };
         self.fill_schedule(&rule, window, cx);
@@ -529,24 +528,23 @@ impl BotSheet {
                 .child(h_flex().flex_wrap().gap_1().children(days));
         }
         section = section
-            .children(pending_visible.then(|| {
-                label("pending", language::text(cx, "bots.assignments.pending"))
-            }))
+            .children(
+                pending_visible
+                    .then(|| label("pending", language::text(cx, "bots.assignments.pending"))),
+            )
             .children(error);
         let confirmed = confirmation.map(|kind| {
             let word = match kind {
                 DailyConfirmation::Saved => language::text(cx, "files.viewer.saved"),
                 DailyConfirmation::TurnedOff => language::text(cx, "bots.daily.off"),
             };
-            div()
-                .debug_selector(|| "bot-daily-saved".into())
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .items_center()
-                        .child(Icon::new(IconName::Check).xsmall().text_color(ui::accent()))
-                        .child(div().text_xs().text_color(ui::muted()).child(word)),
-                )
+            div().debug_selector(|| "bot-daily-saved".into()).child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(Icon::new(IconName::Check).xsmall().text_color(ui::accent()))
+                    .child(div().text_xs().text_color(ui::muted()).child(word)),
+            )
         });
         let turn_off = text.is_some().then(|| {
             ring(&self.off_focus).child(
@@ -634,7 +632,12 @@ mod tests {
         let settled = start + Duration::from_millis(20);
         let rule = Some(saved_rule("Do x"));
         assert!(save.settle(false, false, Some(&rule), settled));
-        assert!(!save.settle(false, false, Some(&rule), settled + Duration::from_millis(1)));
+        assert!(!save.settle(
+            false,
+            false,
+            Some(&rule),
+            settled + Duration::from_millis(1)
+        ));
         assert_eq!(
             save.confirmation(settled + Duration::from_millis(10)),
             Some(DailyConfirmation::Saved)
