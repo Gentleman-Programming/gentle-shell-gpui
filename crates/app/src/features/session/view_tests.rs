@@ -8579,12 +8579,13 @@ fn a_snapshot_of_another_conversation_resets_the_view(cx: &mut TestAppContext) {
     assert!(kept(cx));
 }
 
-/// An extension's `notify` reach the user unasked only when it failed:
-/// a warning or an info message interrupts nothing (a running `/`
-/// command's result card and a usage limit's chip still carry them),
-/// with neither a toast nor a row behind the bell.
+/// An extension's `notify` lights the bell at every level, so the
+/// notices that say the agent is waiting are still found there when the
+/// user comes back; a toast (reaching the user unasked) stays errors-only.
+/// A running `/` command's result card and a usage limit's chip still
+/// carry theirs too, and a usage limit leaves no row of its own.
 #[gpui::test]
-fn an_extension_notify_toasts_and_lights_the_bell_only_when_it_failed(cx: &mut TestAppContext) {
+fn an_extension_notify_always_lights_the_bell_but_toasts_only_on_failure(cx: &mut TestAppContext) {
     use gentle_core::transcript::NoticeLevel;
     use pi_rpc::Incoming;
 
@@ -8627,7 +8628,11 @@ fn an_extension_notify_toasts_and_lights_the_bell_only_when_it_failed(cx: &mut T
                    gentle-engram could not confirm the write after 3000ms";
     deliver(cx, notify("ui-1", capture, "warning"));
     assert_eq!(warnings(cx), before, "a warning is worth no toast");
-    assert!(shown.borrow().is_empty(), "nor a row behind the bell");
+    assert_eq!(
+        *shown.borrow(),
+        vec![NoticeLevel::Warning],
+        "but it leaves a row behind the bell"
+    );
     view.read_with(cx, |view, _| {
         assert_eq!(
             view.capture.as_ref().expect("the command runs").notices,
@@ -8646,7 +8651,11 @@ fn an_extension_notify_toasts_and_lights_the_bell_only_when_it_failed(cx: &mut T
         ),
     );
     assert_eq!(warnings(cx), before);
-    assert!(shown.borrow().is_empty());
+    assert_eq!(
+        *shown.borrow(),
+        vec![NoticeLevel::Warning],
+        "a usage limit leaves no row of its own"
+    );
     view.read_with(cx, |view, _| {
         let limit = view.extension.rate_limits.get("seven_day").expect("a chip");
         assert_eq!(limit.percent, 51);
@@ -8660,18 +8669,23 @@ fn an_extension_notify_toasts_and_lights_the_bell_only_when_it_failed(cx: &mut T
         );
     });
 
-    // An info message is no interruption either.
+    // An info message is no interruption either, but the bell keeps it:
+    // this is the "agent is waiting" notice the user comes back to.
     deliver(cx, notify("ui-3", "Captured to /observations/7", "info"));
     assert_eq!(warnings(cx), before);
-    assert!(shown.borrow().is_empty());
+    assert_eq!(
+        *shown.borrow(),
+        vec![NoticeLevel::Warning, NoticeLevel::Info],
+        "info leaves a row behind the bell too"
+    );
 
     // A failure the extension cannot get past still does both.
     deliver(cx, notify("ui-4", "gentle-engram is not running", "error"));
     assert_eq!(warnings(cx), before + 1, "a failure still toasts");
     assert_eq!(
         *shown.borrow(),
-        vec![NoticeLevel::Error],
-        "and leaves one row behind the bell"
+        vec![NoticeLevel::Warning, NoticeLevel::Info, NoticeLevel::Error],
+        "and leaves its row behind the bell with the others"
     );
 }
 

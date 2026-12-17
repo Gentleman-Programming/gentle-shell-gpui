@@ -352,14 +352,15 @@ impl SessionView {
                         capture.offer(level, &message, Instant::now());
                     }
                     // Only a failure the extension cannot get past reaches
-                    // the user unasked: a toast, and a row behind the bell.
-                    // Info and warnings interrupt nothing: a running
-                    // command's result card and the usage chip carry them.
+                    // the user unasked as a toast. Every level still leaves
+                    // a row behind the bell (the "agent is waiting" notices
+                    // included); a running command's result card and the
+                    // usage chip carry theirs too.
                     if error {
                         let note = Notification::error(message.clone());
                         window.push_notification(Self::revealing(note, |_, _| {}, cx), cx);
-                        cx.emit(SessionEvent::Notice { level, message });
                     }
+                    cx.emit(SessionEvent::Notice { level, message });
                 }
             }
             UiMethod::SetStatus { key, text } => match text.filter(|t| !t.trim().is_empty()) {
