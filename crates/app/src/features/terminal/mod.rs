@@ -353,6 +353,39 @@ fn needs_utf8_locale(
         .all(|value| value.is_none_or(std::ffi::OsStr::is_empty))
 }
 
+/// The backend a floating terminal in `cwd` runs in, when it is not this
+/// computer's shell: a folder in a WSL distro's share
+/// (`\\wsl.localhost\<distro>\…`, in the `\\?\UNC\` form Windows
+/// canonicalizes it to too) runs the distro's login shell in that folder,
+/// as a workspace terminal does, because this computer's `cmd.exe`
+/// rejects a UNC starting folder and drops to `C:\Windows`. Every other
+/// folder keeps the local shell.
+fn floating_backend(cwd: &Path) -> Option<Vec<String>> {
+    gentle_core::backend::Backend::for_folder(&cwd.to_string_lossy())?;
+    crate::features::backend::terminal(cwd)
+}
+
+/// Whether `cwd` is spelled as a UNC folder (`\\server\share\…`, its
+/// verbatim `\\?\UNC\…` form included), which `cmd.exe` refuses as a
+/// starting folder.
+fn is_unc_folder(cwd: &Path) -> bool {
+    let text = cwd.to_string_lossy();
+    text.starts_with(r"\\?\UNC\")
+        || (text.starts_with(r"\\") && !text.starts_with(r"\\?"))
+}
+
+/// Where a shell of this computer starts for `cwd`: the folder itself
+/// when it is one and reads as text, else `home`. A UNC folder is never
+/// handed to the shell, `cmd.exe` above all: it rejects it and falls
+/// back to `C:\Windows`.
+fn local_working_directory(cwd: &Path, home: Option<PathBuf>) -> PathBuf {
+    if !is_unc_folder(cwd) && cwd.is_dir() && cwd.to_str().is_some() {
+        cwd.to_path_buf()
+    } else {
+        home.unwrap_or_else(|| cwd.to_path_buf())
+    }
+}
+
 /// Starts the PTY and its I/O thread. Also a way to ask whether the shell is
 /// idle, and its process (Linux and macOS), for the local login shell only:
 /// a backend's shell (`wsl.exe`, `ssh`) runs its jobs, in its folders,
@@ -379,11 +412,7 @@ fn spawn_pty(
             let (program, args) = local_shell();
             // The PTY takes the folder as text: one that isn't UTF-8 (Linux)
             // would reach it mangled, and the shell wouldn't start.
-            let working_directory = if cwd.is_dir() && cwd.to_str().is_some() {
-                cwd.to_path_buf()
-            } else {
-                dirs::home_dir().unwrap_or_else(|| cwd.to_path_buf())
-            };
+            let working_directory = local_working_directory(cwd, dirs::home_dir());
             (program, args, working_directory, true)
         }
     };
@@ -556,9 +585,12 @@ impl TerminalView {
     }
 
     /// The floating shell runs on this computer, independently of where
-    /// the workspace runs its agents and terminal panes.
+    /// the workspace runs its agents and terminal panes — except in a WSL
+    /// folder, where it runs that distro's shell in the folder ([`floating_backend`]):
+    /// a local `cmd.exe` cannot start in a `\\wsl.localhost\…` folder.
     pub fn new_local(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::build(Launch::Pty(cwd, None, login_shell), window, cx)
+        let backend = floating_backend(&cwd);
+        Self::build(Launch::Pty(cwd, backend, login_shell), window, cx)
     }
 
     /// A shell of this computer in `cwd` that runs `shell` instead of the
@@ -2410,7 +2442,8 @@ mod tests {
     use super::paste::as_png;
     use super::{
         BACKSLASH, CellMetrics, DEFAULT_CURSOR, Frame, Geometry, ImageLayer, ImageStore, Listener,
-        PastedImage, SCROLLBACK_LINES, apc, build_frame, relay_output, same_advance, windows_argv,
+        PastedImage, SCROLLBACK_LINES, apc, build_frame, floating_backend, local_working_directory,
+        relay_output, same_advance, windows_argv,
     };
     use crate::features::files::FileDrag;
     use gpui_kit::component::h_flex;
@@ -4590,6 +4623,60 @@ mod tests {
                 "<q><q>".to_string(),
             ]
         );
+    }
+
+    /// A floating terminal in a WSL workspace runs the distro's shell in
+    /// the workspace folder (its distro path), not a local `cmd.exe`
+    /// started in the UNC folder, which CMD rejects for `C:\Windows`.
+    #[test]
+    fn a_floating_terminal_in_a_wsl_folder_uses_the_distro_path() {
+        use std::path::Path;
+        for folder in [
+            r"\\?\UNC\wsl.localhost\Ubuntu\home\user\work\project",
+            r"\\wsl.localhost\Ubuntu\home\user\work\project",
+            r"\\wsl$\Ubuntu\home\user\work\project",
+        ] {
+            assert_eq!(
+                floating_backend(Path::new(folder)),
+                Some(
+                    ["wsl.exe", "-d", "Ubuntu", "--cd", "/home/user/work/project"]
+                        .map(str::to_string)
+                        .to_vec()
+                ),
+                "{folder}"
+            );
+        }
+    }
+
+    /// A floating terminal outside a WSL folder keeps the local shell:
+    /// a local workspace folder and another machine's path alike.
+    #[test]
+    fn a_floating_terminal_outside_a_wsl_folder_stays_local() {
+        use std::path::Path;
+        for folder in [
+            r"C:\Users\user\work\project",
+            r"\\server\share\project",
+            "/srv/project",
+        ] {
+            assert_eq!(floating_backend(Path::new(folder)), None, "{folder}");
+        }
+    }
+
+    /// A local shell never starts in a UNC folder (CMD rejects it and
+    /// drops to `C:\Windows`); a real local folder is kept as it was.
+    #[test]
+    fn a_local_shell_never_starts_in_a_unc_folder() {
+        use std::path::{Path, PathBuf};
+        let home = PathBuf::from(r"C:\Users\user");
+        assert_eq!(
+            local_working_directory(
+                Path::new(r"\\?\UNC\wsl.localhost\Ubuntu\home\user\work"),
+                Some(home.clone())
+            ),
+            home
+        );
+        let dir = std::env::temp_dir();
+        assert_eq!(local_working_directory(&dir, Some(home)), dir);
     }
 
     /// A Kitty graphics command carrying a `width` x `height` red RGBA image
