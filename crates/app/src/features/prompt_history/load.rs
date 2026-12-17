@@ -17,7 +17,7 @@ use gentle_core::prompt_history::{
 };
 
 use super::{
-    policy, roots,
+    roots,
     store::{self, Hidden},
 };
 
@@ -158,32 +158,25 @@ fn combine(swept: &[store::Sweep], stores: &[&Path], text: &str) -> Deleted {
 }
 
 /// Compact the store of `cwd` in every store, as the extension does when
-/// a session of that folder ends: only while capture is on. The count is
+/// a session of that folder ends. The count is
 /// the files merged over all the stores.
 pub(super) fn compact(cwd: &Path) -> usize {
     let stores = roots::stores();
-    let on = policy::resolve(&stores.shell.config).enabled;
     let roots: Vec<&Path> = stores
         .roots()
         .iter()
         .map(|roots| roots.store.as_path())
         .collect();
-    compact_stores(&roots, cwd, on)
+    compact_stores(&roots, cwd)
 }
 
 /// The same over given stores, each compacted once.
-pub(super) fn compact_stores(stores: &[&Path], cwd: &Path, on: bool) -> usize {
-    stores
-        .iter()
-        .map(|root| compact_in(root, cwd, on).merged)
-        .sum()
+pub(super) fn compact_stores(stores: &[&Path], cwd: &Path) -> usize {
+    stores.iter().map(|root| compact_in(root, cwd).merged).sum()
 }
 
 /// The same over a store of its own.
-pub(super) fn compact_in(root: &Path, cwd: &Path, on: bool) -> store::Compacted {
-    if !on {
-        return store::Compacted::default();
-    }
+pub(super) fn compact_in(root: &Path, cwd: &Path) -> store::Compacted {
     let own = store::capture_file(&store::project_dir(root, cwd));
     store::compact(root, cwd, &own)
 }
@@ -354,8 +347,37 @@ mod tests {
         }
     }
 
+    #[gpui::test]
+    fn prompt_history_compacts_with_tui_capture_off(_cx: &mut gpui_kit::TestAppContext) {
+        if crate::features::workspace::isolated_with_shell(
+            "features::prompt_history::load::tests::prompt_history_compacts_with_tui_capture_off",
+            false,
+        ) {
+            return;
+        }
+        let config = PathBuf::from(std::env::var_os("GENTLE_PI_CONFIG_HOME").unwrap());
+        std::fs::create_dir_all(&config).unwrap();
+        let preference = config.join("history-capture.json");
+        let off = r#"{"schema":"gentle-pi.history-capture/v1","policy":"off"}"#;
+        std::fs::write(&preference, off).unwrap();
+        let cwd = std::env::temp_dir().join("history-project");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let stores = roots::stores();
+        for n in 0..60 {
+            write_capture(
+                &stores.shell.store,
+                &format!("capture-{n:02}"),
+                &cwd,
+                &[("prompt", n as f64 + 1.0)],
+            );
+        }
+        assert_eq!(compact(&cwd), 50);
+        assert_eq!(compact_files_of(&stores.shell.store, &cwd), 1);
+        assert_eq!(std::fs::read_to_string(preference).unwrap(), off);
+    }
+
     #[test]
-    fn the_store_is_compacted_only_while_capture_is_on() {
+    fn the_store_is_compacted() {
         let root = temp("gc-root");
         let agent = temp("gc-agent");
         let cwd = temp("gc-cwd");
@@ -369,8 +391,7 @@ mod tests {
             .unwrap();
         }
 
-        assert_eq!(compact_in(&root, &cwd, false).merged, 0);
-        assert_eq!(compact_in(&root, &cwd, true).merged, 50);
+        assert_eq!(compact_in(&root, &cwd).merged, 50);
         for dir in [root, agent, cwd] {
             std::fs::remove_dir_all(dir).unwrap();
         }
@@ -568,12 +589,7 @@ mod tests {
         let b = crowded_store("gc-two-b", &cwd);
 
         assert_eq!(
-            compact_stores(&[&a, &b], &cwd, false),
-            0,
-            "only while capture is on"
-        );
-        assert_eq!(
-            compact_stores(&[&a, &b], &cwd, true),
+            compact_stores(&[&a, &b], &cwd),
             100,
             "fifty files merged in each store"
         );
@@ -584,7 +600,7 @@ mod tests {
         let c = crowded_store("gc-once-c", &cwd);
 
         assert_eq!(
-            compact_stores(&[&c, &c], &cwd, true),
+            compact_stores(&[&c, &c], &cwd),
             50,
             "one folder for both homes: merged once"
         );
