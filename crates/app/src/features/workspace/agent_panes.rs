@@ -19,6 +19,8 @@ use crate::features::terminal::TerminalView;
 const NOT_OPEN: &str = "the pane showing this session isn't open";
 /// Why a pane that started after its server stopped waiting was not shown.
 const TOO_LATE: &str = "the pane took too long to open";
+/// Why a terminal of this computer whose shell didn't start isn't shown.
+const NO_SHELL: &str = "the terminal's shell didn't start";
 /// Why an agent's `close` of its own pane is refused.
 const OWN_PANE: &str = "an agent can't close its own pane";
 /// The machine of a pane of this computer, as `list` names it.
@@ -363,6 +365,13 @@ impl Workspace {
                     answer.send(Err("Gentle Shell Desktop can't open a terminal here".into()));
                     return;
                 };
+                // Its pane would take nothing: not shown.
+                let started = self.panes.get(&new).and_then(Pane::terminal_view);
+                if started.is_some_and(|terminal| !terminal.read(cx).has_pty()) {
+                    self.panes.remove(&new);
+                    answer.send(Err(NO_SHELL.into()));
+                    return;
+                }
                 let placed = self.place_for_agent(target, new, split.direction, window, cx);
                 answer
                     .send(placed.and_then(|ok| self.run_in(new, &split.command, cx).map(|()| ok)));
@@ -668,6 +677,8 @@ mod tests {
     use super::super::{Invisible, PaneItem, PaneKind, PaneTree, Space, SplitAxis, Workspace};
     use crate::features::remote::{self, PaneAnswer, SavedMachine, SessionRef};
     use crate::features::session::{InertTestBackend, SessionView};
+    #[cfg(unix)]
+    use crate::features::terminal::TerminalView;
     #[cfg(unix)]
     use crate::shared::pane::{PaneFactories, PaneFactory};
     #[cfg(unix)]
@@ -1243,6 +1254,40 @@ mod tests {
         );
         assert_eq!(starts(&mut cx), before + 2, "in a tab of its own");
         workspace.read_with(&cx, |ws, _| assert_eq!(ws.space().unwrap().active, 0));
+    }
+
+    /// This machine's agent asks for a terminal whose shell can't start:
+    /// no pane is placed, and the agent hears why. Unix only, as a shell of
+    /// the test's choosing is.
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    fn a_terminal_whose_shell_did_not_start_is_not_placed(cx: &mut TestAppContext) {
+        let dir = Scratch::new("no-shell");
+        let (workspace, mut cx, _agent, desktop, server) = with_served_agent(cx, &dir);
+        let panes = workspace.read_with(&cx, |ws, _| ws.panes.len());
+        let factory: PaneFactory = Rc::new(
+            |cwd: PathBuf, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+                let missing = || ("/nonexistent/gentle-shell".to_string(), Vec::new());
+                let view = cx.new(|cx| TerminalView::with_shell(cwd, missing, window, cx));
+                PaneItem {
+                    kind: PaneKind::Terminal,
+                    focus: cx.focus_handle(),
+                    view: view.into(),
+                    title: Rc::new(|_| "Terminal".into()),
+                    unsaved: None,
+                }
+            },
+        );
+        cx.update(|_, cx| {
+            cx.set_global(PaneFactories {
+                local_terminal: Some(factory),
+                ..Default::default()
+            })
+        });
+        let asked = split(Kind::Terminal, None, dir.0.to_str().unwrap(), &[]);
+        let answered = ask_here(&workspace, &desktop, &server, "p1", asked, &mut cx);
+        assert_eq!(answered["error"], super::NO_SHELL, "{answered}");
+        workspace.read_with(&cx, |ws, _| assert_eq!(ws.panes.len(), panes));
     }
 
     /// This machine's agent's panes are this computer's whatever new tabs
