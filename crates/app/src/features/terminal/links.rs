@@ -1,11 +1,13 @@
 //! Modifier-click links in terminal output.
 //!
-//! The rule favors opening nothing over guessing: an OSC 8 hyperlink opens
-//! its explicit destination, and plain text opens only a whole
-//! whitespace-delimited token that is unmistakably a single HTTP(S) URL.
-//! These pure URL rules live here rather than in gentle-core because they
-//! parse with the `http` crate's authority type, which core doesn't depend
-//! on.
+//! The rule favors opening nothing over guessing: an OSC 8 hyperlink
+//! opens its explicit destination — unless its visible label is itself
+//! an HTTP(S) URL on another host, where the pane shows one site and
+//! would open another — and plain text opens only a whole
+//! whitespace-delimited token that is unmistakably a single HTTP(S)
+//! URL. These pure URL rules live here rather than in gentle-core
+//! because they parse with the `http` crate's authority type, which
+//! core doesn't depend on.
 
 use super::Listener;
 use rio_vt::ansi::graphics::KITTY_PLACEHOLDER;
@@ -76,6 +78,17 @@ fn authority(uri: &str) -> &str {
     uri.split_once("://").map_or("", |(_, rest)| {
         rest.split(['/', '?', '#']).next().unwrap_or("")
     })
+}
+
+/// The lowercase host a valid HTTP(S) URL points at — its punycode
+/// form is ASCII already; ports, paths and a `user@` part are not part
+/// of it, and an IPv6 host keeps its brackets. `www.` is not stripped:
+/// it names another site as much as any other label does.
+fn http_host(uri: &str) -> Option<String> {
+    authority(uri)
+        .parse::<ureq::http::uri::Authority>()
+        .ok()
+        .map(|parsed| parsed.host().to_ascii_lowercase())
 }
 
 /// A whole plain-text token that can only mean one destination. Trailing
@@ -172,13 +185,35 @@ pub(super) fn paints_blank(square: &Square) -> bool {
     square.is_bg_only() || matches!(square.c(), ' ' | '\0' | '\t' | KITTY_PLACEHOLDER)
 }
 
+/// The pressed cell's run: the stretch of cells on its row that carry
+/// one and the same link — its id and destination both, since two
+/// labels the program gave different ids are two links even when they
+/// point the same way — as its first and last columns, or `None` when
+/// the cell carries no link. A wide spacer resolves to the lead it
+/// completes, the cell the user sees pressed there.
+fn run_bounds(
+    col: usize,
+    columns: usize,
+    hyperlink: impl Fn(usize) -> Option<Hyperlink>,
+) -> Option<(usize, usize)> {
+    let link = hyperlink(col)?;
+    let mut first = col;
+    while first > 0 && hyperlink(first - 1).is_some_and(|other| other == link) {
+        first -= 1;
+    }
+    let mut last = col;
+    while last + 1 < columns && hyperlink(last + 1).is_some_and(|other| other == link) {
+        last += 1;
+    }
+    Some((first, last))
+}
+
 /// The blank-run rule for an OSC 8 press: whether the pressed cell's
 /// run — the stretch of cells on its row that carry this very link,
 /// its id and destination both, since two labels the program gave
 /// different ids are two links even when they point the same way, so
 /// a blank one beside a visible one never borrows its text — paints
-/// something a press can point at. A wide spacer resolves to the
-/// lead it completes, the cell the user sees pressed there. The run
+/// something a press can point at. The run
 /// is inert when every one of its cells paints nothing — blank or
 /// concealed alike, so a space beside concealed text stays inert too.
 ///
@@ -196,17 +231,9 @@ pub(super) fn run_painted(
     blank: impl Fn(usize) -> bool,
     concealed: impl Fn(usize) -> bool,
 ) -> bool {
-    let Some(link) = hyperlink(col) else {
+    let Some((first, last)) = run_bounds(col, columns, hyperlink) else {
         return false;
     };
-    let mut first = col;
-    while first > 0 && hyperlink(first - 1).is_some_and(|other| other == link) {
-        first -= 1;
-    }
-    let mut last = col;
-    while last + 1 < columns && hyperlink(last + 1).is_some_and(|other| other == link) {
-        last += 1;
-    }
     (first..=last).any(|col| !blank(col) && !concealed(col))
 }
 
@@ -259,13 +286,14 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<FoundLi
                 pos
             }
         };
+        let hyperlink_at = |col: usize| {
+            let pos = resolved(col);
+            term.cell_hyperlink(pos.row, pos.col)
+        };
         if !run_painted(
             point.col.0,
             term.columns(),
-            |col| {
-                let pos = resolved(col);
-                term.cell_hyperlink(pos.row, pos.col)
-            },
+            hyperlink_at,
             |col| paints_blank(&grid[resolved(col)]),
             |col| {
                 grid.style_of(&grid[resolved(col)])
@@ -275,7 +303,44 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<FoundLi
         ) {
             return None;
         }
-        return valid_http(destination).then(|| FoundLink {
+        if !valid_http(destination) {
+            return None;
+        }
+        // Anti-spoofing: a run whose visible label — trimmed, as the
+        // plain-text rules read it, where a blank cell reads as the
+        // space it paints — is itself a valid HTTP(S) URL pointing at
+        // another host than the destination shows one site on the
+        // pane and would open another, so nothing opens. A label of
+        // plain words, or a URL on the same host, keeps opening the
+        // destination it carries.
+        if let Some((first, last)) = run_bounds(point.col.0, term.columns(), hyperlink_at) {
+            let mut label = String::new();
+            for col in first..=last {
+                let square = grid[resolved(col)];
+                match square.wide() {
+                    Wide::LeadingSpacer | Wide::Spacer => continue,
+                    _ => {}
+                }
+                if grid.style_of(&square).flags.contains(StyleFlags::HIDDEN) {
+                    label.push('\0');
+                } else if paints_blank(&square) {
+                    label.push(' ');
+                } else {
+                    label.push(square.c());
+                    if let Some(extra) = square
+                        .extras_id_checked()
+                        .and_then(|id| grid.extras_table.get(id))
+                    {
+                        label.extend(extra.zerowidth.iter().copied());
+                    }
+                }
+            }
+            let label = label.trim();
+            if valid_http(label) && http_host(label) != http_host(destination) {
+                return None;
+            }
+        }
+        return Some(FoundLink {
             url: destination.to_string(),
             first: point.row,
             last: point.row,
@@ -563,9 +628,12 @@ mod tests {
     fn osc_links_use_their_destination_only_when_safe() {
         let destination = "https://dest.test/it's?q=go!";
         let label = "https://label.test";
+        // A label that is itself a URL on another host than the hidden
+        // destination shows one site and would open another, so nothing
+        // opens (see `an_osc_label_url_pointing_elsewhere_opens_nothing`).
         let term = terminal(&osc(destination, label), 120);
         for col in 0..label.len() {
-            assert_eq!(at(&term, 0, col).as_deref(), Some(destination), "{col}");
+            assert_eq!(at(&term, 0, col), None, "{col}");
         }
         let term = terminal(&osc("file:///etc/hosts", label), 120);
         for col in 0..label.len() {
@@ -591,6 +659,63 @@ mod tests {
         );
         for col in [18, 19] {
             assert_eq!(at(&term, 0, col).as_deref(), Some(destination), "{col}");
+        }
+    }
+
+    /// Anti-spoofing: an OSC 8 label that is itself a valid HTTP(S) URL
+    /// pointing at another host than the hidden destination shows one
+    /// site on the pane and would open another, so nothing opens — the
+    /// click could never prove it meant the destination. A label of
+    /// plain words, or a URL on the same host — paths and ports aside,
+    /// hosts compared lowercase, `www.` kept as part of the host —
+    /// opens the destination it carries.
+    #[test]
+    fn an_osc_label_url_pointing_elsewhere_opens_nothing() {
+        let destination = "https://dest.test/it's?q=go!";
+        let term = terminal(&osc("https://evil.test/", "https://github.com/login"), 120);
+        for col in 0..24 {
+            assert_eq!(at(&term, 0, col), None, "{col}");
+        }
+        // `www.` is part of the host: it names another site, so nothing
+        // opens.
+        let term = terminal(&osc(destination, "https://www.dest.test"), 120);
+        for col in 0.."https://www.dest.test".len() {
+            assert_eq!(at(&term, 0, col), None, "{col}");
+        }
+        // The blanks the run paints around the label trim away — the
+        // plain-text rules read blanks as spaces — so the label still
+        // reads as the URL it shows.
+        let term = terminal(
+            &osc("https://evil.test/", " https://github.com/login "),
+            120,
+        );
+        for col in 0..26 {
+            assert_eq!(at(&term, 0, col), None, "{col}");
+        }
+        // The same host under another path, the host spelled in
+        // uppercase, or a plain word: the destination it carries opens.
+        for label in [
+            "https://dest.test/other",
+            "https://DEST.test/other",
+            "click",
+        ] {
+            let term = terminal(&osc(destination, label), 120);
+            for col in 0..label.len() {
+                assert_eq!(
+                    at(&term, 0, col).as_deref(),
+                    Some(destination),
+                    "{label} at {col}"
+                );
+            }
+        }
+        // A port is not part of the host: the same site opens.
+        let term = terminal(&osc("https://dest.test/x", "https://dest.test:8443/y"), 120);
+        for col in 0.."https://dest.test:8443/y".len() {
+            assert_eq!(
+                at(&term, 0, col).as_deref(),
+                Some("https://dest.test/x"),
+                "{col}"
+            );
         }
     }
 
