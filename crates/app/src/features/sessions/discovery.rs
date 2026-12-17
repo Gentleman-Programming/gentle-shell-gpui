@@ -181,22 +181,37 @@ pub(super) fn find_session(agent_home: &Path, cwd: &Path, id: &str) -> Option<Se
     find_session_in(&stores, id)
 }
 
-/// [`find_session`] in `stores`, in order. The file name names the id;
-/// headers are read only when no name does.
+/// [`find_session`] in `stores`, in order: first by file name (which names
+/// the id) in every store, then by header in every store, so a session
+/// named in a later store is found without reading the headers of an
+/// earlier one (a distro's store sits behind the slow WSL share).
 pub(super) fn find_session_in(stores: &[SessionStore], id: &str) -> Option<SessionSummary> {
     let everywhere = ProjectCwds::new(Path::new(""), &Backend::Local);
-    stores.iter().find_map(|store| {
-        let (files, _) = candidate_files(store, &everywhere, Scope::All);
+    let files: Vec<(&SessionStore, Vec<PathBuf>)> = stores
+        .iter()
+        .map(|store| (store, candidate_files(store, &everywhere, Scope::All).0))
+        .collect();
+    let found_in = |store: &SessionStore, files: &[PathBuf]| {
+        read_summaries(files)
+            .into_iter()
+            .find(|s| s.id == id)
+            .map(|mut s| {
+                s.cwd = on_host(&store.owner, s.cwd);
+                s
+            })
+    };
+    let by_name = files.iter().find_map(|(store, files)| {
         let named: Vec<PathBuf> = files
             .iter()
             .filter(|f| file_session_id(f) == Some(id))
             .cloned()
             .collect();
-        let found = |files: &[PathBuf]| read_summaries(files).into_iter().find(|s| s.id == id);
-        found(&named).or_else(|| found(&files)).map(|mut s| {
-            s.cwd = on_host(&store.owner, s.cwd);
-            s
-        })
+        found_in(store, &named)
+    });
+    by_name.or_else(|| {
+        files
+            .iter()
+            .find_map(|(store, files)| found_in(store, files))
     })
 }
 

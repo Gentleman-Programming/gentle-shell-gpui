@@ -466,6 +466,49 @@ fn a_session_listed_by_id_is_found_in_the_folders_store_first() {
     assert!(find_session_in(&stores, "missing").is_none());
 }
 
+/// Every store is searched by file name before any header is read: a
+/// session named in the app's store is found there even when the distro's
+/// store (over the WSL share, slow to read) holds a file whose header only
+/// would name it too. A file named by no id is still found by its header.
+#[test]
+fn a_session_named_in_any_store_is_found_before_headers_are_read() {
+    use gentle_core::backend::Backend;
+
+    let tmp = TempDir::new("find-named-first");
+    let wsl = Backend::Wsl {
+        distro: "Ubuntu".into(),
+    };
+    let distro = tmp.0.join("distro");
+    write_session(
+        &distro.join("sessions").join("--home-me-x--"),
+        "renamed.jsonl",
+        &[header("abc-2", "/home/me/x", "2024-12-03T14:00:00.000Z")],
+    );
+    write_session(
+        &distro.join("sessions").join("--home-me-y--"),
+        "also-renamed.jsonl",
+        &[header("abc-3", "/home/me/y", "2024-12-03T14:00:00.000Z")],
+    );
+    let app = tmp.0.join("app");
+    write_session(
+        &app.join("sessions").join("--w--"),
+        "2024-12-03T14-00-00-000Z_abc-2.jsonl",
+        &[header("abc-2", "/w", "2024-12-03T14:00:00.000Z")],
+    );
+    let stores = [
+        SessionStore::read(distro, &wsl, || None),
+        SessionStore::read(app, &Backend::Local, || None),
+    ];
+    assert_eq!(
+        find_session_in(&stores, "abc-2").unwrap().cwd,
+        Path::new("/w")
+    );
+    assert_eq!(
+        find_session_in(&stores, "abc-3").unwrap().cwd,
+        Path::new(r"\\wsl.localhost\Ubuntu\home\me\y")
+    );
+}
+
 /// "All" in a WSL folder lists its distro's other projects too, each
 /// reading back as the folder this computer opens it at.
 #[test]

@@ -594,8 +594,10 @@ pub fn use_home(choice: &Backend, home: Option<&str>) {
 /// a distro whose `gentle-shell` is missing, names no home, doesn't answer
 /// or names one this computer doesn't reach): callers keep `resolve_homes`'s
 /// then. Each distro's `gentle-shell --version` is asked once while the app
-/// runs, found or not, one caller asking at a time ([`Probed`]); a later
-/// install there asks again ([`forget_paths`]). Blocking.
+/// runs when it answers, found or not, one caller asking at a time
+/// ([`Probed`]); one that couldn't run or didn't finish in time (a distro
+/// still booting) is asked again next time, and a later install there asks
+/// again ([`forget_paths`]). Blocking.
 pub fn agent_home_for(choice: &Backend) -> Option<PathBuf> {
     if !matches!(choice, Backend::Wsl { .. }) {
         return None;
@@ -617,19 +619,21 @@ pub fn agent_home_for(choice: &Backend) -> Option<PathBuf> {
 static AGENT_HOMES: LazyLock<Probed<Backend, Option<PathBuf>>> = LazyLock::new(Probed::new);
 
 /// [`agent_home_for`] through `cache`: the distro the app is pointed at
-/// (`homes_of`) and any other backend are never asked; a distro is asked
-/// once, its answer (none included) kept.
+/// (`homes_of`) and any other backend are never asked; a distro's definite
+/// answer (none included) is kept, an unknown one asked again next time.
 fn agent_home_cached(
     cache: &Probed<Backend, Option<PathBuf>>,
     choice: &Backend,
     homes_of: Option<&Backend>,
-    named: impl FnOnce() -> Option<String>,
+    named: impl FnOnce() -> Option<Option<String>>,
     exists: impl Fn(&Path) -> bool,
 ) -> Option<PathBuf> {
     if !matches!(choice, Backend::Wsl { .. }) || homes_of == Some(choice) {
         return None;
     }
-    cache.get_or_probe(choice, || agent_home_with(choice, homes_of, named, exists))
+    cache
+        .get_or_probe_known(choice, || agent_home_with(choice, homes_of, named, exists))
+        .flatten()
 }
 
 /// The agent home a folder on `choice` lists its sessions from, and the
@@ -669,30 +673,41 @@ pub fn sessions_owner(choice: &Backend, own_home: bool, homes_of: Option<&Backen
 /// [`agent_home_for`]'s rule: only a WSL distro the app isn't pointed at
 /// (`homes_of`) has a home of its own to find, the one its launcher names
 /// (`named`, as the distro spells it), when this computer reaches it.
+/// `Some(None)` when there is definitely none; `None` when the launcher's
+/// answer is unknown (`named` gave none: it couldn't run or finish).
 fn agent_home_with(
     choice: &Backend,
     homes_of: Option<&Backend>,
-    named: impl FnOnce() -> Option<String>,
+    named: impl FnOnce() -> Option<Option<String>>,
     exists: impl Fn(&Path) -> bool,
-) -> Option<PathBuf> {
+) -> Option<Option<PathBuf>> {
     if !matches!(choice, Backend::Wsl { .. }) || homes_of == Some(choice) {
-        return None;
+        return Some(None);
     }
-    let host = PathBuf::from(choice.host_path(&named()?));
-    exists(&host).then_some(host)
+    let Some(dir) = named()? else {
+        return Some(None);
+    };
+    let host = PathBuf::from(choice.host_path(&dir));
+    Some(exists(&host).then_some(host))
 }
 
 /// The agent home `choice`'s `gentle-shell --version` names, as `choice`
-/// spells it. Run here rather than through `pi_rpc::version_output`, whose
-/// cache is per launcher program: every distro shares `wsl.exe`. Blocking.
-fn reported_home(choice: &Backend) -> Option<String> {
-    let spec = launch_spec(choice, Path::new("/"), &[], &[]).ok()?;
+/// spells it: `Some(None)` when it ran and exited without one (no
+/// `gentle-shell` there, a non-zero exit, no `home` line, or no launch at
+/// all for `choice`), `None` when it couldn't start or didn't finish within
+/// the timeout (a distro still booting): unknown. Run here rather than
+/// through `pi_rpc::version_output`, whose cache is per launcher program:
+/// every distro shares `wsl.exe`. Blocking.
+fn reported_home(choice: &Backend) -> Option<Option<String>> {
+    let Ok(spec) = launch_spec(choice, Path::new("/"), &[], &[]) else {
+        return Some(None);
+    };
     let mut command = spec.launcher_command(["--version"]);
     command
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     let (ok, out) = pi_rpc::output_within(&mut command, Duration::from_secs(30))?;
-    ok.then(|| backend::reported_agent_home(&out)).flatten()
+    Some(ok.then(|| backend::reported_agent_home(&out)).flatten())
 }
 
 /// Each backend's login PATH, asked once and kept.
@@ -886,6 +901,33 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> Probed<K, V> {
         found
     }
 
+    /// [`Probed::get_or_probe`] for a probe that may not know (`None`: it
+    /// couldn't run, or didn't finish in time): only a known answer is kept,
+    /// so the next caller asks again. Callers still share one probe at a time.
+    fn get_or_probe_known(&self, key: &K, probe: impl FnOnce() -> Option<V>) -> Option<V> {
+        if let Some(known) = self.known().get(key) {
+            return Some(known.clone());
+        }
+        let slot = self
+            .probing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(key.clone())
+            .or_default()
+            .clone();
+        let _one = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(known) = self.known().get(key) {
+            return Some(known.clone());
+        }
+        let generation = self.generation.load(Ordering::SeqCst);
+        let found = probe()?;
+        let mut known = self.known();
+        if self.generation.load(Ordering::SeqCst) == generation {
+            known.insert(key.clone(), found.clone());
+        }
+        Some(found)
+    }
+
     /// Ask `key` again next time; a probe in flight now (of any key) isn't
     /// kept, which only costs that key one more probe.
     fn forget_one(&self, key: &K) {
@@ -916,32 +958,37 @@ mod tests {
     /// agent home of its own to find: its launcher names it as the distro
     /// spells it, and it is used when this computer reaches it. Otherwise
     /// (this computer, a command, the distro the app reads already, nothing
-    /// named, a folder not there) the homes the app reads stay in use.
+    /// named, a folder not there) there is definitely none; a launcher that
+    /// didn't run or finish leaves the answer unknown (`None`).
     #[test]
     fn only_another_wsl_distro_has_its_own_agent_home() {
         let ubuntu = Backend::Wsl {
             distro: "Ubuntu".into(),
         };
-        let named = || Some("/home/me/.gentle-shell/agent".to_string());
+        let named = || Some(Some("/home/me/.gentle-shell/agent".to_string()));
         let there = PathBuf::from(r"\\wsl.localhost\Ubuntu\home\me\.gentle-shell\agent");
         let exists = |path: &Path| path == there;
         assert_eq!(
             agent_home_with(&ubuntu, None, named, exists),
-            Some(there.clone())
+            Some(Some(there.clone()))
         );
         let debian = Backend::Wsl {
             distro: "Debian".into(),
         };
         assert_eq!(
             agent_home_with(&ubuntu, Some(&debian), named, exists),
-            Some(there.clone())
+            Some(Some(there.clone()))
         );
         assert_eq!(
             agent_home_with(&ubuntu, Some(&ubuntu), || panic!("asked"), exists),
-            None
+            Some(None)
         );
+        assert_eq!(
+            agent_home_with(&ubuntu, None, || Some(None), exists),
+            Some(None)
+        );
+        assert_eq!(agent_home_with(&ubuntu, None, named, |_| false), Some(None));
         assert_eq!(agent_home_with(&ubuntu, None, || None, exists), None);
-        assert_eq!(agent_home_with(&ubuntu, None, named, |_| false), None);
         for other in [
             Backend::Local,
             Backend::Command {
@@ -950,7 +997,7 @@ mod tests {
         ] {
             assert_eq!(
                 agent_home_with(&other, None, || panic!("asked"), exists),
-                None
+                Some(None)
             );
         }
     }
@@ -976,26 +1023,44 @@ mod tests {
         assert_eq!(sessions_owner(&Backend::Local, false, None), Backend::Local);
     }
 
-    /// A distro's home is asked once while the app runs, found or not; the
-    /// distro the app is pointed at, or another backend, is never asked.
+    /// A distro's definite answer is kept while the app runs, found or not
+    /// (no `gentle-shell`, no `home` line, a folder not there): it is asked
+    /// once. A launcher that couldn't run or didn't finish in time (a distro
+    /// still booting) is asked again next time. The distro the app is
+    /// pointed at, or another backend, is never asked.
     #[test]
-    fn a_distros_agent_home_is_asked_once_found_or_not() {
+    fn a_distros_agent_home_is_asked_again_only_after_an_unknown_answer() {
         let ubuntu = Backend::Wsl {
             distro: "Ubuntu".into(),
         };
+        let asking = |answer: Option<Option<String>>, asked: &AtomicUsize| {
+            asked.fetch_add(1, Ordering::SeqCst);
+            answer
+        };
         let cache = Probed::<Backend, Option<PathBuf>>::new();
         let asked = AtomicUsize::new(0);
-        let none = || {
-            asked.fetch_add(1, Ordering::SeqCst);
-            None
-        };
         for _ in 0..3 {
-            assert_eq!(
-                agent_home_cached(&cache, &ubuntu, None, none, |_| true),
-                None
-            );
+            let answer =
+                agent_home_cached(&cache, &ubuntu, None, || asking(None, &asked), |_| true);
+            assert_eq!(answer, None);
         }
-        assert_eq!(asked.load(Ordering::SeqCst), 1, "a failed lookup is kept");
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            3,
+            "an unknown answer is asked again"
+        );
+        let asked = AtomicUsize::new(0);
+        for _ in 0..3 {
+            let answer = agent_home_cached(
+                &cache,
+                &ubuntu,
+                None,
+                || asking(Some(None), &asked),
+                |_| true,
+            );
+            assert_eq!(answer, None);
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "a definite none is kept");
         assert_eq!(
             agent_home_cached(&cache, &ubuntu, Some(&ubuntu), || panic!("asked"), |_| true),
             None
@@ -1005,18 +1070,17 @@ mod tests {
             None
         );
         cache.forget();
-        assert_eq!(
-            agent_home_cached(
-                &cache,
-                &ubuntu,
-                None,
-                || Some("/home/me/.gentle-shell/agent".into()),
-                |_| true
-            ),
-            Some(PathBuf::from(
-                r"\\wsl.localhost\Ubuntu\home\me\.gentle-shell\agent"
-            ))
-        );
+        let asked = AtomicUsize::new(0);
+        let found = || asking(Some(Some("/home/me/.gentle-shell/agent".into())), &asked);
+        for _ in 0..2 {
+            assert_eq!(
+                agent_home_cached(&cache, &ubuntu, None, found, |_| true),
+                Some(PathBuf::from(
+                    r"\\wsl.localhost\Ubuntu\home\me\.gentle-shell\agent"
+                ))
+            );
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "a found home is kept");
     }
 
     #[test]
