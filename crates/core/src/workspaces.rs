@@ -378,6 +378,16 @@ impl AgentNames {
     }
 }
 
+/// The name of this machine's folder `path` an agent is named after: its
+/// last component, the home folder's included; the path itself when it has
+/// none (a root).
+pub fn folder_name(path: &std::path::Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
 /// The label a person gives an agent's tab by naming it `name`, in folder
 /// `folder`: the name trimmed and cut to `limit` bytes on a character
 /// boundary; none when it is the folder's own name, which takes the label
@@ -1340,6 +1350,16 @@ mod agent_names_tests {
             "reviewer"
         );
         assert_eq!(names.title(Some("  "), None, "issue-871"), "issue-871");
+    }
+
+    /// A folder's name is its last component, never an abbreviation of
+    /// where it is (the home folder is named, not `~`).
+    #[test]
+    fn a_folder_is_named_by_its_last_component() {
+        let home = std::path::Path::new("/home/alice");
+        assert_eq!(folder_name(home), "alice");
+        assert_eq!(folder_name(&home.join("issue-871")), "issue-871");
+        assert_eq!(folder_name(std::path::Path::new("/")), "/");
     }
 }
 

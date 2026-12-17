@@ -11,7 +11,7 @@ use gpui_kit::*;
 use pi_rpc::desktop_rpc::DesktopMethod;
 use pi_rpc::{UiAnswer, UiMethod};
 
-use crate::shared::{language, ui};
+use crate::shared::language;
 use gentle_core::double_interrupt::{self, Outcome};
 use gentle_core::skill_source::{SkillScope, SkillSource};
 use gentle_core::transcript::{NoticeLevel, Transcript};
@@ -845,7 +845,7 @@ impl SessionView {
         names.title(
             self.label.as_deref(),
             self.named_title(),
-            &ui::split_path(&self.cwd).1,
+            &gentle_core::workspaces::folder_name(&self.cwd),
         )
     }
 
@@ -885,7 +885,7 @@ impl SessionView {
                 || at.title.clone(),
                 |cwd| gentle_core::remote_machines::folder_name(&cwd.to_string_lossy()),
             ),
-            None => ui::split_path(&self.cwd).1,
+            None => gentle_core::workspaces::folder_name(&self.cwd),
         }
     }
 

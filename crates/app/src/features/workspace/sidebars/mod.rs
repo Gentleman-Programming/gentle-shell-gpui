@@ -202,11 +202,7 @@ pub(super) fn pane_kind_name(kind: PaneKind, cx: &App) -> String {
 /// after its folder, the label a person gave it or the folder), its file, or
 /// its kind and folder.
 pub(super) fn saved_title(pane: &SavedPane, cx: &App) -> SharedString {
-    let name = |path: &Path| {
-        path.file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.display().to_string())
-    };
+    let name = gentle_core::workspaces::folder_name;
     let names = crate::features::workspace::agent_names::choice(cx);
     if pane.kind == PaneKind::Agent && names == gentle_core::workspaces::AgentNames::Folder {
         return names
