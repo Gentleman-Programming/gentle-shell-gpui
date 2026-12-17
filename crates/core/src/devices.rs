@@ -1,4 +1,4 @@
-//! Emulators and simulators: what the device hub lists, and the shell
+//! Emulators, simulators and USB-connected phones: what the device hub lists, and the shell
 //! commands in an agent's tool calls that start or drive one. Pure data and
 //! parsers; the app runs the hub and shows the devices.
 
@@ -36,11 +36,13 @@ impl State {
     }
 }
 
-/// One emulator or simulator the panel can show.
+/// One emulator, simulator or connected phone the panel can show.
 ///
 /// Android AVDs that are not running have the AVD name as `id` (there is no
 /// serial yet); once booted the same AVD appears with the adb serial as `id`
-/// and the AVD name as `name`. iOS simulators keep their UDID throughout.
+/// and the AVD name as `name`. iOS simulators keep their UDID throughout. A
+/// physical device (a phone on USB) has its adb serial as `id` and its model
+/// as `name`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Device {
     pub platform: Platform,
@@ -49,15 +51,25 @@ pub struct Device {
     pub state: State,
     /// The OS version, when the source reports one (iOS runtimes do).
     pub os: Option<String>,
+    /// A real device on a cable, not a simulator or emulator: the app never
+    /// boots or shuts it down, and agents don't see it.
+    pub physical: bool,
 }
 
 impl Device {
-    /// A stable key for the selection: the AVD name or the simulator UDID.
+    /// A stable key for the selection: the AVD name, the simulator UDID, or
+    /// a physical device's serial (two phones can share a model name).
     pub fn key(&self) -> String {
         match self.platform {
-            Platform::Android => self.name.clone(),
-            Platform::Ios => self.id.clone(),
+            Platform::Android if !self.physical => self.name.clone(),
+            _ => self.id.clone(),
         }
+    }
+
+    /// Whether the app may boot and shut it down: never a physical device,
+    /// so it has no power button and never counts as booted by the app.
+    pub fn app_controls_power(&self) -> bool {
+        !self.physical
     }
 
     pub fn subtitle(&self) -> String {
@@ -96,8 +108,10 @@ fn same_avd(left: &str, right: &str) -> bool {
 
 pub fn sort_devices(devices: &mut [Device]) {
     devices.sort_by(|a, b| {
-        a.platform
-            .cmp(&b.platform)
+        // Connected devices first, as their group is listed first.
+        b.physical
+            .cmp(&a.physical)
+            .then_with(|| a.platform.cmp(&b.platform))
             // Running first, then by name; a stable order keeps rows still.
             .then_with(|| b.state.is_running().cmp(&a.state.is_running()))
             .then_with(|| a.name.cmp(&b.name))
@@ -108,8 +122,9 @@ pub fn sort_devices(devices: &mut [Device]) {
 /// The device hub's `GET /api/devices` (`{simulators, emulators, errors}`),
 /// plus the AVDs `emulator -list-avds` knows that the hub doesn't list (it
 /// only lists emulators that are running or were used before). Physical
-/// devices are left out. Booted devices are `Ready`: the hub reports no boot
-/// progress. The second list is what the hub couldn't read (no Xcode, …).
+/// devices are kept and marked; see [`agent_devices`] for the list agents
+/// get. Booted devices are `Ready`: the hub reports no boot progress. The
+/// second list is what the hub couldn't read (no Xcode, …).
 pub fn hub_devices(json: &str, avds: &[String]) -> Result<(Vec<Device>, Vec<String>), String> {
     let value: serde_json::Value = serde_json::from_str(json)
         .map_err(|e| format!("The device hub's list is unreadable: {e}"))?;
@@ -119,12 +134,13 @@ pub fn hub_devices(json: &str, avds: &[String]) -> Result<(Vec<Device>, Vec<Stri
         ("emulators", Platform::Android),
     ] {
         for device in value[key].as_array().into_iter().flatten() {
-            if device["physical"] == true {
-                continue;
-            }
             let (Some(id), Some(name)) = (device["id"].as_str(), device["name"].as_str()) else {
                 continue;
             };
+            // iOS phones on a cable aren't supported here.
+            if platform == Platform::Ios && device["physical"] == true {
+                continue;
+            }
             devices.push(Device {
                 platform,
                 id: id.to_string(),
@@ -138,6 +154,7 @@ pub fn hub_devices(json: &str, avds: &[String]) -> Result<(Vec<Device>, Vec<Stri
                     .as_str()
                     .filter(|v| !v.is_empty())
                     .map(str::to_string),
+                physical: device["physical"] == true,
             });
         }
     }
@@ -152,6 +169,7 @@ pub fn hub_devices(json: &str, avds: &[String]) -> Result<(Vec<Device>, Vec<Stri
                 name: avd.clone(),
                 state: State::Shutdown,
                 os: None,
+                physical: false,
             });
         }
     }
@@ -168,6 +186,102 @@ pub fn hub_devices(json: &str, avds: &[String]) -> Result<(Vec<Device>, Vec<Stri
         })
         .collect();
     Ok((devices, errors))
+}
+
+/// The devices agents may use (`gentle-device`, launches they start):
+/// simulators and emulators only: a physical device stays out of the agent
+/// path.
+pub fn agent_devices(devices: Vec<Device>) -> Vec<Device> {
+    devices.into_iter().filter(|d| !d.physical).collect()
+}
+
+/// What a hub-viewed tab (an emulator, simulator or Android phone) shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabBody {
+    /// A physical device the hub stopped listing (unplugged), or lists but
+    /// can't show yet; it turns into the viewer once it is ready.
+    Disconnected,
+    /// The hub's live viewer.
+    Viewer,
+    /// A virtual device that is off: a Start button.
+    Off,
+    /// Booting, or ready before its viewer exists.
+    Starting,
+}
+
+/// The body of a hub-viewed tab: unplugged first, then the viewer, then the
+/// Start button of an idle virtual device; a phone that isn't ready never
+/// waits behind the boot spinner, as the app can't boot it.
+pub fn tab_body(device: &Device, disconnected: bool, booting: bool, has_viewer: bool) -> TabBody {
+    if disconnected {
+        TabBody::Disconnected
+    } else if has_viewer {
+        TabBody::Viewer
+    } else if device.state == State::Shutdown && device.app_controls_power() && !booting {
+        TabBody::Off
+    } else if device.physical && device.state != State::Ready {
+        TabBody::Disconnected
+    } else {
+        TabBody::Starting
+    }
+}
+
+/// A power action on a device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Power {
+    Boot,
+    Shutdown,
+}
+
+/// Whether the app may send `power` to `device`: never to a physical device
+/// (it is the user's), and a boot only to a virtual device that is off.
+pub fn may_power(device: &Device, power: Power) -> bool {
+    device.app_controls_power()
+        && match power {
+            Power::Boot => !device.state.is_running(),
+            Power::Shutdown => true,
+        }
+}
+
+/// A heading of the device list and the + menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceGroup {
+    /// Physical devices on a cable.
+    Connected,
+    /// Simulators and emulators.
+    Virtual,
+}
+
+impl DeviceGroup {
+    /// Its heading's key in the locale catalogs.
+    pub fn text_key(self) -> &'static str {
+        match self {
+            Self::Connected => "devices.group.connected",
+            Self::Virtual => "devices.group.virtual",
+        }
+    }
+}
+
+/// The list split under its headings, connected devices first, keeping the
+/// order within each; a group with no devices is left out.
+pub fn device_groups(devices: &[Device]) -> Vec<(DeviceGroup, Vec<&Device>)> {
+    [
+        (DeviceGroup::Connected, true),
+        (DeviceGroup::Virtual, false),
+    ]
+    .into_iter()
+    .map(|(group, physical)| {
+        let members: Vec<&Device> = devices.iter().filter(|d| d.physical == physical).collect();
+        (group, members)
+    })
+    .filter(|(_, members)| !members.is_empty())
+    .collect()
+}
+
+/// A physical device the hub no longer lists: it was unplugged. Emulators
+/// that leave the list are just off, not disconnected.
+pub fn disconnected(device: &Device, listed: &[Device]) -> bool {
+    device.physical && !listed.iter().any(|d| d.key() == device.key())
 }
 
 /// What a shell command in a tool call asked the machine to start.
@@ -454,34 +568,186 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hub_list_adds_unlisted_avds_and_skips_physical_devices() {
+    fn hub_list_adds_unlisted_avds_and_keeps_physical_devices() {
         let json = r#"{"simulators": [
               {"id": "U1", "name": "iPhone 17", "version": "iOS 27.2", "platform": "ios", "booted": true, "physical": false},
               {"id": "U2", "name": "iPad Air", "version": "iOS 27.2", "platform": "ios", "booted": false, "physical": false}],
             "emulators": [
               {"id": "emulator-5554", "name": "Pixel_7", "version": "Android 15.0", "platform": "android", "booted": true, "physical": false},
-              {"id": "R58M", "name": "Galaxy", "platform": "android", "booted": true, "physical": true}],
+              {"id": "31855882", "name": "OnePlus BE2029", "version": "Android 11", "platform": "android", "booted": true, "physical": true}],
             "errors": [{"message": "xcrun: unable to find simctl"}]}"#;
         let (devices, errors) =
             hub_devices(json, &["Pixel 7".into(), "Tablet_API_35".into()]).unwrap();
-        let rows: Vec<(&str, &str, State)> = devices
+        let rows: Vec<(&str, &str, State, bool)> = devices
             .iter()
-            .map(|d| (d.id.as_str(), d.name.as_str(), d.state))
+            .map(|d| (d.id.as_str(), d.name.as_str(), d.state, d.physical))
             .collect();
         assert_eq!(
             rows,
             vec![
-                // Android first, running before stopped; the running Pixel_7
-                // isn't listed twice under its `-list-avds` spelling.
-                ("emulator-5554", "Pixel_7", State::Ready),
-                ("Tablet_API_35", "Tablet_API_35", State::Shutdown),
-                ("U1", "iPhone 17", State::Ready),
-                ("U2", "iPad Air", State::Shutdown),
+                // Connected devices first; then Android, running before
+                // stopped; the running Pixel_7 isn't listed twice under its
+                // `-list-avds` spelling.
+                ("31855882", "OnePlus BE2029", State::Ready, true),
+                ("emulator-5554", "Pixel_7", State::Ready, false),
+                ("Tablet_API_35", "Tablet_API_35", State::Shutdown, false),
+                ("U1", "iPhone 17", State::Ready, false),
+                ("U2", "iPad Air", State::Shutdown, false),
             ]
         );
-        assert_eq!(devices[2].os.as_deref(), Some("iOS 27.2"));
+        assert_eq!(devices[3].os.as_deref(), Some("iOS 27.2"));
         assert_eq!(errors, vec!["xcrun: unable to find simctl".to_string()]);
         assert!(hub_devices("<html>", &[]).is_err());
+    }
+
+    fn device(id: &str, name: &str, state: State, physical: bool) -> Device {
+        Device {
+            platform: Platform::Android,
+            id: id.into(),
+            name: name.into(),
+            state,
+            os: None,
+            physical,
+        }
+    }
+
+    #[test]
+    fn a_physical_device_is_keyed_by_serial_and_never_powered_by_the_app() {
+        let usb = device("31855882", "OnePlus BE2029", State::Ready, true);
+        let twin = device("R58M", "OnePlus BE2029", State::Ready, true);
+        let emulator = device("emulator-5554", "Pixel_7", State::Ready, false);
+        // Two handsets of the same model are two tabs.
+        assert_eq!(Device::key(&usb), "31855882");
+        assert_ne!(Device::key(&usb), Device::key(&twin));
+        assert_eq!(Device::key(&emulator), "Pixel_7");
+        assert!(!usb.app_controls_power());
+        assert!(emulator.app_controls_power());
+        // A phone the hub reports as not booted is still not the app's to power,
+        // and still not offered to agents.
+        let idle = device("31855882", "OnePlus BE2029", State::Shutdown, true);
+        assert!(!idle.app_controls_power());
+        assert!(agent_devices(vec![idle]).is_empty());
+    }
+
+    #[test]
+    fn agents_only_see_simulators_and_emulators() {
+        let devices = vec![
+            device("31855882", "OnePlus BE2029", State::Ready, true),
+            device("emulator-5554", "Pixel_7", State::Ready, false),
+        ];
+        let ids: Vec<String> = agent_devices(devices).into_iter().map(|d| d.id).collect();
+        assert_eq!(ids, vec!["emulator-5554".to_string()]);
+    }
+
+    #[test]
+    fn devices_are_grouped_connected_then_virtual_without_empty_groups() {
+        let usb = device("31855882", "OnePlus BE2029", State::Ready, true);
+        let emulator = device("emulator-5554", "Pixel_7", State::Ready, false);
+        let both = [emulator.clone(), usb.clone()];
+        let groups: Vec<(DeviceGroup, Vec<&str>)> = device_groups(&both)
+            .into_iter()
+            .map(|(g, ds)| (g, ds.iter().map(|d| d.id.as_str()).collect()))
+            .collect();
+        assert_eq!(
+            groups,
+            vec![
+                (DeviceGroup::Connected, vec!["31855882"]),
+                (DeviceGroup::Virtual, vec!["emulator-5554"]),
+            ]
+        );
+        let only_virtual = [emulator];
+        let groups: Vec<DeviceGroup> = device_groups(&only_virtual)
+            .into_iter()
+            .map(|(g, _)| g)
+            .collect();
+        assert_eq!(groups, vec![DeviceGroup::Virtual]);
+        assert!(device_groups(&[]).is_empty());
+    }
+
+    #[test]
+    fn an_unplugged_device_is_disconnected_until_it_is_listed_again() {
+        let usb = device("31855882", "OnePlus BE2029", State::Ready, true);
+        let emulator = device("emulator-5554", "Pixel_7", State::Ready, false);
+        assert!(disconnected(&usb, std::slice::from_ref(&emulator)));
+        assert!(!disconnected(&usb, &[emulator.clone(), usb.clone()]));
+        // Plugged back in, whatever state the hub reports for it.
+        let replugged = device("31855882", "OnePlus BE2029", State::Shutdown, true);
+        assert!(!disconnected(&usb, &[replugged]));
+        // An emulator missing from the list is not "unplugged".
+        assert!(!disconnected(&emulator, &[]));
+        assert!(!disconnected(&emulator, std::slice::from_ref(&usb)));
+    }
+
+    #[test]
+    fn a_physical_android_the_hub_lists_as_not_booted_is_kept_as_shutdown() {
+        // adb `unauthorized`/`offline`: listed, but not usable yet.
+        let json = r#"{"simulators": [], "emulators": [
+              {"id": "31855882", "name": "OnePlus BE2029", "version": "Android 11", "platform": "android", "booted": false, "physical": true}]}"#;
+        let (devices, _) = hub_devices(json, &[]).unwrap();
+        let rows: Vec<(&str, State, bool)> = devices
+            .iter()
+            .map(|d| (d.id.as_str(), d.state, d.physical))
+            .collect();
+        assert_eq!(rows, vec![("31855882", State::Shutdown, true)]);
+        assert!(!devices[0].app_controls_power());
+    }
+
+    #[test]
+    fn a_tab_body_follows_the_device_and_never_spins_for_an_unready_phone() {
+        let phone = |state| device("31855882", "OnePlus BE2029", state, true);
+        let emulator = |state| device("emulator-5554", "Pixel_7", state, false);
+        // A listed phone that isn't Ready shows as disconnected, never a
+        // spinner, even while flagged as booting.
+        for state in [State::Shutdown, State::Booting] {
+            for booting in [false, true] {
+                assert_eq!(
+                    tab_body(&phone(state), false, booting, false),
+                    TabBody::Disconnected
+                );
+            }
+        }
+        // Once Ready its viewer shows; unplugged wins over everything.
+        assert_eq!(
+            tab_body(&phone(State::Ready), false, false, true),
+            TabBody::Viewer
+        );
+        assert_eq!(
+            tab_body(&phone(State::Ready), false, false, false),
+            TabBody::Starting
+        );
+        assert_eq!(
+            tab_body(&phone(State::Shutdown), true, false, false),
+            TabBody::Disconnected
+        );
+        // Emulators keep their Start button and boot spinner.
+        assert_eq!(
+            tab_body(&emulator(State::Shutdown), false, false, false),
+            TabBody::Off
+        );
+        assert_eq!(
+            tab_body(&emulator(State::Shutdown), false, true, false),
+            TabBody::Starting
+        );
+        assert_eq!(
+            tab_body(&emulator(State::Booting), false, false, false),
+            TabBody::Starting
+        );
+        assert_eq!(
+            tab_body(&emulator(State::Ready), false, false, true),
+            TabBody::Viewer
+        );
+    }
+
+    #[test]
+    fn the_app_powers_only_virtual_devices_it_may_boot_or_shut_down() {
+        let android = device("31855882", "OnePlus BE2029", State::Ready, true);
+        let off = device("Pixel_7", "Pixel_7", State::Shutdown, false);
+        let running = device("emulator-5554", "Pixel_7", State::Ready, false);
+        let rows: Vec<(bool, bool)> = [&android, &off, &running]
+            .into_iter()
+            .map(|d| (may_power(d, Power::Boot), may_power(d, Power::Shutdown)))
+            .collect();
+        assert_eq!(rows, vec![(false, false), (true, true), (false, true)]);
     }
 
     #[test]
