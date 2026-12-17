@@ -91,6 +91,45 @@ fn http_host(uri: &str) -> Option<String> {
         .map(|parsed| parsed.host().to_ascii_lowercase())
 }
 
+/// The host a `://` in a label names, read the way `http_host` reads
+/// one: the authority runs to the first `/ ? #` or whitespace, any
+/// `user@` part drops at its last `@`, a `[` runs through its `]` and
+/// anything else stops at `:`, with prose that cannot end a host trimmed
+/// away — so `dest.test:password@other.test` names `other.test` and the
+/// `)` in `dest.test)` is prose, not part of the host.
+fn label_host(after_scheme: &str) -> &str {
+    let authority = after_scheme
+        .split(|c: char| matches!(c, '/' | '?' | '#') || c.is_whitespace())
+        .next()
+        .unwrap_or("");
+    let host = match authority.rsplit_once('@') {
+        Some((_, after_user)) => after_user,
+        None => authority,
+    };
+    if host.starts_with('[') {
+        return match host.find(']') {
+            Some(end) => &host[..=end],
+            None => host,
+        };
+    }
+    host.split(':')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(|c: char| {
+            matches!(
+                c,
+                ')' | ',' | '.' | ';' | '!' | '?' | '\'' | '"' | ']' | '>'
+            ) || matches!(
+                c as u32,
+                0x3000..=0x303F
+                    | 0xFF01..=0xFF0F
+                    | 0xFF1A..=0xFF20
+                    | 0xFF3B..=0xFF40
+                    | 0xFF5B..=0xFF65
+            )
+        })
+}
+
 /// A whole plain-text token that can only mean one destination. Trailing
 /// punctuation and wrapper characters could belong to the surrounding prose
 /// and a second scheme could start a competing link, so any of them leaves
@@ -464,24 +503,17 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<FoundLi
                 }
             }
             // Every `://` the label shows, lowercased, names a host:
-            // the text up to the first `/ ? # :`, whitespace or end,
-            // with any `user@` part stripped.
+            // the first one in each whitespace-delimited word, read the
+            // way `http_host` reads one — the later ones in a word
+            // belong to the path the first already vouched for.
             let dest_host = http_host(destination);
             let lower = label.to_ascii_lowercase();
-            let mut rest = lower.as_str();
-            while let Some(at) = rest.find("://") {
-                let after = &rest[at + 3..];
-                let authority = after
-                    .split(|c: char| matches!(c, '/' | '?' | '#' | ':') || c.is_whitespace())
-                    .next()
-                    .unwrap_or("");
-                let host = authority
-                    .rsplit_once('@')
-                    .map_or(authority, |(_, host)| host);
+            for word in lower.split_whitespace() {
+                let Some(at) = word.find("://") else { continue };
+                let host = label_host(&word[at + 3..]);
                 if host.is_empty() || Some(host) != dest_host.as_deref() {
                     return None;
                 }
-                rest = after;
             }
         }
         return Some(FoundLink {
@@ -975,6 +1007,66 @@ mod tests {
             assert_eq!(
                 at(&term, 0, col).as_deref(),
                 Some("https://dest.test/x"),
+                "{col}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_password_in_the_userinfo_names_its_last_host() {
+        // The label reads like the destination up to the `@`, but the
+        // host it names is the one after it.
+        let label = "https://dest.test:password@other.test/";
+        let term = terminal(&osc("https://dest.test/", label), 120);
+        for col in 0..label.chars().count() {
+            assert_eq!(at(&term, 0, col), None, "{col}");
+        }
+    }
+
+    #[test]
+    fn a_bracketed_ipv6_label_names_its_own_host() {
+        // A `:` inside the address is part of it, not a port cut.
+        let label = "http://[::1]:8080/path";
+        let term = terminal(&osc(label, label), 120);
+        for col in 0..label.chars().count() {
+            assert_eq!(at(&term, 0, col).as_deref(), Some(label), "{col}");
+        }
+    }
+
+    #[test]
+    fn prose_wrapped_around_a_label_host_still_opens_it() {
+        // The `)` and the `,` belong to the sentence, not the host.
+        for label in ["Docs (https://dest.test)", "see https://dest.test, then"] {
+            let term = terminal(&osc("https://dest.test/", label), 120);
+            for col in 0..label.chars().count() {
+                assert_eq!(
+                    at(&term, 0, col).as_deref(),
+                    Some("https://dest.test/"),
+                    "{label} at {col}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_archive_url_names_only_its_own_host() {
+        // The second `://` is part of the path the first one already
+        // vouched for, not a competing link.
+        let label = "https://web.archive.org/web/2020/https://example.com/";
+        let term = terminal(&osc(label, label), 120);
+        for col in 0..label.chars().count() {
+            assert_eq!(at(&term, 0, col).as_deref(), Some(label), "{col}");
+        }
+    }
+
+    #[test]
+    fn a_query_with_its_own_scheme_stays_the_same_host() {
+        let label = "https://app.test/x?next=https://app.test/";
+        let term = terminal(&osc("https://app.test/x", label), 120);
+        for col in 0..label.chars().count() {
+            assert_eq!(
+                at(&term, 0, col).as_deref(),
+                Some("https://app.test/x"),
                 "{col}"
             );
         }
