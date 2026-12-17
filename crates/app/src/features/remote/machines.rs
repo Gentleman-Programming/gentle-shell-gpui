@@ -3016,6 +3016,10 @@ fn lost(fingerprint: &str, cx: &mut App) {
     // Their answers won't come: the explorers waiting on them say so.
     machine.browsing.clear();
     machine.starting.clear();
+    // Its server can't hear their answers: what they open isn't shown.
+    for (_, pending) in machine.panes.drain() {
+        super::PaneAnswer::cancel(&pending);
+    }
     for follower in machine.followers() {
         follower.lost();
     }

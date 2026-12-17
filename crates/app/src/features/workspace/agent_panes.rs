@@ -966,6 +966,37 @@ mod tests {
         });
     }
 
+    /// Another machine's connection is lost before the terminal its agent
+    /// asked for opened: its server can't hear the answer, so the shell is
+    /// ended there and no pane shows it.
+    #[gpui_kit::test]
+    fn a_remote_terminal_whose_machine_was_lost_meanwhile_is_ended_there(cx: &mut TestAppContext) {
+        let dir = Scratch::new("remote-terminal-lost");
+        let hello = json!({"type":"hello", "version":1, "terminalSessions":true});
+        let (workspace, mut cx, server) = with_studio(cx, &dir, &hello);
+        studio_tab(&workspace, &mut cx, "s1");
+
+        let shell = queue_terminal(&mut cx, &hello);
+        let asked = split(Kind::Terminal, None, "/home/me/app", &["cargo", "test"]);
+        server
+            .send(&wire::pane_request("p1", "s1", &asked))
+            .unwrap();
+        next_of(&mut cx, &shell, "terminal_open");
+        cx.update(|_, cx| remote::reconnect(&studio().fingerprint, None, &hello, cx));
+        shell
+            .send(&json!({"type":"terminal_opened", "id":"open", "terminal":"t1"}))
+            .unwrap();
+        let ended = next_of(&mut cx, &shell, "terminal_close");
+        assert_eq!(ended["terminal"], "t1");
+        assert_eq!(answers_after(&mut cx, &server), Vec::<Value>::new());
+        workspace.read_with(&cx, |ws, cx| {
+            assert!(
+                ws.relay_terminal_pane(&studio().fingerprint, "t1", cx)
+                    .is_none()
+            );
+        });
+    }
+
     /// A request no pane shows, one that can't be read, one without a
     /// folder, and a terminal on a machine whose server opens none: each
     /// is answered once, why, and nothing opens.
