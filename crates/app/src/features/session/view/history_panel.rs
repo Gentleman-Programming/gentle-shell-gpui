@@ -4,9 +4,7 @@
 //! its counts and its scope, the filter hint, the search, the list with
 //! the age of each prompt, the preview of the selected prompt (as tall as
 //! the list), the key legend, and the delete action of each row behind the
-//! confirmation of the app. With capture off it opens
-//! nothing and
-//! says why, once, as the selector of the extension does.
+//! confirmation of the app.
 
 use std::cell::Cell;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -19,10 +17,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use gentle_core::prompt_history::{
-    policy::{Policy, Resolution},
-    selector::{Scope, Selector, Way},
-};
+use gentle_core::prompt_history::selector::{Scope, Selector, Way};
 
 use crate::features::prompt_history::{self, Deleted, Loaded};
 use crate::features::session::SessionView;
@@ -94,32 +89,12 @@ fn delete_why_key(scope: Scope) -> &'static str {
     }
 }
 
-/// Why capture is off, naming what decides it, as the selector of the
-/// extension does; where it names the path to Customize in the terminal
-/// app, this names the setting of this app.
-fn capture_off_notice(resolution: &Resolution, cx: &App) -> String {
-    if resolution.environment_override == Some(Policy::Off) {
-        return language::text(cx, "session.history_panel.off_environment");
-    }
-    if resolution.malformed {
-        let file = prompt_history::preference_file().display().to_string();
-        return language::text(cx, "session.history_panel.off_file").replace("{file}", &file);
-    }
-    language::text(cx, "session.history_panel.off")
-}
-
 impl SessionView {
     /// `/history` (and Ctrl+Shift+R): list the prompt history store the terminal app
-    /// shares. With capture off, one notice and nothing else: no registry
-    /// entry, no store read and no panel.
+    /// shares.
     pub(crate) fn open_history_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.pasted.is_empty() || !self.attachments.is_empty() {
             self.note(language::text(cx, "session.history.blocked"), cx);
-            return;
-        }
-        let resolution = prompt_history::setting();
-        if !resolution.enabled {
-            self.note(capture_off_notice(&resolution, cx), cx);
             return;
         }
         self.set_model_picker(false, window, cx);
@@ -936,6 +911,27 @@ mod tests {
             panel.filled = true;
             view.history_panel = Some(panel);
         })
+    }
+
+    #[::gpui::test]
+    fn history_panel_opens_with_tui_capture_off(cx: &mut TestAppContext) {
+        if crate::features::workspace::isolated_with_shell(
+            "features::session::view::history_panel::tests::history_panel_opens_with_tui_capture_off",
+            false,
+        ) {
+            return;
+        }
+        let config = std::path::PathBuf::from(std::env::var_os("GENTLE_PI_CONFIG_HOME").unwrap());
+        std::fs::create_dir_all(&config).unwrap();
+        let preference = config.join("history-capture.json");
+        let off = r#"{"schema":"gentle-pi.history-capture/v1","policy":"off"}"#;
+        std::fs::write(&preference, off).unwrap();
+        let (view, cx) = session_with(cx, |_, _, _| {});
+        view.update_in(cx, |view, window, cx| {
+            view.open_history_panel(window, cx);
+            assert!(view.history_panel.is_some());
+        });
+        assert_eq!(std::fs::read_to_string(preference).unwrap(), off);
     }
 
     #[::gpui::test]

@@ -21,7 +21,7 @@ use gentle_core::prompt_history::{
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
-use super::{init, policy, replace_private};
+use super::{init, replace_private};
 
 const PROJECTS: &str = "projects";
 const REGISTRY: &str = "registry.json";
@@ -63,27 +63,16 @@ fn worth_capturing(text: &str) -> bool {
     !(identity::trim(text).is_empty() || record::is_likely_command(text))
 }
 
-/// Remember a prompt just sent from `cwd`. `allowed` is the capture
-/// preference as it read when the prompt was submitted: decided there,
-/// before this runs off the UI thread, a prompt sent while capture is off
-/// is never saved by a later opt-in. Files already stored stay.
-pub(super) fn capture(cwd: &Path, text: &str, allowed: bool) {
+/// Remember a prompt just sent from `cwd`.
+pub(super) fn capture(cwd: &Path, text: &str) {
     if !worth_capturing(text) {
         return;
     }
-    capture_in(&super::roots::stores(), cwd, text, super::now_ms(), allowed);
+    capture_in(&super::roots::stores(), cwd, text, super::now_ms());
 }
 
-/// The same over given stores: the prompt goes to the Gentle Shell store
-/// alone, the Pi store being read-only for the app; the preference, which
-/// both stores share, still decides.
-fn capture_in(stores: &Stores, cwd: &Path, text: &str, now_ms: u64, allowed: bool) {
-    if !allowed {
-        return;
-    }
-    if !policy::resolve(&stores.shell.config).enabled {
-        return;
-    }
+/// Capture writes only to the Gentle Shell store.
+fn capture_in(stores: &Stores, cwd: &Path, text: &str, now_ms: u64) {
     let _ = append_capture(&stores.shell.store, cwd, &stores.shell.agent, text, now_ms);
 }
 
@@ -864,7 +853,7 @@ fn sibling(path: &Path, suffix: impl AsRef<std::ffi::OsStr>) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gentle_core::prompt_history::{policy::Policy, roots::Roots};
+    use gentle_core::prompt_history::roots::Roots;
 
     fn temp(name: &str) -> PathBuf {
         let dir =
@@ -952,8 +941,7 @@ mod tests {
         fs::remove_dir_all(&agent).unwrap();
     }
 
-    /// Two stores over temporary folders: Pi's and the Gentle Shell
-    /// one, sharing one preference folder, with capture on.
+    /// Two stores over temporary folders: Pi's and the Gentle Shell one.
     fn two_stores(name: &str, same: bool) -> (Stores, PathBuf, PathBuf, PathBuf) {
         let pi = temp(&format!("{name}-pi"));
         let shell = if same {
@@ -971,12 +959,11 @@ mod tests {
         fs::create_dir_all(&pi).unwrap();
         fs::create_dir_all(&pi_agent).unwrap();
         fs::create_dir_all(&shell_agent).unwrap();
-        policy::write(&config, Policy::On).unwrap();
+        fs::create_dir_all(&config).unwrap();
         let roots = |store: &Path, agent: &Path| Roots {
             store: store.to_path_buf(),
             sessions: store.join("sessions"),
             agent: agent.to_path_buf(),
-            config: config.clone(),
         };
         let stores = Stores {
             pi: roots(&pi, &pi_agent),
@@ -998,7 +985,7 @@ mod tests {
         let project = temp("two-stores-project");
         fs::create_dir_all(&project).unwrap();
 
-        capture_in(&stores, &project, "Fix the test", 5, true);
+        capture_in(&stores, &project, "Fix the test", 5);
 
         assert_eq!(
             stored_texts(&shell, &project),
@@ -1014,13 +1001,16 @@ mod tests {
             !pi.join(REGISTRY).exists(),
             "the Pi store gets no registry entry"
         );
-        policy::write(&config, Policy::Off).unwrap();
-        capture_in(&stores, &project, "Not stored", 6, true);
+        let preference = config.join("history-capture.json");
+        let off = r#"{"schema":"gentle-pi.history-capture/v1","policy":"off"}"#;
+        fs::write(&preference, off).unwrap();
+        capture_in(&stores, &project, "Not stored", 6);
         assert_eq!(
             stored_texts(&shell, &project),
-            ["Fix the test"],
-            "the preference the two stores share still decides"
+            ["Fix the test", "Not stored"],
+            "the TUI preference does not stop app capture"
         );
+        assert_eq!(fs::read_to_string(preference).unwrap(), off);
         for dir in [pi, shell, config, project] {
             fs::remove_dir_all(dir).unwrap();
         }
@@ -1032,7 +1022,7 @@ mod tests {
         let project = temp("one-store-project");
         fs::create_dir_all(&project).unwrap();
 
-        capture_in(&stores, &project, "Fix the test", 5, true);
+        capture_in(&stores, &project, "Fix the test", 5);
 
         assert_eq!(stored_texts(&root, &project), ["Fix the test"]);
         assert_eq!(read_registry(&root).len(), 1);
@@ -1488,25 +1478,6 @@ mod tests {
 
         assert_eq!(texts, ["newer file", "older file"]);
         fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn a_capture_refused_at_submit_writes_nothing_however_the_preference_reads() {
-        let (stores, pi, shell, config) = two_stores("refused", false);
-        let project = temp("refused-project");
-        fs::create_dir_all(&project).unwrap();
-
-        capture_in(&stores, &project, "Not stored", 6, false);
-
-        assert!(
-            !shell.join(REGISTRY).exists() && !shell.join(PROJECTS).exists(),
-            "the decision at submit decides, though the preference is on"
-        );
-        capture_in(&stores, &project, "Stored", 7, true);
-        assert_eq!(stored_texts(&shell, &project), ["Stored"]);
-        for dir in [pi, shell, config, project] {
-            fs::remove_dir_all(dir).unwrap();
-        }
     }
 
     #[test]
