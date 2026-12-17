@@ -69,7 +69,8 @@ pub use machines::{
     close as close_session, engram_folder, engram_machines, files_folder, follow, is_server,
     make_host, offers_close_undo, offers_engram, offers_exec, offers_files, open_session,
     opening as opening_session, out_of_reach, remove as remove_machine, rename as rename_machine,
-    serves, session_cwd, session_folder, start_here, start_there, terminal_folder, this_machine,
+    serves, session_cwd, session_folder, session_ref, start_here, start_session, start_there,
+    terminal_folder, this_machine,
 };
 pub(crate) use machines::{WAKE_WAIT, attach_deferred, attaches_when_asked};
 #[cfg(test)]

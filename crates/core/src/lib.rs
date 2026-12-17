@@ -54,6 +54,7 @@ pub mod markdown;
 pub mod message_queue;
 pub mod music;
 pub mod notifications;
+pub mod pane_split;
 pub mod panel_borders;
 pub mod paths;
 pub mod phone_serve;
