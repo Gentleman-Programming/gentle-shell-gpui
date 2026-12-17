@@ -3205,6 +3205,12 @@ pub fn listed_title(at: &SessionRef, cx: &App) -> Option<String> {
     Some(machine.shown_title(info, cx))
 }
 
+/// The label `at` has as its machine last listed it (`Some(None)`: none);
+/// `None` when the machine doesn't list it.
+pub fn listed_label(at: &SessionRef, cx: &App) -> Option<Option<String>> {
+    listed(at, cx).map(|(_, info)| info.label.clone())
+}
+
 /// The name of the folder `at` runs in, as its machine last listed it.
 pub fn listed_folder_name(at: &SessionRef, cx: &App) -> Option<String> {
     let (machine, info) = listed(at, cx)?;
@@ -3243,6 +3249,7 @@ pub(crate) fn serve_this_machine(connection: Connection, sessions: Vec<SessionIn
     let machine = &mut cx.global_mut::<Remote>().machines.list[0];
     machine.connection = Some(Arc::new(connection));
     machine.close_undo = true;
+    machine.labels = true;
     machine.list(sessions);
 }
 
