@@ -816,8 +816,28 @@ impl FileTreeView {
     /// another machine in one round, one folder after another, and none
     /// while a round is under way. A closed folder's cached listing is
     /// dropped, so opening it again lists it as it is now rather than
-    /// serving what it held when it was last open (#1305).
+    /// serving what it held when it was last open (#1305); a selection
+    /// inside a dropped listing first moves to the nearest ancestor a
+    /// retained listing (the root's, or an open folder's) still shows.
     fn reload_listings(&mut self, cx: &mut Context<Self>) {
+        if let Some(selected) = self.selected.clone() {
+            let mut candidate = selected;
+            loop {
+                if candidate == self.root {
+                    self.selected = None;
+                    break;
+                }
+                let Some(parent) = self.parent(&candidate) else {
+                    self.selected = None;
+                    break;
+                };
+                if parent == self.root || self.expanded.contains(&parent) {
+                    self.selected = Some(candidate);
+                    break;
+                }
+                candidate = parent;
+            }
+        }
         self.children
             .retain(|dir, _| dir == &self.root || self.expanded.contains(dir));
         let mut dirs: Vec<PathBuf> = self.expanded.iter().cloned().collect();
@@ -3681,6 +3701,56 @@ mod remote_tests {
                 local.join("top.txt"),
             ],
             "the first expand lists the folder as it is now"
+        );
+        let _ = std::fs::remove_dir_all(&local);
+    }
+
+    /// Selecting a file, collapsing every folder and refreshing must keep
+    /// the selection on a folder that still shows: the collapsed folder's
+    /// listing is dropped, so the file no longer resolves, and New File
+    /// would otherwise draft in the root instead of that folder.
+    #[gpui::test]
+    fn selection_moves_to_its_folder_when_collapse_and_refresh_drop_its_listing(
+        cx: &mut TestAppContext,
+    ) {
+        let local = scratch("stale-selected");
+        std::fs::create_dir_all(local.join("docs")).unwrap();
+        std::fs::write(local.join("docs/old.txt"), "x").unwrap();
+        std::fs::write(local.join("top.txt"), "x").unwrap();
+        let (tree, cx) = open_tree(local.clone(), cx);
+        let docs = local.join("docs");
+        cx.update(|_, cx| tree.update(cx, |tree, cx| tree.toggle_dir(&docs, cx)));
+        tree.update(cx, |tree, _| tree.selected = Some(docs.join("old.txt")));
+        tree.update(cx, |tree, cx| tree.collapse_all(cx));
+        assert_eq!(rows(&tree, cx), vec![docs.clone(), local.join("top.txt")]);
+        std::fs::write(docs.join("new.txt"), "x").unwrap();
+        tree.update(cx, |tree, cx| tree.refresh(cx));
+        let (selected, target) =
+            tree.read_with(cx, |tree, _| (tree.selected.clone(), tree.target()));
+        assert_eq!(
+            selected,
+            Some(docs.clone()),
+            "the selection stays on a shown folder"
+        );
+        assert_eq!(
+            target,
+            (docs.clone(), true),
+            "actions apply to that folder, not the root"
+        );
+        // New File drafts in that folder, and opening it lists it fresh.
+        cx.update(|window, cx| {
+            tree.update(cx, |tree, cx| tree.new_file(&NewFile, window, cx))
+        });
+        let draft_dir = tree.read_with(cx, |tree, _| {
+            match tree.editing.as_ref().map(|e| &e.target) {
+                Some(super::EditTarget::New { dir, .. }) => Some(dir.clone()),
+                _ => None,
+            }
+        });
+        assert_eq!(draft_dir, Some(docs.clone()), "the new file drafts in docs");
+        assert!(
+            rows(&tree, cx).contains(&docs.join("new.txt")),
+            "reopening docs lists the file added outside"
         );
         let _ = std::fs::remove_dir_all(&local);
     }
