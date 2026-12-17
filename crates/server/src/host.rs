@@ -4097,8 +4097,32 @@ impl Server {
             return;
         };
         let code = exit.flatten();
-        match ended_by(exit, session.closing || stopping) {
+        let asked = session.closing || stopping;
+        match ended_by(exit, asked) {
             None => {
+                if !asked && exit == Some(Some(0)) {
+                    let tail = session.stderr_tail.clone();
+                    let mut told = Vec::new();
+                    for client in &mut state.clients {
+                        let via = client.via;
+                        let before = client.attached.len();
+                        client
+                            .attached
+                            .retain(|attachment| attachment.session != id);
+                        if client.attached.len() < before {
+                            told.push((client.connection.clone(), via));
+                        }
+                    }
+                    for (connection, via) in told {
+                        let (code, stderr) = stop_details(Some(via), &tail, Some(0));
+                        let _ = connection.send(&wire::detached_with_details(
+                            id,
+                            "the session's agent stopped",
+                            code,
+                            &stderr,
+                        ));
+                    }
+                }
                 state.sessions.retain(|session| session.id != id);
                 state.persist(&self.saved_path());
             }
@@ -4737,6 +4761,233 @@ mod tests {
         drop(send);
         server.follow(id, 0, &incoming);
         server
+    }
+
+    /// A server whose session `id` has a client admitted as `via` and
+    /// attached to it, before the follower runs: the server, the client,
+    /// the task serving it, and the client's number and attachment serial.
+    fn attached_to_session(
+        name: &str,
+        id: &str,
+        via: Via,
+    ) -> (
+        Arc<Server>,
+        Connection,
+        std::thread::JoinHandle<()>,
+        u64,
+        u64,
+    ) {
+        #[cfg(unix)]
+        let server = test_server(name, None);
+        #[cfg(not(unix))]
+        let server = test_server(name);
+        server.restore_hibernated(
+            &Saved {
+                id: id.into(),
+                title: id.into(),
+                cwd: String::new(),
+                session_file: None,
+                launch: None,
+                bot_id: None,
+                hibernated: true,
+            },
+            PathBuf::new(),
+            None,
+        );
+        let (client, _, task) = join(&server, via);
+        // Its answer proves the connection is registered as a client.
+        client.send(&json!({"type": "list"})).unwrap();
+        assert_eq!(
+            plain::first_message(&client, HELLO_DEADLINE).unwrap()["type"],
+            "sessions"
+        );
+        let serial = server.next();
+        let number = {
+            let mut state = server.state.lock().unwrap();
+            let client = state.clients.first_mut().unwrap();
+            client.attached.push(Attachment {
+                session: id.into(),
+                number: serial,
+                pending: Arc::default(),
+                paging: None,
+                forwarding: None,
+            });
+            client.number
+        };
+        (server, client, task, number, serial)
+    }
+
+    fn follow_exit(server: &Arc<Server>, id: &str, line: Option<&str>, exit: Option<i32>) {
+        let (send, incoming) = async_channel::unbounded();
+        if let Some(line) = line {
+            send.try_send(Incoming::Stderr(line.into())).unwrap();
+        }
+        send.try_send(Incoming::Exited(exit)).unwrap();
+        drop(send);
+        server.follow(id, 0, &incoming);
+    }
+
+    /// Read `count` messages from `client` and keep the `detached` ones
+    /// apart from the session lists.
+    fn detached_messages(client: &Connection, count: usize) -> (Vec<Value>, Vec<Value>) {
+        let mut detached = Vec::new();
+        let mut lists = Vec::new();
+        for _ in 0..count {
+            let message = plain::first_message(client, HELLO_DEADLINE).unwrap();
+            if message["type"] == "detached" {
+                detached.push(message);
+            } else {
+                assert_eq!(message["type"], "sessions", "{message}");
+                lists.push(message);
+            }
+        }
+        (detached, lists)
+    }
+
+    #[test]
+    fn an_unprompted_exit_with_code_zero_tells_attached_clients_the_details_once() {
+        let (server, client, task, number, serial) =
+            attached_to_session("exit-zero-owner", "work", Via::Local);
+        follow_exit(&server, "work", Some("last line"), Some(0));
+        // The forwarder's own late end has nothing left to tell.
+        server.ended(number, serial, End::Stopped);
+        let (detached, lists) = detached_messages(&client, 2);
+        assert_eq!(
+            detached,
+            vec![json!({
+                "type": "detached",
+                "session": "work",
+                "reason": "the session's agent stopped",
+                "exitCode": 0,
+                "stderr": ["last line"],
+            })]
+        );
+        assert_eq!(lists, vec![wire::sessions(&[])]);
+        assert_eq!(
+            plain::first_message(&client, Duration::from_millis(150)),
+            None
+        );
+        // Removed as before, never listed as failed.
+        let state = server.state.lock().unwrap();
+        assert!(state.sessions.is_empty());
+        drop(state);
+        drop(client);
+        task.join().unwrap();
+    }
+
+    #[test]
+    fn an_unprompted_exit_with_code_zero_hides_stderr_from_non_owners() {
+        let (server, client, task, number, serial) =
+            attached_to_session("exit-zero-tailnet", "work", Via::Tailnet { owner: false });
+        follow_exit(&server, "work", Some("secret line"), Some(0));
+        // The forwarder's own late end has nothing left to tell.
+        server.ended(number, serial, End::Stopped);
+        let (detached, lists) = detached_messages(&client, 2);
+        assert_eq!(
+            detached,
+            vec![json!({
+                "type": "detached",
+                "session": "work",
+                "reason": "the session's agent stopped",
+                "exitCode": 0,
+            })]
+        );
+        assert!(detached[0].get("stderr").is_none());
+        assert_eq!(lists, vec![wire::sessions(&[])]);
+        assert_eq!(
+            plain::first_message(&client, Duration::from_millis(150)),
+            None
+        );
+        drop(client);
+        task.join().unwrap();
+    }
+
+    #[test]
+    fn an_asked_exit_with_code_zero_sends_no_details() {
+        for (name, closing, stopping) in [
+            ("exit-zero-closing", true, false),
+            ("exit-zero-stopping", false, true),
+        ] {
+            let (server, client, task, number, serial) =
+                attached_to_session(name, "work", Via::Local);
+            {
+                let mut state = server.state.lock().unwrap();
+                state.session("work").unwrap().closing = closing;
+                state.stopping = stopping;
+            }
+            follow_exit(&server, "work", Some("quiet line"), Some(0));
+            // As before, follow only announces the removed session; the
+            // client stays attached until its forwarder lets go.
+            assert_eq!(
+                plain::first_message(&client, HELLO_DEADLINE).unwrap(),
+                wire::sessions(&[])
+            );
+            assert!(
+                server
+                    .state
+                    .lock()
+                    .unwrap()
+                    .client(number)
+                    .unwrap()
+                    .attached
+                    .iter()
+                    .any(|attachment| attachment.number == serial)
+            );
+            server.ended(number, serial, End::Stopped);
+            let late = plain::first_message(&client, HELLO_DEADLINE).unwrap();
+            assert_eq!(
+                late,
+                wire::detached("work", "the session's agent stopped"),
+                "closing={closing} stopping={stopping}"
+            );
+            assert!(late.get("exitCode").is_none());
+            assert!(late.get("stderr").is_none());
+            assert_eq!(
+                plain::first_message(&client, Duration::from_millis(150)),
+                None
+            );
+            drop(client);
+            task.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_nonzero_exit_still_ends_the_session_and_tells_attached_clients() {
+        let (server, client, task, number, serial) =
+            attached_to_session("exit-nonzero", "work", Via::Local);
+        follow_exit(&server, "work", Some("boom line"), Some(3));
+        {
+            let state = server.state.lock().unwrap();
+            let session = state.sessions.iter().find(|s| s.id == "work").unwrap();
+            assert_eq!(
+                session.ended.as_deref(),
+                Some("the agent exited with code 3")
+            );
+            assert_eq!(session.exit_code, Some(3));
+        }
+        server.ended(number, serial, End::Stopped);
+        let (detached, lists) = detached_messages(&client, 2);
+        assert_eq!(
+            detached,
+            vec![json!({
+                "type": "detached",
+                "session": "work",
+                "reason": "the session's agent stopped",
+                "exitCode": 3,
+                "stderr": ["boom line"],
+            })]
+        );
+        assert_eq!(lists.len(), 1);
+        assert_eq!(
+            lists[0]["sessions"][0]["error"],
+            "the agent exited with code 3"
+        );
+        assert_eq!(
+            plain::first_message(&client, Duration::from_millis(150)),
+            None
+        );
+        drop(client);
+        task.join().unwrap();
     }
 
     #[test]
