@@ -12,8 +12,9 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
 use gentle_core::usage::subscription::{
-    LimitTone, ProviderUsage, UsageWindow, limit_tone, reset_clock_label, same_subscription,
-    scope_usage, window_display_label, windows_by_length,
+    LimitTone, PlanChipShape, PlanEmpty, ProviderUsage, UsageWindow, limit_tone, plan_chip_shape,
+    plan_empty, reset_clock_label, same_subscription, scope_usage, window_display_label,
+    windows_by_length,
 };
 use pi_rpc::desktop_rpc::{ProviderUsage as RpcProviderUsage, UsageStatus};
 
@@ -29,7 +30,7 @@ use crate::shared::ui;
 /// An older Shell keeps its windows out of Desktop RPC: the popover says so
 /// instead of inventing rows.
 const LEGACY_KEY: &str = "session.plan.legacy";
-/// How often a hidden plan-limits chip asks for the usage again.
+/// How often a plan-limits chip with nothing to show asks for the usage again.
 const PLAN_SEED_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 /// A Shell that offers the methods but has not reported windows yet.
 const NO_DATA_KEY: &str = "session.plan.no_data";
@@ -271,14 +272,19 @@ impl SessionView {
     /// picker: the plan usage of the providers this session spends from,
     /// toned by the shared 80/95 thresholds. With several, the trigger shows
     /// the most pressing and how many more there are (not when `compact`);
-    /// the card lists them all. While it has nothing to show and the session
-    /// has a model, it asks for the subscription usage itself — outside the
-    /// render pass, at most once per [`PLAN_SEED_EVERY`] (seeding is
-    /// idempotent, like the Usage screen's).
+    /// the card lists them all. Whenever the session has a model it is there:
+    /// without usage it shows a muted "–" whose card says why (loading, the
+    /// error of the last request, or no windows reported), except while the
+    /// legacy limit chips are shown or the pane is `tiny` (the empty chip
+    /// yields its room to the model picker). While it has nothing to show it asks for
+    /// the subscription usage itself — outside the render pass, at most once
+    /// per [`PLAN_SEED_EVERY`] (seeding is idempotent, like the Usage
+    /// screen's).
     pub(super) fn render_plan_limits_chip(
         &self,
         legacy_chips_shown: bool,
         compact: bool,
+        tiny: bool,
         cx: &mut Context<Self>,
     ) -> Option<Popover> {
         let snapshot = self.subscription_snapshot(cx);
@@ -291,16 +297,89 @@ impl SessionView {
             *self.local_offset.get_or_init(local_offset_secs),
             now_ms(),
         );
-        let Some(chip) = chip else {
-            // Hidden without data, so its card can't open to ask for it: once
-            // the session has a model, ask here (seeding is idempotent and a
+        let has_model = self.models.current.is_some();
+        if chip.is_none() && has_model {
+            // Nothing to show: ask here too (seeding is idempotent and a
             // no-op on Shells without the method), throttled.
-            if self.models.current.is_some() {
-                self.ask_plan_usage(cx);
-            }
-            return None;
-        };
+            self.ask_plan_usage(cx);
+        }
         let weak = cx.entity().downgrade();
+        let weak_open = weak.clone();
+        let weak_see_all = weak.clone();
+        let see_all_label = language::text(cx, "session.plan.see_all");
+        let see_all: ChipHeaderAction = Box::new(
+            move |_window: &mut Window, cx: &mut Context<PopoverState>| {
+                // Header, right side: "See all →" opens Usage & stats and
+                // closes the card (text only, no icon).
+                let weak = weak_see_all.clone();
+                ActionButton::new("plan-see-all")
+                    .ghost()
+                    .xsmall()
+                    .label(see_all_label.clone())
+                    .on_click(cx.listener(move |state, _, window, cx| {
+                        state.dismiss(window, cx);
+                        let _ = weak.update(cx, |_, cx| {
+                            cx.emit(crate::features::session::SessionEvent::OpenScreen(
+                                gentle_core::commands::Screen::Usage,
+                            ))
+                        });
+                    }))
+                    .into_any_element()
+            },
+        );
+        let open_seeds = move |open: &bool, _: &mut Window, cx: &mut App| {
+            if *open {
+                let _ = weak_open.update(cx, |this, cx| this.subscription_seed(cx));
+            }
+        };
+        let Some(chip) = chip else {
+            if plan_chip_shape(false, has_model, legacy_chips_shown, tiny) == PlanChipShape::Hidden
+            {
+                return None;
+            }
+            // The empty state: the gauge and a muted "–" the size of the
+            // normal chip, and a card that says what is going on.
+            let (line, selector) = match plan_empty(
+                snapshot.pending,
+                snapshot.not_ready,
+                snapshot.legacy,
+                snapshot.error.is_some(),
+            ) {
+                PlanEmpty::Loading => (
+                    language::text(cx, "session.plan.empty.loading"),
+                    "plan-empty-loading",
+                ),
+                PlanEmpty::Error => (
+                    snapshot.error.clone().unwrap_or_default(),
+                    "plan-empty-error",
+                ),
+                PlanEmpty::Legacy => (language::text(cx, LEGACY_KEY), "plan-empty-legacy"),
+                PlanEmpty::NoWindows => (
+                    language::text(cx, "session.plan.empty.no_windows"),
+                    "plan-empty-none",
+                ),
+            };
+            let body = move || {
+                vec![
+                    div()
+                        .debug_selector(|| selector.into())
+                        .text_xs()
+                        .text_color(ui::muted())
+                        .child(line.clone())
+                        .into_any_element(),
+                ]
+            };
+            return Some(
+                chip_popover(
+                    ChipPopoverOptions::new("plan-limits", IconName::Gauge, ui::muted(), "–")
+                        .title(language::text(cx, "session.plan.title"))
+                        .tooltip(language::text(cx, "session.plan.empty.tooltip"))
+                        .action(see_all),
+                    body,
+                )
+                .on_open_change(open_seeds),
+            );
+        };
         let color = row_color(chip.percent);
         let more = chip.providers.len().saturating_sub(1);
         let title: SharedString = match &chip.plan {
@@ -396,29 +475,6 @@ impl SessionView {
             }
             items
         };
-        let weak_open = weak.clone();
-        let weak_see_all = weak.clone();
-        let see_all_label = language::text(cx, "session.plan.see_all");
-        let see_all: ChipHeaderAction = Box::new(
-            move |_window: &mut Window, cx: &mut Context<PopoverState>| {
-                // Header, right side: "See all →" opens Usage & stats and
-                // closes the card (text only, no icon).
-                let weak = weak_see_all.clone();
-                ActionButton::new("plan-see-all")
-                    .ghost()
-                    .xsmall()
-                    .label(see_all_label.clone())
-                    .on_click(cx.listener(move |state, _, window, cx| {
-                        state.dismiss(window, cx);
-                        let _ = weak.update(cx, |_, cx| {
-                            cx.emit(crate::features::session::SessionEvent::OpenScreen(
-                                gentle_core::commands::Screen::Usage,
-                            ))
-                        });
-                    }))
-                    .into_any_element()
-            },
-        );
         Some(
             chip_popover(
                 ChipPopoverOptions::new("plan-limits", IconName::Gauge, color, label)
@@ -426,20 +482,21 @@ impl SessionView {
                     .action(see_all),
                 body,
             )
-            .on_open_change(move |open, _, cx| {
-                if *open {
-                    let _ = weak_open.update(cx, |this, cx| this.subscription_seed(cx));
-                }
-            }),
+            .on_open_change(open_seeds),
         )
     }
 
-    /// Ask for the subscription usage outside the render pass, at most once
-    /// per [`PLAN_SEED_EVERY`] while the chip has nothing to show.
-    fn ask_plan_usage(&self, cx: &mut Context<Self>) {
-        // Asking a sleeping session starts its agent: this is the tab asking
-        // on its own, so it waits for the session to be awake (`sleep.rs`).
-        if !self.asks_on_its_own() {
+    /// Ask for the subscription usage now when the chip has nothing to show:
+    /// the session has a model, the usage is empty, and the last ask was at
+    /// least [`PLAN_SEED_EVERY`] ago. Only an ask that really sent a request
+    /// counts toward the throttle, so one made before the Shell's
+    /// capabilities (or while its probe is in flight) does not hold back the
+    /// real one, and a failed request is retried.
+    pub(in crate::features::session) fn sync_plan_usage(&mut self, cx: &mut Context<Self>) {
+        if self.models.current.is_none() || !self.asks_on_its_own() {
+            return;
+        }
+        if !self.subscription_snapshot(cx).providers.is_empty() {
             return;
         }
         let now = std::time::Instant::now();
@@ -450,10 +507,16 @@ impl SessionView {
         {
             return;
         }
-        self.plan_seed_asked.set(Some(now));
+        if self.subscription_seed(cx) {
+            self.plan_seed_asked.set(Some(now));
+        }
+    }
+
+    /// Ask from the render pass: deferred, since seeding sends requests.
+    fn ask_plan_usage(&self, cx: &mut Context<Self>) {
         let weak = cx.entity().downgrade();
         cx.defer(move |cx| {
-            let _ = weak.update(cx, |this, cx| this.subscription_seed(cx));
+            let _ = weak.update(cx, |this, cx| this.sync_plan_usage(cx));
         });
     }
 }

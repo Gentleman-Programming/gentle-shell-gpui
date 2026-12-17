@@ -286,6 +286,8 @@ fn press_enter(view: &Entity<SessionView>, cx: &mut VisualTestContext) {
 /// A narrow chat and a separate, full-width modal layer, as in the workspace.
 struct AgentsHost {
     session: Entity<SessionView>,
+    /// The chat column's width, in pixels.
+    width: f32,
 }
 
 impl Render for AgentsHost {
@@ -297,7 +299,7 @@ impl Render for AgentsHost {
             .child(
                 div()
                     .debug_selector(|| "agents-test-chat".into())
-                    .w(px(320.))
+                    .w(px(self.width))
                     .h_full()
                     .child(self.session.clone()),
             )
@@ -306,6 +308,14 @@ impl Render for AgentsHost {
 }
 
 fn agents_host(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTestContext) {
+    agents_host_sized(320., cx)
+}
+
+/// [`agents_host`] with a chat column `width` pixels wide.
+fn agents_host_sized(
+    width: f32,
+    cx: &mut TestAppContext,
+) -> (Entity<SessionView>, &mut VisualTestContext) {
     cx.update(|cx| {
         gpui_kit::init(cx);
         cx.set_reduce_motion(true);
@@ -319,7 +329,7 @@ fn agents_host(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTest
             view.usage.context_stats_received = true;
             view
         });
-        AgentsHost { session }
+        AgentsHost { session, width }
     });
     let session = host.read_with(cx, |host, _| host.session.clone());
     (session, cx)
@@ -2616,6 +2626,101 @@ fn context_ring_empty_stats_response(cx: &mut TestAppContext) {
     click(cx, "context-ring");
     assert!(drawn(cx, "context-compact-control"));
     assert!(!drawn(cx, "context-ring-usage-0%"));
+}
+
+fn a_model() -> Option<super::state::ModelInfo> {
+    super::state::ModelInfo::parse(&json!({"id": "claude-x", "provider": "anthropic"}))
+}
+
+/// The plan-limits chip is there as soon as the session has a model, even
+/// with no usage to show, and not before.
+#[gpui::test]
+fn the_plan_chip_is_drawn_empty_once_the_session_has_a_model(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    assert!(!drawn(cx, "plan-limits-chip"), "no model yet");
+    view.update(cx, |view, cx| {
+        view.models.current = a_model();
+        cx.notify();
+    });
+    assert!(drawn(cx, "plan-limits-chip"), "a model and no data");
+}
+
+/// In a pane too small for the model picker's name, the empty chip (a dash
+/// with nothing to say) yields its room to the picker; it comes back when
+/// the pane widens.
+#[gpui::test]
+fn the_empty_plan_chip_yields_in_a_tiny_pane(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let set_width = |view: &Entity<SessionView>, cx: &mut VisualTestContext, width: f32| {
+        view.update(cx, |view, cx| {
+            view.pane_width.set(width);
+            cx.notify();
+        });
+    };
+    view.update(cx, |view, cx| {
+        view.models.current = a_model();
+        cx.notify();
+    });
+    set_width(&view, cx, 700.);
+    assert!(drawn(cx, "plan-limits-chip"), "wide pane");
+    set_width(&view, cx, 300.);
+    assert!(!drawn(cx, "plan-limits-chip"), "tiny pane");
+    set_width(&view, cx, 700.);
+    assert!(drawn(cx, "plan-limits-chip"), "wide again");
+}
+
+/// An empty chip still opens, and its card says what is going on instead of
+/// staying silent: here the last request failed.
+#[gpui::test]
+fn the_empty_plan_card_opens_and_shows_the_failure(cx: &mut TestAppContext) {
+    // Wide enough for the empty chip: the 320 px host is a tiny pane, where
+    // it yields to the model picker.
+    let (view, cx) = agents_host_sized(700., cx);
+    seed(&view, &["get_subscription_usage"], cx);
+    view.update(cx, |view, cx| {
+        view.models.current = a_model();
+        // The first request failed, as `usage_unavailable` answers it.
+        let id = view
+            .desktop
+            .subscription_seed()
+            .sends
+            .remove(0)
+            .request
+            .request_id()
+            .to_string();
+        view.desktop.subscription_apply(&widget(json!({
+            "schema": SCHEMA, "kind": "response", "requestId": id, "ok": false,
+            "error": {"code": "usage_unavailable",
+                      "message": "Usage owner unavailable for this session"},
+        })));
+        cx.notify();
+    });
+    assert!(drawn(cx, "plan-limits-chip"));
+    click(cx, "plan-limits-chip");
+    assert!(drawn(cx, "plan-empty-error"), "the card says what failed");
+    // Opening it asked again (there is no backend here, so it timed out).
+    let error = view.read_with(cx, |view, cx| view.subscription_snapshot(cx).error);
+    assert!(error.is_some());
+}
+
+/// The chip asks for the usage as soon as the Shell's capabilities are
+/// known, without waiting for an unrelated repaint, and an ask before them
+/// does not use up the retry throttle.
+#[gpui::test]
+fn capabilities_arriving_after_a_not_ready_ask_lead_to_the_request(cx: &mut TestAppContext) {
+    let (view, cx) = agents_host(cx);
+    view.update(cx, |view, cx| {
+        view.models.current = a_model();
+        view.sync_plan_usage(cx);
+        let snapshot = view.subscription_snapshot(cx);
+        assert!(snapshot.not_ready && snapshot.error.is_none());
+    });
+    seed(&view, &["get_subscription_usage"], cx);
+    view.update(cx, |view, cx| {
+        view.sync_plan_usage(cx);
+        // No backend answers here: the request went out and timed out.
+        assert!(view.subscription_snapshot(cx).error.is_some());
+    });
 }
 
 #[gpui::test]

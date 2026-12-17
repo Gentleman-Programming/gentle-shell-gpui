@@ -230,8 +230,13 @@ impl SessionView {
             && !report.is_legacy()
         {
             let words = desktop::subscription::Words::read(cx);
-            self.transcript
-                .notice(NoticeLevel::Warning, report.message(&words));
+            let message = report.message(&words);
+            // The plan-limits chip asks again after a failure: say it once.
+            if self.subscription_noticed.as_deref() != Some(message.as_str()) {
+                self.transcript
+                    .notice(NoticeLevel::Warning, message.clone());
+                self.subscription_noticed = Some(message);
+            }
             cx.notify();
         }
         self.send_desktop(applied.sends, cx);
@@ -646,11 +651,15 @@ impl SessionView {
         )
     }
 
-    /// Ask the server for the whole-account subscription usage once (the Usage
-    /// screen opened). Idempotent: a later call is a no-op.
-    pub(crate) fn subscription_seed(&mut self, cx: &mut Context<Self>) {
+    /// Ask the server for the whole-account subscription usage (the Usage
+    /// screen or the plan-limits card opened). Idempotent while a request is
+    /// in flight or answered; a failed one is asked again. Whether a request
+    /// went out.
+    pub(crate) fn subscription_seed(&mut self, cx: &mut Context<Self>) -> bool {
         let applied = self.desktop.subscription_seed();
+        let sent = !applied.sends.is_empty();
         self.send_desktop(applied.sends, cx);
+        sent
     }
 
     /// Refresh the whole-account subscription usage (the Usage screen's
