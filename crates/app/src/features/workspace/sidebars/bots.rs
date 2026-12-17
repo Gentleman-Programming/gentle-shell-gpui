@@ -1184,9 +1184,16 @@ impl Workspace {
                 NewBotEvent::Close => {
                     let target = sheet.read(cx).target().to_owned();
                     this.bots.new_bot = None;
-                    this.bots
-                        .focus_handle(&Row::Header(target).focus_key(), cx)
-                        .focus(window, cx);
+                    // Its header takes the keyboard back only while it is
+                    // drawn; compacted or horizontal, the active pane does
+                    // (#1002).
+                    if this.bots_list_drawn(window, cx) {
+                        this.bots
+                            .focus_handle(&Row::Header(target).focus_key(), cx)
+                            .focus(window, cx);
+                    } else {
+                        this.focus_active(window, cx);
+                    }
                     cx.notify();
                 }
             },
@@ -1283,8 +1290,9 @@ impl Workspace {
 
     /// The settings sheet goes as its Close does: it, with the daily work's
     /// editor it filled, and the bot's row takes the keyboard back. A row
-    /// that is no longer drawn (its bot deleted, or the tab search hiding
-    /// it) can't hold it, so the active pane does (#1002).
+    /// that is no longer drawn (its bot deleted, the tab search hiding it,
+    /// or the navigator not listing it) can't hold it, so the active pane
+    /// does (#1002).
     fn close_settings_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(key) = self.bots.sheet.as_ref().map(|(sheet, _)| {
             let (target, bot) = sheet.read(cx).key();
@@ -1293,7 +1301,7 @@ impl Workspace {
             return false;
         };
         self.bots.sheet = None;
-        if self.bot_row_drawn(&key, cx) {
+        if self.bot_row_drawn(&key, window, cx) {
             self.bots
                 .focus_handle(&Row::Bot(key).focus_key(), cx)
                 .focus(window, cx);
@@ -1304,10 +1312,28 @@ impl Workspace {
         true
     }
 
-    /// Whether bot `key`'s row is drawn: its server still lists it and the
-    /// tab search, if any, finds it or its machine, as `bots_sidebar` and
-    /// the machines list filter them.
-    fn bot_row_drawn(&self, key: &BotKey, cx: &App) -> bool {
+    /// Whether the navigator draws its rows in `window`: the vertical tab
+    /// panel is drawn (vertical placement with width in the layout, as
+    /// `render` gates it) and it shows its list, not the compact rail (#1002).
+    fn bots_list_drawn(&self, window: &Window, cx: &App) -> bool {
+        if !self.navigation_visible() {
+            return false;
+        }
+        let scale = f32::from(window.rem_size()) / 16.;
+        let width = f32::from(window.viewport_size().width) / scale;
+        let layout = self
+            .responsive_plan(width, scale, std::time::Instant::now(), cx)
+            .layout;
+        layout.tabs.0 > 0. && !layout.compact
+    }
+
+    /// Whether bot `key`'s row is drawn: the navigator lists it, its server
+    /// still lists it, and the tab search, if any, finds it or its machine,
+    /// as `bots_sidebar` and the machines list filter them (#1002).
+    fn bot_row_drawn(&self, key: &BotKey, window: &Window, cx: &App) -> bool {
+        if !self.bots_list_drawn(window, cx) {
+            return false;
+        }
         let Some(machine) = bots::machine(&key.0, cx) else {
             return false;
         };
@@ -2298,6 +2324,81 @@ mod tests {
         );
         cx.simulate_keystrokes("escape");
         redraw_until(&mut cx, |cx| !drawn(cx, "new-bot-sheet"));
+    }
+
+    /// #1002: with horizontal tabs the vertical navigator is not drawn, so
+    /// a bot's row can't take the keyboard back when its settings sheet
+    /// closes: the active pane takes it.
+    #[gpui_kit::test]
+    fn a_closed_sheet_with_horizontal_tabs_hands_the_keyboard_to_the_active_pane(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, mut cx) = window(cx, std::env::temp_dir(), 1280., 1.);
+        let relay = attach(&mut cx, &studio(), &json!({"botDefinitions": true}));
+        listed(&mut cx, &relay, STUDIO, &[bot(BOT, "Notes", "/srv")]);
+        open_sheet(&mut cx, STUDIO, BOT);
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Horizontal, cx));
+        });
+        redraw_until(&mut cx, |cx| {
+            !drawn(cx, &format!("bot-{STUDIO}-{BOT}")) && !drawn(cx, "bot-sheet")
+        });
+        let closed =
+            cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.close_bot_sheets(window, cx)));
+        assert!(closed, "the settings sheet closed");
+        redraw_until(&mut cx, |cx| {
+            cx.update(|_, cx| workspace.read(cx).bots.sheet.is_none())
+        });
+        let row = workspace.read_with(&*cx, |ws, cx| {
+            ws.bots.focus_handle(&format!("bot:{STUDIO}:{BOT}"), cx)
+        });
+        cx.update(|window, cx| {
+            assert!(
+                !row.is_focused(window),
+                "the keyboard is not left on an undrawn bot row"
+            );
+            assert!(
+                workspace.read(cx).focus.is_focused(window),
+                "the active pane has the keyboard"
+            );
+        });
+    }
+
+    /// #1002: a compacted navigator draws no bot header, so the new-bot
+    /// sheet's Close can't hand the keyboard back to it: the active pane
+    /// takes it.
+    #[gpui_kit::test]
+    fn a_closed_new_bot_sheet_in_the_compact_navigator_hands_the_keyboard_to_the_active_pane(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, mut cx) = window(cx, std::env::temp_dir(), 1280., 1.);
+        let relay = attach(&mut cx, &studio(), &json!({"botDefinitions": true}));
+        listed(&mut cx, &relay, STUDIO, &[bot(BOT, "Notes", "/srv")]);
+        click(&mut cx, &format!("bots-new-{STUDIO}"));
+        redraw_until(&mut cx, |cx| drawn(cx, "new-bot-sheet"));
+        cx.update(|_, cx| workspace.update(cx, |ws, cx| ws.set_sidebar_compact(true, cx)));
+        redraw_until(&mut cx, |cx| {
+            !drawn(cx, &format!("bots-group-{STUDIO}")) && !drawn(cx, "new-bot-sheet")
+        });
+        let closed =
+            cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.close_bot_sheets(window, cx)));
+        assert!(closed, "the new-bot sheet closed");
+        redraw_until(&mut cx, |cx| {
+            cx.update(|_, cx| workspace.read(cx).bots.new_bot.is_none())
+        });
+        let header = workspace.read_with(&*cx, |ws, cx| {
+            ws.bots.focus_handle(&format!("group:{STUDIO}"), cx)
+        });
+        cx.update(|window, cx| {
+            assert!(
+                !header.is_focused(window),
+                "the keyboard is not left on an undrawn bot header"
+            );
+            assert!(
+                workspace.read(cx).focus.is_focused(window),
+                "the active pane has the keyboard"
+            );
+        });
     }
 
     /// #1002 (S3): with its server's clock known, the schedule's time field
