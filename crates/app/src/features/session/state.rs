@@ -140,6 +140,10 @@ pub(super) struct Backend {
     /// tools up without a manual `/reload` (issue #1245). Reset by every start.
     pub(super) engram_probed: bool,
     pub(super) engram_down_at_start: bool,
+    /// This start asked the server to open/restart the backend (vs.
+    /// following one already running): only then may the Engram watcher
+    /// reload it unbidden. A follower tab never restarts a shared Pi.
+    pub(super) engram_owned: bool,
     /// How far its last start got, for the diagnostics.
     pub(super) startup: crate::features::diagnostics::StartupClock,
     /// The resumed conversation, read from its session file while the
@@ -191,6 +195,7 @@ impl Backend {
             restart_pending: false,
             engram_probed: false,
             engram_down_at_start: false,
+            engram_owned: false,
             startup: Default::default(),
             preload: Preload::Off,
         }

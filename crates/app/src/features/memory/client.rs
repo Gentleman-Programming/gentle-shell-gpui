@@ -119,7 +119,43 @@ pub(super) fn current_project(folder: &Folder, words: &Words) -> Result<Option<S
 /// Whether this computer's Engram answers at all: the reachability probe
 /// a session watcher polls after its backend started while Engram was
 /// down. The error's words are discarded, so they are left empty.
+/// Whether `url` names this computer: a loopback host literal. Anything
+/// else — a DNS name, a private-range address, text that is not a URL —
+/// is not.
+fn url_is_loopback(url: &str) -> bool {
+    let Some((_, rest)) = url.trim().split_once("://") else {
+        return false;
+    };
+    let host = if let Some(v6) = rest.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("")
+    } else {
+        rest.split(['/', ':', '?', '#']).next().unwrap_or("")
+    };
+    if host == "localhost" || host == "::1" {
+        return true;
+    }
+    let octets: Vec<&str> = host.split('.').collect();
+    octets.len() == 4
+        && octets.first() == Some(&"127")
+        && octets.iter().all(|o| o.parse::<u8>().is_ok())
+}
+
+/// Whether the endpoint the automatic watcher would probe is loopback:
+/// `ENGRAM_URL`'s host when set, else the `ENGRAM_PORT`/default endpoint
+/// on loopback by construction. An off-machine endpoint gets no automatic
+/// background requests (workspace path, configured token); opening the
+/// Memory screen still reads it on request, as before.
+pub(crate) fn endpoint_is_loopback() -> bool {
+    match std::env::var("ENGRAM_URL") {
+        Ok(url) if !url.trim().is_empty() => url_is_loopback(&url),
+        _ => true,
+    }
+}
+
 pub(crate) fn reachable(folder: &Folder) -> bool {
+    if !endpoint_is_loopback() {
+        return false;
+    }
     let words = Words {
         not_running: String::new(),
         no_answer: String::new(),
@@ -338,6 +374,31 @@ mod tests {
         }
         let (engram, _) = listening();
         run_apart(TEST, &format!("http://127.0.0.1:{engram}"));
+    }
+
+    /// The automatic watcher only ever probes a loopback endpoint: an
+    /// operator-configured off-machine `ENGRAM_URL` gets no background
+    /// requests (workspace path, token) from merely opening a session.
+    #[test]
+    fn only_loopback_urls_are_probed_automatically() {
+        for url in [
+            "http://127.0.0.1:7437",
+            "http://localhost:7437",
+            "https://[::1]:7437",
+            "http://127.0.0.1",
+        ] {
+            assert!(super::url_is_loopback(url), "{url}");
+        }
+        for url in [
+            "http://engram.example.com:7437",
+            "http://127.0.0.1.evil.example",
+            "http://10.0.0.5:7437",
+            "not a url",
+            "127.0.0.1:7437",
+            "",
+        ] {
+            assert!(!super::url_is_loopback(url), "{url}");
+        }
     }
 
     /// This computer's Engram is asked at `ENGRAM_URL` (trimmed as the

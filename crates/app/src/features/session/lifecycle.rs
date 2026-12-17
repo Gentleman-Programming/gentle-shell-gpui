@@ -52,6 +52,14 @@ fn memory_disabled(statuses: &std::collections::BTreeMap<String, String>) -> boo
         .is_some_and(|status| status.contains("memory disabled"))
 }
 
+/// Whether the stored `engram` status positively reports active tools:
+/// present and not disabled. Its absence says nothing yet (the status may
+/// arrive after the first probe), so watching continues until it does —
+/// a later disabled status then rearms recovery instead of being missed.
+fn memory_status_active(statuses: &std::collections::BTreeMap<String, String>) -> bool {
+    statuses.get("engram").is_some() && !memory_disabled(statuses)
+}
+
 /// What one Engram watcher step does next.
 enum EngramProbe {
     /// Probe this folder's Engram now.
@@ -380,11 +388,23 @@ impl SessionView {
         if !self.engram_local() {
             return EngramProbe::Stop;
         }
+        // A sleeping tab asks nothing on its own: wait (not stop) so
+        // recovery resumes if the person wakes it, and never wake it here.
+        if self.asleep {
+            return EngramProbe::Wait;
+        }
+        // Only the tab that started this backend may auto-reload it; a
+        // follower surfaces the disabled status as-is instead of seizing
+        // a shared Pi. Same for an off-loopback endpoint: no background
+        // request was ever authorized there.
+        if !self.backend.engram_owned || !crate::features::memory::client::endpoint_is_loopback() {
+            return EngramProbe::Stop;
+        }
         match &self.backend.status {
             BackendStatus::Ready(_) => {
                 if self.backend.engram_probed
                     && !self.backend.engram_down_at_start
-                    && !memory_disabled(&self.extension.statuses)
+                    && memory_status_active(&self.extension.statuses)
                 {
                     EngramProbe::Stop
                 } else {
@@ -407,6 +427,17 @@ impl SessionView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        // Rechecked after the probe's await: a backend that stopped (or
+        // was replaced) meanwhile rejects the stale answer outright.
+        if !self.backend.is_ready() || !self.backend.engram_owned {
+            return false;
+        }
+        // Asleep, or the first snapshot has not landed: `transcript.running`
+        // is still unknown, so decide on a later probe instead of seeding
+        // or reloading on a guess.
+        if self.asleep || self.awaiting_workspace_snapshot {
+            return true;
+        }
         if !self.backend.engram_probed {
             self.backend.engram_probed = true;
             self.backend.engram_down_at_start = !reachable;
@@ -416,13 +447,18 @@ impl SessionView {
             memory_disabled(&self.extension.statuses),
             reachable,
         ) {
+            // Background work this tab can see also blocks the restart a
+            // manual `/reload` would defer only for a running turn.
+            if self.activity.jobs.iter().any(|job| job.is_running()) {
+                return true;
+            }
             self.backend.engram_down_at_start = false;
             self.reload(cx);
             return false;
         }
         !(self.backend.engram_probed
             && !self.backend.engram_down_at_start
-            && !memory_disabled(&self.extension.statuses))
+            && memory_status_active(&self.extension.statuses))
     }
 
     /// Watch this computer's Engram after a start: probe until a backend
@@ -597,6 +633,9 @@ impl SessionView {
         // seeds it from its first probe and reloads once Engram answers.
         self.backend.engram_probed = false;
         self.backend.engram_down_at_start = false;
+        // This start owns the backend unless it follows one already
+        // running (`attach_served`, taken again below at launch).
+        self.backend.engram_owned = !self.attach_served;
         self.history.clear();
         self.awaiting_workspace_snapshot = false;
         self.reconnecting = false;
@@ -1370,67 +1409,182 @@ mod tests {
         (view, visual, starts)
     }
 
+    /// The inert tab's backend, ready on a stand-in link.
+    fn mark_ready(view: &gpui_kit::Entity<super::SessionView>, cx: &mut gpui::VisualTestContext) {
+        view.update(cx, |view, _| {
+            let (session, _) = pi_rpc::remote::RemoteSession::new("engram-test");
+            view.backend.status = crate::features::session::state::BackendStatus::Ready(
+                crate::features::session::state::Link::Remote(session),
+            );
+        });
+    }
+
+    /// One probe answer applied to the inert tab (`true`: keep watching).
+    fn apply_probe(
+        view: &gpui_kit::Entity<super::SessionView>,
+        cx: &mut gpui::VisualTestContext,
+        reachable: bool,
+    ) -> bool {
+        view.update_in(cx, |view, window, cx| {
+            view.engram_apply_probe(reachable, window, cx)
+        })
+    }
+
+    /// The stored `engram` extension status, as an event would set it.
+    fn set_engram_status(
+        view: &gpui_kit::Entity<super::SessionView>,
+        cx: &mut gpui::VisualTestContext,
+        text: &str,
+    ) {
+        view.update(cx, |view, _| {
+            view.extension.statuses.insert("engram".into(), text.into());
+        });
+    }
+
     /// Down at spawn: probing still-down keeps watching without restarting;
-    /// the first up answer reloads exactly once (one more start), and the
-    /// fresh backend's own first up probe does not reload again.
+    /// the first up answer reloads exactly once (one more start). The fresh
+    /// backend then probes up at its start and, once its status reports
+    /// ready, watching stops without another reload.
     #[gpui::test]
     fn engram_down_at_start_reloads_once_when_the_server_comes_up(cx: &mut gpui::TestAppContext) {
         let (view, cx, starts) = inert_tab(cx);
         view.update_in(cx, |view, window, cx| view.start(window, cx));
         assert_eq!(starts.get(), 1);
-        let apply = |cx: &mut gpui::VisualTestContext, reachable: bool| {
-            view.update_in(cx, |view, window, cx| {
-                view.engram_apply_probe(reachable, window, cx)
-            })
-        };
+        mark_ready(&view, cx);
         // First probe seeds down-at-start; still down: keep watching.
-        assert!(apply(cx, false));
+        assert!(apply_probe(&view, cx, false));
         assert_eq!(starts.get(), 1);
-        assert!(apply(cx, false));
+        assert!(apply_probe(&view, cx, false));
         assert_eq!(starts.get(), 1, "stays down must not reload");
         // Up now: exactly one reload (one more start), watching stops.
         // `reload` reaches its restart through `in_window`'s spawn.
-        assert!(!apply(cx, true));
+        assert!(!apply_probe(&view, cx, true));
         cx.run_until_parked();
         assert_eq!(starts.get(), 2);
-        // The restarted backend probes up at its start: no further reload.
-        assert!(!apply(cx, true));
+        // The restarted backend probes up at its start: no further reload,
+        // and watching stops once its status says ready.
+        mark_ready(&view, cx);
+        assert!(apply_probe(&view, cx, true), "no status yet: keep watching");
+        set_engram_status(&view, cx, "\u{1f9e0} shop \u{00b7} ready");
+        assert!(!apply_probe(&view, cx, true));
         assert_eq!(starts.get(), 2);
     }
 
-    /// Up at spawn: the first probe seeds reachable and watching stops;
-    /// no reload ever.
+    /// Up at spawn: the first probe seeds reachable; watching stops once
+    /// the status reports ready, and no reload ever happens.
     #[gpui::test]
     fn engram_up_at_start_never_reloads(cx: &mut gpui::TestAppContext) {
         let (view, cx, starts) = inert_tab(cx);
         view.update_in(cx, |view, window, cx| view.start(window, cx));
         assert_eq!(starts.get(), 1);
-        let keep = view.update_in(cx, |view, window, cx| {
-            view.engram_apply_probe(true, window, cx)
-        });
-        assert!(!keep);
+        mark_ready(&view, cx);
+        assert!(apply_probe(&view, cx, true), "no status yet: keep watching");
+        set_engram_status(&view, cx, "\u{1f9e0} shop \u{00b7} ready");
+        assert!(!apply_probe(&view, cx, true));
         assert_eq!(starts.get(), 1);
     }
 
-    /// Attached backend (spawned while Engram was down, this tab never
-    /// started it): the stored disabled status plus a reachable probe
-    /// reloads once, even though this start probed up.
+    /// A disabled-memory status arriving after a reachable first probe
+    /// rearms recovery: the next reachable answer reloads (owned backend
+    /// whose extension loaded while Engram was down, status delivered late).
     #[gpui::test]
-    fn engram_disabled_status_with_server_up_reloads(cx: &mut gpui::TestAppContext) {
+    fn engram_late_disabled_status_rearms_watching(cx: &mut gpui::TestAppContext) {
         let (view, cx, starts) = inert_tab(cx);
         view.update_in(cx, |view, window, cx| view.start(window, cx));
+        mark_ready(&view, cx);
+        assert!(apply_probe(&view, cx, true), "seeded up, status pending");
         assert_eq!(starts.get(), 1);
-        view.update(cx, |view, _| {
-            view.extension
-                .statuses
-                .insert("engram".into(), "\u{1f9e0} memory disabled".into());
-        });
-        let keep = view.update_in(cx, |view, window, cx| {
-            view.engram_apply_probe(true, window, cx)
-        });
-        assert!(!keep);
+        set_engram_status(&view, cx, "\u{1f9e0} memory disabled");
+        assert!(!apply_probe(&view, cx, true));
         cx.run_until_parked();
-        assert_eq!(starts.get(), 2, "disabled status + reachable must reload");
+        assert_eq!(starts.get(), 2, "late disabled + reachable must reload");
+    }
+
+    /// Attached follower (this tab never started the backend it follows):
+    /// no probe is even offered, and a reachable answer never reloads the
+    /// shared Pi unbidden — its disabled status stays surfaced as-is.
+    #[gpui::test]
+    fn engram_attached_follower_never_reloads_unbidden(cx: &mut gpui::TestAppContext) {
+        let (view, cx, starts) = inert_tab(cx);
+        view.update(cx, |view, _| view.attach_served = true);
+        view.update_in(cx, |view, window, cx| view.start(window, cx));
+        assert_eq!(starts.get(), 1);
+        mark_ready(&view, cx);
+        set_engram_status(&view, cx, "\u{1f9e0} memory disabled");
+        let input = view.read_with(cx, |view, _| view.engram_probe_input());
+        assert!(matches!(input, super::EngramProbe::Stop));
+        assert!(!apply_probe(&view, cx, true));
+        cx.run_until_parked();
+        assert_eq!(starts.get(), 1, "a follower must not restart shared Pi");
+    }
+
+    /// A probe answer landing after the backend stopped is rejected: no
+    /// seeding, no reload of the stopped backend.
+    #[gpui::test]
+    fn engram_probe_answer_after_backend_exit_is_rejected(cx: &mut gpui::TestAppContext) {
+        let (view, cx, starts) = inert_tab(cx);
+        view.update_in(cx, |view, window, cx| view.start(window, cx));
+        mark_ready(&view, cx);
+        view.update(cx, |view, _| {
+            view.backend.status = crate::features::session::state::BackendStatus::Exited(None);
+        });
+        assert!(!apply_probe(&view, cx, true));
+        cx.run_until_parked();
+        assert_eq!(starts.get(), 1);
+        view.read_with(cx, |view, _| assert!(!view.backend.engram_probed));
+    }
+
+    /// Asleep, or first snapshot still pending: the answer is deferred
+    /// (kept watching, nothing seeded or reloaded) until the tab is awake
+    /// and its running state is known.
+    #[gpui::test]
+    fn engram_asleep_and_snapshot_pending_defer_the_answer(cx: &mut gpui::TestAppContext) {
+        let (view, cx, starts) = inert_tab(cx);
+        view.update_in(cx, |view, window, cx| view.start(window, cx));
+        mark_ready(&view, cx);
+        view.update(cx, |view, _| view.asleep = true);
+        assert!(apply_probe(&view, cx, false));
+        view.read_with(cx, |view, _| assert!(!view.backend.engram_probed));
+        view.update(cx, |view, _| {
+            view.asleep = false;
+            view.awaiting_workspace_snapshot = true;
+        });
+        assert!(apply_probe(&view, cx, false));
+        view.read_with(cx, |view, _| assert!(!view.backend.engram_probed));
+        assert_eq!(starts.get(), 1);
+        view.update(cx, |view, _| view.awaiting_workspace_snapshot = false);
+        assert!(apply_probe(&view, cx, false), "now seeds down-at-start");
+        view.read_with(cx, |view, _| {
+            assert!(view.backend.engram_probed);
+            assert!(view.backend.engram_down_at_start);
+        });
+    }
+
+    /// A running background job on the backend defers the automatic reload
+    /// until it settles; the next reachable answer then reloads once.
+    #[gpui::test]
+    fn engram_running_job_defers_auto_reload(cx: &mut gpui::TestAppContext) {
+        let (view, cx, starts) = inert_tab(cx);
+        view.update_in(cx, |view, window, cx| view.start(window, cx));
+        mark_ready(&view, cx);
+        assert!(apply_probe(&view, cx, false));
+        view.update(cx, |view, _| {
+            view.activity.jobs.push(gentle_core::gentle_state::Job {
+                id: "job-1".into(),
+                kind: "bash".into(),
+                label: "build".into(),
+                status: "running".into(),
+                exit_code: None,
+                output_path: None,
+            });
+        });
+        assert!(apply_probe(&view, cx, true), "job running: keep watching");
+        cx.run_until_parked();
+        assert_eq!(starts.get(), 1, "must not restart under a running job");
+        view.update(cx, |view, _| view.activity.jobs.clear());
+        assert!(!apply_probe(&view, cx, true));
+        cx.run_until_parked();
+        assert_eq!(starts.get(), 2);
     }
 
     /// Only a registry Gentle Shell rebuilt keeps the tab running; anything
