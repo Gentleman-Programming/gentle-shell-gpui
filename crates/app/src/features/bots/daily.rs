@@ -76,26 +76,37 @@ pub(super) enum DailyConfirmation {
     TurnedOff,
 }
 
+/// A saved rule as sent, without its work key (the server fills that
+/// in): its text, time and days.
+type DailyRuleSig = (String, Option<String>, Option<Vec<u8>>);
+
 /// One change of scheduled work in flight, and its confirmation after it
 /// lands: the flight is taken exactly once when the server's answer
-/// clears the pending request, and a failure confirms nothing, leaving
-/// the error line to say so.
+/// clears the pending request and the rule read matches the one sent,
+/// and a failure (or a mismatched read, e.g. after a reconnect) confirms
+/// nothing, leaving the error line to say so.
 #[derive(Default)]
 pub(super) struct DailySave {
-    in_flight: Option<(DailyConfirmation, Instant)>,
+    in_flight: Option<(DailyConfirmation, Instant, Option<DailyRuleSig>)>,
     confirmed: Option<(DailyConfirmation, Instant)>,
     _wake: Option<Task<()>>,
 }
 
 impl DailySave {
-    /// Start a change; `false` while one is already in flight, so a
-    /// second Save or Turn off never sends again.
-    fn begin(&mut self, kind: DailyConfirmation, now: Instant) -> bool {
+    /// Start a change, expecting `expected` (`None` for a Turn off);
+    /// `false` while one is already in flight, so a second Save or
+    /// Turn off never sends again.
+    fn begin(
+        &mut self,
+        kind: DailyConfirmation,
+        expected: Option<DailyRuleSig>,
+        now: Instant,
+    ) -> bool {
         if self.in_flight.is_some() {
             return false;
         }
         self.confirmed = None;
-        self.in_flight = Some((kind, now));
+        self.in_flight = Some((kind, now, expected));
         true
     }
 
@@ -105,16 +116,36 @@ impl DailySave {
         self.confirmed = None;
     }
 
-    /// Take the flight once the request is no longer pending, confirming
-    /// it unless it failed; `true` only on that one render.
-    fn settle(&mut self, pending: bool, failed: bool, now: Instant) -> bool {
+    /// Take the flight once the request is no longer pending and the
+    /// rule has been read (`rule` is that read), confirming it only
+    /// when nothing failed and the rule read is the one this flight
+    /// sent (for a Turn off, none): a reply that merely clears pending
+    /// — a read after a reconnect returning the old rule — confirms
+    /// nothing. `true` only on that one render.
+    fn settle(
+        &mut self,
+        pending: bool,
+        failed: bool,
+        rule: Option<&Option<BotDailyActivation>>,
+        now: Instant,
+    ) -> bool {
         if pending {
             return false;
         }
-        let Some((kind, _)) = self.in_flight.take() else {
+        let Some(rule) = rule else {
             return false;
         };
-        if !failed {
+        let Some((kind, _, expected)) = self.in_flight.take() else {
+            return false;
+        };
+        let matched = match (&expected, rule) {
+            (Some(sig), Some(actual)) => {
+                actual.text == sig.0 && actual.time == sig.1 && actual.days == sig.2
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        if !failed && matched {
             self.confirmed = Some((kind, now));
         }
         true
@@ -127,7 +158,7 @@ impl DailySave {
             return false;
         }
         match self.in_flight {
-            Some((_, since)) => now.saturating_duration_since(since) >= PENDING_VISIBLE_AFTER,
+            Some((_, since, _)) => now.saturating_duration_since(since) >= PENDING_VISIBLE_AFTER,
             None => true,
         }
     }
@@ -163,11 +194,19 @@ impl BotSheet {
             Some(None) => Some(DailyConfirmation::TurnedOff),
             None => None,
         };
+        let expected = match &set {
+            Some(Some(daily)) => Some((
+                daily.text.clone(),
+                daily.time.clone(),
+                daily.days.clone(),
+            )),
+            _ => None,
+        };
         self.send_error = remote::request_bot_daily(&self.target, &self.bot, set, cx).err();
         if let Some(kind) = kind {
             if self.send_error.is_some() {
                 self.daily_save.forget_confirmation();
-            } else if self.daily_save.begin(kind, Instant::now()) {
+            } else if self.daily_save.begin(kind, expected, Instant::now()) {
                 self.wake_after(PENDING_VISIBLE_AFTER, cx);
             }
         }
@@ -315,13 +354,17 @@ impl BotSheet {
         let rule = state.and_then(|state| state.rule.clone());
         let clock = self.clock(cx);
         // The answer to a change clears its pending request; taking the
-        // flight here confirms it once, unless the server refused it or
-        // it never sent, in which case the error line below says so.
+        // flight here confirms it once, and only when the rule read is
+        // the one sent. A refusal or a failed send keeps the error line
+        // below; a settle with neither (a reconnect read of the old
+        // rule) says the work is unavailable instead of confirming.
         let failed = refused.is_some() || self.send_error.is_some();
-        if self.daily_save.settle(pending, failed, Instant::now())
-            && self.daily_save.confirmed.is_some()
-        {
-            self.wake_after(CONFIRMED_FOR, cx);
+        if self.daily_save.settle(pending, failed, rule.as_ref(), Instant::now()) {
+            if self.daily_save.confirmed.is_some() {
+                self.wake_after(CONFIRMED_FOR, cx);
+            } else if refused.is_none() && self.send_error.is_none() {
+                self.send_error = Some("bots.daily.unavailable");
+            }
         }
         let pending_visible = self.daily_save.pending_visible(pending, Instant::now());
         let confirmation = self.daily_save.confirmation(Instant::now());
@@ -545,9 +588,22 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        CONFIRMED_FOR, DailyConfirmation, DailySave, PENDING_VISIBLE_AFTER, days_text,
-        offset_text,
+        BotDailyActivation, CONFIRMED_FOR, DailyConfirmation, DailySave, PENDING_VISIBLE_AFTER,
+        days_text, offset_text,
     };
+
+    fn saved_rule(text: &str) -> BotDailyActivation {
+        BotDailyActivation {
+            work_key: "daily".into(),
+            text: text.into(),
+            time: Some("09:00".into()),
+            days: Some(vec![1, 2, 3, 4, 5]),
+        }
+    }
+
+    fn saved_sig(text: &str) -> (String, Option<String>, Option<Vec<u8>>) {
+        (text.into(), Some("09:00".into()), Some(vec![1, 2, 3, 4, 5]))
+    }
 
     #[test]
     fn days_read_as_every_day_ranges_or_names_monday_first() {
@@ -571,24 +627,24 @@ mod tests {
     fn fast_save_confirms_without_showing_pending() {
         let start = Instant::now();
         let mut save = DailySave::default();
-        assert!(save.begin(DailyConfirmation::Saved, start));
+        assert!(save.begin(DailyConfirmation::Saved, Some(saved_sig("Do x")), start));
         // Answered almost immediately: the pending state never shows.
         assert!(!save.pending_visible(true, start + Duration::from_millis(10)));
         // Settling clears the flight exactly once and confirms.
-        assert!(save.settle(false, false, start + Duration::from_millis(20)));
-        assert!(!save.settle(false, false, start + Duration::from_millis(21)));
+        let settled = start + Duration::from_millis(20);
+        let rule = Some(saved_rule("Do x"));
+        assert!(save.settle(false, false, Some(&rule), settled));
+        assert!(!save.settle(false, false, Some(&rule), settled + Duration::from_millis(1)));
         assert_eq!(
-            save.confirmation(start + Duration::from_millis(30)),
+            save.confirmation(settled + Duration::from_millis(10)),
             Some(DailyConfirmation::Saved)
         );
+        // Expiry runs from the settlement time, not from the send.
         assert_eq!(
-            save.confirmation(start + CONFIRMED_FOR - Duration::from_millis(1)),
+            save.confirmation(settled + CONFIRMED_FOR - Duration::from_millis(1)),
             Some(DailyConfirmation::Saved)
         );
-        assert_eq!(
-            save.confirmation(start + CONFIRMED_FOR + Duration::from_millis(1)),
-            None
-        );
+        assert_eq!(save.confirmation(settled + CONFIRMED_FOR), None);
         assert!(!save.pending_visible(false, start + Duration::from_millis(40)));
     }
 
@@ -596,13 +652,14 @@ mod tests {
     fn slow_save_shows_pending_only_after_the_threshold() {
         let start = Instant::now();
         let mut save = DailySave::default();
-        assert!(save.begin(DailyConfirmation::Saved, start));
+        assert!(save.begin(DailyConfirmation::Saved, Some(saved_sig("Do x")), start));
         assert!(!save.pending_visible(
             true,
             start + PENDING_VISIBLE_AFTER - Duration::from_millis(1)
         ));
         assert!(save.pending_visible(true, start + PENDING_VISIBLE_AFTER));
-        assert!(save.settle(false, false, start + PENDING_VISIBLE_AFTER));
+        let rule = Some(saved_rule("Do x"));
+        assert!(save.settle(false, false, Some(&rule), start + PENDING_VISIBLE_AFTER));
         assert_eq!(
             save.confirmation(start + PENDING_VISIBLE_AFTER),
             Some(DailyConfirmation::Saved)
@@ -613,24 +670,66 @@ mod tests {
     fn failed_save_confirms_nothing_and_clears_pending() {
         let start = Instant::now();
         let mut save = DailySave::default();
-        assert!(save.begin(DailyConfirmation::Saved, start));
-        assert!(save.settle(false, true, start + Duration::from_millis(10)));
+        assert!(save.begin(DailyConfirmation::Saved, Some(saved_sig("Do x")), start));
+        let rule = Some(saved_rule("Do x"));
+        assert!(save.settle(false, true, Some(&rule), start + Duration::from_millis(10)));
         assert_eq!(save.confirmation(start + Duration::from_millis(20)), None);
         assert!(!save.pending_visible(false, start + Duration::from_millis(20)));
         // The flight is cleared, so saving again is possible.
-        assert!(save.begin(DailyConfirmation::Saved, start + Duration::from_millis(30)));
+        assert!(save.begin(
+            DailyConfirmation::Saved,
+            Some(saved_sig("Do x")),
+            start + Duration::from_millis(30)
+        ));
     }
 
     #[test]
     fn turn_off_confirms_as_turned_off_and_a_second_save_is_not_started() {
         let start = Instant::now();
         let mut save = DailySave::default();
-        assert!(save.begin(DailyConfirmation::TurnedOff, start));
-        assert!(!save.begin(DailyConfirmation::Saved, start));
-        assert!(save.settle(false, false, start + Duration::from_millis(10)));
+        assert!(save.begin(DailyConfirmation::TurnedOff, None, start));
+        assert!(!save.begin(DailyConfirmation::Saved, Some(saved_sig("Do x")), start));
+        assert!(save.settle(false, false, Some(&None), start + Duration::from_millis(10)));
         assert_eq!(
             save.confirmation(start + Duration::from_millis(20)),
             Some(DailyConfirmation::TurnedOff)
+        );
+    }
+
+    #[test]
+    fn a_reconnect_read_of_the_old_rule_does_not_confirm_the_abandoned_change() {
+        let start = Instant::now();
+        // Save sent, connection dropped before its reply, then a read
+        // after reconnect returns the unchanged old rule: no confirmation,
+        // and the flight is taken so a later read cannot confirm it either.
+        let mut save = DailySave::default();
+        assert!(save.begin(DailyConfirmation::Saved, Some(saved_sig("new")), start));
+        let old = Some(saved_rule("old"));
+        assert!(save.settle(false, false, Some(&old), start + Duration::from_millis(10)));
+        assert_eq!(save.confirmation(start + Duration::from_millis(20)), None);
+        let new = Some(saved_rule("new"));
+        assert!(!save.settle(false, false, Some(&new), start + Duration::from_millis(30)));
+        // The same for a Turn off whose read still shows the old rule.
+        let mut off = DailySave::default();
+        assert!(off.begin(DailyConfirmation::TurnedOff, None, start));
+        assert!(off.settle(false, false, Some(&old), start + Duration::from_millis(10)));
+        assert_eq!(off.confirmation(start + Duration::from_millis(20)), None);
+    }
+
+    #[test]
+    fn an_unread_rule_neither_settles_nor_confirms() {
+        let start = Instant::now();
+        let mut save = DailySave::default();
+        assert!(save.begin(DailyConfirmation::Saved, Some(saved_sig("new")), start));
+        // No rule read yet (the map was cleared on disconnect): wait.
+        assert!(!save.settle(false, false, None, start + Duration::from_millis(10)));
+        assert_eq!(save.confirmation(start + Duration::from_millis(10)), None);
+        // The read that lands on the saved rule then confirms the flight.
+        let new = Some(saved_rule("new"));
+        assert!(save.settle(false, false, Some(&new), start + Duration::from_millis(20)));
+        assert_eq!(
+            save.confirmation(start + Duration::from_millis(30)),
+            Some(DailyConfirmation::Saved)
         );
     }
 
@@ -639,7 +738,8 @@ mod tests {
         let start = Instant::now();
         let mut save = DailySave::default();
         assert!(save.pending_visible(true, start));
-        assert!(!save.settle(false, false, start));
+        let rule = Some(saved_rule("Do x"));
+        assert!(!save.settle(false, false, Some(&rule), start));
         assert_eq!(save.confirmation(start), None);
     }
 }
