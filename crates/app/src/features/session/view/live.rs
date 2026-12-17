@@ -31,7 +31,7 @@ pub(in crate::features::session) struct Live {
     /// The dialog whose card the person folded into its one line, by id: the
     /// next question arrives open.
     pub(in crate::features::session) dialog_minimized: Option<String>,
-    pub(super) model_picker: bool,
+    pub(in crate::features::session) model_picker: bool,
     pub(in crate::features::session) history_picker: bool,
     pub(in crate::features::session) history_cursor: usize,
     pub(in crate::features::session) history_scroll: ScrollHandle,
