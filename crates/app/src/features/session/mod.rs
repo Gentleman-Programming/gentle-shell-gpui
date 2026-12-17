@@ -335,6 +335,10 @@ pub struct SessionView {
     /// machine's session, before the label its machine lists). It belongs
     /// to the tab, so another conversation in it keeps it.
     label: Option<String>,
+    /// A person changed [`Self::label`] while the server running the tab's
+    /// session couldn't be told: it is told once it can be, and until then
+    /// the label it lists doesn't name the tab.
+    label_unsent: bool,
     /// The conversation a model was asked to title ([`Self::conversation`]),
     /// so each one is asked once.
     title_asked: Option<u64>,
@@ -633,6 +637,7 @@ impl SessionView {
             title: None,
             restored_title: None,
             label: None,
+            label_unsent: false,
             title_asked: None,
             _title_task: Task::ready(()),
             active_shell: None,
@@ -844,11 +849,14 @@ impl SessionView {
         if let Some(at) = &self.remote {
             // Named after its folder, it follows what its machine lists.
             return match names {
-                gentle_core::workspaces::AgentNames::Folder => self
-                    .label
-                    .clone()
-                    .or_else(|| crate::features::remote::listed_title(at, cx))
-                    .unwrap_or_else(|| at.title.clone()),
+                gentle_core::workspaces::AgentNames::Folder => match &self.label {
+                    Some(label) => label.clone(),
+                    // Taken away while its machine couldn't be told: not
+                    // the label it still lists.
+                    None if self.label_unsent => self.folder_name(cx),
+                    None => crate::features::remote::listed_title(at, cx)
+                        .unwrap_or_else(|| at.title.clone()),
+                },
                 gentle_core::workspaces::AgentNames::Conversation => at.title.clone(),
             };
         }
@@ -883,7 +891,7 @@ impl SessionView {
             &self.folder_name(cx),
             pi_rpc::remote::relay::LABEL_LIMIT,
         );
-        self.send_label(cx);
+        self.label_unsent = !self.send_label(cx);
         self.rename(name, cx);
         self.sync_chrome(cx);
     }
@@ -899,16 +907,17 @@ impl SessionView {
 
     /// The server running the tab's session (another machine's, or this
     /// machine's own) keeps its label, so its rows under Machines say it.
-    fn send_label(&self, cx: &mut Context<Self>) {
+    /// False when that server couldn't be told now.
+    fn send_label(&self, cx: &mut Context<Self>) -> bool {
         let (machine, session) = match (&self.remote, &self.served) {
             (Some(at), _) => (at.machine.clone(), at.session.clone()),
             (None, Some(served)) => (
                 gentle_core::remote_machines::THIS_MACHINE.to_string(),
                 served.clone(),
             ),
-            (None, None) => return,
+            (None, None) => return true,
         };
-        crate::features::remote::label_session(&machine, &session, self.label.as_deref(), cx);
+        crate::features::remote::label_session(&machine, &session, self.label.as_deref(), cx)
     }
 
     /// What the conversation is about, when something says so: the session's

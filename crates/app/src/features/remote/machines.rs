@@ -2740,16 +2740,20 @@ pub fn open_session(fingerprint: &str, folder: &str, cx: &mut App) -> Result<(),
 /// Tell the server of machine `fingerprint` the name a person gave its
 /// session `session`'s tab (`None`: none), so its rows elsewhere say it; a
 /// server that didn't say in its `hello` that it keeps one, or a machine not
-/// connected now, isn't told.
-pub fn label_session(fingerprint: &str, session: &str, label: Option<&str>, cx: &mut App) {
+/// connected now, isn't told. Whether it was.
+pub fn label_session(fingerprint: &str, session: &str, label: Option<&str>, cx: &mut App) -> bool {
     let Some(machine) = machine(fingerprint, cx) else {
-        return;
+        return false;
     };
     let (true, Some(connection)) = (machine.labels, machine.connection.as_ref()) else {
-        return;
+        return false;
     };
-    if let Err(err) = connection.send(&pi_rpc::remote::relay::label(session, label)) {
-        eprintln!("gentle-shell-gpui: could not name session {session}: {err:#}");
+    match connection.send(&pi_rpc::remote::relay::label(session, label)) {
+        Ok(()) => true,
+        Err(err) => {
+            eprintln!("gentle-shell-gpui: could not name session {session}: {err:#}");
+            false
+        }
     }
 }
 

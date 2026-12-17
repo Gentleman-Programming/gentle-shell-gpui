@@ -667,9 +667,15 @@ impl SessionView {
                         match crate::features::remote::listed_label(&at, cx) {
                             // It ran there already: the label it lists is
                             // the newest (another client may have renamed it).
-                            Some(listed) if attach => this.set_label(listed, cx),
-                            // A new session there doesn't know the tab's label.
-                            _ if this.label().is_some() => this.send_label(cx),
+                            Some(listed) if attach && !this.label_unsent => {
+                                this.set_label(listed, cx)
+                            }
+                            // A new session there doesn't know the tab's
+                            // label, and one renamed while the server was
+                            // away doesn't know its new one.
+                            _ if this.label().is_some() || this.label_unsent => {
+                                this.label_unsent = !this.send_label(cx);
+                            }
                             _ => {}
                         }
                         crate::features::remote::follow(&at, cx)
@@ -2119,7 +2125,7 @@ mod tests {
         cx.update(|_, cx| crate::features::remote::load(None, None, false, cx));
         // The tab's label after it follows `served`, whose server lists it
         // as "newer", and the labels it sent the server.
-        let mut follow = |label: Option<&str>| {
+        let follow = |label: Option<&str>, cx: &mut gpui::VisualTestContext| {
             let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
             let connection = pi_rpc::remote::Connection::plain(
                 pi_rpc::remote::Stream::Unix(ours),
@@ -2165,8 +2171,26 @@ mod tests {
             (label, labels)
         };
 
-        assert_eq!(follow(Some("older")), (Some("newer".into()), Vec::new()));
-        assert_eq!(follow(None), (Some("newer".into()), Vec::new()));
+        assert_eq!(
+            follow(Some("older"), cx),
+            (Some("newer".into()), Vec::new())
+        );
+        assert_eq!(follow(None, cx), (Some("newer".into()), Vec::new()));
+
+        // Taken away while the server was down: the server is told, and the
+        // tab keeps none.
+        cx.update(|_, cx| {
+            crate::features::remote::set_this_machine(
+                crate::features::remote::MachineState::Unreachable("down".into()),
+                cx,
+            )
+        });
+        view.update(cx, |view, cx| {
+            let folder = gentle_core::workspaces::folder_name(&view.cwd);
+            view.name_by_person(folder, cx);
+        });
+        let cleared = serde_json::json!({"type": "label", "session": "served", "label": null});
+        assert_eq!(follow(None, cx), (None, vec![cleared]));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
