@@ -336,18 +336,26 @@ fn make_default_persists_phase_rows_to_all_stores() {
             "implementing".into(),
             entry(Some("openai/gpt-6-terra"), None, None),
         ),
-        (
-            "checking".into(),
-            entry(None, Some("high"), None),
-        ),
+        ("checking".into(), entry(None, Some("high"), None)),
     ]);
-    let file = create_profile(&bootstrap_profiles(&Routing::default()), "deep", config.clone()).unwrap();
+    let file = create_profile(
+        &bootstrap_profiles(&Routing::default()),
+        "deep",
+        config.clone(),
+    )
+    .unwrap();
     make_default(&env, &file, "deep").unwrap();
     // models.json (the saved global routing) carries the phase rows.
     let models: Value =
         serde_json::from_str(&fs::read_to_string(env.models_path()).unwrap()).unwrap();
-    assert_eq!(models["authorizing"], json!({"model": "anthropic/haiku", "thinking": "low"}));
-    assert_eq!(models["implementing"], json!({"model": "openai/gpt-6-terra"}));
+    assert_eq!(
+        models["authorizing"],
+        json!({"model": "anthropic/haiku", "thinking": "low"})
+    );
+    assert_eq!(
+        models["implementing"],
+        json!({"model": "openai/gpt-6-terra"})
+    );
     assert_eq!(models["checking"], json!({"thinking": "high"}));
     // profiles.json read back: the active profile returns what was applied.
     let StoreRead::Valid(stored, _) = read_store(&env.profiles_path()) else {
