@@ -249,6 +249,12 @@ impl LaunchOptions {
 /// [`resolve_backend`] with `options` instead of this process's.
 pub fn resolve_backend_with(cwd: &Path, options: &LaunchOptions) -> Result<LaunchSpec> {
     let path = || search_path_with(&options.extra_path);
+    // The bundled fallback is the raw own-folder winner, not
+    // `bundled_launcher`: that one re-searches the PATH under `temp_dir()`
+    // to veto a superseded install for the homes/config derivation, and a
+    // relative PATH entry resolving differently there must not veto the
+    // fallback this session's own search (against `cwd`, above) missed.
+    // The ordering here already prefers the PATH winner on Linux.
     let launcher = pick_launcher(
         env_launcher_bin,
         || {
@@ -256,7 +262,7 @@ pub fn resolve_backend_with(cwd: &Path, options: &LaunchOptions) -> Result<Launc
                 which::which_in("gentle-shell", Some(path), cwd).ok()
             })
         },
-        bundled_launcher,
+        bundled_winner,
         cfg!(target_os = "linux"),
     )
     .ok_or_else(|| {
@@ -473,16 +479,22 @@ pub fn managed_install_root() -> Option<PathBuf> {
 /// ([`effective_bundled_launcher`]) and callers that derive homes/config
 /// from this launcher follow the PATH winner.
 pub fn bundled_launcher() -> Option<PathBuf> {
+    let on_path = cfg!(target_os = "linux")
+        .then(|| find_program("gentle-shell"))
+        .flatten();
+    effective_bundled_launcher(bundled_winner(), on_path, cfg!(target_os = "linux"))
+}
+
+/// The own-folder candidate itself, before any PATH-supersession policy:
+/// what session resolution falls back to ([`resolve_backend_with`]), while
+/// homes/config derivation goes through [`bundled_launcher`]'s veto.
+fn bundled_winner() -> Option<PathBuf> {
     let home = crate::home::home_dir();
     let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     let registered = unix_registered_managed_targets(&home);
     let candidates =
         bundled_candidates(&home, local_app_data.as_deref(), &registered, cfg!(windows));
-    let winner = first_usable_launcher(candidates, &home, cfg!(windows));
-    let on_path = cfg!(target_os = "linux")
-        .then(|| find_program("gentle-shell"))
-        .flatten();
-    effective_bundled_launcher(winner, on_path, cfg!(target_os = "linux"))
+    first_usable_launcher(candidates, &home, cfg!(windows))
 }
 
 /// `winner`, the own-folder candidate [`bundled_launcher`] found, as it
@@ -700,6 +712,95 @@ mod launcher_preference_tests {
             Some(bundled)
         );
         assert_eq!(effective_bundled_launcher(None, Some(external), true), None);
+    }
+
+    /// Session resolution searches the PATH once, against the session
+    /// folder: when that misses, the raw own-folder winner stands on Linux
+    /// instead of being vetoed by a second PATH lookup under some other
+    /// working folder (a relative PATH entry can resolve there to an
+    /// unrelated executable). The homes/config veto stays in
+    /// `bundled_launcher`, which session resolution no longer calls.
+    #[test]
+    fn session_fallback_stands_when_the_session_path_lookup_misses_on_linux() {
+        let winner = PathBuf::from("/home/me/.gentle-shell/bin/gentle-shell");
+        let path_searches = std::cell::Cell::new(0);
+        let picked = pick_launcher(
+            || None,
+            || {
+                path_searches.set(path_searches.get() + 1);
+                None
+            },
+            || Some(winner.clone()),
+            true,
+        );
+        assert_eq!(picked, Some(winner));
+        assert_eq!(path_searches.get(), 1);
+    }
+
+    /// A PATH symlink to a self-contained install's launcher (the usual
+    /// `~/.local/bin/gentle-shell` -> `~/.gentle-shell/bin/gentle-shell`)
+    /// must still resolve that install's Node and package: deriving the
+    /// prefix from the symlink's own folder finds neither, and the login
+    /// helper then falls back to a PATH Node that may not exist.
+    #[test]
+    fn bundled_install_resolves_a_path_symlink_to_its_own_folder() {
+        let root =
+            std::env::temp_dir().join(format!("pi-rpc-bundled-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let prefix = root.join("install");
+        let bin = prefix.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(
+            bin.join("gentle-shell"),
+            "#!/bin/sh\n# gentle-shell bundled launcher (generated; do not edit)\n\
+             exec '/p/runtime/node-24.21.0/bin/node' '/p/current/node_modules/gentle-pi/bin/gentle-shell.mjs' \"$@\"\n",
+        )
+        .unwrap();
+        let node = prefix
+            .join("runtime")
+            .join("node-24.21.0")
+            .join("bin")
+            .join("node");
+        std::fs::create_dir_all(node.parent().unwrap()).unwrap();
+        std::fs::write(&node, "").unwrap();
+        let package = prefix
+            .join("current")
+            .join("node_modules")
+            .join("gentle-pi");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("package.json"), "{}").unwrap();
+        // The PATH entry: a link to the install's bin folder, by whatever
+        // spelling the host offers without privileges (a junction on
+        // Windows, a symlink elsewhere).
+        let link_bin = root.join("path-bin");
+        #[cfg(windows)]
+        {
+            let comspec = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd".to_string());
+            let status = std::process::Command::new(comspec)
+                .args(["/C", "mklink", "/J"])
+                .arg(&link_bin)
+                .arg(&bin)
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "mklink /J {} -> {}",
+                link_bin.display(),
+                bin.display()
+            );
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&bin, &link_bin).unwrap();
+        #[cfg(not(any(windows, unix)))]
+        let _ = &link_bin;
+        let via_link = link_bin.join("gentle-shell");
+        let bundled = bundled_install(&via_link).expect("bundled install through the PATH link");
+        let canonical = |path: &Path| dunce::canonicalize(path).unwrap();
+        assert_eq!(bundled.node, canonical(&node));
+        assert_eq!(bundled.package, canonical(&package));
+        assert!(!bundled.managed);
+        let _ = std::fs::remove_dir(&link_bin);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
@@ -949,11 +1050,16 @@ pub struct BundledInstall {
 /// `<prefix>/current` (a link, or on Windows a file naming the folder in
 /// `<prefix>/versions`). `None` for any other launcher.
 pub fn bundled_install(launcher: &Path) -> Option<BundledInstall> {
-    let script = std::fs::read_to_string(launcher).ok()?;
+    // A PATH symlink (`~/.local/bin/gentle-shell` -> `<prefix>/bin/gentle-shell`)
+    // reads the target's script either way, but the install's prefix is the
+    // target's folder pair, not the symlink's: deriving it lexically from
+    // the link searches the link's own neighbourhood and finds no runtime.
+    let resolved = dunce::canonicalize(launcher).unwrap_or_else(|_| launcher.to_path_buf());
+    let script = std::fs::read_to_string(&resolved).ok()?;
     if !script.contains(BUNDLED_LAUNCHER_MARK) {
         return None;
     }
-    let prefix = launcher.parent()?.parent()?;
+    let prefix = resolved.parent()?.parent()?;
     let runtime = node_runtime_name(&script)?;
     let runtime = prefix.join("runtime").join(runtime);
     let node = [runtime.join("bin").join("node"), runtime.join("node.exe")]
