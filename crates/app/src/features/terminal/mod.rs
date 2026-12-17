@@ -1123,7 +1123,7 @@ impl TerminalView {
     /// Whether its shell is POSIX: not this computer's cmd or PowerShell
     /// on Windows.
     pub(crate) fn posix_shell(&self) -> bool {
-        self.posix_shell
+        self.shell_kind == ShellKind::Posix
     }
 
     /// Whether its shell ended: [`Self::input`] then sends nothing.
