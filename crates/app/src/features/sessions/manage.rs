@@ -134,23 +134,45 @@ fn publishers(agent: &Path, id: &str) -> Vec<Publisher> {
         .collect()
 }
 
+/// The agent home of the store that keeps a session, where a Gentle Shell
+/// running it publishes its snapshot, and whether that snapshot's pid is a
+/// process of this computer: only when the home is this computer's and so
+/// is the saved backend, both as they were when the home was read. A home
+/// that fell back to this computer's while a WSL distro is saved (the
+/// distro's home wasn't found) may hold that distro's Gentle Shells, whose
+/// pids aren't this computer's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SessionHome {
+    agent: PathBuf,
+    local_pids: bool,
+}
+
+impl SessionHome {
+    /// `home` (an agent home and the backend it belongs to), read while
+    /// `saved` was the saved backend.
+    pub(super) fn new(home: (PathBuf, Backend), saved: &Backend) -> Self {
+        let (agent, owner) = home;
+        Self {
+            agent,
+            local_pids: owner == Backend::Local && *saved == Backend::Local,
+        }
+    }
+}
+
 /// What stops `session` from being deleted now: a tab of this window that
 /// shows it (`open`, the tabs' conversation files), or a Gentle Shell that
 /// runs it, publishing its snapshot in `home`, the agent home whose store
-/// keeps the session, with the backend it belongs to. A snapshot's pid
-/// proves its Gentle Shell gone only when that backend is this computer: a
-/// WSL distro's or a VM's pids are not this computer's. Blocking: call off
-/// the UI thread.
+/// keeps the session. A snapshot's pid proves its Gentle Shell gone only
+/// when it is this computer's ([`SessionHome`]): a WSL distro's or a VM's
+/// pids are not. Blocking: call off the UI thread.
 pub(super) fn delete_blocker(
     session: &SessionSummary,
     open: &[PathBuf],
-    home: &(PathBuf, Backend),
+    home: &SessionHome,
 ) -> Option<DeleteBlocker> {
-    let (agent, owner) = home;
-    let local_pids = *owner == Backend::Local;
     let open_in_tab = open.iter().any(|file| same_file(file, &session.path));
-    manage::delete_blocker(open_in_tab, &publishers(agent, &session.id), |pid| {
-        local_pids && !process_exists(pid)
+    manage::delete_blocker(open_in_tab, &publishers(&home.agent, &session.id), |pid| {
+        home.local_pids && !process_exists(pid)
     })
 }
 
@@ -159,7 +181,7 @@ pub(super) fn delete_blocker(
 pub(super) fn trash_session(
     session: &SessionSummary,
     open: &[PathBuf],
-    home: &(PathBuf, Backend),
+    home: &SessionHome,
 ) -> Result<(), DeleteError> {
     if let Some(blocker) = delete_blocker(session, open, home) {
         return Err(DeleteError::Blocked(blocker));
@@ -167,22 +189,19 @@ pub(super) fn trash_session(
     crate::platform::trash::move_to_trash(&session.path).map_err(DeleteError::Trash)
 }
 
-/// The listed session's file, with the agent home of the store that keeps
-/// it and that home's backend: its own for a file row, in the store `cwd`'s
-/// listing reads; found by id for one Gentle Shell listed. `app` is the home
-/// the app reads and its owner. Blocking: call off the UI thread.
-fn locate(
-    target: Target,
-    app: &(PathBuf, Backend),
-    cwd: &Path,
-) -> Option<(SessionSummary, (PathBuf, Backend))> {
+/// The listed session's file, with the home of the store that keeps it: a
+/// file row's own, carried from the store it was listed from (`None`: it
+/// wasn't); found by id for one Gentle Shell listed, in the homes `cwd`'s
+/// listing and the app read now. Blocking: call off the UI thread.
+fn locate(target: Target, cwd: &Path) -> Option<(SessionSummary, SessionHome)> {
     match target {
-        Target::File(session) => {
-            let backend = crate::features::backend::for_tab(cwd);
-            let home = crate::features::backend::listing_home(&backend, app);
-            Some((*session, home))
+        Target::File(session, home) => Some((*session, home?)),
+        Target::Shell(entry) => {
+            let saved = crate::features::backend::saved();
+            let app = crate::features::backend::app_agent_home();
+            let (session, home) = find_session(&app, cwd, &entry.id)?;
+            Some((session, SessionHome::new(home, &saved)))
         }
-        Target::Shell(entry) => find_session(app, cwd, &entry.id),
     }
 }
 
@@ -207,7 +226,7 @@ impl SessionsView {
     pub(super) fn renaming_input(&self, row: Row) -> Option<Entity<InputState>> {
         let renaming = self.renaming.as_ref()?;
         let same = match (row, &renaming.target) {
-            (Row::File(session), Target::File(target)) => session.path == target.path,
+            (Row::File(session), Target::File(target, _)) => session.path == target.path,
             (Row::Shell(entry), Target::Shell(target)) => entry.id == target.id,
             _ => false,
         };
@@ -227,7 +246,7 @@ impl SessionsView {
             return;
         }
         let name = match target {
-            Target::File(session) => session.name.clone(),
+            Target::File(session, _) => session.name.clone(),
             Target::Shell(entry) => entry.name.clone(),
         }
         .unwrap_or_default();
@@ -280,7 +299,7 @@ impl SessionsView {
             return;
         };
         let unchanged = match &renaming.target {
-            Target::File(session) => session.name.as_deref() == Some(name.as_str()),
+            Target::File(session, _) => session.name.as_deref() == Some(name.as_str()),
             Target::Shell(entry) => entry.name.as_deref() == Some(name.as_str()),
         };
         if !unchanged {
@@ -298,8 +317,14 @@ impl SessionsView {
             let found = cx
                 .background_executor()
                 .spawn(async move {
-                    let app = crate::features::backend::app_agent_home();
-                    let (session, _) = locate(target, &app, &cwd)?;
+                    // A file row names its file: nothing to ask the backend.
+                    let session = match target {
+                        Target::File(session, _) => *session,
+                        Target::Shell(entry) => {
+                            let app = crate::features::backend::app_agent_home();
+                            find_session(&app, &cwd, &entry.id)?.0
+                        }
+                    };
                     let shown: Vec<PathBuf> = open
                         .into_iter()
                         .filter(|file| same_file(file, &session.path))
@@ -393,8 +418,7 @@ impl SessionsView {
             let checked = cx
                 .background_executor()
                 .spawn(async move {
-                    let app = crate::features::backend::app_agent_home();
-                    let (session, home) = locate(target, &app, &cwd)?;
+                    let (session, home) = locate(target, &cwd)?;
                     let blocker = delete_blocker(&session, &open, &home);
                     Some((session, home, blocker))
                 })
@@ -415,7 +439,7 @@ impl SessionsView {
     fn confirm_delete(
         &mut self,
         session: SessionSummary,
-        home: (PathBuf, Backend),
+        home: SessionHome,
         title: String,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -448,7 +472,7 @@ impl SessionsView {
     fn delete(
         &mut self,
         session: SessionSummary,
-        home: (PathBuf, Backend),
+        home: SessionHome,
         title: String,
         cx: &mut Context<Self>,
     ) {

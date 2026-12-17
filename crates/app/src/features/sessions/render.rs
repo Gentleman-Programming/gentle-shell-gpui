@@ -146,7 +146,7 @@ impl SessionsView {
         let renaming = self.renaming_input(row);
         let renaming_row = renaming.is_some();
         // One owned copy for every handler: they outlive the list.
-        let target = Rc::new(row.target());
+        let target = Rc::new(self.target(row));
         let (rename_target, delete_target) = (target.clone(), target.clone());
         let (rename_title, delete_title) = (title.clone(), title.clone());
         let row = h_flex()

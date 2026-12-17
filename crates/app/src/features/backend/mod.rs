@@ -710,8 +710,8 @@ fn reported_home(choice: &Backend) -> Option<Option<String>> {
         return Some(None);
     };
     let path = login_path(choice);
-    reported_home_with(own_shell(choice).as_deref(), || {
-        let argv = version_probe(launch, path.as_deref());
+    reported_home_with(own_shell(choice).as_deref(), path.as_deref(), |path| {
+        let argv = version_probe(launch, path);
         let (program, args) = argv.split_first()?;
         let mut command = pi_rpc::command(program);
         // This computer's PATH finds the launcher (wsl.exe); the backend's
@@ -729,28 +729,31 @@ fn reported_home(choice: &Backend) -> Option<Option<String>> {
 /// its root folder) with its login PATH `path`, as an agent tab's launch
 /// starts it (`pi_rpc::remote_backend`) but without the files that launch
 /// gives every agent.
-fn version_probe(launch: Vec<String>, path: Option<&str>) -> Vec<String> {
+fn version_probe(launch: Vec<String>, path: &str) -> Vec<String> {
     let mut argv = launch;
     argv.extend(["env", "GENTLE_SHELL_INTERACTIVE_HOST=1"].map(str::to_string));
-    argv.extend(path.map(|path| format!("PATH={path}")));
+    argv.push(format!("PATH={path}"));
     argv.extend(["gentle-shell", "--version"].map(str::to_string));
     argv
 }
 
 /// [`reported_home`]'s rule, from where `gentle-shell` is on the backend's
-/// login PATH (`found`) and its `--version` (`run`: whether it succeeded, and
-/// its output): `Some(None)` when only Windows' install is visible there
-/// (not run: agents don't start it) or it ran and exited without one (a
-/// non-zero exit, no `home` line); `None` when it couldn't start or didn't
-/// finish within the timeout (a distro still booting): unknown.
+/// login PATH (`found`), that login PATH (`path`) and its `--version` with it
+/// (`run`: whether it succeeded, and its output): `Some(None)` when only
+/// Windows' install is visible there (not run: agents don't start it) or it
+/// ran and exited without one (a non-zero exit, no `home` line); `None` when
+/// the login PATH is unknown (not run: the backend's default PATH isn't the
+/// one agents get), or it couldn't start or didn't finish within the timeout
+/// (a distro still booting): unknown.
 fn reported_home_with(
     found: Option<&str>,
-    run: impl FnOnce() -> Option<(bool, String)>,
+    path: Option<&str>,
+    run: impl FnOnce(&str) -> Option<(bool, String)>,
 ) -> Option<Option<String>> {
     if found.is_some_and(backend::is_windows_file) {
         return Some(None);
     }
-    let (ok, out) = run()?;
+    let (ok, out) = run(path?)?;
     Some(ok.then(|| backend::reported_agent_home(&out)).flatten())
 }
 
@@ -1114,7 +1117,7 @@ mod tests {
         let ubuntu = Backend::Wsl {
             distro: "Ubuntu".into(),
         };
-        let argv = version_probe(ubuntu.launch("/").unwrap(), Some("/usr/bin:/bin"));
+        let argv = version_probe(ubuntu.launch("/").unwrap(), "/usr/bin:/bin");
         assert!(
             !argv.iter().any(|arg| arg == "--extension"
                 || arg == "--append-system-prompt"
@@ -1137,15 +1140,6 @@ mod tests {
                 "--version",
             ]
         );
-        assert_eq!(
-            &version_probe(ubuntu.launch("/").unwrap(), None)[6..],
-            [
-                "env",
-                "GENTLE_SHELL_INTERACTIVE_HOST=1",
-                "gentle-shell",
-                "--version"
-            ]
-        );
     }
 
     /// What a distro's `gentle-shell --version` says about its agent home:
@@ -1155,29 +1149,48 @@ mod tests {
     #[test]
     fn only_a_completed_probe_says_a_distro_has_no_agent_home() {
         let windows = Some("/mnt/c/Users/me/AppData/Roaming/npm/gentle-shell");
+        let path = Some("/usr/bin:/bin");
         assert_eq!(
-            reported_home_with(windows, || panic!("ran Windows' gentle-shell")),
+            reported_home_with(windows, path, |_| panic!("ran Windows' gentle-shell")),
             Some(None)
         );
         let own = Some("/home/me/.local/bin/gentle-shell");
-        assert_eq!(reported_home_with(own, || None), None);
-        assert_eq!(reported_home_with(None, || None), None);
+        assert_eq!(reported_home_with(own, path, |_| None), None);
+        assert_eq!(reported_home_with(None, path, |_| None), None);
         assert_eq!(
-            reported_home_with(own, || Some((false, String::new()))),
+            reported_home_with(own, path, |_| Some((false, String::new()))),
             Some(None)
         );
         assert_eq!(
-            reported_home_with(own, || Some((true, "gentle-shell 4.7.0\n".into()))),
+            reported_home_with(own, path, |_| Some((true, "gentle-shell 4.7.0\n".into()))),
             Some(None)
         );
         assert_eq!(
-            reported_home_with(own, || {
+            reported_home_with(own, path, |ran| {
+                assert_eq!(ran, "/usr/bin:/bin");
                 Some((
                     true,
                     "gentle-shell 4.7.0\nhome isolated /home/me/.gentle-shell/agent\n".into(),
                 ))
             }),
             Some(Some("/home/me/.gentle-shell/agent".into()))
+        );
+    }
+
+    /// A distro whose login PATH is unknown (still booting, or its probe
+    /// timed out) isn't asked with its default PATH, which may not find the
+    /// `gentle-shell` agents run: its home is unknown, asked again after the
+    /// cooldown, never cached as none.
+    #[test]
+    fn an_unknown_login_path_leaves_a_distros_agent_home_unknown() {
+        let own = Some("/home/me/.local/bin/gentle-shell");
+        assert_eq!(
+            reported_home_with(own, None, |_| panic!("ran with the default PATH")),
+            None
+        );
+        assert_eq!(
+            reported_home_with(None, None, |_| panic!("ran with the default PATH")),
+            None
         );
     }
 

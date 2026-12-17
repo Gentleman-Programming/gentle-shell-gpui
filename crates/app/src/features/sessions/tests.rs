@@ -21,7 +21,9 @@ use super::discovery::{
     SessionStore, find_session, find_session_in, find_session_in_listed, list_project_sessions,
     list_sessions,
 };
-use super::manage::{DeleteError, RenameError, append_name, delete_blocker, trash_session};
+use super::manage::{
+    DeleteError, RenameError, SessionHome, append_name, delete_blocker, trash_session,
+};
 use super::render::first_message_line;
 use super::summary::{cached_summary_in, summarize};
 use super::view::{Row, choose_source, current_rows, opens_elsewhere, switch_scope};
@@ -40,6 +42,17 @@ fn on_wsl(agent: &Path) -> (PathBuf, gentle_core::backend::Backend) {
         distro: "Ubuntu".into(),
     };
     (agent.to_path_buf(), wsl)
+}
+
+/// What [`list_sessions`] gives: the sessions and their store's home.
+type Listed = (
+    Vec<SessionSummary>,
+    (PathBuf, gentle_core::backend::Backend),
+);
+
+/// `home`'s snapshots guarded while this computer is the saved backend.
+fn guarded(home: (PathBuf, gentle_core::backend::Backend)) -> SessionHome {
+    SessionHome::new(home, &gentle_core::backend::Backend::Local)
 }
 
 fn read_summary(path: &Path) -> Option<SessionSummary> {
@@ -248,7 +261,7 @@ fn lists_project_and_all_sorted_newest_first() {
         ],
     );
 
-    let ids = |v: Vec<SessionSummary>| v.into_iter().map(|s| s.id).collect::<Vec<_>>();
+    let ids = |(v, _): Listed| v.into_iter().map(|s| s.id).collect::<Vec<_>>();
     assert_eq!(
         ids(list_sessions(&local(&agent), &cwd, Scope::Project)),
         ["new", "old"]
@@ -257,7 +270,11 @@ fn lists_project_and_all_sorted_newest_first() {
         ids(list_sessions(&local(&agent), &cwd, Scope::All)),
         ["new", "other", "old"]
     );
-    assert!(list_sessions(&local(&agent), Path::new("/nowhere"), Scope::Project).is_empty());
+    assert!(
+        list_sessions(&local(&agent), Path::new("/nowhere"), Scope::Project)
+            .0
+            .is_empty()
+    );
 }
 
 #[test]
@@ -285,7 +302,7 @@ fn custom_session_dir_filters_by_header_cwd() {
         &[header("theirs", "/work/other", "2024-01-02T00:00:00Z")],
     );
     let cwd = Path::new("/work/proj");
-    let ids = |v: Vec<SessionSummary>| v.into_iter().map(|s| s.id).collect::<Vec<_>>();
+    let ids = |(v, _): Listed| v.into_iter().map(|s| s.id).collect::<Vec<_>>();
     assert_eq!(
         ids(list_sessions(&local(&agent), cwd, Scope::Project)),
         ["mine"]
@@ -1159,7 +1176,7 @@ fn a_delete_waits_for_every_tab_and_gentle_shell_running_the_session() {
         &[header("abc", "/w", "2024-12-03T14:00:00.000Z")],
     );
     let session = read_summary(&path).unwrap();
-    assert_eq!(delete_blocker(&session, &[], &local(&agent)), None);
+    assert_eq!(delete_blocker(&session, &[], &guarded(local(&agent))), None);
 
     // A tab that shows it, under another spelling of the same file.
     let spelled = dir.join(".").join(path.file_name().unwrap());
@@ -1167,7 +1184,7 @@ fn a_delete_waits_for_every_tab_and_gentle_shell_running_the_session() {
         delete_blocker(
             &session,
             &[tmp.0.join("other.jsonl"), spelled],
-            &local(&agent)
+            &guarded(local(&agent))
         ),
         Some(DeleteBlocker::OpenInTab)
     );
@@ -1184,24 +1201,35 @@ fn a_delete_waits_for_every_tab_and_gentle_shell_running_the_session() {
         snapshot("other", std::process::id()),
     )
     .unwrap();
-    assert_eq!(delete_blocker(&session, &[], &local(&agent)), None);
+    assert_eq!(delete_blocker(&session, &[], &guarded(local(&agent))), None);
 
     // A crashed Gentle Shell's snapshot: gone, provably, only on this computer.
     std::fs::write(feeds.join("abc.json"), snapshot("abc", exited_pid())).unwrap();
-    assert_eq!(delete_blocker(&session, &[], &local(&agent)), None);
+    assert_eq!(delete_blocker(&session, &[], &guarded(local(&agent))), None);
     assert_eq!(
-        delete_blocker(&session, &[], &on_wsl(&agent)),
+        delete_blocker(&session, &[], &guarded(on_wsl(&agent))),
         Some(DeleteBlocker::Running)
     );
+    // This computer's home, read while a WSL distro is saved (its own home
+    // wasn't found): that distro's Gentle Shells may publish here.
+    let (_, wsl) = on_wsl(&agent);
+    assert_eq!(
+        delete_blocker(&session, &[], &SessionHome::new(local(&agent), &wsl)),
+        Some(DeleteBlocker::Running)
+    );
+    assert!(matches!(
+        trash_session(&session, &[], &SessionHome::new(local(&agent), &wsl)),
+        Err(DeleteError::Blocked(DeleteBlocker::Running))
+    ));
 
     // A live one (this test process stands for it) keeps the file.
     std::fs::write(feeds.join("abc.json"), snapshot("abc", std::process::id())).unwrap();
     assert_eq!(
-        delete_blocker(&session, &[], &local(&agent)),
+        delete_blocker(&session, &[], &guarded(local(&agent))),
         Some(DeleteBlocker::Running)
     );
     assert!(matches!(
-        trash_session(&session, &[], &local(&agent)),
+        trash_session(&session, &[], &guarded(local(&agent))),
         Err(DeleteError::Blocked(DeleteBlocker::Running))
     ));
     assert!(path.exists());
@@ -1244,6 +1272,7 @@ fn a_distro_sessions_delete_waits_for_the_gentle_shell_in_its_own_home() {
     let (session, store) = find_session_in(&stores, "abc").unwrap();
     let home = store.home();
     assert_eq!(home, (distro, wsl));
+    let home = guarded(home);
     assert_eq!(
         delete_blocker(&session, &[], &home),
         Some(DeleteBlocker::Running)
@@ -1274,7 +1303,7 @@ fn a_row_renames_its_session_file(cx: &mut TestAppContext) {
         |view: &Entity<SessionsView>, text: &str, cx: &mut gpui_kit::VisualTestContext| {
             cx.update(|window, cx| {
                 view.update(cx, |view, cx| {
-                    let target = Row::File(&view.sessions[0]).target();
+                    let target = view.target(Row::File(&view.sessions[0]));
                     view.start_rename(&target, "first prompt".into(), window, cx);
                     let input = view.renaming.as_ref().unwrap().input.clone();
                     input.update(cx, |state, cx| state.set_value(text, window, cx));
@@ -1297,6 +1326,55 @@ fn a_row_renames_its_session_file(cx: &mut TestAppContext) {
     let shown = cx.update(|_, cx| view.read(cx).sessions[0].name.clone());
     assert_eq!(shown.as_deref(), Some("Login fixes"));
     assert!(cx.update(|_, cx| view.read(cx).renaming.is_none()));
+}
+
+/// A file row is deleted under the guard of the store it was listed from: a
+/// Gentle Shell running it in that home (a WSL distro's own) blocks the
+/// delete, without the app's home being asked again.
+#[gpui::test]
+fn a_file_rows_delete_waits_for_the_gentle_shell_in_the_home_it_was_listed_from(
+    cx: &mut TestAppContext,
+) {
+    use gentle_core::backend::Backend;
+
+    let tmp = TempDir::new("delete-file-row");
+    let distro = tmp.0.join("distro");
+    let path = write_session(
+        &distro.join("sessions").join("--home-me-w--"),
+        "2024-12-03T14-00-00-000Z_abc.jsonl",
+        &[header("abc", "/home/me/w", "2024-12-03T14:00:00.000Z")],
+    );
+    let feeds = distro.join("desktop").join("sessions");
+    std::fs::create_dir_all(&feeds).unwrap();
+    std::fs::write(
+        feeds.join("abc.json"),
+        format!(
+            r#"{{"schema":"gentle-shell.desktop-feed/v1","identity":{{"sessionId":"abc","pid":{},"mode":"interactive"}}}}"#,
+            exited_pid()
+        ),
+    )
+    .unwrap();
+    let wsl = Backend::Wsl {
+        distro: "Ubuntu".into(),
+    };
+    let listed = vec![read_summary(&path).unwrap()];
+    let (view, cx) = listed_view(&tmp.0.join("none.jsonl"), listed, cx);
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.files_home = Some(SessionHome::new((distro, wsl), &Backend::Local));
+            let target = view.target(Row::File(&view.sessions[0]));
+            view.ask_delete(&target, "Fix".into(), window, cx);
+        })
+    });
+    cx.run_until_parked();
+    let (error, running) = cx.update(|_, cx| {
+        (
+            view.read(cx).error_text().map(str::to_string),
+            crate::shared::language::text(cx, "sessions.delete.running"),
+        )
+    });
+    assert_eq!(error, Some(format!("\u{201c}Fix\u{201d} {running}")));
+    assert!(path.exists());
 }
 
 /// A restored tab without a saved title is named from its session file: its

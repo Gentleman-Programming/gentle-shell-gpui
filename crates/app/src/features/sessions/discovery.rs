@@ -149,16 +149,17 @@ fn candidate_files(
 /// Blocking: call off the UI thread.
 /// The sessions are read from that backend's store ([`SessionStore::
 /// for_backend`]), with `app_home` (the home the app reads and its owner)
-/// when it is the backend's own.
+/// when it is the backend's own; with that store's home
+/// ([`SessionStore::home`]).
 pub(super) fn list_sessions(
     app_home: &(PathBuf, Backend),
     cwd: &Path,
     scope: Scope,
-) -> Vec<SessionSummary> {
+) -> (Vec<SessionSummary>, (PathBuf, Backend)) {
     let backend = crate::features::backend::for_tab(cwd);
     let project = ProjectCwds::new(cwd, &backend);
     let store = SessionStore::for_backend(app_home, &backend);
-    list_project_sessions(&store, &project, scope)
+    (list_project_sessions(&store, &project, scope), store.home())
 }
 
 /// [`list_sessions`] for a folder whose backend spelling is known: a session

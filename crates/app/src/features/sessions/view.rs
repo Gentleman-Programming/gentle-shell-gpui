@@ -12,6 +12,7 @@ use pi_rpc::desktop_rpc::{
 };
 
 use super::discovery::{find_session, list_sessions};
+use super::manage::SessionHome;
 use super::{OpenTab, Pending, RowKey, Scope, SessionsEvent, SessionsView, Source};
 use crate::features::session::{
     READ_DECIDE_WAIT, ReadFailure, ReadOutcome, ReadRequest, ReadSupport, SessionView,
@@ -45,27 +46,18 @@ pub(super) enum Row<'a> {
     Shell(&'a SessionEntry),
 }
 
-impl Row<'_> {
-    /// The session to open, owned (a click handler outlives the list).
-    pub(super) fn target(self) -> Target {
-        match self {
-            Row::File(session) => Target::File(Box::new(session.clone())),
-            Row::Shell(entry) => Target::Shell(Box::new(entry.clone())),
-        }
-    }
-}
-
-/// A session to open, rename or delete, from either source.
+/// A session to open, rename or delete, from either source: a file row
+/// with the home of the store it was listed from (`None`: none was).
 #[derive(Clone)]
 pub(super) enum Target {
-    File(Box<SessionSummary>),
+    File(Box<SessionSummary>, Option<SessionHome>),
     Shell(Box<SessionEntry>),
 }
 
 impl Target {
     pub(super) fn key(&self) -> RowKey {
         match self {
-            Target::File(session) => RowKey::File(session.path.clone()),
+            Target::File(session, _) => RowKey::File(session.path.clone()),
             Target::Shell(entry) => RowKey::Shell(entry.id.clone()),
         }
     }
@@ -151,12 +143,12 @@ impl SessionsView {
             .entries
             .iter()
             .find(|e| e.id == id)
-            .map(|e| Row::Shell(e).target())
+            .map(|e| self.target(Row::Shell(e)))
             .or_else(|| {
                 self.sessions
                     .iter()
                     .find(|s| s.id == id)
-                    .map(|s| Row::File(s).target())
+                    .map(|s| self.target(Row::File(s)))
             });
         if let Some(target) = target {
             self.open_target(&target, cx);
@@ -219,6 +211,7 @@ impl SessionsView {
             machine,
             source: Source::Files,
             sessions: Vec::new(),
+            files_home: None,
             current_rows: Vec::new(),
             entries: Vec::new(),
             next_cursor: None,
@@ -345,19 +338,21 @@ impl SessionsView {
         let current = self.current.clone();
         // Replacing the task drops (cancels) any load still in flight.
         self._load = cx.spawn(async move |this, cx| {
-            let (sessions, current_rows) = cx
+            let (sessions, home, current_rows) = cx
                 .background_executor()
                 .spawn(async move {
                     // The app's home once it is the saved backend's, with its
                     // owner: it may ask that backend, never on the UI thread.
+                    let saved = crate::features::backend::saved();
                     let app = crate::features::backend::app_agent_home();
-                    let sessions = list_sessions(&app, &cwd, scope);
+                    let (sessions, home) = list_sessions(&app, &cwd, scope);
                     let current_rows = current_rows(current.as_deref(), &sessions);
-                    (sessions, current_rows)
+                    (sessions, SessionHome::new(home, &saved), current_rows)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.sessions = sessions;
+                this.files_home = Some(home);
                 this.current_rows = current_rows;
                 this.loading = false;
                 cx.notify();
@@ -464,6 +459,15 @@ impl SessionsView {
         }
     }
 
+    /// `row`'s session to open, rename or delete, owned (a click handler
+    /// outlives the list); a file row's with the home it was listed from.
+    pub(super) fn target(&self, row: Row) -> Target {
+        match row {
+            Row::File(session) => Target::File(Box::new(session.clone()), self.files_home.clone()),
+            Row::Shell(entry) => Target::Shell(Box::new(entry.clone())),
+        }
+    }
+
     /// Whether `row` is the tab's session; drawn per row, so it compares
     /// paths resolved when the list loaded.
     pub(super) fn is_current(&self, row: Row) -> bool {
@@ -511,14 +515,14 @@ impl SessionsView {
 
     /// What Enter in the filter does: open the first visible match.
     pub(super) fn open_first(&mut self, cx: &mut Context<Self>) {
-        if let Some(target) = self.visible(cx).first().map(|row| row.target()) {
+        if let Some(target) = self.visible(cx).first().map(|row| self.target(*row)) {
             self.open_target(&target, cx);
         }
     }
 
     pub(super) fn open_target(&mut self, target: &Target, cx: &mut Context<Self>) {
         match target {
-            Target::File(session) => self.open(session, cx),
+            Target::File(session, _) => self.open(session, cx),
             Target::Shell(entry) => self.open_entry(entry, cx),
         }
     }

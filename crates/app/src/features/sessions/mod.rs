@@ -260,6 +260,9 @@ pub struct SessionsView {
     source: Source,
     /// The files' summaries (`Source::Files`).
     sessions: Vec<SessionSummary>,
+    /// The home of the store `sessions` were listed from: their rename and
+    /// delete read it rather than asking for it again.
+    files_home: Option<manage::SessionHome>,
     /// The listed files that are `current` under any spelling, resolved
     /// when the list loads so drawing a row never touches the disk.
     current_rows: Vec<PathBuf>,
