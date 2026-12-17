@@ -47,6 +47,7 @@ pub mod images;
 pub mod local;
 mod pairing;
 pub mod pane;
+pub mod phone_serve;
 pub mod plain;
 pub mod relay;
 mod session;
@@ -63,7 +64,7 @@ pub use exec::Execs;
 pub use host::{Host, Listener, PairingRequest};
 pub use identity::Identity;
 pub use pairing::{CODE_LIFETIME, CONFIRM_LIFETIME, PairingLink};
-pub use session::{RECONNECTING, RESOLVED, RemoteSession, SNAPSHOT};
+pub use session::{RECONNECTING, RECORD_DROPPED, RESOLVED, RemoteSession, SNAPSHOT};
 
 use std::io::Write as _;
 use std::path::Path;
