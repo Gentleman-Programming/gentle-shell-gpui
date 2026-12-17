@@ -1661,7 +1661,11 @@ impl TerminalView {
             }
             self.reported_move = None;
         }
-        self.selecting = selecting;
+        // Only the left button starts or ends a selection: another
+        // button's press leaves one in progress going.
+        if event.button == MouseButton::Left {
+            self.selecting = selecting;
+        }
         cx.notify();
     }
 
@@ -1757,6 +1761,11 @@ impl TerminalView {
             .position(|(button, ..)| *button == event.button)
         {
             let (_, column, row) = self.reported_buttons.remove(index);
+            // Reporting went off since the press: nothing asks for a release.
+            if !self.modes().intersects(Mode::MOUSE_MODE) {
+                self.reported_move = None;
+                return;
+            }
             let (at_row, at_col, _) = self.geometry.borrow().cell_at(event.position);
             // Past what the encoding holds, the release goes where the
             // program last heard of the button.
@@ -7005,6 +7014,74 @@ bind '"\C-v": "handed\n"'
         cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
         assert_eq!(selection(&view, &cx), (Some(false), false));
         assert!(super::tests::typed_bytes(&rx).is_empty());
+    }
+
+    /// S5: a press of another button while a Shift drag selects is the
+    /// program's alone: the selection goes on with the left button.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn another_press_keeps_a_selection_going(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, rx) = reporting_pane(cx);
+        program_wrote(
+            &view,
+            &mut cx,
+            b"\x1b[?1000h\x1b[?1002h\x1b[?1006hhello world",
+        );
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::none()
+        };
+        let text = |cx: &gpui::VisualTestContext| {
+            view.read_with(cx, |view, _| view.term.lock().selection_to_string())
+        };
+        cx.simulate_mouse_down(cell_point(&view, &cx, 0, 0), MouseButton::Left, shift);
+        cx.simulate_mouse_move(cell_point(&view, &cx, 0, 2), Some(MouseButton::Left), shift);
+        let before = text(&cx);
+        assert_eq!(before.as_deref(), Some("he"));
+        let at = cell_point(&view, &cx, 2, 4);
+        cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+        assert_eq!(
+            selection(&view, &cx),
+            (Some(false), true),
+            "another button's press ended the drag"
+        );
+        cx.simulate_mouse_move(cell_point(&view, &cx, 0, 6), Some(MouseButton::Left), shift);
+        assert_ne!(
+            text(&cx),
+            before,
+            "the drag no longer extends the selection"
+        );
+        cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+        assert_eq!(
+            selection(&view, &cx),
+            (Some(false), true),
+            "another button's release ended the drag"
+        );
+        cx.simulate_mouse_up(cell_point(&view, &cx, 0, 6), MouseButton::Left, shift);
+        cx.run_until_parked();
+        assert_eq!(selection(&view, &cx), (Some(false), false));
+        // The left press was local: only the right button reached the program.
+        assert_eq!(reports(&rx), ["\x1b[<2;5;3M", "\x1b[<2;5;3m"]);
+    }
+
+    /// S6: the program off the mouse between a press and its release, the
+    /// release is not sent: no report is owed where no mode asks for one.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn no_release_reaches_the_program_once_reporting_is_off(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, rx) = reporting_pane(cx);
+        program_wrote(&view, &mut cx, b"\x1b[?1000h\x1b[?1002h\x1b[?1006h");
+        let at = cell_point(&view, &cx, 2, 4);
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        assert_eq!(super::tests::typed_bytes(&rx), b"\x1b[<0;5;3M");
+        program_wrote(&view, &mut cx, b"\x1b[?1000l\x1b[?1002l\x1b[?1006l");
+        cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            super::tests::typed_bytes(&rx).is_empty(),
+            "a release was reported with the mouse off"
+        );
+        assert_eq!(selection(&view, &cx), (None, false));
     }
 
     /// S12: in all-motion mode (1003), where the engine sets no drag flag, a
