@@ -7743,6 +7743,52 @@ fn phone_access_refuses_as_unknown_when_the_whois_fallback_exhausts_its_budget()
     );
 }
 
+/// Tailnet initialization needs only the numeric owner id, so it never
+/// waits on the `whois` login lookup: with a `whois` that would answer
+/// only after a long sleep, `start --tailnet` still brings the server
+/// up well within the startup deadline instead of reporting failure.
+#[test]
+fn the_tailnet_startup_does_not_wait_on_the_whois_login_lookup() {
+    let scratch = Scratch::new("tailnetbudget");
+    let tailscale = scratch.0.join("tailscale-slow");
+    std::fs::write(
+        &tailscale,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in\nstatus) cat '{dir}/status.json' ;;\nwhois) sleep 30; cat '{dir}/whois.json' ;;\nesac\n",
+            dir = scratch.0.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&tailscale, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let status = json!({
+        "BackendState": "Running",
+        "Self": {"UserID": 7, "Tags": null, "TailscaleIPs": ["127.0.0.1"],
+            "DNSName": "box.tail1234.ts.net."},
+        "User": {}
+    });
+    std::fs::write(scratch.0.join("status.json"), status.to_string()).unwrap();
+    let whois = json!({
+        "Node": {"ComputedName": "box"},
+        "UserProfile": {"ID": 7, "LoginName": "me@example.com"}
+    });
+    std::fs::write(scratch.0.join("whois.json"), whois.to_string()).unwrap();
+    let port = free_port();
+    let started_at = std::time::Instant::now();
+    let started = scratch
+        .command("start")
+        .arg(format!("--tailnet={port}"))
+        .env("GENTLE_SHELL_TAILSCALE", &tailscale)
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    assert!(
+        started_at.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started_at.elapsed()
+    );
+}
+
 /// A request a page of another site could send is refused before it does
 /// anything: a body that isn't JSON, or another site's `Origin` or
 /// `Sec-Fetch-Site`; a body is read only once the head is let in, and only

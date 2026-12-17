@@ -150,6 +150,17 @@ impl Tailscale {
     }
 
     pub fn status(&self) -> Result<Status> {
+        self.status_with_login_lookup(true)
+    }
+
+    /// This machine's `status`, with the owner-login `whois` fallback
+    /// only when `login_lookup` holds. The tailnet listener's policy is
+    /// keyed on the numeric owner id alone, so tailnet initialization
+    /// passes `false`: startup then cannot be delayed by `whois` (nor
+    /// outlive the caller's startup deadline), and the login simply
+    /// stays empty for the code paths that need it (phone access,
+    /// which reads `status()` within its shared budget).
+    pub fn status_with_login_lookup(&self, login_lookup: bool) -> Result<Status> {
         let started = Instant::now();
         let mut status = parse_status(&self.json(&["status", "--json", "--peers=false"])?)?;
         // With `--peers=false`, some Tailscale versions (1.98 on macOS)
@@ -159,7 +170,8 @@ impl Tailscale {
         // spent it, the login stays empty (the caller then refuses as
         // untagged-but-unknown) instead of starting a second full wait
         // that outlives the startup caller's own deadline.
-        if status.owner.is_some()
+        if login_lookup
+            && status.owner.is_some()
             && status.owner_login.is_empty()
             && let Some(address) = status.addresses.first()
             && let Some(remaining) = remaining_budget(started.elapsed(), CLI_DEADLINE)
@@ -458,6 +470,41 @@ mod tests {
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         let started = std::time::Instant::now();
         let status = Tailscale { program }.status().unwrap();
+        let elapsed = started.elapsed();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(status.owner, Some(7));
+        assert_eq!(status.owner_login, "");
+        assert!(elapsed < Duration::from_secs(13), "{elapsed:?}");
+    }
+
+    /// With no login lookup, `status` never calls `whois` at all: a
+    /// `whois` that would only answer after a long sleep cannot delay
+    /// the numeric-owner tailnet policy path, and the login simply
+    /// stays empty.
+    #[cfg(unix)]
+    #[test]
+    fn status_without_the_login_lookup_never_waits_on_whois() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("gss-tailnet-nolookup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("tailscale");
+        std::fs::write(
+            &program,
+            "#!/bin/sh\ncase \"$1\" in\nstatus) printf '%s' '{\"BackendState\":\"Running\",\"Self\":{\"UserID\":7,\"Tags\":null,\"TailscaleIPs\":[\"100.101.1.2\"]},\"User\":{}}' ;;\nwhois) sleep 30; printf '%s' '{\"UserProfile\":{\"ID\":7,\"LoginName\":\"me@example.com\"},\"Node\":{}}' ;;\nesac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tailscale = Tailscale { program };
+        let started = std::time::Instant::now();
+        let status = tailscale.status_with_login_lookup(false).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(status.owner, Some(7));
+        assert_eq!(status.owner_login, "");
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+        // The lookup variant still resolves within the shared budget:
+        // `whois` is cut off at the deadline, login stays empty.
+        let started = std::time::Instant::now();
+        let status = tailscale.status_with_login_lookup(true).unwrap();
         let elapsed = started.elapsed();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(status.owner, Some(7));
