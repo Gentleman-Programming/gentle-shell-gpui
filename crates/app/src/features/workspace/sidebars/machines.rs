@@ -115,9 +115,7 @@ impl Workspace {
                             info.id.clone(),
                             info.title.clone(),
                             machine.status(info),
-                            info.bot_id
-                                .as_deref()
-                                .map(|bot| bot_name(machine, bot)),
+                            info.bot_id.as_deref().map(|bot| bot_name(machine, bot)),
                         )
                     })
                     .collect();
