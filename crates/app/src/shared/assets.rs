@@ -105,9 +105,13 @@ gpui_kit::assets::icon_assets!(
         Smartphone,
         MonitorSmartphone,
         Power,
-        // The music player.
+        // The music player and the Spotify island.
         Music,
+        SkipBack,
         SkipForward,
+        Shuffle,
+        Repeat,
+        Repeat1,
         Volume2,
         // Composer voice dictation: the recording stop glyph.
         CircleStop,

@@ -18,7 +18,7 @@ use gentle_core::transcript::{NoticeLevel, Transcript};
 
 mod agents;
 mod agents_dock;
-mod attachments;
+pub(crate) mod attachments;
 pub(crate) mod builtins;
 pub mod chat_width;
 mod events;
@@ -364,6 +364,8 @@ pub struct SessionView {
     /// Starts the backend once setup stops installing (`start_after_setup`).
     _after_setup: Task<()>,
     _subscriptions: Vec<Subscription>,
+    /// Redraws the Spotify island when Spotify changes track or state.
+    _spotify: Option<Subscription>,
     /// View-only state: live timers, the prompt in flight, picker highlights.
     live: view::Live,
     model_search: Entity<InputState>,
@@ -444,6 +446,8 @@ impl SessionView {
         .detach();
         let weak = cx.entity().downgrade();
         crate::features::diagnostics::watch_tab(weak.clone());
+        let spotify = crate::features::spotify::entity(cx)
+            .map(|spotify| cx.observe(&spotify, |_, _, cx| cx.notify()));
         let subscriptions = vec![
             cx.subscribe_in(
                 &composer,
@@ -643,6 +647,7 @@ impl SessionView {
             _provisional: Task::ready(()),
             _after_setup: Task::ready(()),
             _subscriptions: subscriptions,
+            _spotify: spotify,
             live: view::Live::default(),
             model_search,
             history_search,
