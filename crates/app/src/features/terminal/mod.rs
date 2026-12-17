@@ -293,8 +293,10 @@ pub struct TerminalView {
     /// interface size or the terminal font changes.
     cell: Option<(Pixels, SharedString, CellMetrics)>,
     selecting: bool,
-    /// The button whose press went to the program: its release follows.
-    reported_button: Option<MouseButton>,
+    /// The buttons whose press went to the program, each at the cell its
+    /// last report named: its release follows, there when its cell can't be
+    /// reported.
+    reported_buttons: Vec<(MouseButton, usize, usize)>,
     /// The last move reported to the program: its button and cell, so a
     /// pointer resting in a cell is not reported again.
     reported_move: Option<(u8, usize, usize)>,
@@ -792,7 +794,7 @@ impl TerminalView {
             pointer: Rc::new(Cell::new(None)),
             cell: Some((font_size, ui::terminal_mono(), metrics)),
             selecting: false,
-            reported_button: None,
+            reported_buttons: Vec::new(),
             reported_move: None,
             scroll_accum: 0.,
             marked: None,
@@ -1606,10 +1608,19 @@ impl TerminalView {
             }
         } else if reports && !event.modifiers.shift {
             let (row, col, _) = self.geometry.borrow().cell_at(event.position);
-            self.mouse_report(event.button, &event.modifiers, col, row, true);
-            self.reported_button = Some(event.button);
+            // One button's release is not another's: a new gesture reports
+            // its first move.
+            if self.mouse_report(event.button, &event.modifiers, col, row, true) {
+                self.reported_buttons
+                    .retain(|(button, ..)| *button != event.button);
+                self.reported_buttons.push((event.button, col, row));
+            }
+            self.reported_move = None;
         } else {
-            self.reported_button = None;
+            if !reports {
+                // Nothing is the program's: no release is owed.
+                self.reported_buttons.clear();
+            }
             self.reported_move = None;
         }
         self.selecting = selecting;
@@ -1641,8 +1652,14 @@ impl TerminalView {
             }
             self.show_link_menu(hovered_link, window, cx);
             let mode = self.modes();
-            let button = match event.pressed_button {
-                Some(button) if mode.contains(Mode::MOUSE_DRAG) => match mouse::code(button) {
+            // Only a button the program saw pressed drags: in all-motion
+            // mode (1003) the engine sets no drag flag.
+            let held = event.pressed_button.filter(|button| {
+                mode.intersects(Mode::MOUSE_DRAG | Mode::MOUSE_MOTION)
+                    && self.reported_buttons.iter().any(|(at, ..)| at == button)
+            });
+            let button = match held {
+                Some(button) => match mouse::code(button) {
                     Some(code) => code | mouse::MOTION,
                     None => return,
                 },
@@ -1654,7 +1671,6 @@ impl TerminalView {
             if self.reported_move == Some((button, col, row)) {
                 return;
             }
-            self.reported_move = Some((button, col, row));
             if let Some(report) = mouse::encode(
                 mode,
                 button,
@@ -1663,6 +1679,16 @@ impl TerminalView {
                 row,
                 true,
             ) {
+                self.reported_move = Some((button, col, row));
+                // The cell the program last heard for the button.
+                if let Some((.., at_column, at_row)) = held.and_then(|held| {
+                    self.reported_buttons
+                        .iter_mut()
+                        .find(|(reported, ..)| *reported == held)
+                }) {
+                    *at_column = col;
+                    *at_row = row;
+                }
                 self.write(report);
             }
             return;
@@ -1686,10 +1712,23 @@ impl TerminalView {
 
     /// A release: the program's when the press was, else the selection's end.
     fn on_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.reported_button == Some(event.button) {
-            self.reported_button = None;
-            let (row, col, _) = self.geometry.borrow().cell_at(event.position);
-            self.mouse_report(event.button, &event.modifiers, col, row, false);
+        if let Some(index) = self
+            .reported_buttons
+            .iter()
+            .position(|(button, ..)| *button == event.button)
+        {
+            let (_, column, row) = self.reported_buttons.remove(index);
+            let (at_row, at_col, _) = self.geometry.borrow().cell_at(event.position);
+            // Past what the encoding holds, the release goes where the
+            // program last heard of the button.
+            if !self.mouse_report(event.button, &event.modifiers, at_col, at_row, false) {
+                self.mouse_report(event.button, &event.modifiers, column, row, false);
+            }
+            self.reported_move = None;
+            return;
+        }
+        // Only the left button ends a selection or a click on a link.
+        if event.button != MouseButton::Left {
             return;
         }
         self.selecting = false;
@@ -1838,7 +1877,8 @@ impl TerminalView {
         self.show_link_menu(hovered, window, cx);
     }
 
-    /// `button` pressed or released at a cell, as the program's modes encode it.
+    /// `button` pressed or released at a cell, as the program's modes encode
+    /// it: whether the program heard it.
     fn mouse_report(
         &self,
         button: MouseButton,
@@ -1846,20 +1886,22 @@ impl TerminalView {
         column: usize,
         row: usize,
         pressed: bool,
-    ) {
+    ) -> bool {
         let Some(code) = mouse::code(button) else {
-            return;
+            return false;
         };
-        if let Some(report) = mouse::encode(
+        let Some(report) = mouse::encode(
             self.modes(),
             code,
             mouse::modifiers(modifiers),
             column,
             row,
             pressed,
-        ) {
-            self.write(report);
-        }
+        ) else {
+            return false;
+        };
+        self.write(report);
+        true
     }
 
     /// The pointer left the pane: where it was is forgotten, whether or not
@@ -1902,8 +1944,11 @@ impl TerminalView {
             let modifiers = mouse::modifiers(&event.modifiers);
             if let Some(report) = mouse::encode(mode, button, modifiers, col, row, true) {
                 self.write(report.repeat(lines.unsigned_abs() as usize));
+                return;
             }
-        } else if mode.contains(Mode::ALT_SCREEN) {
+            // Past what the encoding holds, the wheel is the pane's own.
+        }
+        if mode.contains(Mode::ALT_SCREEN) {
             let app_cursor = mode.contains(Mode::APP_CURSOR);
             let arrow = match (lines > 0, app_cursor) {
                 (true, true) => "\x1bOA",
@@ -6515,7 +6560,7 @@ bind '"\C-v": "handed\n"'
         cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
         cx.run_until_parked();
         // Left is 32, column 101 is U+0085, row 3 is 35; the drag adds 32,
-        // the release is button 3, column 103 is U+0087.
+        // the release is button 3 whatever the button, column 103 is U+0087.
         let expected: &[&[u8]] = &[
             b"\x1b[M \xc2\x85#",
             b"\x1b[M@\xc2\x87#",
@@ -6526,8 +6571,8 @@ bind '"\C-v": "handed\n"'
     }
 
     /// S1: with the normal encoding, a press and a release are three bytes
-    /// after `ESC [ M`, each 32 past its place, the release 3 past its
-    /// button; a drag is not reported when only clicks were asked.
+    /// after `ESC [ M`, each 32 past its place, the release as button 3; a
+    /// drag is not reported when only clicks were asked.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[gpui::test]
     fn a_click_reaches_the_program_in_the_normal_encoding(cx: &mut gpui::TestAppContext) {
@@ -6554,7 +6599,7 @@ bind '"\C-v": "handed\n"'
             Modifiers::none(),
         );
         cx.run_until_parked();
-        assert_eq!(super::tests::typed_bytes(&rx), b"\x1b[M$'#".to_vec());
+        assert_eq!(super::tests::typed_bytes(&rx), b"\x1b[M#'#".to_vec());
         assert_eq!(selection(&view, &cx), (None, false));
     }
 
@@ -6672,6 +6717,182 @@ bind '"\C-v": "handed\n"'
             "Shift and another button reported"
         );
         assert_eq!(selection(&view, &cx), (Some(false), false));
+    }
+
+    /// S11: a second press does not take the first one's release from it,
+    /// and each release reaches the program for its own button.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_second_press_does_not_take_the_first_release(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, rx) = reporting_pane(cx);
+        program_wrote(&view, &mut cx, b"\x1b[?1000h\x1b[?1002h\x1b[?1006h");
+        let at = cell_point(&view, &cx, 2, 4);
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            reports(&rx),
+            [
+                "\x1b[<0;5;3M",
+                "\x1b[<2;5;3M",
+                "\x1b[<0;5;3m",
+                "\x1b[<2;5;3m",
+            ]
+        );
+    }
+
+    /// S11: a press the program did not hear, as with Shift, drags nothing:
+    /// a drag is reported only for a button whose press was reported.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn an_unreported_press_sends_no_drag(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, rx) = reporting_pane(cx);
+        program_wrote(&view, &mut cx, b"\x1b[?1000h\x1b[?1002h\x1b[?1006h");
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::none()
+        };
+        cx.simulate_mouse_down(cell_point(&view, &cx, 2, 4), MouseButton::Right, shift);
+        cx.simulate_mouse_move(
+            cell_point(&view, &cx, 2, 6),
+            Some(MouseButton::Right),
+            shift,
+        );
+        cx.run_until_parked();
+        assert!(
+            super::tests::typed_bytes(&rx).is_empty(),
+            "a drag of an unreported button"
+        );
+    }
+
+    /// S11: only the left button's release ends a local selection: another
+    /// button released over a drag in progress leaves it going.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn only_the_left_release_ends_a_selection(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, rx) = reporting_pane(cx);
+        program_wrote(&view, &mut cx, b"hello world");
+        let from = cell_point(&view, &cx, 0, 0);
+        let to = cell_point(&view, &cx, 0, 5);
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(to, MouseButton::Right, Modifiers::none());
+        assert_eq!(
+            selection(&view, &cx),
+            (Some(false), true),
+            "another button's release ended the drag"
+        );
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        assert_eq!(selection(&view, &cx), (Some(false), false));
+        assert!(super::tests::typed_bytes(&rx).is_empty());
+    }
+
+    /// S12: in all-motion mode (1003), where the engine sets no drag flag, a
+    /// held button still drags.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_drag_reaches_the_program_in_all_motion_mode(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, rx) = reporting_pane(cx);
+        program_wrote(&view, &mut cx, b"\x1b[?1000h\x1b[?1003h\x1b[?1006h");
+        cx.simulate_mouse_down(
+            cell_point(&view, &cx, 2, 4),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        cx.simulate_mouse_move(
+            cell_point(&view, &cx, 2, 6),
+            Some(MouseButton::Left),
+            Modifiers::none(),
+        );
+        cx.simulate_mouse_up(
+            cell_point(&view, &cx, 2, 6),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        cx.run_until_parked();
+        assert_eq!(
+            reports(&rx),
+            ["\x1b[<0;5;3M", "\x1b[<32;7;3M", "\x1b[<0;7;3m"]
+        );
+    }
+
+    /// S13: a drag is reported once per cell within a gesture, and a new
+    /// gesture reports its first move even where the last one ended.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_new_drag_reports_its_first_move(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, rx) = reporting_pane(cx);
+        program_wrote(&view, &mut cx, b"\x1b[?1000h\x1b[?1002h\x1b[?1006h");
+        let from = cell_point(&view, &cx, 2, 4);
+        let to = cell_point(&view, &cx, 2, 6);
+        for _ in 0..2 {
+            cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+            cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        }
+        cx.run_until_parked();
+        assert_eq!(
+            reports(&rx),
+            [
+                "\x1b[<0;5;3M",
+                "\x1b[<32;7;3M",
+                "\x1b[<0;7;3m",
+                "\x1b[<0;5;3M",
+                "\x1b[<32;7;3M",
+                "\x1b[<0;7;3m",
+            ]
+        );
+    }
+
+    /// S14: a release where the normal encoding has nothing to say goes at
+    /// the cell the program last heard for the button, so no press is left
+    /// without its release.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_release_past_the_encoding_goes_to_the_last_reported_cell(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, rx) = reporting_pane(cx);
+        program_wrote(&view, &mut cx, b"\x1b[?1000h");
+        let from = cell_point(&view, &cx, 2, 222);
+        let to = cell_point(&view, &cx, 2, 223);
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        assert_eq!(super::tests::typed_bytes(&rx), b"\x1b[M \xff#");
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(super::tests::typed_bytes(&rx), b"\x1b[M#\xff#");
+    }
+
+    /// S19: a wheel tick the encoding cannot hold is the pane's own: on the
+    /// main screen it scrolls the scrollback instead of being dropped.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_wheel_tick_past_the_encoding_scrolls_the_scrollback(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, rx) = reporting_pane(cx);
+        // More rows than the screen holds, so there is a scrollback.
+        let mut rows = String::new();
+        for n in 0..200 {
+            rows.push_str(&format!("row {n}\r\n"));
+        }
+        program_wrote(&view, &mut cx, rows.as_bytes());
+        program_wrote(&view, &mut cx, b"\x1b[?1000h");
+        let offset = |cx: &gpui::VisualTestContext| {
+            view.read_with(cx, |view, _| view.term.lock().display_offset())
+        };
+        assert_eq!(offset(&cx), 0);
+        assert!(
+            view.read_with(&cx, |view, _| view.term.lock().history_size()) > 0,
+            "no scrollback to scroll"
+        );
+        let past = cell_point(&view, &cx, 2, 223);
+        let within = cell_point(&view, &cx, 2, 222);
+        wheel(&mut cx, past, 1.);
+        assert!(super::tests::typed_bytes(&rx).is_empty());
+        assert_eq!(offset(&cx), 1, "the wheel tick was dropped");
+        // Within the encoding, the tick is the program's, and the pane stays.
+        wheel(&mut cx, within, 1.);
+        assert_eq!(offset(&cx), 1);
+        assert_eq!(super::tests::typed_bytes(&rx), b"\x1b[M\x60\xff#");
     }
 
     /// S3: with no mouse reporting, a press selects as it always did and

@@ -52,7 +52,7 @@ pub(crate) fn encode(
     // SGR has one (`m`), and keeps the button, as iTerm2 does: a program
     // that reads the release's button then still knows which one it was.
     let released = !pressed && !mode.contains(Mode::SGR_MOUSE);
-    let button = button + modifiers + if released { 3 } else { 0 };
+    let button = (if released { 3 } else { button }) + modifiers;
     // Cells are told 1-based.
     let column = column as u32 + 1;
     let row = row as u32 + 1;
@@ -147,7 +147,7 @@ mod tests {
         );
         assert_eq!(
             encode(normal, 2, 0, 4, 2, false),
-            Some(b"\x1b[M%%#".to_vec())
+            Some(b"\x1b[M#%#".to_vec())
         );
         assert_eq!(
             encode(normal, WHEEL_DOWN, 0, 4, 3, true),
@@ -155,6 +155,25 @@ mod tests {
         );
         // Past what a byte holds, the normal encoding has nothing to say.
         assert_eq!(encode(normal, 0, 0, 223, 0, true), None);
+    }
+
+    #[test]
+    fn a_legacy_release_is_button_3_whatever_was_pressed() {
+        let normal = Mode::MOUSE_REPORT_CLICK;
+        // Middle and right release as button 3, plus the modifiers.
+        assert_eq!(
+            encode(normal, 1, 4, 4, 2, false),
+            Some(b"\x1b[M'%#".to_vec())
+        );
+        assert_eq!(
+            encode(normal, 2, 0, 4, 2, false),
+            Some(b"\x1b[M#%#".to_vec())
+        );
+        // SGR keeps the button it was.
+        assert_eq!(
+            encode(Mode::SGR_MOUSE, 2, 0, 4, 2, false),
+            Some(b"\x1b[<2;5;3m".to_vec())
+        );
     }
 
     #[test]
