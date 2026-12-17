@@ -4787,6 +4787,45 @@ fn a_prompt_refused_as_busy_is_resent_as_a_steer(cx: &mut TestAppContext) {
     );
 }
 
+/// A busy refusal handled after the conversation changed (New session
+/// counted `conversation` up when asked, `rpc.rs` `replace_session`) must
+/// not resend the old text into the replacement conversation: no steer
+/// goes out, and the refusal surfaces as the error it is.
+#[cfg(unix)]
+#[gpui::test]
+fn a_busy_refusal_after_a_conversation_switch_is_not_resent(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    std::fs::write(backend.dir.join("prompt-busy"), "").unwrap();
+    view.update(cx, |view, cx| {
+        view.session_name = Some("title".into());
+        view.send_prompt_with("old conversation".into(), Vec::new(), cx);
+        // What `replace_session` does when asked, before its answer lands:
+        // the generation moves on while the refusal is still in flight.
+        view.conversation += 1;
+    });
+    backend.settle(&view, cx, |read| {
+        read.iter().any(|kind| kind == "prompt")
+    });
+    // A second marker: the refusal's answer is applied by now too.
+    backend.settle(&view, cx, |_| true);
+    let prompts = logged_prompts(&backend);
+    let refusal_shown = view.read_with(cx, |view, _| {
+        view.transcript.items.iter().any(|item| {
+            matches!(item, gentle_core::transcript::Item::Notice { text, .. } if text == "Agent is already processing")
+        })
+    });
+    backend.stop(&view, cx);
+
+    assert_eq!(prompts.len(), 1, "no resend into the new conversation: {prompts:?}");
+    assert_eq!(prompts[0]["message"], "old conversation");
+    assert!(
+        prompts[0].get("streamingBehavior").is_none(),
+        "the one prompt sent was the plain original: {prompts:?}"
+    );
+    assert!(refusal_shown, "the refusal is shown, not swallowed");
+}
+
 /// The sends #1160 must not change: a visible running turn still steers at
 /// once (one prompt, no plain attempt), and an idle send stays a plain
 /// `prompt` with nothing resent.

@@ -1908,20 +1908,27 @@ impl SessionView {
             self.capture = Some(builtins::Capture::new(self.capture_seq, &text));
             self.capture_seq
         });
-        // A plain prompt's text and images, kept for one resend: the tab may
-        // look idle while Pi runs a turn it started on its own (a retry, a
-        // compaction continuation, an extension), and then refuses the
-        // prompt as busy instead of taking it.
-        let resent = (!steer).then(|| (text.clone(), images.clone()));
+        // A plain prompt's text, images and conversation generation, kept
+        // for one resend: the tab may look idle while Pi runs a turn it
+        // started on its own (a retry, a compaction continuation, an
+        // extension), and then refuses the prompt as busy instead of
+        // taking it.
+        let resent = (!steer).then(|| (text.clone(), images.clone(), self.conversation));
         self.request(command, cx, move |this, result, cx| {
             // Refused as busy unseen: steer the running turn with the same
             // text instead of losing the prompt to the error notice. A
             // steered resend never retries again, and any other failure
             // reports as before.
             if already_processing(&result) {
-                if let Some((text, images)) = resent {
-                    this.send_prompt_as(text, images, true, cx);
-                    return;
+                if let Some((text, images, conversation)) = resent {
+                    // Only a conversation that did not change takes the
+                    // resend: a switch counted it up when asked, so a
+                    // mismatch means this text belongs to the conversation
+                    // that was replaced, and the refusal reports as below.
+                    if this.conversation == conversation {
+                        this.send_prompt_as(text, images, true, cx);
+                        return;
+                    }
                 }
             }
             let reply = this.report(result);
