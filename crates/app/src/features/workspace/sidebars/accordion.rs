@@ -166,18 +166,21 @@ impl Workspace {
         listing: &[Vec<usize>],
     ) -> usize {
         // Counted as listed ([`Self::tab_listing`]), as drawn.
-        self.spaces.iter().enumerate().fold(0, |count, (storage, space)| {
-            count
-                + space
-                    .tabs
-                    .iter()
-                    .enumerate()
-                    .filter(|(tab_index, tab)| {
-                        self.tab_machine(&tab.state, cx).is_none()
-                            && !self.tab_lists_under_machine(&tab.state, cx)
-                            && listing[storage][*tab_index] == index
-                    })
-                    .count()
-        })
+        self.spaces
+            .iter()
+            .enumerate()
+            .fold(0, |count, (storage, space)| {
+                count
+                    + space
+                        .tabs
+                        .iter()
+                        .enumerate()
+                        .filter(|(tab_index, tab)| {
+                            self.tab_machine(&tab.state, cx).is_none()
+                                && !self.tab_lists_under_machine(&tab.state, cx)
+                                && listing[storage][*tab_index] == index
+                        })
+                        .count()
+            })
     }
 }

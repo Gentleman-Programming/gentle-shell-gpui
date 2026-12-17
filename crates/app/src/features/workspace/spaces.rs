@@ -956,7 +956,9 @@ mod tests {
             Space::new("B".into(), b_root.clone()),
         ];
         with_workspace(cx, spaces, 0, move |ws, window, cx| {
-            cx.set_global(crate::features::session::InertTestBackend(Default::default()));
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
             // Stored under A (the shown workspace) but running in B.
             let mismatched = ws.new_agent_pane(b_root.clone(), None, None, false, window, cx);
             // Stored under A and running in A: unchanged.
@@ -971,7 +973,10 @@ mod tests {
                 },
             };
             let (mismatched_id, matching_id) = (9001, 9002);
-            ws.spaces[0].tabs = vec![built(mismatched_id, mismatched), built(matching_id, matching)];
+            ws.spaces[0].tabs = vec![
+                built(mismatched_id, mismatched),
+                built(matching_id, matching),
+            ];
             // No live session yet: an unbuilt tab keeps its listing even
             // though the folder it saved could belong to B.
             ws.spaces[0].tabs.push(Tab {
@@ -1005,15 +1010,13 @@ mod tests {
                 },
             }];
             let listed = |space: usize, cx: &gpui_kit::App| {
-                let mut ids: Vec<usize> =
-                    ws.sidebar_tabs(space, cx).iter().map(|t| t.id).collect();
+                let mut ids: Vec<usize> = ws.sidebar_tabs(space, cx).iter().map(|t| t.id).collect();
                 ids.sort_unstable();
                 ids
             };
             assert_eq!(listed(0, cx), [matching_id, 9003]);
             assert_eq!(listed(1, cx), [mismatched_id, 9004]);
-            let drawn_b: Vec<usize> =
-                ws.sidebar_tabs(1, cx).iter().map(|tab| tab.id).collect();
+            let drawn_b: Vec<usize> = ws.sidebar_tabs(1, cx).iter().map(|tab| tab.id).collect();
             assert_eq!(drawn_b, [9004, mismatched_id]);
             let counts: Vec<usize> = ws.sidebar_spaces(cx).iter().map(|s| s.tabs).collect();
             assert_eq!(counts, [2, 2]);
