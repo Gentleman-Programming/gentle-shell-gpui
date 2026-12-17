@@ -72,6 +72,9 @@ const LINE_HEIGHT: f32 = 1.3;
 const PADDING: f32 = 10.;
 
 pub(crate) const INITIAL_GRID: (u16, u16) = (24, 80);
+/// Why a terminal takes no input, completing "its terminal …": no PTY (its
+/// shell didn't start) or no live connection to its machine.
+const NOT_CONNECTED: &str = "isn't connected";
 
 /// The terminal's font size: its own chosen size at the interface zoom,
 /// independent of the interface font size (which sets the rem).
@@ -1066,18 +1069,30 @@ impl TerminalView {
     }
 
     fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
+        let _ = self.try_write(bytes);
+    }
+
+    /// Send `bytes` to the shell; why not, completing "its terminal …":
+    /// it has no PTY or no live connection to its machine, or the send
+    /// failed. Nothing to send goes.
+    fn try_write(&self, bytes: impl Into<Cow<'static, [u8]>>) -> Result<(), String> {
         let bytes = bytes.into();
         if bytes.is_empty() {
-            return;
+            return Ok(());
         }
         if let Some(pty) = &self.pty {
-            let _ = pty.send(Msg::Input(bytes));
+            pty.send(Msg::Input(bytes))
+                .map_err(|error| format!("couldn't take the input: {error}"))
         } else if let Some(connection) = self
             .relay
             .as_ref()
             .and_then(|relay| relay.connection.as_ref())
         {
-            let _ = connection.input(&bytes);
+            connection
+                .input(&bytes)
+                .map_err(|error| format!("couldn't take the input: {error:#}"))
+        } else {
+            Err(NOT_CONNECTED.into())
         }
     }
 
@@ -1107,16 +1122,23 @@ impl TerminalView {
                     break;
                 }
             }
-            let _ = this.update(cx, |this, cx| this.input(text.into_bytes(), cx));
+            let typed = this.update(cx, |this, cx| this.try_input(text.into_bytes(), cx));
+            if let Ok(Err(why)) = typed {
+                eprintln!("gentle-shell-gpui: nothing was typed: its terminal {why}");
+            }
         })
         .detach();
     }
 
     /// Type `line` at the shell's prompt and press Enter, once the shell is
     /// ready as [`Self::type_when_ready`] waits for it: a command an agent
-    /// asked to run in the terminal it opened.
-    pub fn run_when_ready(&self, line: &str, cx: &mut Context<Self>) {
+    /// asked to run in the terminal it opened. Why not, completing "its
+    /// terminal …", when it can't take input now; a send failing once the
+    /// shell is ready is only logged, as its agent heard already.
+    pub fn run_when_ready(&self, line: &str, cx: &mut Context<Self>) -> Result<(), String> {
+        self.can_input()?;
         self.type_when_ready(format!("{line}\r"), cx);
+        Ok(())
     }
 
     /// The last `lines` lines of the screen and its scrollback as plain
@@ -1137,23 +1159,58 @@ impl TerminalView {
     }
 
     /// Whether its shell ended: [`Self::input`] then sends nothing.
+    #[cfg(test)]
     pub(crate) fn has_exited(&self) -> bool {
         self.exited
     }
 
-    /// User input (or an agent's: `gentle-pane run`, `keys`): jump back to
-    /// the live screen, drop the selection, send.
-    pub(crate) fn input(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+    /// Why it can't take input, completing "its terminal …": the shell
+    /// ended, or it has no PTY or no live connection to its machine (a
+    /// shell that didn't start; one whose connection ended, until it
+    /// reattaches).
+    fn can_input(&self) -> Result<(), String> {
+        let connected = self
+            .relay
+            .as_ref()
+            .is_some_and(|relay| relay.connection.is_some());
         if self.exited {
-            return;
+            Err("has exited".into())
+        } else if self.pty.is_none() && !connected {
+            Err(NOT_CONNECTED.into())
+        } else {
+            Ok(())
         }
+    }
+
+    /// User input (or an agent's: `gentle-pane run`, `keys`, through
+    /// [`Self::try_input`]): jump back to the live screen, drop the
+    /// selection, send.
+    pub(crate) fn input(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        if !self.exited {
+            let _ = self.send_input(bytes, cx);
+        }
+    }
+
+    /// [`Self::input`] for an agent: why it didn't go, completing "its
+    /// terminal …" ([`Self::can_input`], or the send failed).
+    pub(crate) fn try_input(
+        &mut self,
+        bytes: Vec<u8>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.can_input()?;
+        self.send_input(bytes, cx)
+    }
+
+    fn send_input(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) -> Result<(), String> {
         {
             let mut term = self.term.lock();
             term.scroll_display(Scroll::Bottom);
             term.selection = None;
         }
-        self.write(bytes);
+        let sent = self.try_write(bytes);
         cx.notify();
+        sent
     }
 
     fn on_term_event(&mut self, event: RioEvent, cx: &mut Context<Self>) {

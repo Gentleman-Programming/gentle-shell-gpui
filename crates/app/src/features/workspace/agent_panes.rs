@@ -219,7 +219,7 @@ impl Workspace {
     }
 
     /// Type `bytes` into the terminal named `id` in the tab holding
-    /// `asking`, now.
+    /// `asking`, now; why not, naming it, when it takes no input.
     fn type_for_agent(
         &self,
         asking: PaneId,
@@ -228,10 +228,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Result<Value, String> {
         let terminal = self.tab_terminal(asking, id)?;
-        if terminal.read(cx).has_exited() {
-            return Err(format!("{id}'s terminal has exited"));
-        }
-        terminal.update(cx, |terminal, cx| terminal.input(bytes, cx));
+        terminal
+            .update(cx, |terminal, cx| terminal.try_input(bytes, cx))
+            .map_err(|why| format!("{id}'s terminal {why}"))?;
         Ok(json!({}))
     }
 
@@ -554,8 +553,9 @@ impl Workspace {
         };
         let line = pane::typed_line(command, terminal.read(cx).posix_shell())
             .map_err(|why| format!("{} opened, but {why}", pane_name(pane)))?;
-        terminal.update(cx, |terminal, cx| terminal.run_when_ready(&line, cx));
-        Ok(())
+        terminal
+            .update(cx, |terminal, cx| terminal.run_when_ready(&line, cx))
+            .map_err(|why| format!("{} opened, but its terminal {why}", pane_name(pane)))
     }
 
     /// Put built pane `new` beside `target`, in whichever tab holds it, as
@@ -1522,6 +1522,51 @@ mod tests {
                 format!("{terminal}'s terminal has exited")
             );
         }
+    }
+
+    /// A terminal whose connection to its machine ended stays, readable,
+    /// but takes no input until it reattaches: `run` and `keys` answer so,
+    /// naming it, rather than that they were typed.
+    #[gpui_kit::test]
+    fn a_terminal_whose_connection_ended_takes_no_command_or_keys(cx: &mut TestAppContext) {
+        let dir = Scratch::new("remote-detached");
+        let hello = json!({"type":"hello", "version":1, "terminalSessions":true});
+        let (workspace, mut cx, server) = with_studio(cx, &dir, &hello);
+        studio_tab(&workspace, &mut cx, "s1");
+        let shell = queue_terminal(&mut cx, &hello);
+        let terminal = terminal_beside(&mut cx, &server, &shell);
+        drop(shell);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !workspace.read_with(&cx, |ws, cx| {
+            ws.relay_terminal_pane(&studio().fingerprint, "t1", cx)
+                .is_some_and(|(_, view)| view.can_reattach())
+        }) {
+            assert!(Instant::now() < deadline, "the connection never ended");
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let typed = [
+            PaneOp::Run {
+                pane: terminal.clone(),
+                command: vec!["ls".into()],
+            },
+            PaneOp::Keys {
+                pane: terminal.clone(),
+                keys: vec![Key::Enter],
+                text: None,
+            },
+        ];
+        for op in typed {
+            assert_eq!(
+                ask_there(&server, "r2", op, &mut cx)["error"],
+                format!("{terminal}'s terminal isn't connected")
+            );
+        }
+        let read = PaneOp::Read {
+            pane: terminal,
+            lines: 5,
+        };
+        assert!(ask_there(&server, "r3", read, &mut cx)["ok"].is_object());
     }
 
     /// This machine's agent closes a pane of its tab as its × does: one
