@@ -467,6 +467,22 @@ fn spawn_pty(
     Ok((sender, shell_idle, shell))
 }
 
+/// The text of `term`'s last `rows` rows, scrollback included, one line
+/// per row: read row by row, as the engine joins the rows of a line it
+/// wrapped.
+fn last_rows(term: &Crosswords<Listener>, rows: usize) -> String {
+    let rows = i32::try_from(rows).unwrap_or(i32::MAX);
+    let (top, bottom) = (term.topmost_line(), term.bottommost_line());
+    let start = (bottom.0 + 1).saturating_sub(rows).max(top.0);
+    (start..=bottom.0)
+        .map(|row| {
+            let row = Line(row);
+            term.bounds_to_string(Pos::new(row, Column(0)), Pos::new(row, term.last_column()))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// The last `lines` lines of `text`, blank lines at its end left out,
 /// each ending in `\n`; empty when it is all blank.
 fn last_lines(text: &str, lines: usize) -> String {
@@ -1110,13 +1126,7 @@ impl TerminalView {
     pub(crate) fn last_lines(&self, lines: usize) -> String {
         let term = self.term.lock();
         // The screen's blank rows below the prompt are left out after.
-        let rows = i32::try_from(lines.saturating_add(term.screen_lines())).unwrap_or(i32::MAX);
-        let (top, bottom) = (term.topmost_line(), term.bottommost_line());
-        let start = Line((bottom.0 + 1).saturating_sub(rows).max(top.0));
-        let text = term.bounds_to_string(
-            Pos::new(start, Column(0)),
-            Pos::new(bottom, term.last_column()),
-        );
+        let text = last_rows(&term, lines.saturating_add(term.screen_lines()));
         last_lines(&text, lines)
     }
 
@@ -4330,6 +4340,16 @@ mod tests {
         let text = all(&term_with(b"$ \r\n"));
         assert_eq!(super::last_lines(&text, 5), "$\n");
         assert_eq!(super::last_lines("\n  \n", 5), "");
+    }
+
+    /// A line the terminal wrapped counts as the rows it takes: 25
+    /// characters on 20 columns are two rows, and the last one holds 5.
+    #[test]
+    fn a_wrapped_line_is_read_as_the_rows_it_takes() {
+        let term = term_with(b"abcdefghijklmnopqrstuvwxy");
+        let text = super::last_rows(&term, 50);
+        assert_eq!(super::last_lines(&text, 1), "uvwxy\n");
+        assert_eq!(super::last_lines(&text, 2), "abcdefghijklmnopqrst\nuvwxy\n");
     }
 
     #[test]
