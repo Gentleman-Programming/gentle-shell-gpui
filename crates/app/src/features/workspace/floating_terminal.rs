@@ -157,11 +157,15 @@ impl Workspace {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use gpui_kit::TestAppContext;
+    use std::rc::Rc;
+
+    use gpui_kit::{AppContext as _, TestAppContext};
 
     use super::ToggleFloatingTerminal;
     use crate::features::terminal::TerminalEvent;
+    use crate::features::workspace::Invisible;
     use crate::features::workspace::view::tests::{isolated_with_shell, workspace_window};
+    use crate::shared::pane::{PaneFactories, PaneItem, PaneKind};
 
     /// S27: a file opened from the floating terminal is not covered by it,
     /// and the shell that named it keeps running.
@@ -177,6 +181,18 @@ mod tests {
         let (ws, mut cx) = workspace_window(cx);
         cx.update(|window, cx| {
             crate::app::bind_keys(cx);
+            // An inert file pane: the open request needs a factory to
+            // create its destination.
+            cx.set_global(PaneFactories {
+                file: Some(Rc::new(|_, _, cx| PaneItem {
+                    kind: PaneKind::File,
+                    view: cx.new(|_| Invisible).into(),
+                    focus: cx.focus_handle(),
+                    title: Rc::new(|_| "opened.rs".into()),
+                    unsaved: Some(Rc::new(|_| false)),
+                })),
+                ..PaneFactories::get(cx)
+            });
             let _ = window.draw(cx);
             ws.update(cx, |ws, cx| {
                 ws.on_toggle_floating_terminal(&ToggleFloatingTerminal, window, cx)
@@ -188,11 +204,12 @@ mod tests {
         });
         cx.run_until_parked();
         let shell = cx.update(|_, cx| ws.read(cx).floating_terminal.as_ref().unwrap().view.clone());
+        let opened = std::env::temp_dir().join("opened.rs");
         cx.update(|_, cx| {
             assert!(shell.read(cx).has_pty());
             shell.update(cx, |_, cx| {
                 cx.emit(TerminalEvent::OpenPath {
-                    path: std::env::temp_dir().join("opened.rs"),
+                    path: opened.clone(),
                     line: None,
                 })
             })
@@ -200,6 +217,12 @@ mod tests {
         cx.update(|window, cx| {
             let _ = window.draw(cx);
             let workspace = ws.read(cx);
+            let file = workspace
+                .focused_pane()
+                .and_then(|id| workspace.panes.get(&id))
+                .expect("the opened file has a pane");
+            assert_eq!(file.item.kind, PaneKind::File);
+            assert_eq!(file.path.as_ref(), Some(&opened));
             assert!(
                 !workspace.floating_terminal_visible(),
                 "the opened file is under the floating terminal"
