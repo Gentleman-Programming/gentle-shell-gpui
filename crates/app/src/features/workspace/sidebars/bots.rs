@@ -1256,7 +1256,9 @@ impl Workspace {
     }
 
     /// The settings sheet goes as its Close does: it, with the daily work's
-    /// editor it filled, and the bot's row takes the keyboard back.
+    /// editor it filled, and the bot's row takes the keyboard back. A row
+    /// that is no longer drawn (its bot deleted, or the tab search hiding
+    /// it) can't hold it, so the active pane does (#1002).
     fn close_settings_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(key) = self.bots.sheet.as_ref().map(|(sheet, _)| {
             let (target, bot) = sheet.read(cx).key();
@@ -1265,11 +1267,31 @@ impl Workspace {
             return false;
         };
         self.bots.sheet = None;
-        self.bots
-            .focus_handle(&Row::Bot(key).focus_key(), cx)
-            .focus(window, cx);
+        if self.bot_row_drawn(&key, cx) {
+            self.bots
+                .focus_handle(&Row::Bot(key).focus_key(), cx)
+                .focus(window, cx);
+        } else {
+            self.focus_active(window, cx);
+        }
         cx.notify();
         true
+    }
+
+    /// Whether bot `key`'s row is drawn: its server still lists it and the
+    /// tab search, if any, finds it or its machine, as `bots_sidebar` and
+    /// the machines list filter them.
+    fn bot_row_drawn(&self, key: &BotKey, cx: &App) -> bool {
+        let Some(machine) = bots::machine(&key.0, cx) else {
+            return false;
+        };
+        let Some(bot) = (machine.bots.listed.iter().flatten()).find(|bot| bot.id == key.1) else {
+            return false;
+        };
+        let query = self.tab_search.read(cx).value().trim().to_lowercase();
+        query.is_empty()
+            || bot.spec.name.to_lowercase().contains(&query)
+            || (key.0 != THIS_MACHINE && machine.saved.name.to_lowercase().contains(&query))
     }
 
     /// Esc, from anywhere in the workspace: the bots sheets close as their own
@@ -2605,7 +2627,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn a_bot_is_deleted_only_after_the_owner_confirms_and_its_row_goes(cx: &mut TestAppContext) {
-        let (_, mut cx) = window(cx, std::env::temp_dir(), 1280., 1.);
+        let (workspace, mut cx) = window(cx, std::env::temp_dir(), 1280., 1.);
         let relay = attach(
             &mut cx,
             &studio(),
@@ -2652,6 +2674,13 @@ mod tests {
                 && drawn(cx, &format!("bot-{STUDIO}-{OTHER}"))
                 && !drawn(cx, "bot-sheet")
         });
+        let gone = workspace.read_with(&*cx, |ws, cx| {
+            ws.bots.focus_handle(&format!("bot:{STUDIO}:{BOT}"), cx)
+        });
+        assert!(
+            !cx.update(|window, _| gone.is_focused(window)),
+            "the keyboard is not left on the deleted bot's row"
+        );
     }
 
     #[gpui_kit::test]
