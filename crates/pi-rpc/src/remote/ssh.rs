@@ -23,23 +23,26 @@ use std::time::Duration;
 
 /// The server's program, on the remote PATH or where its installers put
 /// it: `~/.local/bin`, or on Windows
-/// `%LOCALAPPDATA%\Programs\gentle-shell-server`.
+/// `%LOCALAPPDATA%\Programs\gentle-shell-server` and beside the desktop
+/// app in `%LOCALAPPDATA%\Programs\Gentle Shell`.
 pub const SERVER_PROGRAM: &str = "gentle-shell-server";
 
-/// The remote commands tried in turn, each only when the remote shell
-/// couldn't run the one before ([`missed`]):
+/// The remote commands tried in turn, each when the one before didn't
+/// reach a server:
 ///
 /// 1. For sh, bash, zsh and fish: the bridge from the PATH, else from
 ///    `~/.local/bin` (a non-interactive SSH shell often lacks it on its
 ///    PATH).
 /// 2. For Windows' OpenSSH, whose shell is cmd or PowerShell: from the PATH
 ///    (`install.ps1` adds it to the account's).
-/// 3. For cmd: from where `install.ps1` puts it.
-const REMOTE_COMMANDS: [&str; 3] = [
+/// 3. For cmd: from where `install.ps1` puts it, and beside the desktop
+///    app, whose installer ships its own copy there.
+const REMOTE_COMMANDS: [&str; 4] = [
     "command -v gentle-shell-server >/dev/null 2>&1 && exec gentle-shell-server stdio || \
      exec \"$HOME/.local/bin/gentle-shell-server\" stdio",
     "gentle-shell-server stdio",
     "\"%LOCALAPPDATA%\\Programs\\gentle-shell-server\\gentle-shell-server.exe\" stdio",
+    "\"%LOCALAPPDATA%\\Programs\\Gentle Shell\\gentle-shell-server.exe\" stdio",
 ];
 
 /// How long logging in and the server's `hello` may take. Starting the
@@ -56,25 +59,45 @@ pub fn connect(destination: &str, port: Option<u16>) -> Result<(Connection, Valu
     if destination.is_empty() || destination.starts_with('-') {
         bail!("{destination:?} is not an SSH destination");
     }
-    // What the first command's shell said: the others are guesses at
-    // another shell, whose complaints say little when they miss too.
+    // The first command's shell is the one that says why it failed: the
+    // others are guesses at another shell, whose complaints say little
+    // when they miss too.
+    match reach_first(
+        REMOTE_COMMANDS
+            .iter()
+            .map(|&remote| attempt(destination, port, remote)),
+    )? {
+        Ok(reached) => Ok(reached),
+        Err(said) => Err(failure(destination, &said)),
+    }
+}
+
+/// The first attempt that reaches its server wins. Any other attempt moves
+/// to the next candidate, whatever it said: the remote shell answers in
+/// its own language, so its words must not decide this. When none reaches
+/// a server, what the first attempt's shell said is kept for [`failure`];
+/// an attempt that itself failed (`ssh` would not start, or the reply was
+/// no `hello`) stops the search at once, as [`attempt`] reported it.
+fn reach_first<T>(
+    attempts: impl Iterator<Item = Result<std::result::Result<T, String>>>,
+) -> Result<std::result::Result<T, String>> {
     let mut first = None;
-    for remote in REMOTE_COMMANDS {
-        match attempt(destination, port, remote)? {
-            Ok(reached) => return Ok(reached),
-            Err(said) if first.is_none() && !missed(&said) => {
-                return Err(failure(destination, &said));
-            }
+    for attempt in attempts {
+        match attempt? {
+            Ok(reached) => return Ok(Ok(reached)),
             Err(said) => {
                 first.get_or_insert(said);
             }
         }
     }
-    Err(failure(destination, &first.unwrap_or_default()))
+    Ok(Err(first.unwrap_or_default()))
 }
 
-/// Whether the remote shell could not run the command (it isn't there, or
-/// the shell doesn't speak its syntax), so the next one may work.
+/// Whether the remote shell's own words say it could not run the command
+/// (it isn't there, or the shell doesn't speak its syntax). Only
+/// [`failure`]'s wording for the final report reads this; it never decides
+/// whether the next candidate is tried, because the words are in the
+/// remote shell's language.
 fn missed(said: &str) -> bool {
     [
         "not found",
@@ -231,6 +254,46 @@ mod tests {
             assert!(missed(windows), "{windows}");
         }
         assert!(!missed("me@box: Permission denied (publickey)."));
+    }
+
+    #[test]
+    fn a_candidate_that_says_nothing_in_english_is_still_skipped() {
+        // Spanish cmd (#1169): no English phrase in `missed`, yet the next
+        // candidate is tried just as after the English complaint.
+        let spanish = "\"gentle-shell-server\" no se reconoce como un comando \
+                       interno o externo, programa o archivo por lotes ejecutable.";
+        assert!(!missed(spanish));
+        let english = "'command' is not recognized as an internal or external command,";
+        let reached = reach_first::<&str>(
+            [
+                Ok(Err(spanish.to_string())),
+                Ok(Err(english.to_string())),
+                Ok(Ok("desktop-app candidate")),
+            ]
+            .into_iter(),
+        );
+        assert!(matches!(reached, Ok(Ok("desktop-app candidate"))));
+        // Every candidate missed: the first shell's words are the ones
+        // reported, and they still surface through `failure`.
+        let said = reach_first::<&str>(
+            [
+                Ok(Err(spanish.to_string())),
+                Ok(Err("Permission denied (publickey).".to_string())),
+            ]
+            .into_iter(),
+        );
+        assert!(matches!(&said, Ok(Err(s)) if s == spanish));
+        let reported = failure("box", &said.unwrap_err());
+        assert!(reported.to_string().contains("ssh to box failed"));
+    }
+
+    #[test]
+    fn the_desktop_apps_own_server_is_a_candidate() {
+        assert!(
+            REMOTE_COMMANDS.iter().any(|remote| remote.contains(
+                r#""%LOCALAPPDATA%\Programs\Gentle Shell\gentle-shell-server.exe" stdio"#
+            ))
+        );
     }
 
     #[test]
