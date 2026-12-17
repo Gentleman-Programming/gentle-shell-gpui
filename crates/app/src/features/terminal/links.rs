@@ -169,7 +169,9 @@ fn wrapped_span(term: &Crosswords<Listener>, point: Pos) -> Option<(Line, Line)>
 /// ones the pane compares. `start_col` and `end_col` are the columns
 /// those boundaries sit at on them — the run's own bounds for an OSC 8
 /// label — which with them pick the window each row of the span is
-/// compared in.
+/// compared in; an OSC 8 link's own cells carry its run, so its
+/// [`window`](FoundLink::window) ignores them and compares its whole
+/// row.
 pub(super) struct FoundLink {
     pub(super) url: String,
     pub(super) first: Line,
@@ -190,6 +192,12 @@ pub(super) struct FoundLink {
     /// past it, when the token ends at a wrapping row's right edge, is
     /// one below it.
     pub(super) token_last: Line,
+    /// Whether the link is an OSC 8 one, whose run lives in its own
+    /// cells' hyperlinks rather than in the characters beside it: a
+    /// rewrite can shrink or re-divide that run anywhere on the row
+    /// before the repaint, so its painted check compares the whole
+    /// row, not a window of it.
+    osc8: bool,
 }
 
 impl FoundLink {
@@ -205,8 +213,14 @@ impl FoundLink {
     /// (every character on them belongs to the token), and the rows a
     /// soft-wrap boundary widens the span past compare only the single
     /// cell at their edge that bounds the token. An OSC 8 run compares
-    /// itself alone: its own first and last column.
+    /// its whole row instead: its run lives in its own cells'
+    /// hyperlinks, which a rewrite can shrink or re-divide anywhere on
+    /// the row before the repaint, so no window of the row can bound
+    /// what the press must vouch for.
     pub(super) fn window(&self, line: Line, columns: usize) -> (usize, usize) {
+        if self.osc8 {
+            return (0, usize::MAX);
+        }
         if line.0 < self.token_first.0 {
             // The widened leading row: the token starts at the left edge
             // of the row below, so only this row's last cell — the one
@@ -345,10 +359,11 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<FoundLi
             let pos = resolved(col);
             term.cell_hyperlink(pos.row, pos.col)
         };
-        // The run's own column bounds, the window its painted check
-        // compares: an OSC 8 label's cells carry it, so nothing beside
-        // them bounds it. The pressed cell carries the link, so the run
-        // always holds one.
+        // The run's own column bounds, which the anti-spoofing scan
+        // reads the label through: an OSC 8 label's cells carry it, so
+        // nothing beside them bounds it. The painted check compares the
+        // whole row instead ([`FoundLink::window`]). The pressed cell
+        // carries the link, so the run always holds one.
         let (first_col, last_col) = run_bounds(point.col.0, term.columns(), hyperlink_at)?;
         if !run_painted(
             point.col.0,
@@ -408,6 +423,7 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<FoundLi
             start_col: first_col,
             end_col: last_col,
             token_last: point.row,
+            osc8: true,
         });
     }
     let columns = term.columns();
@@ -554,6 +570,7 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<FoundLi
         start_col,
         end_col,
         token_last: Line(first.0 + last_row as i32),
+        osc8: false,
     })
 }
 

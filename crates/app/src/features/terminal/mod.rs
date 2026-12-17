@@ -4719,14 +4719,17 @@ mod tests {
         let modifier = link_modifier(&mut cx);
         cx.update(|window, cx| {
             // The rewrite keeps the label's characters exactly, so the
-            // pane still shows them; only the destination differs, and the
+            // pane still shows them; only the destination differs — on
+            // the same host, so the anti-spoofing rule lets `link_at`
+            // resolve it and only the painted check refuses — and the
             // damage event arrives before the repaint.
             let term = view.read(cx).term.clone();
             let mut term = term.lock();
             let mut parser = Processor::default();
             parser.advance(
                 &mut *term,
-                format!("\r\x1b]8;;https://other.test/login\x1b\\{label}\x1b]8;;\x1b\\").as_bytes(),
+                format!("\r\x1b]8;;https://example.test/other\x1b\\{label}\x1b]8;;\x1b\\")
+                    .as_bytes(),
             );
             drop(term);
             view.update(cx, |view, cx| {
@@ -4759,6 +4762,68 @@ mod tests {
             cx.opened_url(),
             None,
             "a destination the frame never painted opens nothing"
+        );
+    }
+
+    /// An OSC 8 link the shell re-divided before the repaint — the
+    /// rewrite prints the label's `https://` prefix back as plain,
+    /// unlinked text, so the pressed cell's run starts eight cells
+    /// further right than the one the frame painted — opens nothing: an
+    /// OSC 8 link vouches for its whole painted row, not just the run
+    /// the press resolves, so a run whose bounds the frame never painted
+    /// refuses.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_press_on_an_osc_8_link_an_unpainted_rewrite_shrank_opens_nothing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::InputEvent as _;
+
+        let url = "https://example.test/login";
+        let screen = format!("\x1b]8;;{url}\x1b\\{url}\x1b]8;;\x1b\\");
+        let (view, mut cx, origin, cell) = link_pane(cx, &screen);
+        let at = cell_center(origin, cell, 16.);
+        let modifier = link_modifier(&mut cx);
+        cx.update(|window, cx| {
+            // The rewrite prints the label's first eight cells back as
+            // unlinked text before the repaint: the characters the pane
+            // shows are unchanged, but the run the pressed cell now
+            // belongs to is one the frame never painted.
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(&mut *term, b"\x1b[1;1Hhttps://");
+            drop(term);
+            view.update(cx, |view, cx| {
+                view.on_term_event(RioEvent::TerminalDamaged(0), cx)
+            });
+            window.dispatch_event(
+                gpui_kit::MouseDownEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::MouseUpEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url(),
+            None,
+            "a run whose bounds the frame never painted opens nothing"
         );
     }
 
