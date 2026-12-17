@@ -561,6 +561,14 @@ pub(crate) struct BotDaily {
     /// `Some(None)`: the server has no rule for the bot.
     pub(crate) rule: Option<Option<BotDailyActivation>>,
     request: Option<String>,
+    /// The waiting request's id when it is a change (a save or turn
+    /// off) rather than a read.
+    change_request: Option<String>,
+    /// Whether that change's own reply landed as applied. A
+    /// replacement read after a reconnect never sets this, and the
+    /// daily map clear on disconnect drops it with the rest of the
+    /// state, so an abandoned change can never look applied.
+    change_applied: bool,
     pub(crate) refused: Option<String>,
     /// The machine's clock as its last read reported it; `None` from a
     /// server that takes no time or days.
@@ -570,6 +578,11 @@ pub(crate) struct BotDaily {
 impl BotDaily {
     pub(crate) fn is_pending(&self) -> bool {
         self.request.is_some()
+    }
+
+    /// Whether the latest change's own reply was received and applied.
+    pub(crate) fn change_applied(&self) -> bool {
+        self.change_applied
     }
 }
 
@@ -1322,6 +1335,7 @@ pub(crate) fn request_bot_daily(
         return Ok(());
     }
     let id = bot_request_id();
+    let is_change = set.is_some();
     let request = match set {
         None => json!({"type": "bot_activation_daily_get", "id": id, "botId": bot}),
         Some(daily) => {
@@ -1340,6 +1354,10 @@ pub(crate) fn request_bot_daily(
         .unwrap()
         .send(&request)
         .map_err(|_| "bots.not_sent")?;
+    if is_change {
+        state.change_request = Some(id.clone());
+        state.change_applied = false;
+    }
     state.request = Some(id);
     state.refused = None;
     cx.refresh_windows();
@@ -1360,10 +1378,15 @@ fn receive_bot_daily(fingerprint: &str, message: &Value, cx: &mut App) -> bool {
     else {
         return false;
     };
+    let change_reply = state.change_request.as_deref() == Some(id);
     if message["type"] == "error"
         && let Some(why) = message["message"].as_str()
     {
         state.refused = Some(why.to_owned());
+        if change_reply {
+            state.change_request = None;
+            state.change_applied = false;
+        }
     } else if message["type"] == "bot_activation_daily"
         && message["botId"].as_str() == Some(bot.as_str())
     {
@@ -1378,6 +1401,10 @@ fn receive_bot_daily(fingerprint: &str, message: &Value, cx: &mut App) -> bool {
         });
         if let Some(clock) = MachineClock::parse(&message["clock"]) {
             state.clock = Some(clock);
+        }
+        if change_reply {
+            state.change_request = None;
+            state.change_applied = true;
         }
     } else {
         return false;

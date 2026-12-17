@@ -118,14 +118,17 @@ impl DailySave {
 
     /// Take the flight once the request is no longer pending and the
     /// rule has been read (`rule` is that read), confirming it only
-    /// when nothing failed and the rule read is the one this flight
-    /// sent (for a Turn off, none): a reply that merely clears pending
-    /// — a read after a reconnect returning the old rule — confirms
-    /// nothing. `true` only on that one render.
+    /// when nothing failed, the rule read is the one this flight sent
+    /// (for a Turn off, none), and this change's own reply landed
+    /// (`applied`): a read after a reconnect returning the old rule —
+    /// even one matching an unchanged save — confirms nothing, since
+    /// no reply to this request was ever received. `true` only on
+    /// that one render.
     fn settle(
         &mut self,
         pending: bool,
         failed: bool,
+        applied: bool,
         rule: Option<&Option<BotDailyActivation>>,
         now: Instant,
     ) -> bool {
@@ -145,7 +148,7 @@ impl DailySave {
             (None, None) => true,
             _ => false,
         };
-        if !failed && matched {
+        if !failed && matched && applied {
             self.confirmed = Some((kind, now));
         }
         true
@@ -355,9 +358,10 @@ impl BotSheet {
         // below; a settle with neither (a reconnect read of the old
         // rule) says the work is unavailable instead of confirming.
         let failed = refused.is_some() || self.send_error.is_some();
+        let applied = state.is_some_and(|state| state.change_applied());
         if self
             .daily_save
-            .settle(pending, failed, rule.as_ref(), Instant::now())
+            .settle(pending, failed, applied, rule.as_ref(), Instant::now())
         {
             if self.daily_save.confirmed.is_some() {
                 self.wake_after(CONFIRMED_FOR, cx);
@@ -631,10 +635,11 @@ mod tests {
         // Settling clears the flight exactly once and confirms.
         let settled = start + Duration::from_millis(20);
         let rule = Some(saved_rule("Do x"));
-        assert!(save.settle(false, false, Some(&rule), settled));
+        assert!(save.settle(false, false, true, Some(&rule), settled));
         assert!(!save.settle(
             false,
             false,
+            true,
             Some(&rule),
             settled + Duration::from_millis(1)
         ));
@@ -662,7 +667,13 @@ mod tests {
         ));
         assert!(save.pending_visible(true, start + PENDING_VISIBLE_AFTER));
         let rule = Some(saved_rule("Do x"));
-        assert!(save.settle(false, false, Some(&rule), start + PENDING_VISIBLE_AFTER));
+        assert!(save.settle(
+            false,
+            false,
+            true,
+            Some(&rule),
+            start + PENDING_VISIBLE_AFTER
+        ));
         assert_eq!(
             save.confirmation(start + PENDING_VISIBLE_AFTER),
             Some(DailyConfirmation::Saved)
@@ -675,7 +686,13 @@ mod tests {
         let mut save = DailySave::default();
         assert!(save.begin(DailyConfirmation::Saved, Some(saved_sig("Do x")), start));
         let rule = Some(saved_rule("Do x"));
-        assert!(save.settle(false, true, Some(&rule), start + Duration::from_millis(10)));
+        assert!(save.settle(
+            false,
+            true,
+            false,
+            Some(&rule),
+            start + Duration::from_millis(10)
+        ));
         assert_eq!(save.confirmation(start + Duration::from_millis(20)), None);
         assert!(!save.pending_visible(false, start + Duration::from_millis(20)));
         // The flight is cleared, so saving again is possible.
@@ -692,7 +709,13 @@ mod tests {
         let mut save = DailySave::default();
         assert!(save.begin(DailyConfirmation::TurnedOff, None, start));
         assert!(!save.begin(DailyConfirmation::Saved, Some(saved_sig("Do x")), start));
-        assert!(save.settle(false, false, Some(&None), start + Duration::from_millis(10)));
+        assert!(save.settle(
+            false,
+            false,
+            true,
+            Some(&None),
+            start + Duration::from_millis(10)
+        ));
         assert_eq!(
             save.confirmation(start + Duration::from_millis(20)),
             Some(DailyConfirmation::TurnedOff)
@@ -708,14 +731,32 @@ mod tests {
         let mut save = DailySave::default();
         assert!(save.begin(DailyConfirmation::Saved, Some(saved_sig("new")), start));
         let old = Some(saved_rule("old"));
-        assert!(save.settle(false, false, Some(&old), start + Duration::from_millis(10)));
+        assert!(save.settle(
+            false,
+            false,
+            false,
+            Some(&old),
+            start + Duration::from_millis(10)
+        ));
         assert_eq!(save.confirmation(start + Duration::from_millis(20)), None);
         let new = Some(saved_rule("new"));
-        assert!(!save.settle(false, false, Some(&new), start + Duration::from_millis(30)));
+        assert!(!save.settle(
+            false,
+            false,
+            true,
+            Some(&new),
+            start + Duration::from_millis(30)
+        ));
         // The same for a Turn off whose read still shows the old rule.
         let mut off = DailySave::default();
         assert!(off.begin(DailyConfirmation::TurnedOff, None, start));
-        assert!(off.settle(false, false, Some(&old), start + Duration::from_millis(10)));
+        assert!(off.settle(
+            false,
+            false,
+            false,
+            Some(&old),
+            start + Duration::from_millis(10)
+        ));
         assert_eq!(off.confirmation(start + Duration::from_millis(20)), None);
     }
 
@@ -725,15 +766,79 @@ mod tests {
         let mut save = DailySave::default();
         assert!(save.begin(DailyConfirmation::Saved, Some(saved_sig("new")), start));
         // No rule read yet (the map was cleared on disconnect): wait.
-        assert!(!save.settle(false, false, None, start + Duration::from_millis(10)));
+        assert!(!save.settle(false, false, false, None, start + Duration::from_millis(10)));
         assert_eq!(save.confirmation(start + Duration::from_millis(10)), None);
-        // The read that lands on the saved rule then confirms the flight.
+        // The reply that lands on the saved rule then confirms the flight.
         let new = Some(saved_rule("new"));
-        assert!(save.settle(false, false, Some(&new), start + Duration::from_millis(20)));
+        assert!(save.settle(
+            false,
+            false,
+            true,
+            Some(&new),
+            start + Duration::from_millis(20)
+        ));
         assert_eq!(
             save.confirmation(start + Duration::from_millis(30)),
             Some(DailyConfirmation::Saved)
         );
+    }
+
+    #[test]
+    fn unchanged_save_abandoned_by_a_disconnect_is_not_confirmed_by_the_replacement_read() {
+        let start = Instant::now();
+        // Save with unchanged values sent; the connection drops before
+        // its reply (the daily map is cleared, so no change reply is
+        // ever recorded); after reconnect a replacement read returns
+        // the same rule. Matching values alone must not confirm.
+        let mut save = DailySave::default();
+        assert!(save.begin(DailyConfirmation::Saved, Some(saved_sig("Do x")), start));
+        let rule = Some(saved_rule("Do x"));
+        assert!(save.settle(
+            false,
+            false,
+            false,
+            Some(&rule),
+            start + Duration::from_millis(10)
+        ));
+        assert_eq!(save.confirmation(start + Duration::from_millis(20)), None);
+        // Nor can a later applied signal revive the taken flight.
+        assert!(!save.settle(
+            false,
+            false,
+            true,
+            Some(&rule),
+            start + Duration::from_millis(30)
+        ));
+        assert_eq!(save.confirmation(start + Duration::from_millis(40)), None);
+        // The unchanged save WITH its own reply still confirms.
+        assert!(save.begin(
+            DailyConfirmation::Saved,
+            Some(saved_sig("Do x")),
+            start + Duration::from_millis(50)
+        ));
+        assert!(save.settle(
+            false,
+            false,
+            true,
+            Some(&rule),
+            start + Duration::from_millis(60)
+        ));
+        assert_eq!(
+            save.confirmation(start + Duration::from_millis(70)),
+            Some(DailyConfirmation::Saved)
+        );
+        // Turn off parity: abandoned before its reply, a replacement
+        // read of no rule confirms nothing either.
+        let mut off = DailySave::default();
+        assert!(off.begin(DailyConfirmation::TurnedOff, None, start));
+        assert!(off.settle(
+            false,
+            false,
+            false,
+            Some(&None),
+            start + Duration::from_millis(10)
+        ));
+        assert_eq!(off.confirmation(start + Duration::from_millis(20)), None);
     }
 
     #[test]
@@ -742,7 +847,7 @@ mod tests {
         let mut save = DailySave::default();
         assert!(save.pending_visible(true, start));
         let rule = Some(saved_rule("Do x"));
-        assert!(!save.settle(false, false, Some(&rule), start));
+        assert!(!save.settle(false, false, false, Some(&rule), start));
         assert_eq!(save.confirmation(start), None);
     }
 }
