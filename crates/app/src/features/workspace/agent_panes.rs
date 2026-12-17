@@ -649,6 +649,7 @@ fn end_unshown_terminal(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::cell::RefCell;
     use std::path::PathBuf;
     use std::rc::Rc;
@@ -667,7 +668,9 @@ mod tests {
     use super::super::{Invisible, PaneItem, PaneKind, PaneTree, Space, SplitAxis, Workspace};
     use crate::features::remote::{self, PaneAnswer, SavedMachine, SessionRef};
     use crate::features::session::{InertTestBackend, SessionView};
+    #[cfg(unix)]
     use crate::shared::pane::{PaneFactories, PaneFactory};
+    #[cfg(unix)]
     use gentle_core::backend::Backend;
     use gentle_core::remote_machines::THIS_MACHINE;
 
