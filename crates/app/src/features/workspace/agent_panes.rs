@@ -260,7 +260,7 @@ impl Workspace {
                 let shown = this.update(cx, |this, cx| {
                     this.tab_terminal(asking, &id).map(|terminal| {
                         let lines = pane::MAX_READ_LINES as usize;
-                        terminal.read(cx).last_lines(lines).contains(&text)
+                        terminal.read(cx).shows(&text, lines)
                     })
                 });
                 match shown {

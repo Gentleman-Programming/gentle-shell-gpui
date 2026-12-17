@@ -486,6 +486,19 @@ fn last_rows(term: &Crosswords<Listener>, rows: usize) -> String {
         .join("\n")
 }
 
+/// The text of `term`'s last `rows` rows, scrollback included, with the rows
+/// of a line it wrapped joined back (`gentle-pane wait` looks for text
+/// there).
+fn last_text(term: &Crosswords<Listener>, rows: usize) -> String {
+    let rows = i32::try_from(rows).unwrap_or(i32::MAX);
+    let (top, bottom) = (term.topmost_line(), term.bottommost_line());
+    let start = Line((bottom.0 + 1).saturating_sub(rows).max(top.0));
+    term.bounds_to_string(
+        Pos::new(start, Column(0)),
+        Pos::new(bottom, term.last_column()),
+    )
+}
+
 /// The last `lines` lines of `text`, blank lines at its end left out,
 /// each ending in `\n`; empty when it is all blank.
 fn last_lines(text: &str, lines: usize) -> String {
@@ -1150,6 +1163,14 @@ impl TerminalView {
         // The screen's blank rows below the prompt are left out after.
         let text = last_rows(&term, lines.saturating_add(term.screen_lines()));
         last_lines(&text, lines)
+    }
+
+    /// Whether `text` shows in the last `lines` rows of the screen and its
+    /// scrollback (`gentle-pane wait`), a line the terminal wrapped read
+    /// whole.
+    pub(crate) fn shows(&self, text: &str, lines: usize) -> bool {
+        let term = self.term.lock();
+        last_text(&term, lines.saturating_add(term.screen_lines())).contains(text)
     }
 
     /// Whether its shell is POSIX: not this computer's cmd or PowerShell
@@ -4407,6 +4428,14 @@ mod tests {
         let text = super::last_rows(&term, 50);
         assert_eq!(super::last_lines(&text, 1), "uvwxy\n");
         assert_eq!(super::last_lines(&text, 2), "abcdefghijklmnopqrst\nuvwxy\n");
+    }
+
+    /// `gentle-pane wait`: text the terminal wrapped is still found whole,
+    /// as a long URL in a narrow pane.
+    #[test]
+    fn wrapped_text_is_found_whole_when_waited_for() {
+        let term = term_with(b"abcdefghijklmnopqrstuvwxy");
+        assert!(super::last_text(&term, 50).contains("rstuvw"));
     }
 
     #[test]
