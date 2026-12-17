@@ -60,6 +60,9 @@ pub fn connect(distro: &str) -> Result<(Connection, Value)> {
     let mut command = crate::command(&argv[0]);
     command
         .args(&argv[1..])
+        // wsl.exe's own messages in UTF-8 on current WSL; `said` reads
+        // UTF-16 too.
+        .env("WSL_UTF8", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -75,18 +78,19 @@ pub fn connect(distro: &str) -> Result<(Connection, Value)> {
             "could not start wsl.exe for {distro}: {error}"
         )))
     })?;
-    let said = Arc::new(Mutex::new(String::new()));
+    // Bytes, read as text once whole: a read can split a character.
+    let written = Arc::new(Mutex::new(Vec::new()));
     let stderr = child.stderr.take().map(|mut stderr| {
-        let said = said.clone();
+        let written = written.clone();
         std::thread::spawn(move || {
             let mut chunk = [0u8; 1024];
             while let Ok(read) = stderr.read(&mut chunk) {
                 if read == 0 {
                     break;
                 }
-                let mut said = said.lock().unwrap();
-                if said.len() < STDERR_LIMIT {
-                    said.push_str(&String::from_utf8_lossy(&chunk[..read]));
+                let mut written = written.lock().unwrap();
+                if written.len() < STDERR_LIMIT {
+                    written.extend_from_slice(&chunk[..read]);
                 }
             }
         })
@@ -107,17 +111,31 @@ pub fn connect(distro: &str) -> Result<(Connection, Value)> {
             if let Some(stderr) = stderr {
                 let _ = stderr.join();
             }
-            let said = said.lock().unwrap().trim().to_string();
-            Err(failure(distro, &said))
+            let said = said(&written.lock().unwrap());
+            Err(failure(distro, said.trim()))
         }
     }
+}
+
+/// The text of the bridge's stderr: UTF-8, or the UTF-16 (little-endian)
+/// a wsl.exe that ignores `WSL_UTF8` writes to a pipe, told apart by its
+/// NULs.
+fn said(written: &[u8]) -> String {
+    if !written.contains(&0) {
+        return String::from_utf8_lossy(written).into_owned();
+    }
+    let units: Vec<u16> = written
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .collect();
+    String::from_utf16_lossy(&units).replace('\u{feff}', "")
 }
 
 /// Why the bridge in `distro` ended before the server said `hello`, from
 /// what `wsl.exe` and the distro's shell wrote to stderr.
 fn failure(distro: &str, said: &str) -> anyhow::Error {
-    // wsl.exe writes UTF-16 to a pipe: its NULs are dropped to read it.
-    let said = said.replace('\0', "");
     let last = said.lines().last().unwrap_or_default();
     if ["not found", "No such file"]
         .iter()
@@ -177,17 +195,36 @@ mod tests {
                 .contains("is not installed in WSL Ubuntu")
         );
         // wsl.exe's own message, in UTF-16 as it reaches a pipe.
-        let utf16 = "There is no distribution with the supplied name."
-            .chars()
-            .flat_map(|c| [c, '\0'])
-            .collect::<String>();
-        let unknown = failure("Nope", &utf16);
+        let utf16: Vec<u8> = "There is no distribution with the supplied name."
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let unknown = failure("Nope", &said(&utf16));
         assert!(
             unknown
                 .to_string()
                 .ends_with("There is no distribution with the supplied name.")
         );
         assert!(failure("Ubuntu", "").to_string().contains("did not answer"));
+    }
+
+    #[test]
+    fn the_bridge_s_stderr_keeps_non_ascii_words_in_either_encoding() {
+        // wsl.exe's UTF-16 (an older wsl.exe, or one that ignores
+        // `WSL_UTF8`), and UTF-8 from current WSL and the distro's shell.
+        let utf16: Vec<u8> = "中文 no existe"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(said(&utf16), "中文 no existe");
+        assert_eq!(
+            said("sh: Ñandú: not found".as_bytes()),
+            "sh: Ñandú: not found"
+        );
+        // A 1024-byte read can split a character: the text is read whole.
+        let mut split = vec![b'x'; 1023];
+        split.extend_from_slice("é".as_bytes());
+        assert!(said(&split).ends_with('é'));
     }
 
     #[test]
