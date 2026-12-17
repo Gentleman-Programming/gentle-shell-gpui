@@ -1164,9 +1164,11 @@ fn build_error(error: &anyhow::Error, cx: &App) -> String {
 /// tab's variables (`env`, and its canvas in `files`). For a local tab, the
 /// app's instance record (as `features::backend::launch_spec` gives a local
 /// agent) and the app's toolchain, instructions and extensions; for a WSL
-/// distro's, its canvas as the distro reads it and the app's instructions
-/// and extensions copied into the distro, as `launch_spec` gives an agent
-/// the app runs there. Why not, when the distro can't read or get one.
+/// distro's, its canvas as the distro reads it, the app's instructions
+/// and extensions copied into the distro, the instance record untranslated
+/// (its Windows commands read it) and `gentle-open`/`gentle-browser`'s
+/// folder as the distro reads it, as `launch_spec` gives an agent the app
+/// runs there. Why not, when the distro can't read or get one.
 fn served_launch(
     runs_on: &gentle_core::backend::Backend,
     env: &[(String, String)],
@@ -1191,6 +1193,19 @@ fn served_launch(
     for (key, file) in files {
         variables.push((key.clone(), reach(runs_on, file)?));
     }
+    let mut path = Vec::new();
+    if matches!(runs_on, gentle_core::backend::Backend::Wsl { .. }) {
+        if let Some(record) = crate::platform::instance::record_path() {
+            variables.push((crate::platform::instance::AGENT_ENV.into(), text(&record)));
+        }
+        // The agent works without them.
+        path.extend(
+            crate::platform::shims::shim_dir()
+                .map(|dir| dir.join("wsl"))
+                .filter(|bin| bin.is_dir())
+                .and_then(|bin| reach(runs_on, &bin).ok()),
+        );
+    }
     let staged = |file: &std::path::Path| {
         stage(runs_on, file).ok_or_else(|| {
             anyhow::Error::new(NotStaged {
@@ -1207,7 +1222,7 @@ fn served_launch(
             .iter()
             .map(|file| staged(file))
             .collect::<anyhow::Result<_>>()?,
-        path: Vec::new(),
+        path,
     })
 }
 
@@ -2658,6 +2673,40 @@ mod tests {
         });
         assert_eq!(asked.try_iter().collect::<Vec<_>>(), Vec::<String>::new());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The agent a WSL distro's server starts for a tab reaches this app:
+    /// it gets the app's instance record as Windows reads it (a Windows
+    /// program reads it, as for an agent the app starts there) and, once the
+    /// app has written them, `gentle-open`/`gentle-browser` on its PATH as
+    /// the distro reads their folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_wsl_tab_s_served_agent_reaches_the_app_and_its_browser_commands() {
+        // Reads this process's app folder.
+        if crate::features::workspace::isolated_with_shell(
+            "features::session::lifecycle::tests::a_wsl_tab_s_served_agent_reaches_the_app_and_its_browser_commands",
+            false,
+        ) {
+            return;
+        }
+        let wsl = gentle_core::backend::Backend::Wsl {
+            distro: "Ubuntu".into(),
+        };
+        let record = crate::platform::instance::record_path().unwrap();
+        let bin = crate::platform::shims::shim_dir().unwrap().join("wsl");
+        let launch = super::served_launch(&wsl, &[], &[]).unwrap();
+        assert_eq!(
+            launch.env,
+            [(
+                crate::platform::instance::AGENT_ENV.to_string(),
+                record.to_string_lossy().into_owned()
+            )]
+        );
+        assert_eq!(launch.path, Vec::<String>::new());
+        std::fs::create_dir_all(&bin).unwrap();
+        let launch = super::served_launch(&wsl, &[], &[]).unwrap();
+        assert_eq!(launch.path, [bin.to_string_lossy().into_owned()]);
     }
 
     /// A WSL tab on a session its distro's server still runs only follows

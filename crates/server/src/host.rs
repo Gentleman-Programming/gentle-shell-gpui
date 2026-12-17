@@ -3573,7 +3573,12 @@ impl Server {
         Ok((process, incoming, file.to_owned()))
     }
 
-    fn apply_agent_env(env: &mut Vec<(String, std::ffi::OsString)>, launch: Option<&Launch>) {
+    fn apply_agent_env(
+        env: &mut Vec<(String, std::ffi::OsString)>,
+        launch: Option<&Launch>,
+        in_wsl: bool,
+        inherited: impl Fn(&str) -> Option<std::ffi::OsString>,
+    ) {
         let Some(launch) = launch else { return };
         env.extend(
             launch
@@ -3588,6 +3593,22 @@ impl Server {
             .any(|(key, value)| key == "GENTLE_SHELL_GPUI_INSTANCE" && !value.is_empty())
         {
             env.push(("GENTLE_SHELL_GPUI_GIT_OWNER".into(), "1".into()));
+            // Inside WSL, the record is a Windows path the app's Windows
+            // commands read: forward it to them untranslated.
+            if in_wsl {
+                const FORWARD: &str = "GENTLE_SHELL_GPUI_INSTANCE/w";
+                let wslenv = inherited("WSLENV").unwrap_or_default();
+                let wslenv = wslenv.to_string_lossy();
+                let mut entries: Vec<&str> = wslenv
+                    .split(':')
+                    .filter(|entry| {
+                        !entry.is_empty()
+                            && entry.split('/').next() != Some("GENTLE_SHELL_GPUI_INSTANCE")
+                    })
+                    .collect();
+                entries.push(FORWARD);
+                env.push(("WSLENV".into(), entries.join(":").into()));
+            }
         }
     }
 
@@ -3605,7 +3626,9 @@ impl Server {
             None => pi_rpc::resolve_backend(cwd),
         }
         .map_err(|err| format!("{err:#}"))?;
-        Self::apply_agent_env(&mut spec.env, launch);
+        Self::apply_agent_env(&mut spec.env, launch, running_in_wsl(), |key| {
+            std::env::var_os(key)
+        });
         if let Some(file) = resume {
             spec.args.push("--session".into());
             spec.args.push(file.to_string());
@@ -4436,6 +4459,18 @@ fn is_question(record: &Value) -> bool {
             .is_ok_and(|request| request.method.is_dialog())
 }
 
+/// Whether this server runs inside a WSL distro: its session's
+/// `WSL_DISTRO_NAME`, or, for a server systemd started (which doesn't get
+/// that variable), WSL's registration for running Windows programs.
+fn running_in_wsl() -> bool {
+    std::env::var_os("WSL_DISTRO_NAME").is_some_and(|distro| !distro.is_empty())
+        || ["WSLInterop", "WSLInterop-late"].iter().any(|name| {
+            std::path::Path::new("/proc/sys/fs/binfmt_misc")
+                .join(name)
+                .exists()
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4444,17 +4479,18 @@ mod tests {
     fn git_owner_is_only_on_the_desktop_servers_child() {
         let mut env = vec![("EXISTING".into(), "kept".into())];
         let original = env.clone();
-        Server::apply_agent_env(&mut env, None);
+        let outside_wsl = |_: &str| None;
+        Server::apply_agent_env(&mut env, None, false, outside_wsl);
         assert_eq!(env, original);
         let mut launch = Launch::default();
         launch.env.push(("GENTLE_UI_MODE".into(), "auto".into()));
-        Server::apply_agent_env(&mut env, Some(&launch));
+        Server::apply_agent_env(&mut env, Some(&launch), false, outside_wsl);
         assert_eq!(&env[1..], &[("GENTLE_UI_MODE".into(), "auto".into())]);
         let mut env = original;
         launch
             .env
             .push(("GENTLE_SHELL_GPUI_INSTANCE".into(), "record".into()));
-        Server::apply_agent_env(&mut env, Some(&launch));
+        Server::apply_agent_env(&mut env, Some(&launch), false, outside_wsl);
         assert_eq!(
             env,
             vec![
@@ -4465,6 +4501,53 @@ mod tests {
             ]
         );
         assert!(!wire::LAUNCH_ENV.contains(&"GENTLE_SHELL_GPUI_GIT_OWNER"));
+    }
+
+    /// Inside WSL, the instance record a desktop app gives its agent is a
+    /// Windows path its Windows commands read: WSL forwards it to them
+    /// untranslated, after what the server's own WSLENV already forwards,
+    /// once and only so. Without a record, or outside WSL, WSLENV is left alone.
+    #[test]
+    fn a_wsl_servers_child_forwards_the_instance_record_to_windows() {
+        let mut launch = Launch::default();
+        launch.env.push((
+            "GENTLE_SHELL_GPUI_INSTANCE".into(),
+            r"C:\App\instance.json".into(),
+        ));
+        let wsl = |wslenv: Option<&'static str>| {
+            move |key: &str| match key {
+                "WSLENV" => wslenv.map(Into::into),
+                _ => None,
+            }
+        };
+        let forwarded = |inherited| {
+            let mut env = Vec::new();
+            Server::apply_agent_env(&mut env, Some(&launch), true, inherited);
+            env.into_iter()
+                .filter(|(key, _)| key == "WSLENV")
+                .map(|(_, value)| value.into_string().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(forwarded(wsl(None)), ["GENTLE_SHELL_GPUI_INSTANCE/w"]);
+        assert_eq!(
+            forwarded(wsl(Some("KEEP/u"))),
+            ["KEEP/u:GENTLE_SHELL_GPUI_INSTANCE/w"]
+        );
+        assert_eq!(
+            forwarded(wsl(Some("GENTLE_SHELL_GPUI_INSTANCE/p:KEEP/u"))),
+            ["KEEP/u:GENTLE_SHELL_GPUI_INSTANCE/w"]
+        );
+        let mut env = Vec::new();
+        Server::apply_agent_env(&mut env, Some(&launch), false, |_| None);
+        assert!(env.iter().all(|(key, _)| key != "WSLENV"));
+        let mut env = Vec::new();
+        Server::apply_agent_env(
+            &mut env,
+            Some(&Launch::default()),
+            true,
+            wsl(Some("KEEP/u")),
+        );
+        assert_eq!(env, Vec::new());
     }
 
     #[test]
