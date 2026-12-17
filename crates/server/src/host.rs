@@ -3876,13 +3876,13 @@ impl Server {
             .push(("GENTLE_SHELL_PANE_TOKEN".into(), token.into()));
         // Where `gentle-pane` finds this server: a managed install moves the
         // agent's HOME and state folders, and the agent runs in its project,
-        // so the folder goes absolute.
+        // so the folder goes absolute (and the shim's folder on its PATH).
         let dir = std::path::absolute(&self.paths.dir).unwrap_or_else(|_| self.paths.dir.clone());
+        let bin = dir.join("bin");
         spec.env
             .push(("GENTLE_SHELL_SERVER_DIR".into(), dir.into_os_string()));
         // The PATH the agent gets is the last one given; the child's own
         // when none is.
-        let bin = self.paths.dir.join("bin");
         let path = match spec.env.iter().rposition(|(key, _)| key == "PATH") {
             Some(at) => &mut spec.env[at].1,
             None => {

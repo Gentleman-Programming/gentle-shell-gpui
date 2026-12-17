@@ -8893,7 +8893,8 @@ fn every_agent_the_server_starts_is_told_how_to_split_its_pane() {
 
 /// An agent is told its server's state folder, absolute: a managed
 /// install moves the agent's `HOME` and state folders, where `gentle-pane`
-/// would otherwise look for the server, and the agent runs elsewhere.
+/// would otherwise look for the server, and the agent runs elsewhere. The
+/// `gentle-pane` folder it gets first on its `PATH` is absolute too.
 #[test]
 fn every_agent_is_told_its_servers_state_folder_absolute() {
     let scratch = Scratch::new("srvdir");
@@ -8918,14 +8919,20 @@ fn every_agent_is_told_its_servers_state_folder_absolute() {
         .unwrap();
     // Absolute, and the server's own folder: on macOS the temporary folder
     // is reached through a symlink, so both sides are resolved first.
-    let dir = next(&client, "response")["record"]["data"]["dir"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let data = next(&client, "response")["record"]["data"].clone();
+    let dir = data["dir"].as_str().unwrap().to_string();
     assert!(Path::new(&dir).is_absolute(), "{dir}");
     assert_eq!(
         std::fs::canonicalize(&dir).unwrap(),
         std::fs::canonicalize(scratch.0.join("state")).unwrap()
+    );
+    let bin = std::env::split_paths(data["path"].as_str().unwrap())
+        .next()
+        .unwrap();
+    assert!(bin.is_absolute(), "{}", bin.display());
+    assert_eq!(
+        std::fs::canonicalize(&bin).unwrap(),
+        std::fs::canonicalize(scratch.0.join("state/bin")).unwrap()
     );
 }
 
