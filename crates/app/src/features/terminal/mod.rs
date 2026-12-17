@@ -6183,7 +6183,12 @@ mod tests {
             notified.get() >= 1,
             "and the pane repaints: its links resolve in the folder read"
         );
-        assert_eq!(view.read_with(&cx, |view, _| view.shell_cwd()), Some(dir));
+        // The folder as the system tells it: macOS names the temporary
+        // folder's real path (`/private/var/…`), not the alias it was given.
+        assert_eq!(
+            view.read_with(&cx, |view, _| view.shell_cwd()),
+            dir.canonicalize().ok()
+        );
     }
 }
 
