@@ -227,6 +227,11 @@ pub fn moved_host<'a>(
 /// that was heard before is gone (removed on another computer), and the
 /// host's new ones come in. The host's order, then the ones added here.
 pub fn merge_shared(base: &[Machine], local: &[Machine], host: &[Machine]) -> Vec<Machine> {
+    // A list that saved the same machine twice (#1241) merges as one
+    // machine, whichever side carried the duplicate.
+    let base = deduped(base.to_vec());
+    let local = deduped(local.to_vec());
+    let host = deduped(host.to_vec());
     fn find<'a>(list: &'a [Machine], fingerprint: &str) -> Option<&'a Machine> {
         list.iter()
             .find(|machine| machine.fingerprint == fingerprint)
@@ -234,8 +239,8 @@ pub fn merge_shared(base: &[Machine], local: &[Machine], host: &[Machine]) -> Ve
     let mut merged: Vec<Machine> = host
         .iter()
         .filter_map(|theirs| {
-            let before = find(base, &theirs.fingerprint);
-            match find(local, &theirs.fingerprint) {
+            let before = find(&base, &theirs.fingerprint);
+            match find(&local, &theirs.fingerprint) {
                 Some(ours) if before != Some(ours) => Some(ours.clone()),
                 Some(_) => Some(theirs.clone()),
                 None if before.is_some() => None,
@@ -247,7 +252,8 @@ pub fn merge_shared(base: &[Machine], local: &[Machine], host: &[Machine]) -> Ve
         local
             .iter()
             .filter(|ours| {
-                find(host, &ours.fingerprint).is_none() && find(base, &ours.fingerprint).is_none()
+                find(&host, &ours.fingerprint).is_none()
+                    && find(&base, &ours.fingerprint).is_none()
             })
             .cloned(),
     );
@@ -373,7 +379,8 @@ impl TailnetAddress {
             return Err(BAD);
         }
         Ok(Self {
-            host: host.to_ascii_lowercase(),
+            // A host name's case and its trailing dot spell the same host.
+            host: host.trim_end_matches('.').to_ascii_lowercase(),
             port,
         })
     }
@@ -439,6 +446,9 @@ impl SshAddress {
         if !plain(host) || user.is_some_and(|user| !plain(user)) {
             return Err(BAD);
         }
+        // A host name's case and its trailing dot spell the same host
+        // (a Windows machine name above all); the user is as typed.
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
         let destination = match user {
             Some(user) => format!("{user}@{host}"),
             None => host.to_string(),
@@ -470,8 +480,64 @@ impl SshAddress {
 }
 
 /// The machines in `machines.json`'s text, or why it isn't a machine list.
+/// A machine saved twice (#1241) is listed once, so the next save of the
+/// list writes each machine once.
 pub fn parse(text: &str) -> Result<Vec<Machine>, String> {
-    serde_json::from_str(text).map_err(|error| format!("not a machine list: {error}"))
+    let list: Vec<Machine> =
+        serde_json::from_str(text).map_err(|error| format!("not a machine list: {error}"))?;
+    Ok(deduped(list))
+}
+
+/// `machine` with its address spelled as its address parses: an ssh or
+/// tailnet fingerprint in the one canonical form, its host as dialed.
+/// A paired machine's fingerprint is its host key, already exact.
+fn canonical(mut machine: Machine) -> Machine {
+    if let Some(ssh) = machine.ssh() {
+        machine.host = ssh.destination.clone();
+        machine.fingerprint = ssh.to_url();
+    } else if let Some(tailnet) = machine.tailnet() {
+        machine.host = tailnet.host.clone();
+        machine.fingerprint = tailnet.to_url();
+    }
+    machine
+}
+
+/// What tells `machine` apart from every other: its fingerprint, with an
+/// ssh address's own port left unsaid. `None` when it has none, so such
+/// machines are never merged together.
+fn identity_key(machine: &Machine) -> Option<String> {
+    if machine.fingerprint.is_empty() {
+        return None;
+    }
+    if let Some(ssh) = machine.ssh() {
+        return Some(match ssh.port.filter(|port| *port != 22) {
+            Some(port) => format!("ssh://{}:{port}", ssh.destination),
+            None => format!("ssh://{}", ssh.destination),
+        });
+    }
+    Some(
+        machine
+            .tailnet()
+            .map_or_else(|| machine.fingerprint.clone(), |tailnet| tailnet.to_url()),
+    )
+}
+
+/// `list` with one entry per machine: the first saved of each, in order.
+fn deduped(list: Vec<Machine>) -> Vec<Machine> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut machines = Vec::new();
+    for machine in list {
+        let machine = canonical(machine);
+        match identity_key(&machine) {
+            Some(key) if seen.contains(&key) => {}
+            Some(key) => {
+                seen.push(key);
+                machines.push(machine);
+            }
+            None => machines.push(machine),
+        }
+    }
+    machines
 }
 
 /// `machines.json`'s text for `list`.
@@ -484,13 +550,17 @@ pub fn to_text(list: &[Machine]) -> String {
 /// Add `machine` to `list`. A machine paired again (the same host key)
 /// takes the new address and port and keeps the name it had.
 pub fn add(list: &mut Vec<Machine>, machine: Machine) {
+    let machine = canonical(machine);
+    *list = deduped(std::mem::take(list));
+    let key = identity_key(&machine);
     match list
         .iter_mut()
-        .find(|known| known.fingerprint == machine.fingerprint)
+        .find(|known| key.is_some() && identity_key(known) == key)
     {
         Some(known) => {
             known.host = machine.host;
             known.port = machine.port;
+            known.fingerprint = machine.fingerprint;
         }
         None => list.push(machine),
     }
@@ -900,6 +970,80 @@ mod tests {
         add(&mut list, machine("laptop", "laptop", "SHA256:b"));
         assert_eq!(list.len(), 2);
         assert_eq!(list[1].name, "laptop");
+    }
+
+    #[test]
+    fn the_same_machine_saved_twice_loads_once() {
+        // The Windows duplicate (#1241): `devbox` saved twice, its host
+        // spelled with another case, a trailing dot and ssh's own port
+        // made plain, collapses to the one machine it is.
+        let text = concat!(
+            "[{\"name\":\"devbox\",\"host\":\"me@DEVBOX\",\"port\":22,",
+            "\"fingerprint\":\"ssh://me@DEVBOX\"},",
+            "{\"name\":\"devbox\",\"host\":\"me@devbox.\",\"port\":22,",
+            "\"fingerprint\":\"ssh://me@devbox.:22\"},",
+            "{\"name\":\"other\",\"host\":\"other\",\"port\":47470,",
+            "\"fingerprint\":\"SHA256:b\"}]"
+        );
+        let list = parse(text).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].name, "devbox");
+        assert_eq!(list[0].fingerprint, "ssh://me@devbox");
+        assert_eq!(list[1].fingerprint, "SHA256:b");
+        // A tailnet host's trailing dot is the same host too.
+        assert_eq!(
+            TailnetAddress::parse("tailscale://devbox.").unwrap().host,
+            "devbox"
+        );
+    }
+
+    #[test]
+    fn genuinely_distinct_machines_stay_distinct() {
+        // Another user or another host key is another machine, however
+        // alike the names read: dedup never merges across identities.
+        let text = concat!(
+            "[{\"name\":\"a\",\"host\":\"Alice@devbox\",\"port\":22,",
+            "\"fingerprint\":\"ssh://Alice@devbox\"},",
+            "{\"name\":\"b\",\"host\":\"alice@devbox\",\"port\":22,",
+            "\"fingerprint\":\"ssh://alice@devbox\"},",
+            "{\"name\":\"c\",\"host\":\"devbox\",\"port\":47470,",
+            "\"fingerprint\":\"SHA256:a\"},",
+            "{\"name\":\"d\",\"host\":\"devbox\",\"port\":47470,",
+            "\"fingerprint\":\"SHA256:b\"}]"
+        );
+        assert_eq!(parse(text).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn a_shared_list_with_the_same_machine_twice_merges_to_one() {
+        let host_side = ServerAddress::parse("tailscale://devbox").unwrap().machine();
+        let mut host_dup = host_side.clone();
+        host_dup.name = "devbox again".into();
+        // The host lists it twice, and so does this computer: one entry.
+        assert_eq!(
+            merge_shared(&[], &[], &[host_side.clone(), host_dup]),
+            [host_side.clone()]
+        );
+        let local_dup = host_side.clone();
+        assert_eq!(
+            merge_shared(&[], &[host_side.clone(), local_dup], &[]),
+            [host_side]
+        );
+    }
+
+    #[test]
+    fn adding_a_machine_saved_twice_collapses_it_and_moves_it() {
+        let mut list = vec![
+            machine("devbox", "old", "SHA256:a"),
+            machine("devbox copy", "older", "SHA256:a"),
+        ];
+        add(&mut list, machine("devbox", "new", "SHA256:a"));
+        assert_eq!(list, [machine("devbox", "new", "SHA256:a")]);
+        // Spelled as the same ssh address another way, it adds nothing.
+        let mut list = vec![ServerAddress::parse("me@DEVBOX").unwrap().machine()];
+        add(&mut list, ServerAddress::parse("me@devbox.:22").unwrap().machine());
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].fingerprint, "ssh://me@devbox:22");
     }
 
     #[test]

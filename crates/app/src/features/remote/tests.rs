@@ -393,6 +393,32 @@ fn a_save_error_clears_after_a_later_save(cx: &mut TestAppContext) {
     );
 }
 
+/// A machine saved twice (#1241) shows once: the duplicate records in
+/// `machines.json` collapse on load, a distinct one stays.
+#[gpui_kit::test]
+fn a_machine_saved_twice_shows_once(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("machines-twice");
+    std::fs::create_dir_all(scratch.0.join("remote")).unwrap();
+    std::fs::write(
+        scratch.0.join("remote/machines.json"),
+        concat!(
+            "[{\"name\":\"devbox\",\"host\":\"devbox\",\"port\":47471,",
+            "\"fingerprint\":\"tailscale://devbox:47471\"},",
+            "{\"name\":\"devbox\",\"host\":\"devbox\",\"port\":47471,",
+            "\"fingerprint\":\"tailscale://devbox:47471\"},",
+            "{\"name\":\"other\",\"host\":\"other\",\"port\":47470,",
+            "\"fingerprint\":\"SHA256:b\"}]"
+        ),
+    )
+    .unwrap();
+    scratch.start(cx);
+    cx.update(|cx| {
+        let machines = get(cx).unwrap().machines();
+        let names: Vec<_> = machines.iter().map(|m| m.saved.name.as_str()).collect();
+        assert_eq!(names, ["devbox", "other"]);
+    });
+}
+
 /// A `tailscale://host` without a port dials where `--tailnet` listens.
 #[test]
 fn a_tailnet_address_defaults_to_the_servers_tailnet_port() {
