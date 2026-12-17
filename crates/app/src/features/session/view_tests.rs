@@ -8295,7 +8295,8 @@ fn a_link_that_is_not_a_web_page_opens_as_the_system_does(cx: &mut TestAppContex
 /// A local file link in an answer opens as a path under the tab's
 /// folder, through the system opener. Handed to the URL opener as text
 /// (`./docs/example.md` is no URL) macOS answers Finder error -50 and
-/// nothing opens.
+/// nothing opens. A target the system may not run stays in the viewer,
+/// as a path span does, and a remote tab resolves no local link here.
 #[gpui::test]
 fn a_local_file_link_opens_as_a_path_under_the_tab_folder(cx: &mut TestAppContext) {
     use gentle_core::transcript::{Block, Item};
@@ -8304,8 +8305,23 @@ fn a_local_file_link_opens_as_a_path_under_the_tab_folder(cx: &mut TestAppContex
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("docs")).unwrap();
     std::fs::write(dir.join("docs/example.md"), "# Example\n").unwrap();
+    std::fs::write(dir.join("docs/second.md"), "# Second\n").unwrap();
+    std::fs::write(dir.join("docs/setup.py"), "print(1)\n").unwrap();
     let (view, cx) = rooted_tab(cx);
-    let file_url = format!("file://{}", dir.join("docs/example.md").display());
+    // A second file behind `file://localhost/…`, distinct from click 0's:
+    // `opened_path` keeps the last value, so asserting the same path
+    // could not tell a dropped leading `/` from a working URI.
+    let file_url = format!("file://localhost/{}", dir.join("docs/second.md").display());
+    let second = dir.join("docs/second.md");
+    let shown = Rc::new(RefCell::new(Vec::new()));
+    let opened = shown.clone();
+    let _subscription = cx.cx.update(|cx| {
+        cx.subscribe(&view, move |_, event: &super::SessionEvent, _| {
+            if let super::SessionEvent::OpenFile { path, .. } = event {
+                opened.borrow_mut().push(path.clone());
+            }
+        })
+    });
     view.update_in(cx, |view, _, cx| {
         view.cwd = dir.clone();
         view.transcript.items.push(Item::Assistant {
@@ -8321,7 +8337,12 @@ fn a_local_file_link_opens_as_a_path_under_the_tab_folder(cx: &mut TestAppContex
             error: None,
         });
         view.transcript.items.push(Item::Assistant {
-            blocks: vec![Block::Text("[Missing](./docs/missing.md) last".into())],
+            blocks: vec![Block::Text("[Missing](./docs/missing.md) then".into())],
+            streaming: false,
+            error: None,
+        });
+        view.transcript.items.push(Item::Assistant {
+            blocks: vec![Block::Text("[Setup](./docs/setup.py) last".into())],
             streaming: false,
             error: None,
         });
@@ -8348,17 +8369,53 @@ fn a_local_file_link_opens_as_a_path_under_the_tab_folder(cx: &mut TestAppContex
     click(cx, 1);
     assert_eq!(
         cx.opened_path(),
-        Some(dir.join("docs/example.md")),
-        "a file:// link opens the same file"
+        Some(second.clone()),
+        "a file://localhost/ link opens its file, authority dropped"
     );
     assert_eq!(cx.opened_url(), None, "a file path is not opened as a URL");
     click(cx, 2);
     assert_eq!(
         cx.opened_path(),
-        Some(dir.join("docs/example.md")),
+        Some(second.clone()),
         "a link to a missing file opens nothing new"
     );
     assert_eq!(cx.opened_url(), None, "a missing file is not a URL either");
+    click(cx, 3);
+    assert_eq!(
+        cx.opened_path(),
+        Some(second.clone()),
+        "a target that might run is not handed to the system"
+    );
+    assert_eq!(
+        cx.opened_url(),
+        None,
+        "a script is not opened as a URL either"
+    );
+    assert_eq!(
+        *shown.borrow(),
+        [dir.join("docs/setup.py")],
+        "a target that might run opens in the viewer, as a path span does"
+    );
+    view.update_in(cx, |view, _, _| {
+        view.remote = Some(crate::features::remote::SessionRef {
+            machine: "fp".into(),
+            machine_name: "other".into(),
+            session: "s1".into(),
+            title: "remote".into(),
+        });
+    });
+    click(cx, 0);
+    assert_eq!(
+        cx.opened_path(),
+        Some(second),
+        "a remote tab resolves no local link on this computer"
+    );
+    assert_eq!(
+        cx.opened_url(),
+        None,
+        "a remote path is not opened as a URL"
+    );
+    assert_eq!(shown.borrow().len(), 1, "a remote click shows nothing here");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

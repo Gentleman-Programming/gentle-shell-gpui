@@ -15,7 +15,10 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::*;
 
+use gentle_core::system_open::safe_to_open;
+
 use super::super::{SessionEvent, SessionView};
+use super::paths::{Found, open_path};
 use crate::features::browser::external;
 use crate::shared::language;
 
@@ -31,8 +34,9 @@ pub(in crate::features::session) struct LinkMenu {
 /// any other the link (a middle click too, as the text does by default). A
 /// web page goes where the pages agents open go: a card in the app, shown
 /// at once, or the browser outside it. A local file opens as a path,
-/// through the system opener ([`local_link_path`]); anything else
-/// (`mailto:`, …) opens as the system does.
+/// through the system opener ([`local_link_path`]) — unless it might
+/// run something, in which case in the viewer, as a path span does;
+/// anything else (`mailto:`, …) opens as the system does.
 pub(super) fn on_link_click(
     view: WeakEntity<SessionView>,
 ) -> impl Fn(&SharedString, &ClickEvent, &mut Window, &mut App) + Send + Sync + 'static {
@@ -52,15 +56,23 @@ pub(super) fn on_link_click(
                 }
             } else {
                 let url = url.to_string();
-                let _ = view.update(cx, |this, cx| {
-                    if let Some(path) = local_link_path(&url, this.cwd()) {
-                        if path.exists() {
-                            cx.open_with_system(&path);
-                        }
-                    } else if has_scheme(&url) {
-                        cx.open_url(&url);
-                    }
-                });
+                // A remote answer names the host's paths, never this
+                // computer's: only a tab of this computer resolves a
+                // local link at all.
+                let cwd = view
+                    .update(cx, |this, _| {
+                        (!this.is_remote()).then(|| this.cwd().clone())
+                    })
+                    .ok()
+                    .flatten();
+                match cwd
+                    .and_then(|cwd| local_link_path(&url, &cwd))
+                    .and_then(probe_link)
+                {
+                    Some(found) => open_path(&found, true, &view, cx),
+                    None if has_scheme(&url) => cx.open_url(&url),
+                    None => {}
+                }
             }
         }
     }
@@ -142,18 +154,69 @@ impl SessionView {
 /// answers with Finder error -50 instead of opening anything. `None`
 /// for a URL with a scheme (`mailto:`, …), which stays a URL, and for
 /// a bare anchor, which goes nowhere. A fragment or query is not part
-/// of the place.
+/// of the place, and neither is a `localhost` authority.
 fn local_link_path(url: &str, cwd: &Path) -> Option<PathBuf> {
     let url = url.trim();
     let rest = match url.strip_prefix("file://") {
-        Some(rest) => rest,
+        // `file://localhost/…` names this host: the authority is no folder.
+        Some(rest) => rest
+            .strip_prefix("localhost")
+            .filter(|r| r.starts_with('/'))
+            .unwrap_or(rest),
         None if has_scheme(url) => return None,
         None => url,
     };
     let end = rest.find(['?', '#']).unwrap_or(rest.len());
     let path = percent_decode(&rest[..end]);
+    // A Windows file URI carries a slash before the drive (`/C:/…`),
+    // which as a path would name a folder `C:` under the current drive.
+    #[cfg(windows)]
+    let path = if path.as_bytes().first() == Some(&b'/')
+        && path
+            .as_bytes()
+            .get(1)
+            .is_some_and(|b| b.is_ascii_alphabetic())
+        && path.as_bytes().get(2) == Some(&b':')
+    {
+        path[1..].to_string()
+    } else {
+        path
+    };
     // An absolute path replaces `cwd`.
     (!path.is_empty()).then(|| cwd.join(path))
+}
+
+/// Ask the disk about a clicked local link, as the probe of a path span
+/// does: opening a symlink opens its target, so both names have to pass
+/// [`safe_to_open`], and a file with an execute bit never goes to the
+/// system. The routing is `open_path`'s: what might run stays in the
+/// viewer (a file) or is only revealed (a folder).
+fn probe_link(path: PathBuf) -> Option<Found> {
+    let meta = std::fs::metadata(&path).ok()?;
+    let dir = meta.is_dir();
+    let system_open = !executable(&meta)
+        && safe_to_open(&path, dir)
+        && std::fs::canonicalize(&path).is_ok_and(|target| safe_to_open(&target, dir));
+    Some(Found {
+        path,
+        line: None,
+        dir,
+        system_open,
+    })
+}
+
+/// A file with an execute permission bit: opening it may run it.
+fn executable(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        false
+    }
 }
 
 /// `url` starts with a URL scheme (`https:`, `mailto:`). A single letter
