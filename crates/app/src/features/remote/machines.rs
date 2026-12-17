@@ -683,6 +683,25 @@ impl Machine {
         remote_machines::host_offer(&self.saved, self.os.as_deref())
     }
 
+    /// What its session `info` is called where it is listed: its title, or,
+    /// with agents named after their folder, the label a person gave its
+    /// tab, else its folder's name.
+    pub fn shown_title(&self, info: &SessionInfo, cx: &App) -> String {
+        let folder = self.folder_name(info).unwrap_or_else(|| info.title.clone());
+        crate::features::workspace::agent_names::choice(cx).title(
+            info.label.as_deref(),
+            Some(info.title.clone()),
+            &folder,
+        )
+    }
+
+    /// The name of the folder its session `info` runs in, read as its
+    /// server's system reads paths.
+    fn folder_name(&self, info: &SessionInfo) -> Option<String> {
+        let cwd = info.cwd.as_deref()?;
+        Some(remote_machines::folder_name(cwd, self.os.as_deref()))
+    }
+
     /// How its session `info` reads now: what it does, or, while this
     /// machine is unreachable, what it did when last seen.
     pub fn status(&self, info: &SessionInfo) -> Option<remote_machines::SessionStatus> {
@@ -3165,23 +3184,8 @@ fn listed_folder(
     ))
 }
 
-/// What another machine's session is called where it is listed: its title,
-/// or, with agents named after their folder, the label a person gave its
-/// tab, else its folder's name.
-pub fn shown_title(info: &SessionInfo, cx: &App) -> String {
-    let folder = info
-        .cwd
-        .as_deref()
-        .map_or_else(|| info.title.clone(), remote_machines::folder_name);
-    crate::features::workspace::agent_names::choice(cx).title(
-        info.label.as_deref(),
-        Some(info.title.clone()),
-        &folder,
-    )
-}
-
-/// `at`'s name ([`shown_title`]) as its machine last listed it.
-pub fn listed_title(at: &SessionRef, cx: &App) -> Option<String> {
+/// `at`'s machine and the session as that machine last listed it.
+fn listed<'a>(at: &SessionRef, cx: &'a App) -> Option<(&'a Machine, &'a SessionInfo)> {
     let machine = cx
         .try_global::<Remote>()?
         .machines
@@ -3192,7 +3196,19 @@ pub fn listed_title(at: &SessionRef, cx: &App) -> Option<String> {
         .sessions
         .iter()
         .find(|session| session.id == at.session)?;
-    Some(shown_title(info, cx))
+    Some((machine, info))
+}
+
+/// `at`'s name ([`Machine::shown_title`]) as its machine last listed it.
+pub fn listed_title(at: &SessionRef, cx: &App) -> Option<String> {
+    let (machine, info) = listed(at, cx)?;
+    Some(machine.shown_title(info, cx))
+}
+
+/// The name of the folder `at` runs in, as its machine last listed it.
+pub fn listed_folder_name(at: &SessionRef, cx: &App) -> Option<String> {
+    let (machine, info) = listed(at, cx)?;
+    machine.folder_name(info)
 }
 
 /// Whether this machine's server, as it last listed its sessions, still

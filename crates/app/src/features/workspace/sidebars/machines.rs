@@ -99,13 +99,13 @@ impl Workspace {
                     .iter()
                     .filter(|info| {
                         // Its title, or the name its row shows.
-                        named || found(&info.title) || found(&remote::shown_title(info, cx))
+                        named || found(&info.title) || found(&machine.shown_title(info, cx))
                     })
                     .map(|info| {
                         (
                             info.id.clone(),
                             info.title.clone(),
-                            remote::shown_title(info, cx),
+                            machine.shown_title(info, cx),
                             machine.status(info),
                         )
                     })
@@ -329,7 +329,7 @@ impl Workspace {
                     machine: here.saved.fingerprint.clone(),
                     machine_name: here.saved.name.clone(),
                     session: info.id.clone(),
-                    title: remote::shown_title(info, cx),
+                    title: here.shown_title(info, cx),
                 },
                 status: here.status(info),
                 cwd: info.cwd.clone(),
@@ -3069,6 +3069,65 @@ mod tests {
 
         cx.update(|_, cx| cx.set_global(names(gentle_core::workspaces::AgentNames::Conversation)));
         assert_eq!(title(&mut cx), format!("Fix build · {machine}"));
+    }
+
+    /// Named after its folder, another machine's session takes the folder's
+    /// name as that machine's system reads its path: a backslash is part of
+    /// a name on Linux, a separator on Windows.
+    #[gpui_kit::test]
+    fn a_remote_folder_is_named_by_its_machines_path_rules(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-remote-folder-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let root = scratch.0.join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        cx.update(|cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+            cx.set_global(crate::features::workspace::agent_names::Choice(
+                gentle_core::workspaces::AgentNames::Folder,
+            ));
+        });
+        let (workspace, mut cx) = drawn_workspace(cx, Space::new("app".into(), root), 1280., 1.);
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        cx.update(|_, cx| remote::load(Some(store), Some(dir), false, cx));
+        let opened = |host: &str, os: &str, cwd: &str, cx: &mut gpui_kit::VisualTestContext| {
+            let saved =
+                SavedMachine::over_ssh(&SshAddress::parse(&format!("ssh://me@{host}")).unwrap());
+            let at = SessionRef {
+                machine: saved.fingerprint.clone(),
+                machine_name: saved.name.clone(),
+                session: "far".into(),
+                title: "Fix the build".into(),
+            };
+            let (connection, received) = recorded();
+            let sessions = vec![SessionInfo {
+                cwd: Some(cwd.into()),
+                ..SessionInfo::named("far", "Fix the build")
+            }];
+            let hello = serde_json::json!({"type": "hello", "version": 1, "os": os});
+            cx.update(|window, cx| {
+                remote::serve_machine(saved, connection, &hello, sessions, cx);
+                workspace.update(cx, |ws, cx| {
+                    ws.on_open_remote_session(&remote::OpenSession(at), window, cx);
+                    let pane = ws.focused_pane().unwrap();
+                    let title = ws.panes[&pane].session.clone().unwrap().read(cx).name(cx);
+                    (title, received)
+                })
+            })
+            .0
+        };
+        assert_eq!(
+            opened("linux-box", "linux", "/home/me/weird\\name", &mut cx),
+            "weird\\name"
+        );
+        assert_eq!(
+            opened("windows-box", "windows", "C:\\dev\\gsg-issue-871", &mut cx),
+            "gsg-issue-871"
+        );
     }
 
     /// Another machine's server keeps a closed tab's session the same way:

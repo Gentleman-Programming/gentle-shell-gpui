@@ -891,10 +891,8 @@ impl SessionView {
     /// The name of the folder the tab's agent runs in, on its machine.
     fn folder_name(&self, cx: &App) -> String {
         match &self.remote {
-            Some(at) => crate::features::remote::session_cwd(at, cx).map_or_else(
-                || at.title.clone(),
-                |cwd| gentle_core::remote_machines::folder_name(&cwd.to_string_lossy()),
-            ),
+            Some(at) => crate::features::remote::listed_folder_name(at, cx)
+                .unwrap_or_else(|| at.title.clone()),
             None => gentle_core::workspaces::folder_name(&self.cwd),
         }
     }
