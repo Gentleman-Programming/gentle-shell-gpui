@@ -1,13 +1,11 @@
 //! Keyboard section for Configuration → Keyboard: Vim keys, the keymap file,
 //! and every action with its keys, changed through `keymap.json`.
 
-use crate::features::prompt_history;
 use crate::shared::button::ActionButton;
 use gentle_core::keymap::{self as core_keymap, ActionRow, Edit, Source};
-use gentle_core::prompt_history::policy::{Policy, Resolution};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -138,91 +136,6 @@ fn command_key_setting(cx: &mut Context<SettingsView>) -> Div {
         )
 }
 
-/// Configuration › Keyboard's prompt history capture switch, over the
-/// preference the TUI's Customize shares. The notes keep two things apart:
-/// what became of the file and the switch (`malformed`), and what capture
-/// effectively does (`environment`, or `malformed_off` when no variable
-/// decides). A malformed preference is never rewritten, so there the switch
-/// is off and no choice is saved.
-fn prompt_history_setting(cx: &mut Context<SettingsView>) -> Div {
-    let resolution = prompt_history::setting();
-    let notes = capture_notes(&resolution);
-    let mut rows = v_flex().child(setting(
-        language::text(cx, "settings.keyboard.prompt_history"),
-        Some(language::text(cx, "settings.keyboard.prompt_history_hint").into()),
-        switch(
-            "prompt-history",
-            resolution.preference == Policy::On,
-            cx.listener(|_, on: &bool, _, cx| {
-                if let Err(err) = prompt_history::set_enabled(*on) {
-                    eprintln!(
-                        "gentle-shell-gpui: could not save the prompt history setting: {err}"
-                    );
-                }
-                cx.notify();
-            }),
-        )
-        .disabled(resolution.malformed),
-    ));
-    if let Some(key) = notes.environment {
-        let state = language::text(
-            cx,
-            match resolution.environment_override {
-                Some(Policy::On) => "settings.keyboard.prompt_history.on",
-                Some(Policy::Off) | None => "settings.keyboard.prompt_history.off",
-            },
-        );
-        rows = rows.child(div().pb_3().child(note(
-            Tone::Info,
-            language::text(cx, key).replace("{state}", &state),
-        )));
-    }
-    if let Some(key) = notes.malformed {
-        let file = prompt_history::preference_file().display().to_string();
-        rows = rows.child(div().pb_3().child(note(
-            Tone::Warning,
-            language::text(cx, key).replace("{file}", &file),
-        )));
-    }
-    if let Some(key) = notes.state {
-        rows = rows.child(
-            div()
-                .pb_3()
-                .child(note(Tone::Warning, language::text(cx, key))),
-        );
-    }
-    rows
-}
-
-/// The notes under the capture switch: locale keys, `None` when a note
-/// doesn't apply.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct CaptureNotes {
-    /// The file can't be read: the switch is off and nothing is saved.
-    malformed: Option<&'static str>,
-    /// What the environment variable makes of capture.
-    environment: Option<&'static str>,
-    /// What capture does with no variable to decide.
-    state: Option<&'static str>,
-}
-
-fn capture_notes(resolution: &Resolution) -> CaptureNotes {
-    const ENVIRONMENT: &str = "settings.keyboard.prompt_history.environment";
-    const ENVIRONMENT_MALFORMED: &str = "settings.keyboard.prompt_history.environment_malformed";
-    const MALFORMED: &str = "settings.keyboard.prompt_history.malformed";
-    const MALFORMED_OFF: &str = "settings.keyboard.prompt_history.malformed_off";
-    CaptureNotes {
-        environment: match (resolution.environment_override, resolution.malformed) {
-            (Some(_), false) => Some(ENVIRONMENT),
-            (Some(_), true) => Some(ENVIRONMENT_MALFORMED),
-            (None, _) => None,
-        },
-        malformed: resolution.malformed.then_some(MALFORMED),
-        state: (resolution.malformed && resolution.environment_override.is_none())
-            .then_some(MALFORMED_OFF),
-    }
-}
-
 impl SettingsView {
     /// One keystroke while "Change" waits: Esc cancels, a modifier alone
     /// waits for its key, anything else becomes the new keys. Returns
@@ -316,7 +229,6 @@ impl SettingsView {
                 cx.listener(|_, on: &bool, _, cx| vim_keys::set_enabled(*on, cx)),
             ),
         ))
-        .child(prompt_history_setting(cx))
         .child(row(
             language::text(cx, "settings.keyboard.keymap_file"),
             path,
@@ -661,65 +573,6 @@ impl SettingsView {
                     ),
             )
             .test_support()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{CaptureNotes, capture_notes};
-    use gentle_core::prompt_history::policy::{Policy, Resolution, Source};
-
-    fn resolution(malformed: bool, environment_override: Option<Policy>) -> Resolution {
-        Resolution {
-            enabled: environment_override.unwrap_or(Policy::Off) == Policy::On,
-            source: match environment_override {
-                Some(_) => Source::Environment,
-                None if malformed => Source::File,
-                None => Source::Default,
-            },
-            preference: Policy::Off,
-            environment_override,
-            malformed,
-        }
-    }
-
-    #[test]
-    fn capture_notes_follow_the_file_and_the_variable() {
-        assert_eq!(
-            capture_notes(&resolution(false, None)),
-            CaptureNotes::default(),
-            "a fine file without a variable needs no note"
-        );
-        assert_eq!(
-            capture_notes(&resolution(false, Some(Policy::Off))),
-            CaptureNotes {
-                environment: Some("settings.keyboard.prompt_history.environment"),
-                ..CaptureNotes::default()
-            },
-            "a fine file still saves the choice"
-        );
-        assert_eq!(
-            capture_notes(&resolution(true, None)),
-            CaptureNotes {
-                malformed: Some("settings.keyboard.prompt_history.malformed"),
-                state: Some("settings.keyboard.prompt_history.malformed_off"),
-                ..CaptureNotes::default()
-            },
-            "a malformed file alone remembers nothing"
-        );
-        assert_eq!(
-            capture_notes(&resolution(true, Some(Policy::On))),
-            CaptureNotes {
-                malformed: Some("settings.keyboard.prompt_history.malformed"),
-                environment: Some("settings.keyboard.prompt_history.environment_malformed",),
-                ..CaptureNotes::default()
-            },
-            "the variable keeps capture on and the file can't be written"
-        );
-        assert_eq!(
-            capture_notes(&resolution(true, Some(Policy::Off))).environment,
-            Some("settings.keyboard.prompt_history.environment_malformed")
-        );
     }
 }
 
