@@ -48,6 +48,7 @@ pub use gentle_core::remote_machines::Machine as SavedMachine;
 #[cfg(test)]
 pub(crate) use login::TestLoginConnections;
 pub(crate) use login::{RemoteLogin, open_login};
+pub(crate) use machines::AddMachineError;
 pub(crate) use machines::attach_deferred;
 pub(crate) use machines::frozen_machines_replaced;
 pub(crate) use machines::machine_rows_froze;
@@ -57,9 +58,9 @@ pub(crate) use machines::{
     AssignmentDelivery, AssignmentHistory, AssignmentRun, BotCreateError, IdleTimeout,
     close_detached_terminal, create_bot, follow_shell_folders, login_target, refresh_assignments,
     refresh_bots, refresh_idle_timeouts, refresh_terminals, refuse_bot_delete,
-    request_assignment_run, request_bot_daily, request_bot_delete, set_idle_timeout, shell_focused,
-    shell_wrote, start_new_assignment, submit_assignment, take_bot_delete_refusal, terminal_ended,
-    terminal_machine, terminal_target,
+    request_assignment_run, request_bot_daily, request_bot_delete, retry_first_host,
+    set_idle_timeout, shell_focused, shell_wrote, start_new_assignment, submit_assignment,
+    take_bot_delete_refusal, terminal_ended, terminal_machine, terminal_target,
 };
 pub use machines::{
     Machine, State as MachineState, add as add_machine, asleep, browse, close as close_session,
@@ -437,6 +438,16 @@ impl Remote {
         self.machines.host.as_deref()
     }
 
+    pub(crate) fn host_offer_for(
+        &self,
+        machine: &Machine,
+    ) -> (
+        gentle_core::remote_machines::HostOffer,
+        Option<&'static str>,
+    ) {
+        self.machines.host_offer_for(machine)
+    }
+
     /// How this machine's server says phone access stands; `None` while the
     /// server isn't connected.
     pub fn web(&self) -> Option<&wire::WebStatus> {
@@ -485,8 +496,16 @@ impl Remote {
     }
 
     /// Why the last machine could not be added.
+    #[cfg(test)]
     pub fn add_machine_error(&self) -> Option<&str> {
-        self.machines.add_error.as_deref()
+        self.machines
+            .add_error
+            .as_ref()
+            .map(machines::AddMachineError::message)
+    }
+
+    pub(crate) fn add_machine_error_detail(&self) -> Option<&machines::AddMachineError> {
+        self.machines.add_error.as_ref()
     }
 
     /// What the last add that worked did.

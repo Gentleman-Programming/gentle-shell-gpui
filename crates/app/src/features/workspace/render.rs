@@ -80,12 +80,15 @@ impl Workspace {
     /// which opens Configuration on Remote access.
     fn render_host_chip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let address = crate::features::remote::listening(cx)?;
+        let label = language::text(cx, "workspace.remote.host_chip");
         let tip: SharedString = language::text(cx, "workspace.remote.host_tip")
             .replace("{}", &address.to_string())
             .into();
         Some(
             div()
                 .id("remote-host-chip")
+                .role(Role::Button)
+                .aria_label(label.clone())
                 .debug_selector(|| "remote-host-chip".into())
                 .flex_none()
                 .cursor_pointer()
@@ -93,10 +96,8 @@ impl Workspace {
                 .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, window, cx| this.open_remote_access(window, cx)))
-                .child(ui::chip(
-                    language::text(cx, "workspace.remote.host_chip"),
-                    ui::info(),
-                ))
+                .child(ui::chip(label, ui::info()))
+                .test_support()
                 .into_any_element(),
         )
     }
@@ -564,6 +565,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::behind_screen(Self::on_new_terminal_pane)))
             .on_action(cx.listener(Self::on_close_pane))
             .on_action(cx.listener(Self::behind_screen(Self::on_reopen_closed)))
+            .on_action(cx.listener(Self::behind_screen(Self::on_continue_last_session)))
             .on_action(cx.listener(Self::behind_screen(Self::on_focus_next_pane)))
             .on_action(cx.listener(Self::behind_screen(Self::on_focus_prev_pane)))
             .on_action(cx.listener(Self::behind_screen(Self::on_toggle_sidebar)))
@@ -764,6 +766,8 @@ impl Render for Workspace {
                                             d.child(
                                                 div()
                                                     .id("app-update-pill")
+                                                    .role(Role::Button)
+                                                    .aria_label(label.clone())
                                                     .cursor_pointer()
                                                     .hover(|s| s.opacity(0.8))
                                                     .tooltip(move |window, cx| {
@@ -775,7 +779,8 @@ impl Render for Workspace {
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         this.open_app_updates(window, cx)
                                                     }))
-                                                    .child(ui::chip(label, ui::accent())),
+                                                    .child(ui::chip(label, ui::accent()))
+                                                    .test_support(),
                                             )
                                         },
                                     )
@@ -827,15 +832,15 @@ impl Render for Workspace {
                                             .ghost()
                                             .xsmall()
                                             .icon(Icon::new(IconName::SquareTerminal))
-                                            .tooltip(ui::with_action_keys(
-                                                &language::text(
+                                            .action_tooltip(
+                                                language::text(
                                                     cx,
                                                     "workspace.floating_terminal.open",
                                                 ),
                                                 &ToggleFloatingTerminal,
                                                 None,
                                                 cx,
-                                            ))
+                                            )
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.on_toggle_floating_terminal(
                                                     &ToggleFloatingTerminal,
@@ -849,12 +854,12 @@ impl Render for Workspace {
                                             .ghost()
                                             .xsmall()
                                             .icon(Icon::new(IconName::Command))
-                                            .tooltip(ui::with_action_keys(
-                                                &language::text(cx, "workspace.palette.commands"),
+                                            .action_tooltip(
+                                                language::text(cx, "workspace.palette.commands"),
                                                 &OpenPalette,
                                                 None,
                                                 cx,
-                                            ))
+                                            )
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.on_open_palette(&OpenPalette, window, cx)
                                             })),
@@ -878,8 +883,8 @@ impl Render for Workspace {
                                                         IconName::PanelRightOpen
                                                     },
                                                 ))
-                                                .tooltip(ui::with_action_keys(
-                                                    &language::text(
+                                                .action_tooltip(
+                                                    language::text(
                                                         cx,
                                                         if self.sidebar_visible
                                                             && !self.files_sidebar_motion.suspended
@@ -892,7 +897,7 @@ impl Render for Workspace {
                                                     &ToggleSidebar,
                                                     None,
                                                     cx,
-                                                ))
+                                                )
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.request_sidebar(window, cx)
                                                 })),
@@ -1015,14 +1020,17 @@ impl Render for Workspace {
                                     // it occludes the hover, so its close settles
                                     // the leave it swallowed against where the
                                     // pointer really is
-                                    // ([`Workspace::workspace_order_popups_closed`]).
-                                    // While that leave stays held and no popup is
-                                    // open, every frame settles it again from
-                                    // these fresh bounds: the occluded hover may
-                                    // never report again, so the pointer turning
-                                    // up outside releases the freeze without any
-                                    // event. Deferred, because a notify during
-                                    // paint is dropped.
+                                    // ([`Workspace::workspace_order_popups_closed`]),
+                                    // and a drag ending over the panel holds one
+                                    // too — gpui's own hover state was false
+                                    // through the drag, so its leave may never
+                                    // report. While that leave stays held and no
+                                    // popup is open, every frame settles it again
+                                    // from these fresh bounds: the occluded hover
+                                    // may never report again, so the pointer
+                                    // turning up outside releases the freeze
+                                    // without any event. Deferred, because a
+                                    // notify during paint is dropped.
                                     .child(
                                         canvas(
                                             |_, _, _| {},
@@ -1540,9 +1548,9 @@ pub(super) mod tests {
             ))),
             ..Default::default()
         };
-        let (window, _) = cx
-            .update(|cx| gpui_kit::open_window(options, cx, |_, _| workspace.clone()))
-            .unwrap();
+        let content = workspace.clone();
+        let opening = cx.update(|cx| gpui_kit::open_window(options, cx, move |_, _| content));
+        let (window, _) = cx.foreground_executor().block_test(opening).unwrap();
         let mut cx = VisualTestContext::from_window(window, cx);
         cx.update(|window, _| window.set_rem_size(px(16. * scale)));
         cx.run_until_parked();
@@ -1820,15 +1828,14 @@ pub(super) mod tests {
             ))),
             ..Default::default()
         };
-        let (window, _) = cx
-            .update(|cx| {
-                let probe = DragProbe {
-                    workspace: workspace.clone(),
-                    downs: downs.clone(),
-                };
-                gpui_kit::open_window(options, cx, move |_, cx| cx.new(|_| probe))
-            })
-            .unwrap();
+        let opening = cx.update(|cx| {
+            let probe = DragProbe {
+                workspace: workspace.clone(),
+                downs: downs.clone(),
+            };
+            gpui_kit::open_window(options, cx, move |_, cx| cx.new(|_| probe))
+        });
+        let (window, _) = cx.foreground_executor().block_test(opening).unwrap();
         let mut cx = VisualTestContext::from_window(window, cx);
         cx.update(|window, cx| {
             cx.set_reduce_motion(true);
@@ -1979,15 +1986,14 @@ pub(super) mod tests {
             ))),
             ..Default::default()
         };
-        let (window, _) = cx
-            .update(|cx| {
-                let probe = DragProbe {
-                    workspace: workspace.clone(),
-                    downs: downs.clone(),
-                };
-                gpui_kit::open_window(options, cx, move |_, cx| cx.new(|_| probe))
-            })
-            .unwrap();
+        let opening = cx.update(|cx| {
+            let probe = DragProbe {
+                workspace: workspace.clone(),
+                downs: downs.clone(),
+            };
+            gpui_kit::open_window(options, cx, move |_, cx| cx.new(|_| probe))
+        });
+        let (window, _) = cx.foreground_executor().block_test(opening).unwrap();
         let mut cx = VisualTestContext::from_window(window, cx);
         cx.update(|window, cx| {
             cx.set_reduce_motion(true);
@@ -2155,11 +2161,10 @@ pub(super) mod tests {
         // when the sorted order matters most, and Windows keeps reporting
         // the pointer gone on its paints — so its report releases all
         // the same, with nothing held back for the focus it lost.
-        let other = cx.update(|_, cx| {
+        let opening = cx.update(|_, cx| {
             gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| Unfocused))
-                .unwrap()
-                .0
         });
+        let other = cx.foreground_executor().block_test(opening).unwrap().0;
         cx.update(|_, cx| {
             other
                 .update(cx, |_, window, _| window.activate_window())
@@ -2291,6 +2296,218 @@ pub(super) mod tests {
             ],
             "the report releases the grouped freeze the exit event never would"
         );
+    }
+
+    /// A drag that ends over the panel holds the freeze on the mouse-up
+    /// alone: gpui's own hover state for the panel was false throughout the
+    /// drag — it computes hover as no-active-drag — so a mouse move that
+    /// already lands outside the panel reports no leave, and nothing
+    /// would ever release the freeze while the pointer is in the body. The
+    /// mouse-up holds a pending leave, and the panel's per-frame settle
+    /// releases it against where the pointer really is: the newer order
+    /// draws after the next frame.
+    #[gpui::test]
+    fn a_drag_released_over_the_panel_releases_when_the_pointer_leaves_without_a_hover(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::{InputEvent as _, MouseMoveEvent, MouseUpEvent};
+
+        let (workspace, mut cx) = sorted_vertical_workspace(
+            cx,
+            vec![
+                Space::new("A".into(), std::env::temp_dir()),
+                Space::new("B".into(), std::env::temp_dir()),
+                Space::new("C".into(), std::env::temp_dir()),
+            ],
+            gentle_core::workspaces::WorkspaceOrder::Activity,
+        );
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, _| {
+                ws.spaces[0].last_active = 30;
+                ws.spaces[1].last_active = 20;
+                ws.spaces[2].last_active = 10;
+            })
+        });
+        let drawn =
+            |cx: &VisualTestContext| workspace.read_with(cx, |ws, cx| ws.drawn_workspace_order(cx));
+        let draw = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        };
+        let move_to = |cx: &mut VisualTestContext, at: gpui_kit::Point<Pixels>, pressed: bool| {
+            cx.simulate_mouse_move(at, pressed.then_some(MouseButton::Left), Modifiers::none());
+            cx.run_until_parked();
+        };
+        let panel = cx
+            .debug_bounds("tabs-slide-row")
+            .expect("the vertical tab panel");
+        let inside = panel.center();
+        let a = cx
+            .debug_bounds("accordion-space-0")
+            .expect("A's row draws")
+            .center();
+        let elsewhere = point(panel.right() + px(200.), inside.y);
+        assert_eq!(drawn(&cx), vec![0, 1, 2]);
+
+        // The pointer enters: the order freezes as drawn, and C's agent
+        // finishing a reply would draw C first.
+        move_to(&mut cx, inside, false);
+        cx.update(|_, cx| workspace.update(cx, |ws, _| ws.spaces[2].last_active = 40));
+        assert_eq!(
+            drawn(&cx),
+            vec![0, 1, 2],
+            "the freeze holds under the pointer"
+        );
+
+        // A workspace row drag starts over the panel: gpui reports
+        // hover(false) as it does, so the freeze holds through it.
+        cx.simulate_mouse_down(a, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(
+            point(a.x + px(4.), a.y),
+            Some(MouseButton::Left),
+            Modifiers::none(),
+        );
+        draw(&mut cx);
+        assert_eq!(drawn(&cx), vec![0, 1, 2], "the drag holds the rows still");
+
+        // The drag ends with the mouse going up inside the panel, over
+        // no row — and the next mouse move already lands outside it,
+        // before any frame runs. gpui's own hover state was false
+        // throughout the drag, so no hover reports the leave; the
+        // pending leave the mouse-up holds settles on the next frame,
+        // against where the pointer really is, and the newer workspace
+        // moves up.
+        move_to(&mut cx, inside, true);
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                MouseUpEvent {
+                    position: inside,
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            let drawn_after = workspace.update(cx, |ws, cx| ws.drawn_workspace_order(cx));
+            assert_eq!(
+                drawn_after,
+                vec![0, 1, 2],
+                "the freeze holds on the mouse-up"
+            );
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position: elsewhere,
+                    pressed_button: None,
+                    modifiers: Modifiers::none(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            let drawn_after = workspace.update(cx, |ws, cx| ws.drawn_workspace_order(cx));
+            assert_eq!(
+                drawn_after,
+                vec![0, 1, 2],
+                "no event releases the freeze before a frame"
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            drawn(&cx),
+            vec![2, 0, 1],
+            "the next frame settles the leave the mouse-up held; the newer workspace draws first"
+        );
+    }
+
+    /// The pending leave a drag's mouse-up holds keeps settling while the
+    /// pointer stays inside the panel: nothing releases a freeze the
+    /// pointer never left, a genuine hover keeps it, and the leave it
+    /// holds applies when the pointer finally does leave.
+    #[gpui::test]
+    fn a_drag_released_over_the_panel_holds_the_freeze_while_the_pointer_stays_inside(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, mut cx) = sorted_vertical_workspace(
+            cx,
+            vec![
+                Space::new("A".into(), std::env::temp_dir()),
+                Space::new("B".into(), std::env::temp_dir()),
+                Space::new("C".into(), std::env::temp_dir()),
+            ],
+            gentle_core::workspaces::WorkspaceOrder::Activity,
+        );
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, _| {
+                ws.spaces[0].last_active = 30;
+                ws.spaces[1].last_active = 20;
+                ws.spaces[2].last_active = 10;
+            })
+        });
+        let drawn =
+            |cx: &VisualTestContext| workspace.read_with(cx, |ws, cx| ws.drawn_workspace_order(cx));
+        let draw = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        };
+        let move_to = |cx: &mut VisualTestContext, at: gpui_kit::Point<Pixels>, pressed: bool| {
+            cx.simulate_mouse_move(at, pressed.then_some(MouseButton::Left), Modifiers::none());
+            cx.run_until_parked();
+        };
+        let panel = cx
+            .debug_bounds("tabs-slide-row")
+            .expect("the vertical tab panel");
+        let inside = panel.center();
+        let a = cx
+            .debug_bounds("accordion-space-0")
+            .expect("A's row draws")
+            .center();
+        let elsewhere = point(panel.right() + px(200.), inside.y);
+
+        // The pointer enters, a row drag runs, and the mouse goes up
+        // inside the panel: the freeze holds on the mouse-up alone.
+        move_to(&mut cx, inside, false);
+        cx.update(|_, cx| workspace.update(cx, |ws, _| ws.spaces[2].last_active = 40));
+        cx.simulate_mouse_down(a, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(
+            point(a.x + px(4.), a.y),
+            Some(MouseButton::Left),
+            Modifiers::none(),
+        );
+        draw(&mut cx);
+        move_to(&mut cx, inside, true);
+        cx.simulate_mouse_up(inside, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+
+        // Frames pass with the pointer still inside: the settle the
+        // mouse-up's leave owes checks the real pointer and keeps the
+        // freeze, and a background reply changes nothing under it.
+        draw(&mut cx);
+        cx.update(|_, cx| workspace.update(cx, |ws, _| ws.spaces[1].last_active = 50));
+        assert_eq!(
+            drawn(&cx),
+            vec![0, 1, 2],
+            "the freeze holds while the pointer stays inside"
+        );
+
+        // The pointer moves within the panel: a genuine hover keeps the
+        // freeze, and the newer replies wait behind it.
+        move_to(&mut cx, point(inside.x, inside.y + px(20.)), false);
+        assert_eq!(
+            drawn(&cx),
+            vec![0, 1, 2],
+            "a genuine hover keeps the freeze"
+        );
+
+        // The pointer leaves: the fresh order applies at last, B's newer
+        // reply first.
+        move_to(&mut cx, elsewhere, false);
+        assert_eq!(drawn(&cx), vec![1, 2, 0], "leaving applies the fresh order");
     }
 
     /// The compact rail gaps the drawn positions, not the saved indices:
