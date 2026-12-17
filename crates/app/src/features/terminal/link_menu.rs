@@ -219,6 +219,7 @@ impl Menu {
             ))
             .debug_selector(move || format!("terminal-link-menu-entry-{ix}"))
             .role(Role::MenuItem)
+            .aria_label(label.clone())
             .aria_selected(selected)
             .h(rems(1.625))
             .px_2()

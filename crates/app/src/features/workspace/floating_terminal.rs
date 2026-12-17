@@ -78,7 +78,9 @@ impl Workspace {
                     // The floating shell moves no pane's folder.
                     TerminalEvent::TitleChanged | TerminalEvent::ShellWrote => {}
                     TerminalEvent::OpenPath { path, line } => {
-                        this.open_file_at(path.clone(), *line, window, cx)
+                        this.open_file_at(path.clone(), *line, window, cx);
+                        // S27: the file is shown; the overlay would cover it.
+                        this.dismiss_floating_terminal(cx);
                     }
                     TerminalEvent::CloseRequested => this.hide_floating_terminal(window, cx),
                     TerminalEvent::Exited => {
@@ -150,5 +152,60 @@ impl Workspace {
                     ),
             ),
         )
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use gpui_kit::TestAppContext;
+
+    use super::ToggleFloatingTerminal;
+    use crate::features::terminal::TerminalEvent;
+    use crate::features::workspace::view::tests::{isolated_with_shell, workspace_window};
+
+    /// S27: a file opened from the floating terminal is not covered by it,
+    /// and the shell that named it keeps running.
+    #[gpui::test]
+    fn an_opened_file_is_uncovered(cx: &mut TestAppContext) {
+        if isolated_with_shell(
+            "features::workspace::floating_terminal::tests::an_opened_file_is_uncovered",
+            true,
+        ) {
+            return;
+        }
+        cx.executor().allow_parking();
+        let (ws, mut cx) = workspace_window(cx);
+        cx.update(|window, cx| {
+            crate::app::bind_keys(cx);
+            let _ = window.draw(cx);
+            ws.update(cx, |ws, cx| {
+                ws.on_toggle_floating_terminal(&ToggleFloatingTerminal, window, cx)
+            });
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(ws.read(cx).floating_terminal_visible());
+        });
+        cx.run_until_parked();
+        let shell = cx.update(|_, cx| ws.read(cx).floating_terminal.as_ref().unwrap().view.clone());
+        cx.update(|_, cx| {
+            assert!(shell.read(cx).has_pty());
+            shell.update(cx, |_, cx| {
+                cx.emit(TerminalEvent::OpenPath {
+                    path: std::env::temp_dir().join("opened.rs"),
+                    line: None,
+                })
+            })
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let workspace = ws.read(cx);
+            assert!(
+                !workspace.floating_terminal_visible(),
+                "the opened file is under the floating terminal"
+            );
+            assert_eq!(workspace.floating_terminal.as_ref().unwrap().view, shell);
+            assert!(shell.read(cx).has_pty(), "the shell was stopped");
+        });
     }
 }
