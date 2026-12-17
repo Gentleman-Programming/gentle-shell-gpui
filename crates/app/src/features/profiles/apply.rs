@@ -207,8 +207,12 @@ pub(super) fn update_managed_ownership(
 }
 
 /// `applyModelConfig`: agent frontmatter and `subagents.json` for every
-/// discoverable agent the routing names; clear entries for unknown agents
-/// remove their user model profile. Returns (updated, skipped).
+/// discoverable agent the routing names. Entries the routing names but no
+/// discovered agent claims (the screen's phase rows, #1159) have no agent
+/// file to write, so they persist in the user `subagents.json`
+/// `model_profiles` like the clear entries that remove an unknown agent's
+/// user model profile; without this they would sit in `models.json` yet
+/// inherit at launch. Returns (updated, skipped).
 fn apply_routing(env: &Env, agents: &[AgentEntry], config: &Routing) -> io::Result<(usize, usize)> {
     let (mut updated, mut skipped) = (0, 0);
     let mut count = |changed: bool| if changed { updated += 1 } else { skipped += 1 };
@@ -244,11 +248,7 @@ fn apply_routing(env: &Env, agents: &[AgentEntry], config: &Routing) -> io::Resu
         count(update_subagent_profile(&subagents, &agent.name, entry)?);
     }
     for (name, entry) in config.iter() {
-        if is_review_role(name)
-            || name == ORCHESTRATOR
-            || seen.contains(name.as_str())
-            || !entry.is_clear()
-        {
+        if is_review_role(name) || name == ORCHESTRATOR || seen.contains(name.as_str()) {
             continue;
         }
         count(update_subagent_profile(

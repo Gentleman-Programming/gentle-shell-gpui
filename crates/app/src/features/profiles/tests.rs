@@ -307,6 +307,80 @@ fn make_default_writes_store_routing_agents_and_settings() {
 }
 
 #[test]
+fn make_default_persists_phase_rows_to_all_stores() {
+    // Issue #1159: phase rows the screen offers (routing keys with no
+    // discoverable agent file) must survive Make default in every store a
+    // later read resolves from, instead of silently inheriting.
+    let scratch = Scratch::new("default-phases");
+    let env = scratch.env();
+    fs::create_dir_all(&env.cwd).unwrap();
+    scratch.write(
+        "agent/agents/worker.md",
+        "---\nname: worker\ndescription: w\n---\nbody\n",
+    );
+    scratch.write("agent/settings.json", r#"{"theme":"x"}"#);
+    let config = Routing(vec![
+        (
+            "orchestrator".into(),
+            entry(Some("openai/gpt-6-sol"), Some("high"), None),
+        ),
+        (
+            "worker".into(),
+            entry(Some("anthropic/opus"), Some("max"), None),
+        ),
+        (
+            "authorizing".into(),
+            entry(Some("anthropic/haiku"), Some("low"), None),
+        ),
+        (
+            "implementing".into(),
+            entry(Some("openai/gpt-6-terra"), None, None),
+        ),
+        (
+            "checking".into(),
+            entry(None, Some("high"), None),
+        ),
+    ]);
+    let file = create_profile(&bootstrap_profiles(&Routing::default()), "deep", config.clone()).unwrap();
+    make_default(&env, &file, "deep").unwrap();
+    // models.json (the saved global routing) carries the phase rows.
+    let models: Value =
+        serde_json::from_str(&fs::read_to_string(env.models_path()).unwrap()).unwrap();
+    assert_eq!(models["authorizing"], json!({"model": "anthropic/haiku", "thinking": "low"}));
+    assert_eq!(models["implementing"], json!({"model": "openai/gpt-6-terra"}));
+    assert_eq!(models["checking"], json!({"thinking": "high"}));
+    // profiles.json read back: the active profile returns what was applied.
+    let StoreRead::Valid(stored, _) = read_store(&env.profiles_path()) else {
+        panic!()
+    };
+    assert_eq!(stored.active.as_deref(), Some("deep"));
+    assert_eq!(stored.get("deep"), Some(&config));
+    // subagents.json model_profiles carries the phase rows too, so a launch
+    // resolving from it finds them instead of inheriting (#1159).
+    let subagents: Value =
+        serde_json::from_str(&fs::read_to_string(env.subagents_path(AgentSource::User)).unwrap())
+            .unwrap();
+    assert_eq!(
+        subagents["model_profiles"]["authorizing"],
+        json!({"model": "anthropic/haiku", "effort": "low"})
+    );
+    assert_eq!(
+        subagents["model_profiles"]["implementing"],
+        json!({"model": "openai/gpt-6-terra"})
+    );
+    assert_eq!(
+        subagents["model_profiles"]["checking"],
+        json!({"effort": "high"})
+    );
+    // The agent role still materializes exactly as before (preserve).
+    assert_eq!(
+        subagents["model_profiles"]["worker"],
+        json!({"model": "anthropic/opus", "effort": "max"})
+    );
+    assert!(subagents["model_profiles"].get("orchestrator").is_none());
+}
+
+#[test]
 fn managed_agent_files_keep_their_manifest_hash() {
     let scratch = Scratch::new("managed");
     let env = scratch.env();
