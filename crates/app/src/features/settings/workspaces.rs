@@ -85,6 +85,7 @@ impl SettingsView {
             Some(language::text(cx, order_hint_key(order)).into()),
             ui::segmented(
                 "workspaces-tab-order",
+                language::text(cx, "settings.general.workspaces.tab_order"),
                 &order_labels,
                 TabOrder::ALL.iter().position(|o| *o == order),
                 cx.listener(|_, index: &usize, _, cx| {
@@ -98,6 +99,7 @@ impl SettingsView {
             Some(language::text(cx, names_hint_key(names)).into()),
             ui::segmented(
                 "workspaces-agent-names",
+                language::text(cx, "settings.general.workspaces.agent_names"),
                 &names_labels,
                 AgentNames::ALL.iter().position(|n| *n == names),
                 cx.listener(|_, index: &usize, _, cx| {
@@ -111,6 +113,7 @@ impl SettingsView {
             Some(language::text(cx, hint_key(choice)).into()),
             ui::segmented(
                 "workspaces-last-tab",
+                language::text(cx, "settings.general.workspaces.last_tab_closes"),
                 &labels,
                 LastTabClose::ALL.iter().position(|c| *c == choice),
                 cx.listener(|_, index: &usize, _, cx| {
