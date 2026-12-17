@@ -349,9 +349,8 @@ mod tests {
 
     #[gpui::test]
     fn prompt_history_compacts_with_tui_capture_off(_cx: &mut gpui_kit::TestAppContext) {
-        if crate::features::workspace::isolated_with_shell(
+        if crate::features::workspace::isolate_test_homes(
             "features::prompt_history::load::tests::prompt_history_compacts_with_tui_capture_off",
-            false,
         ) {
             return;
         }

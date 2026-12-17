@@ -617,6 +617,7 @@ impl SessionView {
                         )
                         .child(ui::segmented(
                             "history-panel-scope",
+                            language::text(cx, "session.history_panel.legend_scope"),
                             &labels,
                             Some(usize::from(scope == Scope::Global)),
                             cx.listener(|this, index: &usize, window, cx| {
@@ -915,9 +916,8 @@ mod tests {
 
     #[::gpui::test]
     fn history_panel_opens_with_tui_capture_off(cx: &mut TestAppContext) {
-        if crate::features::workspace::isolated_with_shell(
+        if crate::features::workspace::isolate_test_homes(
             "features::session::view::history_panel::tests::history_panel_opens_with_tui_capture_off",
-            false,
         ) {
             return;
         }
