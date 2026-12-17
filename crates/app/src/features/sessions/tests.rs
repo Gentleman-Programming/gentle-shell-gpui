@@ -1405,6 +1405,31 @@ fn an_unreadable_snapshot_blocks_the_delete() {
     assert!(path.exists());
 }
 
+/// A snapshot is named after its session (`<sessionId>.json`): one that
+/// can't be read or parsed under another session's name is that session's,
+/// and doesn't block deleting this one.
+#[test]
+fn another_sessions_unreadable_snapshot_does_not_block_the_delete() {
+    let tmp = TempDir::new("delete-unreadable-other");
+    let agent = tmp.0.join("agent");
+    let path = write_session(
+        &agent.join("sessions").join("--w--"),
+        "2024-12-03T14-00-00-000Z_abc.jsonl",
+        &[header("abc", "/w", "2024-12-03T14:00:00.000Z")],
+    );
+    let session = read_summary(&path).unwrap();
+    let home = guarded(local(&agent));
+    let feeds = agent.join("desktop").join("sessions");
+    std::fs::create_dir_all(&feeds).unwrap();
+    let half =
+        r#"{"schema":"gentle-shell.desktop-feed/v1","identity":{"sessionId":"01a281c8","pid"#;
+    for bytes in [half.as_bytes().to_vec(), vec![0xff, 0xfe, b'{']] {
+        std::fs::write(feeds.join("01a281c8.json"), bytes).unwrap();
+        assert_eq!(delete_blocker(&session, &[], &home, &HERE), None);
+    }
+    assert!(path.exists());
+}
+
 /// A file row from a WSL distro's share opened in the agent tab of its
 /// folder, which runs in that distro, is sent as the distro reads it
 /// (`/home/…`); any other path (this computer's, another distro's share, a

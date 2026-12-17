@@ -117,14 +117,24 @@ fn process_exists(pid: u32) -> bool {
 /// `id` under the agent home: one per Gentle Shell that runs it, in a
 /// terminal or in an app (`<agent>/desktop/sessions/*.json`). No snapshot
 /// folder is no publisher. A check that can't complete (the folder or an
-/// entry can't be listed, a snapshot can't be read or parsed: it may be
-/// this session's) counts as a publisher nothing proves gone
+/// entry can't be listed, a snapshot that may be this session's can't be
+/// read or parsed) counts as a publisher nothing proves gone
 /// ([`Publisher::Unknown`]), so the delete waits; a snapshot removed
-/// meanwhile (its Gentle Shell exited) is none.
+/// meanwhile (its Gentle Shell exited) is none. Gentle Shell names a
+/// snapshot after its session (`<sessionId>.json`, an id that isn't a plain
+/// `[A-Za-z0-9_-]{1,128}` name gets a hashed one), so an unreadable snapshot
+/// under another plain id's name is that session's and is skipped.
 fn publishers(agent: &Path, id: &str) -> Vec<Publisher> {
     /// Gentle Shell's own bound for a snapshot it would sweep.
     const MAX_SNAPSHOT_BYTES: u64 = 2 * 1024 * 1024;
     let gone = |error: &io::Error| error.kind() == io::ErrorKind::NotFound;
+    // Whether a snapshot named `path` may be this session's: its own name
+    // when the id is a plain name; any name when it is hashed.
+    let plain_id = (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    let may_be_ours = |path: &Path| !plain_id || path.file_stem().is_some_and(|stem| stem == id);
     let entries = match std::fs::read_dir(agent.join("desktop").join("sessions")) {
         Ok(entries) => entries,
         Err(error) if gone(&error) => return Vec::new(),
@@ -149,11 +159,11 @@ fn publishers(agent: &Path, id: &str) -> Vec<Publisher> {
         };
         let publisher = match text {
             Ok(text) if serde_json::from_str::<serde_json::Value>(&text).is_err() => {
-                Some(Publisher::Unknown)
+                may_be_ours(&path).then_some(Publisher::Unknown)
             }
             Ok(text) => manage::feed_publisher(&text, id),
             Err(error) if gone(&error) => None,
-            Err(_) => Some(Publisher::Unknown),
+            Err(_) => may_be_ours(&path).then_some(Publisher::Unknown),
         };
         found.extend(publisher);
     }
