@@ -182,6 +182,7 @@ impl SessionView {
         // A conversation still waiting to be resumed belongs to the old folder.
         self.backend.pending_session = None;
         self.backend.launching_session = None;
+        self.backend.retry_session = None;
         self.restored_title = None;
         if self.backend.started {
             self.start(window, cx);
@@ -518,7 +519,8 @@ impl SessionView {
         // `switch_session` after: Gentle Shell treats the launch session as
         // fresh, so it starts in the saved permission mode, while a switched
         // one starts in Normal.
-        let resume = self.backend.pending_session.take();
+        let retry = self.backend.retry_session.take();
+        let resume = self.backend.pending_session.take().or(retry);
         let launched = resume.clone();
         self.backend.launching_session = launched.clone();
         // A session of this machine's server shows its file while it wakes,
@@ -997,12 +999,13 @@ impl SessionView {
 
     /// The tab's agent didn't start, for `why`: the tab says so and keeps
     /// the conversation it would have resumed (`resume`), so its Try again
-    /// resumes it, unless another one was asked for meanwhile.
+    /// resumes it, unless another one was asked for meanwhile. The tab
+    /// doesn't hold that conversation open meanwhile.
     fn start_failed(&mut self, why: String, resume: Option<PathBuf>, cx: &mut Context<Self>) {
         self.backend.status = BackendStatus::Failed(why);
         self.backend.launching_session = None;
         if self.backend.pending_session.is_none() {
-            self.backend.pending_session = resume;
+            self.backend.retry_session = resume;
         }
         cx.notify();
     }
@@ -2528,8 +2531,9 @@ mod tests {
         });
         assert!(failed, "the tab did not fail");
         view.read_with(cx, |view, _| {
-            assert_eq!(view.backend.pending_session, Some(conversation.clone()));
-            assert_eq!(view.session_file(), Some(conversation.clone()));
+            assert_eq!(view.backend.retry_session, Some(conversation.clone()));
+            // Not held open by the failed tab (8f742f3c).
+            assert_eq!(view.session_file(), None);
         });
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -2746,7 +2750,7 @@ mod tests {
         });
         assert!(failed, "the tab did not fail");
         view.read_with(cx, |view, _| {
-            assert_eq!(view.backend.pending_session, Some(file.clone()))
+            assert_eq!(view.backend.retry_session, Some(file.clone()))
         });
 
         // The server is back, without that session.
