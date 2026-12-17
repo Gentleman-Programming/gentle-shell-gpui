@@ -7,25 +7,55 @@ use super::{
 };
 use crate::shared::pane::{PaneKind, PaneTree, SplitAxis};
 
+/// A temporary directory tree removed on drop, as other tests here build
+/// their folders.
+struct TempTree(PathBuf);
+
+impl TempTree {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "gentle-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempTree {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// The workspace an agent's folder belongs to: its own root, a folder
 /// inside it, and the innermost root when roots nest. A folder in no
-/// workspace matches none.
+/// workspace matches none. Every path is built from one canonicalized
+/// base: on macOS the temp dir is a symlink (`/tmp` -> `/private/tmp`),
+/// and a root canonicalized through it would never contain a sibling
+/// spelled through the link.
 #[test]
 fn workspace_for_cwd_picks_the_innermost_containing_root() {
+    let base = TempTree::new("workspace-for-cwd");
+    let base = super::root_key(base.0.clone());
+    for folder in ["a", "a/project", "other"] {
+        std::fs::create_dir_all(base.join(folder)).unwrap();
+    }
     let roots = [
-        PathBuf::from("/tmp"),
-        PathBuf::from("/tmp/project"),
-        PathBuf::from("/var/other"),
+        base.join("a"),
+        base.join("a").join("project"),
+        base.join("other"),
     ];
-    let at = |cwd: &str| workspace_for_cwd(roots.iter(), &PathBuf::from(cwd));
-    assert_eq!(at("/tmp/project"), Some(1));
-    assert_eq!(at("/tmp/project/src/deep"), Some(1));
-    assert_eq!(at("/tmp"), Some(0));
-    assert_eq!(at("/tmp/sibling"), Some(0));
-    assert_eq!(at("/var/other"), Some(2));
-    assert_eq!(at("/elsewhere"), None);
+    let at = |cwd: PathBuf| workspace_for_cwd(roots.iter(), &cwd);
+    assert_eq!(at(roots[1].clone()), Some(1));
+    assert_eq!(at(roots[1].join("src/deep")), Some(1));
+    assert_eq!(at(roots[0].clone()), Some(0));
+    assert_eq!(at(base.join("a").join("sibling")), Some(0));
+    assert_eq!(at(roots[2].clone()), Some(2));
+    assert_eq!(at(base.join("elsewhere")), None);
     // A name that merely starts with a root's name is not inside it.
-    assert_eq!(at("/tmp/project-b"), Some(0));
+    assert_eq!(at(base.join("a").join("project-b")), Some(0));
 }
 
 fn sample() -> SavedState {

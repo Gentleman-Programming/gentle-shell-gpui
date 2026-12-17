@@ -474,17 +474,21 @@ pub fn workspace_for_cwd<'a>(
     roots: impl Iterator<Item = &'a PathBuf>,
     folder: &std::path::Path,
 ) -> Option<usize> {
-    let folder = root_key(folder.to_path_buf());
+    let roots: Vec<PathBuf> = roots.map(|root| root_key(root.clone())).collect();
+    workspace_for_keyed_roots(&roots, &root_key(folder.to_path_buf()))
+}
+
+/// [`workspace_for_cwd`] over roots already passed through [`root_key`]
+/// (and a `folder` that was too): the innermost containing root, without
+/// re-canonicalizing every root per folder. A render that checks many
+/// folders against the same roots keys them once and calls this per folder.
+pub fn workspace_for_keyed_roots(roots: &[PathBuf], folder: &std::path::Path) -> Option<usize> {
     let folder_text = folder.to_string_lossy();
     roots
-        .map(|root| root_key(root.clone()))
+        .iter()
         .enumerate()
         .filter(|(_, root)| {
-            gentle_core::paths::within(
-                &folder_text,
-                &root.to_string_lossy(),
-                cfg!(windows),
-            )
+            gentle_core::paths::within(&folder_text, &root.to_string_lossy(), cfg!(windows))
         })
         .max_by_key(|(_, root)| root.as_os_str().len())
         .map(|(index, _)| index)

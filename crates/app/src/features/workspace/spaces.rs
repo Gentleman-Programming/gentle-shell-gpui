@@ -991,6 +991,19 @@ mod tests {
                     focused: 0,
                 }),
             });
+            // B's own pinned tab: the combined listing under B draws it
+            // ahead of A's unpinned tab attributed to B, though A's tabs
+            // are collected first.
+            let pinned_b = ws.new_agent_pane(b_root.clone(), None, None, false, window, cx);
+            ws.spaces[1].tabs = vec![Tab {
+                id: 9004,
+                pinned: true,
+                state: TabState::Built {
+                    zoomed: false,
+                    tree: PaneTree::Leaf(pinned_b),
+                    focused: pinned_b,
+                },
+            }];
             let listed = |space: usize, cx: &gpui_kit::App| {
                 let mut ids: Vec<usize> =
                     ws.sidebar_tabs(space, cx).iter().map(|t| t.id).collect();
@@ -998,9 +1011,12 @@ mod tests {
                 ids
             };
             assert_eq!(listed(0, cx), [matching_id, 9003]);
-            assert_eq!(listed(1, cx), [mismatched_id]);
+            assert_eq!(listed(1, cx), [mismatched_id, 9004]);
+            let drawn_b: Vec<usize> =
+                ws.sidebar_tabs(1, cx).iter().map(|tab| tab.id).collect();
+            assert_eq!(drawn_b, [9004, mismatched_id]);
             let counts: Vec<usize> = ws.sidebar_spaces(cx).iter().map(|s| s.tabs).collect();
-            assert_eq!(counts, [2, 1]);
+            assert_eq!(counts, [2, 2]);
         });
     }
 

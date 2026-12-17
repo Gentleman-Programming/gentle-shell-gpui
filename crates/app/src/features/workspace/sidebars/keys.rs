@@ -162,12 +162,14 @@ impl Workspace {
     /// The tabs on screen, in the order the Accordion draws them.
     fn listed_tabs(&self, cx: &App) -> Vec<TabEntry> {
         let searching = self.searching(cx);
-        self.sidebar_project_sections()
+        let listing = self.tab_listing(cx);
+        let sections = self.sidebar_project_sections();
+        sections
             .iter()
             .flat_map(|section| self.section_members(section, searching))
             .copied()
             .filter(|space| searching || self.sidebar_space_listed(*space))
-            .flat_map(|space| self.accordion_tabs(space, cx))
+            .flat_map(|space| self.accordion_tabs_in(space, cx, &listing))
             .collect()
     }
 
@@ -257,11 +259,12 @@ impl Workspace {
     /// Every workspace's tabs, for the palette, then this machine's
     /// sessions no tab holds, under the workspace the sidebar lists them in.
     pub(in super::super) fn palette_tabs(&self, cx: &App) -> Vec<TabRow> {
+        let listing = self.tab_listing(cx);
         let tabs = self
             .workspace_sidebar_order()
             .into_iter()
             .flat_map(|space| {
-                self.sidebar_tabs(space, cx)
+                self.sidebar_tabs_in(space, cx, &listing)
                     .into_iter()
                     .map(move |tab| (space, tab))
             })
@@ -269,7 +272,7 @@ impl Workspace {
                 id: tab.id,
                 title: tab.title.to_string(),
                 // The workspace it lists under, which may differ from the
-                // one it is stored in ([`Self::attributed_space`]).
+                // one it is stored in ([`Self::tab_listing`]).
                 workspace: self.spaces[space].name.clone(),
                 icon: tab.kind.icon(),
                 current: tab.shown,
