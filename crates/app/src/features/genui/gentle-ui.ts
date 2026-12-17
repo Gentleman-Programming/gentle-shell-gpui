@@ -2324,6 +2324,29 @@ export default function gentleUi(pi: ExtensionAPI) {
 	// Ids the agent closed on purpose: a late event for one stays rejected,
 	// unlike a review whose registry entry was merely lost (see the handler).
 	const closedSurfaces = new Set<string>();
+	// Review hunks whose delivered decision the agent later cleared (a patch
+	// with decision: null, asking again): a stale snapshot naming one must
+	// not resurrect it, unlike a restored review that never had one.
+	const resetHunks = new Set<string>();
+	const hunkKey = (id: string, hunk: string) => `${id}\0${hunk}`;
+	const reviewHunks = (spec: Json): Map<string, Json> => {
+		const hunks = new Map<string, Json>();
+		for (const file of (spec as { files?: Json[] }).files ?? [])
+			for (const hunk of (file.hunks as Json[] | undefined) ?? [])
+				if (typeof hunk.id === "string") hunks.set(hunk.id, hunk);
+		return hunks;
+	};
+	const noteResets = (id: string, before: Json, after: Json) => {
+		const afterHunks = reviewHunks(after);
+		for (const [hunkId, hunk] of reviewHunks(before)) {
+			const next = afterHunks.get(hunkId);
+			if (!next) continue;
+			if (hunk.decision !== undefined || hunk.comment !== undefined) {
+				if (next.decision === undefined && next.comment === undefined) resetHunks.add(hunkKey(id, hunkId));
+				else resetHunks.delete(hunkKey(id, hunkId));
+			}
+		}
+	};
 	const remember = (details: unknown) => {
 		if (!isObject(details) || typeof details.id !== "string" || details.id === "") return;
 		seen.add(details.id);
@@ -2331,6 +2354,8 @@ export default function gentleUi(pi: ExtensionAPI) {
 			surfaces.delete(details.id);
 			closedSurfaces.add(details.id);
 		} else {
+			const prev = surfaces.get(details.id);
+			if (prev?.kind === "review" && details.kind === "review") noteResets(details.id, prev.spec, details.spec as Json);
 			surfaces.set(details.id, details as unknown as Surface);
 			closedSurfaces.delete(details.id);
 		}
@@ -2340,6 +2365,7 @@ export default function gentleUi(pi: ExtensionAPI) {
 		for (const wait of [...waiting.values()]) wait.cancel("The session changed while waiting for the user's decisions.");
 		surfaces.clear();
 		closedSurfaces.clear();
+		resetHunks.clear();
 		pendingContext.clear();
 		seen.clear();
 		for (const entry of ctx.sessionManager.getBranch()) {
@@ -2460,6 +2486,8 @@ export default function gentleUi(pi: ExtensionAPI) {
 					spec: patch === undefined ? base : def.patch(base, patch),
 				};
 			}
+			const prevLive = surfaces.get(surface.id);
+			if (prevLive?.kind === "review" && surface.kind === "review") noteResets(surface.id, prevLive.spec, surface.spec);
 			surfaces.set(surface.id, surface);
 			closedSurfaces.delete(surface.id);
 			seen.add(surface.id);
@@ -2621,6 +2649,10 @@ export default function gentleUi(pi: ExtensionAPI) {
 			}
 			const changes = Array.isArray(event.changes) ? event.changes : [];
 			const html = current.kind === "html";
+			// A stale review event accepted below merges its named changes into
+			// the current spec instead of replacing it (see the version check).
+			let mergedSpec: Json | undefined;
+			let deliverChanges: unknown[] | undefined;
 			if (html) {
 				// A page doesn't edit its spec: what it says or shares is about the
 				// page as the agent last sent it, so no version check applies.
@@ -2634,25 +2666,91 @@ export default function gentleUi(pi: ExtensionAPI) {
 				// The same proposal under a newer version (restored or reopened
 				// unchanged) still takes the decisions made on it; a changed
 				// diff never does — the user reviews the new one and sends again.
-				let sameReview = false;
-				if (current.kind === "review") {
-					try {
-						sameReview = reviewDiff(normalizeReview(event.spec)) === reviewDiff(current.spec);
-					} catch {
-						sameReview = false;
-					}
-				}
-				if (!sameReview) {
+				// Only the named decision changes merge into the current spec:
+				// a stale snapshot must not replace decisions already committed
+				// on other hunks, resurrect one the agent cleared since, or
+				// deliver the same submission twice when a retry repeats one
+				// whose first answer was lost.
+				const reject = () =>
 					answer({
 						ok: false,
 						error: `The agent changed this ${def.noun} meanwhile (now v${current.version}); review your edits on it and send again.`,
 					});
+				let stale: Json | undefined;
+				if (current.kind === "review") {
+					try {
+						const normalized = normalizeReview(event.spec);
+						if (reviewDiff(normalized) === reviewDiff(current.spec)) stale = normalized;
+					} catch {
+						stale = undefined;
+					}
+				}
+				if (!stale) {
+					reject();
 					return;
 				}
+				const submittedHunks = reviewHunks(stale);
+				const currentHunks = reviewHunks(current.spec);
+				const named: string[] = [];
+				for (const c of changes) {
+					if (!isObject(c)) continue;
+					if (c.op === "decide" && typeof c.hunk === "string" && !named.includes(c.hunk)) named.push(c.hunk);
+					else if (c.op === "decide_all" && Array.isArray(c.hunks))
+						for (const h of c.hunks) if (typeof h === "string" && !named.includes(h)) named.push(h);
+				}
+				const fingerprint = (h: Json) => `${h.decision ?? ""} ${h.comment ?? ""}`;
+				const merged = clone(current.spec);
+				const mergedHunks = reviewHunks(merged);
+				const deliverable = new Set<string>();
+				let conflict = named.length === 0;
+				for (const hunkId of named) {
+					const submitted = submittedHunks.get(hunkId);
+					const existing = currentHunks.get(hunkId);
+					const target = mergedHunks.get(hunkId);
+					if (!submitted || !existing || !target) {
+						conflict = true;
+						break;
+					}
+					if (fingerprint(existing) === fingerprint(submitted)) continue;
+					if (
+						existing.decision !== undefined ||
+						existing.comment !== undefined ||
+						resetHunks.has(hunkKey(current.id, hunkId))
+					) {
+						conflict = true;
+						break;
+					}
+					if (submitted.decision === undefined) delete target.decision;
+					else target.decision = submitted.decision;
+					if (submitted.comment === undefined) delete target.comment;
+					else target.comment = submitted.comment;
+					deliverable.add(hunkId);
+				}
+				if (conflict) {
+					reject();
+					return;
+				}
+				if (deliverable.size === 0) {
+					// A repeat of a submission already delivered (its first
+					// answer lost): acknowledge it at the current version
+					// without delivering it again.
+					answer({ ok: true, current: current.version });
+					return;
+				}
+				mergedSpec = merged;
+				deliverChanges = changes.flatMap((c) => {
+					if (!isObject(c)) return [];
+					if (c.op === "decide" && typeof c.hunk === "string") return deliverable.has(c.hunk) ? [c] : [];
+					if (c.op === "decide_all" && Array.isArray(c.hunks)) {
+						const hunks = c.hunks.filter((h): h is string => typeof h === "string" && deliverable.has(h));
+						return hunks.length > 0 ? [{ ...c, hunks }] : [];
+					}
+					return [];
+				});
 			}
 			let spec: Json;
 			try {
-				spec = html ? current.spec : def.normalize(event.spec);
+				spec = html ? current.spec : (mergedSpec ?? def.normalize(event.spec));
 			} catch (error) {
 				answer({ ok: false, error: (error as Error).message });
 				return;
@@ -2672,7 +2770,7 @@ export default function gentleUi(pi: ExtensionAPI) {
 					...(shared ? [`Context the page shared: ${contextText(shared.change)}`] : []),
 				].join("\n");
 			} else if (current.kind === "review") {
-				content = `${reviewDecisions(surface, changes, note)}\n${summaryReview(surface)}`;
+				content = `${reviewDecisions(surface, deliverChanges ?? changes, note)}\n${summaryReview(surface)}`;
 				// A `wait: true` call gets the decisions as its result instead.
 				const wait = waiting.get(surface.id);
 				if (wait) {
@@ -2692,7 +2790,7 @@ export default function gentleUi(pi: ExtensionAPI) {
 			}
 			if (mode === "off") content += `\n${OFF_NOTE}`;
 			pi.sendMessage(
-				{ customType: EVENT_MESSAGE, display: true, content, details: { ...surface, changes, summary: said, note, baseVersion: current.version } },
+				{ customType: EVENT_MESSAGE, display: true, content, details: { ...surface, changes: deliverChanges ?? changes, summary: said, note, baseVersion: current.version } },
 				ctx.isIdle() ? { triggerTurn: true } : { deliverAs: "steer" },
 			);
 			answer({ ok: true, current: surface.version });

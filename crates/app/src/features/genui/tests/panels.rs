@@ -1103,6 +1103,7 @@ fn review_decisions_survive_a_lost_ui_and_send_once_it_is_restored(cx: &mut Test
         &host,
         1,
         Err("The agent no longer has the UI \"ui-review\" open (open: none).".into()),
+        cx,
     );
     assert_eq!(pending(&host, cx), 3);
     assert!(cx.debug_bounds("genui-panel-send-error").is_some());
