@@ -611,7 +611,8 @@ pub fn agent_home_for(choice: &Backend) -> Option<PathBuf> {
         choice,
         homes_of.as_ref(),
         || reported_home(choice),
-        |dir| dir.is_dir(),
+        // An I/O error (the share didn't answer) is unknown, not absence.
+        |dir| dir.try_exists().map(|found| found && dir.is_dir()),
     )
 }
 
@@ -630,7 +631,7 @@ fn agent_home_cached(
     choice: &Backend,
     homes_of: Option<&Backend>,
     named: impl FnOnce() -> Option<Option<String>>,
-    exists: impl Fn(&Path) -> bool,
+    exists: impl Fn(&Path) -> std::io::Result<bool>,
 ) -> Option<PathBuf> {
     if !matches!(choice, Backend::Wsl { .. }) || homes_of == Some(choice) {
         return None;
@@ -678,12 +679,13 @@ pub fn sessions_owner(choice: &Backend, own_home: bool, homes_of: Option<&Backen
 /// (`homes_of`) has a home of its own to find, the one its launcher names
 /// (`named`, as the distro spells it), when this computer reaches it.
 /// `Some(None)` when there is definitely none; `None` when the launcher's
-/// answer is unknown (`named` gave none: it couldn't run or finish).
+/// answer is unknown (`named` gave none: it couldn't run or finish) or the
+/// folder it names couldn't be checked (`exists` failed).
 fn agent_home_with(
     choice: &Backend,
     homes_of: Option<&Backend>,
     named: impl FnOnce() -> Option<Option<String>>,
-    exists: impl Fn(&Path) -> bool,
+    exists: impl Fn(&Path) -> std::io::Result<bool>,
 ) -> Option<Option<PathBuf>> {
     if !matches!(choice, Backend::Wsl { .. }) || homes_of == Some(choice) {
         return Some(None);
@@ -692,25 +694,63 @@ fn agent_home_with(
         return Some(None);
     };
     let host = PathBuf::from(choice.host_path(&dir));
-    Some(exists(&host).then_some(host))
+    let found = exists(&host).ok()?;
+    Some(found.then_some(host))
 }
 
 /// The agent home `choice`'s `gentle-shell --version` names, as `choice`
-/// spells it: `Some(None)` when it ran and exited without one (no
-/// `gentle-shell` there, a non-zero exit, no `home` line, or no launch at
-/// all for `choice`), `None` when it couldn't start or didn't finish within
-/// the timeout (a distro still booting): unknown. Run here rather than
-/// through `pi_rpc::version_output`, whose cache is per launcher program:
-/// every distro shares `wsl.exe`. Blocking.
+/// spells it ([`reported_home_with`]); `Some(None)` with no launch at all for
+/// `choice`. Asked as [`version_probe`] builds it, not through
+/// [`launch_spec`], which also copies the app's files for an agent into the
+/// backend: a copy that fails isn't an answer about the home. Run here rather
+/// than through `pi_rpc::version_output`, whose cache is per launcher
+/// program: every distro shares `wsl.exe`. Blocking.
 fn reported_home(choice: &Backend) -> Option<Option<String>> {
-    let Ok(spec) = launch_spec(choice, Path::new("/"), &[], &[]) else {
+    let Some(launch) = choice.launch("/") else {
         return Some(None);
     };
-    let mut command = spec.launcher_command(["--version"]);
-    command
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    let (ok, out) = pi_rpc::output_within(&mut command, Duration::from_secs(30))?;
+    let path = login_path(choice);
+    reported_home_with(own_shell(choice).as_deref(), || {
+        let argv = version_probe(launch, path.as_deref());
+        let (program, args) = argv.split_first()?;
+        let mut command = pi_rpc::command(program);
+        // This computer's PATH finds the launcher (wsl.exe); the backend's
+        // travels as an argument.
+        command
+            .args(args)
+            .env("PATH", pi_rpc::child_path())
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        pi_rpc::output_within(&mut command, Duration::from_secs(30))
+    })
+}
+
+/// The argv of `gentle-shell --version` through `launch` (a backend's, from
+/// its root folder) with its login PATH `path`, as an agent tab's launch
+/// starts it (`pi_rpc::remote_backend`) but without the files that launch
+/// gives every agent.
+fn version_probe(launch: Vec<String>, path: Option<&str>) -> Vec<String> {
+    let mut argv = launch;
+    argv.extend(["env", "GENTLE_SHELL_INTERACTIVE_HOST=1"].map(str::to_string));
+    argv.extend(path.map(|path| format!("PATH={path}")));
+    argv.extend(["gentle-shell", "--version"].map(str::to_string));
+    argv
+}
+
+/// [`reported_home`]'s rule, from where `gentle-shell` is on the backend's
+/// login PATH (`found`) and its `--version` (`run`: whether it succeeded, and
+/// its output): `Some(None)` when only Windows' install is visible there
+/// (not run: agents don't start it) or it ran and exited without one (a
+/// non-zero exit, no `home` line); `None` when it couldn't start or didn't
+/// finish within the timeout (a distro still booting): unknown.
+fn reported_home_with(
+    found: Option<&str>,
+    run: impl FnOnce() -> Option<(bool, String)>,
+) -> Option<Option<String>> {
+    if found.is_some_and(backend::is_windows_file) {
+        return Some(None);
+    }
+    let (ok, out) = run()?;
     Some(ok.then(|| backend::reported_agent_home(&out)).flatten())
 }
 
@@ -1010,7 +1050,8 @@ mod tests {
     /// spells it, and it is used when this computer reaches it. Otherwise
     /// (this computer, a command, the distro the app reads already, nothing
     /// named, a folder not there) there is definitely none; a launcher that
-    /// didn't run or finish leaves the answer unknown (`None`).
+    /// didn't run or finish, or a folder this computer couldn't check, leaves
+    /// the answer unknown (`None`).
     #[test]
     fn only_another_wsl_distro_has_its_own_agent_home() {
         let ubuntu = Backend::Wsl {
@@ -1018,7 +1059,7 @@ mod tests {
         };
         let named = || Some(Some("/home/me/.gentle-shell/agent".to_string()));
         let there = PathBuf::from(r"\\wsl.localhost\Ubuntu\home\me\.gentle-shell\agent");
-        let exists = |path: &Path| path == there;
+        let exists = |path: &Path| Ok(path == there);
         assert_eq!(
             agent_home_with(&ubuntu, None, named, exists),
             Some(Some(there.clone()))
@@ -1038,7 +1079,17 @@ mod tests {
             agent_home_with(&ubuntu, None, || Some(None), exists),
             Some(None)
         );
-        assert_eq!(agent_home_with(&ubuntu, None, named, |_| false), Some(None));
+        assert_eq!(
+            agent_home_with(&ubuntu, None, named, |_| Ok(false)),
+            Some(None)
+        );
+        // The share failed while the folder was checked: unknown, not none.
+        assert_eq!(
+            agent_home_with(&ubuntu, None, named, |_| Err(std::io::Error::other(
+                "the share didn't answer"
+            ))),
+            None
+        );
         assert_eq!(agent_home_with(&ubuntu, None, || None, exists), None);
         for other in [
             Backend::Local,
@@ -1051,6 +1102,83 @@ mod tests {
                 Some(None)
             );
         }
+    }
+
+    /// A distro's agent home is asked with `gentle-shell --version` alone,
+    /// through the distro's launch with its login PATH: nothing the app gives
+    /// an agent (its instructions, its extensions) is copied in for it, so a
+    /// copy that fails can't turn into an answer, and no copy (up to
+    /// [`COPY_TIMEOUT`] each) runs outside the probe's own time limits.
+    #[test]
+    fn the_agent_home_probe_stages_nothing() {
+        let ubuntu = Backend::Wsl {
+            distro: "Ubuntu".into(),
+        };
+        let argv = version_probe(ubuntu.launch("/").unwrap(), Some("/usr/bin:/bin"));
+        assert!(
+            !argv.iter().any(|arg| arg == "--extension"
+                || arg == "--append-system-prompt"
+                || arg.contains(".cache/gentle-shell-gpui")),
+            "staged files in {argv:?}"
+        );
+        assert_eq!(
+            argv,
+            [
+                "wsl.exe",
+                "-d",
+                "Ubuntu",
+                "--cd",
+                "/",
+                "--exec",
+                "env",
+                "GENTLE_SHELL_INTERACTIVE_HOST=1",
+                "PATH=/usr/bin:/bin",
+                "gentle-shell",
+                "--version",
+            ]
+        );
+        assert_eq!(
+            &version_probe(ubuntu.launch("/").unwrap(), None)[6..],
+            [
+                "env",
+                "GENTLE_SHELL_INTERACTIVE_HOST=1",
+                "gentle-shell",
+                "--version"
+            ]
+        );
+    }
+
+    /// What a distro's `gentle-shell --version` says about its agent home:
+    /// only Windows' `gentle-shell` visible there (never run), a non-zero exit
+    /// or no `home` line are definitely none; a probe that couldn't start or
+    /// finish is unknown, asked again after the cooldown.
+    #[test]
+    fn only_a_completed_probe_says_a_distro_has_no_agent_home() {
+        let windows = Some("/mnt/c/Users/me/AppData/Roaming/npm/gentle-shell");
+        assert_eq!(
+            reported_home_with(windows, || panic!("ran Windows' gentle-shell")),
+            Some(None)
+        );
+        let own = Some("/home/me/.local/bin/gentle-shell");
+        assert_eq!(reported_home_with(own, || None), None);
+        assert_eq!(reported_home_with(None, || None), None);
+        assert_eq!(
+            reported_home_with(own, || Some((false, String::new()))),
+            Some(None)
+        );
+        assert_eq!(
+            reported_home_with(own, || Some((true, "gentle-shell 4.7.0\n".into()))),
+            Some(None)
+        );
+        assert_eq!(
+            reported_home_with(own, || {
+                Some((
+                    true,
+                    "gentle-shell 4.7.0\nhome isolated /home/me/.gentle-shell/agent\n".into(),
+                ))
+            }),
+            Some(Some("/home/me/.gentle-shell/agent".into()))
+        );
     }
 
     /// A home's `sessionDir` reads with the rules of the backend whose home it
@@ -1093,7 +1221,7 @@ mod tests {
         let asked = AtomicUsize::new(0);
         for _ in 0..3 {
             let answer =
-                agent_home_cached(&cache, &ubuntu, None, || asking(None, &asked), |_| true);
+                agent_home_cached(&cache, &ubuntu, None, || asking(None, &asked), |_| Ok(true));
             assert_eq!(answer, None);
         }
         assert_eq!(
@@ -1109,17 +1237,29 @@ mod tests {
                 &ubuntu,
                 None,
                 || asking(Some(None), &asked),
-                |_| true,
+                |_| Ok(true),
             );
             assert_eq!(answer, None);
         }
         assert_eq!(asked.load(Ordering::SeqCst), 1, "a definite none is kept");
         assert_eq!(
-            agent_home_cached(&cache, &ubuntu, Some(&ubuntu), || panic!("asked"), |_| true),
+            agent_home_cached(
+                &cache,
+                &ubuntu,
+                Some(&ubuntu),
+                || panic!("asked"),
+                |_| Ok(true)
+            ),
             None
         );
         assert_eq!(
-            agent_home_cached(&cache, &Backend::Local, None, || panic!("asked"), |_| true),
+            agent_home_cached(
+                &cache,
+                &Backend::Local,
+                None,
+                || panic!("asked"),
+                |_| Ok(true)
+            ),
             None
         );
         cache.forget();
@@ -1127,7 +1267,7 @@ mod tests {
         let found = || asking(Some(Some("/home/me/.gentle-shell/agent".into())), &asked);
         for _ in 0..2 {
             assert_eq!(
-                agent_home_cached(&cache, &ubuntu, None, found, |_| true),
+                agent_home_cached(&cache, &ubuntu, None, found, |_| Ok(true)),
                 Some(PathBuf::from(
                     r"\\wsl.localhost\Ubuntu\home\me\.gentle-shell\agent"
                 ))
