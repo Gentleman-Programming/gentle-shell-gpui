@@ -370,7 +370,8 @@ impl Workspace {
                         } else {
                             this.reveal_pane(pane, window, cx);
                         }
-                    })),
+                    }))
+                    .test_support(),
                 );
             }
             for info in detached {
@@ -549,7 +550,7 @@ impl Workspace {
     }
 
     /// One of this machine's detached sessions as a row.
-    pub(super) fn detached_row(&self, d: &Detached, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(super) fn detached_row(&self, d: &Detached, cx: &mut Context<Self>) -> impl IntoElement {
         self.remote_session_row(
             format!("here-{}", d.at.session),
             d.at.clone(),
@@ -590,7 +591,7 @@ impl Workspace {
         sessions: usize,
         can_terminal: bool,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> impl IntoElement {
         let address = saved.address();
         let (status, why) = match connection {
             MachineState::Connecting => ("settings.remote.machines.connecting", None),
@@ -639,6 +640,9 @@ impl Workspace {
             // degenerate there already, its two rows sharing state like
             // everything else.
             .id(SharedString::from(format!("sidebar-machine-{fingerprint}")))
+            .role(Role::Button)
+            .aria_label(saved.name.clone())
+            .aria_toggled(selected.into())
             .debug_selector(|| format!("sidebar-machine-{ix}"))
             .flex_none()
             .w_full()
@@ -861,12 +865,15 @@ impl Workspace {
                         ),
                 )
             })
+            .test_support()
     }
 
-    fn add_machine_action(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn add_machine_action(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tip = language::text(cx, "workspace.machines.add");
         h_flex()
             .id("sidebar-add-machine")
+            .role(Role::Button)
+            .aria_label(tip.clone())
             .flex_none()
             .size(rems(22. / 16.))
             .justify_center()
@@ -882,6 +889,7 @@ impl Workspace {
                 this.open_remote_access(window, cx)
             }))
             .child(Icon::new(IconName::Plus).xsmall().text_color(ui::muted()))
+            .test_support()
     }
 
     fn detached_terminal_row(
@@ -889,7 +897,7 @@ impl Workspace {
         machine: &str,
         info: TerminalInfo,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> impl IntoElement {
         let fingerprint = machine.to_owned();
         let terminal = info.terminal.clone();
         let label = format!("{} · {}", info.cwd, terminal).into();
@@ -925,6 +933,7 @@ impl Workspace {
                 cx,
             );
         }))
+        .test_support()
     }
 
     fn terminal_row(
@@ -938,6 +947,9 @@ impl Workspace {
         let close_tip = language::text(cx, "terminal.relay.end");
         h_flex()
             .id(id)
+            .role(Role::Button)
+            .aria_label(label.clone())
+            .aria_toggled(shown.into())
             .h(rems(ROW / 16.))
             .min_w_0()
             .gap_1p5()
@@ -963,6 +975,8 @@ impl Workspace {
             .child(
                 h_flex()
                     .id("close-relay-terminal")
+                    .role(Role::Button)
+                    .aria_label(close_tip.clone())
                     .debug_selector(|| "close-relay-terminal".into())
                     .flex_none()
                     .size(rems(18. / 16.))
@@ -976,7 +990,8 @@ impl Workspace {
                         cx.stop_propagation();
                         end(this, window, cx);
                     }))
-                    .child(Icon::new(IconName::X).xsmall()),
+                    .child(Icon::new(IconName::X).xsmall())
+                    .test_support(),
             )
     }
 
@@ -998,7 +1013,7 @@ impl Workspace {
         status: Option<SessionStatus>,
         folder: Option<&str>,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> impl IntoElement {
         let pane = self.remote_session_pane(&at.machine, &at.session, cx);
         let open = pane.is_some();
         let shown = pane.is_some()
@@ -1044,6 +1059,9 @@ impl Workspace {
         let (machine, session) = (at.machine.clone(), at.session.clone());
         h_flex()
             .id(SharedString::from(format!("sidebar-remote-session-{key}")))
+            .role(Role::Button)
+            .aria_label(title.clone())
+            .aria_toggled(shown.into())
             .flex_none()
             .w_full()
             .h(rems(ROW / 16.))
@@ -1085,6 +1103,8 @@ impl Workspace {
                     .id(SharedString::from(format!(
                         "sidebar-close-remote-session-{key}"
                     )))
+                    .role(Role::Button)
+                    .aria_label(close_tip.clone())
                     .flex_none()
                     .size(rems(18. / 16.))
                     .flex()
@@ -1106,8 +1126,10 @@ impl Workspace {
                             window.push_notification(Notification::error(why), cx);
                         }
                     }))
-                    .child(Icon::new(IconName::X).xsmall()),
+                    .child(Icon::new(IconName::X).xsmall())
+                    .test_support(),
             )
+            .test_support()
     }
 }
 

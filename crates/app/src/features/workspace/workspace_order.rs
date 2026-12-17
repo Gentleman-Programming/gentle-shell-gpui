@@ -27,7 +27,10 @@
 //! next paint freezes the new setting's order — and outlives the `hover(false)` gpui reports when a
 //! drag starts — and the one a drag that started elsewhere never
 //! reports, engaged as its move brings it over the panel — until the
-//! drag ends; the one a popup's occlusion reports is held pending —
+//! drag ends, a mouse-up over the panel holding its leave pending,
+//! settled against where the pointer really is each frame, because the
+//! hover state gpui kept false through the drag may never report the
+//! leave; the one a popup's occlusion reports is held pending —
 //! through a handover to another occluder (the menu's Badge… to the
 //! picker, Delete to the confirm dialog) included — and settled against
 //! where the pointer really is, again each frame while it stays held. A
@@ -347,7 +350,14 @@ impl Workspace {
 
     /// The drag over the sidebar ended, the mouse going up `over` it or
     /// outside: outside, the fresh order applies, the leave the drag had
-    /// reported; over it the freeze holds until the pointer leaves.
+    /// reported; over it the freeze holds until the pointer leaves. The
+    /// mouse-up alone cannot say the pointer is really there — gpui's
+    /// own hover state for the panel was false throughout the drag, so a
+    /// mouse move that already lands outside reports no leave — so it
+    /// holds a pending leave instead, settled against where the pointer
+    /// really is on each frame
+    /// ([`Self::workspace_order_settled_leave`]) until a genuine hover
+    /// or leave reports the pointer.
     pub(super) fn workspace_order_drag_ended(&mut self, over: bool, cx: &mut Context<Self>) {
         let dragging = self.workspace_order_view.drag_active()
             || self
@@ -371,6 +381,9 @@ impl Workspace {
         self.note_machine_freezes(cx);
         if moved {
             cx.notify();
+        }
+        if over && self.workspace_order_view.holds() {
+            self.workspace_order_leave_pending = true;
         }
     }
 
@@ -475,8 +488,9 @@ impl Workspace {
         }
     }
 
-    /// Settle a leave an occluder swallowed against where the pointer
-    /// really is — the panel's painted bounds against `position`.
+    /// Settle a leave an occluder swallowed — or one a drag's mouse-up
+    /// held — against where the pointer really is: the panel's painted
+    /// bounds against `position`.
     /// Outside them it applies at once: no hover arrives for a pointer
     /// that already left, so the held leave is the only one that will.
     /// Inside them it stays held: the freeze keeps holding — the pointer
