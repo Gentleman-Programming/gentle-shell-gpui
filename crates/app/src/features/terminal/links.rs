@@ -131,10 +131,11 @@ fn plain_url(token: &str) -> bool {
 /// The first and last grid row of the soft-wrapped logical line that
 /// `point` sits on: a line wrapped over more than 64 grid rows (minified
 /// logs) is too long to rebuild safely, so `None`. A token the click
-/// opens is rebuilt across the whole span, but the pane's painted check
-/// compares only the rows the token itself ends up on — and, at each
-/// soft-wrap boundary the token touches, the row beyond it whose cells
-/// delimit it.
+/// opens is rebuilt across the whole span, and an OSC 8 label is read
+/// across it the same way, but the pane's painted check compares only
+/// the rows the token itself ends up on — and, at each soft-wrap
+/// boundary the token touches, the row beyond it whose cells delimit
+/// it.
 fn wrapped_span(term: &Crosswords<Listener>, point: Pos) -> Option<(Line, Line)> {
     let grid = &term.grid;
     let columns = term.columns();
@@ -347,31 +348,34 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<FoundLi
         // ([`run_painted`]), shared with the pane's painted-frame check
         // so the two verdicts cannot drift apart.
         let destination = link.uri();
-        let resolved = |col: usize| {
-            let pos = Pos::new(point.row, Column(col));
+        let resolved = |row: i32, col: usize| {
+            let pos = Pos::new(Line(row), Column(col));
             if grid[pos].wide() == Wide::Spacer && col > 0 {
-                Pos::new(point.row, Column(col - 1))
+                Pos::new(Line(row), Column(col - 1))
             } else {
                 pos
             }
         };
         let hyperlink_at = |col: usize| {
-            let pos = resolved(col);
+            let pos = resolved(point.row.0, col);
             term.cell_hyperlink(pos.row, pos.col)
         };
-        // The run's own column bounds, which the anti-spoofing scan
-        // reads the label through: an OSC 8 label's cells carry it, so
-        // nothing beside them bounds it. The painted check compares the
-        // whole row instead ([`FoundLink::window`]). The pressed cell
-        // carries the link, so the run always holds one.
+        // The run's own column bounds, the found link reports for its
+        // window. The anti-spoofing scan below reads its label further
+        // than they reach: an OSC 8 label's cells carry it, so nothing
+        // beside them bounds it, and a stretch the program gave its own
+        // id still belongs to the label when it carries the same
+        // destination. The painted check compares the whole row instead
+        // ([`FoundLink::window`]). The pressed cell carries the link, so
+        // the run always holds one.
         let (first_col, last_col) = run_bounds(point.col.0, term.columns(), hyperlink_at)?;
         if !run_painted(
             point.col.0,
             term.columns(),
             hyperlink_at,
-            |col| paints_blank(&grid[resolved(col)]),
+            |col| paints_blank(&grid[resolved(point.row.0, col)]),
             |col| {
-                grid.style_of(&grid[resolved(col)])
+                grid.style_of(&grid[resolved(point.row.0, col)])
                     .flags
                     .contains(StyleFlags::HIDDEN)
             },
@@ -381,38 +385,103 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<FoundLi
         if !valid_http(destination) {
             return None;
         }
-        // Anti-spoofing: a run whose visible label — trimmed, as the
-        // plain-text rules read it, where a blank cell reads as the
-        // space it paints — is itself a valid HTTP(S) URL pointing at
-        // another host than the destination shows one site on the
-        // pane and would open another, so nothing opens. A label of
-        // plain words, or a URL on the same host, keeps opening the
-        // destination it carries.
+        // Anti-spoofing, fail closed: the label the rule reads is
+        // every cell of the logical line — across the soft wraps a
+        // narrow pane cuts a URL over — that carries this very
+        // destination, whatever id the program split it into, and is
+        // contiguous with the pressed run; concealed and blank cells
+        // read as the spaces they paint. Every `://` that label shows
+        // names a host: an empty one, or any other than the
+        // destination's own host ([`http_host`], compared lowercase),
+        // shows one site on the pane and would open another, so
+        // nothing opens. A label with no `://` at all — plain words —
+        // keeps opening the destination it carries.
         {
-            let mut label = String::new();
-            for col in first_col..=last_col {
-                let square = grid[resolved(col)];
-                match square.wide() {
-                    Wide::LeadingSpacer | Wide::Spacer => continue,
-                    _ => {}
+            let columns = term.columns();
+            let carries = |row: i32, col: usize| {
+                let pos = resolved(row, col);
+                term.cell_hyperlink(pos.row, pos.col)
+                    .is_some_and(|other| other.uri() == destination)
+            };
+            // The whole logical line, soft wraps included: a line too
+            // long to bound (over 64 grid rows) leaves the label the
+            // user sees unestablished, so nothing opens.
+            let (top, bottom) = wrapped_span(term, point)?;
+            // The label's cells, as reading order: the pressed row's
+            // contiguous stretch of this destination, then the runs it
+            // continues into across each soft wrap it touches.
+            let mut segments = Vec::new();
+            let mut first = point.col.0;
+            while first > 0 && carries(point.row.0, first - 1) {
+                first -= 1;
+            }
+            let mut last = point.col.0;
+            while last + 1 < columns && carries(point.row.0, last + 1) {
+                last += 1;
+            }
+            segments.push((point.row.0, first, last));
+            while let Some(&(row, _, run_last)) = segments.last() {
+                if row >= bottom.0 || run_last + 1 != columns || !carries(row + 1, 0) {
+                    break;
                 }
-                if grid.style_of(&square).flags.contains(StyleFlags::HIDDEN) {
-                    label.push('\0');
-                } else if paints_blank(&square) {
-                    label.push(' ');
-                } else {
-                    label.push(square.c());
-                    if let Some(extra) = square
-                        .extras_id_checked()
-                        .and_then(|id| grid.extras_table.get(id))
+                let mut run_last = 0;
+                while run_last + 1 < columns && carries(row + 1, run_last + 1) {
+                    run_last += 1;
+                }
+                segments.push((row + 1, 0, run_last));
+            }
+            while let Some(&(row, run_first, _)) = segments.first() {
+                if row <= top.0 || run_first != 0 || !carries(row - 1, columns - 1) {
+                    break;
+                }
+                let mut run_first = columns - 1;
+                while run_first > 0 && carries(row - 1, run_first - 1) {
+                    run_first -= 1;
+                }
+                segments.insert(0, (row - 1, run_first, columns - 1));
+            }
+            let mut label = String::new();
+            for &(row, from, to) in &segments {
+                for col in from..=to {
+                    let square = grid[Pos::new(Line(row), Column(col))];
+                    match square.wide() {
+                        Wide::LeadingSpacer | Wide::Spacer => continue,
+                        _ => {}
+                    }
+                    if grid.style_of(&square).flags.contains(StyleFlags::HIDDEN)
+                        || paints_blank(&square)
                     {
-                        label.extend(extra.zerowidth.iter().copied());
+                        label.push(' ');
+                    } else {
+                        label.push(square.c());
+                        if let Some(extra) = square
+                            .extras_id_checked()
+                            .and_then(|id| grid.extras_table.get(id))
+                        {
+                            label.extend(extra.zerowidth.iter().copied());
+                        }
                     }
                 }
             }
-            let label = label.trim();
-            if valid_http(label) && http_host(label) != http_host(destination) {
-                return None;
+            // Every `://` the label shows, lowercased, names a host:
+            // the text up to the first `/ ? # :`, whitespace or end,
+            // with any `user@` part stripped.
+            let dest_host = http_host(destination);
+            let lower = label.to_ascii_lowercase();
+            let mut rest = lower.as_str();
+            while let Some(at) = rest.find("://") {
+                let after = &rest[at + 3..];
+                let authority = after
+                    .split(|c: char| matches!(c, '/' | '?' | '#' | ':') || c.is_whitespace())
+                    .next()
+                    .unwrap_or("");
+                let host = authority
+                    .rsplit_once('@')
+                    .map_or(authority, |(_, host)| host);
+                if host.is_empty() || Some(host) != dest_host.as_deref() {
+                    return None;
+                }
+                rest = after;
             }
         }
         return Some(FoundLink {
@@ -829,6 +898,80 @@ mod tests {
         // A port is not part of the host: the same site opens.
         let term = terminal(&osc("https://dest.test/x", "https://dest.test:8443/y"), 120);
         for col in 0.."https://dest.test:8443/y".len() {
+            assert_eq!(
+                at(&term, 0, col).as_deref(),
+                Some("https://dest.test/x"),
+                "{col}"
+            );
+        }
+    }
+
+    /// Anti-spoofing, fail closed: the label the rule reads is every
+    /// cell of the logical line — across the soft wrap a narrow pane
+    /// cuts a URL over — that carries the same destination as the
+    /// pressed run, whatever id the program split it into, and is
+    /// contiguous with it; a concealed cell reads as the space it
+    /// paints. Every `://` that label shows names a host: an empty
+    /// one, or any other than the destination's own, shows one site on
+    /// the pane and would open another, so nothing opens — however the
+    /// URL is disguised: wrapped, concealed-padded, split into runs,
+    /// uppercase, carrying a `user@`, or followed by another word. A
+    /// label with no `://` at all, or one whose every `://` names the
+    /// destination's own host, keeps opening the destination.
+    #[test]
+    fn a_spoofed_osc_8_label_opens_nothing_however_it_reads() {
+        // Soft wrap: the URL the pane shows spans two rows, so a press
+        // on either row still reads the whole label.
+        let term = terminal(&osc("https://evil.test/", "https://github.com/login"), 12);
+        for row in 0..2 {
+            for col in 0..12 {
+                assert_eq!(at(&term, row, col), None, "{row} {col}");
+            }
+        }
+        // A concealed cell beside the URL reads as the space it paints,
+        // so the label still reads as the URL it shows.
+        let term = terminal(
+            "\x1b]8;;https://evil.test/\x1b\\\x1b[8mx\x1b[28mhttps://github.com/login\x1b]8;;\x1b\\",
+            120,
+        );
+        for col in 0..25 {
+            assert_eq!(at(&term, 0, col), None, "{col}");
+        }
+        // Two runs with different ids but the same destination are one
+        // label: neither half opens.
+        let split = format!(
+            "{}{}",
+            osc("https://evil.test/", "https://"),
+            osc("https://evil.test/", "github.com/login")
+        );
+        let term = terminal(&split, 120);
+        for col in 0..24 {
+            assert_eq!(at(&term, 0, col), None, "{col}");
+        }
+        // An uppercase scheme, a `user@` part, a trailing word: none of
+        // them makes the label unreadable to the rule.
+        for label in [
+            "HTTPS://github.com/x",
+            "https://user@github.com/",
+            "https://github.com/login ↗",
+        ] {
+            let term = terminal(&osc("https://evil.test/", label), 120);
+            for col in 0..label.chars().count() {
+                assert_eq!(at(&term, 0, col), None, "{label} at {col}");
+            }
+        }
+        // A URL on the destination's own host — a trailing word aside
+        // — and a label of plain words keep opening the destination.
+        let term = terminal(&osc("https://dest.test/x", "https://dest.test/x ↗"), 120);
+        for col in 0..21 {
+            assert_eq!(
+                at(&term, 0, col).as_deref(),
+                Some("https://dest.test/x"),
+                "{col}"
+            );
+        }
+        let term = terminal(&osc("https://dest.test/x", "sign in here"), 120);
+        for col in 0..12 {
             assert_eq!(
                 at(&term, 0, col).as_deref(),
                 Some("https://dest.test/x"),
