@@ -8916,9 +8916,16 @@ fn every_agent_is_told_its_servers_state_folder_absolute() {
     client
         .send(&relay::request(&session, "p1", json!({"type": "env"})))
         .unwrap();
+    // Absolute, and the server's own folder: on macOS the temporary folder
+    // is reached through a symlink, so both sides are resolved first.
+    let dir = next(&client, "response")["record"]["data"]["dir"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(Path::new(&dir).is_absolute(), "{dir}");
     assert_eq!(
-        next(&client, "response")["record"]["data"]["dir"],
-        scratch.0.join("state").to_str().unwrap()
+        std::fs::canonicalize(&dir).unwrap(),
+        std::fs::canonicalize(scratch.0.join("state")).unwrap()
     );
 }
 

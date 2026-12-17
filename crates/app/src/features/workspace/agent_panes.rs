@@ -1212,7 +1212,9 @@ mod tests {
     }
 
     /// This machine's agent's panes are this computer's whatever new tabs
-    /// run on: its terminal is a shell here and its agent starts here.
+    /// run on: its terminal is a shell here and its agent starts here. Unix
+    /// only, as the isolated child process it saves the backend in.
+    #[cfg(unix)]
     #[gpui_kit::test]
     fn this_machines_agent_gets_panes_of_this_computer_whatever_new_tabs_run_on(
         cx: &mut TestAppContext,
