@@ -588,7 +588,10 @@ impl ProfilesView {
         self.backend = Backend::Unserved { support, up };
         self.loading = false;
         self.error = Some(match failure {
-            Some(failure) if key == UNSERVED => format!("{} {reason}", failure.message()),
+            Some(failure) if key == UNSERVED => format!(
+                "{} {reason}",
+                failure.message(&|key| language::text(cx, key))
+            ),
             _ => reason,
         });
         self.sync_busy();
@@ -677,7 +680,7 @@ impl ProfilesView {
                     // A `config_changed` (or a gap) reloads what moved.
                     let read = self.with_remote(cx, |remote, port| remote.changed(port, &changes));
                     if let Some(Err(failure)) = read {
-                        self.say(failure.message(), Tone::Bad);
+                        self.say(failure.message(&|key| language::text(cx, key)), Tone::Bad);
                     }
                 }
                 self.sync_busy();
@@ -840,10 +843,10 @@ impl ProfilesView {
                     self.error = Some(format!(
                         "{} {}",
                         language::text(cx, "profiles.error.cannot_open_prefix"),
-                        failure.message()
+                        failure.message(&|key| language::text(cx, key))
                     ));
                 } else {
-                    self.say(failure.message(), Tone::Bad);
+                    self.say(failure.message(&|key| language::text(cx, key)), Tone::Bad);
                 }
             }
             _ => {}
@@ -868,7 +871,7 @@ impl ProfilesView {
                 format!(
                     "{} {}",
                     language::text(cx, "profiles.error.not_saved_prefix"),
-                    failure.message()
+                    failure.message(&|key| language::text(cx, key))
                 ),
                 Tone::Bad,
             ),
@@ -899,7 +902,7 @@ impl ProfilesView {
                             "{}{store}{} {}",
                             language::text(cx, "profiles.error.reread_prefix"),
                             language::text(cx, "profiles.error.reread_mid"),
-                            failure.message()
+                            failure.message(&|key| language::text(cx, key))
                         ),
                         Tone::Bad,
                     );
@@ -943,14 +946,14 @@ impl ProfilesView {
                     self.error = Some(format!(
                         "{} {}",
                         language::text(cx, "profiles.error.could_not_create_prefix"),
-                        failure.message()
+                        failure.message(&|key| language::text(cx, key))
                     ));
                 } else {
                     self.say(
                         format!(
                             "{} {}",
                             language::text(cx, "profiles.error.not_saved_prefix"),
-                            failure.message()
+                            failure.message(&|key| language::text(cx, key))
                         ),
                         Tone::Bad,
                     );
@@ -968,7 +971,11 @@ impl ProfilesView {
                     language::text(cx, "profiles.error.not_applied")
                 };
                 self.say(
-                    format!("\"{}\" {verdict}: {}", request.profile, failure.message()),
+                    format!(
+                        "\"{}\" {verdict}: {}",
+                        request.profile,
+                        failure.message(&|key| language::text(cx, key))
+                    ),
                     Tone::Bad,
                 );
             }
@@ -991,7 +998,7 @@ impl ProfilesView {
         self.say(
             format!(
                 "{} {}",
-                failure.message(),
+                failure.message(&|key| language::text(cx, key)),
                 language::text(cx, "profiles.error.fallback_suffix")
             ),
             Tone::Info,

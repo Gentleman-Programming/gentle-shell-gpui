@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use gentle_core::genui::live::{
     self, COMMAND_TIMEOUT, Consent, Decision, Gate, Live, OUTPUT_CAP, Source,
 };
+use gentle_core::locale;
 use gentle_core::tools::TodoTask;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
@@ -101,20 +102,23 @@ impl LiveState {
             && self.gate.as_ref().is_none_or(Gate::may_run)
     }
 
-    /// The header's "Live · …".
-    pub fn label(&self) -> String {
+    /// The header's "Live · …", in the language `text` reads.
+    pub fn label(&self, text: &dyn Fn(&'static str) -> String) -> String {
         let state = match self.gate.as_ref().map(Gate::consent) {
-            Some(Consent::Ask) => "waiting for your OK".to_string(),
-            Some(Consent::Denied) => "not allowed".to_string(),
-            _ if self.paused => "paused".to_string(),
-            _ if self.error.is_some() => "failed".to_string(),
+            Some(Consent::Ask) => text("genui.live.state_ask"),
+            Some(Consent::Denied) => text("genui.live.state_denied"),
+            _ if self.paused => text("genui.live.state_paused"),
+            _ if self.error.is_some() => text("genui.live.state_failed"),
             _ => match self.updated {
-                Some(at) => format!("updated {}", live::ago(at.elapsed().as_secs())),
-                None if self.reading => "reading…".to_string(),
-                None => "waiting for data".to_string(),
+                Some(at) => locale::fill(
+                    &text("genui.live.state_updated"),
+                    &[("ago", &live::ago(at.elapsed().as_secs(), text))],
+                ),
+                None if self.reading => text("genui.live.state_reading"),
+                None => text("genui.live.state_waiting"),
             },
         };
-        format!("Live · {state}")
+        locale::fill(&text("genui.live.chip"), &[("state", &state)])
     }
 }
 
@@ -451,7 +455,7 @@ impl PanelView {
             return;
         }
         let Some(workspace) = workspace else {
-            state.error = Some("no workspace folder to read from".into());
+            state.error = Some(language::text(cx, "genui.live.no_workspace"));
             return;
         };
         let (source, spec) = (state.spec.source, state.spec.clone());
@@ -623,7 +627,7 @@ impl PanelView {
                         .text_size(rems(11. / 16.))
                         .text_color(color)
                         .child(Icon::new(IconName::Activity).xsmall())
-                        .child(state.label())
+                        .child(state.label(&|key| language::text(cx, key)))
                         .tooltip(move |window, cx| {
                             gpui_kit::component::tooltip::Tooltip::new(tip.clone())
                                 .build(window, cx)
@@ -790,5 +794,76 @@ fn source_text(live: &Live) -> String {
         (Source::GitLog, _) => format!("git log, every {} s", live.interval),
         (Source::Command, Some(c)) => format!("{}, every {} s", c.cmd, live.interval),
         (Source::Command, None) => "a command".into(),
+    }
+}
+
+#[cfg(test)]
+mod label_tests {
+    use gentle_core::genui::live::Live;
+    use gentle_core::locale::{Catalog, LANGUAGES};
+    use serde_json::json;
+
+    use super::{HashSet, LiveState};
+
+    fn state() -> LiveState {
+        let live = Live::parse(&json!("jobs")).expect("a pushed source");
+        LiveState::new(live, &HashSet::new())
+    }
+
+    fn lookup(code: &'static str) -> impl Fn(&'static str) -> String {
+        let catalog = Catalog::builtin();
+        move |key| catalog.text(code, key).to_string()
+    }
+
+    #[test]
+    fn the_chip_reads_in_english_as_before() {
+        let en = lookup("en");
+        let mut s = state();
+        assert_eq!(s.label(&en), "Live · waiting for data");
+        s.reading = true;
+        assert_eq!(s.label(&en), "Live · reading…");
+        s.paused = true;
+        assert_eq!(s.label(&en), "Live · paused");
+        s.paused = false;
+        s.error = Some("x".into());
+        assert_eq!(s.label(&en), "Live · failed");
+    }
+
+    #[test]
+    fn the_chip_reads_in_spanish() {
+        let es = lookup("es");
+        let mut s = state();
+        assert_eq!(s.label(&es), "En vivo · esperando datos");
+        s.updated = Some(std::time::Instant::now());
+        assert_eq!(s.label(&es), "En vivo · actualizado ahora mismo");
+    }
+
+    #[test]
+    fn every_live_text_is_written_in_every_language() {
+        for language in LANGUAGES {
+            let text = lookup(language.code());
+            let mut s = state();
+            let mut seen = vec![s.label(&text)];
+            s.reading = true;
+            seen.push(s.label(&text));
+            s.updated = Some(std::time::Instant::now());
+            seen.push(s.label(&text));
+            s.paused = true;
+            seen.push(s.label(&text));
+            s.paused = false;
+            s.error = Some("x".into());
+            seen.push(s.label(&text));
+            for key in [
+                "genui.live.state_ask",
+                "genui.live.state_denied",
+                "genui.live.no_workspace",
+            ] {
+                seen.push(text(key));
+            }
+            for line in seen {
+                assert!(!line.contains("genui."), "{}: {line}", language.code());
+                assert!(!line.contains('{'), "{}: {line}", language.code());
+            }
+        }
     }
 }

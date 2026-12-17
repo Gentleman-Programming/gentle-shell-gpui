@@ -7,7 +7,6 @@
 //! (`features/session/attachments.rs`), which calls this module.
 
 use std::borrow::Cow;
-use std::fmt;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -71,40 +70,39 @@ pub enum Rejection {
     },
 }
 
-impl fmt::Display for Rejection {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Folder { name } => write!(f, "{name} is a folder; attach files instead."),
-            Self::Unsupported { name } => {
-                write!(
-                    f,
-                    "{name} is not a PNG, JPEG, GIF, WebP, BMP or TIFF image."
-                )
-            }
-            Self::TooLarge { name, bytes } => write!(
-                f,
-                "{name} is {:.1} MB; images must be 20 MB or smaller.",
-                *bytes as f64 / (1024.0 * 1024.0)
-            ),
-            Self::Unreadable { name, error } => write!(f, "Could not read {name}: {error}"),
-            Self::LineBreak { name } => {
-                write!(
-                    f,
-                    "{name} has a line break in its path; rename it to attach it."
-                )
-            }
+impl Rejection {
+    /// The warning this refusal gives, in the words `text` looks up by
+    /// catalog key (the interface's language).
+    pub fn message(&self, text: &dyn Fn(&'static str) -> String) -> String {
+        let (key, name) = match self {
+            Self::Folder { name } => ("session.attachments.rejected.folder", name),
+            Self::Unsupported { name } => ("session.attachments.rejected.unsupported", name),
+            Self::TooLarge { name, .. } => ("session.attachments.rejected.too_large", name),
+            Self::Unreadable { name, .. } => ("session.attachments.rejected.unreadable", name),
+            Self::LineBreak { name } => ("session.attachments.rejected.line_break", name),
             Self::ControlCharacter { name } => {
-                write!(
-                    f,
-                    "{name} has a control character in its path; rename it to attach it."
-                )
+                ("session.attachments.rejected.control_character", name)
             }
-            Self::NotUtf8 { name } => {
-                write!(f, "{name} is not valid UTF-8; rename it to attach it.")
-            }
-        }
+            Self::NotUtf8 { name } => ("session.attachments.rejected.not_utf8", name),
+        };
+        let size = match self {
+            Self::TooLarge { bytes, .. } => format!("{:.1}", *bytes as f64 / (1024.0 * 1024.0)),
+            _ => String::new(),
+        };
+        let error = match self {
+            Self::Unreadable { error, .. } => error.as_str(),
+            _ => "",
+        };
+        crate::locale::fill(
+            &text(key),
+            &[("name", name), ("size", &size), ("error", error)],
+        )
     }
 }
+
+/// The catalog key of the warning for an attached file gone from disk; its
+/// text names the file with `{name}`.
+pub const GONE_KEY: &str = "session.attachments.gone";
 
 /// The file's name, as its card and the prompt name it: the last part of
 /// `path`, or the whole path when it has none.
@@ -372,18 +370,17 @@ pub fn summary(message: &str) -> String {
 }
 
 /// The warning for the `files` `exists` says are gone from disk, naming each
-/// on its own line: nothing is sent until they are removed from the
-/// composer. `None` when they are all there.
-pub fn missing_files(files: &[AttachedFile], exists: impl Fn(&Path) -> bool) -> Option<String> {
+/// on its own line with `gone` (the text of [`GONE_KEY`]): nothing is sent
+/// until they are removed from the composer. `None` when they are all there.
+pub fn missing_files(
+    files: &[AttachedFile],
+    exists: impl Fn(&Path) -> bool,
+    gone: &str,
+) -> Option<String> {
     let gone = files
         .iter()
         .filter(|file| !exists(&file.path))
-        .map(|file| {
-            format!(
-                "{} is no longer there; remove it from the attachments to send.",
-                file.name
-            )
-        })
+        .map(|file| crate::locale::fill(gone, &[("name", &file.name)]))
         .collect::<Vec<_>>();
     (!gone.is_empty()).then(|| gone.join("\n"))
 }
@@ -391,13 +388,16 @@ pub fn missing_files(files: &[AttachedFile], exists: impl Fn(&Path) -> bool) -> 
 /// The one warning a set of refused paths gives, naming each on its own
 /// line: a single refusal keeps the text it always had. `None` when nothing
 /// was refused.
-pub fn rejection_warning(rejections: &[Rejection]) -> Option<String> {
+pub fn rejection_warning(
+    rejections: &[Rejection],
+    text: &dyn Fn(&'static str) -> String,
+) -> Option<String> {
     match rejections {
         [] => None,
-        [one] => Some(one.to_string()),
+        [one] => Some(one.message(text)),
         many => Some(
             many.iter()
-                .map(ToString::to_string)
+                .map(|rejection| rejection.message(text))
                 .collect::<Vec<_>>()
                 .join("\n"),
         ),
@@ -664,6 +664,114 @@ mod tests {
             path: PathBuf::from(path),
             canonical: PathBuf::from(path),
             bytes: 0,
+        }
+    }
+
+    /// A text lookup in English, as the app's would be with English set.
+    fn english(key: &'static str) -> String {
+        crate::locale::Catalog::builtin()
+            .text("en", key)
+            .to_string()
+    }
+
+    /// The English text of [`GONE_KEY`].
+    const GONE: &str = "{name} is no longer there; remove it from the attachments to send.";
+
+    /// One of each refusal, named `a.png`.
+    fn every_rejection() -> Vec<Rejection> {
+        let name = || "a.png".to_string();
+        vec![
+            Rejection::Folder { name: name() },
+            Rejection::Unsupported { name: name() },
+            Rejection::TooLarge {
+                name: name(),
+                bytes: 21 * 1024 * 1024,
+            },
+            Rejection::Unreadable {
+                name: name(),
+                error: "denied".to_string(),
+            },
+            Rejection::LineBreak { name: name() },
+            Rejection::ControlCharacter { name: name() },
+            Rejection::NotUtf8 { name: name() },
+        ]
+    }
+
+    /// #856: a refusal reads in the interface's language, names the file
+    /// and never shows its catalog key or an unfilled placeholder.
+    #[test]
+    fn every_refusal_reads_in_every_language_instead_of_its_key() {
+        let catalog = crate::locale::Catalog::builtin();
+        for language in crate::locale::LANGUAGES {
+            let text = |key: &'static str| catalog.text(language.code(), key).to_string();
+            for rejection in every_rejection() {
+                let message = rejection.message(&text);
+                assert!(message.contains("a.png"), "{message}");
+                assert!(!message.contains('{'), "{message}");
+                assert!(!message.contains("session."), "{message}");
+            }
+            let gone = text(GONE_KEY);
+            assert!(gone.contains("{name}"), "{gone}");
+        }
+        assert_eq!(catalog.text("en", GONE_KEY), GONE);
+    }
+
+    /// #856: with Spanish set, a refusal and a gone file are in Spanish.
+    #[test]
+    fn a_refusal_and_a_gone_file_read_in_spanish() {
+        let catalog = crate::locale::Catalog::builtin();
+        let spanish = |key: &'static str| catalog.text("es", key).to_string();
+        let folder = Rejection::Folder {
+            name: "fotos".to_string(),
+        };
+        assert_eq!(
+            rejection_warning(&[folder], &spanish).as_deref(),
+            Some("fotos es una carpeta; adjunta archivos en su lugar.")
+        );
+        let too_large = Rejection::TooLarge {
+            name: "a.png".to_string(),
+            bytes: 21 * 1024 * 1024,
+        };
+        assert_eq!(
+            too_large.message(&spanish),
+            "a.png pesa 21.0 MB; las imágenes deben pesar 20 MB o menos."
+        );
+        let files = [named("b.txt", "/work/b.txt")];
+        assert_eq!(
+            missing_files(&files, |_: &Path| false, catalog.text("es", GONE_KEY)).as_deref(),
+            Some("b.txt ya no está; quítalo de los adjuntos para enviar.")
+        );
+    }
+
+    /// A file name that spells a placeholder is shown as written.
+    #[test]
+    fn a_file_name_that_spells_a_placeholder_is_shown_as_written() {
+        let unreadable = Rejection::Unreadable {
+            name: "{error}.png".to_string(),
+            error: "denied".to_string(),
+        };
+        assert_eq!(
+            unreadable.message(&english),
+            "Could not read {error}.png: denied"
+        );
+    }
+
+    /// A file too large keeps the one-decimal megabytes it always showed.
+    #[test]
+    fn too_large_keeps_one_decimal_megabytes() {
+        for (bytes, shown) in [
+            (21 * 1024 * 1024, "21.0"),
+            (20 * 1024 * 1024 + 1, "20.0"),
+            (25_000_000, "23.8"),
+        ] {
+            let rejection = Rejection::TooLarge {
+                name: "a.png".to_string(),
+                bytes,
+            };
+            assert_eq!(
+                rejection.message(&english),
+                format!("a.png is {shown} MB; images must be 20 MB or smaller.")
+            );
         }
     }
 
@@ -963,19 +1071,19 @@ mod tests {
     /// a single refusal keeps the text it always had.
     #[test]
     fn refused_paths_give_one_warning_naming_each() {
-        assert_eq!(rejection_warning(&[]), None);
+        assert_eq!(rejection_warning(&[], &english), None);
         let folder = Rejection::Folder {
             name: "shots".to_string(),
         };
         assert_eq!(
-            rejection_warning(std::slice::from_ref(&folder)).as_deref(),
+            rejection_warning(std::slice::from_ref(&folder), &english).as_deref(),
             Some("shots is a folder; attach files instead.")
         );
         let unsupported = Rejection::Unsupported {
             name: "a.exe".to_string(),
         };
         assert_eq!(
-            rejection_warning(&[folder, unsupported]).as_deref(),
+            rejection_warning(&[folder, unsupported], &english).as_deref(),
             Some(
                 "shots is a folder; attach files instead.\n\
                  a.exe is not a PNG, JPEG, GIF, WebP, BMP or TIFF image."
@@ -988,13 +1096,13 @@ mod tests {
     #[test]
     fn a_gone_file_is_named_and_stops_the_send() {
         let files = [named("a.pdf", "/work/a.pdf"), named("b.txt", "/work/b.txt")];
-        assert_eq!(missing_files(&files, |_: &Path| true), None);
+        assert_eq!(missing_files(&files, |_: &Path| true, GONE), None);
         assert_eq!(
-            missing_files(&files, |path| !path.ends_with("b.txt")).as_deref(),
+            missing_files(&files, |path| !path.ends_with("b.txt"), GONE).as_deref(),
             Some("b.txt is no longer there; remove it from the attachments to send.")
         );
         assert_eq!(
-            missing_files(&files, |_: &Path| false).as_deref(),
+            missing_files(&files, |_: &Path| false, GONE).as_deref(),
             Some(
                 "a.pdf is no longer there; remove it from the attachments to send.\n\
                  b.txt is no longer there; remove it from the attachments to send."
@@ -1026,7 +1134,7 @@ mod tests {
             );
             // The wording a line break always had keeps naming the file.
             assert_eq!(
-                rejection.to_string(),
+                rejection.message(&english),
                 format!("a{separator}b.txt has a line break in its path; rename it to attach it.")
             );
         }
@@ -1034,7 +1142,7 @@ mod tests {
         for control in ['\0', '\t', '\u{1b}', '\u{7f}'] {
             let path = PathBuf::from(format!("/work/a{control}b.txt"));
             assert_eq!(
-                unprintable(&path, cwd, None).map(|r| r.to_string()),
+                unprintable(&path, cwd, None).map(|r| r.message(&english)),
                 Some(format!(
                     "a{control}b.txt has a control character in its path; rename it to attach it."
                 ))
@@ -1084,7 +1192,7 @@ mod tests {
                 matches!(rejection, Rejection::NotUtf8 { .. }),
                 "{rejection:?}"
             );
-            assert!(rejection.to_string().contains("is not valid UTF-8"));
+            assert!(rejection.message(&english).contains("is not valid UTF-8"));
         }
         // A folder above it with no UTF-8 spelling of its own is not the
         // file's problem when the block names the file relatively.
@@ -1100,7 +1208,7 @@ mod tests {
             "{rejection:?}"
         );
         assert_eq!(
-            rejection.to_string(),
+            rejection.message(&english),
             "notes.txt is not valid UTF-8; rename it to attach it."
         );
     }
@@ -1113,13 +1221,14 @@ mod tests {
     fn a_line_break_in_a_folder_the_block_names_is_refused() {
         let cwd = Path::new("/w\nx");
         assert_eq!(
-            unprintable(cwd, cwd, None).map(|rejection| rejection.to_string()),
+            unprintable(cwd, cwd, None).map(|rejection| rejection.message(&english)),
             Some("w\nx has a line break in its path; rename it to attach it.".to_string())
         );
         let separator = '\u{2028}';
         let path = PathBuf::from(format!("/a\nb/sub{separator}dir/ok.txt"));
         assert_eq!(
-            unprintable(&path, Path::new("/a\nb"), None).map(|rejection| rejection.to_string()),
+            unprintable(&path, Path::new("/a\nb"), None)
+                .map(|rejection| rejection.message(&english)),
             Some("ok.txt has a line break in its path; rename it to attach it.".to_string())
         );
     }

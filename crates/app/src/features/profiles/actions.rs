@@ -476,7 +476,7 @@ impl ProfilesView {
                 format!(
                     "\"{name}\"{}{}",
                     language::text(cx, "profiles.say.not_applied_mid"),
-                    failure.message()
+                    failure.message(&|key| language::text(cx, key))
                 ),
                 Tone::Bad,
             ),
@@ -790,7 +790,9 @@ impl ProfilesView {
                     self.clearing = Some(ticket);
                     self.say(language::text(cx, "profiles.session.clearing"), Tone::Info);
                 }
-                Err(failure) => self.say(failure.message(), Tone::Bad),
+                Err(failure) => {
+                    self.say(failure.message(&|key| language::text(cx, key)), Tone::Bad)
+                }
             }
             cx.notify();
             return;
@@ -837,7 +839,7 @@ impl ProfilesView {
                 format!(
                     "{} {}",
                     language::text(cx, "profiles.session.clear_failed_prefix"),
-                    failure.message()
+                    failure.message(&|key| language::text(cx, key))
                 ),
                 Tone::Bad,
             ),

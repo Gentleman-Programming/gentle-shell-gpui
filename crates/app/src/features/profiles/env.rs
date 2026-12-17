@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use gentle_core::locale::fill;
 use gentle_core::profiles::{AgentEntry, AgentSource, CORE_AGENTS, parse_agent_name};
 use pi_rpc::desktop_rpc::{
     ApplyProfileOutcome, ApplyProfileResult, ClearProfileBindingResult, ConfigErrorCode,
@@ -281,54 +282,47 @@ impl ConfigFailure {
         matches!(self, Self::Unsupported | Self::UnsupportedMethod)
     }
 
-    pub(crate) fn message(&self) -> String {
+    /// The text the screen shows, in the interface language (`text` looks a
+    /// catalog key up). The server's `message` and `reason` go in
+    /// as they came.
+    pub(crate) fn message(&self, text: &dyn Fn(&'static str) -> String) -> String {
+        let with = |key: &'static str, values: &[(&str, &str)]| fill(&text(key), values);
         match self {
-            Self::Unsupported | Self::UnsupportedMethod => {
-                "This Gentle Shell does not serve its configuration to Desktop.".to_string()
-            }
-            Self::NotReady => {
-                "Gentle Shell is still starting in this tab; try again in a moment.".to_string()
-            }
-            Self::Timeout => {
-                "Gentle Shell did not answer in time; nothing is confirmed.".to_string()
-            }
-            Self::Dropped => {
-                "Gentle Shell restarted before it answered; nothing is confirmed.".to_string()
-            }
+            Self::Unsupported | Self::UnsupportedMethod => text("profiles.config.unsupported"),
+            Self::NotReady => text("profiles.config.not_ready"),
+            Self::Timeout => text("profiles.config.timeout"),
+            Self::Dropped => text("profiles.config.dropped"),
             Self::Rejected { code, message } => match code {
-                ConfigErrorCode::RevisionConflict => {
-                    "The configuration changed in Gentle Shell since it was read.".to_string()
-                }
+                ConfigErrorCode::RevisionConflict => text("profiles.config.revision_conflict"),
                 ConfigErrorCode::InvalidData => {
-                    format!("Gentle Shell refused the data ({message}).")
+                    with("profiles.config.invalid_data", &[("message", message)])
                 }
                 ConfigErrorCode::WriteFailed => {
-                    format!("Gentle Shell could not write it ({message}).")
+                    with("profiles.config.write_failed", &[("message", message)])
                 }
                 ConfigErrorCode::ConfigUnavailable => {
-                    format!("Gentle Shell's configuration is unavailable ({message}).")
+                    with("profiles.config.unavailable", &[("message", message)])
                 }
                 ConfigErrorCode::ProfileApplyBusy => {
-                    "Gentle Shell is applying a profile right now, so nothing was written."
-                        .to_string()
+                    text("profiles.config.apply_busy_nothing_written")
                 }
-                ConfigErrorCode::UnknownStore | ConfigErrorCode::ReadOnly => {
-                    format!("Gentle Shell refused the request ({code}: {message}).")
-                }
+                ConfigErrorCode::UnknownStore | ConfigErrorCode::ReadOnly => with(
+                    "profiles.config.refused",
+                    &[("code", &code.to_string()), ("message", message)],
+                ),
             },
-            Self::Failure(reason) => format!("The configuration request failed ({reason})."),
-            Self::Held => "Make default is still writing the files; wait for Make default to finish, then save again.".to_string(),
-            Self::Applying => "Gentle Shell is still applying a profile; wait for it to finish, then try again.".to_string(),
+            Self::Failure(reason) => with("profiles.config.failed", &[("reason", reason)]),
+            Self::Held => text("profiles.config.held"),
+            Self::Applying => text("profiles.config.applying"),
             Self::ApplyRefused { code, message } => match code {
                 ProfileApplyErrorCode::UnknownProfile => {
-                    format!("Gentle Shell has no saved profile by that name ({message}).")
+                    with("profiles.config.unknown_profile", &[("message", message)])
                 }
-                ProfileApplyErrorCode::ProfileApplyBusy => {
-                    "Gentle Shell is already applying a profile; nothing was written. Try again once it finishes.".to_string()
-                }
-                ProfileApplyErrorCode::ProfilesUnavailable => {
-                    format!("Gentle Shell's profiles are unavailable in this tab ({message}).")
-                }
+                ProfileApplyErrorCode::ProfileApplyBusy => text("profiles.config.apply_busy"),
+                ProfileApplyErrorCode::ProfilesUnavailable => with(
+                    "profiles.config.profiles_unavailable",
+                    &[("message", message)],
+                ),
             },
         }
     }

@@ -835,14 +835,16 @@ fn csv_rows(text: &str) -> Vec<Vec<String>> {
 }
 
 /// "Live · updated 5 s ago": how long ago, in steps of 5 s, then minutes
-/// and hours (so the label changes at most every 5 s).
-pub fn ago(seconds: u64) -> String {
-    match seconds {
-        0..5 => "just now".into(),
-        5..60 => format!("{} s ago", seconds / 5 * 5),
-        60..3600 => format!("{} min ago", seconds / 60),
-        _ => format!("{} h ago", seconds / 3600),
-    }
+/// and hours (so the label changes at most every 5 s), in the words `text`
+/// looks up by catalog key.
+pub fn ago(seconds: u64, text: &dyn Fn(&'static str) -> String) -> String {
+    let (key, n) = match seconds {
+        0..5 => return text("genui.live.ago_now"),
+        5..60 => ("genui.live.ago_seconds", seconds / 5 * 5),
+        60..3600 => ("genui.live.ago_minutes", seconds / 60),
+        _ => ("genui.live.ago_hours", seconds / 3600),
+    };
+    crate::locale::fill(&text(key), &[("n", &n.to_string())])
 }
 
 /// What the user said about a command source.
@@ -1143,12 +1145,32 @@ mod tests {
         assert_eq!(Gate::new("ls", true).consent(), Consent::Session);
     }
 
+    fn lookup(code: &'static str) -> impl Fn(&'static str) -> String {
+        let catalog = crate::locale::Catalog::builtin();
+        move |key| catalog.text(code, key).to_string()
+    }
+
     #[test]
     fn ago_steps_by_five_seconds_then_minutes() {
-        assert_eq!(ago(3), "just now");
-        assert_eq!(ago(7), "5 s ago");
-        assert_eq!(ago(59), "55 s ago");
-        assert_eq!(ago(61), "1 min ago");
-        assert_eq!(ago(7300), "2 h ago");
+        let en = lookup("en");
+        assert_eq!(ago(3, &en), "just now");
+        assert_eq!(ago(7, &en), "5 s ago");
+        assert_eq!(ago(59, &en), "55 s ago");
+        assert_eq!(ago(61, &en), "1 min ago");
+        assert_eq!(ago(7300, &en), "2 h ago");
+    }
+
+    /// #856: how long ago reads in every language, never as a key or with an
+    /// unfilled placeholder.
+    #[test]
+    fn ago_reads_in_every_language() {
+        assert_eq!(ago(190, &lookup("es")), "hace 3 min");
+        for language in crate::locale::LANGUAGES {
+            let text = lookup(language.code());
+            for seconds in [0, 10, 120, 8000] {
+                let line = ago(seconds, &text);
+                assert!(!line.contains("genui.") && !line.contains('{'), "{line}");
+            }
+        }
     }
 }

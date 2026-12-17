@@ -24,6 +24,8 @@ use pi_rpc::desktop_rpc::{
 };
 use serde_json::{Map, Value};
 
+use crate::shared::language;
+
 use super::env::{Env, Remote, discover_agents, uncovered_agents};
 use super::pins::{read_pin_status, rpc_pin_status};
 
@@ -468,7 +470,10 @@ pub(super) enum RpcLoad {
 pub(super) fn rpc_load<K>(remote: &Remote<K>) -> Result<RpcLoad, String> {
     let Some(profiles) = remote.state(ConfigStore::Profiles) else {
         return Err(match remote.failure(ConfigStore::Profiles) {
-            Some(failure) => format!("Cannot open agent profiles: {}", failure.message()),
+            Some(failure) => format!(
+                "Cannot open agent profiles: {}",
+                failure.message(&language::text_anywhere)
+            ),
             None => "Gentle Shell has not sent the profiles store yet.".to_string(),
         });
     };
@@ -504,7 +509,7 @@ pub(super) fn rpc_load<K>(remote: &Remote<K>) -> Result<RpcLoad, String> {
             if let Some(failure) = remote.failure(ConfigStore::Pins) {
                 notices.push(format!(
                     "The repository pins could not be read: {}",
-                    failure.message()
+                    failure.message(&language::text_anywhere)
                 ));
             }
             None
@@ -513,7 +518,7 @@ pub(super) fn rpc_load<K>(remote: &Remote<K>) -> Result<RpcLoad, String> {
     if let Some(failure) = remote.failure(ConfigStore::ProfileFallbacks) {
         notices.push(format!(
             "The profile fallbacks could not be read, so a rename or delete leaves them as they are: {}",
-            failure.message()
+            failure.message(&language::text_anywhere)
         ));
     }
     notices.extend(read_only_summary(remote));
@@ -556,7 +561,7 @@ fn read_only_summary<K>(remote: &Remote<K>) -> Option<String> {
         } else {
             remote.failure(store).map(|failure| {
                 trouble = true;
-                format!("unreadable ({})", failure.message())
+                format!("unreadable ({})", failure.message(&language::text_anywhere))
             })
         }
     };
