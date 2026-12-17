@@ -1088,6 +1088,39 @@ fn review_decides_by_click_and_keys_then_sends_decisions(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+fn review_decisions_survive_a_lost_ui_and_send_once_it_is_restored(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "review", review_spec());
+    click(cx, "genui-review-accept-all");
+    assert_eq!(pending(&host, cx), 3);
+    click(cx, "genui-panel-send");
+    let sent_event = last_event(&host, cx);
+    assert_eq!(sent_event["version"], 1);
+
+    // The agent lost its registry entry for the visible review: the
+    // decisions are not dropped — they stay pending with the reason and
+    // Retry, on the same base version.
+    answer(
+        &host,
+        1,
+        Err("The agent no longer has the UI \"ui-review\" open (open: none).".into()),
+    );
+    assert_eq!(pending(&host, cx), 3);
+    assert!(cx.debug_bounds("genui-panel-send-error").is_some());
+    click(cx, "genui-panel-send");
+    assert_eq!(
+        last_event(&host, cx),
+        sent_event,
+        "Retry resends the same decisions on the same base version"
+    );
+
+    // The identical review restored/reopened: the extension accepts the
+    // decisions at its newer current version, and they clear here once.
+    answer(&host, 1, Ok(3), cx);
+    assert_eq!(pending(&host, cx), 0);
+    assert_eq!(cx.update(|_, cx| host.read(cx).view.read(cx).version), 3);
+}
+
+#[gpui::test]
 fn review_accept_advances_to_the_next_hunk(cx: &mut TestAppContext) {
     let (host, cx) = open(cx, "review", review_spec());
     click(cx, "genui-review-file-src/auth.rs");

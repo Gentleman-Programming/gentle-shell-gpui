@@ -1501,6 +1501,29 @@ function reviewDecisions(surface: Surface, changes: unknown[], note: string | un
 	return lines.join("\n");
 }
 
+/** A review's diff itself, without the user's answers (`decision`/`comment`):
+ * two specs with equal diffs are the same proposal, whatever version each
+ * side calls it. Applied hunks stay in, so writing some of the proposal
+ * makes a later send of earlier decisions stale again. */
+function reviewDiff(spec: Json): string {
+	const files = ((spec as { files?: Json[] }).files ?? []).map((file) => ({
+		path: file.path,
+		status: file.status,
+		oldPath: file.oldPath,
+		language: file.language,
+		hunks: ((file.hunks as Json[] | undefined) ?? []).map((hunk) => ({
+			id: hunk.id,
+			header: hunk.header,
+			oldStart: hunk.oldStart,
+			newStart: hunk.newStart,
+			lines: hunk.lines,
+			note: hunk.note,
+			applied: hunk.applied,
+		})),
+	}));
+	return JSON.stringify(files);
+}
+
 // ── html: an agent-written page, run as an MCP App ─────────────────────────
 
 const HTML_MAX = 512 * 1024;
@@ -2298,16 +2321,25 @@ export default function gentleUi(pi: ExtensionAPI) {
 		offByMode = mode === "off" && (on || offByMode);
 	};
 
+	// Ids the agent closed on purpose: a late event for one stays rejected,
+	// unlike a review whose registry entry was merely lost (see the handler).
+	const closedSurfaces = new Set<string>();
 	const remember = (details: unknown) => {
 		if (!isObject(details) || typeof details.id !== "string" || details.id === "") return;
 		seen.add(details.id);
-		if (details.closed === true || !isObject(details.spec)) surfaces.delete(details.id);
-		else surfaces.set(details.id, details as unknown as Surface);
+		if (details.closed === true || !isObject(details.spec)) {
+			surfaces.delete(details.id);
+			closedSurfaces.add(details.id);
+		} else {
+			surfaces.set(details.id, details as unknown as Surface);
+			closedSurfaces.delete(details.id);
+		}
 	};
 
 	const reconstruct = (ctx: ExtensionContext) => {
 		for (const wait of [...waiting.values()]) wait.cancel("The session changed while waiting for the user's decisions.");
 		surfaces.clear();
+		closedSurfaces.clear();
 		pendingContext.clear();
 		seen.clear();
 		for (const entry of ctx.sessionManager.getBranch()) {
@@ -2395,6 +2427,7 @@ export default function gentleUi(pi: ExtensionAPI) {
 			if (params.action === "close") {
 				const surface = existing(params.id);
 				surfaces.delete(surface.id);
+				closedSurfaces.add(surface.id);
 				pendingContext.delete(surface.id);
 				const noun = (KINDS[surface.kind] ?? KINDS.diagram).noun;
 				return {
@@ -2428,6 +2461,7 @@ export default function gentleUi(pi: ExtensionAPI) {
 				};
 			}
 			surfaces.set(surface.id, surface);
+			closedSurfaces.delete(surface.id);
 			seen.add(surface.id);
 			const text = (KINDS[surface.kind] ?? KINDS.diagram).summary(surface);
 			if (params.wait !== true) return { content: [{ type: "text", text }], details: surface };
@@ -2509,6 +2543,7 @@ export default function gentleUi(pi: ExtensionAPI) {
 				const title = (typeof event.title === "string" && event.title.trim()) || def.title;
 				const surface: Surface = { id: freshId(id || undefined), version: 1, kind, title, spec };
 				surfaces.set(surface.id, surface);
+				closedSurfaces.delete(surface.id);
 				seen.add(surface.id);
 				const template = typeof event.template === "string" && event.template.trim() !== "" ? event.template.trim() : title;
 				const content = [
@@ -2524,11 +2559,47 @@ export default function gentleUi(pi: ExtensionAPI) {
 				ctx.ui.setWidget(OUTCOME_WIDGET, undefined);
 				return;
 			}
-			const current = surfaces.get(id);
+			let current = surfaces.get(id);
 			if (!current) {
-				const open = [...surfaces.keys()].join(", ") || "none";
-				answer({ ok: false, error: `The agent no longer has the UI "${id}" open (open: ${open}).` });
-				return;
+				// A review can outlive the agent's registry entry for it (the
+				// trigger for losing it is unknown) while the app still shows
+				// it: its decisions arrive with the exact spec they were made
+				// on, so restore that review from the event and let them
+				// through below instead of rejecting a visible review. A
+				// review the agent closed stays rejected, and only decide
+				// changes naming hunks of that very spec may restore one:
+				// approvals never land on a diff the user did not see.
+				const submitted = Array.isArray(event.changes) ? event.changes : [];
+				const decides =
+					submitted.length > 0 &&
+					submitted.every((c) => isObject(c) && (c.op === "decide" || c.op === "decide_all"));
+				if (decides && !closedSurfaces.has(id) && SLUG.test(id) && baseVersion !== undefined) {
+					try {
+						const spec = normalizeReview(event.spec);
+						const hunks = new Set(
+							(spec as { files: Json[] }).files.flatMap((f) => (f.hunks as Json[]).map((h) => h.id as string)),
+						);
+						const named = submitted.flatMap((c) =>
+							isObject(c) && c.op === "decide" && typeof c.hunk === "string"
+								? [c.hunk]
+								: isObject(c) && c.op === "decide_all" && Array.isArray(c.hunks)
+									? c.hunks.filter((h): h is string => typeof h === "string")
+									: [],
+						);
+						if (named.length > 0 && named.every((h) => hunks.has(h))) {
+							current = { id, version: baseVersion, kind: "review", title: KINDS.review.title, spec };
+							surfaces.set(id, current);
+							seen.add(id);
+						}
+					} catch {
+						// Not a review this extension can restore: reject below as before.
+					}
+				}
+				if (!current) {
+					const open = [...surfaces.keys()].join(", ") || "none";
+					answer({ ok: false, error: `The agent no longer has the UI "${id}" open (open: ${open}).` });
+					return;
+				}
 			}
 			const def = KINDS[current.kind] ?? KINDS.diagram;
 			// "Ask agent to add to docs": the surface as the app exported it.
@@ -2560,11 +2631,24 @@ export default function gentleUi(pi: ExtensionAPI) {
 					return;
 				}
 			} else if (baseVersion !== undefined && baseVersion !== current.version) {
-				answer({
-					ok: false,
-					error: `The agent changed this ${def.noun} meanwhile (now v${current.version}); review your edits on it and send again.`,
-				});
-				return;
+				// The same proposal under a newer version (restored or reopened
+				// unchanged) still takes the decisions made on it; a changed
+				// diff never does — the user reviews the new one and sends again.
+				let sameReview = false;
+				if (current.kind === "review") {
+					try {
+						sameReview = reviewDiff(normalizeReview(event.spec)) === reviewDiff(current.spec);
+					} catch {
+						sameReview = false;
+					}
+				}
+				if (!sameReview) {
+					answer({
+						ok: false,
+						error: `The agent changed this ${def.noun} meanwhile (now v${current.version}); review your edits on it and send again.`,
+					});
+					return;
+				}
 			}
 			let spec: Json;
 			try {
