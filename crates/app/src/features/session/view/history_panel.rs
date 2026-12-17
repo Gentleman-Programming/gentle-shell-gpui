@@ -229,6 +229,16 @@ impl SessionView {
         if key.modifiers.alt {
             return false;
         }
+        // Ctrl+U and Ctrl+K edit the query as they edit the composer (the
+        // input has no binding for them): to the start and to the end of
+        // the caret's line.
+        if command
+            && !key.modifiers.shift
+            && matches!(key.key.as_str(), "u" | "k")
+            && self.history_search_edit(key.key.as_str(), window, cx)
+        {
+            return true;
+        }
         let action = {
             let Some(panel) = self.history_panel.as_mut() else {
                 return false;
@@ -285,6 +295,44 @@ impl SessionView {
                 self.confirm_delete_history_prompt(text, window, cx)
             }
             Action::Delete(_) => {}
+        }
+        true
+    }
+
+    /// Cut the history search's query with an editing chord: `"u"` to the
+    /// start of the caret's line, `"k"` to its end. The chord is always the
+    /// panel's, also with nothing to cut.
+    fn history_search_edit(
+        &mut self,
+        chord: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (text, caret) = {
+            let input = self.history_panel_search.read(cx);
+            let text = input.value().to_string();
+            let caret = input.cursor().min(text.len());
+            (text, caret)
+        };
+        let (from, to, caret) = match chord {
+            "u" => {
+                let start = text[..caret].rfind('\n').map_or(0, |at| at + 1);
+                (start, caret, start)
+            }
+            _ => {
+                let end = text[caret..].find('\n').map_or(text.len(), |at| caret + at);
+                (caret, end, caret)
+            }
+        };
+        if from != to {
+            let kept = format!("{}{}", &text[..from], &text[to..]);
+            self.history_panel_search.update(cx, |input, cx| {
+                input.set_value(kept, window, cx);
+                input.set_selected_range(caret..caret, cx);
+            });
+            // A value set here emits no change event, so the list and the
+            // preview follow as they do when the query is typed.
+            self.history_panel_typed(cx);
         }
         true
     }
@@ -844,8 +892,9 @@ mod tests {
     use gpui_kit::component::WindowExt as _;
     use gpui_kit::component::h_flex;
     use gpui_kit::{
-        AppContext as _, Bounds, Context, Entity, IntoElement, Modifiers, ParentElement as _,
-        Pixels, Render, Styled as _, TestAppContext, VisualTestContext, Window, px, size,
+        AppContext as _, Bounds, Context, Entity, IntoElement, Keystroke, Modifiers,
+        ParentElement as _, Pixels, Render, Styled as _, TestAppContext, VisualTestContext, Window,
+        px, size,
     };
 
     /// Two session views side by side, as two panes of a workspace.
@@ -932,6 +981,64 @@ mod tests {
             assert!(view.history_panel.is_some());
         });
         assert_eq!(std::fs::read_to_string(preference).unwrap(), off);
+    }
+
+    #[::gpui::test]
+    fn history_search_edit_chords_cut_the_query(cx: &mut TestAppContext) {
+        let (view, cx) = panel(cx, "prompt");
+        let set = |cx: &mut VisualTestContext, text: &str, caret: usize| {
+            view.update_in(cx, |view, window, cx| {
+                view.history_panel_search.update(cx, |input, cx| {
+                    input.set_value(text, window, cx);
+                    input.set_selected_range(caret..caret, cx);
+                });
+            });
+            cx.run_until_parked();
+        };
+        let query = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, cx| {
+                let input = view.history_panel_search.read(cx);
+                (input.value().to_string(), input.cursor())
+            })
+        };
+        let selector_query = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                view.history_panel
+                    .as_ref()
+                    .expect("the panel is open")
+                    .selector
+                    .query()
+                    .to_string()
+            })
+        };
+        let press = |cx: &mut VisualTestContext, key: &str| {
+            let keystroke = cx
+                .update(|_, cx| Keystroke::parse_with_os(key, cx.platform_info().os))
+                .expect("a keystroke");
+            cx.update(|window, cx| window.dispatch_keystroke(keystroke, cx));
+            cx.run_until_parked();
+        };
+
+        // The search is one line, so Ctrl+U cuts everything before the caret.
+        set(cx, "one two three", 8);
+        press(cx, "ctrl-u");
+        assert_eq!(query(cx), ("three".to_string(), 0));
+        // What filters the list follows the well, as it does when typing.
+        assert_eq!(selector_query(cx), "three");
+
+        // Ctrl+K cuts everything after it.
+        set(cx, "one two three", 3);
+        press(cx, "ctrl-k");
+        assert_eq!(query(cx), ("one".to_string(), 3));
+        assert_eq!(selector_query(cx), "one");
+
+        // Nothing before the caret: the chord is consumed, the query kept.
+        set(cx, "kept", 0);
+        press(cx, "ctrl-u");
+        assert_eq!(query(cx).0, "kept");
+
+        // The panel stays open and the typed text still filters.
+        assert!(view.read_with(cx, |view, _| view.history_panel.is_some()));
     }
 
     #[::gpui::test]
