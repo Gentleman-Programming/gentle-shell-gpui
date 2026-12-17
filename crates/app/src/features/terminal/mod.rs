@@ -393,6 +393,13 @@ pub struct TerminalView {
     selecting: bool,
     /// A modifier-press on a link, waiting for its release.
     link_press: Option<LinkPress>,
+    /// Whether the click run underway already opened a link: a press arms
+    /// on any click count — a quick retry after a rejected press reports
+    /// itself as the run's second click and still opens — but each run
+    /// opens at most once, so the second press of a ⌘-double-click
+    /// selects, like the double-click it is part of, instead of opening
+    /// again. The next single press starts a fresh run.
+    link_run_opened: bool,
     /// What the pane's last painted frame showed: the visible rows it
     /// snapshotted, with their resolved styles and extras. A link press
     /// opens only what the frame on screen painted, so it compares this
@@ -847,6 +854,7 @@ impl TerminalView {
             cell: Some((font_size, ui::terminal_mono(), metrics)),
             selecting: false,
             link_press: None,
+            link_run_opened: false,
             painted_frame: Rc::new(RefCell::new(Arc::new(PaintedFrame::default()))),
             scroll_accum: 0.,
             marked: None,
@@ -1631,11 +1639,15 @@ impl TerminalView {
         // Output elsewhere in the pane doesn't matter; output that
         // changed those rows — before the pane has repainted them —
         // leaves the press unarmed.
+        // The next single press starts a fresh click run.
+        if event.click_count == 1 {
+            self.link_run_opened = false;
+        }
         self.link_press = if inside
             && event.modifiers.secondary(cx)
             && !event.modifiers.shift
             && !event.modifiers.alt
-            && event.click_count == 1
+            && !self.link_run_opened
         {
             links::link_at(&term, point).and_then(|link| {
                 self.painted_link(&term, point, &link).map(|painted| {
@@ -2036,6 +2048,7 @@ impl TerminalView {
                 });
             drop(term);
             if opens {
+                self.link_run_opened = true;
                 external::open(&press.url, cx);
             }
             if !self.selecting {
@@ -3426,6 +3439,147 @@ mod tests {
         assert_eq!(cx.opened_url().as_deref(), Some("https://example.test/x"));
         let selection = cx.update(|_, cx| view.read(cx).term.lock().selection.is_none());
         assert!(selection, "opening the link clears the selection");
+    }
+
+    /// A ⌘-press a stale frame rejected can be retried at once: the retry
+    /// arrives as the run's second click — one quick double-press, not a
+    /// fresh single one — and still opens the link the frame the pane now
+    /// paints shows, instead of selecting the word a double-click would.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_retry_press_after_a_stale_frame_opens_the_link(cx: &mut gpui::TestAppContext) {
+        use gpui_kit::InputEvent as _;
+
+        let (view, mut cx, origin, cell) = link_pane(cx, "see https://example.test/x end");
+        let at = cell_center(origin, cell, 6.);
+        let modifier = link_modifier(&mut cx);
+        cx.update(|window, cx| {
+            // Output replaces the URL the pane still shows, and the damage
+            // event arrives before the repaint: the first press lands on a
+            // stale frame and is rejected.
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(&mut *term, b"\rhttps://other.test/yyy          ");
+            drop(term);
+            view.update(cx, |view, cx| {
+                view.on_term_event(RioEvent::TerminalDamaged(0), cx)
+            });
+            window.dispatch_event(
+                gpui_kit::MouseDownEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::MouseUpEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url(),
+            None,
+            "the press on the stale frame opens nothing"
+        );
+        // The pane paints the new content; the retry reports itself as the
+        // same run's second click.
+        cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                gpui_kit::MouseDownEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 2,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::MouseUpEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 2,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://other.test/yyy"),
+            "the retry, its run's second click, opens the link"
+        );
+    }
+
+    /// A plain ⌘-double-click on a link opens it exactly once: the run's
+    /// second press selects the word it lands on, the way a double-click
+    /// without the modifier does, instead of opening the link again.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_modifier_double_click_on_a_link_opens_it_once(cx: &mut gpui::TestAppContext) {
+        use gpui_kit::InputEvent as _;
+
+        let (view, mut cx, origin, cell) = link_pane(cx, "see https://example.test/x end");
+        let at = cell_center(origin, cell, 6.);
+        let modifier = link_modifier(&mut cx);
+        for click_count in 1..=2 {
+            cx.update(|window, cx| {
+                window.dispatch_event(
+                    gpui_kit::MouseDownEvent {
+                        position: at,
+                        modifiers: modifier,
+                        button: gpui_kit::MouseButton::Left,
+                        click_count,
+                        first_mouse: false,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.dispatch_event(
+                    gpui_kit::MouseUpEvent {
+                        position: at,
+                        modifiers: modifier,
+                        button: gpui_kit::MouseButton::Left,
+                        click_count,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://example.test/x"),
+            "the double-click opens the link"
+        );
+        // The run's second press opened nothing again: it fell to the plain
+        // double-click's word selection.
+        let selected = cx.update(|_, cx| view.read(cx).term.lock().selection_to_string());
+        assert_eq!(
+            selected.as_deref(),
+            Some("https"),
+            "the second press of the run selects the word, never opens again"
+        );
     }
 
     /// A press that no longer has its button held is stale (the pane never
