@@ -448,11 +448,20 @@ pub fn command_line(command: &[String]) -> String {
 }
 
 /// The line typed into a terminal whose shell is POSIX (`posix`) or not
-/// (cmd or PowerShell on Windows): [`command_line`]; several words only
-/// for a POSIX shell, as nothing quotes them for the others.
+/// (cmd or PowerShell on Windows): [`command_line`]; for the others,
+/// several words only when none needs quoting, as nothing quotes them there.
 pub fn typed_line(command: &[String], posix: bool) -> Result<String, String> {
+    let plain = |word: &String| {
+        !word.is_empty()
+            && word
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_./=:+@\\".contains(c))
+    };
     if posix || command.len() < 2 {
         return Ok(command_line(command));
+    }
+    if command.iter().all(plain) {
+        return Ok(command.join(" "));
     }
     Err(
         "this terminal's shell isn't POSIX, so several words can't be quoted for it: \
@@ -927,6 +936,21 @@ mod tests {
         let words: Vec<String> = vec!["C:\\Program Files\\tool.exe".into(), "arg".into()];
         let why = typed_line(&words, false).unwrap_err();
         assert!(why.contains("as one line"), "{why}");
+        for special in ["%PATH%", "a^b", "a,b", "it's", ""] {
+            let words = vec!["echo".to_string(), special.to_string()];
+            assert!(typed_line(&words, false).is_err(), "{special:?}");
+        }
+    }
+
+    #[test]
+    fn several_words_that_need_no_quotes_go_to_any_shell_as_written() {
+        let words: Vec<String> = ["npm", "run", "dev", "--port=3000", "C:\\w\\app"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(
+            typed_line(&words, false).as_deref(),
+            Ok("npm run dev --port=3000 C:\\w\\app")
+        );
     }
 
     #[test]
