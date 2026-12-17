@@ -596,8 +596,8 @@ pub fn use_home(choice: &Backend, home: Option<&str>) {
 /// then. Each distro's `gentle-shell --version` is asked once while the app
 /// runs when it answers, found or not, one caller asking at a time
 /// ([`Probed`]); one that couldn't run or didn't finish in time (a distro
-/// still booting) is asked again next time, and a later install there asks
-/// again ([`forget_paths`]). Blocking.
+/// still booting) is asked again after [`UNKNOWN_COOLDOWN`], and a later
+/// install there asks again ([`forget_paths`]). Blocking.
 pub fn agent_home_for(choice: &Backend) -> Option<PathBuf> {
     if !matches!(choice, Backend::Wsl { .. }) {
         return None;
@@ -614,6 +614,10 @@ pub fn agent_home_for(choice: &Backend) -> Option<PathBuf> {
         |dir| dir.is_dir(),
     )
 }
+
+/// How long a probe that couldn't run or finish (a distro still booting,
+/// or hanging until its timeout) is left alone before it is asked again.
+const UNKNOWN_COOLDOWN: Duration = Duration::from_secs(120);
 
 /// Each WSL distro's own agent home ([`agent_home_for`]), found or not.
 static AGENT_HOMES: LazyLock<Probed<Backend, Option<PathBuf>>> = LazyLock::new(Probed::new);
@@ -862,6 +866,10 @@ struct Probed<K, V> {
     /// asking the same key share one probe and other keys don't wait on it.
     probing: Mutex<HashMap<K, Arc<Mutex<()>>>>,
     known: Mutex<HashMap<K, V>>,
+    /// When a probe last came back unknown ([`Probed::get_or_probe_known`]),
+    /// per key: callers within the cooldown take that answer, those queued
+    /// behind it included, instead of probing again.
+    unknown: Mutex<HashMap<K, Instant>>,
     /// Bumped by [`Probed::forget`], with `known` held.
     generation: AtomicU64,
 }
@@ -871,6 +879,7 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> Probed<K, V> {
         Self {
             probing: Mutex::default(),
             known: Mutex::default(),
+            unknown: Mutex::default(),
             generation: AtomicU64::new(0),
         }
     }
@@ -902,11 +911,34 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> Probed<K, V> {
     }
 
     /// [`Probed::get_or_probe`] for a probe that may not know (`None`: it
-    /// couldn't run, or didn't finish in time): only a known answer is kept,
-    /// so the next caller asks again. Callers still share one probe at a time.
+    /// couldn't run, or didn't finish in time). A known answer is kept; an
+    /// unknown one is kept for [`UNKNOWN_COOLDOWN`] and then asked again, so
+    /// a backend that keeps hanging costs one probe per cooldown, and the
+    /// callers that queued behind that probe take its answer rather than each
+    /// running their own. Callers share one probe at a time.
     fn get_or_probe_known(&self, key: &K, probe: impl FnOnce() -> Option<V>) -> Option<V> {
-        if let Some(known) = self.known().get(key) {
-            return Some(known.clone());
+        self.get_or_probe_known_at(key, Instant::now, probe)
+    }
+
+    /// [`Probed::get_or_probe_known`] on the clock `now`.
+    fn get_or_probe_known_at(
+        &self,
+        key: &K,
+        now: impl Fn() -> Instant,
+        probe: impl FnOnce() -> Option<V>,
+    ) -> Option<V> {
+        let settled = |this: &Self| -> Option<Option<V>> {
+            if let Some(known) = this.known().get(key) {
+                return Some(Some(known.clone()));
+            }
+            let unknown = this.unknown.lock().unwrap_or_else(PoisonError::into_inner);
+            unknown
+                .get(key)
+                .is_some_and(|at| now().saturating_duration_since(*at) < UNKNOWN_COOLDOWN)
+                .then_some(None)
+        };
+        if let Some(answer) = settled(self) {
+            return answer;
         }
         let slot = self
             .probing
@@ -916,16 +948,27 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> Probed<K, V> {
             .or_default()
             .clone();
         let _one = slot.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(known) = self.known().get(key) {
-            return Some(known.clone());
+        // The probe this caller waited for has answered: known or, within
+        // the cooldown, unknown.
+        if let Some(answer) = settled(self) {
+            return answer;
         }
         let generation = self.generation.load(Ordering::SeqCst);
-        let found = probe()?;
+        let found = probe();
         let mut known = self.known();
         if self.generation.load(Ordering::SeqCst) == generation {
-            known.insert(key.clone(), found.clone());
+            let mut unknown = self.unknown.lock().unwrap_or_else(PoisonError::into_inner);
+            match &found {
+                Some(found) => {
+                    known.insert(key.clone(), found.clone());
+                    unknown.remove(key);
+                }
+                None => {
+                    unknown.insert(key.clone(), now());
+                }
+            }
         }
-        Some(found)
+        found
     }
 
     /// Ask `key` again next time; a probe in flight now (of any key) isn't
@@ -934,6 +977,10 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> Probed<K, V> {
         let mut known = self.known();
         self.generation.fetch_add(1, Ordering::SeqCst);
         known.remove(key);
+        self.unknown
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(key);
     }
 
     /// Ask again next time; a probe in flight now isn't kept.
@@ -941,6 +988,10 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> Probed<K, V> {
         let mut known = self.known();
         self.generation.fetch_add(1, Ordering::SeqCst);
         known.clear();
+        self.unknown
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     fn known(&self) -> std::sync::MutexGuard<'_, HashMap<K, V>> {
@@ -1026,10 +1077,11 @@ mod tests {
     /// A distro's definite answer is kept while the app runs, found or not
     /// (no `gentle-shell`, no `home` line, a folder not there): it is asked
     /// once. A launcher that couldn't run or didn't finish in time (a distro
-    /// still booting) is asked again next time. The distro the app is
-    /// pointed at, or another backend, is never asked.
+    /// still booting) is left alone for [`UNKNOWN_COOLDOWN`] (asked again
+    /// after it: `an_unknown_answer_cools_down_before_it_is_asked_again`).
+    /// The distro the app is pointed at, or another backend, is never asked.
     #[test]
-    fn a_distros_agent_home_is_asked_again_only_after_an_unknown_answer() {
+    fn a_distros_agent_home_waits_out_an_unknown_answer_and_keeps_a_definite_one() {
         let ubuntu = Backend::Wsl {
             distro: "Ubuntu".into(),
         };
@@ -1046,9 +1098,10 @@ mod tests {
         }
         assert_eq!(
             asked.load(Ordering::SeqCst),
-            3,
-            "an unknown answer is asked again"
+            1,
+            "an unknown answer isn't asked again within the cooldown"
         );
+        cache.forget();
         let asked = AtomicUsize::new(0);
         for _ in 0..3 {
             let answer = agent_home_cached(
@@ -1081,6 +1134,97 @@ mod tests {
             );
         }
         assert_eq!(asked.load(Ordering::SeqCst), 1, "a found home is kept");
+    }
+
+    /// A probe that doesn't know is left alone for [`UNKNOWN_COOLDOWN`]:
+    /// within it the next caller gets "unknown" without asking, after it the
+    /// probe is asked again; a known answer is kept, and `forget` clears both.
+    #[test]
+    fn an_unknown_answer_cools_down_before_it_is_asked_again() {
+        let cache = Probed::<&str, u8>::new();
+        let start = Instant::now();
+        let at = |secs: u64| move || start + Duration::from_secs(secs);
+        let asked = AtomicUsize::new(0);
+        let unknown = || {
+            asked.fetch_add(1, Ordering::SeqCst);
+            None
+        };
+        assert_eq!(cache.get_or_probe_known_at(&"wsl", at(0), unknown), None);
+        assert_eq!(cache.get_or_probe_known_at(&"wsl", at(60), unknown), None);
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            1,
+            "not asked within the cooldown"
+        );
+        let later = UNKNOWN_COOLDOWN.as_secs() + 1;
+        assert_eq!(
+            cache.get_or_probe_known_at(&"wsl", at(later), unknown),
+            None
+        );
+        assert_eq!(asked.load(Ordering::SeqCst), 2, "asked again after it");
+        cache.forget();
+        assert_eq!(
+            cache.get_or_probe_known_at(&"wsl", at(later + 1), || Some(7)),
+            Some(7),
+            "forget clears the cooldown"
+        );
+        assert_eq!(
+            cache.get_or_probe_known_at(&"wsl", at(later + 999), || panic!("asked")),
+            Some(7)
+        );
+    }
+
+    /// Callers that queued behind a probe which came back unknown take its
+    /// result instead of each running a probe of their own in turn. A caller
+    /// arriving after it finished gets the same answer from the cooldown, so
+    /// the outcome doesn't depend on when the second caller got to the lock.
+    #[test]
+    fn callers_queued_behind_an_unknown_probe_take_its_result() {
+        let cache = Arc::new(Probed::<&str, u8>::new());
+        let asked = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let first = {
+            let (cache, asked, started, release) = (
+                cache.clone(),
+                asked.clone(),
+                started.clone(),
+                release.clone(),
+            );
+            std::thread::spawn(move || {
+                cache.get_or_probe_known(&"wsl", || {
+                    asked.fetch_add(1, Ordering::SeqCst);
+                    started.wait();
+                    release.wait();
+                    None
+                })
+            })
+        };
+        started.wait();
+        let waiters: Vec<_> = (0..3)
+            .map(|_| {
+                let (cache, asked) = (cache.clone(), asked.clone());
+                std::thread::spawn(move || {
+                    cache.get_or_probe_known(&"wsl", || {
+                        asked.fetch_add(1, Ordering::SeqCst);
+                        None
+                    })
+                })
+            })
+            .collect();
+        // Give the waiters time to queue on the probe's slot (either way the
+        // assertions hold: see the doc).
+        std::thread::sleep(Duration::from_millis(50));
+        release.wait();
+        assert_eq!(first.join().unwrap(), None);
+        for waiter in waiters {
+            assert_eq!(waiter.join().unwrap(), None);
+        }
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            1,
+            "one probe for every caller"
+        );
     }
 
     #[test]

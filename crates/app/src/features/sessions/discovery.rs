@@ -67,6 +67,12 @@ impl SessionStore {
         })
     }
 
+    /// Every session file this store keeps, in every project. Blocking.
+    pub(super) fn files(&self) -> Vec<PathBuf> {
+        let everywhere = ProjectCwds::new(Path::new(""), &Backend::Local);
+        candidate_files(self, &everywhere, Scope::All).0
+    }
+
     fn same_place(&self, other: &Self) -> bool {
         self.agent == other.agent && self.session_dir == other.session_dir
     }
@@ -186,11 +192,15 @@ pub(super) fn find_session(agent_home: &Path, cwd: &Path, id: &str) -> Option<Se
 /// named in a later store is found without reading the headers of an
 /// earlier one (a distro's store sits behind the slow WSL share).
 pub(super) fn find_session_in(stores: &[SessionStore], id: &str) -> Option<SessionSummary> {
-    let everywhere = ProjectCwds::new(Path::new(""), &Backend::Local);
-    let files: Vec<(&SessionStore, Vec<PathBuf>)> = stores
-        .iter()
-        .map(|store| (store, candidate_files(store, &everywhere, Scope::All).0))
-        .collect();
+    find_session_in_listed(stores, id, SessionStore::files)
+}
+
+/// [`find_session_in`], each store's session files listed by `list`.
+pub(super) fn find_session_in_listed(
+    stores: &[SessionStore],
+    id: &str,
+    mut list: impl FnMut(&SessionStore) -> Vec<PathBuf>,
+) -> Option<SessionSummary> {
     let found_in = |store: &SessionStore, files: &[PathBuf]| {
         read_summaries(files)
             .into_iter()
@@ -200,19 +210,24 @@ pub(super) fn find_session_in(stores: &[SessionStore], id: &str) -> Option<Sessi
                 s
             })
     };
-    let by_name = files.iter().find_map(|(store, files)| {
+    // By name, listing each store only once the ones before it didn't name
+    // the id; kept for the header pass, which then has every store listed.
+    let mut listed: Vec<(&SessionStore, Vec<PathBuf>)> = Vec::with_capacity(stores.len());
+    for store in stores {
+        let files = list(store);
         let named: Vec<PathBuf> = files
             .iter()
             .filter(|f| file_session_id(f) == Some(id))
             .cloned()
             .collect();
-        found_in(store, &named)
-    });
-    by_name.or_else(|| {
-        files
-            .iter()
-            .find_map(|(store, files)| found_in(store, files))
-    })
+        if let Some(found) = found_in(store, &named) {
+            return Some(found);
+        }
+        listed.push((store, files));
+    }
+    listed
+        .iter()
+        .find_map(|(store, files)| found_in(store, files))
 }
 
 /// Parse `files` on a few threads; unreadable or non-session files are dropped.

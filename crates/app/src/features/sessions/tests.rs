@@ -18,7 +18,8 @@ use pi_rpc::desktop_rpc::{DesktopErrorCode, SessionEntry, SessionsScope};
 use pi_rpc::file_cache::FileCache;
 
 use super::discovery::{
-    SessionStore, find_session, find_session_in, list_project_sessions, list_sessions,
+    SessionStore, find_session, find_session_in, find_session_in_listed, list_project_sessions,
+    list_sessions,
 };
 use super::manage::{DeleteError, RenameError, append_name, delete_blocker, trash_session};
 use super::render::first_message_line;
@@ -507,6 +508,42 @@ fn a_session_named_in_any_store_is_found_before_headers_are_read() {
         find_session_in(&stores, "abc-3").unwrap().cwd,
         Path::new(r"\\wsl.localhost\Ubuntu\home\me\y")
     );
+}
+
+/// A store is only listed when the stores before it didn't name the id, and
+/// each is listed once even when no name matches and headers are read.
+#[test]
+fn a_store_is_listed_only_when_the_ones_before_it_dont_name_the_id() {
+    use gentle_core::backend::Backend;
+
+    let tmp = TempDir::new("find-lazy");
+    let first = tmp.0.join("first");
+    write_session(
+        &first.join("sessions").join("--w--"),
+        "2024-12-03T14-00-00-000Z_abc-1.jsonl",
+        &[header("abc-1", "/w", "2024-12-03T14:00:00.000Z")],
+    );
+    let second = tmp.0.join("second");
+    write_session(
+        &second.join("sessions").join("--v--"),
+        "renamed.jsonl",
+        &[header("abc-2", "/v", "2024-12-03T14:00:00.000Z")],
+    );
+    let stores = [
+        SessionStore::read(first, &Backend::Local, || None),
+        SessionStore::read(second, &Backend::Local, || None),
+    ];
+    let listings = |id: &str| {
+        let listed = std::cell::Cell::new(0);
+        let found = find_session_in_listed(&stores, id, |store| {
+            listed.set(listed.get() + 1);
+            store.files()
+        });
+        (found.map(|s| s.id), listed.get())
+    };
+    assert_eq!(listings("abc-1"), (Some("abc-1".to_string()), 1));
+    assert_eq!(listings("abc-2"), (Some("abc-2".to_string()), 2));
+    assert_eq!(listings("missing"), (None, 2));
 }
 
 /// "All" in a WSL folder lists its distro's other projects too, each
