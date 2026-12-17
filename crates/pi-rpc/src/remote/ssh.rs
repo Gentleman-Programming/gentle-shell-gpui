@@ -283,7 +283,7 @@ mod tests {
             .into_iter(),
         );
         assert!(matches!(&said, Ok(Err(s)) if s == spanish));
-        let reported = failure("box", &said.unwrap_err());
+        let reported = failure("box", &said.unwrap().unwrap_err());
         assert!(reported.to_string().contains("ssh to box failed"));
     }
 
