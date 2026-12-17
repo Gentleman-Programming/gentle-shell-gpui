@@ -541,6 +541,24 @@ impl Workspace {
         tabs
     }
 
+    /// Which of workspace `index`'s tabs (by position) the sidebar draws as
+    /// rows: the rail, those not under another machine; the Accordion,
+    /// also only those the search leaves and Machines doesn't hold.
+    pub(super) fn sidebar_listed(&self, index: usize, cx: &App) -> Vec<bool> {
+        let rows = if self.tab_list.rail_shown.get() {
+            self.sidebar_tabs(index, cx)
+        } else {
+            self.accordion_tabs(index, cx)
+        };
+        let mut listed = vec![false; self.spaces.get(index).map_or(0, |s| s.tabs.len())];
+        for row in rows {
+            if let Some(slot) = listed.get_mut(row.index) {
+                *slot = true;
+            }
+        }
+        listed
+    }
+
     /// A click on a tab of any workspace: switch there first, then show it;
     /// a double-click on one of the shown workspace renames it. Modifier
     /// clicks in the shown workspace update the multi-selection instead.
@@ -614,8 +632,10 @@ impl Workspace {
             id,
             can_rename: tab.kind == PaneKind::Agent && tab.pane.is_some() && space == self.current,
             pinned: tab.pinned,
-            can_up: index > 0 && tabs[index - 1].pinned == tab.pinned,
-            can_down: index + 1 < tabs.len() && tabs[index + 1].pinned == tab.pinned,
+            // Neighbours as drawn, which the order may sort apart from the
+            // saved list, and among the rows listed.
+            can_up: self.drawn_tab_neighbour(space, index, -1, cx).is_some(),
+            can_down: self.drawn_tab_neighbour(space, index, 1, cx).is_some(),
             compact: false,
             on_server: self.tab_runs_on_server(&tabs[index], cx),
         };
