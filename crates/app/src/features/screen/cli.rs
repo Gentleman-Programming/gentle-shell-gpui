@@ -131,7 +131,10 @@ fn drive(launched: &Launched, op: Op) -> Result<Value, Value> {
             ),
         ));
     }
-    native::input_ready().map_err(|e| error("permission", e))?;
+    // XTEST is a permission requirement only for explicit foreground input.
+    if !cfg!(target_os = "linux") || op.foreground_only() {
+        native::input_ready().map_err(|e| error("permission", e))?;
+    }
     let op = match op {
         Op::Click { x, y, .. } => {
             inside(w, x, y)?;
@@ -186,6 +189,79 @@ fn drive(launched: &Launched, op: Op) -> Result<Value, Value> {
     }))
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+#[ignore = "requires a private Xvfb display with -extension XTEST and no window manager"]
+fn foreground_without_xtest_reports_permission() {
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{
+        AtomEnum, ConnectionExt as _, CreateWindowAux, PropMode, WindowClass,
+    };
+    use x11rb::wrapper::ConnectionExt as _;
+
+    let (conn, screen) = x11rb::connect(None).unwrap();
+    let root = conn.setup().roots[screen].root;
+    // This test supplies its own window list. Never overwrite a real desktop's.
+    assert!(
+        conn.query_tree(root)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .children
+            .is_empty()
+    );
+    let id = conn.generate_id().unwrap();
+    let pid = std::process::id();
+    conn.create_window(
+        0,
+        id,
+        root,
+        0,
+        0,
+        80,
+        60,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        0,
+        &CreateWindowAux::new(),
+    )
+    .unwrap()
+    .check()
+    .unwrap();
+    conn.map_window(id).unwrap().check().unwrap();
+    for (window, name, kind, value) in [
+        (id, "_NET_WM_PID", AtomEnum::CARDINAL, pid),
+        (root, "_NET_CLIENT_LIST_STACKING", AtomEnum::WINDOW, id),
+    ] {
+        let atom = conn
+            .intern_atom(false, name.as_bytes())
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        conn.change_property32(PropMode::REPLACE, window, atom, kind, &[value])
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+    let launched = Launched { pids: vec![pid] };
+    let op = Op::Type {
+        window: id.into(),
+        text: "a".into(),
+        foreground: true,
+        per_key: false,
+        screenshot: false,
+    };
+    assert_eq!(
+        drive(&launched, op),
+        Err(error(
+            "permission",
+            "the X server has no XTEST extension, so input can't be sent"
+        ))
+    );
+    assert!(conn.poll_for_event().unwrap().is_none());
+}
+
 /// The op without bringing the app forward: whether it was done.
 #[cfg(target_os = "macos")]
 fn background(w: &Window, op: &Op) -> Result<bool, String> {
@@ -193,14 +269,9 @@ fn background(w: &Window, op: &Op) -> Result<bool, String> {
 }
 
 /// Never retry directed input through the global keyboard or pointer.
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn background(w: &Window, op: &Op) -> Result<bool, String> {
     native::background(w, op).map(|()| true)
-}
-
-#[cfg(target_os = "linux")]
-fn background(_: &Window, _: &Op) -> Result<bool, String> {
-    Ok(false)
 }
 
 /// The op through the front (its app brought forward first): events at the
