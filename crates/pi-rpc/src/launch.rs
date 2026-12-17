@@ -135,6 +135,42 @@ impl LaunchSpec {
         command
     }
 
+    /// [`Self::print_command`] with stdin piped, for a run whose first
+    /// prompt Pi reads from stdin (its piped-stdin contract under
+    /// `--print`): argv carries only `sub`'s flags, never prompt text.
+    /// A multi-line prompt as an argument is rejected by std's Windows
+    /// batch-file escaper for the `.cmd` launcher, and any prompt meets
+    /// cmd.exe's command-line length limit; on stdin neither applies.
+    pub fn print_command_with_piped_stdin<S: AsRef<OsStr>>(
+        &self,
+        sub: impl IntoIterator<Item = S>,
+    ) -> std::process::Command {
+        let mut command = self.print_command(sub);
+        command.stdin(Stdio::piped());
+        command
+    }
+
+    /// Run [`Self::print_command_with_piped_stdin`] with `prompt` as the
+    /// child's piped stdin (Pi's first prompt under `--print`) and
+    /// capture its stdout and stderr, like `Command::output` but with an
+    /// optional deadline: past `timeout` the child is killed and the run
+    /// is `Ok(None)`, as in [`output_within`]; `None` waits without a
+    /// deadline, as `Command::output` does. The prompt is written from
+    /// its own thread while both output pipes are drained on theirs, so
+    /// a prompt (or reply) larger than a pipe buffer cannot deadlock
+    /// against a full stdout. A spawn failure is the `Err` (an
+    /// [`std::io::ErrorKind::InvalidInput`] from a batch launcher keeps
+    /// its kind for the caller to map).
+    pub fn run_print_with_stdin_prompt<S: AsRef<OsStr>>(
+        &self,
+        sub: impl IntoIterator<Item = S>,
+        prompt: &str,
+        timeout: Option<Duration>,
+    ) -> std::io::Result<Option<std::process::Output>> {
+        let mut command = self.print_command_with_piped_stdin(sub);
+        run_captured_with_stdin(&mut command, prompt.as_bytes(), timeout)
+    }
+
     /// Start the RPC backend this spec describes once, with no session and
     /// its input already closed, and wait (up to `timeout`) for it to exit:
     /// Pi loads its extensions, then ends at the end of its input. Pi keeps
@@ -1520,11 +1556,11 @@ const BUSY_SPAWN_GRACE: std::time::Duration = std::time::Duration::from_millis(5
 fn spawn_retrying_busy(
     command: &mut std::process::Command,
     deadline: std::time::Instant,
-) -> Option<std::process::Child> {
+) -> std::io::Result<std::process::Child> {
     let retry_until = deadline.min(std::time::Instant::now() + BUSY_SPAWN_GRACE);
     loop {
         match command.spawn() {
-            Ok(child) => return Some(child),
+            Ok(child) => return Ok(child),
             Err(err)
                 if err.kind() == std::io::ErrorKind::ExecutableFileBusy
                     && std::time::Instant::now() < retry_until =>
@@ -1532,9 +1568,28 @@ fn spawn_retrying_busy(
                 let remaining = retry_until.saturating_duration_since(std::time::Instant::now());
                 std::thread::sleep(std::time::Duration::from_millis(5).min(remaining));
             }
-            Err(_) => return None,
+            Err(err) => return Err(err),
         }
     }
+}
+
+/// Pipe `reader`'s chunks to `tx` tagged with `is_stderr`, on its own
+/// thread, until it closes or the receiver is gone.
+fn spawn_reader(
+    reader: impl std::io::Read + Send + 'static,
+    is_stderr: bool,
+    tx: std::sync::mpsc::Sender<(bool, Vec<u8>)>,
+) {
+    use std::io::Read as _;
+    std::thread::spawn(move || {
+        let mut reader = reader;
+        let mut buf = [0u8; 8192];
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 || tx.send((is_stderr, buf[..n].to_vec())).is_err() {
+                break;
+            }
+        }
+    });
 }
 
 /// Run `command` with its stdout piped and return whether it succeeded and
@@ -1551,7 +1606,8 @@ pub fn output_within(
     use std::time::Instant;
 
     let deadline = Instant::now() + timeout;
-    let mut child = spawn_retrying_busy(command.stdout(std::process::Stdio::piped()), deadline)?;
+    let mut child =
+        spawn_retrying_busy(command.stdout(std::process::Stdio::piped()), deadline).ok()?;
     // A run killed at its deadline may leave processes it started; they end
     // with the app at the latest (Windows; elsewhere a no-op).
     crate::job::contain(&child);
@@ -1595,6 +1651,112 @@ pub fn output_within(
     }
     let (status, _) = exited?;
     Some((status.success(), String::from_utf8_lossy(&out).into_owned()))
+}
+
+/// Run `command` (stdin already piped by the caller) with stdout and
+/// stderr piped and captured, writing `prompt` to its stdin from a
+/// thread, and return what it printed; `Ok(None)` when it outlives
+/// `timeout` (it is killed then), as [`output_within`]. Deadline, drain
+/// grace and busy-spawn retry are [`output_within`]'s; the writer thread
+/// is what a stdin prompt adds, so a prompt larger than the stdin pipe
+/// buffer is written while the readers drain stdout, not before them.
+fn run_captured_with_stdin(
+    command: &mut std::process::Command,
+    prompt: &[u8],
+    timeout: Option<Duration>,
+) -> std::io::Result<Option<std::process::Output>> {
+    use std::io::Write as _;
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::time::Instant;
+
+    let started = Instant::now();
+    let deadline = timeout.map(|timeout| started + timeout);
+    let spawn_by = deadline.unwrap_or_else(|| started + BUSY_SPAWN_GRACE);
+    let mut child = spawn_retrying_busy(
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+        spawn_by,
+    )?;
+    // A run killed at its deadline may leave processes it started; they end
+    // with the app at the latest (Windows; elsewhere a no-op).
+    crate::job::contain(&child);
+    let Some(mut stdin) = child.stdin.take() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "child stdin unavailable",
+        ));
+    };
+    let prompt = prompt.to_vec();
+    std::thread::spawn(move || {
+        // A child that exits before reading its prompt ends this write
+        // with a broken pipe; the exit, not the write, is the result.
+        let _ = stdin.write_all(&prompt);
+        let _ = stdin.flush();
+    });
+    let (tx, rx) = mpsc::channel::<(bool, Vec<u8>)>();
+    let Some(stdout) = child.stdout.take() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "child stdout unavailable",
+        ));
+    };
+    spawn_reader(stdout, false, tx.clone());
+    let Some(stderr) = child.stderr.take() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "child stderr unavailable",
+        ));
+    };
+    spawn_reader(stderr, true, tx);
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut exited: Option<(std::process::ExitStatus, Instant)> = None;
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(20)) {
+            Ok((true, chunk)) => stderr.extend_from_slice(&chunk),
+            Ok((false, chunk)) => stdout.extend_from_slice(&chunk),
+            // Both pipes closed: everything the child printed is in.
+            Err(RecvTimeoutError::Disconnected) if exited.is_some() => break,
+            // Pipes closed while the child still runs: poll its exit
+            // without spinning on the disconnected channel.
+            Err(RecvTimeoutError::Disconnected) => {
+                std::thread::sleep(std::time::Duration::from_millis(5))
+            }
+            Err(_) => {}
+        }
+        if exited.is_none()
+            && let Ok(Some(status)) = child.try_wait()
+        {
+            exited = Some((status, Instant::now()));
+        }
+        match exited {
+            Some((_, at)) if at.elapsed() >= DRAIN_GRACE => break,
+            None if deadline.is_some_and(|deadline| Instant::now() >= deadline) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(None);
+            }
+            _ => {}
+        }
+    }
+    // Late chunks that arrived in the same instant.
+    while let Ok((is_stderr, chunk)) = rx.try_recv() {
+        if is_stderr {
+            stderr.extend_from_slice(&chunk);
+        } else {
+            stdout.extend_from_slice(&chunk);
+        }
+    }
+    let Some((status, _)) = exited else {
+        return Ok(None);
+    };
+    Ok(Some(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    }))
 }
 
 static EXTRA_PATH: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
@@ -2068,6 +2230,78 @@ mod tests {
                 .get_args()
                 .any(|a| a == "GENTLE_SHELL_INTERACTIVE_HOST=1")
         );
+    }
+
+    /// A prompt run carries only flags in argv: the prompt itself travels
+    /// on piped stdin, so a multi-line prompt never reaches the Windows
+    /// `.cmd` launcher's argument escaper (which rejects newlines) and
+    /// never meets cmd.exe's command-line length limit.
+    #[test]
+    fn a_stdin_prompt_run_carries_only_flags_not_the_prompt() {
+        let spec = LaunchSpec {
+            program: "/bin/sh".into(),
+            args: vec!["--mode".into(), "rpc".into()],
+            cwd: PathBuf::from("/tmp"),
+            env: Vec::new(),
+            launcher: "/bin/sh".into(),
+            bundled: None,
+        };
+        let prompt = "line one\nline two secret-prompt-text\n";
+        let command = spec
+            .print_command_with_piped_stdin(["--print", "--no-session", "--no-tools"]);
+        let args: Vec<_> = command.get_args().map(|a| a.to_string_lossy()).collect();
+        assert_eq!(args, ["--print", "--no-session", "--no-tools"]);
+        assert!(args.iter().all(|a| !a.contains('\n')));
+        assert!(args.iter().all(|a| !a.contains("secret-prompt-text")));
+        assert!(args.iter().all(|a| !a.contains(prompt)));
+    }
+
+    /// The prompt reaches the child on stdin (Pi's piped-stdin prompt),
+    /// even when it is far larger than both pipe buffers: the writer runs
+    /// on its own thread while stdout is drained, so neither side blocks
+    /// the other into a deadlock.
+    #[test]
+    fn a_stdin_prompt_run_delivers_the_prompt_on_stdin() {
+        let spec = LaunchSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into()],
+            cwd: PathBuf::from("/tmp"),
+            env: Vec::new(),
+            launcher: "/bin/sh".into(),
+            bundled: None,
+        };
+        let prompt = "prompt line\n".repeat(20_000);
+        let out = spec
+            .run_print_with_stdin_prompt(["cat"], &prompt, Some(Duration::from_secs(10)))
+            .unwrap()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, prompt.as_bytes());
+        assert!(out.stderr.is_empty());
+    }
+
+    /// A stdin-prompt run past its deadline is killed and reports no
+    /// output, exactly as [`output_within`] does.
+    #[test]
+    fn a_stdin_prompt_run_past_its_deadline_is_killed() {
+        let spec = LaunchSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into()],
+            cwd: PathBuf::from("/tmp"),
+            env: Vec::new(),
+            launcher: "/bin/sh".into(),
+            bundled: None,
+        };
+        let started = std::time::Instant::now();
+        let out = spec
+            .run_print_with_stdin_prompt(
+                ["sleep 30"],
+                "ignored prompt\n",
+                Some(Duration::from_millis(300)),
+            )
+            .unwrap();
+        assert!(out.is_none());
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     /// The tab's variables (the design canvas's browser switch among them)

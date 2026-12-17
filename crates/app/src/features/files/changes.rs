@@ -9,7 +9,6 @@ use crate::shared::button::ActionButton;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -1966,18 +1965,34 @@ fn generate_message(toplevel: &Folder) -> Result<(String, String), String> {
     .map_err(|e| format!("{e:#}"))?;
     // Launcher options (home selectors) come before Pi's own arguments;
     // interactive-host dialogs make no sense for a one-shot print run.
-    let mut command = spec.print_command(["--print", "--no-session", "--no-tools"]);
-    command.arg(commit_prompt(&diff)).stdin(Stdio::null());
-    let out = command
-        .output()
-        .map_err(|e| format!("Could not start gentle-shell: {e}"))?;
+    // The prompt goes on stdin, never argv: as an argument the multi-line
+    // prompt is rejected by std's Windows batch-file escaper for the
+    // `.cmd` launcher (and large diffs would meet cmd.exe's length limit).
+    let prompt = commit_prompt(&diff);
+    let out = spec
+        .run_print_with_stdin_prompt(
+            ["--print", "--no-session", "--no-tools"],
+            &prompt,
+            None,
+        )
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::InvalidInput {
+                "Could not start gentle-shell: the launcher rejected its arguments \
+                 (batch file arguments are invalid). Retry, and if it persists, \
+                 reinstall gentle-shell."
+                    .to_string()
+            } else {
+                format!("Could not start gentle-shell: {e}")
+            }
+        })?
+        .ok_or_else(|| "Could not start gentle-shell: it gave no output".to_string())?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let detail = if stderr.trim().is_empty() {
-            stdout
+            &stdout
         } else {
-            stderr
+            &stderr
         };
         let (tail, _) = ui::tail(detail.trim(), 6);
         return Err(format!("gentle-shell failed: {tail}"));

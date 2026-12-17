@@ -2049,13 +2049,16 @@ fn title_reply(cwd: &std::path::Path, model: Option<&str>, asked: &str) -> Optio
     if let Some(model) = model {
         args.extend(["--model", model]);
     }
-    let mut command = spec.print_command(args);
-    command
-        .arg(asked)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    let (ok, out) = pi_rpc::output_within(&mut command, TITLE_TIMEOUT)?;
-    ok.then_some(out)
+    // The prompt goes on stdin, never argv: as an argument a multi-line
+    // first prompt is rejected by std's Windows batch-file escaper for
+    // the `.cmd` launcher, which silently left the tab untitled.
+    let out = spec
+        .run_print_with_stdin_prompt(args, asked, Some(TITLE_TIMEOUT))
+        .ok()
+        .flatten()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// Whether `file`, a conversation read with its images inline, is the one
