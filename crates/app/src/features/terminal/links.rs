@@ -166,45 +166,47 @@ fn wrapped_span(term: &Crosswords<Listener>, point: Pos) -> Option<(Line, Line)>
 /// boundary the token touches, whose cells delimit it. `token_first` and
 /// `token_last` are the rows the token's own first and last characters
 /// sit on, unwidened: the boundaries coming into and out of them are the
-/// ones the pane compares. `first_col` and `last_col` are the columns of
-/// those two characters (the run's bounds for an OSC 8 label), which
-/// with them pick the window each row of the span is compared in.
+/// ones the pane compares. `start_col` and `end_col` are the columns
+/// those boundaries sit at on them — the run's own bounds for an OSC 8
+/// label — which with them pick the window each row of the span is
+/// compared in.
 pub(super) struct FoundLink {
     pub(super) url: String,
     pub(super) first: Line,
     pub(super) last: Line,
     pub(super) token_first: Line,
-    /// The column the token's first character sits in on `token_first`:
-    /// the leading delimiter sits just left of it.
-    pub(super) first_col: usize,
-    /// The column the token's last character sits in on `token_last`:
-    /// the trailing delimiter sits just right of it.
-    pub(super) last_col: usize,
+    /// The column the leading delimiter character starts at on
+    /// `token_first`: just left of the token's first character — and one
+    /// further left when the cell beside it is a wide character's
+    /// spacer, because the delimiter is the wide character occupying
+    /// it, whose lead cell the window must cover.
+    pub(super) start_col: usize,
+    /// The column the trailing delimiter sits at on `token_last`: just
+    /// past the token's last character's full width — one past a narrow
+    /// character, and a wide one's lead is followed by its spacer, so
+    /// two past it.
+    pub(super) end_col: usize,
     /// The token's own last row, unwidened: the row the span widens to
     /// past it, when the token ends at a wrapping row's right edge, is
     /// one below it.
     pub(super) token_last: Line,
-    /// Whether the link is an OSC 8 run, whose cells carry it: nothing
-    /// beside them bounds it, so its window is the run itself.
-    osc8: bool,
 }
 
 impl FoundLink {
     /// The columns of `line` — one of the span's rows, `first` through
     /// `last` — that the painted check compares: the link's own
-    /// characters and the delimiter cell beside each end of it, so a
-    /// write elsewhere on the row — a clock, another pane sharing it —
-    /// leaves the link alone. The token's first row compares from one
-    /// column left of its first character and its last row through one
-    /// right of its last, the rows between compare whole (every
-    /// character on them belongs to the token), and the rows a soft-wrap
-    /// boundary widens the span past compare only the single cell at
-    /// their edge that bounds the token. An OSC 8 run compares itself
-    /// alone: its own first and last column.
+    /// characters and the delimiter character beside each end of it,
+    /// covering a wide delimiter's lead and reaching past a wide
+    /// character's spacer to the trailing delimiter, so a write
+    /// elsewhere on the row — a clock, another pane sharing it —
+    /// leaves the link alone. The token's first row compares from the
+    /// leading delimiter's own start column and its last row through
+    /// the trailing delimiter's column, the rows between compare whole
+    /// (every character on them belongs to the token), and the rows a
+    /// soft-wrap boundary widens the span past compare only the single
+    /// cell at their edge that bounds the token. An OSC 8 run compares
+    /// itself alone: its own first and last column.
     pub(super) fn window(&self, line: Line, columns: usize) -> (usize, usize) {
-        if self.osc8 {
-            return (self.first_col, self.last_col);
-        }
         if line.0 < self.token_first.0 {
             // The widened leading row: the token starts at the left edge
             // of the row below, so only this row's last cell — the one
@@ -215,14 +217,11 @@ impl FoundLink {
             // of the row above, so only this row's first cell bounds it.
             (0, 0)
         } else if line.0 == self.token_first.0 && line.0 == self.token_last.0 {
-            (
-                self.first_col.saturating_sub(1),
-                self.last_col.saturating_add(1),
-            )
+            (self.start_col, self.end_col)
         } else if line.0 == self.token_first.0 {
-            (self.first_col.saturating_sub(1), usize::MAX)
+            (self.start_col, usize::MAX)
         } else if line.0 == self.token_last.0 {
-            (0, self.last_col.saturating_add(1))
+            (0, self.end_col)
         } else {
             (0, usize::MAX)
         }
@@ -406,10 +405,9 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<FoundLi
             first: point.row,
             last: point.row,
             token_first: point.row,
-            first_col,
-            last_col,
+            start_col: first_col,
+            end_col: last_col,
             token_last: point.row,
-            osc8: true,
         });
     }
     let columns = term.columns();
@@ -518,23 +516,44 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<FoundLi
     } else {
         last_row
     };
-    // The columns the token's own first and last characters sit in, for
-    // the window each row of the span is compared in: every cell's
-    // character starts at the byte offset recorded for it, so the
+    // The columns the token's own first and last characters sit in: every
+    // cell's character starts at the byte offset recorded for it, so the
     // token's first cell is the last one recorded at or before `start`,
     // and its last the last one recorded before `end` — the delimiter's.
     let first_col =
         cell_offsets[cell_offsets.partition_point(|&(offset, _)| offset <= start) - 1].1;
     let last_col = cell_offsets[cell_offsets.partition_point(|&(offset, _)| offset < end) - 1].1;
+    // The columns the delimiter characters beside the token start at,
+    // the bounds of the window its own first and last rows compare in.
+    // The leading delimiter is the character just left of the token's
+    // first one: a wide character's spacer may stand in that cell, and
+    // the character occupying it — whose lead cell sits one column
+    // further left — is the one the window must cover. The trailing
+    // delimiter sits just past the token's last character's full width:
+    // one column past a narrow one, and a wide one's lead is followed
+    // by its spacer, so the delimiter is two past it.
+    let start_col = if first_col >= 2
+        && grid[Pos::new(Line(first.0 + first_row as i32), Column(first_col - 1))].wide()
+            == Wide::Spacer
+    {
+        first_col - 2
+    } else {
+        first_col.saturating_sub(1)
+    };
+    let end_col =
+        if grid[Pos::new(Line(first.0 + last_row as i32), Column(last_col))].wide() == Wide::Wide {
+            last_col + 2
+        } else {
+            last_col + 1
+        };
     Some(FoundLink {
         url: token.to_owned(),
         first: Line(first.0 + token_first as i32),
         last: Line(first.0 + token_last as i32),
         token_first: Line(first.0 + first_row as i32),
-        first_col,
-        last_col,
+        start_col,
+        end_col,
         token_last: Line(first.0 + last_row as i32),
-        osc8: false,
     })
 }
 

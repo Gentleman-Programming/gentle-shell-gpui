@@ -4092,6 +4092,121 @@ mod tests {
         );
     }
 
+    /// A wide character ends the URL: the cell beside the token is its
+    /// spacer, and the real trailing delimiter — the `/` of the path that
+    /// follows — sits one past it, so the window must reach past the
+    /// spacer to the delimiter itself. A write there the pane hasn't
+    /// painted moves the token's end, so the press disarms instead of
+    /// opening a URL shorter than the one the pane shows.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_click_on_a_link_whose_trailing_delimiter_past_a_wide_character_was_rewritten_opens_nothing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::InputEvent as _;
+
+        let (view, mut cx, origin, cell) = link_pane(cx, "see https://example.test/日/admin end");
+        let at = cell_center(origin, cell, 6.);
+        let modifier = link_modifier(&mut cx);
+        cx.update(|window, cx| {
+            // The write replaces the `/` just past the wide character's
+            // spacer — the trailing delimiter of the token the press
+            // resolves — with a space, before the repaint.
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(&mut *term, b"\x1b[1;28H ");
+            drop(term);
+            view.update(cx, |view, cx| {
+                view.on_term_event(RioEvent::TerminalDamaged(0), cx)
+            });
+            window.dispatch_event(
+                gpui_kit::MouseDownEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::MouseUpEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url(),
+            None,
+            "a write on the delimiter past a wide character's spacer still refuses"
+        );
+    }
+
+    /// A wide character stands in the leading delimiter's place: the token
+    /// the press resolves is bounded by the character occupying the cell
+    /// beside it — a wide character, whose lead sits one column further
+    /// left — so the window must cover that lead. A rewrite of it the pane
+    /// hasn't painted moves the token's start, and nothing opens from a
+    /// URL the pane shows glued to the words before it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_click_on_a_link_whose_leading_delimiter_was_rewritten_opens_nothing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::InputEvent as _;
+
+        // 日 ends the words before the URL; the write replaces it with an
+        // ideographic space — wide, and whitespace — before the repaint.
+        let (view, mut cx, origin, cell) = link_pane(cx, "see日https://example.test/x end");
+        let at = cell_center(origin, cell, 6.);
+        let modifier = link_modifier(&mut cx);
+        cx.update(|window, cx| {
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(&mut *term, "\x1b[1;4H\u{3000}".as_bytes());
+            drop(term);
+            view.update(cx, |view, cx| {
+                view.on_term_event(RioEvent::TerminalDamaged(0), cx)
+            });
+            window.dispatch_event(
+                gpui_kit::MouseDownEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::MouseUpEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url(),
+            None,
+            "a write on the wide character before the URL still refuses"
+        );
+    }
+
     /// A combining mark before a URL must not shift what a press compares:
     /// a rewrite the pane hasn't painted stays unopened even when the
     /// columns around it still line up.
