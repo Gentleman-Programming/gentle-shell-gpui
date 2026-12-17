@@ -98,6 +98,7 @@ enum Change {
     PreservedUnmarked,
 }
 
+#[cfg(test)]
 fn change(data: &Path, exe: Option<&Path>, install: bool) -> io::Result<Change> {
     Ok(change_report(data, exe, install)?.0)
 }
@@ -115,10 +116,11 @@ fn change_report(
         install,
         TEMPLATE,
         ICON_BYTES,
-        &fs::remove_file,
+        &|path: &Path| fs::remove_file(path),
     )
 }
 
+#[cfg(test)]
 fn change_with_assets(
     data: &Path,
     exe: Option<&Path>,
@@ -126,9 +128,14 @@ fn change_with_assets(
     template: &str,
     bundle: &[u8],
 ) -> io::Result<Change> {
-    Ok(
-        change_report_with_assets(data, exe, install, template, bundle, &fs::remove_file)?.0,
-    )
+    Ok(change_report_with_assets(
+        data,
+        exe,
+        install,
+        template,
+        bundle,
+        &|path: &Path| fs::remove_file(path),
+    )?.0)
 }
 
 fn change_report_with_assets(
@@ -156,23 +163,30 @@ fn change_report_with_assets(
     let previous_icon = existing(&icon_path)?;
 
     let mut outcome = Change::Applied;
+    // Ownership of the current entry depends only on the current entry: an
+    // unmanaged file is either the historical unmarked render for this
+    // executable (it may belong to the user: leave this entry unchanged on
+    // both install and remove) or a conflict. Legacy preservation below
+    // must not change this flag; it only affects what gets reported.
+    let mut owned_destination = true;
     if let Some(previous) = previous_entry
         .as_deref()
         .filter(|p| !managed_entry(template, p))
     {
-        // Match the historical unmarked output for this executable only. It
-        // may belong to the user: leave it unchanged on both install and remove.
         if !matches_unmarked(template, exe, previous) {
             return Err(conflict(&entry_path));
         }
         outcome = Change::PreservedUnmarked;
+        owned_destination = false;
     }
     // A legacy entry is ours to retire only when it is a marked render
     // (current template or the frozen v1). The unmarked render for this
     // executable gets the same preservation as at ENTRY: it may belong to
-    // the user, is left in place on both operations, and blocks installing
-    // under the new name. Anything else conflicts before any update is
-    // applied, so it stays untouched and no duplicate install is left behind.
+    // the user and is left in place on both operations — but that only
+    // describes what was kept at the legacy path; the current entry is
+    // still installed, updated, or removed according to its own ownership
+    // above. Anything else conflicts before any update is applied, so it
+    // stays untouched and no duplicate install is left behind.
     let owned_legacy = match previous_legacy.as_deref() {
         None => false,
         Some(bytes) if managed_entry(template, bytes) => true,
@@ -191,7 +205,6 @@ fn change_report_with_assets(
     };
 
     let previous_entry = previous_entry.as_deref();
-    let owned_destination = matches!(outcome, Change::Applied);
     let mut updates = Vec::new();
     if let Some(generated) = generated.as_deref() {
         if previous_icon.is_none() || (owned_icon && previous_icon != Some(icon.as_slice())) {
@@ -243,10 +256,13 @@ fn change_report_with_assets(
 pub struct Outcome {
     /// Locale key of the notice text.
     pub key: &'static str,
-    /// Why refreshing the launcher cache failed, if it did — or why a
-    /// committed change could not be fully cleaned up afterwards. Either
-    /// way the change itself was applied; this is shown as a warning.
+    /// Why refreshing the launcher cache failed, if it did.
     pub refresh_error: Option<String>,
+    /// Why a committed change could not be fully cleaned up afterwards
+    /// (displaced-backup removal), if it did. Kept apart from
+    /// `refresh_error`: the UI labels that field as a database-refresh
+    /// failure, which a cleanup failure is not.
+    pub warning: Option<String>,
 }
 
 #[cfg(target_os = "linux")]
@@ -261,6 +277,7 @@ fn finish(change: Change, install: bool, refresh: Result<(), String>) -> Outcome
     Outcome {
         key,
         refresh_error: refresh.err(),
+        warning: None,
     }
 }
 
@@ -272,11 +289,7 @@ fn finish_with_warning(
     cleanup_warning: Option<String>,
 ) -> Outcome {
     let mut outcome = finish(change, install, refresh);
-    outcome.refresh_error = match (cleanup_warning, outcome.refresh_error) {
-        (None, refresh_error) => refresh_error,
-        (Some(warning), None) => Some(warning),
-        (Some(warning), Some(refresh_error)) => Some(format!("{warning}; {refresh_error}")),
-    };
+    outcome.warning = cleanup_warning;
     outcome
 }
 

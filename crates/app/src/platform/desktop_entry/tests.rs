@@ -367,26 +367,57 @@ fn managed_legacy_entry_is_removed_on_install() {
 fn unmarked_legacy_entry_is_preserved_on_install_and_remove() {
     // A matching unmarked launcher might belong to the user (docs/install.md
     // promises it is left in place), at the former filename just as at the
-    // current one: never delete it, and install nothing under the new name.
+    // current one: never delete it. Ownership is per path, though: the
+    // current entry is still managed normally alongside the kept legacy.
     let root = DataHome::new();
     let exe = root.exe("Gentle Shell");
     let legacy_path = root.0.join(LEGACY_ENTRY_PATH);
-    let icon = root.0.join(ICON);
     let generated = render_launcher(TEMPLATE, exe.to_str().unwrap(), false);
     let (_, legacy) = generated.split_once('\n').unwrap();
     fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
-    fs::create_dir_all(icon.parent().unwrap()).unwrap();
     fs::write(&legacy_path, legacy).unwrap();
-    fs::write(&icon, ICON_BYTES).unwrap();
-    for install in [true, false] {
-        assert!(matches!(
-            change(&root.0, Some(&exe), install).unwrap(),
-            Change::PreservedUnmarked
-        ));
-        assert_eq!(fs::read_to_string(&legacy_path).unwrap(), legacy);
-        assert!(!root.0.join(APP_ID_ENTRY_PATH).exists());
-    }
+    assert!(matches!(
+        change(&root.0, Some(&exe), true).unwrap(),
+        Change::PreservedUnmarked
+    ));
+    assert_eq!(fs::read_to_string(&legacy_path).unwrap(), legacy);
+    let entry = root.0.join(APP_ID_ENTRY_PATH);
+    assert_eq!(
+        fs::read_to_string(&entry).unwrap(),
+        launcher(TEMPLATE, &exe).unwrap()
+    );
+    assert!(matches!(
+        change(&root.0, Some(&exe), false).unwrap(),
+        Change::PreservedUnmarked
+    ));
+    assert_eq!(fs::read_to_string(&legacy_path).unwrap(), legacy);
+    assert!(!entry.exists());
     assert!(change(&root.0, Some(&root.exe("moved")), true).is_err());
+    assert_eq!(fs::read_to_string(&legacy_path).unwrap(), legacy);
+}
+
+#[test]
+fn managed_current_entry_coexisting_with_unmarked_legacy_is_managed_per_path() {
+    // The kept legacy must not suppress management of the managed app-id
+    // entry: Install still relocates it, Remove still deletes it and its
+    // icon, while the unmarked legacy stays untouched throughout.
+    let root = DataHome::new();
+    let exe = root.exe("Gentle Shell");
+    let moved = root.exe("Gentle Shell moved");
+    change(&root.0, Some(&exe), true).unwrap();
+    let legacy_path = root.0.join(LEGACY_ENTRY_PATH);
+    let generated = render_launcher(TEMPLATE, moved.to_str().unwrap(), false);
+    let (_, legacy) = generated.split_once('\n').unwrap();
+    fs::write(&legacy_path, legacy).unwrap();
+    change(&root.0, Some(&moved), true).unwrap();
+    let entry = root.0.join(APP_ID_ENTRY_PATH);
+    assert_eq!(
+        fs::read_to_string(&entry).unwrap(),
+        launcher(TEMPLATE, &moved).unwrap()
+    );
+    assert_eq!(fs::read_to_string(&legacy_path).unwrap(), legacy);
+    change(&root.0, Some(&moved), false).unwrap();
+    assert!(!entry.exists() && !root.0.join(ICON).exists());
     assert_eq!(fs::read_to_string(&legacy_path).unwrap(), legacy);
 }
 
@@ -483,8 +514,11 @@ fn cleanup_warning_travels_beside_the_notice() {
         Some("backup cleanup failed".into()),
     );
     assert_eq!(outcome.key, "palette.desktop_entry.installed");
+    // A cleanup-only warning is not a database-refresh failure: it must not
+    // land in refresh_error, which the UI labels as a refresh failure.
+    assert_eq!(outcome.refresh_error, None);
     assert_eq!(
-        outcome.refresh_error.as_deref(),
+        outcome.warning.as_deref(),
         Some("backup cleanup failed")
     );
     let outcome = finish_with_warning(
@@ -494,9 +528,11 @@ fn cleanup_warning_travels_beside_the_notice() {
         Some("backup cleanup failed".into()),
     );
     assert_eq!(outcome.key, "palette.desktop_entry.removed");
-    let error = outcome.refresh_error.expect("both warnings carried");
-    assert!(error.contains("backup cleanup failed"), "{error}");
-    assert!(error.contains("exit status: 1"), "{error}");
+    assert_eq!(outcome.refresh_error.as_deref(), Some("exit status: 1"));
+    assert_eq!(
+        outcome.warning.as_deref(),
+        Some("backup cleanup failed")
+    );
 }
 
 #[cfg(target_os = "linux")]
