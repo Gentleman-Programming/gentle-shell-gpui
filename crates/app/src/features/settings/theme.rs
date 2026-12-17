@@ -21,7 +21,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -490,6 +490,28 @@ impl SettingsView {
             _ => language::text(cx, "settings.appearance.theme.blur_hint"),
         };
         let scene_stopped = language::text(cx, "settings.appearance.theme.scene_stopped");
+        // The desktop blur only where the system blurs, and only usable
+        // while some of the desktop shows through the window.
+        let desktop_blur_offered = gentle_core::glass::desktop_blur_offered(
+            cfg!(target_os = "linux"),
+            crate::platform::display::window()
+                == gentle_core::display_server::DisplayServer::Wayland,
+        );
+        let desktop_shows = gentle_core::glass::desktop_shows_through(
+            active.solid || active.oled,
+            glass.transparency,
+        );
+        // A theme's sky or picture fills the window, hiding the desktop.
+        let desktop_covered = shown.is_some_and(|b| {
+            gentle_core::glass::backdrop_covers_desktop(!b.sky.is_empty(), b.image.is_some())
+        });
+        let desktop_blur_note = if !desktop_shows {
+            language::text(cx, "settings.appearance.theme.desktop_blur_nothing_shows")
+        } else if desktop_covered {
+            language::text(cx, "settings.appearance.theme.desktop_blur_theme_covers")
+        } else {
+            language::text(cx, "settings.appearance.theme.desktop_blur_hint")
+        };
         section(
             IconName::Droplets,
             language::text(cx, "settings.appearance.theme.window_interface"),
@@ -501,6 +523,21 @@ impl SettingsView {
             language::text(cx, "settings.appearance.theme.transparency_hint"),
             true,
         ))
+        .when(desktop_blur_offered, |d| {
+            d.child(setting(
+                language::text(cx, "settings.appearance.theme.desktop_blur"),
+                Some(desktop_blur_note.into()),
+                switch(
+                    "desktop-blur",
+                    themes::desktop_blur(),
+                    cx.listener(|_, on: &bool, _, cx| {
+                        themes::set_desktop_blur(*on, cx);
+                        cx.notify();
+                    }),
+                )
+                .disabled(!desktop_shows || desktop_covered),
+            ))
+        })
         .child(glass_row(
             language::text(cx, "settings.appearance.theme.blur"),
             &self.glass.blur,
