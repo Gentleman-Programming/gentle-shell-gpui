@@ -422,7 +422,7 @@ impl Links {
     }
 
     /// The repository root as last found, for a test.
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(super) fn root(&self) -> Option<&Path> {
         self.root.as_deref()
     }
