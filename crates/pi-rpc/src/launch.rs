@@ -1585,7 +1585,6 @@ fn spawn_reader(
     is_stderr: bool,
     tx: std::sync::mpsc::Sender<(bool, Vec<u8>)>,
 ) {
-    use std::io::Read as _;
     std::thread::spawn(move || {
         let mut reader = reader;
         let mut buf = [0u8; 8192];
@@ -1663,10 +1662,18 @@ pub fn output_within(
 /// to the null sink instead of buffering it here — writing `prompt` to
 /// its stdin from a thread, and return what it printed; `Ok(None)` when
 /// it outlives `timeout` (it is killed then), as [`output_within`].
-/// Deadline, drain grace and busy-spawn retry are [`output_within`]'s;
-/// the writer thread is what a stdin prompt adds, so a prompt larger
-/// than the stdin pipe buffer is written while the readers drain
-/// stdout, not before them.
+/// Deadline, busy-spawn retry and (for a deadline run) drain grace are
+/// [`output_within`]'s; a run with no deadline instead waits for pipe
+/// EOF after the exit, as `Command::output` did, so its capture is
+/// never a silently truncated prefix. The writer thread is what a
+/// stdin prompt adds, so a prompt larger than the stdin pipe buffer is
+/// written while the readers drain stdout, not before them; it writes
+/// in chunks between cancellation checks, and every return path
+/// cancels it and waits a drain grace for it to finish, so the thread
+/// and its copy of the prompt are released with the run — short of a
+/// descendant holding the read end of a full pipe, against which a
+/// blocking write cannot be cancelled and the thread stays detached
+/// until the descendant releases it.
 fn run_captured_with_stdin(
     command: &mut std::process::Command,
     prompt: &[u8],
@@ -1695,34 +1702,56 @@ fn run_captured_with_stdin(
     // A run killed at its deadline may leave processes it started; they end
     // with the app at the latest (Windows; elsewhere a no-op).
     crate::job::contain(&child);
+    // Take every pipe before spawning any thread, so a failed take
+    // cannot strand a writer or reader behind an early return.
     let Some(mut stdin) = child.stdin.take() else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::BrokenPipe,
             "child stdin unavailable",
         ));
     };
-    let prompt = prompt.to_vec();
-    std::thread::spawn(move || {
-        // A child that exits before reading its prompt ends this write
-        // with a broken pipe; the exit, not the write, is the result.
-        let _ = stdin.write_all(&prompt);
-        let _ = stdin.flush();
-    });
-    let (tx, rx) = mpsc::channel::<(bool, Vec<u8>)>();
     let Some(stdout) = child.stdout.take() else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::BrokenPipe,
             "child stdout unavailable",
         ));
     };
-    if capture_stderr {
-        spawn_reader(stdout, false, tx.clone());
+    let stderr = if capture_stderr {
         let Some(stderr) = child.stderr.take() else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
                 "child stderr unavailable",
             ));
         };
+        Some(stderr)
+    } else {
+        None
+    };
+    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (writer_done_tx, writer_done_rx) = mpsc::channel::<()>();
+    {
+        let cancelled = cancelled.clone();
+        let prompt = prompt.to_vec();
+        std::thread::spawn(move || {
+            // A child that exits before reading its prompt ends these
+            // writes with a broken pipe; the exit, not the write, is the
+            // result. Between chunks the run's cancellation is honoured
+            // so a prompt nobody is draining is dropped promptly.
+            for chunk in prompt.chunks(8192) {
+                if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                if stdin.write_all(chunk).is_err() {
+                    break;
+                }
+            }
+            let _ = stdin.flush();
+            let _ = writer_done_tx.send(());
+        });
+    }
+    let (tx, rx) = mpsc::channel::<(bool, Vec<u8>)>();
+    if let Some(stderr) = stderr {
+        spawn_reader(stdout, false, tx.clone());
         spawn_reader(stderr, true, tx);
     } else {
         spawn_reader(stdout, false, tx);
@@ -1749,10 +1778,15 @@ fn run_captured_with_stdin(
             exited = Some((status, Instant::now()));
         }
         match exited {
-            Some((_, at)) if at.elapsed() >= DRAIN_GRACE => break,
+            // A deadline run stops waiting on an inherited pipe after
+            // the drain grace, as output_within does; a run with no
+            // deadline waits for EOF above, as Command::output did.
+            Some((_, at)) if deadline.is_some() && at.elapsed() >= DRAIN_GRACE => break,
             None if deadline.is_some_and(|deadline| Instant::now() >= deadline) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+                let _ = writer_done_rx.recv_timeout(DRAIN_GRACE);
                 return Ok(None);
             }
             _ => {}
@@ -1766,6 +1800,8 @@ fn run_captured_with_stdin(
             stdout.extend_from_slice(&chunk);
         }
     }
+    cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = writer_done_rx.recv_timeout(DRAIN_GRACE);
     let Some((status, _)) = exited else {
         return Ok(None);
     };
@@ -2363,6 +2399,66 @@ mod tests {
         assert!(captured.status.success());
         assert_eq!(captured.stdout, prompt.as_bytes());
         assert_eq!(captured.stderr, b"diagnostics on stderr");
+    }
+
+    /// A run with no deadline is complete only at EOF, as
+    /// `Command::output` was: a descendant that inherited stdout and
+    /// writes after the child exits is waited for, not cut off by the
+    /// drain grace a deadline run applies. (The timeout test above pins
+    /// the deadline behaviour; this pins the no-deadline one.)
+    #[test]
+    fn a_stdin_prompt_run_without_a_deadline_waits_for_stdout_eof() {
+        let spec = LaunchSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into()],
+            cwd: PathBuf::from("/tmp"),
+            env: Vec::new(),
+            launcher: "/bin/sh".into(),
+            bundled: None,
+        };
+        let started = std::time::Instant::now();
+        let out = spec
+            .run_print_with_stdin_prompt(
+                ["cat >/dev/null; (sleep 1; printf 'late-tail') & printf 'early'"],
+                "prompt\n",
+                None,
+                true,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"earlylate-tail");
+        assert!(started.elapsed() >= Duration::from_millis(900));
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// The deadline return does not hang on the prompt writer: a prompt
+    /// far larger than the stdin pipe, whose read end a surviving
+    /// descendant holds without draining, still ends the run at the
+    /// deadline (the writer is cancelled and given a bounded moment to
+    /// finish, never joined unboundedly).
+    #[test]
+    fn a_stdin_prompt_run_deadline_does_not_hang_on_a_blocked_writer() {
+        let spec = LaunchSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into()],
+            cwd: PathBuf::from("/tmp"),
+            env: Vec::new(),
+            launcher: "/bin/sh".into(),
+            bundled: None,
+        };
+        let prompt = "prompt line\n".repeat(20_000);
+        let started = std::time::Instant::now();
+        let out = spec
+            .run_print_with_stdin_prompt(
+                ["sleep 30 & wait"],
+                &prompt,
+                Some(Duration::from_millis(300)),
+                false,
+            )
+            .unwrap();
+        assert!(out.is_none());
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     /// The tab's variables (the design canvas's browser switch among them)
