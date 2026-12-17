@@ -7679,6 +7679,60 @@ fn phone_access_lets_in_the_owner_of_an_untagged_machine_whose_login_status_did_
     }
 }
 
+/// The `whois` fallback shares the startup deadline with `status`: when
+/// `status` itself is slow and `whois` would only answer past the shared
+/// budget, the login stays unknown — the owner is refused with the
+/// distinct unknown-owner message (never let in, never as tagged) and
+/// `start` itself reports success instead of timing out.
+#[test]
+fn phone_access_refuses_as_unknown_when_the_whois_fallback_exhausts_its_budget() {
+    let scratch = Scratch::new("wbudget");
+    let tailscale = scratch.0.join("tailscale-slow");
+    std::fs::write(
+        &tailscale,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in\nstatus) sleep 6; cat '{dir}/status.json' ;;\nwhois) sleep 30; cat '{dir}/whois.json' ;;\nesac\n",
+            dir = scratch.0.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&tailscale, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let status = json!({
+        "BackendState": "Running",
+        "Self": {"UserID": 7, "Tags": null, "TailscaleIPs": ["127.0.0.1"],
+            "DNSName": "box.tail1234.ts.net."},
+        "User": {}
+    });
+    std::fs::write(scratch.0.join("status.json"), status.to_string()).unwrap();
+    let whois = json!({
+        "Node": {"ComputedName": "box"},
+        "UserProfile": {"ID": 7, "LoginName": "me@example.com"}
+    });
+    std::fs::write(scratch.0.join("whois.json"), whois.to_string()).unwrap();
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .env("GENTLE_SHELL_TAILSCALE", &tailscale)
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    assert_eq!(web.error, None);
+    let phone = (port, web.prefix.as_str());
+    let asked = std::time::Instant::now();
+    let (status, refused) = http(phone, "GET", "/api/browse?machine=this", Some("me@example.com"), None);
+    assert_eq!(status, 403);
+    assert_eq!(
+        refused["error"],
+        "Tailscale did not report this machine's owner; update Tailscale"
+    );
+    assert!(asked.elapsed() < Duration::from_secs(13), "{:?}", asked.elapsed());
+}
+
 /// A request a page of another site could send is refused before it does
 /// anything: a body that isn't JSON, or another site's `Origin` or
 /// `Sec-Fetch-Site`; a body is read only once the head is let in, and only

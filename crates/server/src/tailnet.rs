@@ -15,13 +15,21 @@
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde_json::Value;
 
 /// How long a `tailscale` command may take.
 const CLI_DEADLINE: Duration = Duration::from_secs(10);
+
+/// What is left of `budget` after `elapsed`; `None` when it is exhausted.
+/// The `whois` fallback in [`Tailscale::status`] shares `CLI_DEADLINE`
+/// with the `status` call itself, so the pair takes at most the one
+/// deadline the startup caller already allows, never a second full one.
+fn remaining_budget(elapsed: Duration, budget: Duration) -> Option<Duration> {
+    budget.checked_sub(elapsed).filter(|left| *left > Duration::ZERO)
+}
 
 /// Whether the server listens on the tailnet, and on which port, as this
 /// machine's programs last switched it: `{"enabled":bool,"port":n}`. Phone
@@ -140,14 +148,20 @@ impl Tailscale {
     }
 
     pub fn status(&self) -> Result<Status> {
+        let started = Instant::now();
         let mut status = parse_status(&self.json(&["status", "--json", "--peers=false"])?)?;
         // With `--peers=false`, some Tailscale versions (1.98 on macOS)
         // leave this machine's own user out of `User`, so its login is
-        // empty although it is untagged: ask `whois` for its login.
+        // empty although it is untagged: ask `whois` for its login. The
+        // fallback shares this call's deadline: when `status` already
+        // spent it, the login stays empty (the caller then refuses as
+        // untagged-but-unknown) instead of starting a second full wait
+        // that outlives the startup caller's own deadline.
         if status.owner.is_some()
             && status.owner_login.is_empty()
             && let Some(address) = status.addresses.first()
-            && let Ok(who) = self.json(&["whois", "--json", &address.to_string()])
+            && let Some(remaining) = remaining_budget(started.elapsed(), CLI_DEADLINE)
+            && let Ok(who) = self.json_within(&["whois", "--json", &address.to_string()], remaining)
             && let Some(login) = who["UserProfile"]["LoginName"].as_str()
             && !login.is_empty()
         {
@@ -161,6 +175,10 @@ impl Tailscale {
     }
 
     fn json(&self, args: &[&str]) -> Result<Value> {
+        self.json_within(args, CLI_DEADLINE)
+    }
+
+    fn json_within(&self, args: &[&str], deadline: Duration) -> Result<Value> {
         // The server has no window, so a console child would flash one of its
         // own on Windows (`CREATE_NO_WINDOW`, from `pi_rpc::command`): the
         // listener spawns one of these on every request, and the screen would
@@ -177,9 +195,9 @@ impl Tailscale {
             .env("TAILSCALE_BE_CLI", "1")
             .stdin(Stdio::null())
             .stderr(Stdio::inherit());
-        let (ok, out) = pi_rpc::output_within(&mut command, CLI_DEADLINE).ok_or_else(|| {
+        let (ok, out) = pi_rpc::output_within(&mut command, deadline).ok_or_else(|| {
             anyhow!(
-                "{} did not answer within {CLI_DEADLINE:?}",
+                "{} did not answer within {deadline:?}",
                 self.program.display()
             )
         })?;
@@ -400,5 +418,48 @@ mod tests {
         let answer = Tailscale { program }.json(&["status"]);
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(answer.unwrap(), json!({"BackendState": "Running"}));
+    }
+
+    #[test]
+    fn the_fallback_budget_is_what_is_left_of_the_shared_deadline() {
+        assert_eq!(
+            remaining_budget(Duration::from_secs(3), CLI_DEADLINE),
+            Some(Duration::from_secs(7))
+        );
+        assert_eq!(
+            remaining_budget(Duration::ZERO, CLI_DEADLINE),
+            Some(CLI_DEADLINE)
+        );
+        assert_eq!(remaining_budget(CLI_DEADLINE, CLI_DEADLINE), None);
+        assert_eq!(
+            remaining_budget(CLI_DEADLINE + Duration::from_secs(1), CLI_DEADLINE),
+            None
+        );
+    }
+
+    /// The `whois` fallback shares `status`'s deadline: a slow `status`
+    /// leaves the fallback only the rest of the budget, so `status()`
+    /// returns (login unresolved, owner id intact) instead of taking a
+    /// second full timeout.
+    #[cfg(unix)]
+    #[test]
+    fn status_bounds_the_whois_fallback_by_the_shared_deadline() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("gss-tailnet-budget-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("tailscale");
+        std::fs::write(
+            &program,
+            "#!/bin/sh\ncase \"$1\" in\nstatus) sleep 6; printf '%s' '{\"BackendState\":\"Running\",\"Self\":{\"UserID\":7,\"Tags\":null,\"TailscaleIPs\":[\"100.101.1.2\"]},\"User\":{}}' ;;\nwhois) sleep 30; printf '%s' '{\"UserProfile\":{\"ID\":7,\"LoginName\":\"me@example.com\"},\"Node\":{}}' ;;\nesac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = std::time::Instant::now();
+        let status = Tailscale { program }.status().unwrap();
+        let elapsed = started.elapsed();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(status.owner, Some(7));
+        assert_eq!(status.owner_login, "");
+        assert!(elapsed < Duration::from_secs(13), "{elapsed:?}");
     }
 }
