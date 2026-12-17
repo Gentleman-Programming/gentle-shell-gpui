@@ -185,8 +185,11 @@ fn change_report_with_assets(
     // the user and is left in place on both operations — but that only
     // describes what was kept at the legacy path; the current entry is
     // still installed, updated, or removed according to its own ownership
-    // above. Anything else conflicts before any update is applied, so it
-    // stays untouched and no duplicate install is left behind.
+    // above. Anything else is not ours: on Install it conflicts before any
+    // update is applied, so no duplicate install is left behind silently.
+    // On Remove it is simply left in place — a file we do not own must not
+    // veto removal of the independently owned current entry and icon
+    // (e.g. an unmarked legacy rendered for a since-retired executable).
     let owned_legacy = match previous_legacy.as_deref() {
         None => false,
         Some(bytes) if managed_entry(template, bytes) => true,
@@ -194,6 +197,7 @@ fn change_report_with_assets(
             outcome = Change::PreservedUnmarked;
             false
         }
+        Some(_) if !install => false,
         Some(_) => return Err(conflict(&legacy_path)),
     };
     let previous_icon = previous_icon.as_deref();

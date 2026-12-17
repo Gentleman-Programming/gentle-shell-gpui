@@ -431,13 +431,50 @@ fn foreign_legacy_entry_conflicts_and_is_preserved_without_installing() {
         .unwrap()
         .replace("Name=Gentle Shell", "Name=Custom Shell");
     fs::write(&legacy_path, &foreign).unwrap();
-    for install in [true, false] {
-        let err = change(&root.0, Some(&exe), install).unwrap_err();
-        assert_eq!(err.to_string(), conflict(&legacy_path).to_string());
-        assert_eq!(fs::read_to_string(&legacy_path).unwrap(), foreign);
-        assert!(!root.0.join(APP_ID_ENTRY_PATH).exists());
-        assert!(!root.0.join(ICON).exists());
-    }
+    // Install refuses over a foreign legacy file and installs nothing.
+    let err = change(&root.0, Some(&exe), true).unwrap_err();
+    assert_eq!(err.to_string(), conflict(&legacy_path).to_string());
+    assert_eq!(fs::read_to_string(&legacy_path).unwrap(), foreign);
+    assert!(!root.0.join(APP_ID_ENTRY_PATH).exists());
+    assert!(!root.0.join(ICON).exists());
+    // Remove leaves the foreign file untouched instead of erroring: there
+    // is no owned entry or icon to remove, so nothing changes.
+    assert!(matches!(
+        change(&root.0, Some(&exe), false).unwrap(),
+        Change::Unchanged
+    ));
+    assert_eq!(fs::read_to_string(&legacy_path).unwrap(), foreign);
+    assert!(!root.0.join(APP_ID_ENTRY_PATH).exists());
+    assert!(!root.0.join(ICON).exists());
+}
+
+#[test]
+fn remove_not_vetoed_by_unmatched_unmarked_legacy() {
+    // Install from exe A preserves the matching unmarked legacy and creates
+    // the managed app-id entry. Running Remove from a different executable
+    // path B no longer matches that legacy file; it must still not veto
+    // removal of the independently owned app-id entry and icon (the
+    // pre-downgrade cleanup), while the legacy file itself stays untouched.
+    let root = DataHome::new();
+    let exe = root.exe("Gentle Shell");
+    let moved = root.exe("Gentle Shell moved");
+    let legacy_path = root.0.join(LEGACY_ENTRY_PATH);
+    let generated = render_launcher(TEMPLATE, exe.to_str().unwrap(), false);
+    let (_, legacy) = generated.split_once('\n').unwrap();
+    fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
+    fs::write(&legacy_path, legacy).unwrap();
+    change(&root.0, Some(&exe), true).unwrap();
+    let entry = root.0.join(APP_ID_ENTRY_PATH);
+    assert!(entry.is_file());
+    // Install may still refuse over the now-unmatched legacy file.
+    assert!(change(&root.0, Some(&moved), true).is_err());
+    assert_eq!(
+        fs::read_to_string(&entry).unwrap(),
+        launcher(TEMPLATE, &exe).unwrap()
+    );
+    change(&root.0, Some(&moved), false).unwrap();
+    assert!(!entry.exists() && !root.0.join(ICON).exists());
+    assert_eq!(fs::read_to_string(&legacy_path).unwrap(), legacy);
 }
 
 #[test]
