@@ -590,11 +590,13 @@ pub fn use_home(choice: &Backend, home: Option<&str>) {
 /// than the one the app is pointed at ([`use_home`], the saved backend's),
 /// so a folder in that distro reads its own sessions. `None` when the homes
 /// the app reads are `choice`'s already, or `choice`'s can't be read here
-/// (this computer's is the app's own; a command backend's isn't reachable):
-/// callers keep `resolve_homes`'s then. Asks the distro's `gentle-shell
-/// --version` once per distro (kept while the app runs). Blocking.
+/// (this computer's is the app's own; a command backend's isn't reachable;
+/// a distro whose `gentle-shell` is missing, names no home, doesn't answer
+/// or names one this computer doesn't reach): callers keep `resolve_homes`'s
+/// then. Each distro's `gentle-shell --version` is asked once while the app
+/// runs, found or not, one caller asking at a time ([`Probed`]); a later
+/// install there asks again ([`forget_paths`]). Blocking.
 pub fn agent_home_for(choice: &Backend) -> Option<PathBuf> {
-    static KNOWN: LazyLock<Mutex<HashMap<Backend, PathBuf>>> = LazyLock::new(Mutex::default);
     if !matches!(choice, Backend::Wsl { .. }) {
         return None;
     }
@@ -602,17 +604,66 @@ pub fn agent_home_for(choice: &Backend) -> Option<PathBuf> {
         ensure_homes();
     }
     let homes_of = HOMES_OF.lock().ok()?.clone();
-    if let Some(known) = KNOWN.lock().ok()?.get(choice) {
-        return (homes_of.as_ref() != Some(choice)).then(|| known.clone());
-    }
-    let found = agent_home_with(
+    agent_home_cached(
+        &AGENT_HOMES,
         choice,
         homes_of.as_ref(),
         || reported_home(choice),
         |dir| dir.is_dir(),
-    )?;
-    KNOWN.lock().ok()?.insert(choice.clone(), found.clone());
-    Some(found)
+    )
+}
+
+/// Each WSL distro's own agent home ([`agent_home_for`]), found or not.
+static AGENT_HOMES: LazyLock<Probed<Backend, Option<PathBuf>>> = LazyLock::new(Probed::new);
+
+/// [`agent_home_for`] through `cache`: the distro the app is pointed at
+/// (`homes_of`) and any other backend are never asked; a distro is asked
+/// once, its answer (none included) kept.
+fn agent_home_cached(
+    cache: &Probed<Backend, Option<PathBuf>>,
+    choice: &Backend,
+    homes_of: Option<&Backend>,
+    named: impl FnOnce() -> Option<String>,
+    exists: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    if !matches!(choice, Backend::Wsl { .. }) || homes_of == Some(choice) {
+        return None;
+    }
+    cache.get_or_probe(choice, || agent_home_with(choice, homes_of, named, exists))
+}
+
+/// The agent home a folder on `choice` lists its sessions from, and the
+/// backend that home belongs to, whose rules read its `sessionDir`: the
+/// distro's own home when [`agent_home_for`] finds it, else `app_agent` (the
+/// homes the app reads), which is the distro the app is pointed at or this
+/// computer's. Blocking.
+pub fn listing_home(choice: &Backend, app_agent: &Path) -> (PathBuf, Backend) {
+    let own = agent_home_for(choice);
+    let homes_of = HOMES_OF.lock().ok().and_then(|homes_of| homes_of.clone());
+    let owner = sessions_owner(choice, own.is_some(), homes_of.as_ref());
+    (own.unwrap_or_else(|| app_agent.to_path_buf()), owner)
+}
+
+/// The backend whose home the app reads (`pi_rpc::resolve_homes`): the
+/// distro it is pointed at, else this computer.
+pub fn app_home_owner() -> Backend {
+    HOMES_OF
+        .lock()
+        .ok()
+        .and_then(|homes_of| homes_of.clone())
+        .unwrap_or(Backend::Local)
+}
+
+/// Which backend's rules read the `sessionDir` of the home a folder on
+/// `choice` lists from: `choice`'s when its own home was found (`own_home`),
+/// else the owner of the home the app reads (`homes_of`, the distro it is
+/// pointed at; none: this computer).
+pub fn sessions_owner(choice: &Backend, own_home: bool, homes_of: Option<&Backend>) -> Backend {
+    if own_home {
+        choice.clone()
+    } else {
+        homes_of.cloned().unwrap_or(Backend::Local)
+    }
 }
 
 /// [`agent_home_for`]'s rule: only a WSL distro the app isn't pointed at
@@ -652,6 +703,7 @@ static PATHS: LazyLock<Probed<Backend, Option<String>>> = LazyLock::new(Probed::
 pub fn forget_paths() {
     PATHS.forget();
     SHELLS.forget();
+    AGENT_HOMES.forget();
     if let Ok(mut versions) = VERSIONS.lock() {
         versions.clear();
     }
@@ -901,6 +953,70 @@ mod tests {
                 None
             );
         }
+    }
+
+    /// A home's `sessionDir` reads with the rules of the backend whose home it
+    /// is: the folder's distro when its own home was found, else the home the
+    /// app reads, which is the distro the app is pointed at, or this computer's.
+    #[test]
+    fn a_home_is_read_by_the_backend_it_belongs_to() {
+        let ubuntu = Backend::Wsl {
+            distro: "Ubuntu".into(),
+        };
+        let debian = Backend::Wsl {
+            distro: "Debian".into(),
+        };
+        assert_eq!(sessions_owner(&ubuntu, true, None), ubuntu);
+        assert_eq!(sessions_owner(&ubuntu, true, Some(&debian)), ubuntu);
+        // The distro's probe failed: the app's home is this computer's.
+        assert_eq!(sessions_owner(&ubuntu, false, None), Backend::Local);
+        // ... or the distro the app is pointed at.
+        assert_eq!(sessions_owner(&ubuntu, false, Some(&debian)), debian);
+        assert_eq!(sessions_owner(&ubuntu, false, Some(&ubuntu)), ubuntu);
+        assert_eq!(sessions_owner(&Backend::Local, false, None), Backend::Local);
+    }
+
+    /// A distro's home is asked once while the app runs, found or not; the
+    /// distro the app is pointed at, or another backend, is never asked.
+    #[test]
+    fn a_distros_agent_home_is_asked_once_found_or_not() {
+        let ubuntu = Backend::Wsl {
+            distro: "Ubuntu".into(),
+        };
+        let cache = Probed::<Backend, Option<PathBuf>>::new();
+        let asked = AtomicUsize::new(0);
+        let none = || {
+            asked.fetch_add(1, Ordering::SeqCst);
+            None
+        };
+        for _ in 0..3 {
+            assert_eq!(
+                agent_home_cached(&cache, &ubuntu, None, none, |_| true),
+                None
+            );
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "a failed lookup is kept");
+        assert_eq!(
+            agent_home_cached(&cache, &ubuntu, Some(&ubuntu), || panic!("asked"), |_| true),
+            None
+        );
+        assert_eq!(
+            agent_home_cached(&cache, &Backend::Local, None, || panic!("asked"), |_| true),
+            None
+        );
+        cache.forget();
+        assert_eq!(
+            agent_home_cached(
+                &cache,
+                &ubuntu,
+                None,
+                || Some("/home/me/.gentle-shell/agent".into()),
+                |_| true
+            ),
+            Some(PathBuf::from(
+                r"\\wsl.localhost\Ubuntu\home\me\.gentle-shell\agent"
+            ))
+        );
     }
 
     #[test]

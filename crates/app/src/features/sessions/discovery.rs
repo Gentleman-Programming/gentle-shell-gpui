@@ -19,43 +19,68 @@ use super::summary::cached_summary;
 pub(crate) struct SessionStore {
     agent: PathBuf,
     session_dir: Option<PathBuf>,
+    /// The backend this home belongs to: its sessions' folders read back
+    /// as this computer reaches them ([`Backend::host_path`]).
+    owner: Backend,
 }
 
 impl SessionStore {
-    /// The store in `agent`, a home `backend` runs agents with: its
+    /// The store in `agent`, a home `owner` runs agents with: its
     /// `sessionDir` reads as Pi there reads it ([`session_dir_on_host`]), a
-    /// `~` asking `backend_home` for the backend user's home. Blocking.
+    /// `~` asking `owner_home` for that backend user's home. Blocking.
     pub(crate) fn read(
         agent: PathBuf,
-        backend: &Backend,
-        backend_home: impl FnOnce() -> Option<String>,
+        owner: &Backend,
+        owner_home: impl FnOnce() -> Option<String>,
     ) -> Self {
         let session_dir = std::fs::read_to_string(agent.join("settings.json"))
             .ok()
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
             .and_then(|value| {
                 let dir = value.get("sessionDir")?.as_str()?.to_string();
-                session_dir_on_host(&dir, backend, backend_home, dirs::home_dir().as_deref())
+                session_dir_on_host(&dir, owner, owner_home, dirs::home_dir().as_deref())
             });
-        Self { agent, session_dir }
+        Self {
+            agent,
+            session_dir,
+            owner: owner.clone(),
+        }
     }
 
-    /// The store a folder on `backend` lists from: that backend's own agent
-    /// home when the app reads another's ([`crate::features::backend::
-    /// agent_home_for`], a WSL distro the app isn't pointed at), else
-    /// `agent`, the homes the app reads. Blocking: it may ask the backend.
+    /// The store a folder on `backend` lists from, read by the backend its
+    /// home belongs to ([`crate::features::backend::listing_home`]): that
+    /// distro's own home when found, else `agent` (the homes the app reads)
+    /// as the app's backend reads it. Blocking: it may ask the backend.
     pub(crate) fn for_backend(agent: &Path, backend: &Backend) -> Self {
-        let agent = crate::features::backend::agent_home_for(backend)
-            .unwrap_or_else(|| agent.to_path_buf());
-        Self::read(agent, backend, || {
-            crate::features::backend::remote_home(backend)
+        let (agent, owner) = crate::features::backend::listing_home(backend, agent);
+        Self::read(agent, &owner, || {
+            crate::features::backend::remote_home(&owner)
         })
+    }
+
+    /// The store in `agent`, the homes the app reads, read by the backend
+    /// they belong to. Blocking.
+    fn app(agent: &Path) -> Self {
+        let owner = crate::features::backend::app_home_owner();
+        Self::read(agent.to_path_buf(), &owner, || {
+            crate::features::backend::remote_home(&owner)
+        })
+    }
+
+    fn same_place(&self, other: &Self) -> bool {
+        self.agent == other.agent && self.session_dir == other.session_dir
     }
 
     #[cfg(test)]
     pub(crate) fn session_dir(&self) -> Option<&Path> {
         self.session_dir.as_deref()
     }
+}
+
+/// `cwd`, recorded by a session in a store `owner` keeps, as this computer
+/// reaches it: a WSL distro records its Linux path.
+fn on_host(owner: &Backend, cwd: PathBuf) -> PathBuf {
+    PathBuf::from(owner.host_path(&cwd.to_string_lossy()))
 }
 
 fn jsonl_files(dir: &Path) -> Vec<PathBuf> {
@@ -131,7 +156,7 @@ pub(super) fn list_project_sessions(
         .into_iter()
         .filter(|s| !filter_cwd || project.holds(&s.cwd))
         .map(|mut s| {
-            s.cwd = project.on_host(s.cwd);
+            s.cwd = on_host(&store.owner, project.on_host(s.cwd));
             s
         })
         .collect();
@@ -141,21 +166,38 @@ pub(super) fn list_project_sessions(
 
 /// The session file with Pi's session `id`, from every project, so a session
 /// Gentle Shell listed for another project can open in a new tab rooted at
-/// its folder (the listing carries ids, not paths). The file name names the
-/// id; headers are read only when no name does. Blocking: call off the UI
-/// thread.
-pub(super) fn find_session(agent_home: &Path, id: &str) -> Option<SessionSummary> {
-    // As before: the homes the app reads, `sessionDir` as this computer reads it.
-    let store = SessionStore::read(agent_home.to_path_buf(), &Backend::Local, || None);
+/// its folder (the listing carries ids, not paths). Looked for in the store
+/// `cwd`'s listing reads ([`SessionStore::for_backend`]: a WSL folder's
+/// distro may keep its own), then in the homes the app reads. Blocking:
+/// call off the UI thread.
+pub(super) fn find_session(agent_home: &Path, cwd: &Path, id: &str) -> Option<SessionSummary> {
+    let folder = SessionStore::for_backend(agent_home, &crate::features::backend::for_tab(cwd));
+    let app = SessionStore::app(agent_home);
+    let stores: Vec<SessionStore> = if folder.same_place(&app) {
+        vec![folder]
+    } else {
+        vec![folder, app]
+    };
+    find_session_in(&stores, id)
+}
+
+/// [`find_session`] in `stores`, in order. The file name names the id;
+/// headers are read only when no name does.
+pub(super) fn find_session_in(stores: &[SessionStore], id: &str) -> Option<SessionSummary> {
     let everywhere = ProjectCwds::new(Path::new(""), &Backend::Local);
-    let (files, _) = candidate_files(&store, &everywhere, Scope::All);
-    let named: Vec<PathBuf> = files
-        .iter()
-        .filter(|f| file_session_id(f) == Some(id))
-        .cloned()
-        .collect();
-    let found = |files: &[PathBuf]| read_summaries(files).into_iter().find(|s| s.id == id);
-    found(&named).or_else(|| found(&files))
+    stores.iter().find_map(|store| {
+        let (files, _) = candidate_files(store, &everywhere, Scope::All);
+        let named: Vec<PathBuf> = files
+            .iter()
+            .filter(|f| file_session_id(f) == Some(id))
+            .cloned()
+            .collect();
+        let found = |files: &[PathBuf]| read_summaries(files).into_iter().find(|s| s.id == id);
+        found(&named).or_else(|| found(&files)).map(|mut s| {
+            s.cwd = on_host(&store.owner, s.cwd);
+            s
+        })
+    })
 }
 
 /// Parse `files` on a few threads; unreadable or non-session files are dropped.

@@ -17,7 +17,9 @@ use gpui_kit::{
 use pi_rpc::desktop_rpc::{DesktopErrorCode, SessionEntry, SessionsScope};
 use pi_rpc::file_cache::FileCache;
 
-use super::discovery::{SessionStore, find_session, list_project_sessions, list_sessions};
+use super::discovery::{
+    SessionStore, find_session, find_session_in, list_project_sessions, list_sessions,
+};
 use super::manage::{DeleteError, RenameError, append_name, delete_blocker, trash_session};
 use super::render::first_message_line;
 use super::summary::{cached_summary_in, summarize};
@@ -347,11 +349,6 @@ fn a_wsl_project_lists_the_sessions_its_distro_wrote() {
     assert_eq!(listed[0].cwd, host);
 }
 
-/// A WSL tab names its open conversation with the Linux path its Pi
-/// reports, while the listing names it from this computer: Continue last
-/// session still counts it as open, whether the tab was there when the
-/// listing began (resolved in the background) or opened since (compared by
-/// spelling only, nothing read on the UI thread).
 /// A WSL folder's `sessionDir` is read from its distro's agent home, as Pi
 /// there reads it: a Linux path through the distro's share, `~` with the
 /// distro user's home. This computer's own reads as it always did, `~` being
@@ -395,6 +392,111 @@ fn a_session_dir_is_read_as_its_backend_reads_it() {
     assert_eq!(store.session_dir(), None);
 }
 
+/// A WSL folder whose distro's own home couldn't be found (no
+/// `gentle-shell` there, an older one, no answer) lists from the home the
+/// app reads, so its `sessionDir` reads as that home's backend reads it:
+/// here this computer, `~` being this computer's home, the distro never
+/// asked.
+#[test]
+fn a_wsl_folder_without_its_own_home_reads_the_apps_session_dir_as_before() {
+    use crate::features::backend::sessions_owner;
+    use gentle_core::backend::Backend;
+
+    let tmp = TempDir::new("fallback");
+    let agent = tmp.0.join("agent");
+    std::fs::create_dir_all(&agent).unwrap();
+    std::fs::write(
+        agent.join("settings.json"),
+        r#"{"sessionDir": "~/sessions"}"#,
+    )
+    .unwrap();
+    let wsl = Backend::Wsl {
+        distro: "Ubuntu".into(),
+    };
+    let owner = sessions_owner(&wsl, false, None);
+    let store = SessionStore::read(agent, &owner, || panic!("asked the distro"));
+    assert_eq!(
+        store.session_dir(),
+        dirs::home_dir()
+            .map(|home| home.join("sessions"))
+            .as_deref()
+    );
+}
+
+/// A session Gentle Shell listed (by id) for a WSL folder is found in that
+/// distro's own store, then in the app's, and its folder reads as this
+/// computer reaches it, whichever project it is.
+#[test]
+fn a_session_listed_by_id_is_found_in_the_folders_store_first() {
+    use gentle_core::backend::Backend;
+
+    let tmp = TempDir::new("find-wsl");
+    let wsl = Backend::Wsl {
+        distro: "Ubuntu".into(),
+    };
+    let distro = tmp.0.join("distro");
+    write_session(
+        &distro.join("sessions").join("--home-me-other--"),
+        "2024-12-03T14-00-00-000Z_abc-1.jsonl",
+        &[header(
+            "abc-1",
+            "/home/me/other",
+            "2024-12-03T14:00:00.000Z",
+        )],
+    );
+    let app = tmp.0.join("app");
+    write_session(
+        &app.join("sessions").join("--w--"),
+        "2024-12-03T14-00-00-000Z_abc-2.jsonl",
+        &[header("abc-2", "/w", "2024-12-03T14:00:00.000Z")],
+    );
+    let stores = [
+        SessionStore::read(distro, &wsl, || None),
+        SessionStore::read(app, &Backend::Local, || None),
+    ];
+    let found = find_session_in(&stores, "abc-1").unwrap();
+    assert_eq!(
+        found.cwd,
+        Path::new(r"\\wsl.localhost\Ubuntu\home\me\other")
+    );
+    assert_eq!(
+        find_session_in(&stores, "abc-2").unwrap().cwd,
+        Path::new("/w")
+    );
+    assert!(find_session_in(&stores, "missing").is_none());
+}
+
+/// "All" in a WSL folder lists its distro's other projects too, each
+/// reading back as the folder this computer opens it at.
+#[test]
+fn every_wsl_project_reads_back_as_this_computer_reaches_it() {
+    use gentle_core::backend::Backend;
+    use gentle_core::sessions::ProjectCwds;
+
+    let tmp = TempDir::new("all-wsl");
+    let wsl = Backend::Wsl {
+        distro: "Ubuntu".into(),
+    };
+    let agent = tmp.0.join("agent");
+    write_session(
+        &agent.join("sessions").join("--home-me-other--"),
+        "a.jsonl",
+        &[header("other", "/home/me/other", "2024-01-01T00:00:00Z")],
+    );
+    let host = PathBuf::from(r"\\wsl.localhost\Ubuntu\home\me\proj");
+    let store = SessionStore::read(agent, &wsl, || None);
+    let listed = list_project_sessions(&store, &ProjectCwds::new(&host, &wsl), Scope::All);
+    assert_eq!(
+        listed[0].cwd,
+        Path::new(r"\\wsl.localhost\Ubuntu\home\me\other")
+    );
+}
+
+/// A WSL tab names its open conversation with the Linux path its Pi
+/// reports, while the listing names it from this computer: Continue last
+/// session still counts it as open, whether the tab was there when the
+/// listing began (resolved in the background) or opened since (compared by
+/// spelling only, nothing read on the UI thread).
 #[test]
 fn continue_last_session_sees_a_wsl_tab_through_its_linux_path() {
     use gentle_core::backend::Backend;
@@ -549,11 +651,16 @@ fn a_session_is_found_by_id_in_any_project() {
             "2024-12-03T14:00:00.000Z",
         )],
     );
-    let found = find_session(&agent, "abc-1").unwrap();
+    let found = find_session(&agent, Path::new("/elsewhere/proj"), "abc-1").unwrap();
     assert_eq!(found.cwd, other);
     assert!(found.path.ends_with("2024-12-03T14-00-00-000Z_abc-1.jsonl"));
-    assert_eq!(find_session(&agent, "abc-2").unwrap().id, "abc-2");
-    assert!(find_session(&agent, "missing").is_none());
+    assert_eq!(
+        find_session(&agent, Path::new("/elsewhere/proj"), "abc-2")
+            .unwrap()
+            .id,
+        "abc-2"
+    );
+    assert!(find_session(&agent, Path::new("/elsewhere/proj"), "missing").is_none());
 }
 
 #[test]

@@ -166,10 +166,10 @@ pub(super) fn trash_session(
 
 /// The listed session's file: its own for a file row, found by id for one
 /// Gentle Shell listed. Blocking: call off the UI thread.
-fn locate(target: Target, agent: &Path) -> Option<SessionSummary> {
+fn locate(target: Target, agent: &Path, cwd: &Path) -> Option<SessionSummary> {
     match target {
         Target::File(session) => Some(*session),
-        Target::Shell(entry) => find_session(agent, &entry.id),
+        Target::Shell(entry) => find_session(agent, cwd, &entry.id),
     }
 }
 
@@ -286,12 +286,13 @@ impl SessionsView {
     fn rename(&mut self, target: Target, name: String, cx: &mut Context<Self>) {
         let key = target.key();
         let agent = pi_rpc::resolve_homes().agent;
+        let cwd = self.cwd.clone();
         let open = self.open_files();
         self._manage = cx.spawn(async move |this, cx| {
             let found = cx
                 .background_executor()
                 .spawn(async move {
-                    let session = locate(target, &agent)?;
+                    let session = locate(target, &agent, &cwd)?;
                     let shown: Vec<PathBuf> = open
                         .into_iter()
                         .filter(|file| same_file(file, &session.path))
@@ -380,12 +381,13 @@ impl SessionsView {
         self.error = None;
         let target = target.clone();
         let agent = pi_rpc::resolve_homes().agent;
+        let cwd = self.cwd.clone();
         let open = self.open_files();
         self._manage = cx.spawn_in(window, async move |this, cx| {
             let checked = cx
                 .background_executor()
                 .spawn(async move {
-                    let session = locate(target, &agent)?;
+                    let session = locate(target, &agent, &cwd)?;
                     let blocker = delete_blocker(&session, &open, &agent, local_pids());
                     Some((session, blocker))
                 })

@@ -603,11 +603,12 @@ impl SessionsView {
             return;
         }
         let agent = pi_rpc::resolve_homes().agent;
+        let cwd = self.cwd.clone();
         let id = entry.id;
         self._load = cx.spawn(async move |this, cx| {
             let found = cx
                 .background_executor()
-                .spawn(async move { find_session(&agent, &id) })
+                .spawn(async move { find_session(&agent, &cwd, &id) })
                 .await;
             let _ = this.update(cx, |this, cx| match found {
                 Some(session) => this.open(&session, cx),
