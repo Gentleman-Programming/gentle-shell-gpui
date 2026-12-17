@@ -311,6 +311,18 @@ pub fn parse_distros(out: &str) -> Vec<Distro> {
         .collect()
 }
 
+/// The agent home a launcher's `gentle-shell --version` names on its
+/// `home <mode> <dir>` line, as the backend spells it; `None` without that
+/// line or a folder on it.
+pub fn reported_agent_home(version_output: &str) -> Option<String> {
+    version_output.lines().map(str::trim).find_map(|line| {
+        let rest = line.strip_prefix("home ")?;
+        let (_, dir) = rest.split_once(' ')?;
+        let dir = dir.trim();
+        (!dir.is_empty()).then(|| dir.to_string())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -544,6 +556,23 @@ mod tests {
         ] {
             assert_eq!(ubuntu.host_path(host), host, "{host}");
         }
+    }
+
+    /// The agent home a launcher's `--version` names on its `home` line, as
+    /// the backend spells it; none without that line or with no folder.
+    #[test]
+    fn the_launcher_names_its_agent_home() {
+        let out = "gentle-shell 5.3.0\npi 1.10.0\nhome isolated /home/me/.gentle-shell/agent\n";
+        assert_eq!(
+            reported_agent_home(out).as_deref(),
+            Some("/home/me/.gentle-shell/agent")
+        );
+        assert_eq!(
+            reported_agent_home("gentle-shell 5.3.0\nhome path /srv/pi agent\n").as_deref(),
+            Some("/srv/pi agent")
+        );
+        assert_eq!(reported_agent_home("gentle-shell 5.3.0\nhome link\n"), None);
+        assert_eq!(reported_agent_home("gentle-shell 5.3.0\npi 1.10.0\n"), None);
     }
 
     /// The argv really runs the program in the folder, spaces and all.

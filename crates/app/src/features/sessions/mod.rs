@@ -59,16 +59,20 @@ pub fn file_title(path: &Path) -> Option<String> {
 /// The saved sessions of `cwd`'s project, newest first, with their files
 /// resolved so a tab's spelling of one still matches, and the backend `cwd`'s
 /// agents run on (whose own spelling of an open tab's file
-/// [`newest_unopened`] maps back). Blocking: call off the UI thread.
+/// [`newest_unopened`] maps back), listed with `app_home` (the home the app
+/// reads and its owner, one `backend::app_agent_home` snapshot) when it is
+/// the backend's own. Blocking: call off the UI thread.
 pub(crate) fn project_sessions(
-    agent_home: &Path,
+    app_home: &(PathBuf, gentle_core::backend::Backend),
     cwd: &Path,
 ) -> (Vec<SessionSummary>, gentle_core::backend::Backend) {
-    // Resolved once: the listing and the open-path mapping use the same one.
+    // Resolved once: the listing, the store and the open-path mapping use
+    // the same one.
     let backend = crate::features::backend::for_tab(cwd);
     let project = gentle_core::sessions::ProjectCwds::new(cwd, &backend);
+    let store = discovery::SessionStore::for_backend(app_home, &backend);
     let resolved = |path: &Path| dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let sessions = discovery::list_project_sessions(agent_home, &project, Scope::Project)
+    let sessions = discovery::list_project_sessions(&store, &project, Scope::Project)
         .into_iter()
         .map(|mut session| {
             session.path = resolved(&session.path);
@@ -256,6 +260,9 @@ pub struct SessionsView {
     source: Source,
     /// The files' summaries (`Source::Files`).
     sessions: Vec<SessionSummary>,
+    /// The home of the store `sessions` were listed from: their rename and
+    /// delete read it rather than asking for it again.
+    files_home: Option<manage::SessionHome>,
     /// The listed files that are `current` under any spelling, resolved
     /// when the list loads so drawing a row never touches the disk.
     current_rows: Vec<PathBuf>,

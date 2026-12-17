@@ -35,7 +35,8 @@ static SAVED: RwLock<Option<Backend>> = RwLock::new(None);
 /// → a [`SHELLS`] key's probe → a [`PATHS`] key's probe (`own_shell` asks
 /// through `run`, which reads `login_path`). [`SYNCED`], [`HOMES_OF`], each
 /// cache's kept answers and its map of per-key probe locks are only held
-/// briefly, with nothing taken inside them.
+/// briefly, with nothing taken inside them but `pi_rpc`'s homes inside
+/// [`HOMES_OF`].
 pub fn init(cx: &mut App) {
     cx.background_executor()
         .spawn(async {
@@ -520,6 +521,9 @@ static SYNCING: Mutex<()> = Mutex::new(());
 
 /// The backend whose agent home `pi_rpc::resolve_homes` names: the one
 /// [`use_home`] last pointed the app at, `None` for this computer's own.
+/// Held while [`use_home`] points the app's homes and while
+/// [`app_agent_home`] reads them, so a home is never paired with the owner
+/// of another (lock order: this, then `pi_rpc`'s homes).
 static HOMES_OF: Mutex<Option<Backend>> = Mutex::new(None);
 
 /// Point the app at the saved backend's Gentle Shell homes ([`use_home`]).
@@ -589,10 +593,178 @@ pub fn use_home(choice: &Backend, home: Option<&str>) {
         .map(|dir| PathBuf::from(choice.host_path(dir)))
         .filter(|dir| dir.is_dir())
         .map(pi_rpc::backend_homes);
-    if let Ok(mut homes_of) = HOMES_OF.lock() {
-        *homes_of = homes.is_some().then(|| choice.clone());
-    }
+    let mut homes_of = HOMES_OF.lock().unwrap_or_else(PoisonError::into_inner);
+    *homes_of = homes.is_some().then(|| choice.clone());
     pi_rpc::use_backend_homes(homes);
+}
+
+/// The agent home the app reads (`pi_rpc::resolve_homes`) and the backend it
+/// belongs to, the distro the app is pointed at or this computer, read as
+/// one snapshot once the app reads the saved backend's homes
+/// ([`ensure_homes`]). Blocking: it may ask the saved backend.
+pub fn app_agent_home() -> (PathBuf, Backend) {
+    ensure_homes();
+    let homes_of = HOMES_OF.lock().unwrap_or_else(PoisonError::into_inner);
+    let agent = pi_rpc::resolve_homes().agent;
+    (agent, homes_of.clone().unwrap_or(Backend::Local))
+}
+
+/// The agent home `choice` runs its agents with, as this computer reads it,
+/// when it isn't the one `pi_rpc::resolve_homes` names: a WSL distro other
+/// than the one the app is pointed at ([`use_home`], the saved backend's),
+/// so a folder in that distro reads its own sessions. `None` when the homes
+/// the app reads are `choice`'s already, or `choice`'s can't be read here
+/// (this computer's is the app's own; a command backend's isn't reachable;
+/// a distro whose `gentle-shell` is missing, names no home, doesn't answer
+/// or names one this computer doesn't reach): callers keep `resolve_homes`'s
+/// then. Each distro's `gentle-shell --version` is asked once while the app
+/// runs when it answers, found or not, one caller asking at a time
+/// ([`Probed`]); one that couldn't run or didn't finish in time (a distro
+/// still booting) is asked again after [`UNKNOWN_COOLDOWN`], and a later
+/// install there asks again ([`forget_paths`]). `homes_of` is the distro the
+/// app is pointed at, from the snapshot the caller lists with
+/// ([`app_agent_home`]). Blocking.
+fn agent_home_for(choice: &Backend, homes_of: Option<&Backend>) -> Option<PathBuf> {
+    agent_home_cached(
+        &AGENT_HOMES,
+        choice,
+        homes_of,
+        || reported_home(choice),
+        // An I/O error (the share didn't answer) is unknown, not absence.
+        |dir| dir.try_exists().map(|found| found && dir.is_dir()),
+    )
+}
+
+/// How long a probe that couldn't run or finish (a distro still booting,
+/// or hanging until its timeout) is left alone before it is asked again.
+const UNKNOWN_COOLDOWN: Duration = Duration::from_secs(120);
+
+/// Each WSL distro's own agent home ([`agent_home_for`]), found or not.
+static AGENT_HOMES: LazyLock<Probed<Backend, Option<PathBuf>>> = LazyLock::new(Probed::new);
+
+/// [`agent_home_for`] through `cache`: the distro the app is pointed at
+/// (`homes_of`) and any other backend are never asked; a distro's definite
+/// answer (none included) is kept, an unknown one asked again next time.
+fn agent_home_cached(
+    cache: &Probed<Backend, Option<PathBuf>>,
+    choice: &Backend,
+    homes_of: Option<&Backend>,
+    named: impl FnOnce() -> Option<Option<String>>,
+    exists: impl Fn(&Path) -> std::io::Result<bool>,
+) -> Option<PathBuf> {
+    if !matches!(choice, Backend::Wsl { .. }) || homes_of == Some(choice) {
+        return None;
+    }
+    cache
+        .get_or_probe_known(choice, || agent_home_with(choice, homes_of, named, exists))
+        .flatten()
+}
+
+/// The agent home a folder on `choice` lists its sessions from, and the
+/// backend that home belongs to, whose rules read its `sessionDir`: the
+/// distro's own home when [`agent_home_for`] finds it, else `app` (the home
+/// the app reads and its owner, one [`app_agent_home`] snapshot), which is
+/// the distro the app is pointed at or this computer's. Blocking.
+pub fn listing_home(choice: &Backend, app: &(PathBuf, Backend)) -> (PathBuf, Backend) {
+    let (app_agent, app_owner) = app;
+    let homes_of = matches!(app_owner, Backend::Wsl { .. }).then_some(app_owner);
+    let own = agent_home_for(choice, homes_of);
+    let owner = sessions_owner(choice, own.is_some(), homes_of);
+    (own.unwrap_or_else(|| app_agent.clone()), owner)
+}
+
+/// Which backend's rules read the `sessionDir` of the home a folder on
+/// `choice` lists from: `choice`'s when its own home was found (`own_home`),
+/// else the owner of the home the app reads (`homes_of`, the distro it is
+/// pointed at; none: this computer).
+pub fn sessions_owner(choice: &Backend, own_home: bool, homes_of: Option<&Backend>) -> Backend {
+    if own_home {
+        choice.clone()
+    } else {
+        homes_of.cloned().unwrap_or(Backend::Local)
+    }
+}
+
+/// [`agent_home_for`]'s rule: only a WSL distro the app isn't pointed at
+/// (`homes_of`) has a home of its own to find, the one its launcher names
+/// (`named`, as the distro spells it), when this computer reaches it.
+/// `Some(None)` when there is definitely none; `None` when the launcher's
+/// answer is unknown (`named` gave none: it couldn't run or finish) or the
+/// folder it names couldn't be checked (`exists` failed).
+fn agent_home_with(
+    choice: &Backend,
+    homes_of: Option<&Backend>,
+    named: impl FnOnce() -> Option<Option<String>>,
+    exists: impl Fn(&Path) -> std::io::Result<bool>,
+) -> Option<Option<PathBuf>> {
+    if !matches!(choice, Backend::Wsl { .. }) || homes_of == Some(choice) {
+        return Some(None);
+    }
+    let Some(dir) = named()? else {
+        return Some(None);
+    };
+    let host = PathBuf::from(choice.host_path(&dir));
+    let found = exists(&host).ok()?;
+    Some(found.then_some(host))
+}
+
+/// The agent home `choice`'s `gentle-shell --version` names, as `choice`
+/// spells it ([`reported_home_with`]); `Some(None)` with no launch at all for
+/// `choice`. Asked as [`version_probe`] builds it, not through
+/// [`launch_spec`], which also copies the app's files for an agent into the
+/// backend: a copy that fails isn't an answer about the home. Run here rather
+/// than through `pi_rpc::version_output`, whose cache is per launcher
+/// program: every distro shares `wsl.exe`. Blocking.
+fn reported_home(choice: &Backend) -> Option<Option<String>> {
+    let Some(launch) = choice.launch("/") else {
+        return Some(None);
+    };
+    let path = login_path(choice);
+    reported_home_with(own_shell(choice).as_deref(), path.as_deref(), |path| {
+        let argv = version_probe(launch, path);
+        let (program, args) = argv.split_first()?;
+        let mut command = pi_rpc::command(program);
+        // This computer's PATH finds the launcher (wsl.exe); the backend's
+        // travels as an argument.
+        command
+            .args(args)
+            .env("PATH", pi_rpc::child_path())
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        pi_rpc::output_within(&mut command, Duration::from_secs(30))
+    })
+}
+
+/// The argv of `gentle-shell --version` through `launch` (a backend's, from
+/// its root folder) with its login PATH `path`, as an agent tab's launch
+/// starts it (`pi_rpc::remote_backend`) but without the files that launch
+/// gives every agent.
+fn version_probe(launch: Vec<String>, path: &str) -> Vec<String> {
+    let mut argv = launch;
+    argv.extend(["env", "GENTLE_SHELL_INTERACTIVE_HOST=1"].map(str::to_string));
+    argv.push(format!("PATH={path}"));
+    argv.extend(["gentle-shell", "--version"].map(str::to_string));
+    argv
+}
+
+/// [`reported_home`]'s rule, from where `gentle-shell` is on the backend's
+/// login PATH (`found`), that login PATH (`path`) and its `--version` with it
+/// (`run`: whether it succeeded, and its output): `Some(None)` when only
+/// Windows' install is visible there (not run: agents don't start it) or it
+/// ran and exited without one (a non-zero exit, no `home` line); `None` when
+/// the login PATH is unknown (not run: the backend's default PATH isn't the
+/// one agents get), or it couldn't start or didn't finish within the timeout
+/// (a distro still booting): unknown.
+fn reported_home_with(
+    found: Option<&str>,
+    path: Option<&str>,
+    run: impl FnOnce(&str) -> Option<(bool, String)>,
+) -> Option<Option<String>> {
+    if found.is_some_and(backend::is_windows_file) {
+        return Some(None);
+    }
+    let (ok, out) = run(path?)?;
+    Some(ok.then(|| backend::reported_agent_home(&out)).flatten())
 }
 
 /// Each backend's login PATH, asked once and kept.
@@ -603,6 +775,7 @@ static PATHS: LazyLock<Probed<Backend, Option<String>>> = LazyLock::new(Probed::
 pub fn forget_paths() {
     PATHS.forget();
     SHELLS.forget();
+    AGENT_HOMES.forget();
     if let Ok(mut versions) = VERSIONS.lock() {
         versions.clear();
     }
@@ -746,6 +919,10 @@ struct Probed<K, V> {
     /// asking the same key share one probe and other keys don't wait on it.
     probing: Mutex<HashMap<K, Arc<Mutex<()>>>>,
     known: Mutex<HashMap<K, V>>,
+    /// When a probe last came back unknown ([`Probed::get_or_probe_known`]),
+    /// per key: callers within the cooldown take that answer, those queued
+    /// behind it included, instead of probing again.
+    unknown: Mutex<HashMap<K, Instant>>,
     /// Bumped by [`Probed::forget`], with `known` held.
     generation: AtomicU64,
 }
@@ -755,6 +932,7 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> Probed<K, V> {
         Self {
             probing: Mutex::default(),
             known: Mutex::default(),
+            unknown: Mutex::default(),
             generation: AtomicU64::new(0),
         }
     }
@@ -785,12 +963,77 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> Probed<K, V> {
         found
     }
 
+    /// [`Probed::get_or_probe`] for a probe that may not know (`None`: it
+    /// couldn't run, or didn't finish in time). A known answer is kept; an
+    /// unknown one is kept for [`UNKNOWN_COOLDOWN`] and then asked again, so
+    /// a backend that keeps hanging costs one probe per cooldown, and the
+    /// callers that queued behind that probe take its answer rather than each
+    /// running their own. Callers share one probe at a time.
+    fn get_or_probe_known(&self, key: &K, probe: impl FnOnce() -> Option<V>) -> Option<V> {
+        self.get_or_probe_known_at(key, Instant::now, probe)
+    }
+
+    /// [`Probed::get_or_probe_known`] on the clock `now`.
+    fn get_or_probe_known_at(
+        &self,
+        key: &K,
+        now: impl Fn() -> Instant,
+        probe: impl FnOnce() -> Option<V>,
+    ) -> Option<V> {
+        let settled = |this: &Self| -> Option<Option<V>> {
+            if let Some(known) = this.known().get(key) {
+                return Some(Some(known.clone()));
+            }
+            let unknown = this.unknown.lock().unwrap_or_else(PoisonError::into_inner);
+            unknown
+                .get(key)
+                .is_some_and(|at| now().saturating_duration_since(*at) < UNKNOWN_COOLDOWN)
+                .then_some(None)
+        };
+        if let Some(answer) = settled(self) {
+            return answer;
+        }
+        let slot = self
+            .probing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(key.clone())
+            .or_default()
+            .clone();
+        let _one = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        // The probe this caller waited for has answered: known or, within
+        // the cooldown, unknown.
+        if let Some(answer) = settled(self) {
+            return answer;
+        }
+        let generation = self.generation.load(Ordering::SeqCst);
+        let found = probe();
+        let mut known = self.known();
+        if self.generation.load(Ordering::SeqCst) == generation {
+            let mut unknown = self.unknown.lock().unwrap_or_else(PoisonError::into_inner);
+            match &found {
+                Some(found) => {
+                    known.insert(key.clone(), found.clone());
+                    unknown.remove(key);
+                }
+                None => {
+                    unknown.insert(key.clone(), now());
+                }
+            }
+        }
+        found
+    }
+
     /// Ask `key` again next time; a probe in flight now (of any key) isn't
     /// kept, which only costs that key one more probe.
     fn forget_one(&self, key: &K) {
         let mut known = self.known();
         self.generation.fetch_add(1, Ordering::SeqCst);
         known.remove(key);
+        self.unknown
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(key);
     }
 
     /// Ask again next time; a probe in flight now isn't kept.
@@ -798,6 +1041,10 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> Probed<K, V> {
         let mut known = self.known();
         self.generation.fetch_add(1, Ordering::SeqCst);
         known.clear();
+        self.unknown
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     fn known(&self) -> std::sync::MutexGuard<'_, HashMap<K, V>> {
@@ -810,6 +1057,360 @@ mod tests {
     use super::*;
     use std::sync::Barrier;
     use std::sync::atomic::AtomicUsize;
+
+    /// Only a WSL distro whose home the app isn't already pointed at has an
+    /// agent home of its own to find: its launcher names it as the distro
+    /// spells it, and it is used when this computer reaches it. Otherwise
+    /// (this computer, a command, the distro the app reads already, nothing
+    /// named, a folder not there) there is definitely none; a launcher that
+    /// didn't run or finish, or a folder this computer couldn't check, leaves
+    /// the answer unknown (`None`).
+    #[test]
+    fn only_another_wsl_distro_has_its_own_agent_home() {
+        let ubuntu = Backend::Wsl {
+            distro: "Ubuntu".into(),
+        };
+        let named = || Some(Some("/home/me/.gentle-shell/agent".to_string()));
+        let there = PathBuf::from(r"\\wsl.localhost\Ubuntu\home\me\.gentle-shell\agent");
+        let exists = |path: &Path| Ok(path == there);
+        assert_eq!(
+            agent_home_with(&ubuntu, None, named, exists),
+            Some(Some(there.clone()))
+        );
+        let debian = Backend::Wsl {
+            distro: "Debian".into(),
+        };
+        assert_eq!(
+            agent_home_with(&ubuntu, Some(&debian), named, exists),
+            Some(Some(there.clone()))
+        );
+        assert_eq!(
+            agent_home_with(&ubuntu, Some(&ubuntu), || panic!("asked"), exists),
+            Some(None)
+        );
+        assert_eq!(
+            agent_home_with(&ubuntu, None, || Some(None), exists),
+            Some(None)
+        );
+        assert_eq!(
+            agent_home_with(&ubuntu, None, named, |_| Ok(false)),
+            Some(None)
+        );
+        // The share failed while the folder was checked: unknown, not none.
+        assert_eq!(
+            agent_home_with(&ubuntu, None, named, |_| Err(std::io::Error::other(
+                "the share didn't answer"
+            ))),
+            None
+        );
+        assert_eq!(agent_home_with(&ubuntu, None, || None, exists), None);
+        for other in [
+            Backend::Local,
+            Backend::Command {
+                prefix: vec!["orb".into()],
+            },
+        ] {
+            assert_eq!(
+                agent_home_with(&other, None, || panic!("asked"), exists),
+                Some(None)
+            );
+        }
+    }
+
+    /// A distro's agent home is asked with `gentle-shell --version` alone,
+    /// through the distro's launch with its login PATH: nothing the app gives
+    /// an agent (its instructions, its extensions) is copied in for it, so a
+    /// copy that fails can't turn into an answer, and no copy (up to
+    /// [`COPY_TIMEOUT`] each) runs outside the probe's own time limits.
+    #[test]
+    fn the_agent_home_probe_stages_nothing() {
+        let ubuntu = Backend::Wsl {
+            distro: "Ubuntu".into(),
+        };
+        let argv = version_probe(ubuntu.launch("/").unwrap(), "/usr/bin:/bin");
+        assert!(
+            !argv.iter().any(|arg| arg == "--extension"
+                || arg == "--append-system-prompt"
+                || arg.contains(".cache/gentle-shell-gpui")),
+            "staged files in {argv:?}"
+        );
+        assert_eq!(
+            argv,
+            [
+                "wsl.exe",
+                "-d",
+                "Ubuntu",
+                "--cd",
+                "/",
+                "--exec",
+                "env",
+                "GENTLE_SHELL_INTERACTIVE_HOST=1",
+                "PATH=/usr/bin:/bin",
+                "gentle-shell",
+                "--version",
+            ]
+        );
+    }
+
+    /// What a distro's `gentle-shell --version` says about its agent home:
+    /// only Windows' `gentle-shell` visible there (never run), a non-zero exit
+    /// or no `home` line are definitely none; a probe that couldn't start or
+    /// finish is unknown, asked again after the cooldown.
+    #[test]
+    fn only_a_completed_probe_says_a_distro_has_no_agent_home() {
+        let windows = Some("/mnt/c/Users/me/AppData/Roaming/npm/gentle-shell");
+        let path = Some("/usr/bin:/bin");
+        assert_eq!(
+            reported_home_with(windows, path, |_| panic!("ran Windows' gentle-shell")),
+            Some(None)
+        );
+        let own = Some("/home/me/.local/bin/gentle-shell");
+        assert_eq!(reported_home_with(own, path, |_| None), None);
+        assert_eq!(reported_home_with(None, path, |_| None), None);
+        assert_eq!(
+            reported_home_with(own, path, |_| Some((false, String::new()))),
+            Some(None)
+        );
+        assert_eq!(
+            reported_home_with(own, path, |_| Some((true, "gentle-shell 4.7.0\n".into()))),
+            Some(None)
+        );
+        assert_eq!(
+            reported_home_with(own, path, |ran| {
+                assert_eq!(ran, "/usr/bin:/bin");
+                Some((
+                    true,
+                    "gentle-shell 4.7.0\nhome isolated /home/me/.gentle-shell/agent\n".into(),
+                ))
+            }),
+            Some(Some("/home/me/.gentle-shell/agent".into()))
+        );
+    }
+
+    /// A distro whose login PATH is unknown (still booting, or its probe
+    /// timed out) isn't asked with its default PATH, which may not find the
+    /// `gentle-shell` agents run: its home is unknown, asked again after the
+    /// cooldown, never cached as none.
+    #[test]
+    fn an_unknown_login_path_leaves_a_distros_agent_home_unknown() {
+        let own = Some("/home/me/.local/bin/gentle-shell");
+        assert_eq!(
+            reported_home_with(own, None, |_| panic!("ran with the default PATH")),
+            None
+        );
+        assert_eq!(
+            reported_home_with(None, None, |_| panic!("ran with the default PATH")),
+            None
+        );
+    }
+
+    /// A folder without a home of its own lists from the app's home with that
+    /// home's owner, both from the caller's one snapshot, never the owner the
+    /// app is pointed at by the time it lists; the distro the snapshot names
+    /// is never asked for a home of its own.
+    #[test]
+    fn a_folder_lists_from_the_app_home_with_the_owner_of_that_snapshot() {
+        let debian = Backend::Wsl {
+            distro: "Debian".into(),
+        };
+        let app = (
+            PathBuf::from(r"\\wsl.localhost\Debian\home\me\.gentle-shell\agent"),
+            debian.clone(),
+        );
+        assert_eq!(listing_home(&Backend::Local, &app), app);
+        assert_eq!(listing_home(&debian, &app), app);
+        let local = (
+            PathBuf::from("/home/me/.gentle-shell/agent"),
+            Backend::Local,
+        );
+        assert_eq!(listing_home(&Backend::Local, &local), local);
+    }
+
+    /// A home's `sessionDir` reads with the rules of the backend whose home it
+    /// is: the folder's distro when its own home was found, else the home the
+    /// app reads, which is the distro the app is pointed at, or this computer's.
+    #[test]
+    fn a_home_is_read_by_the_backend_it_belongs_to() {
+        let ubuntu = Backend::Wsl {
+            distro: "Ubuntu".into(),
+        };
+        let debian = Backend::Wsl {
+            distro: "Debian".into(),
+        };
+        assert_eq!(sessions_owner(&ubuntu, true, None), ubuntu);
+        assert_eq!(sessions_owner(&ubuntu, true, Some(&debian)), ubuntu);
+        // The distro's probe failed: the app's home is this computer's.
+        assert_eq!(sessions_owner(&ubuntu, false, None), Backend::Local);
+        // ... or the distro the app is pointed at.
+        assert_eq!(sessions_owner(&ubuntu, false, Some(&debian)), debian);
+        assert_eq!(sessions_owner(&ubuntu, false, Some(&ubuntu)), ubuntu);
+        assert_eq!(sessions_owner(&Backend::Local, false, None), Backend::Local);
+    }
+
+    /// A distro's definite answer is kept while the app runs, found or not
+    /// (no `gentle-shell`, no `home` line, a folder not there): it is asked
+    /// once. A launcher that couldn't run or didn't finish in time (a distro
+    /// still booting) is left alone for [`UNKNOWN_COOLDOWN`] (asked again
+    /// after it: `an_unknown_answer_cools_down_before_it_is_asked_again`).
+    /// The distro the app is pointed at, or another backend, is never asked.
+    #[test]
+    fn a_distros_agent_home_waits_out_an_unknown_answer_and_keeps_a_definite_one() {
+        let ubuntu = Backend::Wsl {
+            distro: "Ubuntu".into(),
+        };
+        let asking = |answer: Option<Option<String>>, asked: &AtomicUsize| {
+            asked.fetch_add(1, Ordering::SeqCst);
+            answer
+        };
+        let cache = Probed::<Backend, Option<PathBuf>>::new();
+        let asked = AtomicUsize::new(0);
+        for _ in 0..3 {
+            let answer =
+                agent_home_cached(&cache, &ubuntu, None, || asking(None, &asked), |_| Ok(true));
+            assert_eq!(answer, None);
+        }
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            1,
+            "an unknown answer isn't asked again within the cooldown"
+        );
+        cache.forget();
+        let asked = AtomicUsize::new(0);
+        for _ in 0..3 {
+            let answer = agent_home_cached(
+                &cache,
+                &ubuntu,
+                None,
+                || asking(Some(None), &asked),
+                |_| Ok(true),
+            );
+            assert_eq!(answer, None);
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "a definite none is kept");
+        assert_eq!(
+            agent_home_cached(
+                &cache,
+                &ubuntu,
+                Some(&ubuntu),
+                || panic!("asked"),
+                |_| Ok(true)
+            ),
+            None
+        );
+        assert_eq!(
+            agent_home_cached(
+                &cache,
+                &Backend::Local,
+                None,
+                || panic!("asked"),
+                |_| Ok(true)
+            ),
+            None
+        );
+        cache.forget();
+        let asked = AtomicUsize::new(0);
+        let found = || asking(Some(Some("/home/me/.gentle-shell/agent".into())), &asked);
+        for _ in 0..2 {
+            assert_eq!(
+                agent_home_cached(&cache, &ubuntu, None, found, |_| Ok(true)),
+                Some(PathBuf::from(
+                    r"\\wsl.localhost\Ubuntu\home\me\.gentle-shell\agent"
+                ))
+            );
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "a found home is kept");
+    }
+
+    /// A probe that doesn't know is left alone for [`UNKNOWN_COOLDOWN`]:
+    /// within it the next caller gets "unknown" without asking, after it the
+    /// probe is asked again; a known answer is kept, and `forget` clears both.
+    #[test]
+    fn an_unknown_answer_cools_down_before_it_is_asked_again() {
+        let cache = Probed::<&str, u8>::new();
+        let start = Instant::now();
+        let at = |secs: u64| move || start + Duration::from_secs(secs);
+        let asked = AtomicUsize::new(0);
+        let unknown = || {
+            asked.fetch_add(1, Ordering::SeqCst);
+            None
+        };
+        assert_eq!(cache.get_or_probe_known_at(&"wsl", at(0), unknown), None);
+        assert_eq!(cache.get_or_probe_known_at(&"wsl", at(60), unknown), None);
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            1,
+            "not asked within the cooldown"
+        );
+        let later = UNKNOWN_COOLDOWN.as_secs() + 1;
+        assert_eq!(
+            cache.get_or_probe_known_at(&"wsl", at(later), unknown),
+            None
+        );
+        assert_eq!(asked.load(Ordering::SeqCst), 2, "asked again after it");
+        cache.forget();
+        assert_eq!(
+            cache.get_or_probe_known_at(&"wsl", at(later + 1), || Some(7)),
+            Some(7),
+            "forget clears the cooldown"
+        );
+        assert_eq!(
+            cache.get_or_probe_known_at(&"wsl", at(later + 999), || panic!("asked")),
+            Some(7)
+        );
+    }
+
+    /// Callers that queued behind a probe which came back unknown take its
+    /// result instead of each running a probe of their own in turn. A caller
+    /// arriving after it finished gets the same answer from the cooldown, so
+    /// the outcome doesn't depend on when the second caller got to the lock.
+    #[test]
+    fn callers_queued_behind_an_unknown_probe_take_its_result() {
+        let cache = Arc::new(Probed::<&str, u8>::new());
+        let asked = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let first = {
+            let (cache, asked, started, release) = (
+                cache.clone(),
+                asked.clone(),
+                started.clone(),
+                release.clone(),
+            );
+            std::thread::spawn(move || {
+                cache.get_or_probe_known(&"wsl", || {
+                    asked.fetch_add(1, Ordering::SeqCst);
+                    started.wait();
+                    release.wait();
+                    None
+                })
+            })
+        };
+        started.wait();
+        let waiters: Vec<_> = (0..3)
+            .map(|_| {
+                let (cache, asked) = (cache.clone(), asked.clone());
+                std::thread::spawn(move || {
+                    cache.get_or_probe_known(&"wsl", || {
+                        asked.fetch_add(1, Ordering::SeqCst);
+                        None
+                    })
+                })
+            })
+            .collect();
+        // Give the waiters time to queue on the probe's slot (either way the
+        // assertions hold: see the doc).
+        std::thread::sleep(Duration::from_millis(50));
+        release.wait();
+        assert_eq!(first.join().unwrap(), None);
+        for waiter in waiters {
+            assert_eq!(waiter.join().unwrap(), None);
+        }
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            1,
+            "one probe for every caller"
+        );
+    }
 
     #[test]
     fn a_known_answer_does_not_wait_for_another_backends_probe() {

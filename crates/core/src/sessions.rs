@@ -138,6 +138,40 @@ impl ProjectCwds {
     }
 }
 
+/// `settings.json`'s `sessionDir` as this computer reaches it, with `~`
+/// expanded like Pi's `normalizePath`. Pi reads it where it runs: in a WSL
+/// distro, `/…` is a path there (reached through the distro's share) and `~`
+/// is the distro user's home, `backend_home` (asked only for `~`, spelled as
+/// the distro does); without it `~` can't be placed. On this computer or
+/// through a command it reads as written, `~` being `host_home`. `None` for a
+/// blank value.
+pub fn session_dir_on_host(
+    dir: &str,
+    backend: &crate::backend::Backend,
+    backend_home: impl FnOnce() -> Option<String>,
+    host_home: Option<&Path>,
+) -> Option<PathBuf> {
+    let dir = dir.trim();
+    if dir.is_empty() {
+        return None;
+    }
+    if let crate::backend::Backend::Wsl { .. } = backend {
+        let there = if dir == "~" {
+            backend_home()?
+        } else if let Some(rest) = dir.strip_prefix("~/") {
+            format!("{}/{rest}", backend_home()?.trim_end_matches('/'))
+        } else {
+            dir.to_string()
+        };
+        return Some(PathBuf::from(backend.host_path(&there)));
+    }
+    Some(match (dir, host_home) {
+        ("~", Some(home)) => home.to_path_buf(),
+        (d, Some(home)) if d.starts_with("~/") => home.join(&d[2..]),
+        (d, _) => PathBuf::from(d),
+    })
+}
+
 pub fn sort_newest_first(sessions: &mut [SessionSummary]) {
     sessions.sort_by(|a, b| {
         b.modified_ms
@@ -367,6 +401,7 @@ mod tests {
     use super::{
         ProjectCwds, SessionSummary, file_session_id, listed_matches, listed_title,
         newest_not_open, parse_iso_ms, project_name, relative_time, session_dir_name,
+        session_dir_on_host,
     };
     use crate::backend::Backend;
 
@@ -519,6 +554,67 @@ mod tests {
             project.on_host(PathBuf::from("/home/me/other")),
             Path::new("/home/me/other")
         );
+    }
+
+    /// `sessionDir` as Pi inside a WSL distro reads it, reached from this
+    /// computer: a Linux path through the distro's share, `~` with the distro
+    /// user's home (asked only when needed). Without that home `~` can't be
+    /// placed; a path that isn't absolute there is kept as written.
+    #[test]
+    fn a_wsl_session_dir_is_read_through_the_distro() {
+        let wsl = Backend::Wsl {
+            distro: "Ubuntu".into(),
+        };
+        let host_home = Path::new("/host/me");
+        let home = || Some("/home/me".to_string());
+        let on_host = |dir: &str| session_dir_on_host(dir, &wsl, home, Some(host_home));
+        assert_eq!(
+            on_host("/home/me/sessions"),
+            Some(PathBuf::from(r"\\wsl.localhost\Ubuntu\home\me\sessions"))
+        );
+        assert_eq!(
+            on_host("~/sessions"),
+            Some(PathBuf::from(r"\\wsl.localhost\Ubuntu\home\me\sessions"))
+        );
+        assert_eq!(
+            on_host(" ~ "),
+            Some(PathBuf::from(r"\\wsl.localhost\Ubuntu\home\me"))
+        );
+        assert_eq!(on_host("sessions"), Some(PathBuf::from("sessions")));
+        assert_eq!(on_host("  "), None);
+        assert_eq!(
+            session_dir_on_host("~/s", &wsl, || None, Some(host_home)),
+            None
+        );
+        // An absolute path never asks for the distro's home.
+        assert_eq!(
+            session_dir_on_host("/srv/s", &wsl, || panic!("asked"), None),
+            Some(PathBuf::from(r"\\wsl.localhost\Ubuntu\srv\s"))
+        );
+    }
+
+    /// On this computer, or through a command, `sessionDir` reads as it
+    /// always did: `~` is this computer's home, anything else as written.
+    #[test]
+    fn a_native_session_dir_reads_as_written() {
+        let host_home = Path::new("/host/me");
+        for backend in [
+            Backend::Local,
+            Backend::Command {
+                prefix: vec!["orb".into()],
+            },
+        ] {
+            let on_host =
+                |dir: &str| session_dir_on_host(dir, &backend, || panic!("asked"), Some(host_home));
+            assert_eq!(on_host("~"), Some(host_home.to_path_buf()));
+            assert_eq!(on_host("~/s"), Some(host_home.join("s")));
+            assert_eq!(on_host("/srv/s"), Some(PathBuf::from("/srv/s")));
+            assert_eq!(on_host(r"D:\pi\s"), Some(PathBuf::from(r"D:\pi\s")));
+            assert_eq!(
+                session_dir_on_host("~/s", &backend, || None, None),
+                Some(PathBuf::from("~/s"))
+            );
+        }
     }
 
     /// S9: a session's title is what the person typed, never the
