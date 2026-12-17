@@ -217,17 +217,21 @@ fn wrapped_span(term: &Crosswords<Listener>, point: Pos) -> Option<(Line, Line)>
 
 /// A link a modifier-click opens: the destination it opens and the rows
 /// the pane's painted check compares it against. `first` and `last` are
-/// the rows the link itself spans — the label's first and last rows for
-/// an OSC 8 link, and for plain text the rows the rebuilt token occupies
-/// plus the row beyond it at each soft-wrap boundary the token touches,
-/// whose cells delimit it. `token_first` and `token_last` are the rows
+/// the rows the link itself spans — the rows the token occupies, the
+/// label's own for an OSC 8 link, plus the row beyond it at each
+/// soft-wrap boundary it touches, whose cells delimit it: the row above
+/// a token or label starting at the left edge of a row the row above
+/// wraps into, the row below one ending at a wrapping row's right edge.
+/// `token_first` and `token_last` are the rows
 /// the token's own first and last characters sit on, unwidened — the
 /// label's own first and last rows, for an OSC 8 link: the boundaries
 /// coming into and out of them are the ones the pane compares.
 /// `start_col` and `end_col` are the columns those boundaries sit at on
-/// them — for an OSC 8 label, its own first column less the one cell
-/// before it and the column just past its last cell, margins a rewrite
-/// that shrank or grew the run before the repaint shows in — which with
+/// them — for an OSC 8 label,
+/// its own first column less the one cell before it, one further left
+/// when a wide character's spacer stands there, and the column just
+/// past its last cell, margins a rewrite that shrank or grew the run
+/// before the repaint shows in — which with
 /// them pick the window each row of the span is compared in.
 pub(super) struct FoundLink {
     pub(super) url: String,
@@ -249,13 +253,11 @@ pub(super) struct FoundLink {
     /// past it, when the token ends at a wrapping row's right edge, is
     /// one below it.
     pub(super) token_last: Line,
-    /// Whether the widened leading row — the row above the token's own
-    /// first, which a soft wrap into the token's left edge widens the
-    /// span past — ends in a wide character's spacer: the character at
-    /// that row's right edge bounds the token, and a wide one's lead
-    /// sits one column further left, which its window must cover. An
-    /// OSC 8 link's span never widens past its label's own rows, so it
-    /// never reads this.
+    /// Whether the widened leading row — the row above the link's own
+    /// first, which a soft wrap into its left edge widens the span
+    /// past — ends in a wide character's spacer: the character at that
+    /// row's right edge bounds the link, and a wide one's lead sits one
+    /// column further left, which its window must cover.
     lead_spacer: bool,
 }
 
@@ -277,11 +279,13 @@ impl FoundLink {
     /// stands in the edge cell and only its lead shows a rewrite. An
     /// OSC 8 label, whose
     /// run lives in its own cells' hyperlinks, compares its own bounds
-    /// — from the cell before its first cell to the cell just past its
-    /// last — on its first and last rows: a rewrite can shrink or grow
-    /// that run at either end before the repaint, and the margin cells
-    /// are what make the shrunken or grown run differ from the one the
-    /// frame painted.
+    /// — from the cell before its first cell, through a wide
+    /// character's lead when its spacer stands beside it, to the cell
+    /// just past its last — on its first and last rows, and the rows a
+    /// soft wrap widens it past at either edge: a rewrite can shrink or
+    /// grow that run at either end before the repaint, and the margin
+    /// cells are what make the shrunken or grown run differ from the
+    /// one the frame painted.
     pub(super) fn window(&self, line: Line, columns: usize) -> (usize, usize) {
         if line.0 < self.token_first.0 {
             // The widened leading row: the token starts at the left edge
@@ -379,10 +383,9 @@ pub(super) fn run_painted(
 }
 
 /// The destination a modifier-click at `point` opens, with the rows
-/// the pane's painted check compares — the pressed row for an OSC 8
-/// label; for plain text, the rows the rebuilt token occupies plus the
-/// row beyond it at each soft-wrap boundary the token touches, whose
-/// cells delimit it, and the token's own first row beside them — `None`
+/// the pane's painted check compares — the rows the token occupies,
+/// the label's own for an OSC 8 link, plus the row beyond it at each
+/// soft-wrap boundary it touches, whose cells delimit it — `None`
 /// when the cell isn't a link. A plain-text URL is a whole
 /// whitespace-delimited token; a logical line wrapped over more than 64
 /// grid rows (minified logs), or one whose rebuilt text would exceed
@@ -461,21 +464,23 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<FoundLi
         // The label's own bounds — its first row and column, its last
         // row and the column just past its last cell — which the scan
         // below walks and the found link reports for its window: the
-        // label's cells plus the one beside each end of them, so a
-        // run that shrank or grew before the repaint differs from the
-        // one the frame painted in that margin cell.
+        // label's cells plus the one beside each end of them — across
+        // a soft wrap, the cell the row beyond its edge holds, the way
+        // a plain-text token's delimiter row does — so a run that
+        // shrank or grew before the repaint differs from the one the
+        // frame painted in that margin cell.
+        let columns = term.columns();
+        // The whole logical line, soft wraps included: a line too
+        // long to bound (over 64 grid rows) leaves the label the
+        // user sees unestablished, so nothing opens.
+        let (top, bottom) = wrapped_span(term, point)?;
         let label_span;
         {
-            let columns = term.columns();
             let carries = |row: i32, col: usize| {
                 let pos = resolved(row, col);
                 term.cell_hyperlink(pos.row, pos.col)
                     .is_some_and(|other| other.uri() == destination)
             };
-            // The whole logical line, soft wraps included: a line too
-            // long to bound (over 64 grid rows) leaves the label the
-            // user sees unestablished, so nothing opens.
-            let (top, bottom) = wrapped_span(term, point)?;
             // The label's cells, as reading order: the pressed row's
             // contiguous stretch of this destination, then the runs it
             // continues into across each soft wrap it touches.
@@ -567,15 +572,50 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<FoundLi
                 }
             }
         }
+        // The margins cross the soft wraps a narrow pane cut the label
+        // over, exactly as a plain-text token's delimiters do: when the
+        // label's first cell sits at column 0 of a row the row above
+        // wraps into, that row's last cell bounds it — the span widens
+        // to the row, whose window covers the cell, and a wide
+        // character standing in it through its lead, one column
+        // further left — and when its last cell fills a wrapping
+        // row's right edge, the row below's first cell bounds it the
+        // same way. A rewrite of those cells the pane hasn't painted
+        // changes what the label runs through, so the press disarms.
+        let first = if label_span.1 == 0 && label_span.0 > top.0 {
+            Line(label_span.0 - 1)
+        } else {
+            Line(label_span.0)
+        };
+        let last = if label_span.3 + 1 == columns && label_span.2 < bottom.0 {
+            Line(label_span.2 + 1)
+        } else {
+            Line(label_span.2)
+        };
+        let lead_spacer = first.0 < label_span.0
+            && grid[Pos::new(Line(label_span.0 - 1), Column(columns - 1))].wide() == Wide::Spacer;
+        // The leading margin on the label's own first row is the
+        // character just left of its first cell, resolved to the lead a
+        // wide character's spacer completes when one stands there: the
+        // character occupying the margin — whose lead cell sits one
+        // column further left — is the one the window must cover, like
+        // the plain-text token's leading delimiter.
+        let start_col = if label_span.1 >= 2
+            && grid[Pos::new(Line(label_span.0), Column(label_span.1 - 1))].wide() == Wide::Spacer
+        {
+            label_span.1 - 2
+        } else {
+            label_span.1.saturating_sub(1)
+        };
         return Some(FoundLink {
             url: destination.to_string(),
-            first: Line(label_span.0),
-            last: Line(label_span.2),
+            first,
+            last,
             token_first: Line(label_span.0),
-            start_col: label_span.1.saturating_sub(1),
+            start_col,
             end_col: label_span.3 + 1,
             token_last: Line(label_span.2),
-            lead_spacer: false,
+            lead_spacer,
         });
     }
     let columns = term.columns();
