@@ -123,6 +123,9 @@ impl Seen {
         if let Some(found) = known.map(|answer| answer.found) {
             return found;
         }
+        // An answer that no longer stands is no answer: a miss whose time
+        // is up is asked again, and until then stands for no expiry.
+        self.answers.remove(&key);
         if self.blocking {
             let found = probe_key(&key, folders, home);
             self.keep(key, found.clone());
@@ -143,9 +146,25 @@ impl Seen {
         batch
     }
 
+    /// When the earliest standing miss stops standing (S2), or `None`
+    /// without one: the next frame after it reads the rows again.
+    fn next_expiry(&self) -> Option<Instant> {
+        self.answers
+            .values()
+            .filter_map(|answer| answer.asked)
+            .min()
+            .map(|at| at + MISS_TTL)
+    }
+
     /// The answers of a batch, asked at `now`: each under its candidate.
+    /// A candidate no batch of this folder set asked (one a visit before
+    /// the pane left and came back asked, S3) is dropped before it touches
+    /// the answers or the in-flight entries: it cannot replace a newer one.
     fn store(&mut self, answers: Vec<(String, Option<Found>)>, now: Instant) {
         for (key, found) in answers {
+            if !self.in_flight.contains(&key) {
+                continue;
+            }
             self.in_flight.retain(|waiting| *waiting != key);
             self.keep_at(key, found, now);
         }
@@ -228,6 +247,9 @@ pub(super) struct Links {
     pub(super) folders: Vec<PathBuf>,
     /// The folders the disk was last asked under.
     asked_in: Vec<PathBuf>,
+    /// When the earliest standing miss stops standing (S2): the frame then
+    /// reads the rows again, though they and the folders stayed the same.
+    rescan_at: Option<Instant>,
     /// The repository root of the first folder inside one (S6), found
     /// again only when the folders change.
     root: Option<PathBuf>,
@@ -252,11 +274,20 @@ impl Links {
     /// change, or since a batch of the disk's answers was stored.
     pub(super) fn get(&mut self, rows: &[Row<Square>]) -> &[LinkSpan] {
         let key = spans_key(rows, &[]);
-        if self.key != Some(key) || self.asked_in != self.folders {
+        if self.outdated(key, Instant::now()) {
             self.scan(&link_lines(rows), Instant::now());
             self.key = Some(key);
         }
         &self.spans
+    }
+
+    /// Whether the links of the frame of `key` are outdated at `now`: the
+    /// rows or the folders changed, or a standing miss stopped standing
+    /// since (S2); before that the last frame's links stand.
+    fn outdated(&self, key: u64, now: Instant) -> bool {
+        self.key != Some(key)
+            || self.asked_in != self.folders
+            || self.rescan_at.is_some_and(|at| now >= at)
     }
 
     /// The links of `lines`, read at `now` (S11): those the disk's standing
@@ -285,6 +316,7 @@ impl Links {
                 self.seen.at(now),
             )
         };
+        self.rescan_at = self.seen.next_expiry();
         &self.spans
     }
 
@@ -452,12 +484,12 @@ pub(super) fn cut(text: &[char]) -> Readings {
     // root (Orca's `readGitDiffUnprefixedRange`): a line that starts with
     // `--- `, `+++ `, `diff --git ` (two paths) or a rename or copy header.
     // Such a reading yields to no reading of the separator regex.
-    for (header, two) in GIT_HEADERS {
+    for (header, two, prefixed) in GIT_HEADERS {
         if !string.starts_with(header) {
             continue;
         }
         let mut from = header.chars().count();
-        while let Some(reading) = git_path(text, from, &readings.paths) {
+        while let Some(reading) = git_path(text, from, &readings.paths, prefixed) {
             readings.repo_root.push(reading);
             if !two || text.get(reading.1) != Some(&' ') {
                 break;
@@ -534,8 +566,15 @@ pub(super) fn cut(text: &[char]) -> Readings {
 /// S6: the path a git header names at `from`, as Orca reads it: to the end
 /// of the separator regex's reading there, else to the next space without
 /// what only trails. A git prefix is left off; a path without one is read
-/// as is.
-fn git_path(text: &[char], from: usize, paths: &[(usize, usize)]) -> Option<(usize, usize)> {
+/// as is. A rename or copy header names repository-relative paths with no
+/// artificial prefix (`rename from a/name.rs` is the path `a/name.rs`), so
+/// its prefix is kept.
+fn git_path(
+    text: &[char],
+    from: usize,
+    paths: &[(usize, usize)],
+    prefixed: bool,
+) -> Option<(usize, usize)> {
     if text.get(from).is_none_or(|c| c.is_whitespace()) {
         return None;
     }
@@ -557,7 +596,8 @@ fn git_path(text: &[char], from: usize, paths: &[(usize, usize)]) -> Option<(usi
             },
             |&(_, end)| Some(end),
         )?;
-    let prefix = matches!(text.get(from..from + 2), Some(&[c, '/']) if GIT_PREFIX.contains(&c));
+    let prefix =
+        prefixed && matches!(text.get(from..from + 2), Some(&[c, '/']) if GIT_PREFIX.contains(&c));
     let from = from + if prefix { 2 } else { 0 };
     (from < to).then_some((from, to))
 }
@@ -583,15 +623,16 @@ static TOKEN: LazyLock<Regex> =
 static SCHEME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z][A-Za-z0-9+.-]*:").unwrap());
 /// The headers of a git diff whose path is read against the repository's
-/// root, and whether the line names two paths (S6).
-const GIT_HEADERS: [(&str, bool); 7] = [
-    ("--- ", false),
-    ("+++ ", false),
-    ("diff --git ", true),
-    ("rename from ", false),
-    ("rename to ", false),
-    ("copy from ", false),
-    ("copy to ", false),
+/// root, whether the line names two paths (S6), and whether git puts its
+/// `a/`, `b/`… prefixes before them (a rename or copy header does not).
+const GIT_HEADERS: [(&str, bool, bool); 7] = [
+    ("--- ", false, true),
+    ("+++ ", false, true),
+    ("diff --git ", true, true),
+    ("rename from ", false, false),
+    ("rename to ", false, false),
+    ("copy from ", false, false),
+    ("copy to ", false, false),
 ];
 /// The prefixes git puts before a diff's paths (Orca's
 /// `GIT_DIFF_PATH_PREFIX_PATTERN`).
@@ -1040,29 +1081,32 @@ pub(super) fn spans(
     // its readings feed the row joins.
     let readings: Vec<Readings> = lines.iter().map(|line| cut(&line.text)).collect();
     for (line, readings) in lines.iter().zip(&readings) {
+        let before = spans.len();
+        // Each link pushed, with its reading and whether a guess made it.
+        let mut made = Vec::new();
+        let mut read_in = |folders: &[PathBuf], against: Option<&Path>, reading, guess| {
+            let at = spans.len();
+            link(&mut spans, line, reading, folders, against, home, seen);
+            if spans.len() > at {
+                made.push((reading, guess));
+            }
+        };
         for reading in &readings.paths {
-            link(&mut spans, line, *reading, folders, None, home, seen);
+            read_in(folders, None, *reading, false);
         }
         // S7: a reading around a match is a link the same way: only when
         // the disk says so.
         for reading in &readings.guesses {
-            link(&mut spans, line, *reading, folders, None, home, seen);
+            read_in(folders, None, *reading, true);
         }
         // S6: a diff header's path is read against the root alone: no root,
         // no link.
         for reading in &readings.repo_root {
             if let Some(root) = root {
-                link(
-                    &mut spans,
-                    line,
-                    *reading,
-                    std::slice::from_ref(root),
-                    Some(root),
-                    home,
-                    seen,
-                );
+                read_in(std::slice::from_ref(root), Some(root), *reading, false);
             }
         }
+        yield_to_whole(&mut spans, before, &made);
     }
     // S5: a TUI wraps a line itself, so the row carries no wrap flag, and
     // other text (a label) may sit to the right of where it wrapped. A
@@ -1087,13 +1131,25 @@ pub(super) fn spans(
                 continue;
             }
             let word: String = line.text[from..to + usize::from(colon)].iter().collect();
-            let joined = format!("{word}{}", head.text);
-            let found = seen.answer(joined, folders, home);
+            let mut pieces = Vec::new();
+            let mut taken = 0;
+            // S5: a shorter continuation is tried before a longer one, so a
+            // row after the path's end (`src/ma`, `in.rs`, `done.rs`) cannot
+            // hide the two-row path by its own offer.
+            let mut found = None;
+            for &(index, from, to) in &head.pieces {
+                pieces.push((index, from, to));
+                taken += to - from;
+                found = seen.answer(format!("{word}{}", &head.text[..taken]), folders, home);
+                if found.is_some() {
+                    break;
+                }
+            }
             let Some((path, number, dir)) = found else {
                 continue;
             };
             let mut cells = line.cells[from..to + usize::from(colon)].to_vec();
-            for &(index, from, to) in &head.pieces {
+            for &(index, from, to) in &pieces {
                 cells.extend_from_slice(&lines[index].cells[from..to]);
             }
             spans.push(LinkSpan {
@@ -1125,6 +1181,31 @@ pub(super) fn spans(
         keep
     });
     spans
+}
+
+/// S8: a guess that is a link takes its whole range alone (`docs/My
+/// Folder/a.txt`, quoted): the readings inside it, a folder `docs/My` that
+/// exists too, are no links, as the first of them would open on a click.
+/// `made` is what the line pushed after `from` in `spans`, each with its
+/// reading and whether a guess made it.
+fn yield_to_whole(spans: &mut Vec<LinkSpan>, from: usize, made: &[((usize, usize), bool)]) {
+    let whole: Vec<(usize, usize)> = made
+        .iter()
+        .filter(|(_, guess)| *guess)
+        .map(|(reading, _)| *reading)
+        .collect();
+    let within = |reading: (usize, usize)| {
+        whole
+            .iter()
+            .any(|&(a, b)| a <= reading.0 && reading.1 <= b && reading != (a, b))
+    };
+    let kept: Vec<LinkSpan> = made
+        .iter()
+        .zip(spans.drain(from..))
+        .filter(|((reading, _), _)| !within(*reading))
+        .map(|(_, span)| span)
+        .collect();
+    spans.extend(kept);
 }
 
 /// A candidate, the line's `reading` `(from, to)`, as a link when the disk
@@ -1368,11 +1449,12 @@ fn offer(line: &LogicalLine, readings: &Readings, shared: bool) -> Option<(usize
             .iter()
             .position(|c| c.is_whitespace())
             .unwrap_or(line.text.len() - from);
-    // A gutter glued to its row's text (` ▎al/mod.rs`).
+    // A gutter glued to its row's text (` ▎al/mod.rs`): one character that
+    // is no path character, and no letter or digit either (`éè/a.rs`).
     if line
         .text
         .get(from)
-        .is_some_and(|c| !FRAGMENT.is_match(&c.to_string()))
+        .is_some_and(|c| !c.is_alphanumeric() && !FRAGMENT.is_match(&c.to_string()))
     {
         from += 1;
     }
@@ -1383,7 +1465,8 @@ fn offer(line: &LogicalLine, readings: &Readings, shared: bool) -> Option<(usize
         return Some((from, to));
     }
     let (start, end) = readings.first()?;
-    (start < to && line.text[from..start].iter().all(|c| OPENS.contains(c))).then_some((start, end))
+    (start >= from && start < to && line.text[from..start].iter().all(|c| OPENS.contains(c)))
+        .then_some((start, end))
 }
 
 /// Whether `text` is all path characters, with a letter or a digit in it.
@@ -1916,6 +1999,41 @@ mod tests {
         std::fs::remove_dir_all(&home).unwrap();
     }
 
+    /// S5: a row after a two-row path's end offers its own reading too; the
+    /// shorter continuation is tried first, so `src/ma`, `in.rs`, `done.rs`
+    /// links `src/main.rs`, and a genuine three-row path (`src/ma`, `in/do`,
+    /// `ne.rs`) still is one link.
+    #[test]
+    fn a_shorter_continuation_is_tried_before_a_longer_one() {
+        let lines = [row("src/ma", 0), row("in.rs", 1), row("done.rs", 2)];
+        let dir = folder("shorter", &["src/main.rs"]);
+        let mut seen = Seen::blocking();
+        let joined = spans(&lines, std::slice::from_ref(&dir), None, None, &mut seen);
+        assert_eq!(
+            joined
+                .iter()
+                .map(|span| span.path.clone())
+                .collect::<Vec<_>>(),
+            [dir.join("src/main.rs")]
+        );
+        assert_eq!(joined[0].parts, [(0, 0, 6), (1, 0, 5)]);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let dir = folder("shorter-three", &["src/main/done.rs"]);
+        let lines = [row("src/ma", 0), row("in/do", 1), row("ne.rs", 2)];
+        let mut seen = Seen::blocking();
+        let whole = spans(&lines, std::slice::from_ref(&dir), None, None, &mut seen);
+        assert_eq!(
+            whole
+                .iter()
+                .map(|span| span.path.clone())
+                .collect::<Vec<_>>(),
+            [dir.join("src/main/done.rs")]
+        );
+        assert_eq!(whole[0].parts, [(0, 0, 6), (1, 0, 5), (2, 0, 5)]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// S5: rows behind different gutters: none is skipped, so the join is
     /// tried with the lower row's first word, and the disk decides. A gutter
     /// that is a separator (`>` ) leaves the path as that word: a link. One
@@ -1956,6 +2074,40 @@ mod tests {
             ]
         );
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// S7: a row below another line that starts with a non-ASCII letter
+    /// (`éè/a.rs`) is no gutter glued to its text: nothing is skipped and no
+    /// reversed range is read; the disk says the rest, as for any reading.
+    #[test]
+    fn a_row_starting_with_a_non_ascii_letter_is_no_glued_gutter() {
+        let lines = [row("see src/ma", 0), row("éè/a.rs", 1)];
+        let missing = folder("nongutter", &[]);
+        let mut seen = Seen::blocking();
+        assert!(
+            spans(
+                &lines,
+                std::slice::from_ref(&missing),
+                None,
+                None,
+                &mut seen
+            )
+            .is_empty()
+        );
+        std::fs::remove_dir_all(&missing).unwrap();
+
+        let dir = folder("nongutter-hit", &["éè/a.rs"]);
+        let mut seen = Seen::blocking();
+        let spans = spans(&lines, std::slice::from_ref(&dir), None, None, &mut seen);
+        assert_eq!(
+            spans
+                .iter()
+                .map(|span| span.path.clone())
+                .collect::<Vec<_>>(),
+            [dir.join("éè/a.rs")]
+        );
+        assert_eq!(spans[0].parts, [(1, 0, 7)]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// S5: two rows that touch but make no path on disk stay two lines:
@@ -2136,6 +2288,30 @@ mod tests {
                 "{text}"
             );
         }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// S4: a rename or copy header names a path relative to the repository's
+    /// root with no artificial prefix: `rename from a/name.rs` is
+    /// `a/name.rs`, not the root's `name.rs`; an ordinary header still loses
+    /// its `a/`.
+    #[test]
+    fn a_rename_header_keeps_a_real_directory_prefix() {
+        let Some(root) = repository("renameprefix", &["a/name.rs", "name.rs"]) else {
+            return;
+        };
+        for header in ["rename from ", "rename to ", "copy from ", "copy to "] {
+            let text = format!("{header}a/name.rs");
+            assert_eq!(
+                linked_at(&text, &root, Some(&root)),
+                [root.join("a/name.rs")],
+                "{text}"
+            );
+        }
+        assert_eq!(
+            linked_at("--- a/name.rs", &root, Some(&root)),
+            [root.join("name.rs")]
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -2557,6 +2733,37 @@ mod tests {
         );
         assert!(linked("\"just words\"", &dir).is_empty());
         assert!(linked("\"My Files/b.txt\"", &dir).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S8: a quoted path that exists is one link on its whole range: the
+    /// readings inside it (`docs/My`, a folder that exists too) yield to it,
+    /// as the first of them would open on a click. They are links again when
+    /// the quoted path names nothing.
+    #[test]
+    fn a_resolved_quoted_path_is_one_link_over_the_readings_inside_it() {
+        let dir = folder("quoted-whole", &["docs/My/", "docs/My Folder/a.txt"]);
+        let paths = |text: &str| {
+            found(text, &dir)
+                .iter()
+                .map(|span| span.path.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            paths("\"docs/My Folder/a.txt\""),
+            [dir.join("docs/My Folder/a.txt")],
+            "the quoted path alone"
+        );
+        assert_eq!(
+            found("\"docs/My Folder/a.txt\"", &dir)[0].parts,
+            [(0, 1, 20)],
+            "on the quoted text's cells"
+        );
+        assert_eq!(
+            paths("\"docs/My Folder/b.txt\""),
+            [dir.join("docs/My")],
+            "the shorter hit is the fallback"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -3198,6 +3405,115 @@ mod tests {
             paths(&mut links, start + MISS_TTL),
             [dir.join("a.txt"), dir.join("c.txt")],
             "the file made after the miss is a link"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&other).unwrap();
+    }
+
+    /// S2: a miss is asked again once its TTL is up though the rows and the
+    /// folders stay the same: the frame after the earliest standing miss's
+    /// expiry reads the rows again; before it, the last frame's links stand.
+    #[test]
+    fn a_miss_that_is_up_rescans_though_the_rows_and_folders_stay_the_same() {
+        let dir = folder("rescan", &[]);
+        let start = Instant::now();
+        let mut links = Links {
+            folders: vec![dir.clone()],
+            ..Default::default()
+        };
+        let key = 7;
+        assert!(
+            links
+                .scan(&[line("a.txt")], start)
+                .iter()
+                .map(|span| span.path.clone())
+                .collect::<Vec<_>>()
+                .is_empty()
+        );
+        let answers = ask(links.batch(), vec![dir.clone()], None);
+        assert_eq!(answers, [("a.txt".to_string(), None)]);
+        links.store(answers, std::slice::from_ref(&dir), start);
+        assert!(
+            links
+                .scan(&[line("a.txt")], start)
+                .iter()
+                .map(|span| span.path.clone())
+                .collect::<Vec<_>>()
+                .is_empty(),
+            "the miss stands"
+        );
+        links.key = Some(key);
+        assert!(
+            !links.outdated(key, start + MISS_TTL - Duration::from_millis(1)),
+            "before the expiry the fast path stands"
+        );
+        assert!(
+            links.outdated(key, start + MISS_TTL),
+            "the expiry reads the rows again"
+        );
+        std::fs::write(dir.join("a.txt"), b"x").unwrap();
+        assert!(
+            links
+                .scan(&[line("a.txt")], start + MISS_TTL)
+                .iter()
+                .map(|span| span.path.clone())
+                .collect::<Vec<_>>()
+                .is_empty(),
+            "the candidate is no link until the disk answered again"
+        );
+        let answers = ask(links.batch(), vec![dir.clone()], None);
+        links.store(answers, std::slice::from_ref(&dir), start + MISS_TTL);
+        assert_eq!(
+            links
+                .scan(&[line("a.txt")], start + MISS_TTL)
+                .iter()
+                .map(|span| span.path.clone())
+                .collect::<Vec<_>>(),
+            [dir.join("a.txt")],
+            "the file made after the miss is a link"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S3: a batch asked under a folder set the pane left and came back to
+    /// is dropped: no candidate of it is in flight (the folder change
+    /// cleared them), so its older miss cannot replace the hit the batch
+    /// asked since stored, and the link stays.
+    #[test]
+    fn a_batch_asked_under_an_earlier_visit_to_the_same_folders_is_dropped() {
+        let dir = folder("generation", &[]);
+        let start = Instant::now();
+        let mut links = Links {
+            folders: vec![dir.clone()],
+            ..Default::default()
+        };
+        let paths = |links: &mut Links| {
+            links
+                .scan(&[line("a.txt")], start)
+                .iter()
+                .map(|span| span.path.clone())
+                .collect::<Vec<_>>()
+        };
+        assert!(paths(&mut links).is_empty());
+        let stale = ask(links.batch(), vec![dir.clone()], None);
+        assert_eq!(stale, [("a.txt".to_string(), None)]);
+        let other = folder("generation-other", &[]);
+        links.folders = vec![other.clone()];
+        assert!(paths(&mut links).is_empty());
+        links.folders = vec![dir.clone()];
+        assert!(
+            paths(&mut links).is_empty(),
+            "asked again under the first folders"
+        );
+        std::fs::write(dir.join("a.txt"), b"x").unwrap();
+        let fresh = ask(links.batch(), vec![dir.clone()], None);
+        links.store(fresh, std::slice::from_ref(&dir), start);
+        assert_eq!(paths(&mut links), [dir.join("a.txt")]);
+        links.store(stale, std::slice::from_ref(&dir), start);
+        assert_eq!(
+            paths(&mut links),
+            [dir.join("a.txt")],
+            "the older miss does not replace the hit"
         );
         std::fs::remove_dir_all(&dir).unwrap();
         std::fs::remove_dir_all(&other).unwrap();
