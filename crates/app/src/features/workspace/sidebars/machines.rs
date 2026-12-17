@@ -13,7 +13,7 @@
 use super::parts::{INDENT, ROW};
 use super::*;
 use crate::features::remote::{
-    self, MachineState, SavedMachine, SessionRef, StartTerminal, TerminalInfo,
+    self, Machine, MachineState, SavedMachine, SessionRef, StartTerminal, TerminalInfo,
 };
 use crate::features::terminal::{INITIAL_GRID, TerminalView};
 use gentle_core::remote_machines::{self as machines, Placement, SessionStatus, Tone};
@@ -30,6 +30,19 @@ pub(super) struct Detached {
     pub cwd: Option<String>,
     /// Under which workspace it lists; never [`Placement::Tab`].
     pub placement: Placement,
+    /// The bot that started it, by name, when a bot did (#1162).
+    pub bot: Option<String>,
+}
+
+/// The name bot `bot_id` goes by on `machine`, or the id itself when the
+/// machine's bot list doesn't say (#1162).
+fn bot_name(machine: &Machine, bot_id: &str) -> String {
+    machine
+        .bots
+        .listed
+        .as_ref()
+        .and_then(|bots| bots.iter().find(|bot| bot.id == bot_id))
+        .map_or_else(|| bot_id.to_string(), |bot| bot.spec.name.clone())
 }
 
 /// A machine's header and matching agents, open panes, and detached shells.
@@ -37,7 +50,7 @@ type Listed = (
     SavedMachine,
     MachineState,
     usize,
-    Vec<(String, String, Option<SessionStatus>)>,
+    Vec<(String, String, Option<SessionStatus>, Option<String>)>,
     Vec<(PaneId, SharedString)>,
     bool,
     Vec<TerminalInfo>,
@@ -97,7 +110,16 @@ impl Workspace {
                     .sessions
                     .iter()
                     .filter(|info| named || found(&info.title))
-                    .map(|info| (info.id.clone(), info.title.clone(), machine.status(info)))
+                    .map(|info| {
+                        (
+                            info.id.clone(),
+                            info.title.clone(),
+                            machine.status(info),
+                            info.bot_id
+                                .as_deref()
+                                .map(|bot| bot_name(machine, bot)),
+                        )
+                    })
                     .collect();
                 let fingerprint = machine.saved.fingerprint.as_str();
                 let open = open_terminals
@@ -209,15 +231,21 @@ impl Workspace {
                     .debug_selector(|| "machine-no-sessions".into()),
                 );
             }
-            for (n, (id, title, status)) in sessions.into_iter().enumerate() {
+            for (n, (id, title, status, bot)) in sessions.into_iter().enumerate() {
                 let at = SessionRef {
                     machine: saved.fingerprint.clone(),
                     machine_name: saved.name.clone(),
                     session: id,
                     title,
                 };
-                guide =
-                    guide.child(self.remote_session_row(format!("{ix}-{n}"), at, status, None, cx));
+                guide = guide.child(self.remote_session_row(
+                    format!("{ix}-{n}"),
+                    at,
+                    status,
+                    None,
+                    bot.as_deref(),
+                    cx,
+                ));
             }
             for (pane, title) in open {
                 guide = guide.child(
@@ -318,6 +346,7 @@ impl Workspace {
                 status: here.status(info),
                 cwd: info.cwd.clone(),
                 placement,
+                bot: info.bot_id.as_deref().map(|bot| bot_name(here, bot)),
             })
             .collect()
     }
@@ -441,6 +470,7 @@ impl Workspace {
             d.at.clone(),
             d.status.clone(),
             Some(d.cwd.as_deref().unwrap_or_default()),
+            d.bot.as_deref(),
             cx,
         )
     }
@@ -820,6 +850,7 @@ impl Workspace {
         at: SessionRef,
         status: Option<SessionStatus>,
         folder: Option<&str>,
+        bot: Option<&str>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let pane = self.remote_session_pane(&at.machine, &at.session, cx);
@@ -835,7 +866,7 @@ impl Workspace {
             Some(folder) => format!("{}{what}\n{folder}", at.title),
             None => format!("{}{what}", at.title),
         };
-        let tip: SharedString = language::text(
+        let mut tip = language::text(
             cx,
             match (folder, open) {
                 (Some(_), _) => "workspace.sidebar.detached_open",
@@ -843,8 +874,15 @@ impl Workspace {
                 (None, false) => "workspace.machines.session_open",
             },
         )
-        .replace("{}", &named)
-        .into();
+        .replace("{}", &named);
+        // A bot's session says so, naming the bot (#1162).
+        if let Some(bot) = bot {
+            tip.push('\n');
+            tip.push_str(
+                &language::text(cx, "workspace.machines.bot_started_by").replace("{bot}", bot),
+            );
+        }
+        let tip: SharedString = tip.into();
         // The same slot as a tab's: a spinner while it works, an amber dot
         // while it waits for you, a red one once it stopped failing.
         let indicator = match status.as_ref().map(|status| status.tone) {
@@ -888,7 +926,9 @@ impl Workspace {
                 this.on_open_remote_session(&remote::OpenSession(at.clone()), window, cx)
             }))
             .child(
-                Icon::new(if folder.is_some() {
+                Icon::new(if bot.is_some() {
+                    IconName::Bot
+                } else if folder.is_some() {
                     IconName::Unlink
                 } else {
                     IconName::MessageSquare
@@ -3525,6 +3565,42 @@ mod tests {
                     ("held".to_string(), false),
                     ("loose".to_string(), true),
                     ("stray".to_string(), true),
+                ]
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_detached_session_names_the_bot_that_started_it(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-detached-bot-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let root = scratch.0.join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        let (workspace, mut cx) =
+            drawn_workspace(cx, Space::new("app".into(), root.clone()), 1280., 1.);
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        cx.update(|_, cx| remote::load(Some(store), Some(dir), false, cx));
+        let (connection, _received) = recorded();
+        let mut started = listed("bot-started", &root);
+        started.bot_id = Some("bot-1".into());
+        let sessions = vec![started, listed("plain", &root)];
+        cx.update(|_, cx| remote::serve_this_machine(connection, sessions, cx));
+        workspace.update(&mut cx, |ws, cx| {
+            let detached: Vec<_> = ws
+                .detached_sessions(cx)
+                .into_iter()
+                .map(|d| (d.at.session, d.bot))
+                .collect();
+            // No bot list names bot-1 here, so its id stands in for its
+            // name; a session no bot started names none.
+            assert_eq!(
+                detached,
+                [
+                    ("bot-started".to_string(), Some("bot-1".to_string())),
+                    ("plain".to_string(), None),
                 ]
             );
         });

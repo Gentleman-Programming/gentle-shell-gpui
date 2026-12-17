@@ -1,9 +1,10 @@
 //! Each machine's private bots in the navigator, under "Bots · <machine>":
-//! a bot is a row that opens in place to its assignments, newest first,
-//! each with the same status as a session's row; a click opens that
-//! assignment's session as any other tab (attach only), or starts one whose
-//! start didn't go through. "New assignment…" turns into a field there:
-//! Enter queues it, starts it and opens its session once it is there. The
+//! a bot is a row that opens in place to its assignments that have no
+//! session yet, newest first — once an assignment has a session it lists
+//! in its workspace only, marked as the bot's (#1162); a click on a row
+//! here starts one whose start didn't go through. "New assignment…"
+//! turns into a field there: Enter queues it, starts it and opens its
+//! session once it is there. The
 //! group's ＋ creates a bot in a small sheet, a bot's gear (or ⇧F10, or its
 //! right click) shows its settings. Nothing starts by listing or opening a
 //! bot; what each does comes from its list and the machine's sessions,
@@ -427,16 +428,28 @@ impl Workspace {
         }
         let inbox = machine.assignments(bot);
         let all = self.bots.show_all.contains(key);
-        let count = inbox.map_or(0, |inbox| inbox.records.len());
+        // An assignment whose session is live lists in its workspace only,
+        // marked as the bot's, never again under the bot (#1162).
+        let listed: Vec<_> = inbox
+            .into_iter()
+            .flat_map(|inbox| {
+                inbox
+                    .records
+                    .iter()
+                    .rev()
+                    .filter(|record| !bots::has_session(machine, bot, &record.id))
+            })
+            .collect();
+        let count = listed.len();
         let shown = if all {
             count
         } else {
             count.min(bots::VISIBLE_ASSIGNMENTS)
         };
         // What each shown row says, newest first.
-        let lines: Vec<Line> = inbox
+        let lines: Vec<Line> = listed
             .into_iter()
-            .flat_map(|inbox| inbox.records.iter().rev().take(shown))
+            .take(shown)
             .map(|record| Line {
                 id: record.id.clone(),
                 title: bots::title(&record.text),
@@ -1754,27 +1767,28 @@ mod tests {
         sessions(&mut cx, &relay, STUDIO, &listed_sessions);
         expand(&mut cx, &relay, STUDIO, BOT, &records, runs.into());
         let row = |n: usize, tag: &str| format!("bot-assignment-{}-{tag}", ids[n]);
-        for (n, tag) in [
-            (9, "working"),
-            (8, "needs-you"),
-            (7, "idle"),
-            (6, "not-delivered"),
-            (5, "queued"),
-        ] {
+        // The three delivered assignments already have live sessions:
+        // they list in their workspace only (#1162), never under the bot.
+        for n in [9, 8, 7] {
+            assert!(
+                !drawn(&mut cx, &format!("bot-assignment-{}", ids[n])),
+                "{}",
+                ids[n]
+            );
+        }
+        // The rest have no session yet and list as they are.
+        for (n, tag) in [(6, "not-delivered"), (5, "queued"), (0, "queued")] {
             assert!(drawn(&mut cx, &row(n, tag)), "{}", row(n, tag));
         }
-        // Newest first, eight of them, then the rest on request.
+        // Newest first among those listed; seven of them fit without
+        // asking for the rest.
         let y = |cx: &mut VisualTestContext, n: usize| {
             cx.debug_bounds(sel(format!("bot-assignment-{}", ids[n])))
                 .unwrap()
                 .top()
         };
-        assert!(y(&mut cx, 9) < y(&mut cx, 8) && y(&mut cx, 8) < y(&mut cx, 2));
-        assert!(!drawn(&mut cx, &format!("bot-assignment-{}", ids[1])));
-        click(&mut cx, &format!("bot-show-all-{STUDIO}-{BOT}"));
-        redraw_until(&mut cx, |cx| {
-            drawn(cx, &format!("bot-assignment-{}", ids[0]))
-        });
+        assert!(y(&mut cx, 6) < y(&mut cx, 5) && y(&mut cx, 5) < y(&mut cx, 0));
+        assert!(!drawn(&mut cx, &format!("bot-show-all-{STUDIO}-{BOT}")));
         assert!(
             drain(&mut cx, &relay)
                 .iter()
@@ -1856,7 +1870,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn an_idle_assignment_attaches_to_its_session_without_starting_an_agent(
+    fn an_assignment_with_a_session_lists_in_its_workspace_and_attaches_without_starting(
         cx: &mut TestAppContext,
     ) {
         let scratch = Scratch::new("attach");
@@ -1883,18 +1897,17 @@ mod tests {
             &[record(BOT, assignment, "Review the notes")],
             json!({assignment: live(session)}),
         );
-        assert!(drawn(&mut cx, &format!("bot-assignment-{assignment}-idle")));
+        // The session is live, so the assignment is not listed under the
+        // bot again (#1162): its session row is the one in the workspace.
+        assert!(!drawn(&mut cx, &format!("bot-assignment-{assignment}")));
         let tabs =
             |cx: &mut VisualTestContext| workspace.read_with(cx, |ws, _| ws.spaces[0].tabs.len());
         let before = tabs(&mut cx);
-        click(&mut cx, &format!("bot-assignment-{assignment}"));
+        click(&mut cx, &format!("sidebar-remote-session-here-{session}"));
         assert_eq!(
             next_of(&mut cx, &relay, "attach"),
             wire::paged_attach(session)
         );
-        assert_eq!(tabs(&mut cx), before + 1);
-        // Again: the tab it has shows; nothing else is asked.
-        click(&mut cx, &format!("bot-assignment-{assignment}"));
         assert_eq!(tabs(&mut cx), before + 1);
         let asked = drain(&mut cx, &relay);
         assert!(

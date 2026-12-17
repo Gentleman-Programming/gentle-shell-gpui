@@ -2432,6 +2432,7 @@
   "workspace.machines.session_shown": "{} · se muestra en una pestaña",
   "workspace.machines.session_open": "{}\nÁbrela como pestaña; su agente sigue ejecutándose allí",
   "workspace.machines.session_end": "Terminar \"{title}\" en {machine}: su agente se detiene",
+  "workspace.machines.bot_started_by": "Iniciada por el bot {bot}",
   "explorer.filter_placeholder": "Filtrar o pegar una ruta…",
   "explorer.open_tip": "Abrir Gentle Shell en esta carpeta",
   "explorer.open_tip_remote": "Iniciar un agente en esta carpeta en {}",
