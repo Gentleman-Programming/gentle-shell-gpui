@@ -19,6 +19,10 @@ use super::summary::cached_summary;
 pub(crate) struct SessionStore {
     agent: PathBuf,
     session_dir: Option<PathBuf>,
+    /// A `sessionDir` is set but couldn't be placed (`~` while the owner's
+    /// home didn't answer): where the sessions are is unknown, so none are
+    /// listed, never the default store's in their place.
+    unresolved: bool,
     /// The backend this home belongs to: its sessions' folders read back
     /// as this computer reaches them ([`Backend::host_path`]).
     owner: Backend,
@@ -33,15 +37,17 @@ impl SessionStore {
         owner: &Backend,
         owner_home: impl FnOnce() -> Option<String>,
     ) -> Self {
-        let session_dir = std::fs::read_to_string(agent.join("settings.json"))
+        let set = std::fs::read_to_string(agent.join("settings.json"))
             .ok()
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .and_then(|value| {
-                let dir = value.get("sessionDir")?.as_str()?.to_string();
-                session_dir_on_host(&dir, owner, owner_home, dirs::home_dir().as_deref())
-            });
+            .and_then(|value| Some(value.get("sessionDir")?.as_str()?.to_string()))
+            .filter(|dir| !dir.trim().is_empty());
+        let session_dir = set.as_deref().and_then(|dir| {
+            session_dir_on_host(dir, owner, owner_home, dirs::home_dir().as_deref())
+        });
         Self {
             agent,
+            unresolved: set.is_some() && session_dir.is_none(),
             session_dir,
             owner: owner.clone(),
         }
@@ -82,7 +88,9 @@ impl SessionStore {
     }
 
     fn same_place(&self, other: &Self) -> bool {
-        self.agent == other.agent && self.session_dir == other.session_dir
+        self.agent == other.agent
+            && self.session_dir == other.session_dir
+            && self.unresolved == other.unresolved
     }
 
     #[cfg(test)]
@@ -115,6 +123,9 @@ fn candidate_files(
     project: &ProjectCwds,
     scope: Scope,
 ) -> (Vec<PathBuf>, bool) {
+    if store.unresolved {
+        return (Vec::new(), false);
+    }
     if let Some(custom) = &store.session_dir {
         return (jsonl_files(custom), scope == Scope::Project);
     }

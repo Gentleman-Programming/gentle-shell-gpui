@@ -620,9 +620,19 @@ fn agent_home_for(choice: &Backend, homes_of: Option<&Backend>) -> Option<PathBu
         choice,
         homes_of,
         || reported_home(choice),
-        // An I/O error (the share didn't answer) is unknown, not absence.
-        |dir| dir.try_exists().map(|found| found && dir.is_dir()),
+        |dir| found_dir(std::fs::metadata(dir)),
     )
+}
+
+/// Whether one metadata read (`meta`) found a folder: a missing path is no
+/// folder; any other error (the share didn't answer) is unknown, not
+/// absence, so it is passed on.
+fn found_dir(meta: std::io::Result<std::fs::Metadata>) -> std::io::Result<bool> {
+    match meta {
+        Ok(meta) => Ok(meta.is_dir()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// How long a probe that couldn't run or finish (a distro still booting,
@@ -757,8 +767,8 @@ fn reported_home_with(
     Some(ok.then(|| backend::reported_agent_home(&out)).flatten())
 }
 
-/// Each backend's login PATH, asked once and kept.
-static PATHS: LazyLock<Probed<Backend, Option<String>>> = LazyLock::new(Probed::new);
+/// Each backend's login PATH, asked once and kept once known ([`login_path`]).
+static PATHS: LazyLock<Probed<Backend, String>> = LazyLock::new(Probed::new);
 
 /// Ask the login PATHs (and what they find) again: something was
 /// installed there.
@@ -844,11 +854,24 @@ impl Drop for Upgrading {
     }
 }
 
-/// The backend's login PATH, asked once per backend and kept.
+/// The backend's login PATH, asked once per backend and kept. A probe that
+/// couldn't run, finish or print one (a distro still booting) is unknown:
+/// asked again after [`UNKNOWN_COOLDOWN`] ([`Probed::get_or_probe_known`]),
+/// by tab starts and agent-home probes alike.
 fn login_path(choice: &Backend) -> Option<String> {
-    PATHS.get_or_probe(choice, || {
+    login_path_in(&PATHS, choice, Instant::now, || {
         run_in(choice, &backend::path_probe()).and_then(|(_, out)| backend::parse_path_probe(&out))
     })
+}
+
+/// [`login_path`] through `cache` on the clock `now`.
+fn login_path_in(
+    cache: &Probed<Backend, String>,
+    choice: &Backend,
+    now: impl Fn() -> Instant,
+    probe: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    cache.get_or_probe_known_at(choice, now, probe)
 }
 
 /// Run `argv` on `choice` from its root folder, within [`PROBE_TIMEOUT`]:
@@ -1094,6 +1117,13 @@ mod tests {
             None
         );
         assert_eq!(agent_home_with(&ubuntu, None, || None, exists), None);
+        // The folder is checked with one metadata read: a folder is found; a
+        // file or a missing path is none; any other error is unknown (`Err`),
+        // never none.
+        assert!(found_dir(std::fs::metadata(std::env::temp_dir())).unwrap());
+        assert!(!found_dir(std::fs::metadata(std::env::current_exe().unwrap())).unwrap());
+        assert!(!found_dir(Err(std::io::Error::from(std::io::ErrorKind::NotFound))).unwrap());
+        assert!(found_dir(Err(std::io::Error::other("the share didn't answer"))).is_err());
         for other in [
             Backend::Local,
             Backend::Command {
@@ -1346,6 +1376,43 @@ mod tests {
         assert_eq!(
             cache.get_or_probe_known_at(&"wsl", at(later + 999), || panic!("asked")),
             Some(7)
+        );
+    }
+
+    /// A login PATH probe that couldn't run or finish (a distro still
+    /// booting, a timeout) is unknown, not an answer: it is left alone for
+    /// [`UNKNOWN_COOLDOWN`] and asked again after it, so a distro's agent home
+    /// asked after the cooldown gets a fresh login PATH; a known one is kept.
+    #[test]
+    fn an_unknown_login_path_is_asked_again_after_the_cooldown() {
+        let ubuntu = Backend::Wsl {
+            distro: "Ubuntu".into(),
+        };
+        let cache = Probed::new();
+        let start = Instant::now();
+        let at = |secs: u64| move || start + Duration::from_secs(secs);
+        let asked = AtomicUsize::new(0);
+        let unknown = || {
+            asked.fetch_add(1, Ordering::SeqCst);
+            None
+        };
+        assert_eq!(login_path_in(&cache, &ubuntu, at(0), unknown), None);
+        assert_eq!(login_path_in(&cache, &ubuntu, at(60), unknown), None);
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            1,
+            "not asked within the cooldown"
+        );
+        let later = UNKNOWN_COOLDOWN.as_secs() + 1;
+        assert_eq!(
+            login_path_in(&cache, &ubuntu, at(later), || Some("/usr/bin".to_string())).as_deref(),
+            Some("/usr/bin"),
+            "asked again after the cooldown"
+        );
+        assert_eq!(
+            login_path_in(&cache, &ubuntu, at(later + 999), || panic!("asked")).as_deref(),
+            Some("/usr/bin"),
+            "a known login PATH is kept"
         );
     }
 

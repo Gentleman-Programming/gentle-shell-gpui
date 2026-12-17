@@ -26,7 +26,9 @@ use super::manage::{
 };
 use super::render::first_message_line;
 use super::summary::{cached_summary_in, summarize};
-use super::view::{Row, Target, choose_source, current_rows, opens_elsewhere, switch_scope};
+use super::view::{
+    Row, Target, choose_source, current_rows, opens_elsewhere, session_path_for_tab, switch_scope,
+};
 use super::{Scope, SessionsEvent, SessionsView, Source};
 use super::{newest_unopened, project_sessions, resolved_open_paths};
 use crate::features::session::{ReadFailure, ReadSupport};
@@ -427,6 +429,45 @@ fn a_session_dir_is_read_as_its_backend_reads_it() {
     std::fs::remove_file(agent.join("settings.json")).unwrap();
     let store = SessionStore::read(agent.clone(), &wsl, || panic!("asked"));
     assert_eq!(store.session_dir(), None);
+}
+
+/// A custom `sessionDir` that can't be placed (`~/…` while the distro
+/// user's home didn't answer) is not the default store: nothing is listed
+/// from `<agent>/sessions` as if no setting were there, in either scope.
+#[test]
+fn an_unresolved_session_dir_lists_nothing_from_the_default_store() {
+    use gentle_core::backend::Backend;
+    use gentle_core::sessions::ProjectCwds;
+
+    let tmp = TempDir::new("unresolved");
+    let agent = tmp.0.join("agent");
+    std::fs::create_dir_all(&agent).unwrap();
+    std::fs::write(
+        agent.join("settings.json"),
+        r#"{"sessionDir": "~/sessions"}"#,
+    )
+    .unwrap();
+    let wsl = Backend::Wsl {
+        distro: "Ubuntu".into(),
+    };
+    let project = ProjectCwds::new(Path::new("/home/me/w"), &wsl);
+    for name in project.dir_names() {
+        write_session(
+            &agent.join("sessions").join(name),
+            "2024-12-03T14-00-00-000Z_abc.jsonl",
+            &[header("abc", "/home/me/w", "2024-12-03T14:00:00.000Z")],
+        );
+    }
+    let store = SessionStore::read(agent.clone(), &wsl, || None);
+    assert_eq!(store.session_dir(), None);
+    assert!(store.files().is_empty());
+    for scope in [Scope::Project, Scope::All] {
+        assert!(list_project_sessions(&store, &project, scope).is_empty());
+    }
+    // No setting at all still reads the default store.
+    std::fs::remove_file(agent.join("settings.json")).unwrap();
+    let store = SessionStore::read(agent, &wsl, || panic!("asked"));
+    assert_eq!(store.files().len(), project.dir_names().len());
 }
 
 /// A WSL folder whose distro's own home couldn't be found (no
@@ -1320,6 +1361,82 @@ fn a_file_row_without_a_home_is_guarded_in_its_listings_home() {
         Err(DeleteError::Blocked(DeleteBlocker::Running))
     ));
     assert!(session.path.exists());
+}
+
+/// A publisher check that can't complete blocks the delete: a snapshot
+/// that can't be read (not UTF-8) or parsed (half written) may be the
+/// session's own Gentle Shell; with no snapshot folder at all nothing runs it.
+#[test]
+fn an_unreadable_snapshot_blocks_the_delete() {
+    let tmp = TempDir::new("delete-unreadable");
+    let agent = tmp.0.join("agent");
+    let path = write_session(
+        &agent.join("sessions").join("--w--"),
+        "2024-12-03T14-00-00-000Z_abc.jsonl",
+        &[header("abc", "/w", "2024-12-03T14:00:00.000Z")],
+    );
+    let session = read_summary(&path).unwrap();
+    let home = guarded(local(&agent));
+    assert_eq!(delete_blocker(&session, &[], &home, &HERE), None);
+    let feeds = agent.join("desktop").join("sessions");
+    std::fs::create_dir_all(&feeds).unwrap();
+    let half = r#"{"schema":"gentle-shell.desktop-feed/v1","identity":{"sessionId":"abc","pid"#;
+    for (name, bytes) in [
+        ("abc.json", half.as_bytes().to_vec()),
+        ("abc.json", vec![0xff, 0xfe, b'{']),
+    ] {
+        std::fs::write(feeds.join(name), bytes).unwrap();
+        assert_eq!(
+            delete_blocker(&session, &[], &home, &HERE),
+            Some(DeleteBlocker::Running)
+        );
+        assert!(matches!(
+            trash_session(&session, &[], &home, &HERE),
+            Err(DeleteError::Blocked(DeleteBlocker::Running))
+        ));
+    }
+    // A snapshot folder that can't be listed (a file stands there).
+    std::fs::remove_dir_all(&feeds).unwrap();
+    std::fs::write(&feeds, "not a folder").unwrap();
+    assert_eq!(
+        delete_blocker(&session, &[], &home, &HERE),
+        Some(DeleteBlocker::Running)
+    );
+    assert!(path.exists());
+}
+
+/// A file row from a WSL distro's share opened in the agent tab of its
+/// folder, which runs in that distro, is sent as the distro reads it
+/// (`/home/…`); any other path (this computer's, another distro's share, a
+/// tab on this computer) is sent as it is.
+#[test]
+fn a_distro_session_opened_in_its_folders_tab_is_sent_as_the_distro_reads_it() {
+    let tab = Path::new(r"\\wsl.localhost\Ubuntu\home\me\w");
+    let file = r"\\wsl.localhost\Ubuntu\home\me\.gentle-shell\agent\sessions\--home-me-w--\a.jsonl";
+    assert_eq!(
+        session_path_for_tab(Path::new(file), tab),
+        PathBuf::from("/home/me/.gentle-shell/agent/sessions/--home-me-w--/a.jsonl")
+    );
+    assert_eq!(
+        session_path_for_tab(
+            Path::new(r"\\wsl$\Ubuntu\home\me\s\a.jsonl"),
+            Path::new(r"\\wsl$\Ubuntu\home\me\w")
+        ),
+        PathBuf::from("/home/me/s/a.jsonl")
+    );
+    for native in [
+        r"C:\Users\me\.gentle-shell\agent\sessions\a.jsonl",
+        r"\\wsl.localhost\Debian\home\me\s\a.jsonl",
+    ] {
+        assert_eq!(
+            session_path_for_tab(Path::new(native), tab),
+            PathBuf::from(native)
+        );
+    }
+    assert_eq!(
+        session_path_for_tab(Path::new(file), Path::new(r"C:\w")),
+        PathBuf::from(file)
+    );
 }
 
 /// A session found in a WSL distro's own store is guarded by the Gentle

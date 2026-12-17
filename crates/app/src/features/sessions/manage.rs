@@ -115,23 +115,49 @@ fn process_exists(pid: u32) -> bool {
 
 /// The publishers of the live Gentle Shell desktop snapshots for session
 /// `id` under the agent home: one per Gentle Shell that runs it, in a
-/// terminal or in an app (`<agent>/desktop/sessions/*.json`).
+/// terminal or in an app (`<agent>/desktop/sessions/*.json`). No snapshot
+/// folder is no publisher. A check that can't complete (the folder or an
+/// entry can't be listed, a snapshot can't be read or parsed: it may be
+/// this session's) counts as a publisher nothing proves gone
+/// ([`Publisher::Unknown`]), so the delete waits; a snapshot removed
+/// meanwhile (its Gentle Shell exited) is none.
 fn publishers(agent: &Path, id: &str) -> Vec<Publisher> {
     /// Gentle Shell's own bound for a snapshot it would sweep.
     const MAX_SNAPSHOT_BYTES: u64 = 2 * 1024 * 1024;
-    let Ok(entries) = std::fs::read_dir(agent.join("desktop").join("sessions")) else {
-        return Vec::new();
+    let gone = |error: &io::Error| error.kind() == io::ErrorKind::NotFound;
+    let entries = match std::fs::read_dir(agent.join("desktop").join("sessions")) {
+        Ok(entries) => entries,
+        Err(error) if gone(&error) => return Vec::new(),
+        Err(_) => return vec![Publisher::Unknown],
     };
-    entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|e| e == "json"))
-        .filter(|path| {
-            std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= MAX_SNAPSHOT_BYTES)
-        })
-        .filter_map(|path| std::fs::read_to_string(path).ok())
-        .filter_map(|text| manage::feed_publisher(&text, id))
-        .collect()
+    let mut found = Vec::new();
+    for entry in entries {
+        let path = match entry {
+            Ok(entry) => entry.path(),
+            Err(_) => {
+                found.push(Publisher::Unknown);
+                continue;
+            }
+        };
+        if path.extension().is_none_or(|e| e != "json") {
+            continue;
+        }
+        let text = match std::fs::metadata(&path) {
+            Ok(m) if !m.is_file() || m.len() > MAX_SNAPSHOT_BYTES => continue,
+            Ok(_) => std::fs::read_to_string(&path),
+            Err(error) => Err(error),
+        };
+        let publisher = match text {
+            Ok(text) if serde_json::from_str::<serde_json::Value>(&text).is_err() => {
+                Some(Publisher::Unknown)
+            }
+            Ok(text) => manage::feed_publisher(&text, id),
+            Err(error) if gone(&error) => None,
+            Err(_) => Some(Publisher::Unknown),
+        };
+        found.extend(publisher);
+    }
+    found
 }
 
 /// The agent home of the store that keeps a session, where a Gentle Shell

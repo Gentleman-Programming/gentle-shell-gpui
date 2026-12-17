@@ -39,6 +39,17 @@ pub(super) fn current_rows(current: Option<&Path>, sessions: &[SessionSummary]) 
         .collect()
 }
 
+/// `path`, a session file as this computer reads it, as the agent tab in
+/// `tab_cwd` reads it when it switches to it there (`switch_session
+/// {sessionPath}`): a file in the share of the WSL distro that folder is in
+/// (where its agent runs) as the distro spells it (`/home/…`); any other as
+/// it is.
+pub(super) fn session_path_for_tab(path: &Path, tab_cwd: &Path) -> PathBuf {
+    gentle_core::backend::Backend::for_folder(&tab_cwd.to_string_lossy())
+        .and_then(|distro| distro.distro_path(&path.to_string_lossy()))
+        .map_or_else(|| path.to_path_buf(), PathBuf::from)
+}
+
 /// One listed session, from either source.
 #[derive(Clone, Copy)]
 pub(super) enum Row<'a> {
@@ -541,10 +552,14 @@ impl SessionsView {
         } else {
             session.cwd.clone()
         };
-        cx.emit(SessionsEvent::Open {
-            path: session.path.clone(),
-            cwd,
-        });
+        // The active tab of this folder switches to it, and reads the path
+        // where its agent runs; a new tab converts it as it launches.
+        let path = if self.session.is_some() && cwd == self.cwd {
+            session_path_for_tab(&session.path, &self.cwd)
+        } else {
+            session.path.clone()
+        };
+        cx.emit(SessionsEvent::Open { path, cwd });
     }
 
     /// Open a session Gentle Shell listed: `switch_session` by id in the
