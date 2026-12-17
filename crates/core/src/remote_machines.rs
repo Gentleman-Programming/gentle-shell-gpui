@@ -230,9 +230,18 @@ pub enum HostOffer {
 /// (as its `hello` says; `None` before it connects). A WSL distro's server
 /// never is: only this computer reaches it.
 pub fn host_offer(machine: &Machine, os: Option<&str>) -> HostOffer {
+    host_offer_with_first_host(machine, os, false)
+}
+
+/// Offer local Windows hosting only when the caller verified there is no other host.
+pub fn host_offer_with_first_host(
+    machine: &Machine,
+    os: Option<&str>,
+    can_be_first_host: bool,
+) -> HostOffer {
     if !machine.is_server() || machine.wsl().is_some() {
         HostOffer::Never
-    } else if os == Some("windows") {
+    } else if os == Some("windows") && !(machine.is_this_machine() && can_be_first_host) {
         HostOffer::Windows
     } else {
         HostOffer::Offered
@@ -962,6 +971,19 @@ mod tests {
         // Paired from a link: this computer is one of its devices there.
         let paired = machine("studio", "studio.local", "SHA256:a");
         assert_eq!(host_offer(&paired, Some("linux")), HostOffer::Never);
+    }
+
+    #[test]
+    fn local_windows_without_another_host_can_be_made_host() {
+        let local = Machine::this_machine();
+        assert_eq!(
+            host_offer_with_first_host(&local, Some("windows"), true),
+            HostOffer::Offered
+        );
+        assert_eq!(
+            host_offer_with_first_host(&local, Some("windows"), false),
+            HostOffer::Windows
+        );
     }
 
     #[test]
