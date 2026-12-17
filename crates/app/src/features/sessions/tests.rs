@@ -29,6 +29,19 @@ use super::{Scope, SessionsEvent, SessionsView, Source};
 use super::{newest_unopened, project_sessions, resolved_open_paths};
 use crate::features::session::{ReadFailure, ReadSupport};
 
+/// `agent` as the home the app reads, this computer's own.
+fn local(agent: &Path) -> (PathBuf, gentle_core::backend::Backend) {
+    (agent.to_path_buf(), gentle_core::backend::Backend::Local)
+}
+
+/// `agent` as a WSL distro's agent home.
+fn on_wsl(agent: &Path) -> (PathBuf, gentle_core::backend::Backend) {
+    let wsl = gentle_core::backend::Backend::Wsl {
+        distro: "Ubuntu".into(),
+    };
+    (agent.to_path_buf(), wsl)
+}
+
 fn read_summary(path: &Path) -> Option<SessionSummary> {
     summarize(std::fs::File::open(path).ok()?, path)
         .ok()
@@ -237,14 +250,14 @@ fn lists_project_and_all_sorted_newest_first() {
 
     let ids = |v: Vec<SessionSummary>| v.into_iter().map(|s| s.id).collect::<Vec<_>>();
     assert_eq!(
-        ids(list_sessions(&agent, &cwd, Scope::Project)),
+        ids(list_sessions(&local(&agent), &cwd, Scope::Project)),
         ["new", "old"]
     );
     assert_eq!(
-        ids(list_sessions(&agent, &cwd, Scope::All)),
+        ids(list_sessions(&local(&agent), &cwd, Scope::All)),
         ["new", "other", "old"]
     );
-    assert!(list_sessions(&agent, Path::new("/nowhere"), Scope::Project).is_empty());
+    assert!(list_sessions(&local(&agent), Path::new("/nowhere"), Scope::Project).is_empty());
 }
 
 #[test]
@@ -273,9 +286,12 @@ fn custom_session_dir_filters_by_header_cwd() {
     );
     let cwd = Path::new("/work/proj");
     let ids = |v: Vec<SessionSummary>| v.into_iter().map(|s| s.id).collect::<Vec<_>>();
-    assert_eq!(ids(list_sessions(&agent, cwd, Scope::Project)), ["mine"]);
     assert_eq!(
-        ids(list_sessions(&agent, cwd, Scope::All)),
+        ids(list_sessions(&local(&agent), cwd, Scope::Project)),
+        ["mine"]
+    );
+    assert_eq!(
+        ids(list_sessions(&local(&agent), cwd, Scope::All)),
         ["theirs", "mine"]
     );
 }
@@ -455,24 +471,26 @@ fn a_session_listed_by_id_is_found_in_the_folders_store_first() {
         SessionStore::read(distro, &wsl, || None),
         SessionStore::read(app, &Backend::Local, || None),
     ];
-    let found = find_session_in(&stores, "abc-1").unwrap();
+    let (found, _) = find_session_in(&stores, "abc-1").unwrap();
     assert_eq!(
         found.cwd,
         Path::new(r"\\wsl.localhost\Ubuntu\home\me\other")
     );
     assert_eq!(
-        find_session_in(&stores, "abc-2").unwrap().cwd,
+        find_session_in(&stores, "abc-2").unwrap().0.cwd,
         Path::new("/w")
     );
     assert!(find_session_in(&stores, "missing").is_none());
 }
 
-/// Every store is searched by file name before any header is read: a
-/// session named in the app's store is found there even when the distro's
-/// store (over the WSL share, slow to read) holds a file whose header only
-/// would name it too. A file named by no id is still found by its header.
+/// Each store is searched whole, by file name then by header, before the
+/// next: a session id the folder's store (the one Gentle Shell listed the row
+/// from) keeps only under another file name is found there, with that
+/// store's home, even when the app's store names a copy with the same id,
+/// so a rename or delete acts on the row's own copy. A file named by no id
+/// is still found by its header.
 #[test]
-fn a_session_named_in_any_store_is_found_before_headers_are_read() {
+fn a_session_id_is_resolved_in_the_folders_store_before_the_next() {
     use gentle_core::backend::Backend;
 
     let tmp = TempDir::new("find-named-first");
@@ -500,12 +518,12 @@ fn a_session_named_in_any_store_is_found_before_headers_are_read() {
         SessionStore::read(distro, &wsl, || None),
         SessionStore::read(app, &Backend::Local, || None),
     ];
+    let (found, store) = find_session_in(&stores, "abc-2").unwrap();
+    assert_eq!(found.cwd, Path::new(r"\\wsl.localhost\Ubuntu\home\me\x"));
+    assert!(found.path.ends_with("renamed.jsonl"));
+    assert_eq!(store.home(), (tmp.0.join("distro"), wsl.clone()));
     assert_eq!(
-        find_session_in(&stores, "abc-2").unwrap().cwd,
-        Path::new("/w")
-    );
-    assert_eq!(
-        find_session_in(&stores, "abc-3").unwrap().cwd,
+        find_session_in(&stores, "abc-3").unwrap().0.cwd,
         Path::new(r"\\wsl.localhost\Ubuntu\home\me\y")
     );
 }
@@ -539,7 +557,7 @@ fn a_store_is_listed_only_when_the_ones_before_it_dont_name_the_id() {
             listed.set(listed.get() + 1);
             store.files()
         });
-        (found.map(|s| s.id), listed.get())
+        (found.map(|(s, _)| s.id), listed.get())
     };
     assert_eq!(listings("abc-1"), (Some("abc-1".to_string()), 1));
     assert_eq!(listings("abc-2"), (Some("abc-2".to_string()), 2));
@@ -660,7 +678,7 @@ fn continue_last_session_skips_sessions_open_by_another_spelling() {
             user("u", "newer", 2_000_000),
         ],
     );
-    let (sessions, _) = project_sessions(&agent, &cwd);
+    let (sessions, _) = project_sessions(&local(&agent), &cwd);
     assert_eq!(
         sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
         ["new", "old"]
@@ -731,16 +749,19 @@ fn a_session_is_found_by_id_in_any_project() {
             "2024-12-03T14:00:00.000Z",
         )],
     );
-    let found = find_session(&agent, Path::new("/elsewhere/proj"), "abc-1").unwrap();
+    let found = find_session(&local(&agent), Path::new("/elsewhere/proj"), "abc-1")
+        .unwrap()
+        .0;
     assert_eq!(found.cwd, other);
     assert!(found.path.ends_with("2024-12-03T14-00-00-000Z_abc-1.jsonl"));
     assert_eq!(
-        find_session(&agent, Path::new("/elsewhere/proj"), "abc-2")
+        find_session(&local(&agent), Path::new("/elsewhere/proj"), "abc-2")
             .unwrap()
+            .0
             .id,
         "abc-2"
     );
-    assert!(find_session(&agent, Path::new("/elsewhere/proj"), "missing").is_none());
+    assert!(find_session(&local(&agent), Path::new("/elsewhere/proj"), "missing").is_none());
 }
 
 #[test]
@@ -1138,7 +1159,7 @@ fn a_delete_waits_for_every_tab_and_gentle_shell_running_the_session() {
         &[header("abc", "/w", "2024-12-03T14:00:00.000Z")],
     );
     let session = read_summary(&path).unwrap();
-    assert_eq!(delete_blocker(&session, &[], &agent, true), None);
+    assert_eq!(delete_blocker(&session, &[], &local(&agent)), None);
 
     // A tab that shows it, under another spelling of the same file.
     let spelled = dir.join(".").join(path.file_name().unwrap());
@@ -1146,8 +1167,7 @@ fn a_delete_waits_for_every_tab_and_gentle_shell_running_the_session() {
         delete_blocker(
             &session,
             &[tmp.0.join("other.jsonl"), spelled],
-            &agent,
-            true
+            &local(&agent)
         ),
         Some(DeleteBlocker::OpenInTab)
     );
@@ -1164,24 +1184,72 @@ fn a_delete_waits_for_every_tab_and_gentle_shell_running_the_session() {
         snapshot("other", std::process::id()),
     )
     .unwrap();
-    assert_eq!(delete_blocker(&session, &[], &agent, true), None);
+    assert_eq!(delete_blocker(&session, &[], &local(&agent)), None);
 
     // A crashed Gentle Shell's snapshot: gone, provably, only on this computer.
     std::fs::write(feeds.join("abc.json"), snapshot("abc", exited_pid())).unwrap();
-    assert_eq!(delete_blocker(&session, &[], &agent, true), None);
+    assert_eq!(delete_blocker(&session, &[], &local(&agent)), None);
     assert_eq!(
-        delete_blocker(&session, &[], &agent, false),
+        delete_blocker(&session, &[], &on_wsl(&agent)),
         Some(DeleteBlocker::Running)
     );
 
     // A live one (this test process stands for it) keeps the file.
     std::fs::write(feeds.join("abc.json"), snapshot("abc", std::process::id())).unwrap();
     assert_eq!(
-        delete_blocker(&session, &[], &agent, true),
+        delete_blocker(&session, &[], &local(&agent)),
         Some(DeleteBlocker::Running)
     );
     assert!(matches!(
-        trash_session(&session, &[], &agent, true),
+        trash_session(&session, &[], &local(&agent)),
+        Err(DeleteError::Blocked(DeleteBlocker::Running))
+    ));
+    assert!(path.exists());
+}
+
+/// A session found in a WSL distro's own store is guarded by the Gentle
+/// Shell snapshots in that distro's agent home, not the app's: a distro
+/// that runs it blocks the delete, and its pid, the distro's, is never
+/// looked up among this computer's processes.
+#[test]
+fn a_distro_sessions_delete_waits_for_the_gentle_shell_in_its_own_home() {
+    use gentle_core::backend::Backend;
+
+    let tmp = TempDir::new("delete-distro");
+    let distro = tmp.0.join("distro");
+    let path = write_session(
+        &distro.join("sessions").join("--home-me-w--"),
+        "2024-12-03T14-00-00-000Z_abc.jsonl",
+        &[header("abc", "/home/me/w", "2024-12-03T14:00:00.000Z")],
+    );
+    let feeds = distro.join("desktop").join("sessions");
+    std::fs::create_dir_all(&feeds).unwrap();
+    std::fs::write(
+        feeds.join("abc.json"),
+        format!(
+            r#"{{"schema":"gentle-shell.desktop-feed/v1","identity":{{"sessionId":"abc","pid":{},"mode":"interactive"}}}}"#,
+            exited_pid()
+        ),
+    )
+    .unwrap();
+    let app = tmp.0.join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    let wsl = Backend::Wsl {
+        distro: "Ubuntu".into(),
+    };
+    let stores = [
+        SessionStore::read(distro.clone(), &wsl, || None),
+        SessionStore::read(app, &Backend::Local, || None),
+    ];
+    let (session, store) = find_session_in(&stores, "abc").unwrap();
+    let home = store.home();
+    assert_eq!(home, (distro, wsl));
+    assert_eq!(
+        delete_blocker(&session, &[], &home),
+        Some(DeleteBlocker::Running)
+    );
+    assert!(matches!(
+        trash_session(&session, &[], &home),
         Err(DeleteError::Blocked(DeleteBlocker::Running))
     ));
     assert!(path.exists());

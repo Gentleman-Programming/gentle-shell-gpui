@@ -340,7 +340,6 @@ impl SessionsView {
 
     fn reload_files(&mut self, cx: &mut Context<Self>) {
         self.loading = true;
-        let agent = pi_rpc::resolve_homes().agent;
         let cwd = self.cwd.clone();
         let scope = self.scope;
         let current = self.current.clone();
@@ -349,7 +348,10 @@ impl SessionsView {
             let (sessions, current_rows) = cx
                 .background_executor()
                 .spawn(async move {
-                    let sessions = list_sessions(&agent, &cwd, scope);
+                    // The app's home once it is the saved backend's, with its
+                    // owner: it may ask that backend, never on the UI thread.
+                    let app = crate::features::backend::app_agent_home();
+                    let sessions = list_sessions(&app, &cwd, scope);
                     let current_rows = current_rows(current.as_deref(), &sessions);
                     (sessions, current_rows)
                 })
@@ -602,13 +604,15 @@ impl SessionsView {
         if self.refuse_elsewhere(cx) {
             return;
         }
-        let agent = pi_rpc::resolve_homes().agent;
         let cwd = self.cwd.clone();
         let id = entry.id;
         self._load = cx.spawn(async move |this, cx| {
             let found = cx
                 .background_executor()
-                .spawn(async move { find_session(&agent, &cwd, &id) })
+                .spawn(async move {
+                    let app = crate::features::backend::app_agent_home();
+                    find_session(&app, &cwd, &id).map(|(session, _)| session)
+                })
                 .await;
             let _ = this.update(cx, |this, cx| match found {
                 Some(session) => this.open(&session, cx),

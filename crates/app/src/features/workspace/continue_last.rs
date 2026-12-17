@@ -48,9 +48,10 @@ impl Workspace {
                 .spawn(async move {
                     // All of it may read files or ask the folder's backend
                     // (its agent home, its user's home): never on the UI
-                    // thread.
-                    let agent = pi_rpc::resolve_homes().agent;
-                    let (sessions, backend) = project_sessions(&agent, &root);
+                    // thread. The app's home is the saved backend's first,
+                    // read with its owner as one snapshot.
+                    let app = crate::features::backend::app_agent_home();
+                    let (sessions, backend) = project_sessions(&app, &root);
                     let resolved = resolved_open_paths(&open_snapshot, &backend);
                     (sessions, resolved, backend)
                 })

@@ -35,7 +35,8 @@ static SAVED: RwLock<Option<Backend>> = RwLock::new(None);
 /// → a [`SHELLS`] key's probe → a [`PATHS`] key's probe (`own_shell` asks
 /// through `run`, which reads `login_path`). [`SYNCED`], [`HOMES_OF`], each
 /// cache's kept answers and its map of per-key probe locks are only held
-/// briefly, with nothing taken inside them.
+/// briefly, with nothing taken inside them but `pi_rpc`'s homes inside
+/// [`HOMES_OF`].
 pub fn init(cx: &mut App) {
     cx.background_executor()
         .spawn(async {
@@ -510,6 +511,9 @@ static SYNCING: Mutex<()> = Mutex::new(());
 
 /// The backend whose agent home `pi_rpc::resolve_homes` names: the one
 /// [`use_home`] last pointed the app at, `None` for this computer's own.
+/// Held while [`use_home`] points the app's homes and while
+/// [`app_agent_home`] reads them, so a home is never paired with the owner
+/// of another (lock order: this, then `pi_rpc`'s homes).
 static HOMES_OF: Mutex<Option<Backend>> = Mutex::new(None);
 
 /// Point the app at the saved backend's Gentle Shell homes ([`use_home`]).
@@ -579,10 +583,20 @@ pub fn use_home(choice: &Backend, home: Option<&str>) {
         .map(|dir| PathBuf::from(choice.host_path(dir)))
         .filter(|dir| dir.is_dir())
         .map(pi_rpc::backend_homes);
-    if let Ok(mut homes_of) = HOMES_OF.lock() {
-        *homes_of = homes.is_some().then(|| choice.clone());
-    }
+    let mut homes_of = HOMES_OF.lock().unwrap_or_else(PoisonError::into_inner);
+    *homes_of = homes.is_some().then(|| choice.clone());
     pi_rpc::use_backend_homes(homes);
+}
+
+/// The agent home the app reads (`pi_rpc::resolve_homes`) and the backend it
+/// belongs to, the distro the app is pointed at or this computer, read as
+/// one snapshot once the app reads the saved backend's homes
+/// ([`ensure_homes`]). Blocking: it may ask the saved backend.
+pub fn app_agent_home() -> (PathBuf, Backend) {
+    ensure_homes();
+    let homes_of = HOMES_OF.lock().unwrap_or_else(PoisonError::into_inner);
+    let agent = pi_rpc::resolve_homes().agent;
+    (agent, homes_of.clone().unwrap_or(Backend::Local))
 }
 
 /// The agent home `choice` runs its agents with, as this computer reads it,
@@ -597,19 +611,14 @@ pub fn use_home(choice: &Backend, home: Option<&str>) {
 /// runs when it answers, found or not, one caller asking at a time
 /// ([`Probed`]); one that couldn't run or didn't finish in time (a distro
 /// still booting) is asked again after [`UNKNOWN_COOLDOWN`], and a later
-/// install there asks again ([`forget_paths`]). Blocking.
-pub fn agent_home_for(choice: &Backend) -> Option<PathBuf> {
-    if !matches!(choice, Backend::Wsl { .. }) {
-        return None;
-    }
-    if *choice == saved() {
-        ensure_homes();
-    }
-    let homes_of = HOMES_OF.lock().ok()?.clone();
+/// install there asks again ([`forget_paths`]). `homes_of` is the distro the
+/// app is pointed at, from the snapshot the caller lists with
+/// ([`app_agent_home`]). Blocking.
+fn agent_home_for(choice: &Backend, homes_of: Option<&Backend>) -> Option<PathBuf> {
     agent_home_cached(
         &AGENT_HOMES,
         choice,
-        homes_of.as_ref(),
+        homes_of,
         || reported_home(choice),
         // An I/O error (the share didn't answer) is unknown, not absence.
         |dir| dir.try_exists().map(|found| found && dir.is_dir()),
@@ -643,24 +652,15 @@ fn agent_home_cached(
 
 /// The agent home a folder on `choice` lists its sessions from, and the
 /// backend that home belongs to, whose rules read its `sessionDir`: the
-/// distro's own home when [`agent_home_for`] finds it, else `app_agent` (the
-/// homes the app reads), which is the distro the app is pointed at or this
-/// computer's. Blocking.
-pub fn listing_home(choice: &Backend, app_agent: &Path) -> (PathBuf, Backend) {
-    let own = agent_home_for(choice);
-    let homes_of = HOMES_OF.lock().ok().and_then(|homes_of| homes_of.clone());
-    let owner = sessions_owner(choice, own.is_some(), homes_of.as_ref());
-    (own.unwrap_or_else(|| app_agent.to_path_buf()), owner)
-}
-
-/// The backend whose home the app reads (`pi_rpc::resolve_homes`): the
-/// distro it is pointed at, else this computer.
-pub fn app_home_owner() -> Backend {
-    HOMES_OF
-        .lock()
-        .ok()
-        .and_then(|homes_of| homes_of.clone())
-        .unwrap_or(Backend::Local)
+/// distro's own home when [`agent_home_for`] finds it, else `app` (the home
+/// the app reads and its owner, one [`app_agent_home`] snapshot), which is
+/// the distro the app is pointed at or this computer's. Blocking.
+pub fn listing_home(choice: &Backend, app: &(PathBuf, Backend)) -> (PathBuf, Backend) {
+    let (app_agent, app_owner) = app;
+    let homes_of = matches!(app_owner, Backend::Wsl { .. }).then_some(app_owner);
+    let own = agent_home_for(choice, homes_of);
+    let owner = sessions_owner(choice, own.is_some(), homes_of);
+    (own.unwrap_or_else(|| app_agent.clone()), owner)
 }
 
 /// Which backend's rules read the `sessionDir` of the home a folder on
@@ -1179,6 +1179,28 @@ mod tests {
             }),
             Some(Some("/home/me/.gentle-shell/agent".into()))
         );
+    }
+
+    /// A folder without a home of its own lists from the app's home with that
+    /// home's owner, both from the caller's one snapshot, never the owner the
+    /// app is pointed at by the time it lists; the distro the snapshot names
+    /// is never asked for a home of its own.
+    #[test]
+    fn a_folder_lists_from_the_app_home_with_the_owner_of_that_snapshot() {
+        let debian = Backend::Wsl {
+            distro: "Debian".into(),
+        };
+        let app = (
+            PathBuf::from(r"\\wsl.localhost\Debian\home\me\.gentle-shell\agent"),
+            debian.clone(),
+        );
+        assert_eq!(listing_home(&Backend::Local, &app), app);
+        assert_eq!(listing_home(&debian, &app), app);
+        let local = (
+            PathBuf::from("/home/me/.gentle-shell/agent"),
+            Backend::Local,
+        );
+        assert_eq!(listing_home(&Backend::Local, &local), local);
     }
 
     /// A home's `sessionDir` reads with the rules of the backend whose home it

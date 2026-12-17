@@ -49,21 +49,22 @@ impl SessionStore {
 
     /// The store a folder on `backend` lists from, read by the backend its
     /// home belongs to ([`crate::features::backend::listing_home`]): that
-    /// distro's own home when found, else `agent` (the homes the app reads)
-    /// as the app's backend reads it. Blocking: it may ask the backend.
-    pub(crate) fn for_backend(agent: &Path, backend: &Backend) -> Self {
-        let (agent, owner) = crate::features::backend::listing_home(backend, agent);
+    /// distro's own home when found, else `app` (the home the app reads and
+    /// its owner, one [`crate::features::backend::app_agent_home`] snapshot)
+    /// as that owner reads it. Blocking: it may ask the backend.
+    pub(crate) fn for_backend(app: &(PathBuf, Backend), backend: &Backend) -> Self {
+        let (agent, owner) = crate::features::backend::listing_home(backend, app);
         Self::read(agent, &owner, || {
             crate::features::backend::remote_home(&owner)
         })
     }
 
-    /// The store in `agent`, the homes the app reads, read by the backend
-    /// they belong to. Blocking.
-    fn app(agent: &Path) -> Self {
-        let owner = crate::features::backend::app_home_owner();
-        Self::read(agent.to_path_buf(), &owner, || {
-            crate::features::backend::remote_home(&owner)
+    /// The store in `app`'s home, the one the app reads, read by `app`'s
+    /// owner, the backend it belongs to. Blocking.
+    fn app(app: &(PathBuf, Backend)) -> Self {
+        let (agent, owner) = app;
+        Self::read(agent.clone(), owner, || {
+            crate::features::backend::remote_home(owner)
         })
     }
 
@@ -71,6 +72,13 @@ impl SessionStore {
     pub(super) fn files(&self) -> Vec<PathBuf> {
         let everywhere = ProjectCwds::new(Path::new(""), &Backend::Local);
         candidate_files(self, &everywhere, Scope::All).0
+    }
+
+    /// The agent home this store is in and the backend it belongs to: where a
+    /// Gentle Shell running one of its sessions publishes its snapshot, and
+    /// whose processes its pids are.
+    pub(crate) fn home(&self) -> (PathBuf, Backend) {
+        (self.agent.clone(), self.owner.clone())
     }
 
     fn same_place(&self, other: &Self) -> bool {
@@ -140,12 +148,16 @@ fn candidate_files(
 /// through `\\wsl.localhost`), and Pi records its sessions with that path.
 /// Blocking: call off the UI thread.
 /// The sessions are read from that backend's store ([`SessionStore::
-/// for_backend`]), with `agent_home` (the homes the app reads) when it is
-/// the backend's own.
-pub(super) fn list_sessions(agent_home: &Path, cwd: &Path, scope: Scope) -> Vec<SessionSummary> {
+/// for_backend`]), with `app_home` (the home the app reads and its owner)
+/// when it is the backend's own.
+pub(super) fn list_sessions(
+    app_home: &(PathBuf, Backend),
+    cwd: &Path,
+    scope: Scope,
+) -> Vec<SessionSummary> {
     let backend = crate::features::backend::for_tab(cwd);
     let project = ProjectCwds::new(cwd, &backend);
-    let store = SessionStore::for_backend(agent_home, &backend);
+    let store = SessionStore::for_backend(app_home, &backend);
     list_project_sessions(&store, &project, scope)
 }
 
@@ -174,60 +186,59 @@ pub(super) fn list_project_sessions(
 /// Gentle Shell listed for another project can open in a new tab rooted at
 /// its folder (the listing carries ids, not paths). Looked for in the store
 /// `cwd`'s listing reads ([`SessionStore::for_backend`]: a WSL folder's
-/// distro may keep its own), then in the homes the app reads. Blocking:
+/// distro may keep its own), then in the homes the app reads; with the
+/// home of the store it was found in ([`SessionStore::home`]). Blocking:
 /// call off the UI thread.
-pub(super) fn find_session(agent_home: &Path, cwd: &Path, id: &str) -> Option<SessionSummary> {
-    let folder = SessionStore::for_backend(agent_home, &crate::features::backend::for_tab(cwd));
-    let app = SessionStore::app(agent_home);
+pub(super) fn find_session(
+    app_home: &(PathBuf, Backend),
+    cwd: &Path,
+    id: &str,
+) -> Option<(SessionSummary, (PathBuf, Backend))> {
+    let folder = SessionStore::for_backend(app_home, &crate::features::backend::for_tab(cwd));
+    let app = SessionStore::app(app_home);
     let stores: Vec<SessionStore> = if folder.same_place(&app) {
         vec![folder]
     } else {
         vec![folder, app]
     };
-    find_session_in(&stores, id)
+    find_session_in(&stores, id).map(|(session, store)| (session, store.home()))
 }
 
-/// [`find_session`] in `stores`, in order: first by file name (which names
-/// the id) in every store, then by header in every store, so a session
-/// named in a later store is found without reading the headers of an
-/// earlier one (a distro's store sits behind the slow WSL share).
-pub(super) fn find_session_in(stores: &[SessionStore], id: &str) -> Option<SessionSummary> {
+/// [`find_session`] in `stores`, in order, each store whole before the
+/// next: first by file name (which names the id), then by header, so the
+/// first store's copy of a session wins over a later store's (the folder's
+/// own store, which Gentle Shell listed the row from, over the app's) even
+/// when only a later one names it. A store is listed only when the ones
+/// before it don't hold the id; with the home of the store it is found in.
+pub(super) fn find_session_in<'a>(
+    stores: &'a [SessionStore],
+    id: &str,
+) -> Option<(SessionSummary, &'a SessionStore)> {
     find_session_in_listed(stores, id, SessionStore::files)
 }
 
 /// [`find_session_in`], each store's session files listed by `list`.
-pub(super) fn find_session_in_listed(
-    stores: &[SessionStore],
+pub(super) fn find_session_in_listed<'a>(
+    stores: &'a [SessionStore],
     id: &str,
     mut list: impl FnMut(&SessionStore) -> Vec<PathBuf>,
-) -> Option<SessionSummary> {
-    let found_in = |store: &SessionStore, files: &[PathBuf]| {
+) -> Option<(SessionSummary, &'a SessionStore)> {
+    let found_in = |store: &'a SessionStore, files: &[PathBuf]| {
         read_summaries(files)
             .into_iter()
             .find(|s| s.id == id)
             .map(|mut s| {
                 s.cwd = on_host(&store.owner, s.cwd);
-                s
+                (s, store)
             })
     };
-    // By name, listing each store only once the ones before it didn't name
-    // the id; kept for the header pass, which then has every store listed.
-    let mut listed: Vec<(&SessionStore, Vec<PathBuf>)> = Vec::with_capacity(stores.len());
-    for store in stores {
+    stores.iter().find_map(|store| {
         let files = list(store);
-        let named: Vec<PathBuf> = files
-            .iter()
-            .filter(|f| file_session_id(f) == Some(id))
-            .cloned()
-            .collect();
-        if let Some(found) = found_in(store, &named) {
-            return Some(found);
-        }
-        listed.push((store, files));
-    }
-    listed
-        .iter()
-        .find_map(|(store, files)| found_in(store, files))
+        let (named, others): (Vec<PathBuf>, Vec<PathBuf>) = files
+            .into_iter()
+            .partition(|f| file_session_id(f) == Some(id));
+        found_in(store, &named).or_else(|| found_in(store, &others))
+    })
 }
 
 /// Parse `files` on a few threads; unreadable or non-session files are dropped.
