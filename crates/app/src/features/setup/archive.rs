@@ -53,7 +53,10 @@ fn unpack_copying_links<R: Read>(
         let mut entry = entry?;
         if entry.header().entry_type().is_symlink() {
             let link = entry.path()?.into_owned();
-            let target = entry.link_name()?.map(|t| t.into_owned()).unwrap_or_default();
+            let target = entry
+                .link_name()?
+                .map(|t| t.into_owned())
+                .unwrap_or_default();
             links.push((link, target));
         } else {
             entry.unpack_in(dest)?;
@@ -74,7 +77,11 @@ fn unpack_copying_links<R: Read>(
         }
     }
     for (link, target) in links {
-        log(format!("  {skipped} {} -> {}", link.display(), target.display()));
+        log(format!(
+            "  {skipped} {} -> {}",
+            link.display(),
+            target.display()
+        ));
     }
     Ok(())
 }

@@ -56,11 +56,20 @@ mod tests {
 
     #[test]
     fn a_target_escaping_the_root_is_rejected() {
-        assert_eq!(resolve_link(Path::new("a/link"), Path::new("../../outside")), None);
+        assert_eq!(
+            resolve_link(Path::new("a/link"), Path::new("../../outside")),
+            None
+        );
         assert_eq!(resolve_link(Path::new("link"), Path::new("..")), None);
-        assert_eq!(resolve_link(Path::new("a/link"), Path::new("/etc/passwd")), None);
+        assert_eq!(
+            resolve_link(Path::new("a/link"), Path::new("/etc/passwd")),
+            None
+        );
         // Down and back up past the root still escapes.
-        assert_eq!(resolve_link(Path::new("a/link"), Path::new("b/../../../x")), None);
+        assert_eq!(
+            resolve_link(Path::new("a/link"), Path::new("b/../../../x")),
+            None
+        );
         // A link that is itself outside the root resolves nowhere.
         assert_eq!(resolve_link(Path::new("../link"), Path::new("x")), None);
     }
