@@ -8,11 +8,11 @@ use crate::shared::button::ActionButton;
 use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::diff::DiffMode;
+use gpui_kit::component::diff::{DiffInlineUnit, DiffMode};
 use gpui_kit::component::{Icon, Sizable as _, v_flex};
 use gpui_kit::*;
 
-use crate::features::files::{ChangesEvent, ChangesView, FileView};
+use crate::features::files::{ChangesEvent, ChangesView, FileView, FileViewEvent};
 use crate::shared::pane::CloseViewer;
 use crate::shared::{language, ui};
 
@@ -21,8 +21,9 @@ use crate::shared::{language, ui};
 pub enum ReviewEvent {
     /// The header's ✕.
     Close,
-    /// "Open file" from a change's menu (absolute path).
-    OpenFile(PathBuf),
+    /// "Open file" from a change's menu, or the diff's ✎ with the change's
+    /// 1-based line (absolute path).
+    OpenFile(PathBuf, Option<u32>),
 }
 
 pub struct ReviewView {
@@ -40,6 +41,8 @@ pub struct ReviewView {
     shown: Option<PathBuf>,
     focus: FocusHandle,
     _changes: Option<Subscription>,
+    /// The shown diff's ✎, which opens the file like the list's menu does.
+    _diff_events: Option<Subscription>,
     /// Finds the top level; dropped (cancelled) with the review.
     _root: Task<()>,
 }
@@ -88,6 +91,7 @@ impl ReviewView {
             shown: None,
             focus: cx.focus_handle(),
             _changes: None,
+            _diff_events: None,
             _root: root,
         }
     }
@@ -100,7 +104,7 @@ impl ReviewView {
             window,
             |this, changes, event: &ChangesEvent, window, cx| match event {
                 ChangesEvent::OpenDiff(path) => this.show_diff(path.clone(), window, cx),
-                ChangesEvent::OpenFile(path) => cx.emit(ReviewEvent::OpenFile(path.clone())),
+                ChangesEvent::OpenFile(path) => cx.emit(ReviewEvent::OpenFile(path.clone(), None)),
                 // Files came or went (a commit, a discard, an edit): show
                 // the selected file's diff afresh, else the first one's.
                 ChangesEvent::Changed => {
@@ -131,13 +135,23 @@ impl ReviewView {
         if self.shown.as_ref() == Some(&path) {
             return;
         }
-        let mode = self
-            .diff
-            .as_ref()
-            .map_or(DiffMode::Unified, |diff| diff.read(cx).diff_mode());
+        let (mode, unit) =
+            self.diff
+                .as_ref()
+                .map_or((DiffMode::Unified, Some(DiffInlineUnit::Word)), |diff| {
+                    let diff = diff.read(cx);
+                    (diff.diff_mode(), diff.inline_unit())
+                });
         let root = self.root.clone();
         let diff = cx.new(|cx| FileView::diff(root, path.clone(), window, cx));
-        diff.update(cx, |diff, cx| diff.set_diff_mode(mode, cx));
+        diff.update(cx, |diff, cx| {
+            diff.set_diff_mode(mode, cx);
+            diff.set_inline_unit(unit, cx);
+        });
+        self._diff_events = Some(cx.subscribe(&diff, |_, _, event: &FileViewEvent, cx| {
+            let FileViewEvent::OpenAt { path, line } = event;
+            cx.emit(ReviewEvent::OpenFile(path.clone(), Some(*line)));
+        }));
         self.diff = Some(diff);
         self.shown = Some(path);
         cx.notify();
