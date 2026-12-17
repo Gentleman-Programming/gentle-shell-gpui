@@ -9,8 +9,7 @@ const ENTRY: &str = "applications/dev.gentle-shell.gpui.desktop";
 /// foreign file there blocks the change instead of being replaced.
 const LEGACY_ENTRY: &str = "applications/gentle-shell-gpui.desktop";
 const ICON: &str = "icons/hicolor/512x512/apps/gentle-shell-gpui.png";
-const TEMPLATE: &str =
-    include_str!("../../../../../packaging/linux/dev.gentle-shell.gpui.desktop");
+const TEMPLATE: &str = include_str!("../../../../../packaging/linux/dev.gentle-shell.gpui.desktop");
 const ICON_BYTES: &[u8] = include_bytes!("../../../../../packaging/icons/icon-512.png");
 // Keep the original bundle frozen, just like launcher-v1.desktop. Ownership
 // requires an exact match to a marked release, not merely a PNG with the marker.
@@ -110,14 +109,9 @@ fn change_report(
     exe: Option<&Path>,
     install: bool,
 ) -> io::Result<(Change, Option<String>)> {
-    change_report_with_assets(
-        data,
-        exe,
-        install,
-        TEMPLATE,
-        ICON_BYTES,
-        &|path: &Path| fs::remove_file(path),
-    )
+    change_report_with_assets(data, exe, install, TEMPLATE, ICON_BYTES, &|path: &Path| {
+        fs::remove_file(path)
+    })
 }
 
 #[cfg(test)]
@@ -128,14 +122,12 @@ fn change_with_assets(
     template: &str,
     bundle: &[u8],
 ) -> io::Result<Change> {
-    Ok(change_report_with_assets(
-        data,
-        exe,
-        install,
-        template,
-        bundle,
-        &|path: &Path| fs::remove_file(path),
-    )?.0)
+    Ok(
+        change_report_with_assets(data, exe, install, template, bundle, &|path: &Path| {
+            fs::remove_file(path)
+        })?
+        .0,
+    )
 }
 
 fn change_report_with_assets(

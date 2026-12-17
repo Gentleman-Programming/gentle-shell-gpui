@@ -505,15 +505,9 @@ fn backup_cleanup_failure_after_commit_reports_applied_with_warning() {
     // simulating its removal failing must not turn the committed
     // publication into an error: the change reports Applied plus a warning.
     let failing = |_: &Path| Err(io::Error::other("simulated cleanup failure"));
-    let (reported, warning) = change_report_with_assets(
-        &root.0,
-        Some(&moved),
-        true,
-        TEMPLATE,
-        ICON_BYTES,
-        &failing,
-    )
-    .unwrap();
+    let (reported, warning) =
+        change_report_with_assets(&root.0, Some(&moved), true, TEMPLATE, ICON_BYTES, &failing)
+            .unwrap();
     assert!(matches!(reported, Change::Applied));
     let warning = warning.expect("cleanup warning must be carried");
     assert!(warning.contains("backup cleanup failed"), "{warning}");
@@ -555,10 +549,7 @@ fn cleanup_warning_travels_beside_the_notice() {
     // A cleanup-only warning is not a database-refresh failure: it must not
     // land in refresh_error, which the UI labels as a refresh failure.
     assert_eq!(outcome.refresh_error, None);
-    assert_eq!(
-        outcome.warning.as_deref(),
-        Some("backup cleanup failed")
-    );
+    assert_eq!(outcome.warning.as_deref(), Some("backup cleanup failed"));
     let outcome = finish_with_warning(
         Change::Applied,
         false,
@@ -567,10 +558,7 @@ fn cleanup_warning_travels_beside_the_notice() {
     );
     assert_eq!(outcome.key, "palette.desktop_entry.removed");
     assert_eq!(outcome.refresh_error.as_deref(), Some("exit status: 1"));
-    assert_eq!(
-        outcome.warning.as_deref(),
-        Some("backup cleanup failed")
-    );
+    assert_eq!(outcome.warning.as_deref(), Some("backup cleanup failed"));
 }
 
 #[cfg(target_os = "linux")]
