@@ -18,7 +18,7 @@ pub(crate) use keys::{CONTEXT as KEY_CONTEXT, SendKeystroke, shortcut_catalog};
 use card::{Hovered, PastedPaths, PathBounds, PathPaint, PathSpans, hovered_path, paint_card};
 use images::{ImageLayer, ImagePaint, ImageStore, convert, image_paints, paint_images};
 use link_menu::{Choice, Menu, MenuEvent, System, choices, labels};
-use links::{Links, ask, repository_root};
+use links::{Links, ask, repository_root_of};
 use paste::{
     ClipboardPaste, MAX_PASTED_IMAGES, PastedImage, SavedImages, TempImages, clipboard_paste,
     paste_sends_ctrl_v, pasted_paths_text, save_images,
@@ -1815,7 +1815,12 @@ impl TerminalView {
             links::Target::System(path) if links::system_opens(&path) => cx.open_with_system(&path),
             // S16 (PR #1310): a page the system's opener may not have is
             // shown in the viewer, as the session's links show it.
-            links::Target::System(path) => cx.emit(TerminalEvent::OpenPath { path, line }),
+            // S7 (PR #1310, round 2): a link outlives a change of its file;
+            // one that is no regular file opens nothing.
+            links::Target::System(path) if links::regular_or_dir(&path) => {
+                cx.emit(TerminalEvent::OpenPath { path, line })
+            }
+            links::Target::System(_) => {}
             links::Target::Reveal(path) => cx.reveal_path(&path),
             links::Target::Viewer { path, line } => cx.emit(TerminalEvent::OpenPath { path, line }),
         }
@@ -1861,6 +1866,9 @@ impl TerminalView {
                 // S16 (PR #1310): no entry hands the path to the system's
                 // opener unless it may have it.
                 .filter(|(choice, _)| *choice != Choice::System || links::system_opens(&path))
+                // S7 (PR #1310, round 2): no entry shows in the viewer
+                // what is no regular file.
+                .filter(|(choice, _)| *choice != Choice::Viewer || links::regular_or_dir(&path))
                 .map(|(choice, label)| (choice, SharedString::from(label)))
                 .collect();
             Menu::new(entries, cx)
@@ -1897,10 +1905,12 @@ impl TerminalView {
     /// path in the system's own opener, or in the file manager, selected.
     fn choose_link(&self, choice: Choice, path: &Path, line: Option<u32>, cx: &mut Context<Self>) {
         match choice {
-            Choice::Viewer => cx.emit(TerminalEvent::OpenPath {
+            Choice::Viewer if links::regular_or_dir(path) => cx.emit(TerminalEvent::OpenPath {
                 path: path.to_path_buf(),
                 line,
             }),
+            // S7 (PR #1310, round 2): what is no regular file opens nothing.
+            Choice::Viewer => {}
             Choice::System if links::system_opens(path) => cx.open_with_system(path),
             // S16 (PR #1310): what the opener may not have opens nothing:
             // its menu had no entry for it.
@@ -2006,6 +2016,11 @@ impl TerminalView {
         if !*hovered {
             self.pointer.set(None);
             self.left_link_hover(window.mouse_position(), window, cx);
+            // S8 (PR #1310, round 2): with no pointer position, a frame
+            // would keep the saved link's accent: none is saved.
+            if self.hovered_link.replace(None).is_some() {
+                cx.notify();
+            }
             if self.hovered.borrow().is_some() {
                 *self.hovered.borrow_mut() = None;
                 cx.notify();
@@ -3005,17 +3020,24 @@ impl Render for TerminalView {
                     let home = dirs::home_dir();
                     _cx.spawn(async move |cx| {
                         let asked_in = folders.clone();
+                        // S9 (PR #1310, round 2): the fallback folders
+                        // are searched in order, as a scan does.
+                        let visit = root.as_ref().map(|(_, visit)| *visit);
                         let (root, answers) = cx
                             .background_executor()
                             .spawn(async move {
-                                let root = root.map(|folder| repository_root(&folder));
+                                let root =
+                                    root.map(|(looked_in, _)| repository_root_of(&looked_in));
                                 (root, ask(batch, asked_in, home))
                             })
                             .await;
                         let _ = owner.update(cx, |this, cx| {
                             let mut links = this.links.borrow_mut();
-                            if let Some(root) = root {
-                                links.found_root(root, &folders);
+                            // S2 (PR #1310, round 2): a root found under
+                            // an earlier visit to the same folders is
+                            // dropped.
+                            if let (Some(root), Some(visit)) = (root, visit) {
+                                links.found_root(root, visit);
                             }
                             links.store(answers, &folders, Instant::now());
                             cx.notify();
@@ -8237,6 +8259,57 @@ bind '"\C-v": "handed\n"'
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// S7 (PR #1310, round 2): a page whose link outlived a change of the
+    /// file it names (a cached hit; a socket stands where the page was)
+    /// opens nothing: neither the system's opener nor the viewer, by a
+    /// click, and whose menu keeps no entry that opens it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_page_that_is_no_regular_file_opens_nothing(cx: &mut gpui::TestAppContext) {
+        use std::os::unix::net::UnixListener;
+
+        let dir = linked_folder();
+        let (view, mut cx, rx, events) = linked_pane(cx, &dir);
+        let page = dir.join("page.html");
+        let at = on("page.html", &cx, &view);
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.run_until_parked();
+        assert!(link_menu_focused(&view, &mut cx), "the page has its menu");
+        // The page is no regular file any more; the link is cached as a hit.
+        std::fs::remove_file(&page).unwrap();
+        let socket = UnixListener::bind(&page).unwrap();
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert!(events.borrow().is_empty(), "the click opens nothing");
+        assert_eq!(cx.opened_path(), None, "the system's opener got nothing");
+        assert_eq!(selection(&view, &cx), (None, false));
+        assert!(reports(&rx).is_empty(), "the click was not the program's");
+        // A menu drawn since the change has no entry that opens it: the
+        // reveal entry alone, so shorter than a folder's menu of two.
+        events.borrow_mut().clear();
+        let off = point(px(-200.), px(-200.));
+        cx.simulate_mouse_move(on("notes/", &cx, &view), None, Modifiers::none());
+        cx.run_until_parked();
+        let folder_menu = cx.debug_bounds("terminal-link-menu").unwrap();
+        cx.simulate_mouse_move(off, None, Modifiers::none());
+        cx.run_until_parked();
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.run_until_parked();
+        assert!(link_menu_focused(&view, &mut cx), "the page's menu is open");
+        let page_menu = cx.debug_bounds("terminal-link-menu").unwrap();
+        assert!(
+            page_menu.size.height < folder_menu.size.height,
+            "the page's menu offers fewer entries than a folder's two"
+        );
+        assert!(events.borrow().is_empty(), "nothing was opened");
+        assert_eq!(cx.opened_path(), None, "the system's opener got nothing");
+        assert!(view.read_with(&cx, |view, _| view.link_menu.is_some()));
+        assert!(reports(&rx).is_empty());
+        drop(socket);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// S17 (PR #1310): a file that is not a regular one (a socket here, as
     /// a named pipe) is no link: the viewer, which reads synchronously,
     /// never gets it, by a click or by the menu.
@@ -8454,6 +8527,30 @@ bind '"\C-v": "handed\n"'
             assert_eq!(view.link_menu.as_ref().map(|open| open.link), Some(3));
         });
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S8 (PR #1310, round 2): the pointer leaving the pane forgets the
+    /// saved link index with its position, so no frame drawn without a
+    /// pointer keeps the accent on that link, or on another at its index.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn the_hovered_link_is_forgotten_when_the_pointer_leaves_the_pane(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = linked_folder();
+        let (view, mut cx, _rx, _events) = linked_pane(cx, &dir);
+        let hovered =
+            |cx: &VisualTestContext| view.read_with(cx, |view, _| view.hovered_link.get());
+        let at = on("src/main.rs", &cx, &view);
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(hovered(&cx), Some(0), "the pointer is on a link");
+        cx.update(|window, cx| view.update(cx, |view, cx| view.on_hover(&false, window, cx)));
+        assert_eq!(
+            hovered(&cx),
+            None,
+            "no link is hovered once the pointer left"
+        );
     }
 
     /// S23 (PR #1310): the link under the pointer is the one this frame's

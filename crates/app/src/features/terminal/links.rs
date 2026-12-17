@@ -280,6 +280,12 @@ pub(super) fn system_opens(path: &Path) -> bool {
         && std::fs::canonicalize(path).is_ok_and(|target| safe_to_open(&target, dir))
 }
 
+/// S7 (PR #1310, round 2): whether `path` is a regular file or a folder
+/// now, as a link was read to be. Asked on a click or by its menu, for a
+/// hit that outlived a change of the file it names.
+pub(super) fn regular_or_dir(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_dir() || meta.is_file())
+}
 /// A file with an execute permission bit: opening it may run it.
 fn executable(meta: &std::fs::Metadata) -> bool {
     #[cfg(unix)]
@@ -313,6 +319,9 @@ pub(super) struct Links {
     /// Whether the folders changed and the root is still to be found, off
     /// the UI thread (S20 of PR #1310).
     root_pending: bool,
+    /// Which visit to the folder list this is (S2 of PR #1310, round 2): a
+    /// root looked up under an earlier visit to the same folders is dropped.
+    visit: u64,
     seen: Seen,
     spans: Vec<LinkSpan>,
 }
@@ -358,6 +367,7 @@ impl Links {
         // asked under them comes back. The repository root belongs to the
         // folders.
         if self.asked_in != self.folders {
+            self.visit += 1;
             // S20 (PR #1310): a pane asks for the root off the UI thread,
             // with its next batch ([`Self::pending_root`]), never while a
             // frame holds the terminal; a frame that asks the disk on the
@@ -365,11 +375,7 @@ impl Links {
             self.root = self
                 .seen
                 .blocking
-                .then(|| {
-                    self.folders
-                        .iter()
-                        .find_map(|folder| repository_root(folder))
-                })
+                .then(|| repository_root_of(&self.folders))
                 .flatten();
             self.root_pending = !self.seen.blocking;
             self.seen.clear();
@@ -397,22 +403,25 @@ impl Links {
         self.seen.batch()
     }
 
-    /// S20 (PR #1310): the folder whose repository root the pane is to find
-    /// off the UI thread, once per folder set until it is told
-    /// ([`Self::found_root`]); `None` while none is pending.
-    pub(super) fn pending_root(&mut self) -> Option<PathBuf> {
+    /// S20 (PR #1310): the folders whose repository root the pane is to
+    /// find off the UI thread ([`repository_root_of`]), once per folder
+    /// set until it is told ([`Self::found_root`]), with the visit to the
+    /// folder list they were asked under (S2 of PR #1310, round 2);
+    /// `None` while none is pending.
+    pub(super) fn pending_root(&mut self) -> Option<(Vec<PathBuf>, u64)> {
         if !self.root_pending {
             return None;
         }
         self.root_pending = false;
-        self.folders.first().cloned()
+        Some((self.folders.clone(), self.visit))
     }
 
-    /// S20: the root found for `folders`. Kept when they are still the
-    /// pane's (else it is another folder set's, and not theirs), and read
-    /// in from the next frame on: a diff header's links depend on it.
-    pub(super) fn found_root(&mut self, root: Option<PathBuf>, folders: &[PathBuf]) {
-        if self.folders != folders {
+    /// S20: the root found for the pane's folders on visit `visit`. Kept
+    /// and read in from the next frame on (a diff header's links depend on
+    /// it); one of an earlier visit to the same folders (S2 of PR #1310,
+    /// round 2) is not theirs, and is dropped.
+    pub(super) fn found_root(&mut self, root: Option<PathBuf>, visit: u64) {
+        if visit != self.visit {
             return;
         }
         self.root = root;
@@ -1166,6 +1175,12 @@ pub(super) fn repository_root(folder: &Path) -> Option<PathBuf> {
         .filter(|dir| dir.join(".git").exists())
         .map(Path::to_path_buf)
         .last()
+}
+
+/// S9 (PR #1310, round 2): the repository root of the first of `folders`
+/// inside one, in their order, as the scan finds it on the calling thread.
+pub(super) fn repository_root_of(folders: &[PathBuf]) -> Option<PathBuf> {
+    folders.iter().find_map(|folder| repository_root(folder))
 }
 
 /// The links of `lines` under `folders`, and under the repository's `root`
@@ -3747,12 +3762,13 @@ mod tests {
             links.root.is_none(),
             "the scan looks for no root: the pane asks off the UI thread"
         );
-        assert_eq!(links.pending_root(), Some(root.clone()));
+        let (folders, visit) = links.pending_root().unwrap();
+        assert_eq!(folders, std::slice::from_ref(&root));
         assert!(
             links.pending_root().is_none(),
             "asked for once, until the folders change"
         );
-        links.found_root(Some(root.clone()), std::slice::from_ref(&root));
+        links.found_root(Some(root.clone()), visit);
         // The next frame reads the header against the root, and asks.
         assert!(paths(&mut links).is_empty());
         let folders = vec![root.clone()];
@@ -3774,11 +3790,104 @@ mod tests {
         links.folders = vec![other.clone()];
         assert!(paths(&mut links).is_empty());
         // A root found for folders the pane left is not the pane's.
-        links.found_root(Some(root.clone()), std::slice::from_ref(&root));
+        links.found_root(Some(root.clone()), visit);
         assert!(links.root.is_none(), "not kept for other folders");
-        assert_eq!(links.pending_root(), Some(other.clone()), "asked for again");
+        let (folders, _) = links.pending_root().unwrap();
+        assert_eq!(folders, std::slice::from_ref(&other), "asked for again");
         std::fs::remove_dir_all(&root).unwrap();
         std::fs::remove_dir_all(&other).unwrap();
+    }
+
+    /// S2 (PR #1310, round 2): a root asked for under an earlier visit to
+    /// the same folders is dropped. The pane left the folders and came
+    /// back after `.git` appeared; the visit's own lookup stored the root,
+    /// and the older result, no root, cannot replace it.
+    #[test]
+    fn a_root_asked_under_an_earlier_visit_to_the_same_folders_is_dropped() {
+        let dir = folder("visit-root", &["src/main.rs"]);
+        let start = Instant::now();
+        let lines = [line("--- a/src/main.rs")];
+        let paths = |links: &mut Links| {
+            links
+                .scan(&lines, start)
+                .iter()
+                .map(|span| span.path.clone())
+                .collect::<Vec<_>>()
+        };
+        let mut links = Links {
+            folders: vec![dir.clone()],
+            ..Default::default()
+        };
+        assert!(paths(&mut links).is_empty());
+        let (folders, earlier) = links.pending_root().unwrap();
+        let earlier_root = repository_root_of(&folders);
+        assert_eq!(earlier_root, None, "no .git on the first visit");
+        let other = folder("visit-root-other", &[]);
+        links.folders = vec![other.clone()];
+        assert!(paths(&mut links).is_empty());
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        links.folders = vec![dir.clone()];
+        assert!(paths(&mut links).is_empty());
+        let (folders, visit) = links.pending_root().unwrap();
+        let root = repository_root_of(&folders);
+        links.found_root(root, visit);
+        // The next frame reads the header against the root, and asks.
+        assert!(paths(&mut links).is_empty());
+        let answers = ask(links.batch(), links.folders.clone(), None);
+        links.store(answers, &links.folders.clone(), start);
+        assert_eq!(paths(&mut links), [dir.join("src/main.rs")]);
+        links.found_root(earlier_root, earlier);
+        assert_eq!(
+            paths(&mut links),
+            [dir.join("src/main.rs")],
+            "the earlier visit's result does not remove the root"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&other).unwrap();
+    }
+
+    /// S9 (PR #1310, round 2): a live pane seeks the repository root in its
+    /// fallback folders, in order, as its scan does on the calling thread:
+    /// the foreground folder is outside a repository, the pane's starting
+    /// one inside one.
+    #[test]
+    fn the_repository_root_is_sought_in_the_fallback_folders_in_order() {
+        let Some(root) = repository("fallback-root", &["src/main.rs"]) else {
+            return;
+        };
+        let plain = folder("fallback-plain", &[]);
+        let start = Instant::now();
+        let lines = [line("--- a/src/main.rs")];
+        let paths = |links: &mut Links| {
+            links
+                .scan(&lines, start)
+                .iter()
+                .map(|span| span.path.clone())
+                .collect::<Vec<_>>()
+        };
+        let mut links = Links {
+            folders: vec![plain.clone(), root.clone()],
+            ..Default::default()
+        };
+        assert!(paths(&mut links).is_empty(), "no root, no link yet");
+        let (folders, visit) = links.pending_root().unwrap();
+        assert_eq!(
+            folders,
+            [plain.clone(), root.clone()],
+            "every folder is asked, in order"
+        );
+        let found = repository_root_of(&folders);
+        links.found_root(found, visit);
+        assert!(paths(&mut links).is_empty());
+        let answers = ask(links.batch(), links.folders.clone(), None);
+        links.store(answers, &links.folders.clone(), start);
+        assert_eq!(
+            paths(&mut links),
+            [root.join("src/main.rs")],
+            "the fallback folder's root links the header"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&plain).unwrap();
     }
 
     /// S24 (PR #1310): a viewport naming more candidates than the cache
