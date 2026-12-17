@@ -485,8 +485,9 @@ impl SessionView {
         let more_waiting = language::text(cx, "session.dialogs.more_waiting");
         let question_label = language::text(cx, "session.dialogs.question");
         let of_label = language::text(cx, "session.dialogs.question_of");
+        let restore_label = language::text(cx, "session.dialogs.restore");
         let restore = ui::with_action_keys(
-            &language::text(cx, "session.dialogs.restore"),
+            &restore_label,
             &crate::features::session::ToggleQuestion,
             Some(crate::features::session::CONTEXT),
             cx,
@@ -494,6 +495,9 @@ impl SessionView {
         h_flex()
             .id("dialog-strip")
             .debug_selector(|| "dialog-strip".into())
+            .role(Role::Button)
+            .aria_label(restore_label)
+            .aria_expanded(false)
             .w_full()
             .min_w_0()
             .gap_2()
@@ -555,6 +559,7 @@ impl SessionView {
                     .flex_shrink_0()
                     .text_color(ui::faint()),
             )
+            .test_support()
             .into_any_element()
     }
 

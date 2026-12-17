@@ -8958,6 +8958,45 @@ fn the_next_question_arrives_open_after_a_minimized_one(cx: &mut TestAppContext)
     assert!(!drawn(cx, "dialog-strip"));
 }
 
+/// The restore strip is a button the accessibility tree exposes: a role, a
+/// localized name, that it is folded (`expanded: false`) and a click action.
+#[gpui::test]
+fn the_restore_strip_is_a_named_button_for_the_driver(cx: &mut TestAppContext) {
+    let (view, cx) = tab_with_question_keys(cx);
+    show_select(&view, cx, "Pick one".into(), &["First", "Second"]);
+    cx.simulate_keystrokes("ctrl-shift-m");
+    assert!(drawn(cx, "dialog-strip"));
+    let expected = cx.update(|_, cx| crate::shared::language::text(cx, "session.dialogs.restore"));
+
+    cx.simulate_accessibility_activation();
+    let tree = cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        window
+            .debug_a11y_tree_json()
+            .expect("the accessibility tree was captured")
+    });
+    let tree: Value = serde_json::from_str(&tree).unwrap();
+    let strip = tree["nodes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|node| {
+            node["element_id"]
+                .as_str()
+                .is_some_and(|id| id.contains("dialog-strip"))
+        })
+        .unwrap_or_else(|| panic!("the restore strip is in the accessibility tree: {tree:#}"));
+    assert_eq!(strip["aria"]["role"], "Button");
+    assert_eq!(strip["aria"]["label"], expected.as_str());
+    assert_eq!(strip["aria"]["expanded"], false);
+    assert!(
+        strip["aria"]["on_action"]
+            .as_array()
+            .is_some_and(|actions| actions.iter().any(|action| action == "Click")),
+        "a screen reader presses the strip through its click action: {strip:#}"
+    );
+}
+
 /// Esc still cancels a question whose card is open, as it always did: only a
 /// minimized one is left waiting.
 #[gpui::test]
