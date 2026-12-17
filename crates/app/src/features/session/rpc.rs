@@ -93,6 +93,17 @@ fn conversation_key(session: &Value, omitted: u64, messages: &[Value]) -> u64 {
     hasher.finish()
 }
 
+/// Pi's refusal of a plain `prompt` while it is already running a turn
+/// the tab has not seen (`Agent is already processing`).
+const ALREADY_PROCESSING: &str = "Agent is already processing";
+
+/// Whether a `prompt` answer failed for exactly that refusal.
+fn already_processing(result: &Result<Value>) -> bool {
+    result
+        .as_ref()
+        .is_err_and(|error| format!("{error:#}").trim() == ALREADY_PROCESSING)
+}
+
 /// The messages Pi's `clear_queue` took out of the queue, joined as Pi's own
 /// Esc joins them: steering first, then follow-ups, a blank line apart. Pi
 /// returns their text only; images queued with them are not returned.
@@ -1897,7 +1908,22 @@ impl SessionView {
             self.capture = Some(builtins::Capture::new(self.capture_seq, &text));
             self.capture_seq
         });
+        // A plain prompt's text and images, kept for one resend: the tab may
+        // look idle while Pi runs a turn it started on its own (a retry, a
+        // compaction continuation, an extension), and then refuses the
+        // prompt as busy instead of taking it.
+        let resent = (!steer).then(|| (text.clone(), images.clone()));
         self.request(command, cx, move |this, result, cx| {
+            // Refused as busy unseen: steer the running turn with the same
+            // text instead of losing the prompt to the error notice. A
+            // steered resend never retries again, and any other failure
+            // reports as before.
+            if already_processing(&result) {
+                if let Some((text, images)) = resent {
+                    this.send_prompt_as(text, images, true, cx);
+                    return;
+                }
+            }
             let reply = this.report(result);
             // A command that answered on its own started no conversation.
             if reply
@@ -2076,7 +2102,10 @@ mod tests {
     use anyhow::anyhow;
     use serde_json::{Value, json};
 
-    use super::{discovers_desktop, export_file_stem, parse_commands};
+    use super::{
+        ALREADY_PROCESSING, already_processing, discovers_desktop, export_file_stem,
+        parse_commands,
+    };
 
     #[test]
     fn only_a_listed_desktop_command_opens_the_channel() {
@@ -2106,6 +2135,19 @@ mod tests {
         ]}));
         assert_eq!(commands, vec![("a".to_string(), "d".to_string())]);
         assert!(parse_commands(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn only_the_busy_refusal_counts_as_already_processing() {
+        let refused: anyhow::Result<Value> = Err(anyhow!(ALREADY_PROCESSING));
+        assert!(already_processing(&refused));
+
+        // Any other failure reports as before: no resend.
+        let other: anyhow::Result<Value> = Err(anyhow!("some other refusal"));
+        assert!(!already_processing(&other));
+
+        // A successful prompt never resends either.
+        assert!(!already_processing(&Ok(json!({}))));
     }
 
     #[test]

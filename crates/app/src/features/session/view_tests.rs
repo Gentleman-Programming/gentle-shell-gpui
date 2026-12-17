@@ -4744,6 +4744,85 @@ fn send_now_interrupts_the_turn_with_the_queued_text(cx: &mut TestAppContext) {
     assert_eq!(composer_text(&view, cx), "draft");
 }
 
+/// The prompts a fake backend logged (every other command aside), in order.
+#[cfg(unix)]
+fn logged_prompts(backend: &Backend) -> Vec<Value> {
+    read_commands(backend)
+        .into_iter()
+        .filter(|command| command["type"] == "prompt")
+        .collect()
+}
+
+/// A turn Pi started on its own (an auto-retry, a compaction continuation,
+/// an extension) while the tab still looks idle: the tab sends a plain
+/// `prompt`, Pi refuses it as busy, and the same text must go again as a
+/// `steer` instead of being lost (#1160).
+#[cfg(unix)]
+#[gpui::test]
+fn a_prompt_refused_as_busy_is_resent_as_a_steer(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    std::fs::write(backend.dir.join("prompt-busy"), "").unwrap();
+    view.update(cx, |view, cx| {
+        view.session_name = Some("title".into());
+        assert!(!view.transcript.running, "the tab has not seen a turn");
+        view.send_prompt_with("unseen turn".into(), Vec::new(), cx);
+    });
+    backend.settle(&view, cx, |read| {
+        read.iter().filter(|kind| *kind == "prompt").count() == 2
+    });
+    let prompts = logged_prompts(&backend);
+    backend.stop(&view, cx);
+
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert_eq!(prompts[0]["message"], "unseen turn");
+    assert!(
+        prompts[0].get("streamingBehavior").is_none(),
+        "sent plain while the tab looked idle: {prompts:?}"
+    );
+    assert_eq!(prompts[1]["message"], "unseen turn", "the same text");
+    assert_eq!(
+        prompts[1]["streamingBehavior"], "steer",
+        "resent as a steer of the unseen turn: {prompts:?}"
+    );
+}
+
+/// The sends #1160 must not change: a visible running turn still steers at
+/// once (one prompt, no plain attempt), and an idle send stays a plain
+/// `prompt` with nothing resent.
+#[cfg(unix)]
+#[gpui::test]
+fn a_visible_turn_and_an_idle_send_are_unchanged(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    view.update(cx, |view, cx| {
+        view.session_name = Some("title".into());
+        view.transcript.running = true;
+        view.send_prompt_with("steer me".into(), Vec::new(), cx);
+    });
+    backend.settle(&view, cx, |read| {
+        read.iter().filter(|kind| *kind == "prompt").count() == 1
+    });
+    view.update(cx, |view, cx| {
+        view.transcript.running = false;
+        view.send_prompt_with("idle one".into(), Vec::new(), cx);
+    });
+    backend.settle(&view, cx, |read| {
+        read.iter().filter(|kind| *kind == "prompt").count() == 2
+    });
+    let prompts = logged_prompts(&backend);
+    backend.stop(&view, cx);
+
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert_eq!(prompts[0]["message"], "steer me");
+    assert_eq!(prompts[0]["streamingBehavior"], "steer");
+    assert_eq!(prompts[1]["message"], "idle one");
+    assert!(
+        prompts[1].get("streamingBehavior").is_none(),
+        "an idle send stays plain: {prompts:?}"
+    );
+}
+
 /// Clicking a queued message edits it without stopping the turn: the rows
 /// come from `queue_update`; the click takes the queue out with
 /// `clear_queue`, puts the clicked text in the composer ahead of the draft
@@ -6507,8 +6586,10 @@ fn a_long_paste_keeps_its_chip(cx: &mut TestAppContext) {
 /// A stand-in for `gentle-shell --mode rpc`: it appends every command it
 /// reads to the file named by its first argument and answers each with
 /// success; `get_messages` returns a conversation of one user message,
-/// `clear_queue` the contents of `queue.json` beside that file (if any), and
-/// `abort` fails while an `abort-fails` file is there.
+/// `clear_queue` the contents of `queue.json` beside that file (if any),
+/// `abort` fails while an `abort-fails` file is there, and a plain `prompt`
+/// (none carrying `streamingBehavior`) is refused with `Agent is already
+/// processing` while a `prompt-busy` file is there.
 #[cfg(unix)]
 const FAKE_BACKEND: &str = r#"while IFS= read -r line; do
   printf '%s\n' "$line" >> "$1"
@@ -6518,6 +6599,11 @@ const FAKE_BACKEND: &str = r#"while IFS= read -r line; do
     *'"type":"clear_queue"'*) data=$(cat "${1%/*}/queue.json" 2>/dev/null) || data='{}' ;;
     *'"type":"abort"'*) if [ -e "${1%/*}/abort-fails" ]; then
         printf '{"type":"response","id":"%s","success":false,"error":"abort failed"}\n' "$id"
+        continue
+      fi
+      data='{}' ;;
+    *'"type":"prompt"'*) if [ -e "${1%/*}/prompt-busy" ] && ! printf '%s' "$line" | grep -q streamingBehavior; then
+        printf '{"type":"response","id":"%s","success":false,"error":"Agent is already processing"}\n' "$id"
         continue
       fi
       data='{}' ;;
