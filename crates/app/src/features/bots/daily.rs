@@ -3,8 +3,11 @@
 //! plain sentence of when that is, Save and Turn off. Its server keeps the
 //! rule and runs it.
 
+use std::time::{Duration, Instant};
+
+use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 use pi_rpc::remote::relay::{BotDailyActivation, MachineClock, minute_of_day};
 
@@ -58,6 +61,89 @@ fn days_text(days: Option<&[u8]>, every: String, name: impl Fn(u8) -> String) ->
         .join(", ")
 }
 
+/// How long a change must be in flight before its pending state shows:
+/// a local server answers in milliseconds, and showing the pending state
+/// for that long only flashes it.
+pub(super) const PENDING_VISIBLE_AFTER: Duration = Duration::from_millis(300);
+
+/// How long a confirmation stays next to the actions after a change lands.
+pub(super) const CONFIRMED_FOR: Duration = Duration::from_millis(2_500);
+
+/// What a settled change confirms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DailyConfirmation {
+    Saved,
+    TurnedOff,
+}
+
+/// One change of scheduled work in flight, and its confirmation after it
+/// lands: the flight is taken exactly once when the server's answer
+/// clears the pending request, and a failure confirms nothing, leaving
+/// the error line to say so.
+#[derive(Default)]
+pub(super) struct DailySave {
+    in_flight: Option<(DailyConfirmation, Instant)>,
+    confirmed: Option<(DailyConfirmation, Instant)>,
+    _wake: Option<Task<()>>,
+}
+
+impl DailySave {
+    /// Start a change; `false` while one is already in flight, so a
+    /// second Save or Turn off never sends again.
+    fn begin(&mut self, kind: DailyConfirmation, now: Instant) -> bool {
+        if self.in_flight.is_some() {
+            return false;
+        }
+        self.confirmed = None;
+        self.in_flight = Some((kind, now));
+        true
+    }
+
+    /// Drop the confirmation a failed attempt would otherwise leave up
+    /// beside its error.
+    fn forget_confirmation(&mut self) {
+        self.confirmed = None;
+    }
+
+    /// Take the flight once the request is no longer pending, confirming
+    /// it unless it failed; `true` only on that one render.
+    fn settle(&mut self, pending: bool, failed: bool, now: Instant) -> bool {
+        if pending {
+            return false;
+        }
+        let Some((kind, _)) = self.in_flight.take() else {
+            return false;
+        };
+        if !failed {
+            self.confirmed = Some((kind, now));
+        }
+        true
+    }
+
+    /// Whether the pending state shows: for a change, only once it has
+    /// taken long enough to be read; a read in flight shows at once.
+    fn pending_visible(&self, pending: bool, now: Instant) -> bool {
+        if !pending {
+            return false;
+        }
+        match self.in_flight {
+            Some((_, since)) => now.saturating_duration_since(since) >= PENDING_VISIBLE_AFTER,
+            None => true,
+        }
+    }
+
+    /// The confirmation still on show at `now`.
+    fn confirmation(&mut self, now: Instant) -> Option<DailyConfirmation> {
+        let (kind, at) = self.confirmed?;
+        if now.saturating_duration_since(at) >= CONFIRMED_FOR {
+            self.confirmed = None;
+            None
+        } else {
+            Some(kind)
+        }
+    }
+}
+
 fn offset_text(minutes: i32) -> String {
     let sign = if minutes < 0 { '-' } else { '+' };
     let minutes = minutes.unsigned_abs();
@@ -72,8 +158,29 @@ impl BotSheet {
         set: Option<Option<BotDailyActivation>>,
         cx: &mut Context<Self>,
     ) {
+        let kind = match &set {
+            Some(Some(_)) => Some(DailyConfirmation::Saved),
+            Some(None) => Some(DailyConfirmation::TurnedOff),
+            None => None,
+        };
         self.send_error = remote::request_bot_daily(&self.target, &self.bot, set, cx).err();
+        if let Some(kind) = kind {
+            if self.send_error.is_some() {
+                self.daily_save.forget_confirmation();
+            } else if self.daily_save.begin(kind, Instant::now()) {
+                self.wake_after(PENDING_VISIBLE_AFTER, cx);
+            }
+        }
         cx.notify();
+    }
+
+    /// Redraw after `delay`, so the pending state and the confirmation
+    /// appear and go at their times even if nothing else redraws.
+    fn wake_after(&mut self, delay: Duration, cx: &mut Context<Self>) {
+        self.daily_save._wake = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        }));
     }
 
     pub(super) fn save(&mut self, cx: &mut Context<Self>) {
@@ -207,6 +314,17 @@ impl BotSheet {
         let refused = state.and_then(|state| state.refused.clone());
         let rule = state.and_then(|state| state.rule.clone());
         let clock = self.clock(cx);
+        // The answer to a change clears its pending request; taking the
+        // flight here confirms it once, unless the server refused it or
+        // it never sent, in which case the error line below says so.
+        let failed = refused.is_some() || self.send_error.is_some();
+        if self.daily_save.settle(pending, failed, Instant::now())
+            && self.daily_save.confirmed.is_some()
+        {
+            self.wake_after(CONFIRMED_FOR, cx);
+        }
+        let pending_visible = self.daily_save.pending_visible(pending, Instant::now());
+        let confirmation = self.daily_save.confirmation(Instant::now());
         let label = |tag: &'static str, text: String| {
             div()
                 .text_xs()
@@ -252,8 +370,8 @@ impl BotSheet {
                     .child(message)
             });
         let Some(rule) = rule else {
-            let loading =
-                pending.then(|| label("loading", language::text(cx, "bots.daily.loading")));
+            let loading = pending_visible
+                .then(|| label("loading", language::text(cx, "bots.daily.loading")));
             return Some((section.children(loading).children(error), h_flex()));
         };
         self.fill_schedule(&rule, window, cx);
@@ -368,10 +486,25 @@ impl BotSheet {
                 .child(h_flex().flex_wrap().gap_1().children(days));
         }
         section = section
-            .children(
-                pending.then(|| label("pending", language::text(cx, "bots.assignments.pending"))),
-            )
+            .children(pending_visible.then(|| {
+                label("pending", language::text(cx, "bots.assignments.pending"))
+            }))
             .children(error);
+        let confirmed = confirmation.map(|kind| {
+            let word = match kind {
+                DailyConfirmation::Saved => language::text(cx, "files.viewer.saved"),
+                DailyConfirmation::TurnedOff => language::text(cx, "bots.daily.off"),
+            };
+            div()
+                .debug_selector(|| "bot-daily-saved".into())
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(Icon::new(IconName::Check).xsmall().text_color(ui::accent()))
+                        .child(div().text_xs().text_color(ui::muted()).child(word)),
+                )
+        });
         let turn_off = text.is_some().then(|| {
             ring(&self.off_focus).child(
                 ActionButton::new("bot-daily-turn-off")
@@ -391,17 +524,30 @@ impl BotSheet {
                 .small()
                 .label(language::text(cx, "bots.daily.save"))
                 .disabled(pending || unsaveable)
-                .loading(pending)
+                .loading(pending_visible)
                 .debug_selector(|| "bot-daily-save".into())
                 .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
         );
-        Some((section, h_flex().gap_2().children(turn_off).child(save)))
+        Some((
+            section,
+            h_flex()
+                .gap_2()
+                .items_center()
+                .children(confirmed)
+                .children(turn_off)
+                .child(save),
+        ))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{days_text, offset_text};
+    use std::time::{Duration, Instant};
+
+    use super::{
+        CONFIRMED_FOR, DailyConfirmation, DailySave, PENDING_VISIBLE_AFTER, days_text,
+        offset_text,
+    };
 
     #[test]
     fn days_read_as_every_day_ranges_or_names_monday_first() {
@@ -419,5 +565,81 @@ mod tests {
         assert_eq!(offset_text(-300), "-05:00");
         assert_eq!(offset_text(330), "+05:30");
         assert_eq!(offset_text(0), "+00:00");
+    }
+
+    #[test]
+    fn fast_save_confirms_without_showing_pending() {
+        let start = Instant::now();
+        let mut save = DailySave::default();
+        assert!(save.begin(DailyConfirmation::Saved, start));
+        // Answered almost immediately: the pending state never shows.
+        assert!(!save.pending_visible(true, start + Duration::from_millis(10)));
+        // Settling clears the flight exactly once and confirms.
+        assert!(save.settle(false, false, start + Duration::from_millis(20)));
+        assert!(!save.settle(false, false, start + Duration::from_millis(21)));
+        assert_eq!(
+            save.confirmation(start + Duration::from_millis(30)),
+            Some(DailyConfirmation::Saved)
+        );
+        assert_eq!(
+            save.confirmation(start + CONFIRMED_FOR - Duration::from_millis(1)),
+            Some(DailyConfirmation::Saved)
+        );
+        assert_eq!(
+            save.confirmation(start + CONFIRMED_FOR + Duration::from_millis(1)),
+            None
+        );
+        assert!(!save.pending_visible(false, start + Duration::from_millis(40)));
+    }
+
+    #[test]
+    fn slow_save_shows_pending_only_after_the_threshold() {
+        let start = Instant::now();
+        let mut save = DailySave::default();
+        assert!(save.begin(DailyConfirmation::Saved, start));
+        assert!(!save.pending_visible(
+            true,
+            start + PENDING_VISIBLE_AFTER - Duration::from_millis(1)
+        ));
+        assert!(save.pending_visible(true, start + PENDING_VISIBLE_AFTER));
+        assert!(save.settle(false, false, start + PENDING_VISIBLE_AFTER));
+        assert_eq!(
+            save.confirmation(start + PENDING_VISIBLE_AFTER),
+            Some(DailyConfirmation::Saved)
+        );
+    }
+
+    #[test]
+    fn failed_save_confirms_nothing_and_clears_pending() {
+        let start = Instant::now();
+        let mut save = DailySave::default();
+        assert!(save.begin(DailyConfirmation::Saved, start));
+        assert!(save.settle(false, true, start + Duration::from_millis(10)));
+        assert_eq!(save.confirmation(start + Duration::from_millis(20)), None);
+        assert!(!save.pending_visible(false, start + Duration::from_millis(20)));
+        // The flight is cleared, so saving again is possible.
+        assert!(save.begin(DailyConfirmation::Saved, start + Duration::from_millis(30)));
+    }
+
+    #[test]
+    fn turn_off_confirms_as_turned_off_and_a_second_save_is_not_started() {
+        let start = Instant::now();
+        let mut save = DailySave::default();
+        assert!(save.begin(DailyConfirmation::TurnedOff, start));
+        assert!(!save.begin(DailyConfirmation::Saved, start));
+        assert!(save.settle(false, false, start + Duration::from_millis(10)));
+        assert_eq!(
+            save.confirmation(start + Duration::from_millis(20)),
+            Some(DailyConfirmation::TurnedOff)
+        );
+    }
+
+    #[test]
+    fn a_read_still_shows_pending_and_settles_nothing() {
+        let start = Instant::now();
+        let mut save = DailySave::default();
+        assert!(save.pending_visible(true, start));
+        assert!(!save.settle(false, false, start));
+        assert_eq!(save.confirmation(start), None);
     }
 }
