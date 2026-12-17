@@ -163,14 +163,70 @@ fn wrapped_span(term: &Crosswords<Listener>, point: Pos) -> Option<(Line, Line)>
 /// the pane's painted check compares it against. `first` and `last` are
 /// the pressed row for an OSC 8 label; for plain text they are the rows
 /// the rebuilt token occupies plus the row beyond it at each soft-wrap
-/// boundary the token touches, whose cells delimit it. `token_first` is
-/// the row the token's first character itself sits on, unwidened: the
-/// boundary coming into it is the one the pane compares.
+/// boundary the token touches, whose cells delimit it. `token_first` and
+/// `token_last` are the rows the token's own first and last characters
+/// sit on, unwidened: the boundaries coming into and out of them are the
+/// ones the pane compares. `first_col` and `last_col` are the columns of
+/// those two characters (the run's bounds for an OSC 8 label), which
+/// with them pick the window each row of the span is compared in.
 pub(super) struct FoundLink {
     pub(super) url: String,
     pub(super) first: Line,
     pub(super) last: Line,
     pub(super) token_first: Line,
+    /// The column the token's first character sits in on `token_first`:
+    /// the leading delimiter sits just left of it.
+    pub(super) first_col: usize,
+    /// The column the token's last character sits in on `token_last`:
+    /// the trailing delimiter sits just right of it.
+    pub(super) last_col: usize,
+    /// The token's own last row, unwidened: the row the span widens to
+    /// past it, when the token ends at a wrapping row's right edge, is
+    /// one below it.
+    pub(super) token_last: Line,
+    /// Whether the link is an OSC 8 run, whose cells carry it: nothing
+    /// beside them bounds it, so its window is the run itself.
+    osc8: bool,
+}
+
+impl FoundLink {
+    /// The columns of `line` — one of the span's rows, `first` through
+    /// `last` — that the painted check compares: the link's own
+    /// characters and the delimiter cell beside each end of it, so a
+    /// write elsewhere on the row — a clock, another pane sharing it —
+    /// leaves the link alone. The token's first row compares from one
+    /// column left of its first character and its last row through one
+    /// right of its last, the rows between compare whole (every
+    /// character on them belongs to the token), and the rows a soft-wrap
+    /// boundary widens the span past compare only the single cell at
+    /// their edge that bounds the token. An OSC 8 run compares itself
+    /// alone: its own first and last column.
+    pub(super) fn window(&self, line: Line, columns: usize) -> (usize, usize) {
+        if self.osc8 {
+            return (self.first_col, self.last_col);
+        }
+        if line.0 < self.token_first.0 {
+            // The widened leading row: the token starts at the left edge
+            // of the row below, so only this row's last cell — the one
+            // that wraps into it — bounds it.
+            (columns.saturating_sub(1), usize::MAX)
+        } else if line.0 > self.token_last.0 {
+            // The widened trailing row: the token ends at the right edge
+            // of the row above, so only this row's first cell bounds it.
+            (0, 0)
+        } else if line.0 == self.token_first.0 && line.0 == self.token_last.0 {
+            (
+                self.first_col.saturating_sub(1),
+                self.last_col.saturating_add(1),
+            )
+        } else if line.0 == self.token_first.0 {
+            (self.first_col.saturating_sub(1), usize::MAX)
+        } else if line.0 == self.token_last.0 {
+            (0, self.last_col.saturating_add(1))
+        } else {
+            (0, usize::MAX)
+        }
+    }
 }
 
 /// Whether a cell paints blank — the space the renderer shows in its
@@ -290,6 +346,11 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<FoundLi
             let pos = resolved(col);
             term.cell_hyperlink(pos.row, pos.col)
         };
+        // The run's own column bounds, the window its painted check
+        // compares: an OSC 8 label's cells carry it, so nothing beside
+        // them bounds it. The pressed cell carries the link, so the run
+        // always holds one.
+        let (first_col, last_col) = run_bounds(point.col.0, term.columns(), hyperlink_at)?;
         if !run_painted(
             point.col.0,
             term.columns(),
@@ -313,9 +374,9 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<FoundLi
         // pane and would open another, so nothing opens. A label of
         // plain words, or a URL on the same host, keeps opening the
         // destination it carries.
-        if let Some((first, last)) = run_bounds(point.col.0, term.columns(), hyperlink_at) {
+        {
             let mut label = String::new();
-            for col in first..=last {
+            for col in first_col..=last_col {
                 let square = grid[resolved(col)];
                 match square.wide() {
                     Wide::LeadingSpacer | Wide::Spacer => continue,
@@ -345,6 +406,10 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<FoundLi
             first: point.row,
             last: point.row,
             token_first: point.row,
+            first_col,
+            last_col,
+            token_last: point.row,
+            osc8: true,
         });
     }
     let columns = term.columns();
@@ -370,6 +435,10 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<FoundLi
     // The byte offset each row of the span starts at, so the token the
     // click opens maps back to the rows it occupies.
     let mut row_starts = Vec::with_capacity((last.0 - first.0 + 1) as usize);
+    // The byte offset each cell's character starts at, with its column,
+    // so the token maps back to the columns its own first and last
+    // characters sit in.
+    let mut cell_offsets = Vec::new();
     for row in first.0..=last.0 {
         row_starts.push(text.len());
         for col in 0..columns {
@@ -385,6 +454,7 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<FoundLi
                 }
                 _ => {}
             }
+            cell_offsets.push((text.len(), col));
             previous = text.len();
             if p == point {
                 clicked = Some(previous);
@@ -448,11 +518,23 @@ pub(super) fn link_at(term: &Crosswords<Listener>, point: Pos) -> Option<FoundLi
     } else {
         last_row
     };
+    // The columns the token's own first and last characters sit in, for
+    // the window each row of the span is compared in: every cell's
+    // character starts at the byte offset recorded for it, so the
+    // token's first cell is the last one recorded at or before `start`,
+    // and its last the last one recorded before `end` — the delimiter's.
+    let first_col =
+        cell_offsets[cell_offsets.partition_point(|&(offset, _)| offset <= start) - 1].1;
+    let last_col = cell_offsets[cell_offsets.partition_point(|&(offset, _)| offset < end) - 1].1;
     Some(FoundLink {
         url: token.to_owned(),
         first: Line(first.0 + token_first as i32),
         last: Line(first.0 + token_last as i32),
         token_first: Line(first.0 + first_row as i32),
+        first_col,
+        last_col,
+        token_last: Line(first.0 + last_row as i32),
+        osc8: false,
     })
 }
 

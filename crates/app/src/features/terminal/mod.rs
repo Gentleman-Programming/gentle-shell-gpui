@@ -166,10 +166,13 @@ struct LinkPress {
     url: String,
     absolute: i64,
     /// The frame's painted rows for the link's span at the press, keyed
-    /// by their absolute grid lines. The rows a scrolled-back view holds
+    /// by their absolute grid lines, each narrowed to the window of
+    /// columns the link compares — itself and the characters right
+    /// around it — with that window's bounds, so the release narrows the
+    /// grid's own rows the same way. The rows a scrolled-back view holds
     /// in history are absent: the press itself never compared them (see
     /// [`TerminalView::painted_link`]).
-    painted: Vec<(i64, PaintedRow)>,
+    painted: Vec<(i64, PaintedRow, usize, usize)>,
     /// The alt screen or not, and the grid's columns and lines, at the
     /// press.
     alt: bool,
@@ -205,16 +208,18 @@ fn pressed_line(term: &Crosswords<Listener>, press: &LinkPress) -> Option<Line> 
 /// Whether the grid still holds the painted rows the press captured:
 /// each one names its absolute grid line, which scrolling keeps stable,
 /// so the release finds the line it sits on now and reads the grid's own
-/// cells there the way the pane paints them. A line scrollback has
-/// evicted since the press — the leading rows of a wrapped span can go
-/// while the pressed row survives — is one the user's press no longer
-/// vouches for, so nothing opens from it. The rows a scrolled-back view
-/// holds in history never come captured (the press compares the token's
-/// own rows without them), so they stay out of this check as they
-/// stayed out of the press's.
+/// cells there the way the pane paints them — narrowed, like the press
+/// narrowed them, to the window each row was captured in, so a write
+/// elsewhere on the row leaves the link the press vouches for alone. A
+/// line scrollback has evicted since the press — the leading rows of a
+/// wrapped span can go while the pressed row survives — is one the
+/// user's press no longer vouches for, so nothing opens from it. The
+/// rows a scrolled-back view holds in history never come captured (the
+/// press compares the token's own rows without them), so they stay out
+/// of this check as they stayed out of the press's.
 fn pressed_rows_still_show(term: &Crosswords<Listener>, press: &LinkPress) -> bool {
     let grid = &term.grid;
-    press.painted.iter().all(|(absolute, pressed)| {
+    press.painted.iter().all(|(absolute, pressed, lo, hi)| {
         let line =
             Line((absolute - term.lines_evicted() as i64 - term.history_size() as i64) as i32);
         line >= term.grid.topmost_line()
@@ -227,7 +232,9 @@ fn pressed_rows_still_show(term: &Crosswords<Listener>, press: &LinkPress) -> bo
                         .extras_id_checked()
                         .and_then(|id| grid.extras_table.get(id))
                 },
-            ) == *pressed
+            )
+            .window(*lo, *hi)
+                == *pressed
     })
 }
 
@@ -1851,7 +1858,7 @@ impl TerminalView {
         term: &Crosswords<Listener>,
         point: Pos,
         link: &links::FoundLink,
-    ) -> Option<Vec<(i64, PaintedRow)>> {
+    ) -> Option<Vec<(i64, PaintedRow, usize, usize)>> {
         let (first, last, token_first) = (link.first, link.last, link.token_first);
         let carries_hyperlink = term
             .cell_hyperlink(point.row, point.col)
@@ -1931,6 +1938,13 @@ impl TerminalView {
                         .and_then(|id| painted.extras.get(&id))
                 },
             );
+            // The window this row is compared in — the link's own
+            // characters and the delimiter cells beside them, not the
+            // whole row — so a write elsewhere on the row, which the
+            // pane hasn't painted, neither opens nor cancels the link
+            // the press resolved.
+            let (lo, hi) = link.window(Line(line), term.columns());
+            let frame_row = frame_row.window(lo, hi);
             let matches = frame_row
                 == painted_row(
                     &grid[Line(line)],
@@ -1940,7 +1954,8 @@ impl TerminalView {
                             .extras_id_checked()
                             .and_then(|id| grid.extras_table.get(id))
                     },
-                );
+                )
+                .window(lo, hi);
             if matches {
                 if carries_hyperlink && line == point.row.0 {
                     // The frame's own cells decide, not the grid's: each
@@ -1974,6 +1989,8 @@ impl TerminalView {
                 pressed.push((
                     term.lines_evicted() as i64 + term.history_size() as i64 + i64::from(line),
                     frame_row,
+                    lo,
+                    hi,
                 ));
             }
             matches
@@ -2473,6 +2490,35 @@ impl PartialEq for PaintedRow {
                     (None, None) => true,
                     _ => false,
                 })
+    }
+}
+
+impl PaintedRow {
+    /// The row narrowed to the window of columns a link's painted check
+    /// compares — only the characters whose cells start at a column in
+    /// `lo..=hi`, the link's own characters and the delimiter cells
+    /// beside them, so a write elsewhere on the row leaves the comparison
+    /// alone — keeping the row's wrap boundary, which bounds a wrapped
+    /// token wherever its window falls.
+    fn window(&self, lo: usize, hi: usize) -> PaintedRow {
+        let mut window = PaintedRow {
+            text: Vec::new(),
+            cols: Vec::new(),
+            links: Vec::new(),
+            hidden: Vec::new(),
+            wraps: self.wraps,
+        };
+        for index in 0..self.text.len() {
+            let col = self.cols[index];
+            if col < lo || col > hi {
+                continue;
+            }
+            window.cols.push(col);
+            window.text.push(self.text[index]);
+            window.links.push(self.links[index].clone());
+            window.hidden.push(self.hidden[index]);
+        }
+        window
     }
 }
 
@@ -3875,6 +3921,175 @@ mod tests {
         });
         cx.simulate_click(at, modifier);
         assert_eq!(cx.opened_url().as_deref(), Some("https://other.test/yyy"));
+    }
+
+    /// A clock — or another pane sharing the row — writing in a far
+    /// column of the link's own row after the frame painted it leaves
+    /// the link's characters and the cells that delimit them untouched,
+    /// so the click still opens: only the link and the characters right
+    /// around it, not everything on its row, must still match the frame.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_click_on_a_link_whose_row_changed_elsewhere_opens_it(cx: &mut gpui::TestAppContext) {
+        use gpui_kit::InputEvent as _;
+
+        let (view, mut cx, origin, cell) = link_pane(cx, "see https://example.test/x end");
+        let columns = cx.update(|_, cx| view.read(cx).geometry.borrow().columns);
+        let at = cell_center(origin, cell, 6.);
+        let modifier = link_modifier(&mut cx);
+        cx.update(|window, cx| {
+            // Output lands in a far column of the link's own row before
+            // the repaint: the pane still shows the frame's row, while the
+            // grid's holds the write.
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(&mut *term, format!("\x1b[1;{}Hxx", columns - 1).as_bytes());
+            drop(term);
+            view.update(cx, |view, cx| {
+                view.on_term_event(RioEvent::TerminalDamaged(0), cx)
+            });
+            window.dispatch_event(
+                gpui_kit::MouseDownEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::MouseUpEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://example.test/x"),
+            "a write in a far column of the link's row doesn't move the link"
+        );
+    }
+
+    /// The same write between the press and the release: the press
+    /// captured the link's own characters, so the release still opens the
+    /// link — and a ⌘-drag anchored on it survives the write the same
+    /// way.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_click_on_a_link_whose_row_changed_elsewhere_mid_press_opens_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::InputEvent as _;
+
+        let (view, mut cx, origin, cell) = link_pane(cx, "see https://example.test/x end");
+        let columns = cx.update(|_, cx| view.read(cx).geometry.borrow().columns);
+        let at = cell_center(origin, cell, 6.);
+        let modifier = link_modifier(&mut cx);
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                gpui_kit::MouseDownEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            // The write lands while the button is down, before the
+            // repaint: the press already captured the link's characters,
+            // and the write sits far from them.
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(&mut *term, format!("\x1b[1;{}Hxx", columns - 1).as_bytes());
+            drop(term);
+            view.update(cx, |view, cx| {
+                view.on_term_event(RioEvent::TerminalDamaged(0), cx)
+            });
+            window.dispatch_event(
+                gpui_kit::MouseUpEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://example.test/x"),
+            "a write in a far column between the press and the release \
+             doesn't move the link"
+        );
+    }
+
+    /// A write on the URL's own trailing delimiter — the space that ends
+    /// it — still refuses: the delimiter is one of the characters right
+    /// around the link, and a change there moves the token the press
+    /// resolved.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_click_on_a_link_whose_trailing_delimiter_was_rewritten_opens_nothing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::InputEvent as _;
+
+        let (view, mut cx, origin, cell) = link_pane(cx, "see https://example.test/x end");
+        let at = cell_center(origin, cell, 6.);
+        let modifier = link_modifier(&mut cx);
+        cx.update(|window, cx| {
+            // The write replaces the space just right of the URL before
+            // the repaint: the token the grid now holds runs past it.
+            let term = view.read(cx).term.clone();
+            let mut term = term.lock();
+            let mut parser = Processor::default();
+            parser.advance(&mut *term, b"\x1b[1;27Hz");
+            drop(term);
+            view.update(cx, |view, cx| {
+                view.on_term_event(RioEvent::TerminalDamaged(0), cx)
+            });
+            window.dispatch_event(
+                gpui_kit::MouseDownEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::MouseUpEvent {
+                    position: at,
+                    modifiers: modifier,
+                    button: gpui_kit::MouseButton::Left,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url(),
+            None,
+            "a write on the URL's own trailing delimiter still refuses"
+        );
     }
 
     /// A combining mark before a URL must not shift what a press compares:
