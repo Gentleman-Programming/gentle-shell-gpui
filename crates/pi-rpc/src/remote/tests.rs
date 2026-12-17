@@ -1716,7 +1716,7 @@ mod remote_session {
         let (_host, _listener, client, served) = both_with(&temp, LIMITS);
         let (tab, rx) = RemoteSession::new("s");
         tab.attach(Arc::new(client));
-        assert_eq!(next(&served), relay::paged_attach("s"));
+        assert_eq!(next(&served), relay::desktop_attach("s"));
         snapshot(&tab);
         assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == SNAPSHOT));
         let queued = json!({"type":"message_update", "n":"queued"});
@@ -1732,7 +1732,7 @@ mod remote_session {
         assert!(tab.following());
         // One resync: the queue goes, and no stop reaches the tab.
         assert_eq!(next(&served), relay::detach("s"));
-        assert_eq!(next(&served), relay::paged_attach("s"));
+        assert_eq!(next(&served), relay::desktop_attach("s"));
         assert!(rx.try_recv().is_err());
         snapshot(&tab);
         assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == SNAPSHOT));
@@ -1749,7 +1749,7 @@ mod remote_session {
         // A later oversized record warns once more, after its own snapshot.
         tab.deliver(&dropped);
         assert_eq!(next(&served), relay::detach("s"));
-        assert_eq!(next(&served), relay::paged_attach("s"));
+        assert_eq!(next(&served), relay::desktop_attach("s"));
         snapshot(&tab);
         assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == SNAPSHOT));
         assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == RECORD_DROPPED));
@@ -1764,13 +1764,13 @@ mod remote_session {
         let (_host, _listener, client, served) = both_with(&temp, LIMITS);
         let (tab, rx) = RemoteSession::new("s");
         tab.attach(Arc::new(client));
-        assert_eq!(next(&served), relay::paged_attach("s"));
+        assert_eq!(next(&served), relay::desktop_attach("s"));
         snapshot(&tab);
         assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == SNAPSHOT));
         let dropped = json!({"type":"error","session":"s","message":relay::RECORD_TOO_LARGE});
         tab.deliver(&dropped);
         assert_eq!(next(&served), relay::detach("s"));
-        assert_eq!(next(&served), relay::paged_attach("s"));
+        assert_eq!(next(&served), relay::desktop_attach("s"));
         // Still the ended attachment's: it comes before the detach's answer.
         tab.deliver(&dropped);
         assert!(tab.following());
@@ -1789,12 +1789,12 @@ mod remote_session {
         let (_host, _listener, client, served) = both_with(&temp, LIMITS);
         let (tab, rx) = RemoteSession::new("s");
         tab.attach(Arc::new(client));
-        assert_eq!(next(&served), relay::paged_attach("s"));
+        assert_eq!(next(&served), relay::desktop_attach("s"));
         snapshot(&tab);
         assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == SNAPSHOT));
         tab.deliver(&json!({"type":"error","session":"s","message":relay::RECORD_TOO_LARGE}));
         assert_eq!(next(&served), relay::detach("s"));
-        assert_eq!(next(&served), relay::paged_attach("s"));
+        assert_eq!(next(&served), relay::desktop_attach("s"));
         tab.deliver(&relay::detached("s", "the client detached"));
         snapshot(&tab);
         // The tab reads neither the snapshot nor the warning before it falls
@@ -1804,7 +1804,7 @@ mod remote_session {
             tab.deliver(&relay::event("s", json!({"type":"message_update", "n":n})));
         }
         assert_eq!(next(&served), relay::detach("s"));
-        assert_eq!(next(&served), relay::paged_attach("s"));
+        assert_eq!(next(&served), relay::desktop_attach("s"));
         assert!(rx.try_recv().is_err());
         // A huge record the ended attachment sent meanwhile stops nothing.
         tab.deliver(&json!({"type":"error","session":"s","message":relay::RECORD_TOO_LARGE}));
@@ -1823,7 +1823,7 @@ mod remote_session {
         let (_host, _listener, client, served) = both_with(&temp, LIMITS);
         let (tab, rx) = RemoteSession::new("s");
         tab.attach(Arc::new(client));
-        assert_eq!(next(&served), relay::paged_attach("s"));
+        assert_eq!(next(&served), relay::desktop_attach("s"));
         tab.deliver(&relay::error(
             &relay::attach("s"),
             "that session hibernated",
