@@ -205,10 +205,50 @@ fn load_idle_timeout(dir: &Path) -> u64 {
 /// sweeps by (minutes), so it never delays a session that is really idle.
 const QUIET: Duration = Duration::from_secs(2);
 
+#[cfg(test)]
+struct NotifyWriteProbe {
+    dir: PathBuf,
+    ready: mpsc::Sender<()>,
+    reached: mpsc::Sender<()>,
+    release: Mutex<mpsc::Receiver<()>>,
+    clients: Mutex<Vec<std::thread::JoinHandle<()>>>,
+}
+
+#[cfg(test)]
+static NOTIFY_WRITE_PROBE: Mutex<Option<Arc<NotifyWriteProbe>>> = Mutex::new(None);
+
+#[cfg(test)]
+fn notify_write_probe(dir: &Path) -> Option<Arc<NotifyWriteProbe>> {
+    NOTIFY_WRITE_PROBE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|probe| probe.dir == dir)
+        .cloned()
+}
+
 /// Serve at the endpoint in `paths`, and on the tailnet when `options` say
 /// so, until a client asks the server to stop.
 pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
     paths.create()?;
+    // Keep the lock file stable: the OS releases its lock when the last
+    // holder closes it, including after an unexpected process exit.
+    let lock_path = paths.dir.join("server.lock");
+    let ownership = Arc::new(
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| format!("could not open {}", lock_path.display()))?,
+    );
+    ownership
+        .try_lock()
+        .with_context(|| format!("could not lock {}", lock_path.display()))?;
+    // An older server may not participate in the lock but can still answer.
+    // Check without publishing our endpoint before fallible initialization.
+    local::ensure_available(paths)?;
     // With --tailnet it listens there or doesn't start; else as this
     // machine's programs last switched it.
     let mut switch = tailnet::Switch::load(&paths.dir);
@@ -258,6 +298,7 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
     #[cfg(not(unix))]
     let has_terminals = false;
     let server = Arc::new(Server {
+        _ownership: Some(ownership.clone()),
         paths: paths.clone(),
         state: Mutex::new(State {
             idle_timeout: load_idle_timeout(&paths.dir),
@@ -324,6 +365,10 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
         })
         .inspect_err(|error| eprintln!("could not start daily bot activation checks: {error}"));
     let token: Option<Arc<str>> = listener.token().map(Arc::from);
+    #[cfg(test)]
+    if let Some(probe) = notify_write_probe(&paths.dir) {
+        let _ = probe.ready.send(());
+    }
     loop {
         let socket = listener.accept();
         if server.stopping() {
@@ -359,8 +404,18 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
                 }
                 server.admit(connection, Via::Local, None);
             });
-        if let Err(error) = spawned {
-            eprintln!("could not serve a client: {error}");
+        match spawned {
+            #[cfg(test)]
+            Ok(task) if notify_write_probe(&paths.dir).is_some() => {
+                notify_write_probe(&paths.dir)
+                    .unwrap()
+                    .clients
+                    .lock()
+                    .unwrap()
+                    .push(task);
+            }
+            Ok(_) => {}
+            Err(error) => eprintln!("could not serve a client: {error}"),
         }
     }
     // Dropping the listener removes the endpoint.
@@ -449,6 +504,8 @@ struct Server {
     terminals: Option<crate::terminal::Terminals>,
     /// Sign-in helpers ([`crate::login`]), for the same clients.
     logins: Arc<crate::login::Logins>,
+    // Drop last: detached client workers and other fields may still write.
+    _ownership: Option<Arc<std::fs::File>>,
 }
 
 /// Phone access: how it is switched, and while it serves, where.
@@ -915,6 +972,7 @@ struct Attachment {
     number: u64,
     /// The client's id of each request in flight, by the agent's id.
     pending: Pending,
+    paging: Option<crate::history::History>,
     /// What sends this client this session's records, while its agent is
     /// awake. `None` once the session hibernated and until a wake starts the
     /// agent again: the client stays attached, so what it sends next is
@@ -941,7 +999,7 @@ impl Drop for Forwarding {
 
 struct PendingRequest {
     id: String,
-    history: bool,
+    history: Option<u64>,
 }
 
 type Pending = Arc<Mutex<HashMap<String, PendingRequest>>>;
@@ -1536,6 +1594,9 @@ impl Server {
         hello["host"] = role["host"].clone();
         hello["hostMoved"] = role["hostMoved"].clone();
         hello["instance"] = json!(self.instance);
+        if cfg!(windows) && via == Via::Local {
+            hello["firstHostRecovery"] = json!(true);
+        }
         if via.is_owner() {
             hello["botDefinitions"] = json!(true);
             hello["botAssignments"] = json!(true);
@@ -2376,8 +2437,41 @@ impl Server {
                 // Its hibernated state reaches every client in the list.
                 Ok(None)
             }
-            DeviceMessage::Attach { session } => self.attach(number, session).map(|()| None),
+            DeviceMessage::Attach {
+                session,
+                history_paging,
+            } => self.attach(number, session, history_paging).map(|()| None),
             DeviceMessage::Detach { session } => self.detach(number, &session),
+            DeviceMessage::Request {
+                session,
+                id,
+                command,
+            } if wire::history_read(&command)
+                || (command["type"] == "get_image"
+                    && command["ref"]
+                        .as_str()
+                        .is_some_and(|r| r.starts_with("history:"))) =>
+            {
+                // Never wait on the attachment's file under the server lock,
+                // or wake an agent to answer a history read.
+                let paging = self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .attachment(number, &session)
+                    .ok_or(NOT_ATTACHED)?
+                    .paging
+                    .clone();
+                let record = match paging.and_then(|history| history.read(&command)) {
+                    Some(data) => {
+                        json!({"type":"response","command":command["type"],"success":true,"data":data})
+                    }
+                    None => {
+                        json!({"type":"response","command":command["type"],"success":false,"error":"history page unavailable or expired"})
+                    }
+                };
+                Ok(Some(wire::response(&session, &id, record)))
+            }
             // An image a history sent by reference: answered here, without
             // waking or asking the agent.
             DeviceMessage::Request {
@@ -2511,6 +2605,59 @@ impl Server {
                 owner("make this machine the host")?;
                 self.change_role(|role| role.make_host(machines))
             }
+            DeviceMessage::FirstHostApply { id, key, machines } => {
+                only_here("recover a first-host promotion")?;
+                if !cfg!(windows) {
+                    return Err("first-host recovery is available on Windows only".into());
+                }
+                let (outcome, snapshot, changed) = {
+                    let mut role = self.role.lock().unwrap();
+                    let before = wire::machine_list(role.list());
+                    let outcome = role.apply_first_host(&key, machines);
+                    let snapshot = role.list().clone();
+                    let after = wire::machine_list(&snapshot);
+                    (outcome, snapshot, (before != after).then_some(after))
+                };
+                if let Some(list) = changed {
+                    self.tell(&list, |via| via != Via::Paired);
+                    self.apply_web(None, None);
+                }
+                let outcome = match outcome {
+                    Ok(crate::role::FirstHostOutcome::Applied) => wire::FirstHostOutcome::Applied,
+                    Ok(crate::role::FirstHostOutcome::Cancelled) => {
+                        wire::FirstHostOutcome::Cancelled
+                    }
+                    Err(_) => wire::FirstHostOutcome::Unknown,
+                };
+                Ok(Some(if outcome == wire::FirstHostOutcome::Applied {
+                    wire::first_host_applied_with_role(&id, &key, &snapshot)
+                } else {
+                    wire::first_host_result(&id, &key, outcome)
+                }))
+            }
+            DeviceMessage::FirstHostResolve { id, key } => {
+                only_here("recover a first-host promotion")?;
+                if !cfg!(windows) {
+                    return Err("first-host recovery is available on Windows only".into());
+                }
+                let (outcome, snapshot) = {
+                    let mut role = self.role.lock().unwrap();
+                    let outcome = role.resolve_or_cancel(&key);
+                    (outcome, role.list().clone())
+                };
+                let outcome = match outcome {
+                    Ok(crate::role::FirstHostOutcome::Applied) => wire::FirstHostOutcome::Applied,
+                    Ok(crate::role::FirstHostOutcome::Cancelled) => {
+                        wire::FirstHostOutcome::Cancelled
+                    }
+                    Err(_) => wire::FirstHostOutcome::Unknown,
+                };
+                Ok(Some(if outcome == wire::FirstHostOutcome::Applied {
+                    wire::first_host_applied_with_role(&id, &key, &snapshot)
+                } else {
+                    wire::first_host_result(&id, &key, outcome)
+                }))
+            }
             DeviceMessage::Machines => {
                 unpaired("read the machine list")?;
                 Ok(Some(wire::machine_list(self.role.lock().unwrap().list())))
@@ -2531,6 +2678,16 @@ impl Server {
                 let mut channels = crate::notify::Channels::load(dir);
                 if let Some(ntfy) = ntfy {
                     channels = channels.with_ntfy(ntfy);
+                    #[cfg(test)]
+                    if let Some(probe) = notify_write_probe(dir) {
+                        let _ = probe.reached.send(());
+                        probe
+                            .release
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(20))
+                            .expect("notify writer released");
+                    }
                     channels.save(dir).map_err(|error| format!("{error:#}"))?;
                 }
                 let phones = crate::push::Store::load(dir).list().len();
@@ -2793,7 +2950,7 @@ impl Server {
             .ok_or(NOT_ATTACHED)?
             .number;
         let command = command(serial)?;
-        let history = command["type"] == "get_messages";
+        let history = (command["type"] == "get_messages").then(|| self.next());
         self.wake_locked(session)?;
         let mut state = self.state.lock().unwrap();
         // A wake can detach a client if its forwarder could not be started.
@@ -2925,6 +3082,7 @@ impl Server {
                     attachment.number,
                     client.connection.clone(),
                     attachment.pending.clone(),
+                    attachment.paging.clone(),
                     gate.clone(),
                     records.clone(),
                 ));
@@ -2940,13 +3098,14 @@ impl Server {
         self.remember_file_later(id);
         // Their client never detached, so it gets what the new agent says
         // from where it left off, without a snapshot of its own.
-        for (number, serial, connection, pending, gate, records) in following {
+        for (number, serial, connection, pending, paging, gate, records) in following {
             let forwarder = Forwarder {
                 session: id.to_string(),
                 tag: serial,
                 connection,
                 records,
                 pending,
+                paging,
                 gate,
                 process: Arc::downgrade(&process),
                 server: Arc::downgrade(self),
@@ -3414,6 +3573,45 @@ impl Server {
         Ok((process, incoming, file.to_owned()))
     }
 
+    fn apply_agent_env(
+        env: &mut Vec<(String, std::ffi::OsString)>,
+        launch: Option<&Launch>,
+        in_wsl: bool,
+        inherited: impl Fn(&str) -> Option<std::ffi::OsString>,
+    ) {
+        let Some(launch) = launch else { return };
+        env.extend(
+            launch
+                .env
+                .iter()
+                .map(|(key, value)| (key.clone(), value.into())),
+        );
+        // Derive ownership per child. Older servers reject new launch.env keys.
+        if launch
+            .env
+            .iter()
+            .any(|(key, value)| key == "GENTLE_SHELL_GPUI_INSTANCE" && !value.is_empty())
+        {
+            env.push(("GENTLE_SHELL_GPUI_GIT_OWNER".into(), "1".into()));
+            // Inside WSL, the record is a Windows path the app's Windows
+            // commands read: forward it to them untranslated.
+            if in_wsl {
+                const FORWARD: &str = "GENTLE_SHELL_GPUI_INSTANCE/w";
+                let wslenv = inherited("WSLENV").unwrap_or_default();
+                let wslenv = wslenv.to_string_lossy();
+                let mut entries: Vec<&str> = wslenv
+                    .split(':')
+                    .filter(|entry| {
+                        !entry.is_empty()
+                            && entry.split('/').next() != Some("GENTLE_SHELL_GPUI_INSTANCE")
+                    })
+                    .collect();
+                entries.push(FORWARD);
+                env.push(("WSLENV".into(), entries.join(":").into()));
+            }
+        }
+    }
+
     /// Start an agent in `cwd` as the server resolves `gentle-shell`, with
     /// what a local tab's `launch` adds (its allowed variables, the app's
     /// instructions, extensions and toolchain folders), resuming the
@@ -3428,14 +3626,9 @@ impl Server {
             None => pi_rpc::resolve_backend(cwd),
         }
         .map_err(|err| format!("{err:#}"))?;
-        if let Some(launch) = launch {
-            spec.env.extend(
-                launch
-                    .env
-                    .iter()
-                    .map(|(key, value)| (key.clone(), value.into())),
-            );
-        }
+        Self::apply_agent_env(&mut spec.env, launch, running_in_wsl(), |key| {
+            std::env::var_os(key)
+        });
         if let Some(file) = resume {
             spec.args.push("--session".into());
             spec.args.push(file.to_string());
@@ -3861,7 +4054,12 @@ impl Server {
     /// Attach client `number` to `session`: a tap on its agent, and the
     /// requests whose answers make the snapshot, before any record goes. A
     /// hibernated session starts its agent again first.
-    fn attach(self: &Arc<Self>, number: u64, session: String) -> Result<(), String> {
+    fn attach(
+        self: &Arc<Self>,
+        number: u64,
+        session: String,
+        history_paging: bool,
+    ) -> Result<(), String> {
         // Its wake lock, held while its agent starts and this attachment is
         // made: a hibernate never slips between the two.
         let gate = self.wake_gate(&session)?;
@@ -3889,6 +4087,7 @@ impl Server {
         let (messages, state_id) = asked.map_err(|err| format!("{err:#}"))?;
         let serial = self.next();
         let pending = Pending::default();
+        let paging = history_paging.then(crate::history::History::default);
         let gate = Gate::default();
         let records = Arc::new(records);
         let forwarder = Forwarder {
@@ -3897,6 +4096,7 @@ impl Server {
             connection: client.connection.clone(),
             records: records.clone(),
             pending: pending.clone(),
+            paging: paging.clone(),
             gate: gate.clone(),
             process: Arc::downgrade(&process),
             server: Arc::downgrade(self),
@@ -3905,6 +4105,7 @@ impl Server {
             session: session.clone(),
             number: serial,
             pending,
+            paging,
             forwarding: Some(Forwarding { gate, records }),
         });
         // Attached again: a close waiting to stop it is undone.
@@ -4050,6 +4251,7 @@ struct Forwarder {
     connection: Arc<Connection>,
     records: Arc<async_channel::Receiver<Value>>,
     pending: Pending,
+    paging: Option<crate::history::History>,
     gate: Gate,
     process: Weak<PiProcess>,
     server: Weak<Server>,
@@ -4086,26 +4288,38 @@ impl Forwarder {
         let mut conversation = None;
         let mut held = Vec::new();
         loop {
-            let record = self.next()?;
+            let mut record = self.next()?;
             let answers = |id: &str| record["type"] == "response" && record["id"] == id;
             match &conversation {
                 None if answers(messages) => {
-                    conversation = Some(record["data"]["messages"].clone());
+                    conversation = Some(
+                        record
+                            .pointer_mut("/data/messages")
+                            .map(Value::take)
+                            .unwrap_or_default(),
+                    );
                 }
                 None if is_question(&record) => questions.push(record),
                 None if record["type"] == "extension_ui_response" => {
                     questions.retain(|question| question["id"] != record["id"]);
                 }
                 None if record["type"] != "response" => {}
-                Some(conversation) if answers(state) => {
-                    let mut conversation = conversation.clone();
+                Some(_) if answers(state) => {
+                    let mut conversation = conversation.take().unwrap();
                     self.keep_large_images(&mut conversation);
-                    let snapshot = wire::snapshot(
+                    let mut snapshot = wire::snapshot(
                         &self.session,
                         conversation,
                         record["data"].clone(),
                         questions,
                     );
+                    if let Some(history) = &self.paging
+                        && history.refresh(self.tag, &mut snapshot).is_err()
+                    {
+                        // Keep the bounded fallback usable, but distinguish a storage
+                        // failure from a complete, unpaged conversation.
+                        snapshot["historyError"] = json!("paging_unavailable");
+                    }
                     self.send(snapshot, true)?;
                     for record in held {
                         self.forward(record)?;
@@ -4171,9 +4385,6 @@ impl Forwarder {
         let mut history = false;
         let message = match record["type"].as_str() {
             Some("response") => {
-                if record["command"] == "get_messages" {
-                    self.keep_large_images(&mut record["data"]["messages"]);
-                }
                 let ours = record["id"].as_str().unwrap_or_default();
                 let Some(server) = self.server.upgrade() else {
                     return Err(End::Stopped);
@@ -4189,7 +4400,20 @@ impl Forwarder {
                     session.sync_work();
                 }
                 drop(state);
-                history = request.history && record["success"] == true;
+                if let Some(serial) = request.history
+                    && record["success"] == true
+                {
+                    history = true;
+                    if let Some(messages) = record.pointer_mut("/data/messages") {
+                        self.keep_large_images(messages);
+                    }
+                    if let Some(paging) = &self.paging
+                        && let Err(error) = paging.refresh(serial, &mut record["data"])
+                    {
+                        record = json!({"type":"response","command":"get_messages","success":false,"error":error});
+                        history = false;
+                    }
+                }
                 wire::response(&self.session, &request.id, record)
             }
             Some("extension_ui_response") => {
@@ -4235,9 +4459,96 @@ fn is_question(record: &Value) -> bool {
             .is_ok_and(|request| request.method.is_dialog())
 }
 
+/// Whether this server runs inside a WSL distro: its session's
+/// `WSL_DISTRO_NAME`, or, for a server systemd started (which doesn't get
+/// that variable), WSL's registration for running Windows programs.
+fn running_in_wsl() -> bool {
+    std::env::var_os("WSL_DISTRO_NAME").is_some_and(|distro| !distro.is_empty())
+        || ["WSLInterop", "WSLInterop-late"].iter().any(|name| {
+            std::path::Path::new("/proc/sys/fs/binfmt_misc")
+                .join(name)
+                .exists()
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn git_owner_is_only_on_the_desktop_servers_child() {
+        let mut env = vec![("EXISTING".into(), "kept".into())];
+        let original = env.clone();
+        let outside_wsl = |_: &str| None;
+        Server::apply_agent_env(&mut env, None, false, outside_wsl);
+        assert_eq!(env, original);
+        let mut launch = Launch::default();
+        launch.env.push(("GENTLE_UI_MODE".into(), "auto".into()));
+        Server::apply_agent_env(&mut env, Some(&launch), false, outside_wsl);
+        assert_eq!(&env[1..], &[("GENTLE_UI_MODE".into(), "auto".into())]);
+        let mut env = original;
+        launch
+            .env
+            .push(("GENTLE_SHELL_GPUI_INSTANCE".into(), "record".into()));
+        Server::apply_agent_env(&mut env, Some(&launch), false, outside_wsl);
+        assert_eq!(
+            env,
+            vec![
+                ("EXISTING".into(), "kept".into()),
+                ("GENTLE_UI_MODE".into(), "auto".into()),
+                ("GENTLE_SHELL_GPUI_INSTANCE".into(), "record".into()),
+                ("GENTLE_SHELL_GPUI_GIT_OWNER".into(), "1".into()),
+            ]
+        );
+        assert!(!wire::LAUNCH_ENV.contains(&"GENTLE_SHELL_GPUI_GIT_OWNER"));
+    }
+
+    /// Inside WSL, the instance record a desktop app gives its agent is a
+    /// Windows path its Windows commands read: WSL forwards it to them
+    /// untranslated, after what the server's own WSLENV already forwards,
+    /// once and only so. Without a record, or outside WSL, WSLENV is left alone.
+    #[test]
+    fn a_wsl_servers_child_forwards_the_instance_record_to_windows() {
+        let mut launch = Launch::default();
+        launch.env.push((
+            "GENTLE_SHELL_GPUI_INSTANCE".into(),
+            r"C:\App\instance.json".into(),
+        ));
+        let wsl = |wslenv: Option<&'static str>| {
+            move |key: &str| match key {
+                "WSLENV" => wslenv.map(Into::into),
+                _ => None,
+            }
+        };
+        let forwarded = |inherited| {
+            let mut env = Vec::new();
+            Server::apply_agent_env(&mut env, Some(&launch), true, inherited);
+            env.into_iter()
+                .filter(|(key, _)| key == "WSLENV")
+                .map(|(_, value)| value.into_string().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(forwarded(wsl(None)), ["GENTLE_SHELL_GPUI_INSTANCE/w"]);
+        assert_eq!(
+            forwarded(wsl(Some("KEEP/u"))),
+            ["KEEP/u:GENTLE_SHELL_GPUI_INSTANCE/w"]
+        );
+        assert_eq!(
+            forwarded(wsl(Some("GENTLE_SHELL_GPUI_INSTANCE/p:KEEP/u"))),
+            ["KEEP/u:GENTLE_SHELL_GPUI_INSTANCE/w"]
+        );
+        let mut env = Vec::new();
+        Server::apply_agent_env(&mut env, Some(&launch), false, |_| None);
+        assert!(env.iter().all(|(key, _)| key != "WSLENV"));
+        let mut env = Vec::new();
+        Server::apply_agent_env(
+            &mut env,
+            Some(&Launch::default()),
+            true,
+            wsl(Some("KEEP/u")),
+        );
+        assert_eq!(env, Vec::new());
+    }
 
     #[test]
     fn a_session_works_while_a_subagent_or_job_it_started_runs() {
@@ -4278,15 +4589,22 @@ mod tests {
     }
 
     /// A server for tests in `gss-<name>-<pid>`, with `terminals`.
-    #[cfg(unix)]
-    fn test_server(name: &str, terminals: Option<crate::terminal::Terminals>) -> Arc<Server> {
+    fn test_server(
+        name: &str,
+        #[cfg(unix)] terminals: Option<crate::terminal::Terminals>,
+    ) -> Arc<Server> {
+        #[cfg(unix)]
+        let has_terminals = terminals.is_some();
+        #[cfg(not(unix))]
+        let has_terminals = false;
         let paths =
             Paths::in_dir(&std::env::temp_dir().join(format!("gss-{name}-{}", std::process::id())));
         Arc::new(Server {
+            _ownership: None,
             state: Mutex::default(),
             assignment_writes: Mutex::default(),
             counter: AtomicU64::default(),
-            pairing: Mutex::new(Pairing::load(&paths.dir, hello(terminals.is_some()))),
+            pairing: Mutex::new(Pairing::load(&paths.dir, hello(has_terminals))),
             tailnet: Mutex::new(Tailnet {
                 switch: tailnet::Switch::load(&paths.dir),
                 allow_identified: true,
@@ -4296,6 +4614,7 @@ mod tests {
             role: Mutex::new(Role::load(&paths.dir)),
             instance: "test".into(),
             hub: Mutex::default(),
+            #[cfg(unix)]
             terminals,
             logins: Arc::default(),
             web: Mutex::new(Web {
@@ -4307,6 +4626,225 @@ mod tests {
             }),
             paths,
         })
+    }
+
+    const NOTIFY_CHILD_DIR: &str = "GSS_TEST_NOTIFY_CHILD_DIR";
+    const NOTIFY_CHILD_MODE: &str = "GSS_TEST_NOTIFY_CHILD_MODE";
+    const NOTIFY_TEST: &str = "host::tests::ownership_covers_notify_writer_after_shutdown";
+
+    // Never remove the state until this specific child has been reaped.
+    struct NotifyChild {
+        dir: PathBuf,
+        child: Option<std::process::Child>,
+    }
+
+    impl NotifyChild {
+        fn new(mode: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("gss-notify-lock-{}", saved::new_id()));
+            std::fs::create_dir(&dir).unwrap();
+            let mut fixture = Self { dir, child: None };
+            fixture.child = Some(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", NOTIFY_TEST, "--nocapture"])
+                    .env(NOTIFY_CHILD_DIR, &fixture.dir)
+                    .env(NOTIFY_CHILD_MODE, mode)
+                    .spawn()
+                    .unwrap(),
+            );
+            fixture
+        }
+
+        fn wait(&mut self, timeout: Duration) -> (std::process::ExitStatus, bool) {
+            let until = Instant::now() + timeout;
+            let child = self.child.as_mut().unwrap();
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    self.child = None;
+                    return (status, false);
+                }
+                if Instant::now() >= until {
+                    // A failed kill may mean the child just exited: only a
+                    // successful wait proves that it is safe to clean up.
+                    if let Err(error) = child.kill() {
+                        if child.try_wait().ok().flatten().is_some() {
+                            self.child = None;
+                        }
+                        panic!("could not terminate notify test child: {error}");
+                    }
+                    let status = child.wait().expect("reap notify test child");
+                    self.child = None;
+                    return (status, true);
+                }
+                std::thread::park_timeout(Duration::from_millis(20));
+            }
+        }
+    }
+
+    impl Drop for NotifyChild {
+        fn drop(&mut self) {
+            if let Some(child) = &mut self.child {
+                if let Err(error) = child.kill()
+                    && !matches!(child.try_wait(), Ok(Some(_)))
+                {
+                    eprintln!(
+                        "could not terminate notify test child; keeping {}: {error}",
+                        self.dir.display()
+                    );
+                    return;
+                }
+                if let Err(error) = child.wait() {
+                    eprintln!(
+                        "could not reap notify test child; keeping {}: {error}",
+                        self.dir.display()
+                    );
+                    return;
+                }
+            }
+            if let Err(error) = std::fs::remove_dir_all(&self.dir) {
+                if !std::thread::panicking() {
+                    panic!("could not remove {}: {error}", self.dir.display());
+                }
+                eprintln!("could not remove {}: {error}", self.dir.display());
+            }
+        }
+    }
+
+    #[test]
+    fn notify_child_failure_cleanup() {
+        for mode in ["panic", "timeout"] {
+            let mut child = NotifyChild::new(mode);
+            let dir = child.dir.clone();
+            let (status, timed_out) = child.wait(Duration::from_secs(5));
+            assert!(
+                dir.join("writer-reached").exists(),
+                "{mode} did not reach writer"
+            );
+            assert!(!status.success(), "{mode} unexpectedly succeeded");
+            assert_eq!(timed_out, mode == "timeout");
+            drop(child);
+            assert!(!dir.exists(), "{mode} state was not cleaned");
+        }
+    }
+
+    #[test]
+    fn ownership_covers_notify_writer_after_shutdown() {
+        let Some(dir) = std::env::var_os(NOTIFY_CHILD_DIR) else {
+            let mut child = NotifyChild::new("normal");
+            let (status, timed_out) = child.wait(Duration::from_secs(60));
+            assert!(!timed_out, "notify test child timed out");
+            assert!(status.success(), "notify test child failed: {status}");
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        let paths = Paths::in_dir(&dir);
+        let (ready_send, ready) = mpsc::channel();
+        let (reached_send, reached) = mpsc::channel();
+        let (release, release_recv) = mpsc::channel();
+        let probe = Arc::new(NotifyWriteProbe {
+            dir: dir.clone(),
+            ready: ready_send,
+            reached: reached_send,
+            release: Mutex::new(release_recv),
+            clients: Mutex::default(),
+        });
+        *NOTIFY_WRITE_PROBE.lock().unwrap() = Some(probe.clone());
+        let (finished_send, finished) = mpsc::channel();
+        let server_paths = paths.clone();
+        let server = std::thread::spawn(move || {
+            let result = serve(&server_paths, &Options::default());
+            let _ = finished_send.send(result);
+        });
+        let timeout = Duration::from_secs(20);
+        ready.recv_timeout(timeout).expect("server ready");
+        let connect = || {
+            let socket = local::connect(&paths).unwrap();
+            let connection = Connection::plain(local::relay_stream(socket), "test".into()).unwrap();
+            connection.send(&plain::hello()).unwrap();
+            let hello = plain::first_message(&connection, timeout).expect("server hello");
+            plain::check_hello(&hello).unwrap();
+            connection
+        };
+        let writer = connect();
+        writer.send(&wire::set_ntfy(None)).unwrap();
+        reached
+            .recv_timeout(timeout)
+            .expect("notify writer reached save");
+        assert!(!dir.join("notify.json").exists());
+        match std::env::var(NOTIFY_CHILD_MODE).as_deref() {
+            Ok("panic") => {
+                std::fs::write(dir.join("writer-reached"), b"reached").unwrap();
+                panic!("controlled notify writer failure");
+            }
+            Ok("timeout") => {
+                std::fs::write(dir.join("writer-reached"), b"reached").unwrap();
+                loop {
+                    std::thread::park();
+                }
+            }
+            _ => {}
+        }
+        let stop = connect();
+        stop.send(&json!({"type": "stop_server"})).unwrap();
+        finished
+            .recv_timeout(timeout)
+            .expect("server shutdown")
+            .unwrap();
+        server.join().unwrap();
+        assert!(!paths.endpoint.exists());
+        let contender = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join("server.lock"))
+            .unwrap();
+        assert!(
+            matches!(contender.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+            "writer must retain ownership"
+        );
+        release.send(()).unwrap();
+        for client in std::mem::take(&mut *probe.clients.lock().unwrap()) {
+            client.join().unwrap();
+        }
+        assert_eq!(
+            serde_json::from_slice::<Value>(&std::fs::read(dir.join("notify.json")).unwrap())
+                .unwrap(),
+            json!({"ntfy": null})
+        );
+        contender
+            .try_lock()
+            .expect("ownership released after writer finished");
+        drop((contender, writer, stop));
+        *NOTIFY_WRITE_PROBE.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn ownership_outlives_server_references() {
+        let dir = std::env::temp_dir().join(format!("gss-arc-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("server.lock"))
+            .unwrap();
+        file.try_lock().unwrap();
+        #[cfg(unix)]
+        let mut server = test_server("arc-lock", None);
+        #[cfg(not(unix))]
+        let mut server = test_server("arc-lock");
+        Arc::get_mut(&mut server).unwrap()._ownership = Some(Arc::new(file));
+        let worker = server.clone();
+        drop(server);
+        let contender = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join("server.lock"))
+            .unwrap();
+        assert!(contender.try_lock().is_err());
+        drop(worker);
+        contender.try_lock().unwrap();
+        drop(contender);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]
@@ -4406,6 +4944,32 @@ mod tests {
         let task = std::thread::spawn(move || server.admit(accepted, via, None));
         let hello = plain::greet(&client, HELLO_DEADLINE).unwrap().unwrap();
         (client, hello, task)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_host_recovery_is_not_offered_or_authorized_to_remote_peers() {
+        let server = test_server("first-host-via", None);
+        for via in [
+            Via::Paired,
+            Via::Tailnet { owner: false },
+            Via::Tailnet { owner: true },
+        ] {
+            let (client, hello, task) = join(&server, via);
+            assert!(!plain::supports_first_host_recovery(&hello));
+            for message in [
+                wire::first_host_apply("a", "key", &[]),
+                wire::first_host_resolve("r", "key"),
+            ] {
+                client.send(&message).unwrap();
+                assert_eq!(
+                    plain::first_message(&client, HELLO_DEADLINE).unwrap(),
+                    json!({"type":"error", "id":message["id"], "message":"only a client on this machine may recover a first-host promotion"})
+                );
+            }
+            drop(client);
+            task.join().unwrap();
+        }
     }
 
     #[cfg(unix)]
