@@ -3185,13 +3185,10 @@ impl Server {
                 .insert(host_id.clone(), (chosen.number, outcome));
             chosen.connection.clone()
         };
-        // Sent with the state free: a slow client holds up no one else.
-        if let Err(error) = chosen.send(&wire::pane_request(&host_id, session, &op)) {
-            self.panes.lock().unwrap().remove(&host_id);
-            return Err(format!("could not ask the app: {error:#}"));
-        }
+        // Its waiter first: a request the app got always has one.
         let server = self.clone();
         let wait = host_id.clone();
+        let app = chosen.clone();
         let timeout = (self.pane_wait)(&op);
         let said = wire::pane_wait(&op).as_secs();
         let spawned = self.answer_apart(number, "pane", move |_| {
@@ -3200,7 +3197,7 @@ impl Server {
             // No answer counts any more: the app drops what it still opens
             // for it. One that left (or an old app) hears nothing.
             if outcome.is_err() {
-                let _ = chosen.send(&wire::pane_cancel(&wait));
+                let _ = app.send(&wire::pane_cancel(&wait));
             }
             let reason = match outcome {
                 Ok(Ok(ok)) => return wire::pane_done(&id, &ok),
@@ -3218,10 +3215,18 @@ impl Server {
             };
             json!({"type": "error", "id": id, "message": reason})
         });
-        spawned.map_err(|error| {
+        if let Err(error) = spawned {
             self.panes.lock().unwrap().remove(&host_id);
-            format!("could not wait for the app: {error}")
-        })
+            return Err(format!("could not wait for the app: {error}"));
+        }
+        // Sent with the state free: a slow client holds up no one else.
+        // Not sent, its waiter answers why, once.
+        if let Err(error) = chosen.send(&wire::pane_request(&host_id, session, &op))
+            && let Some((_, wait)) = self.panes.lock().unwrap().remove(&host_id)
+        {
+            let _ = wait.send(Err(format!("could not ask the app: {error:#}")));
+        }
+        Ok(())
     }
 
     /// The lock that orders starting session `id`'s agent again with putting
