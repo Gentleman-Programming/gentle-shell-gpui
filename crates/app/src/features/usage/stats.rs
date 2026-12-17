@@ -279,8 +279,7 @@ fn system_offset_secs() -> Option<i64> {
     if let Ok(output) = output {
         let text = String::from_utf8_lossy(&output.stdout);
         let t = text.trim().as_bytes();
-        if t.len() == 5 && matches!(t[0], b'+' | b'-') && t[1..].iter().all(u8::is_ascii_digit)
-        {
+        if t.len() == 5 && matches!(t[0], b'+' | b'-') && t[1..].iter().all(u8::is_ascii_digit) {
             let n = |i: usize| (t[i] - b'0') as i64;
             let secs = ((n(1) * 10 + n(2)) * 60 + n(3) * 10 + n(4)) * 60;
             return Some(if t[0] == b'-' { -secs } else { secs });
@@ -305,16 +304,28 @@ mod tests {
     fn windows_time_zone_biases_become_utc_offsets() {
         // Central Europe: bias -60, daylight bias -60.
         assert_eq!(offset_from_time_zone(STANDARD_ID, -60, 0, -60), Some(3_600));
-        assert_eq!(offset_from_time_zone(TIME_ZONE_ID_DAYLIGHT, -60, 0, -60), Some(7_200));
+        assert_eq!(
+            offset_from_time_zone(TIME_ZONE_ID_DAYLIGHT, -60, 0, -60),
+            Some(7_200)
+        );
         // UTC, with no daylight saving time.
         assert_eq!(offset_from_time_zone(UNKNOWN_ID, 0, 0, 0), Some(0));
         // US Eastern: bias 300, daylight bias -60.
-        assert_eq!(offset_from_time_zone(STANDARD_ID, 300, 0, -60), Some(-18_000));
-        assert_eq!(offset_from_time_zone(TIME_ZONE_ID_DAYLIGHT, 300, 0, -60), Some(-14_400));
+        assert_eq!(
+            offset_from_time_zone(STANDARD_ID, 300, 0, -60),
+            Some(-18_000)
+        );
+        assert_eq!(
+            offset_from_time_zone(TIME_ZONE_ID_DAYLIGHT, 300, 0, -60),
+            Some(-14_400)
+        );
         // India: bias -330, no daylight saving time.
         assert_eq!(offset_from_time_zone(UNKNOWN_ID, -330, 0, 0), Some(19_800));
         // A failed call has no offset.
-        assert_eq!(offset_from_time_zone(TIME_ZONE_ID_INVALID, -60, 0, -60), None);
+        assert_eq!(
+            offset_from_time_zone(TIME_ZONE_ID_INVALID, -60, 0, -60),
+            None
+        );
     }
 
     #[test]
