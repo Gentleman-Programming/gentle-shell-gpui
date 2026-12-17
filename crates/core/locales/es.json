@@ -2504,6 +2504,8 @@
   "palette.desktop_entry.already_removed": "La entrada de escritorio ya estaba quitada",
   "palette.desktop_entry.unmarked_kept": "Se dejó sin cambios la entrada de escritorio existente sin marcar",
   "palette.desktop_entry.refresh_failed": "{}, pero falló la actualización de la base de datos de escritorio: {}",
+  "palette.desktop_entry.cleanup_failed": "{}, pero falló la eliminación de los archivos anteriores del lanzador: {}",
+  "palette.desktop_entry.refresh_and_cleanup_failed": "{}, pero falló la actualización de la base de datos de escritorio: {}; también falló la eliminación de los archivos anteriores del lanzador: {}",
   "palette.commands.docs": "Documentación de arquitectura",
   "palette.commands.docs_why": "ADRs, C4, datos, estados y flujos, escritos y mantenidos al día por el agente",
   "palette.commands.files": "Archivos",

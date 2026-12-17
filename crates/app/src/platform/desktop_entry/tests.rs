@@ -505,8 +505,9 @@ fn hard_failure_before_commit_still_errors_without_warning() {
 #[test]
 fn cleanup_warning_travels_beside_the_notice() {
     // run() computes the refresh result before building the Outcome, so a
-    // committed-with-warning change still attempts the refresh; the
-    // cleanup failure rides the same warning channel as a refresh failure.
+    // committed-with-warning change still attempts the refresh. The UI
+    // branch each outcome shape selects: warning-only below renders the
+    // cleanup warning, both-fail renders both diagnostics.
     let outcome = finish_with_warning(
         Change::Applied,
         true,
@@ -541,9 +542,8 @@ fn a_failed_cache_refresh_travels_beside_the_notice() {
     let outcome = finish(Change::Applied, true, Err("exit status: 1".into()));
     assert_eq!(outcome.key, "palette.desktop_entry.installed");
     assert_eq!(outcome.refresh_error.as_deref(), Some("exit status: 1"));
-    assert!(
-        finish(Change::Applied, true, Ok(()))
-            .refresh_error
-            .is_none()
-    );
+    assert_eq!(outcome.warning, None);
+    let clean = finish(Change::Applied, true, Ok(()));
+    assert!(clean.refresh_error.is_none());
+    assert_eq!(clean.warning, None);
 }
