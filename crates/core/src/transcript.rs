@@ -143,24 +143,25 @@ pub fn message_time(item: &Item) -> Option<i64> {
     }
 }
 
-/// The local day (days since the epoch, `offset_secs` from UTC) that
-/// message `ix` opens: it has a time, and the closest message before it that
-/// has one and shows (`visible`) is from another day, or there is none.
+/// The local day (days since the epoch) that message `ix` opens: it has a
+/// time, and the closest message before it that has one and shows
+/// (`visible`) is from another day, or there is none. `day_of` maps a
+/// message's time to its local day, so each message can use the offset of
+/// its own instant (a conversation can span a daylight-saving change).
 /// Items without a time are passed over, so they never open a day.
 pub fn opens_day(
     items: &[Item],
     ix: usize,
-    offset_secs: i64,
+    day_of: impl Fn(i64) -> i64,
     visible: impl Fn(&Item) -> bool,
 ) -> Option<i64> {
-    use crate::usage::time::local_day;
-    let day = local_day(message_time(items.get(ix)?)?, offset_secs);
+    let day = day_of(message_time(items.get(ix)?)?);
     let previous = items[..ix]
         .iter()
         .rev()
         .filter(|item| visible(item))
         .find_map(message_time)
-        .map(|ms| local_day(ms, offset_secs));
+        .map(&day_of);
     (previous != Some(day)).then_some(day)
 }
 
@@ -993,7 +994,7 @@ mod tests {
         ];
         let all = |_: &Item| true;
         let opened: Vec<_> = (0..items.len())
-            .map(|ix| opens_day(&items, ix, 0, all))
+            .map(|ix| opens_day(&items, ix, day, all))
             .collect();
         assert_eq!(
             opened,
@@ -1009,11 +1010,13 @@ mod tests {
         );
         // A message that renders nothing does not count as the one before.
         let but_4 = |item: &Item| message_time(item) != Some(25 * H);
-        assert_eq!(opens_day(&items, 5, 0, but_4), Some(day(26 * H)));
+        assert_eq!(opens_day(&items, 5, day, but_4), Some(day(26 * H)));
         // Local days: two hours west of UTC, 01:00 is still the day before…
-        assert_eq!(opens_day(&items, 4, -2 * 3_600, all), None);
+        let west2 = |ms: i64| crate::usage::time::local_day(ms, -2 * 3_600);
+        assert_eq!(opens_day(&items, 4, west2, all), None);
         // …and eleven hours west, 10:00 UTC is the last day of 1969.
-        assert_eq!(opens_day(&items, 0, -11 * 3_600, all), Some(-1));
+        let west11 = |ms: i64| crate::usage::time::local_day(ms, -11 * 3_600);
+        assert_eq!(opens_day(&items, 0, west11, all), Some(-1));
     }
 
     #[test]

@@ -216,6 +216,14 @@ pub(super) fn shown_markdown<'a>(
     (prepared.text.into(), drawn)
 }
 
+/// Seconds east of UTC at Unix milliseconds `ms`, with the offset in force
+/// at that instant (a conversation can span a daylight-saving change); the
+/// machine's current offset where the platform has no per-instant source.
+fn offset_at(ms: i64) -> i64 {
+    crate::features::usage::offset_secs_at(ms)
+        .unwrap_or_else(crate::features::usage::local_offset_secs)
+}
+
 impl SessionView {
     /// A prompt is in flight: Pi is working or has not picked it up yet.
     pub(super) fn busy(&self) -> bool {
@@ -1406,21 +1414,16 @@ impl SessionView {
         gentle_core::transcript::opens_day(
             &self.transcript.items,
             ix,
-            self.local_offset(),
+            |ms| gentle_core::usage::time::local_day(ms, offset_at(ms)),
             |item| assistant_visible(item, thinking),
         )
-    }
-
-    fn local_offset(&self) -> i64 {
-        *self
-            .local_offset
-            .get_or_init(crate::features::usage::local_offset_secs)
     }
 
     /// Above the first message of a day: "Today", "Yesterday" or its date.
     fn render_day_divider(&self, ix: usize, day: i64, cx: &App) -> Div {
         use gentle_core::usage::time::{day_heading, local_day};
-        let today = local_day(crate::features::usage::now_ms(), self.local_offset());
+        let now = crate::features::usage::now_ms();
+        let today = local_day(now, offset_at(now));
         h_flex()
             .w_full()
             .justify_center()
@@ -1440,7 +1443,7 @@ impl SessionView {
             .debug_selector(move || format!("message-time-{ix}"))
             .child(gentle_core::usage::time::time_of_day(
                 ms,
-                self.local_offset(),
+                offset_at(ms),
                 &|key| language::text(cx, key),
             ))
     }

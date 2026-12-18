@@ -1,25 +1,26 @@
-//! The machine's offset from UTC on Windows, for local day and clock labels.
+//! The machine's offset from UTC at a given instant, for local day and clock
+//! labels.
 //!
-//! macOS and Linux answer with `date +%z`; Windows has no such tool, so the
-//! Win32 time-zone API answers here, daylight saving applied for the instant
-//! asked about. Before this, every local time the app drew on Windows (Usage,
-//! History, plan limits, message times) read in UTC.
-
-use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
-use windows::Win32::System::Time::{
-    FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime,
-};
-
-/// Seconds between 1601-01-01, where `FILETIME` counts from, and the Unix
-/// epoch.
-const EPOCH_GAP_SECS: u64 = 11_644_473_600;
-/// `FILETIME` ticks (100 ns) in a second.
-const TICKS_PER_SEC: u64 = 10_000_000;
+//! Windows has no `date +%z`, so the Win32 time-zone API answers there; on
+//! unix `localtime_r` answers per instant. Both apply the daylight-saving
+//! rule in force at that instant, so a conversation spanning a switch shows
+//! each message on its own clock. Callers fall back to the current offset
+//! when the platform cannot tell.
 
 /// Seconds east of UTC that the machine's time zone sets at `secs` (seconds
-/// since the Unix epoch), daylight saving included. `None` when Windows can't
-/// convert that instant.
+/// since the Unix epoch), daylight saving included. `None` when the platform
+/// can't convert that instant.
+#[cfg(windows)]
 pub fn utc_offset_secs(secs: u64) -> Option<i64> {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{
+        FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime,
+    };
+    /// Seconds between 1601-01-01, where `FILETIME` counts from, and the Unix
+    /// epoch.
+    const EPOCH_GAP_SECS: u64 = 11_644_473_600;
+    /// `FILETIME` ticks (100 ns) in a second.
+    const TICKS_PER_SEC: u64 = 10_000_000;
     let utc_ticks = secs
         .checked_add(EPOCH_GAP_SECS)?
         .checked_mul(TICKS_PER_SEC)?;
@@ -43,9 +44,61 @@ pub fn utc_offset_secs(secs: u64) -> Option<i64> {
     Some(difference / TICKS_PER_SEC as i64)
 }
 
+/// Seconds east of UTC at `secs` (seconds since the Unix epoch) from the C
+/// library's zone, daylight saving applied for that instant.
+#[cfg(unix)]
+pub fn utc_offset_secs(secs: i64) -> Option<i64> {
+    let time: libc::time_t = secs.try_into().ok()?;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: `localtime_r` writes only the `tm` it is given, alive here.
+    if unsafe { libc::localtime_r(&time, &mut tm) }.is_null() {
+        return None;
+    }
+    Some(tm.tm_gmtoff as i64)
+}
+
+/// The offset at Unix milliseconds `ms`; `None` where there is no source.
+pub fn offset_secs_at(ms: i64) -> Option<i64> {
+    #[cfg(windows)]
+    {
+        u64::try_from(ms.div_euclid(1000))
+            .ok()
+            .and_then(utc_offset_secs)
+    }
+    #[cfg(unix)]
+    {
+        utc_offset_secs(ms.div_euclid(1000))
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = ms;
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::utc_offset_secs;
+    use super::offset_secs_at;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn now_ms() -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+    }
+
+    #[test]
+    fn every_zone_is_within_a_day_and_on_a_minute() {
+        let offset = offset_secs_at(now_ms()).expect("the platform converts the current time");
+        assert!(offset.abs() <= 14 * 3600, "{offset}");
+        assert_eq!(offset % 60, 0, "{offset}");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::{offset_secs_at, utc_offset_secs};
     use std::time::{SystemTime, UNIX_EPOCH};
     use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
 
@@ -72,6 +125,7 @@ mod tests {
         };
         let expected = -i64::from(zone.Bias + extra) * 60;
         assert_eq!(utc_offset_secs(now()), Some(expected));
+        assert_eq!(offset_secs_at((now() * 1000) as i64), Some(expected));
     }
 
     #[test]

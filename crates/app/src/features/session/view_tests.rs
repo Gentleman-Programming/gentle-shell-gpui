@@ -8966,6 +8966,8 @@ fn messages_show_their_time_and_each_day_opens_with_a_divider(cx: &mut TestAppCo
                 "content": [{"type": "text", "text": "answer"}]}),
             json!({"role": "user", "content": "next day", "timestamp": noon + 24 * hour}),
             json!({"role": "user", "content": "old"}),
+            json!({"role": "assistant", "stopReason": "error", "errorMessage": "boom",
+                "content": [], "timestamp": noon + 25 * hour}),
         ]);
         cx.notify();
     });
@@ -8977,6 +8979,11 @@ fn messages_show_their_time_and_each_day_opens_with_a_divider(cx: &mut TestAppCo
     assert!(!drawn(cx, "day-divider-1"));
     assert!(drawn(cx, "day-divider-2"));
     assert!(!drawn(cx, "day-divider-3"));
+    // An answer that failed with no text still shows when it happened, and
+    // has nothing to copy.
+    assert!(drawn(cx, "message-time-4"));
+    assert!(!drawn(cx, "day-divider-4"));
+    assert!(!drawn(cx, "copy-answer-4"));
     // Copying a message still works beside its time.
     assert!(drawn(cx, "copy-message-0"));
 }

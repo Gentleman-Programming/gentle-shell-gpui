@@ -126,6 +126,10 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+# Local UTC offset at an instant (`features/usage/local_time.rs`).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # The Dock icon when the binary runs outside its `.app` (`cargo run`).
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
