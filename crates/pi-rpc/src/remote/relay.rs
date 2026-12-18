@@ -753,6 +753,109 @@ pub struct BotDefinition {
     pub spec: BotSpec,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RollbackLegacy {
+    host: bool,
+    #[serde(rename = "hostMoved")]
+    host_moved: Option<String>,
+    machines: Vec<Value>,
+    #[serde(rename = "type")]
+    message_type: Option<String>,
+}
+
+/// Recognize an unambiguous legacy role object without recovery metadata.
+pub fn strict_rollback_legacy(text: &str) -> bool {
+    let Ok(legacy) = serde_json::from_str::<RollbackLegacy>(text) else {
+        return false;
+    };
+    let _ = (
+        &legacy.host,
+        &legacy.host_moved,
+        &legacy.machines,
+        &legacy.message_type,
+    );
+    true
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveredRole {
+    host: bool,
+    #[serde(rename = "hostMoved")]
+    host_moved: Option<String>,
+    machines: Vec<Value>,
+    #[serde(rename = "firstHostGeneration")]
+    generation: String,
+    #[serde(rename = "firstHostReceipts", deserialize_with = "unique_receipts")]
+    receipts: std::collections::BTreeMap<String, bool>,
+    #[serde(rename = "firstHostReceiptsUnknown")]
+    unknown: bool,
+    #[serde(rename = "firstHostRecoveryMode")]
+    mode: String,
+}
+
+fn unique_receipts<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<std::collections::BTreeMap<String, bool>, D::Error> {
+    struct Visitor;
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+        type Value = std::collections::BTreeMap<String, bool>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("unique receipt keys")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut receipts = std::collections::BTreeMap::new();
+            while let Some((key, value)) = map.next_entry::<String, bool>()? {
+                if receipts.insert(key, value).is_some() {
+                    return Err(serde::de::Error::custom("duplicate receipt key"));
+                }
+            }
+            Ok(receipts)
+        }
+    }
+    deserializer.deserialize_map(Visitor)
+}
+
+/// Require a complete recovered role with unique receipt keys.
+pub fn strict_recovered_role(text: &str) -> bool {
+    let Ok(role) = serde_json::from_str::<RecoveredRole>(text) else {
+        return false;
+    };
+    let _ = (
+        &role.host,
+        &role.host_moved,
+        &role.machines,
+        &role.generation,
+        &role.receipts,
+        &role.unknown,
+        &role.mode,
+    );
+    true
+}
+
+/// Construct a rollback recovery key from the advertised epoch and a fresh attempt ID.
+pub fn first_host_recovery_key(epoch: &str, attempt: &str) -> Option<String> {
+    let bytes = epoch.as_bytes();
+    if bytes.len() != 32
+        || !bytes.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        || !saved_id(attempt)
+    {
+        return None;
+    }
+    Some(format!("r1-{epoch}-{attempt}"))
+}
+
+/// Return the epoch only for the reserved, canonical recovery-key encoding.
+pub fn first_host_recovery_key_epoch(key: &str) -> Option<&str> {
+    let rest = key.strip_prefix("r1-")?;
+    let (epoch, attempt) = rest.split_once('-')?;
+    (first_host_recovery_key(epoch, attempt).as_deref() == Some(key)).then_some(epoch)
+}
+
 /// An ID issued by the server's saved session or private bot stores.
 pub fn saved_id(id: &str) -> bool {
     id.len() == 16
@@ -3648,6 +3751,22 @@ mod tests {
             parse_notify_tested(&notify_tested(NotifyChannel::Push, &Ok(()))),
             Some((NotifyChannel::Push, Ok(())))
         );
+    }
+
+    #[test]
+    fn recovery_key_encoding_is_strict_and_fits_wire() {
+        let epoch = "0123456789abcdef0123456789abcdef";
+        let key = first_host_recovery_key(epoch, "fedcba9876543210").unwrap();
+        assert_eq!(first_host_recovery_key_epoch(&key), Some(epoch));
+        assert!(DeviceMessage::parse(&first_host_resolve("r", &key)).is_ok());
+        for invalid in [
+            "r1-short-0123456789abcdef",
+            "r1-0123456789abcdef0123456789abcdef-0123456789ABCDEf",
+            "r1-😀😀😀😀😀😀😀😀-0123456789abcdef",
+        ] {
+            assert_eq!(first_host_recovery_key_epoch(invalid), None);
+        }
+        assert!(first_host_recovery_key("😀😀😀😀😀😀😀😀", "0123456789abcdef").is_none());
     }
 
     #[test]

@@ -15,6 +15,7 @@ pub struct Role {
     list: MachineList,
     receipts: BTreeMap<String, bool>,
     receipts_unknown: bool,
+    recovery_epoch: Option<String>,
     publication_ambiguous: bool,
     #[cfg(test)]
     fail_after_publication: bool,
@@ -62,6 +63,7 @@ impl Role {
         let sentinel_absent = marker
             .as_ref()
             .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        let mut recovery = false;
         let loaded = match std::fs::read_to_string(&file) {
             Ok(text) => serde_json::from_str::<Value>(&text).ok().and_then(|value| {
                 let list = wire::parse_machine_list(&value)?;
@@ -90,7 +92,25 @@ impl Role {
                     Some(Value::Bool(true)) => true,
                     Some(_) => return None,
                 };
-                Some((list, receipts, unknown || !marker_matches))
+                let legacy_rollback = generation.is_some()
+                    && !preparation_failed
+                    && wire::strict_rollback_legacy(&text)
+                    && validate_legacy(&value).is_ok();
+                let recovered = marker_matches
+                    && wire::strict_recovered_role(&text)
+                    && unknown
+                    && value.get("firstHostRecoveryMode")
+                        == Some(&Value::String("epoch-v1".into()))
+                    && receipts.len() <= 1024
+                    && receipts
+                        .keys()
+                        .all(|key| wire::first_host_recovery_key_epoch(key).is_some());
+                recovery = legacy_rollback || recovered;
+                Some((
+                    list,
+                    receipts,
+                    unknown || !marker_matches || value.get("firstHostRecoveryMode").is_some(),
+                ))
             }),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 Some((MachineList::default(), BTreeMap::new(), !sentinel_absent))
@@ -108,10 +128,15 @@ impl Role {
             list,
             receipts,
             receipts_unknown,
+            recovery_epoch: recovery.then(|| format!("{}{}", saved::new_id(), saved::new_id())),
             publication_ambiguous: preparation_failed,
             #[cfg(test)]
             fail_after_publication: false,
         }
+    }
+
+    pub(crate) fn recovery_epoch(&self) -> Option<&str> {
+        self.recovery_epoch.as_deref()
     }
 
     pub fn list(&self) -> &MachineList {
@@ -233,7 +258,13 @@ impl Role {
     }
 
     fn check_key(&self, key: &str) -> Result<(), String> {
-        if self.receipts_unknown || self.publication_ambiguous {
+        if self.publication_ambiguous
+            || (self.receipts_unknown
+                && !self.recovery_epoch.as_deref().is_some_and(|epoch| {
+                    self.receipts.contains_key(key)
+                        || wire::first_host_recovery_key_epoch(key) == Some(epoch)
+                }))
+        {
             return Err("machine role state is unreadable or uncertain".into());
         }
         if key.is_empty() || key.len() > 256 {
@@ -278,6 +309,12 @@ impl Role {
             // possibility that the old file contained receipts.
             if self.receipts_unknown {
                 object.insert("firstHostReceiptsUnknown".into(), Value::Bool(true));
+            }
+            if self.recovery_epoch.is_some() {
+                object.insert(
+                    "firstHostRecoveryMode".into(),
+                    Value::String("epoch-v1".into()),
+                );
             }
         }
         if let Err(error) = saved::write_private(&self.file, &text.to_string()) {
@@ -868,6 +905,116 @@ mod tests {
         assert!(role.resolve_or_cancel("attempt").is_err());
         role.make_host(vec![]).unwrap();
         assert!(Role::load(&dir.0).resolve_or_cancel("attempt").is_err());
+    }
+
+    #[test]
+    fn rollback_new_epoch_fences_stale_attempts_and_preserves_receipts() {
+        let dir = Scratch::new();
+        let mut role = Role::load(&dir.0);
+        role.resolve_or_cancel("old").unwrap();
+        let file = dir.0.join("machines.json");
+        std::fs::write(&file, r#"{"host":false,"hostMoved":null,"machines":[]}"#).unwrap();
+        let before = std::fs::read(&file).unwrap();
+        let mut role = Role::load(&dir.0);
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        let epoch = role.recovery_epoch().unwrap().to_owned();
+        let key = wire::first_host_recovery_key(&epoch, "0123456789abcdef").unwrap();
+        assert!(role.resolve_or_cancel("old").is_err());
+        assert_eq!(
+            role.resolve_or_cancel(&key).unwrap(),
+            FirstHostOutcome::Cancelled
+        );
+        let mut restarted = Role::load(&dir.0);
+        assert_ne!(restarted.recovery_epoch().unwrap(), epoch);
+        assert_eq!(
+            restarted.apply_first_host(&key, vec![]).unwrap(),
+            FirstHostOutcome::Cancelled
+        );
+        let stale = wire::first_host_recovery_key(&epoch, "fedcba9876543210").unwrap();
+        let saved = std::fs::read(&file).unwrap();
+        assert!(restarted.resolve_or_cancel(&stale).is_err());
+        assert!(restarted.apply_first_host(&stale, vec![]).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), saved);
+    }
+
+    #[test]
+    fn malformed_recovered_state_rejects_old_keys_without_writing() {
+        let dir = Scratch::new();
+        let mut initial = Role::load(&dir.0);
+        initial.resolve_or_cancel("old").unwrap();
+        let file = dir.0.join("machines.json");
+        let original: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        for unknown in [
+            None,
+            Some(Value::Bool(false)),
+            Some(Value::String("true".into())),
+        ] {
+            let mut value = original.clone();
+            value["firstHostRecoveryMode"] = Value::String("epoch-v1".into());
+            if let Some(unknown) = unknown {
+                value["firstHostReceiptsUnknown"] = unknown;
+            }
+            let before = value.to_string();
+            std::fs::write(&file, &before).unwrap();
+            let mut role = Role::load(&dir.0);
+            assert!(role.recovery_epoch().is_none());
+            assert!(role.resolve_or_cancel("old").is_err());
+            assert!(role.apply_first_host("new", vec![]).is_err());
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+        }
+        let mut value = original;
+        value["firstHostRecoveryMode"] = Value::String("epoch-v1".into());
+        value["firstHostReceiptsUnknown"] = Value::Bool(true);
+        let before = value.to_string();
+        std::fs::write(&file, &before).unwrap();
+        let mut role = Role::load(&dir.0);
+        assert!(role.recovery_epoch().is_none());
+        assert!(role.resolve_or_cancel("old").is_err());
+        assert!(role.apply_first_host("new", vec![]).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+    }
+
+    #[test]
+    fn rollback_requires_unambiguous_legacy_file_and_fresh_epoch_each_time() {
+        let dir = Scratch::new();
+        let mut initial = Role::load(&dir.0);
+        initial.resolve_or_cancel("old").unwrap();
+        let file = dir.0.join("machines.json");
+        for invalid in [
+            r#"{"host":false,"machines":[],"extra":true}"#,
+            r#"{"host":false,"host":false,"machines":[]}"#,
+            r#"{"host":false,"machines":[],"firstHostReceiptsUnknown":true}"#,
+            r#"{"host":false,"machines":[],"firstHostGeneration":"wrong"}"#,
+            "broken",
+        ] {
+            std::fs::write(&file, invalid).unwrap();
+            let mut role = Role::load(&dir.0);
+            assert!(role.recovery_epoch().is_none(), "{invalid}");
+            assert!(role.resolve_or_cancel("old").is_err());
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), invalid);
+        }
+        let legacy = r#"{"host":false,"hostMoved":null,"machines":[]}"#;
+        std::fs::write(&file, legacy).unwrap();
+        let mut role = Role::load(&dir.0);
+        let epoch = role.recovery_epoch().unwrap().to_owned();
+        let key = wire::first_host_recovery_key(&epoch, "0123456789abcdef").unwrap();
+        role.resolve_or_cancel(&key).unwrap();
+        std::fs::write(&file, legacy).unwrap();
+        let mut second = Role::load(&dir.0);
+        assert_ne!(second.recovery_epoch().unwrap(), epoch);
+        assert!(second.resolve_or_cancel(&key).is_err());
+        assert!(second.apply_first_host(&key, vec![]).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), legacy);
+        let new_epoch = second.recovery_epoch().unwrap();
+        let new_key = wire::first_host_recovery_key(new_epoch, "fedcba9876543210").unwrap();
+        assert_eq!(
+            second.apply_first_host(&new_key, vec![]).unwrap(),
+            FirstHostOutcome::Applied
+        );
+        assert_eq!(
+            Role::load(&dir.0).resolve_or_cancel(&new_key).unwrap(),
+            FirstHostOutcome::Applied
+        );
     }
 
     #[test]

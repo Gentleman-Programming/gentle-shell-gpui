@@ -1662,13 +1662,19 @@ impl Server {
         let mut hello = self::hello(self.terminals.is_some());
         #[cfg(not(unix))]
         let mut hello = self::hello(false);
-        let role = wire::machine_list(self.role.lock().unwrap().list());
-        hello["host"] = role["host"].clone();
-        hello["hostMoved"] = role["hostMoved"].clone();
-        hello["instance"] = json!(self.instance);
-        if cfg!(windows) && via == Via::Local {
-            hello["firstHostRecovery"] = json!(true);
+        {
+            let role = self.role.lock().unwrap();
+            let list = wire::machine_list(role.list());
+            hello["host"] = list["host"].clone();
+            hello["hostMoved"] = list["hostMoved"].clone();
+            if cfg!(windows) && via == Via::Local {
+                hello["firstHostRecovery"] = json!(true);
+                if let Some(epoch) = role.recovery_epoch() {
+                    hello["firstHostRecoveryEpoch"] = json!(epoch);
+                }
+            }
         }
+        hello["instance"] = json!(self.instance);
         if via.is_owner() {
             hello["botDefinitions"] = json!(true);
             hello["botAssignments"] = json!(true);
@@ -5404,6 +5410,49 @@ mod tests {
         let task = std::thread::spawn(move || server.admit(accepted, via, None));
         let hello = plain::greet(&client, HELLO_DEADLINE).unwrap().unwrap();
         (client, hello, task)
+    }
+
+    #[test]
+    fn first_host_hello_recovery_boundary() {
+        let name = format!("first-host-hello-{}", saved::new_id());
+        #[cfg(unix)]
+        let server = test_server(&name, None);
+        #[cfg(not(unix))]
+        let server = test_server(&name);
+        std::fs::create_dir_all(&server.paths.dir).unwrap();
+        {
+            let mut role = server.role.lock().unwrap();
+            role.resolve_or_cancel("old").unwrap();
+            std::fs::write(
+                server.paths.dir.join("machines.json"),
+                r#"{"host":false,"hostMoved":null,"machines":[]}"#,
+            )
+            .unwrap();
+            *role = Role::load(&server.paths.dir);
+            assert!(role.recovery_epoch().is_some());
+        }
+        for via in [
+            Via::Local,
+            Via::Paired,
+            Via::Tailnet { owner: false },
+            Via::Tailnet { owner: true },
+        ] {
+            let (client, hello, task) = join(&server, via);
+            let offered = cfg!(windows) && via == Via::Local;
+            assert_eq!(
+                plain::supports_first_host_recovery(&hello),
+                offered,
+                "{via:?}: {hello}"
+            );
+            assert_eq!(
+                hello.get("firstHostRecoveryEpoch").is_some(),
+                offered,
+                "{via:?}: {hello}"
+            );
+            client.finish();
+            task.join().unwrap();
+        }
+        std::fs::remove_dir_all(&server.paths.dir).unwrap();
     }
 
     #[cfg(unix)]
