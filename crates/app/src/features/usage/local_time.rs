@@ -14,7 +14,8 @@
 pub fn utc_offset_secs(secs: u64) -> Option<i64> {
     use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
     use windows::Win32::System::Time::{
-        FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime,
+        DYNAMIC_TIME_ZONE_INFORMATION, FileTimeToSystemTime, GetDynamicTimeZoneInformation,
+        SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime, SystemTimeToTzSpecificLocalTimeEx,
     };
     /// Seconds between 1601-01-01, where `FILETIME` counts from, and the Unix
     /// epoch.
@@ -31,11 +32,17 @@ pub fn utc_offset_secs(secs: u64) -> Option<i64> {
     let mut utc = SYSTEMTIME::default();
     let mut local = SYSTEMTIME::default();
     let mut local_file = FILETIME::default();
-    // SAFETY: every pointer is to a local above, alive for the whole call;
-    // `None` asks for the machine's current time zone.
+    let mut zone = DYNAMIC_TIME_ZONE_INFORMATION::default();
+    // SAFETY: every pointer is to a local above, alive for the whole call.
+    // The Ex call applies the zone's dynamic DST rules for the instant; the
+    // plain call, with the machine's active zone, is the fallback.
     unsafe {
         FileTimeToSystemTime(&utc_file, &mut utc).ok()?;
-        SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).ok()?;
+        let converted = GetDynamicTimeZoneInformation(&mut zone) != 0
+            && SystemTimeToTzSpecificLocalTimeEx(Some(&zone), &utc, &mut local).is_ok();
+        if !converted {
+            SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).ok()?;
+        }
         SystemTimeToFileTime(&local, &mut local_file).ok()?;
     }
     let local_ticks =

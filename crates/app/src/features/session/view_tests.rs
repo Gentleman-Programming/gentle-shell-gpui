@@ -8959,15 +8959,16 @@ fn messages_show_their_time_and_each_day_opens_with_a_divider(cx: &mut TestAppCo
     // offset, the first two fall on one day and the third on the next.
     let noon = 1_772_625_600_000_i64;
     let hour = 3_600_000;
+    let minute = 60_000;
     view.update(cx, |view, cx| {
         view.transcript.load_messages(&[
             json!({"role": "user", "content": "first", "timestamp": noon}),
-            json!({"role": "assistant", "timestamp": noon + hour,
+            json!({"role": "assistant", "timestamp": noon + minute,
                 "content": [{"type": "text", "text": "answer"}]}),
             json!({"role": "user", "content": "next day", "timestamp": noon + 24 * hour}),
             json!({"role": "user", "content": "old"}),
             json!({"role": "assistant", "stopReason": "error", "errorMessage": "boom",
-                "content": [], "timestamp": noon + 25 * hour}),
+                "content": [], "timestamp": noon + 24 * hour + minute}),
         ]);
         cx.notify();
     });
