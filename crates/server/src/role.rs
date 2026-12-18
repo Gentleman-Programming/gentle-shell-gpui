@@ -30,7 +30,16 @@ impl Role {
     pub fn load(state: &Path) -> Self {
         let file = state.join("machines.json");
         let sentinel = state.join("first-host-format.json");
-        let marker = std::fs::read_to_string(&sentinel);
+        let marker = read_sentinel(&sentinel).or_else(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                Err(error)
+            } else {
+                match read_sentinel(&sentinel) {
+                    Err(retry) if retry.kind() == std::io::ErrorKind::NotFound => Err(error),
+                    result => result,
+                }
+            }
+        });
         let mut preparation_failed = marker
             .as_ref()
             .is_err_and(|error| error.kind() != std::io::ErrorKind::NotFound);
@@ -41,7 +50,7 @@ impl Role {
         {
             preparation_failed = resume_initialization(&file, &sentinel, text).is_err();
         }
-        let marker = std::fs::read_to_string(&sentinel);
+        let marker = read_sentinel(&sentinel);
         preparation_failed |= marker
             .as_ref()
             .is_err_and(|error| error.kind() != std::io::ErrorKind::NotFound);
@@ -295,6 +304,21 @@ impl Role {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static SENTINEL_READ_FAILURES: std::cell::RefCell<std::collections::VecDeque<Option<std::io::ErrorKind>>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+fn read_sentinel(path: &Path) -> std::io::Result<String> {
+    #[cfg(test)]
+    if let Some(Some(kind)) =
+        SENTINEL_READ_FAILURES.with(|failures| failures.borrow_mut().pop_front())
+    {
+        return Err(std::io::Error::new(kind, "simulated sentinel read failure"));
+    }
+    std::fs::read_to_string(path)
+}
+
 /// Publish and synchronize each preparation boundary before advancing.
 fn publish(path: &Path, text: &str) -> anyhow::Result<()> {
     saved::write_private(path, text)?;
@@ -461,6 +485,154 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn sentinel_read_failures() {
+        let dir = Scratch::new();
+        let mut original = Role::load(&dir.0);
+        assert_eq!(
+            original
+                .apply_first_host("existing", vec![serde_json::json!({"id":"existing"})])
+                .unwrap(),
+            FirstHostOutcome::Applied
+        );
+        let marker = dir.0.join("first-host-format.json");
+        let data = dir.0.join("machines.json");
+        let marker_before = std::fs::read(&marker).unwrap();
+        let data_before = std::fs::read(&data).unwrap();
+
+        SENTINEL_READ_FAILURES.with(|failures| {
+            failures
+                .borrow_mut()
+                .extend([Some(std::io::ErrorKind::Other); 2])
+        });
+        let mut persistent = Role::load(&dir.0);
+        assert_eq!(
+            persistent.make_host(vec![]).unwrap_err(),
+            "machine role publication is uncertain; reload required"
+        );
+        assert_eq!(
+            persistent.resolve_or_cancel("existing").unwrap_err(),
+            "machine role state is unreadable or uncertain"
+        );
+        assert_eq!(std::fs::read(&marker).unwrap(), marker_before);
+        assert_eq!(std::fs::read(&data).unwrap(), data_before);
+
+        SENTINEL_READ_FAILURES.with(|failures| {
+            failures
+                .borrow_mut()
+                .push_back(Some(std::io::ErrorKind::Other))
+        });
+        let mut transient = Role::load(&dir.0);
+        assert_eq!(
+            transient.list().machines,
+            vec![serde_json::json!({"id":"existing"})]
+        );
+        assert_eq!(
+            transient.resolve_or_cancel("existing").unwrap(),
+            FirstHostOutcome::Applied
+        );
+        transient
+            .put(vec![serde_json::json!({"id":"updated"})])
+            .unwrap();
+        let mut reloaded = Role::load(&dir.0);
+        assert_eq!(
+            reloaded.list().machines,
+            vec![serde_json::json!({"id":"updated"})]
+        );
+        assert_eq!(
+            reloaded.resolve_or_cancel("existing").unwrap(),
+            FirstHostOutcome::Applied
+        );
+        assert_eq!(std::fs::read(&marker).unwrap(), marker_before);
+    }
+
+    #[test]
+    fn sentinel_error_then_missing_stays_uncertain() {
+        let dir = Scratch::new();
+        SENTINEL_READ_FAILURES.with(|failures| {
+            failures.borrow_mut().extend([
+                Some(std::io::ErrorKind::Other),
+                Some(std::io::ErrorKind::NotFound),
+            ])
+        });
+        let mut role = Role::load(&dir.0);
+        assert_eq!(
+            role.make_host(vec![]).unwrap_err(),
+            "machine role publication is uncertain; reload required"
+        );
+        assert_eq!(
+            role.resolve_or_cancel("attempt").unwrap_err(),
+            "machine role state is unreadable or uncertain"
+        );
+        assert!(!dir.0.join("machines.json").exists());
+        assert!(!dir.0.join("first-host-format.json").exists());
+    }
+
+    #[test]
+    fn transient_sentinel_error_resumes_initialization() {
+        let dir = Scratch::new();
+        let marker = dir.0.join("first-host-format.json");
+        std::fs::write(
+            &marker,
+            r#"{"state":"initializing","generation":"0123456789abcdef","original":null}"#,
+        )
+        .unwrap();
+        SENTINEL_READ_FAILURES.with(|failures| {
+            failures
+                .borrow_mut()
+                .push_back(Some(std::io::ErrorKind::Other))
+        });
+        let mut role = Role::load(&dir.0);
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap(),
+            "\"0123456789abcdef\""
+        );
+        assert_eq!(
+            role.resolve_or_cancel("attempt").unwrap(),
+            FirstHostOutcome::Cancelled
+        );
+        assert_eq!(
+            Role::load(&dir.0)
+                .apply_first_host("attempt", vec![])
+                .unwrap(),
+            FirstHostOutcome::Cancelled
+        );
+    }
+
+    #[test]
+    fn sentinel_final_read_failure_after_retry_stays_uncertain() {
+        let dir = Scratch::new();
+        let mut original = Role::load(&dir.0);
+        assert_eq!(
+            original
+                .apply_first_host("existing", vec![serde_json::json!({"id":"existing"})])
+                .unwrap(),
+            FirstHostOutcome::Applied
+        );
+        let marker = dir.0.join("first-host-format.json");
+        let data = dir.0.join("machines.json");
+        let marker_before = std::fs::read(&marker).unwrap();
+        let data_before = std::fs::read(&data).unwrap();
+        SENTINEL_READ_FAILURES.with(|failures| {
+            failures.borrow_mut().extend([
+                Some(std::io::ErrorKind::Other),
+                None,
+                Some(std::io::ErrorKind::Other),
+            ])
+        });
+        let mut role = Role::load(&dir.0);
+        assert_eq!(
+            role.make_host(vec![]).unwrap_err(),
+            "machine role publication is uncertain; reload required"
+        );
+        assert_eq!(
+            role.resolve_or_cancel("existing").unwrap_err(),
+            "machine role state is unreadable or uncertain"
+        );
+        assert_eq!(std::fs::read(&marker).unwrap(), marker_before);
+        assert_eq!(std::fs::read(&data).unwrap(), data_before);
     }
 
     #[test]
