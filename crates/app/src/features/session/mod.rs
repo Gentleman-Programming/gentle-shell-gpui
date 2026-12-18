@@ -1374,11 +1374,11 @@ impl SessionView {
     /// `/` menu and the model picker close earlier, from the composer), and
     /// with nothing open stop the running turn or `!command` on a double
     /// press: the first shows "Press Esc again to stop" for
-    /// [`double_interrupt::WINDOW`] and a second within it stops. Any other
-    /// key or a held Esc starts over, and an Esc that closes something never
-    /// arms. An Esc right after one that closed something only propagates: a
-    /// quick run of presses to close things never stops the agent or cancels
-    /// its question by accident.
+    /// [`double_interrupt::WINDOW`] and a second within it stops, resolving a
+    /// question that was folded away too. Any other key or a held Esc starts
+    /// over, and an Esc that closes something never arms. An Esc right after
+    /// one that closed something only propagates: a quick run of presses to
+    /// close things never stops the agent or cancels its question by accident.
     fn abort(&mut self, _: &Abort, window: &mut Window, cx: &mut Context<Self>) {
         let now = std::time::Instant::now();
         let held = std::mem::replace(&mut self.live.escape_down, true);
@@ -1430,7 +1430,16 @@ impl SessionView {
         }
         let stoppable = self.stoppable() && !settling;
         match self.live.escape_stop.press(now, stoppable, held) {
-            Outcome::Close => self.stop_and_send_queued(cx),
+            Outcome::Close => {
+                // The Esc that stops the turn resolves a folded question too, as
+                // Esc resolved the question before it could stop the turn: the
+                // turn's stop ends the question in Pi without a per-question
+                // completion coming back.
+                if self.dialog_minimized() {
+                    self.answer_dialog(UiAnswer::Cancelled, window, cx);
+                }
+                self.stop_and_send_queued(cx);
+            }
             Outcome::Hint => {
                 self.live.close_hints += 1;
                 cx.spawn(async move |this, cx| {

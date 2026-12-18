@@ -9011,6 +9011,67 @@ fn escape_still_cancels_a_question_left_open(cx: &mut TestAppContext) {
     assert!(!drawn(cx, "dialog-strip"));
 }
 
+/// A folded question still waits after the first Esc that arms the stop; the
+/// second Esc, which stops the running turn, resolves it: Pi ends the
+/// question with the turn and sends no completion of its own for it.
+#[gpui::test]
+fn the_escape_that_stops_the_turn_resolves_a_minimized_question(cx: &mut TestAppContext) {
+    let (view, cx) = tab_with_question_keys(cx);
+    #[cfg(unix)]
+    let backend = {
+        let backend = Backend::start(&view, cx);
+        let queue = json!({"steering": ["change course"], "followUp": []});
+        std::fs::write(backend.dir.join("queue.json"), queue.to_string()).unwrap();
+        backend
+    };
+    view.update(cx, |view, cx| {
+        view.transcript.running = true;
+        view.sync_view(cx);
+    });
+    show_select(&view, cx, "Pick one".into(), &["First", "Second"]);
+    cx.simulate_keystrokes("ctrl-shift-m");
+    assert!(drawn(cx, "dialog-strip"));
+    let turn = view.read_with(cx, |view, _| view.turn_since());
+
+    press_escape(cx);
+    assert!(
+        view.read_with(cx, |view, _| view.needs_you()),
+        "the first Esc only arms the stop"
+    );
+    assert!(drawn(cx, "dialog-strip"));
+    assert!(
+        view.read_with(cx, |view, _| view.live.stopping.is_none()),
+        "nothing stops yet"
+    );
+
+    press_escape(cx);
+    assert_eq!(
+        view.read_with(cx, |view, _| view.live.stopping),
+        turn,
+        "the second Esc stops the turn"
+    );
+    assert!(
+        !view.read_with(cx, |view, _| view.needs_you()),
+        "and resolves the folded question"
+    );
+    assert!(!drawn(cx, "dialog-strip"));
+    assert!(!drawn(cx, "extension-dialog"));
+
+    #[cfg(unix)]
+    {
+        backend.settle(&view, cx, |read| read.iter().any(|kind| kind == "abort"));
+        backend.settle(&view, cx, |_| true);
+        let commands = read_commands(&backend);
+        backend.stop(&view, cx);
+        let prompt = commands.iter().find(|c| c["type"] == "prompt");
+        assert_eq!(
+            prompt.map(|c| &c["message"]),
+            Some(&json!("change course")),
+            "the queued message is still sent: {commands:?}"
+        );
+    }
+}
+
 /// Minimize sits in the card's top-right corner, not beside the middle of
 /// a title that wraps.
 #[gpui::test]
