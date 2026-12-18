@@ -203,6 +203,7 @@ struct FirstHostAttempt {
     id: String,
     connection: Weak<Connection>,
     phase: FirstHostPhase,
+    observed_host_publication: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1972,7 +1973,7 @@ async fn serve(
                     }
                 }
                 if !assignment && !run && !daily {
-                    route(fingerprint, &message, cx);
+                    route_from(fingerprint, &message, Some(source), cx);
                 }
             });
         }
@@ -2131,7 +2132,12 @@ fn attached(
 /// Give `message` from the machine to whom it is for: its session list to
 /// the machine, the host's machine list to this computer's, a session's
 /// messages to the tabs following that session.
+#[cfg(test)]
 pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
+    route_from(fingerprint, message, None, cx);
+}
+
+fn route_from(fingerprint: &str, message: &Value, source: Option<&Weak<Connection>>, cx: &mut App) {
     // What this machine's server says of its host.
     if fingerprint == remote_machines::THIS_MACHINE && super::heard_from_this_machine(message, cx) {
         return;
@@ -2157,6 +2163,17 @@ pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
             .try_global::<Remote>()
             .is_some_and(|remote| remote.machines.host.as_deref() == Some(fingerprint));
         if from_host && let Some(list) = wire::parse_machine_list(message) {
+            if list.host
+                && fingerprint == remote_machines::THIS_MACHINE
+                && let Some(source) = source
+                && is_current_connection(fingerprint, source, cx)
+                && let Some(attempt) = cx.global_mut::<Remote>().machines.first_host.as_mut()
+                && std::ptr::eq(source.as_ptr(), attempt.connection.as_ptr())
+            {
+                // Observation, not successful persistence: an old receipt is no safer
+                // even if writing this publication to disk fails.
+                attempt.observed_host_publication = true;
+            }
             heard_list(fingerprint, list, cx);
         }
         return;
@@ -2298,6 +2315,7 @@ fn receive_first_host_result(
     {
         return;
     }
+    let observed_host_publication = attempt.observed_host_publication;
     // A snapshot supersedes this machine's earlier hello, but must not
     // overwrite a different host discovered while the attempt was pending.
     if role.host {
@@ -2317,7 +2335,11 @@ fn receive_first_host_result(
         return;
     }
     let was_host = role.host;
-    heard_list(fingerprint, role, cx);
+    // A receipt may predate an observed publication; don't replace it with the
+    // receipt. Non-host snapshots still carry a role change that must be applied.
+    if !was_host || !observed_host_publication {
+        heard_list(fingerprint, role, cx);
+    }
     let machines = &mut cx.global_mut::<Remote>().machines;
     machines.first_host = None;
     if was_host
@@ -2685,6 +2707,7 @@ pub fn make_host(fingerprint: &str, cx: &mut App) -> Result<(), String> {
             id: id.clone(),
             connection: Arc::downgrade(&connection),
             phase: FirstHostPhase::Apply,
+            observed_host_publication: false,
         });
         // A send failure can still mean the server received the request.
         let result = send_first_host_apply(

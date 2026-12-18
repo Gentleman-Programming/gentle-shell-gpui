@@ -1339,6 +1339,41 @@ mod host_role {
         assert_eq!(saved(&scratch), vec![known]);
     }
 
+    #[gpui_kit::test]
+    fn windows_first_host_current_receipt_without_list_is_adopted(cx: &mut TestAppContext) {
+        let scratch = Scratch::new("windows-first-host-current-receipt");
+        start(&scratch, cx);
+        let key = remote_machines::THIS_MACHINE;
+        let hello = json!({"type":"hello", "version":1, "os":"windows", "firstHostRecovery":true});
+        let (initial, requests) = recorded();
+        cx.update(|cx| {
+            super::super::super::serve_machine(
+                Saved::this_machine(),
+                initial,
+                &hello,
+                Vec::new(),
+                cx,
+            )
+        });
+        save_machines(&scratch, &[]);
+        cx.update(|cx| make_host(key, cx)).unwrap();
+        let apply = sent(&requests, "first_host_apply").unwrap();
+        let (connection, peer) = recovery_peer();
+        cx.update(|cx| super::super::super::machines::reconnect(key, Some(connection), &hello, cx));
+        let resolve = recovery_message(&peer, "first_host_resolve", cx);
+        assert_eq!(resolve["key"], apply["key"]);
+        let other = Other::new(&scratch, "receipt-far");
+        let far = Saved {
+            name: "far".into(),
+            host: "127.0.0.1".into(),
+            port: other.port,
+            fingerprint: other.host.identity().fingerprint(),
+        };
+        peer.send(&json!({"type":"first_host_result", "id":resolve["id"], "key":resolve["key"], "outcome":"applied", "role":{"type":"machines", "host":true, "hostMoved":null, "machines":[far]}})).unwrap();
+        recovery_message(&peer, "machines", cx);
+        assert_eq!(saved(&scratch), vec![far]);
+    }
+
     /// An applied receipt is historical evidence, not a current role snapshot.
     #[gpui_kit::test]
     fn windows_first_host_applied_before_role_sync_does_not_allow_another_promotion(
@@ -1481,6 +1516,102 @@ mod host_role {
     }
 
     #[gpui_kit::test]
+    fn windows_first_host_newer_list_survives_stale_receipt(cx: &mut TestAppContext) {
+        for replace_connection in [false, true] {
+            let scratch = Scratch::new("windows-first-host-newer-list");
+            start(&scratch, cx);
+            let key = remote_machines::THIS_MACHINE;
+            let hello =
+                json!({"type":"hello", "version":1, "os":"windows", "firstHostRecovery":true});
+            let (connection, requests) = recorded();
+            cx.update(|cx| {
+                super::super::super::serve_machine(
+                    Saved::this_machine(),
+                    connection,
+                    &hello,
+                    Vec::new(),
+                    cx,
+                )
+            });
+            save_machines(&scratch, &[]);
+            cx.update(|cx| make_host(key, cx)).unwrap();
+            let apply = sent(&requests, "first_host_apply").unwrap();
+            let (connection, peer) = recovery_peer();
+            let host_hello = json!({"type":"hello", "version":1, "os":"windows", "host":true, "firstHostRecovery":true});
+            cx.update(|cx| {
+                super::super::super::machines::reconnect(key, Some(connection), &host_hello, cx)
+            });
+            let resolve = recovery_message(&peer, "first_host_resolve", cx);
+            assert_eq!(resolve["key"], apply["key"]);
+            recovery_message(&peer, "machines", cx);
+            let other = Other::new(&scratch, "newer-list-far");
+            let far = Saved {
+                name: "far".into(),
+                host: "127.0.0.1".into(),
+                port: other.port,
+                fingerprint: other.host.identity().fingerprint(),
+            };
+            let removed = Saved {
+                name: "removed".into(),
+                host: "127.0.0.1".into(),
+                port: other.port,
+                fingerprint: "removed".into(),
+            };
+            peer.send(&json!({"type":"machines", "host":true, "hostMoved":null, "machines":[far]}))
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while saved(&scratch) != vec![far.clone()] {
+                tick(cx);
+                assert!(Instant::now() < deadline, "newer list not adopted");
+            }
+            cx.update(super::super::super::retry_first_host);
+            let same_connection_retry = recovery_message(&peer, "first_host_resolve", cx);
+            assert_eq!(same_connection_retry["key"], resolve["key"]);
+            let retired_source =
+                cx.update(|cx| super::super::super::machines::test_connection(key, cx));
+            let (current, retry) = if replace_connection {
+                let (connection, current) = recovery_peer();
+                cx.update(|cx| {
+                    super::super::super::machines::reconnect(key, Some(connection), &host_hello, cx)
+                });
+                let retry = recovery_message(&current, "first_host_resolve", cx);
+                assert_eq!(retry["key"], same_connection_retry["key"]);
+                recovery_message(&current, "machines", cx);
+                (current, retry)
+            } else {
+                (peer, same_connection_retry)
+            };
+            let receipt = json!({"type":"first_host_result", "id":retry["id"], "key":retry["key"], "outcome":"applied", "role":{"type":"machines", "host":true, "hostMoved":null, "machines":[removed]}});
+            if replace_connection {
+                cx.update(|cx| {
+                    super::super::super::machines::test_first_host_result(
+                        key,
+                        &retired_source,
+                        &receipt,
+                        cx,
+                    )
+                });
+                assert_eq!(saved(&scratch), vec![far.clone()]);
+            }
+            let before = cx.update(|cx| get(cx).unwrap().adds());
+            recovery_guarded(cx, before);
+            current.send(&receipt).unwrap();
+            recovery_message(&current, "machines", cx);
+            assert_eq!(
+                saved(&scratch),
+                vec![far.clone()],
+                "stale receipt replaced newer list before refresh"
+            );
+            cx.update(|cx| rename_machine(&far.fingerprint, "edited", cx))
+                .unwrap();
+            let put = recovery_message(&current, "put_machines", cx);
+            let mut edited = far;
+            edited.name = "edited".into();
+            assert_eq!(put["machines"], json!([edited]));
+        }
+    }
+
+    #[gpui_kit::test]
     fn windows_first_host_applied_non_host_snapshot_settles_attempt(cx: &mut TestAppContext) {
         let scratch = Scratch::new("windows-first-host-applied-non-host");
         start(&scratch, cx);
@@ -1508,6 +1639,8 @@ mod host_role {
         assert_eq!(resolve["key"], apply["key"]);
         assert_eq!(host(cx).as_deref(), Some(key));
         recovery_message(&peer, "machines", cx); // Host hello's initial list request.
+        peer.send(&json!({"type":"machines", "host":true, "hostMoved":null, "machines":[]}))
+            .unwrap();
         peer.send(&json!({"type":"first_host_result", "id":resolve["id"], "key":resolve["key"], "outcome":"applied", "role":{"type":"machines", "host":false, "hostMoved":null, "machines":[]}})).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
