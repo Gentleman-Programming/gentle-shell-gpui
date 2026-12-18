@@ -243,7 +243,7 @@ fn opening_a_session_shows_its_snapshot_then_its_events(cx: &mut TestAppContext)
     let scratch = Scratch::new("tabs-open");
     let (machine, _other, server, cx) = paired(&scratch, vec![session(SESSION, "agent")], cx);
     let tab = remote_tab(&scratch, &machine, cx);
-    assert_eq!(tab.read_with(cx, |tab, _| tab.title()), "agent · studio");
+    assert_eq!(tab.read_with(cx, |tab, cx| tab.title(cx)), "agent · studio");
 
     until(cx, "the snapshot", |cx| {
         named(&tab, cx).as_deref() == Some("hello")
@@ -368,6 +368,36 @@ fn a_lost_connection_shows_reconnecting_and_reattaches_with_a_fresh_snapshot(
         vec![json!({"type": "attach", "session": SESSION, "historyPaging": true})]
     );
     assert_eq!(named(&tab, cx).as_deref(), Some("hello"));
+}
+
+/// Named after their folder, a remote tab says the folder its session runs
+/// in on its machine, then the label a person gave it once its server lists
+/// one; what its conversation is called never wins.
+#[gpui_kit::test]
+fn named_after_its_folder_a_remote_tab_shows_its_label_else_its_folder(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("tabs-folder-names");
+    let listed = SessionInfo {
+        cwd: Some("/work/issue-871".into()),
+        ..session(SESSION, "Fix the build")
+    };
+    let (machine, _other, server, cx) = paired(&scratch, vec![listed.clone()], cx);
+    cx.update(|_, cx| {
+        cx.set_global(crate::features::workspace::agent_names::Choice(
+            gentle_core::workspaces::AgentNames::Folder,
+        ))
+    });
+    let tab = remote_tab(&scratch, &machine, cx);
+    until(cx, "the folder", |cx| {
+        tab.read_with(cx, |tab, cx| tab.title(cx)) == "issue-871 · studio"
+    });
+
+    server.send(wire::sessions(&[SessionInfo {
+        label: Some("reviewer".into()),
+        ..listed
+    }]));
+    until(cx, "the label", |cx| {
+        tab.read_with(cx, |tab, cx| tab.title(cx)) == "reviewer · studio"
+    });
 }
 
 #[gpui_kit::test]
@@ -546,4 +576,150 @@ fn a_reconnect_still_attaches_when_the_peer_never_answers_list(cx: &mut TestAppC
         !server.seen("attach", cx).is_empty() && !tab.read_with(cx, |tab, _| tab.reconnecting())
     });
     assert_eq!(server.seen("attach", cx), vec![wire::paged_attach(SESSION)]);
+}
+
+/// Named after its folder, a remote tab whose label a person takes away
+/// while its machine is unreachable says its folder, not the label its
+/// machine still lists; the machine is told once it is back.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn a_label_taken_away_while_its_machine_is_away_reaches_it_when_back(cx: &mut TestAppContext) {
+    use gentle_core::remote_machines::SshAddress;
+    use pi_rpc::remote::Stream;
+
+    let scratch = Scratch::new("tabs-pending-label");
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+        cx.set_global(crate::features::workspace::agent_names::Choice(
+            gentle_core::workspaces::AgentNames::Folder,
+        ));
+    });
+    scratch.start(cx);
+    let pair = || {
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        (
+            Connection::plain(Stream::Unix(ours), "app".into()).unwrap(),
+            Connection::plain(Stream::Unix(theirs), "server".into()).unwrap(),
+        )
+    };
+    let saved = super::super::SavedMachine::over_ssh(&SshAddress::parse("ssh://me@box").unwrap());
+    let (key, name) = (saved.fingerprint.clone(), saved.name.clone());
+    let hello = json!({"type": "hello", "version": 1, "labels": true});
+    let listed = SessionInfo {
+        cwd: Some("/work/issue-871".into()),
+        label: Some("reviewer".into()),
+        ..session(SESSION, "Fix the build")
+    };
+    let (app, _server) = pair();
+    cx.update(|cx| super::super::serve_machine(saved, app, &hello, vec![listed.clone()], cx));
+    let (_root, cx) = cx.add_window_view(|window, cx| {
+        let blank = cx.new(|_| Blank);
+        gpui_kit::base::Root::new(blank, window, cx)
+    });
+    // Unreachable: its sessions stay as last listed.
+    cx.update(|_, cx| super::super::reconnect(&key, None, &hello, cx));
+    let at = SessionRef {
+        machine: key.clone(),
+        machine_name: name.clone(),
+        session: SESSION.into(),
+        title: "Fix the build".into(),
+    };
+    let dir = scratch.0.clone();
+    let tab = cx.update(|window, cx| {
+        cx.new(|cx| {
+            let mut tab = SessionView::new_remote(dir, at, window, cx);
+            tab.ensure_started(window, cx);
+            tab
+        })
+    });
+    let title = |cx: &mut VisualTestContext| tab.read_with(cx, |tab, cx| tab.title(cx));
+    assert_eq!(title(cx), format!("reviewer · {name}"));
+    tab.update(cx, |tab, cx| tab.name_by_person("issue-871".into(), cx));
+    assert_eq!(title(cx), format!("issue-871 · {name}"));
+
+    let (app, theirs) = pair();
+    let server = Server::serve(theirs, vec![listed]);
+    cx.update(|_, cx| super::super::reconnect(&key, Some(app), &hello, cx));
+    assert_eq!(
+        server.next("label", cx),
+        json!({"type": "label", "session": SESSION, "label": null})
+    );
+}
+
+/// Named after its folder, a remote tab whose label its machine already
+/// has follows the rename and the clear another client makes; its own
+/// rename shows at once, before its machine lists it back.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn a_remote_tab_follows_the_label_another_client_gives_or_clears(cx: &mut TestAppContext) {
+    use gentle_core::remote_machines::SshAddress;
+    use pi_rpc::remote::Stream;
+
+    let scratch = Scratch::new("tabs-second-client");
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+        cx.set_global(crate::features::workspace::agent_names::Choice(
+            gentle_core::workspaces::AgentNames::Folder,
+        ));
+    });
+    scratch.start(cx);
+    let pair = || {
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        (
+            Connection::plain(Stream::Unix(ours), "app".into()).unwrap(),
+            Connection::plain(Stream::Unix(theirs), "server".into()).unwrap(),
+        )
+    };
+    let saved = super::super::SavedMachine::over_ssh(&SshAddress::parse("ssh://me@box").unwrap());
+    let (key, name) = (saved.fingerprint.clone(), saved.name.clone());
+    let hello = json!({"type": "hello", "version": 1, "labels": true});
+    let listed = |label: Option<&str>| SessionInfo {
+        cwd: Some("/work/issue-871".into()),
+        label: label.map(str::to_string),
+        ..session(SESSION, "Fix the build")
+    };
+    let (app, _first) = pair();
+    cx.update(|cx| super::super::serve_machine(saved, app, &hello, vec![listed(None)], cx));
+    let (_root, cx) = cx.add_window_view(|window, cx| {
+        let blank = cx.new(|_| Blank);
+        gpui_kit::base::Root::new(blank, window, cx)
+    });
+    let (app, theirs) = pair();
+    let server = Server::serve(theirs, vec![listed(None)]);
+    cx.update(|_, cx| super::super::reconnect(&key, Some(app), &hello, cx));
+    let at = SessionRef {
+        machine: key,
+        machine_name: name.clone(),
+        session: SESSION.into(),
+        title: "Fix the build".into(),
+    };
+    let dir = scratch.0.clone();
+    let tab = cx.update(|window, cx| {
+        cx.new(|cx| {
+            let mut tab = SessionView::new_remote(dir, at, window, cx);
+            tab.ensure_started(window, cx);
+            tab
+        })
+    });
+    let title = |cx: &mut VisualTestContext| tab.read_with(cx, |tab, cx| tab.title(cx));
+    until(cx, "the snapshot", |cx| named(&tab, cx).is_some());
+    tab.update(cx, |tab, cx| tab.name_by_person("reviewer".into(), cx));
+    assert_eq!(title(cx), format!("reviewer · {name}"));
+    assert_eq!(
+        server.next("label", cx),
+        json!({"type": "label", "session": SESSION, "label": "reviewer"})
+    );
+
+    server.send(wire::sessions(&[listed(Some("debugger"))]));
+    until(cx, "the other client's label", |cx| {
+        title(cx) == format!("debugger · {name}")
+    });
+    server.send(wire::sessions(&[listed(None)]));
+    until(cx, "the other client's clear", |cx| {
+        title(cx) == format!("issue-871 · {name}")
+    });
 }

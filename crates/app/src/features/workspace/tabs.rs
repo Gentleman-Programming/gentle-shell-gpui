@@ -28,11 +28,12 @@ impl Workspace {
         else {
             return;
         };
-        if self.panes.get(&pane).is_none_or(|p| p.session.is_none()) {
+        let Some(session) = self.panes.get(&pane).and_then(|p| p.session.clone()) else {
             return;
-        }
+        };
         self.finish_tab_rename(false, window, cx);
-        let title = self.pane_title(pane).to_string();
+        // Its name, without the " · <machine>" a remote tab's title adds.
+        let title = session.read(cx).name(cx);
         let len = title.len();
         let input = cx.new(|cx| InputState::new(window, cx).default_value(title));
         let subscription = cx.subscribe_in(
@@ -68,7 +69,8 @@ impl Workspace {
     }
 
     /// Close the tab's name field; with `commit`, a changed non-empty name
-    /// becomes the session's name (RPC `set_session_name`).
+    /// becomes the tab's label and the session's name (RPC
+    /// `set_session_name`).
     pub(super) fn finish_tab_rename(
         &mut self,
         commit: bool,
@@ -91,10 +93,10 @@ impl Workspace {
         }
         if commit
             && !name.is_empty()
-            && name != pane.title
             && let Some(session) = pane.session.clone()
+            && name != session.read(cx).name(cx)
         {
-            session.update(cx, |s, cx| s.rename(name, cx));
+            session.update(cx, |s, cx| s.name_by_person(name, cx));
         }
     }
 

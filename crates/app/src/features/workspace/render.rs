@@ -1295,6 +1295,7 @@ pub(super) mod tests {
                 pinned: false,
                 state: TabState::Unbuilt(SavedTab {
                     layout: PaneTree::Leaf(SavedPane {
+                        label: None,
                         kind: PaneKind::Terminal,
                         cwd: std::env::temp_dir(),
                         path: None,

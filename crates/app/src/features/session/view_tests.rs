@@ -8993,3 +8993,22 @@ fn model_picker_keys_need_the_tab_focused(cx: &mut TestAppContext) {
         "its own Esc closes it"
     );
 }
+
+/// Named after its folder, a tab started in the home folder says that
+/// folder's name (as a restored tab and its machine's rows do), not `~`;
+/// renaming it to that name takes its label away.
+#[gpui::test]
+fn named_after_its_folder_a_tab_in_the_home_folder_says_its_name(cx: &mut TestAppContext) {
+    let home = dirs::home_dir().expect("a home folder");
+    let name = home.file_name().unwrap().to_string_lossy().into_owned();
+    let (view, cx) = tab_in(cx, home);
+    cx.update(|_, cx| {
+        cx.set_global(crate::features::workspace::agent_names::Choice(
+            gentle_core::workspaces::AgentNames::Folder,
+        ))
+    });
+    assert_eq!(view.read_with(cx, |view, cx| view.title(cx)), name);
+
+    view.update(cx, |view, cx| view.name_by_person(name.clone(), cx));
+    assert!(view.read_with(cx, |view, _| view.label().is_none()));
+}

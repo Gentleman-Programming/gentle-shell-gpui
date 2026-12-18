@@ -37,7 +37,8 @@ type Listed = (
     SavedMachine,
     MachineState,
     usize,
-    Vec<(String, String, Option<SessionStatus>)>,
+    // Each session's id, its conversation's title, the name its row shows.
+    Vec<(String, String, String, Option<SessionStatus>)>,
     Vec<(PaneId, SharedString)>,
     bool,
     Vec<TerminalInfo>,
@@ -96,8 +97,18 @@ impl Workspace {
                 let sessions: Vec<_> = machine
                     .sessions
                     .iter()
-                    .filter(|info| named || found(&info.title))
-                    .map(|info| (info.id.clone(), info.title.clone(), machine.status(info)))
+                    .filter(|info| {
+                        // Its title, or the name its row shows.
+                        named || found(&info.title) || found(&machine.shown_title(info, cx))
+                    })
+                    .map(|info| {
+                        (
+                            info.id.clone(),
+                            info.title.clone(),
+                            machine.shown_title(info, cx),
+                            machine.status(info),
+                        )
+                    })
                     .collect();
                 let fingerprint = machine.saved.fingerprint.as_str();
                 let open = open_terminals
@@ -209,15 +220,21 @@ impl Workspace {
                     .debug_selector(|| "machine-no-sessions".into()),
                 );
             }
-            for (n, (id, title, status)) in sessions.into_iter().enumerate() {
+            for (n, (id, title, shown, status)) in sessions.into_iter().enumerate() {
                 let at = SessionRef {
                     machine: saved.fingerprint.clone(),
                     machine_name: saved.name.clone(),
                     session: id,
                     title,
                 };
-                guide =
-                    guide.child(self.remote_session_row(format!("{ix}-{n}"), at, status, None, cx));
+                guide = guide.child(self.remote_session_row(
+                    format!("{ix}-{n}"),
+                    at,
+                    shown,
+                    status,
+                    None,
+                    cx,
+                ));
             }
             for (pane, title) in open {
                 guide = guide.child(
@@ -313,7 +330,7 @@ impl Workspace {
                     machine: here.saved.fingerprint.clone(),
                     machine_name: here.saved.name.clone(),
                     session: info.id.clone(),
-                    title: info.title.clone(),
+                    title: here.shown_title(info, cx),
                 },
                 status: here.status(info),
                 cwd: info.cwd.clone(),
@@ -439,6 +456,7 @@ impl Workspace {
         self.remote_session_row(
             format!("here-{}", d.at.session),
             d.at.clone(),
+            d.at.title.clone(),
             d.status.clone(),
             Some(d.cwd.as_deref().unwrap_or_default()),
             cx,
@@ -813,11 +831,13 @@ impl Workspace {
     /// follows it, with what its agent does (working, waiting for you,
     /// stopped). A click shows that tab, or opens one; its × ends the
     /// session on that machine. One of this machine's, detached (`folder`:
-    /// where it runs), shows it has no tab.
+    /// where it runs), shows it has no tab. It reads `name`; `at` keeps what
+    /// the conversation is called, for the tab it opens.
     fn remote_session_row(
         &self,
         key: String,
         at: SessionRef,
+        name: String,
         status: Option<SessionStatus>,
         folder: Option<&str>,
         cx: &mut Context<Self>,
@@ -832,8 +852,8 @@ impl Workspace {
             .map(|status| format!(" · {}", status.detail))
             .unwrap_or_default();
         let named = match folder.filter(|folder| !folder.is_empty()) {
-            Some(folder) => format!("{}{what}\n{folder}", at.title),
-            None => format!("{}{what}", at.title),
+            Some(folder) => format!("{name}{what}\n{folder}"),
+            None => format!("{name}{what}"),
         };
         let tip: SharedString = language::text(
             cx,
@@ -854,21 +874,19 @@ impl Workspace {
             Some(Tone::Asleep) => Some(super::asleep_agent_status()),
             Some(Tone::Quiet) | None => None,
         };
-        let title = at.title.clone();
         let close_tip: SharedString = match folder {
-            Some(_) => {
-                language::text(cx, "workspace.sidebar.detached_stop").replace("{}", &at.title)
-            }
+            Some(_) => language::text(cx, "workspace.sidebar.detached_stop").replace("{}", &name),
             None => language::text(cx, "workspace.machines.session_end")
-                .replace("{title}", &at.title)
+                .replace("{title}", &name)
                 .replace("{machine}", &at.machine_name),
         }
         .into();
         let (machine, session) = (at.machine.clone(), at.session.clone());
         h_flex()
             .id(SharedString::from(format!("sidebar-remote-session-{key}")))
+            .debug_selector(|| "sidebar-remote-session".into())
             .role(Role::Button)
-            .aria_label(title.clone())
+            .aria_label(name.clone())
             .aria_toggled(shown.into())
             .flex_none()
             .w_full()
@@ -903,7 +921,7 @@ impl Workspace {
                     .truncate()
                     .text_size(rems(ui::SIDEBAR_TEXT_SIZE / 16.))
                     .text_color(if open { ui::fg() } else { ui::muted() })
-                    .child(title),
+                    .child(name),
             )
             .children(indicator)
             .child(
@@ -2788,6 +2806,7 @@ mod tests {
             pinned: false,
             state: TabState::Unbuilt(SavedTab {
                 layout: PaneTree::Leaf(SavedPane {
+                    label: None,
                     kind: PaneKind::Agent,
                     cwd: root.to_path_buf(),
                     path: None,
@@ -2948,6 +2967,188 @@ mod tests {
         assert_eq!(
             detached(&mut cx),
             [("kept".to_string(), Placement::Workspace(0))]
+        );
+    }
+
+    /// Renaming a remote tab named after its folder edits the name it shows
+    /// before " · <machine>", and what the person types is its label alone.
+    #[gpui_kit::test]
+    fn renaming_a_remote_tab_edits_its_name_without_its_machine(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-remote-rename-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let root = scratch.0.join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        cx.update(|cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+            cx.set_global(crate::features::workspace::agent_names::Choice(
+                gentle_core::workspaces::AgentNames::Folder,
+            ));
+        });
+        let (workspace, mut cx) = drawn_workspace(cx, Space::new("app".into(), root), 1280., 1.);
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        cx.update(|_, cx| remote::load(Some(store), Some(dir), false, cx));
+        let saved = SavedMachine::over_ssh(&SshAddress::parse("ssh://me@box").unwrap());
+        let machine = saved.name.clone();
+        let at = SessionRef {
+            machine: saved.fingerprint.clone(),
+            machine_name: saved.name.clone(),
+            session: "far".into(),
+            title: "Fix the build".into(),
+        };
+        let (connection, _received) = recorded();
+        let sessions = vec![SessionInfo {
+            cwd: Some("/work/project".into()),
+            label: Some("reviewer".into()),
+            ..SessionInfo::named("far", "Fix the build")
+        }];
+        let hello = serde_json::json!({"type": "hello", "version": 1, "labels": true});
+        cx.update(|_, cx| remote::serve_machine(saved, connection, &hello, sessions, cx));
+        let field = cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.on_open_remote_session(&remote::OpenSession(at), window, cx);
+                let index = ws.spaces[0].active;
+                ws.start_tab_rename(index, window, cx);
+                ws.renaming.as_ref().unwrap().input.clone()
+            })
+        });
+        assert_eq!(
+            cx.update(|_, cx| field.read(cx).value().to_string()),
+            "reviewer"
+        );
+
+        cx.update(|window, cx| {
+            field.update(cx, |state, cx| state.set_value("reviewer2", window, cx));
+            workspace.update(cx, |ws, cx| ws.finish_tab_rename(true, window, cx));
+        });
+        let title = cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                let pane = ws.focused_pane().unwrap();
+                ws.panes[&pane].session.clone().unwrap().read(cx).title(cx)
+            })
+        });
+        assert_eq!(title, format!("reviewer2 · {machine}"));
+    }
+
+    /// Opened from its row under Machines while agents are named after their
+    /// folder, another machine's session still knows what its conversation
+    /// is called: naming them after their conversation then names the tab so.
+    #[gpui_kit::test]
+    fn a_session_opened_from_machines_keeps_its_conversations_title(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-row-title-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let root = scratch.0.join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        let names = |names| crate::features::workspace::agent_names::Choice(names);
+        cx.update(|cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+            cx.set_global(names(gentle_core::workspaces::AgentNames::Folder));
+        });
+        let mut space = Space::new("app".into(), root);
+        space.sidebar_expanded = true;
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        let saved = SavedMachine::over_ssh(&SshAddress::parse("ssh://me@box").unwrap());
+        let machine = saved.name.clone();
+        let (connection, _received) = recorded();
+        let sessions = vec![SessionInfo {
+            cwd: Some("/work/project".into()),
+            ..SessionInfo::named("far", "Fix build")
+        }];
+        let hello = serde_json::json!({"type": "hello", "version": 1, "labels": true});
+        cx.update(|window, cx| {
+            remote::load(Some(store), Some(dir), false, cx);
+            remote::serve_machine(saved, connection, &hello, sessions, cx);
+            workspace.update(cx, |ws, cx| {
+                ws.set_tab_layout(super::super::super::TabLayout::Vertical, cx)
+            });
+            let _ = window.draw(cx);
+        });
+        let row = cx
+            .debug_bounds("sidebar-remote-session")
+            .expect("the session's row")
+            .center();
+        cx.simulate_click(row, gpui_kit::Modifiers::none());
+        cx.run_until_parked();
+        let title = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|_, cx| {
+                workspace.update(cx, |ws, cx| {
+                    let pane = ws.focused_pane().unwrap();
+                    ws.panes[&pane].session.clone().unwrap().read(cx).title(cx)
+                })
+            })
+        };
+        assert_eq!(title(&mut cx), format!("project · {machine}"));
+
+        cx.update(|_, cx| cx.set_global(names(gentle_core::workspaces::AgentNames::Conversation)));
+        assert_eq!(title(&mut cx), format!("Fix build · {machine}"));
+    }
+
+    /// Named after its folder, another machine's session takes the folder's
+    /// name as that machine's system reads its path: a backslash is part of
+    /// a name on Linux, a separator on Windows.
+    #[gpui_kit::test]
+    fn a_remote_folder_is_named_by_its_machines_path_rules(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-remote-folder-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let root = scratch.0.join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        cx.update(|cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+            cx.set_global(crate::features::workspace::agent_names::Choice(
+                gentle_core::workspaces::AgentNames::Folder,
+            ));
+        });
+        let (workspace, mut cx) = drawn_workspace(cx, Space::new("app".into(), root), 1280., 1.);
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        cx.update(|_, cx| remote::load(Some(store), Some(dir), false, cx));
+        let opened = |host: &str, os: &str, cwd: &str, cx: &mut gpui_kit::VisualTestContext| {
+            let saved =
+                SavedMachine::over_ssh(&SshAddress::parse(&format!("ssh://me@{host}")).unwrap());
+            let at = SessionRef {
+                machine: saved.fingerprint.clone(),
+                machine_name: saved.name.clone(),
+                session: "far".into(),
+                title: "Fix the build".into(),
+            };
+            let (connection, received) = recorded();
+            let sessions = vec![SessionInfo {
+                cwd: Some(cwd.into()),
+                ..SessionInfo::named("far", "Fix the build")
+            }];
+            let hello = serde_json::json!({"type": "hello", "version": 1, "os": os});
+            cx.update(|window, cx| {
+                remote::serve_machine(saved, connection, &hello, sessions, cx);
+                workspace.update(cx, |ws, cx| {
+                    ws.on_open_remote_session(&remote::OpenSession(at), window, cx);
+                    let pane = ws.focused_pane().unwrap();
+                    let title = ws.panes[&pane].session.clone().unwrap().read(cx).name(cx);
+                    (title, received)
+                })
+            })
+            .0
+        };
+        assert_eq!(
+            opened("linux-box", "linux", "/home/me/weird\\name", &mut cx),
+            "weird\\name"
+        );
+        assert_eq!(
+            opened("windows-box", "windows", "C:\\dev\\gsg-issue-871", &mut cx),
+            "gsg-issue-871"
         );
     }
 
@@ -3471,6 +3672,7 @@ mod tests {
             pinned: false,
             state: TabState::Unbuilt(SavedTab {
                 layout: PaneTree::Leaf(SavedPane {
+                    label: None,
                     kind: PaneKind::Agent,
                     cwd: root.clone(),
                     path: None,
@@ -4177,6 +4379,7 @@ mod tests {
             pinned: false,
             state: TabState::Unbuilt(SavedTab {
                 layout: PaneTree::Leaf(SavedPane {
+                    label: None,
                     kind: PaneKind::Agent,
                     cwd: root.clone(),
                     path: None,
@@ -4573,6 +4776,7 @@ mod tests {
             pinned: false,
             state: TabState::Unbuilt(SavedTab {
                 layout: PaneTree::Leaf(SavedPane {
+                    label: None,
                     kind: PaneKind::Agent,
                     cwd: root.clone(),
                     path: None,
@@ -4681,6 +4885,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let agent = || {
             PaneTree::Leaf(SavedPane {
+                label: None,
                 kind: PaneKind::Agent,
                 cwd: root.clone(),
                 path: None,
@@ -4985,6 +5190,7 @@ mod tests {
             pinned: false,
             state: TabState::Unbuilt(SavedTab {
                 layout: PaneTree::Leaf(SavedPane {
+                    label: None,
                     kind: PaneKind::Agent,
                     cwd: root.clone(),
                     path: None,

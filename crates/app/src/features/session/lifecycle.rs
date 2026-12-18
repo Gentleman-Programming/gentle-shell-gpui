@@ -635,12 +635,16 @@ impl SessionView {
                             cx,
                         )
                     });
+                    let mut created = false;
                     let started = match asked {
                         Err(_) => return,
                         Ok(Err(why)) => Err(local_agent_error(ServerTrouble::Down(&why))),
-                        Ok(Ok(answer)) => match answer.recv().await {
-                            Ok(started) => started
-                                .map_err(|why| local_agent_error(ServerTrouble::Refused(&why))),
+                        Ok(Ok((answer, new))) => match answer.recv().await {
+                            Ok(started) => {
+                                created = new;
+                                started
+                                    .map_err(|why| local_agent_error(ServerTrouble::Refused(&why)))
+                            }
                             Err(_) => Err(local_agent_error(ServerTrouble::Down(
                                 "its connection closed",
                             ))),
@@ -659,15 +663,17 @@ impl SessionView {
                     };
                     let followed = this.update(cx, |this, cx| {
                         this.served = Some(id.clone());
-                        crate::features::remote::follow(
-                            &crate::features::remote::SessionRef {
-                                machine: gentle_core::remote_machines::THIS_MACHINE.into(),
-                                machine_name: "This machine".into(),
-                                session: id,
-                                title,
-                            },
-                            cx,
-                        )
+                        let at = crate::features::remote::SessionRef {
+                            machine: gentle_core::remote_machines::THIS_MACHINE.into(),
+                            machine_name: "This machine".into(),
+                            session: id,
+                            title,
+                        };
+                        // As the server answered: a new session there gets
+                        // the tab's label; one it ran already lists the
+                        // newest (another client may have renamed it).
+                        this.reconcile_label(created, cx);
+                        crate::features::remote::follow(&at, cx)
                     });
                     match followed {
                         Err(_) => return,
@@ -2089,6 +2095,348 @@ mod tests {
         };
         assert_eq!(reopen("closed", vec![closed]), ["attach closed"]);
         assert_eq!(reopen("closed", Vec::new()), ["open"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A tab that follows a session this machine's server already runs (one
+    /// restored with the workspace, one opened from its row) takes the
+    /// label the server lists, which may be newer than the tab's (another
+    /// client renamed it), instead of telling the server its own.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_tab_following_a_served_session_takes_its_listed_label(cx: &mut gpui::TestAppContext) {
+        use pi_rpc::remote::relay::SessionInfo;
+        use std::io::BufRead as _;
+
+        if crate::features::workspace::isolated_with_shell(
+            "features::session::lifecycle::tests::a_tab_following_a_served_session_takes_its_listed_label",
+            false,
+        ) {
+            return;
+        }
+        let dir = temp_dir("listed-label");
+        cx.executor().allow_parking();
+        let (view, cx) = tab_on(&dir.join("gentle-shell"), cx);
+        cx.update(|_, cx| crate::features::remote::load(None, None, false, cx));
+        // The tab's label after it follows `served`, whose server lists it
+        // as "newer", and the labels it sent the server.
+        let follow = |label: Option<&str>, cx: &mut gpui::VisualTestContext| {
+            let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+            let connection = pi_rpc::remote::Connection::plain(
+                pi_rpc::remote::Stream::Unix(ours),
+                "this machine".into(),
+            )
+            .unwrap();
+            let (sent, received) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                for line in std::io::BufReader::new(theirs).lines() {
+                    let Ok(line) = line else { break };
+                    let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else {
+                        continue;
+                    };
+                    if ["attach", "label"].contains(&message["type"].as_str().unwrap_or_default()) {
+                        let _ = sent.send(message);
+                    }
+                }
+            });
+            let listed = SessionInfo {
+                label: Some("newer".into()),
+                ..SessionInfo::named("served", "served")
+            };
+            cx.update(|_, cx| {
+                crate::features::remote::serve_this_machine(connection, vec![listed], cx)
+            });
+            view.update_in(cx, |view, window, cx| {
+                view.runs_on = Some(gentle_core::backend::Backend::Local);
+                view.set_label(label.map(str::to_string), cx);
+                view.follow_served(Some("served".into()));
+                view.start(window, cx);
+            });
+            let mut asked = Vec::new();
+            within(|| {
+                cx.run_until_parked();
+                asked.extend(received.try_iter());
+                asked.iter().any(|sent| sent["type"] == "attach")
+            });
+            let labels: Vec<_> = asked
+                .into_iter()
+                .filter(|sent| sent["type"] == "label")
+                .collect();
+            let label = view.read_with(cx, |view, _| view.label().map(str::to_string));
+            (label, labels)
+        };
+
+        assert_eq!(
+            follow(Some("older"), cx),
+            (Some("newer".into()), Vec::new())
+        );
+        assert_eq!(follow(None, cx), (Some("newer".into()), Vec::new()));
+
+        // Taken away while the server was down: the server is told, and the
+        // tab keeps none.
+        cx.update(|_, cx| {
+            crate::features::remote::set_this_machine(
+                crate::features::remote::MachineState::Unreachable("down".into()),
+                cx,
+            )
+        });
+        view.update(cx, |view, cx| {
+            let folder = gentle_core::workspaces::folder_name(&view.cwd);
+            view.name_by_person(folder, cx);
+        });
+        let cleared = serde_json::json!({"type": "label", "session": "served", "label": null});
+        assert_eq!(follow(None, cx), (None, vec![cleared]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// This machine's server, played over a socket pair and read as the
+    /// app reads its own: `list` gets `sessions`, and `open` lists the new
+    /// session `fresh` (with no label yet) before saying it opened. What
+    /// the app sends comes on the receiver; the connection sends the
+    /// server's own news.
+    #[cfg(unix)]
+    fn play_this_machine(
+        sessions: Vec<pi_rpc::remote::relay::SessionInfo>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> (
+        std::sync::Arc<pi_rpc::remote::Connection>,
+        std::sync::mpsc::Receiver<serde_json::Value>,
+    ) {
+        use pi_rpc::remote::{Connection, Stream, relay};
+
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let app = Connection::plain(Stream::Unix(ours), "this machine".into()).unwrap();
+        let server =
+            std::sync::Arc::new(Connection::plain(Stream::Unix(theirs), "app".into()).unwrap());
+        let (sent, received) = std::sync::mpsc::channel();
+        let incoming = server.incoming();
+        let answering = server.clone();
+        std::thread::spawn(move || {
+            while let Ok(message) = incoming.recv_blocking() {
+                match message["type"].as_str() {
+                    Some("list") => {
+                        let _ = answering.send(&relay::sessions(&sessions));
+                    }
+                    Some("open") => {
+                        let mut listed = sessions.clone();
+                        listed.push(relay::SessionInfo::named("fresh", "fresh"));
+                        let _ = answering.send(&relay::sessions(&listed));
+                        let _ = answering.send(&serde_json::json!(
+                            {"type": "opened", "id": message["id"], "session": "fresh"}
+                        ));
+                    }
+                    _ => {}
+                }
+                let _ = sent.send(message);
+            }
+        });
+        let hello = serde_json::json!(
+            {"type": "hello", "version": 1, "closeUndo": true, "labels": true}
+        );
+        cx.update(|_, cx| {
+            crate::features::remote::set_this_machine(
+                crate::features::remote::MachineState::Connected,
+                cx,
+            );
+            crate::features::remote::reconnect(
+                gentle_core::remote_machines::THIS_MACHINE,
+                Some(app),
+                &hello,
+                cx,
+            );
+        });
+        let listed = within(|| {
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                crate::features::remote::get(cx).unwrap().machines()[0].sessions_listed() > 0
+            })
+        });
+        assert!(listed, "this machine never listed its sessions");
+        (server, received)
+    }
+
+    /// A restored tab whose session its server no longer has (it ended
+    /// while the app was closed) gets a new session there, which takes the
+    /// tab's label: the new session's listing, with none yet, doesn't
+    /// clear it.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_restored_tab_whose_session_is_gone_gives_its_label_to_the_new_one(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        if crate::features::workspace::isolated_with_shell(
+            "features::session::lifecycle::tests::a_restored_tab_whose_session_is_gone_gives_its_label_to_the_new_one",
+            false,
+        ) {
+            return;
+        }
+        let dir = temp_dir("gone-label");
+        cx.executor().allow_parking();
+        let (view, cx) = tab_on(&dir.join("gentle-shell"), cx);
+        cx.update(|_, cx| crate::features::remote::load(None, None, false, cx));
+        let (_server, heard) = play_this_machine(Vec::new(), cx);
+        view.update_in(cx, |view, window, cx| {
+            view.runs_on = Some(gentle_core::backend::Backend::Local);
+            view.set_label(Some("reviewer".into()), cx);
+            view.follow_served(Some("gone".into()));
+            view.start(window, cx);
+        });
+        let mut asked = Vec::new();
+        within(|| {
+            cx.run_until_parked();
+            asked.extend(heard.try_iter());
+            asked.iter().any(|sent| sent["type"] == "attach")
+        });
+        let labels: Vec<_> = asked
+            .into_iter()
+            .filter(|sent| sent["type"] == "label")
+            .collect();
+        assert_eq!(
+            labels,
+            [serde_json::json!({"type": "label", "session": "fresh", "label": "reviewer"})]
+        );
+        let label = view.read_with(cx, |view, _| view.label().map(str::to_string));
+        assert_eq!(label.as_deref(), Some("reviewer"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A tab reopened (⇧⌘T) on the session its server kept running hidden
+    /// after it closed takes the label another client gave that session
+    /// meanwhile, and doesn't send its older one over it.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn undoing_a_close_takes_the_label_another_client_gave_meanwhile(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use pi_rpc::remote::relay::{self, SessionInfo};
+
+        if crate::features::workspace::isolated_with_shell(
+            "features::session::lifecycle::tests::undoing_a_close_takes_the_label_another_client_gave_meanwhile",
+            false,
+        ) {
+            return;
+        }
+        let dir = temp_dir("undo-label");
+        cx.executor().allow_parking();
+        let (view, cx) = tab_on(&dir.join("gentle-shell"), cx);
+        cx.update(|_, cx| crate::features::remote::load(None, None, false, cx));
+        let served = SessionInfo {
+            label: Some("reviewer".into()),
+            ..SessionInfo::named("served", "served")
+        };
+        let (server, heard) = play_this_machine(vec![served.clone()], cx);
+        let listings = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| {
+                crate::features::remote::get(cx).unwrap().machines()[0].sessions_listed()
+            })
+        };
+        // The tab closes, with the undo window; another client renames the
+        // hidden session.
+        cx.update(|_, cx| {
+            crate::features::remote::close_session(
+                gentle_core::remote_machines::THIS_MACHINE,
+                "served",
+                Some(300),
+                cx,
+            )
+            .unwrap()
+        });
+        let before = listings(cx);
+        server
+            .send(&relay::sessions(&[SessionInfo {
+                closed: true,
+                label: Some("debugger".into()),
+                ..served
+            }]))
+            .unwrap();
+        assert!(within(|| {
+            cx.run_until_parked();
+            listings(cx) > before
+        }));
+
+        // Undone: the tab comes back with the label it was saved with.
+        view.update_in(cx, |view, window, cx| {
+            view.runs_on = Some(gentle_core::backend::Backend::Local);
+            view.set_label(Some("reviewer".into()), cx);
+            view.follow_served(Some("served".into()));
+            view.start(window, cx);
+        });
+        let mut asked = Vec::new();
+        within(|| {
+            cx.run_until_parked();
+            asked.extend(heard.try_iter());
+            asked.iter().any(|sent| sent["type"] == "attach")
+        });
+        let sent: Vec<_> = asked
+            .iter()
+            .filter(|sent| ["attach", "open", "label"].contains(&sent["type"].as_str().unwrap()))
+            .cloned()
+            .collect();
+        assert_eq!(sent, [relay::paged_attach("served")]);
+        let label = view.read_with(cx, |view, _| view.label().map(str::to_string));
+        assert_eq!(label.as_deref(), Some("debugger"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Named after its folder, a tab of this machine's server whose label
+    /// the server already has follows the rename and the clear another
+    /// client makes; the tab's own rename shows at once and is sent.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_served_tab_follows_the_label_another_client_gives_or_clears(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use pi_rpc::remote::relay::{self, SessionInfo};
+
+        let dir = temp_dir("second-client");
+        cx.executor().allow_parking();
+        let (view, cx) = tab_on(&dir.join("gentle-shell"), cx);
+        cx.update(|_, cx| {
+            crate::features::remote::load(None, None, false, cx);
+            cx.set_global(crate::features::workspace::agent_names::Choice(
+                gentle_core::workspaces::AgentNames::Folder,
+            ));
+        });
+        let listed = |label: Option<&str>| SessionInfo {
+            label: label.map(str::to_string),
+            ..SessionInfo::named("served", "served")
+        };
+        let (server, heard) = play_this_machine(vec![listed(Some("reviewer"))], cx);
+        view.update(cx, |view, cx| {
+            view.served = Some("served".into());
+            view.set_label(Some("reviewer".into()), cx);
+        });
+        let name = |cx: &mut gpui::VisualTestContext| view.read_with(cx, |view, cx| view.name(cx));
+        assert_eq!(name(cx), "reviewer");
+
+        server
+            .send(&relay::sessions(&[listed(Some("debugger"))]))
+            .unwrap();
+        within(|| {
+            cx.run_until_parked();
+            name(cx) == "debugger"
+        });
+        assert_eq!(name(cx), "debugger");
+        server.send(&relay::sessions(&[listed(None)])).unwrap();
+        let folder = gentle_core::workspaces::folder_name(&dir);
+        within(|| {
+            cx.run_until_parked();
+            name(cx) == folder
+        });
+        assert_eq!(name(cx), folder);
+
+        // Its own rename wins before the server lists it back.
+        view.update(cx, |view, cx| view.name_by_person("mine".into(), cx));
+        assert_eq!(name(cx), "mine");
+        let mut sent = Vec::new();
+        within(|| {
+            sent.extend(heard.try_iter().filter(|sent| sent["type"] == "label"));
+            !sent.is_empty()
+        });
+        assert_eq!(
+            sent,
+            [serde_json::json!({"type": "label", "session": "served", "label": "mine"})]
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

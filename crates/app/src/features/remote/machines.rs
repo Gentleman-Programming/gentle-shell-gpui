@@ -38,6 +38,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use gentle_core::remote_machines::{self, HostOffer, Machine as Saved, NewMachine, ServerAddress};
+use gentle_core::workspaces::ServerLabel;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
@@ -97,12 +98,15 @@ pub struct Machine {
     /// Its sessions as it last listed them. They stay while it is
     /// unreachable, as last seen then.
     pub sessions: Vec<SessionInfo>,
-    /// Session ids hidden during the close-with-undo window, with their
-    /// last listed hibernation flag. They never appear in the visible list.
-    closed: Vec<(String, bool)>,
+    /// Sessions hidden during the close-with-undo window. They never appear
+    /// in the visible list.
+    closed: Vec<Closed>,
     /// Its server said in its `hello` that a `close` with `undo` keeps the
     /// agent running that long; one that didn't stops it at once.
     close_undo: bool,
+    /// Its server said in its `hello` that it keeps the name a person gave
+    /// a session's tab (`label`); one that didn't isn't sent it.
+    labels: bool,
     terminal_sessions: bool,
     /// Present only on a connection whose hello offers this owner setting.
     pub(crate) idle_timeout: Option<IdleTimeout>,
@@ -680,6 +684,25 @@ impl Machine {
         remote_machines::host_offer(&self.saved, self.os.as_deref())
     }
 
+    /// What its session `info` is called where it is listed: its title, or,
+    /// with agents named after their folder, the label a person gave its
+    /// tab, else its folder's name.
+    pub fn shown_title(&self, info: &SessionInfo, cx: &App) -> String {
+        let folder = self.folder_name(info).unwrap_or_else(|| info.title.clone());
+        crate::features::workspace::agent_names::choice(cx).title(
+            info.label.as_deref(),
+            Some(info.title.clone()),
+            &folder,
+        )
+    }
+
+    /// The name of the folder its session `info` runs in, read as its
+    /// server's system reads paths.
+    fn folder_name(&self, info: &SessionInfo) -> Option<String> {
+        let cwd = info.cwd.as_deref()?;
+        Some(remote_machines::folder_name(cwd, self.os.as_deref()))
+    }
+
     /// How its session `info` reads now: what it does, or, while this
     /// machine is unreachable, what it did when last seen.
     pub fn status(&self, info: &SessionInfo) -> Option<remote_machines::SessionStatus> {
@@ -750,6 +773,7 @@ impl Machine {
             sessions: Vec::new(),
             closed: Vec::new(),
             close_undo: false,
+            labels: false,
             terminal_sessions: false,
             idle_timeout: None,
             bots: BotInventory::default(),
@@ -790,10 +814,7 @@ impl Machine {
             .into_iter()
             .partition::<Vec<_>, _>(|session| session.closed);
         self.sessions = shown;
-        self.closed = closed
-            .into_iter()
-            .map(|session| (session.id, session.hibernated))
-            .collect();
+        self.closed = closed.into_iter().map(Closed::listed).collect();
         if !self.listed {
             self.reattach_waiting();
         }
@@ -834,12 +855,36 @@ impl Machine {
     }
 }
 
+/// A session hidden during its close-with-undo window, as last listed:
+/// reopening its tab follows it again, and reconciles the tab's label
+/// with the one it has now.
+struct Closed {
+    id: String,
+    /// Its last listed hibernation flag.
+    asleep: bool,
+    /// Its last listed label (`Some(None)`: none); `None` when it was
+    /// hidden before its server listed it.
+    label: Option<Option<String>>,
+}
+
+impl Closed {
+    fn listed(info: SessionInfo) -> Self {
+        Self {
+            id: info.id,
+            asleep: info.hibernated,
+            label: Some(info.label),
+        }
+    }
+}
+
 /// Whether this session's server last listed it asleep.
-fn listed_asleep(sessions: &[SessionInfo], closed: &[(String, bool)], session: &str) -> bool {
+fn listed_asleep(sessions: &[SessionInfo], closed: &[Closed], session: &str) -> bool {
     sessions
         .iter()
         .any(|listed| listed.id == session && listed.hibernated)
-        || closed.iter().any(|(id, asleep)| id == session && *asleep)
+        || closed
+            .iter()
+            .any(|hidden| hidden.id == session && hidden.asleep)
 }
 
 struct Follower {
@@ -2051,6 +2096,7 @@ fn attached(
     let source = Arc::downgrade(&connection);
     machine.connection = Some(connection);
     machine.close_undo = close_undo;
+    machine.labels = plain::takes_labels(hello);
     machine.terminal_sessions = terminal_capability(&machine.saved, hello);
     // The relay advertises this only to the server's owner. Transport
     // (local, SSH or tailnet) alone does not grant that role.
@@ -2713,6 +2759,36 @@ pub fn open_session(fingerprint: &str, folder: &str, cx: &mut App) -> Result<(),
     Ok(())
 }
 
+/// Tell the server of machine `fingerprint` the name a person gave its
+/// session `session`'s tab (`None`: none), so its rows elsewhere say it; a
+/// server that didn't say in its `hello` that it keeps one, or a machine not
+/// connected now, isn't told. Whether it was.
+pub fn label_session(fingerprint: &str, session: &str, label: Option<&str>, cx: &mut App) -> bool {
+    let Some(machine) = machine(fingerprint, cx) else {
+        return false;
+    };
+    let (true, Some(connection)) = (machine.labels, machine.connection.as_ref()) else {
+        return false;
+    };
+    match connection.send(&pi_rpc::remote::relay::label(session, label)) {
+        Ok(()) => {
+            // Listed with it now, not once the server lists it back: the
+            // tab doesn't show the label it had in between.
+            let label = label.map(str::to_string);
+            if let Some(info) = machine.sessions.iter_mut().find(|info| info.id == session) {
+                info.label = label;
+            } else if let Some(closed) = machine.closed.iter_mut().find(|c| c.id == session) {
+                closed.label = Some(label);
+            }
+            true
+        }
+        Err(err) => {
+            eprintln!("gentle-shell-gpui: could not name session {session}: {err:#}");
+            false
+        }
+    }
+}
+
 /// Whether the machine whose key is `fingerprint` last listed session
 /// `session` asleep: no agent of its own runs, and a message would start one.
 /// False for a server that doesn't say (one from before hibernation) and for
@@ -2784,8 +2860,19 @@ pub fn close(
         .map_err(|err| format!("{err:#}"))?;
     // Hidden now, not once the server says so: no detached row between.
     let asleep = listed_asleep(&machine.sessions, &machine.closed, session);
-    machine.sessions.retain(|listed| listed.id != session);
-    machine.closed.push((session.to_string(), asleep));
+    let hidden = match machine
+        .sessions
+        .iter()
+        .position(|listed| listed.id == session)
+    {
+        Some(at) => Closed::listed(machine.sessions.remove(at)),
+        None => Closed {
+            id: session.to_string(),
+            asleep,
+            label: None,
+        },
+    };
+    machine.closed.push(hidden);
     cx.refresh_windows();
     Ok(())
 }
@@ -2948,6 +3035,7 @@ fn unreached(saved: Saved, state: State) -> Machine {
         sessions: Vec::new(),
         closed: Vec::new(),
         close_undo: false,
+        labels: false,
         terminal_sessions: false,
         idle_timeout: None,
         bots: BotInventory::default(),
@@ -3143,6 +3231,63 @@ fn listed_folder(
     ))
 }
 
+/// `at`'s machine and the session as that machine last listed it.
+fn listed<'a>(at: &SessionRef, cx: &'a App) -> Option<(&'a Machine, &'a SessionInfo)> {
+    let machine = cx
+        .try_global::<Remote>()?
+        .machines
+        .list
+        .iter()
+        .find(|machine| machine.saved.fingerprint == at.machine)?;
+    let info = machine
+        .sessions
+        .iter()
+        .find(|session| session.id == at.session)?;
+    Some((machine, info))
+}
+
+/// `at`'s name ([`Machine::shown_title`]) as its machine last listed it.
+pub fn listed_title(at: &SessionRef, cx: &App) -> Option<String> {
+    let (machine, info) = listed(at, cx)?;
+    Some(machine.shown_title(info, cx))
+}
+
+/// What the server of the machine whose key is `fingerprint` says of the
+/// label of its session `session`, as it last listed it.
+pub fn server_label(fingerprint: &str, session: &str, cx: &App) -> ServerLabel {
+    let Some(machine) = cx.try_global::<Remote>().and_then(|remote| {
+        remote
+            .machines
+            .list
+            .iter()
+            .find(|machine| machine.saved.fingerprint == fingerprint)
+    }) else {
+        return ServerLabel::Untaken;
+    };
+    if !machine.labels {
+        return ServerLabel::Untaken;
+    }
+    // A closed one too: its tab reopened (undo) takes the label another
+    // client gave it meanwhile.
+    let closed = || {
+        machine
+            .closed
+            .iter()
+            .find(|closed| closed.id == session)
+            .and_then(|closed| closed.label.clone())
+    };
+    match machine.sessions.iter().find(|info| info.id == session) {
+        Some(info) => ServerLabel::Listed(info.label.clone()),
+        None => closed().map_or(ServerLabel::Unlisted, ServerLabel::Listed),
+    }
+}
+
+/// The name of the folder `at` runs in, as its machine last listed it.
+pub fn listed_folder_name(at: &SessionRef, cx: &App) -> Option<String> {
+    let (machine, info) = listed(at, cx)?;
+    machine.folder_name(info)
+}
+
 /// Whether this machine's server, as it last listed its sessions, still
 /// runs `served`: listed, and its agent not stopped on a failure.
 pub fn serves(served: Option<&str>, cx: &App) -> bool {
@@ -3175,6 +3320,7 @@ pub(crate) fn serve_this_machine(connection: Connection, sessions: Vec<SessionIn
     let machine = &mut cx.global_mut::<Remote>().machines.list[0];
     machine.connection = Some(Arc::new(connection));
     machine.close_undo = true;
+    machine.labels = true;
     machine.list(sessions);
 }
 
@@ -3192,6 +3338,7 @@ pub(crate) fn serve_machine(
     let mut machine = unreached(saved, State::Connected);
     machine.connection = Some(Arc::new(connection));
     machine.close_undo = plain::closes_with_undo(hello);
+    machine.labels = plain::takes_labels(hello);
     machine.terminal_sessions = terminal_capability(&machine.saved, hello);
     machine.first_host_recovery = plain::supports_first_host_recovery(hello);
     machine.os = plain::server_os(hello).map(str::to_string);
@@ -3233,7 +3380,8 @@ pub(crate) fn reconnect(
 /// in `cwd`, resuming `resume`: the session `served` again when the server
 /// still has it (just followed when `attach`, else restarted), a closed one
 /// it keeps running hidden too, else a new one. The receiver gets the
-/// session's id, or why not.
+/// session's id, or why not; the flag says whether it is a new one (also
+/// when `served` was asked for but the server no longer lists it).
 pub fn start_here(
     served: Option<&str>,
     attach: bool,
@@ -3241,7 +3389,7 @@ pub fn start_here(
     launch: &pi_rpc::remote::relay::Launch,
     resume: Option<&str>,
     cx: &mut App,
-) -> Result<async_channel::Receiver<Result<String, String>>, String> {
+) -> Result<(async_channel::Receiver<Result<String, String>>, bool), String> {
     if !cx.has_global::<Remote>() {
         return Err(GONE.into());
     }
@@ -3260,7 +3408,7 @@ pub fn start_here(
     let (answer, answered) = async_channel::bounded(1);
     let listed = served.filter(|served| {
         machine.sessions.iter().any(|s| s.id == *served)
-            || machine.closed.iter().any(|(closed, _)| closed == served)
+            || machine.closed.iter().any(|closed| closed.id == *served)
     });
     let sent = match listed {
         Some(session) if attach => {
@@ -3283,7 +3431,7 @@ pub fn start_here(
         }
     };
     sent.map_err(|err| format!("{err:#}"))?;
-    Ok(answered)
+    Ok((answered, listed.is_none()))
 }
 
 /// Follow `at` in a tab: what its host sends for it comes on the receiver.

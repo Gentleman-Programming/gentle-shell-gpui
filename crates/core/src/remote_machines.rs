@@ -103,6 +103,23 @@ impl Machine {
 /// This machine's key in the machine list ([`Machine::this_machine`]).
 pub const THIS_MACHINE: &str = "local://this-machine";
 
+/// The name of folder `cwd` on another machine whose server runs on `os`
+/// (its `hello`'s): a backslash separates on Windows and is part of a name
+/// on any other system; a server that didn't say splits on either. The path
+/// itself when it has no last component.
+pub fn folder_name(cwd: &str, os: Option<&str>) -> String {
+    let separators: &[char] = match os {
+        Some(os) if os != "windows" => &['/'],
+        _ => &['/', '\\'],
+    };
+    cwd.trim_end_matches(separators)
+        .rsplit(separators)
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(cwd)
+        .to_string()
+}
+
 /// Whether `machine` lists under the sidebar's Machines: every machine but
 /// this one, whose sessions list under Workspaces ([`place_sessions`]).
 /// With no other machine, Machines isn't shown.
@@ -1259,5 +1276,28 @@ mod tests {
             "This machine's gentle-shell-server didn't answer within 15 s. It starts when none \
              runs; Try again asks it again."
         );
+    }
+}
+
+#[cfg(test)]
+mod folder_name_tests {
+    use super::folder_name;
+
+    #[test]
+    fn the_last_component_under_either_separator() {
+        assert_eq!(folder_name("/home/me/issue-871", None), "issue-871");
+        assert_eq!(folder_name("/home/me/issue-871/", None), "issue-871");
+        assert_eq!(folder_name("C:\\dev\\gsg-issue-871", None), "gsg-issue-871");
+        assert_eq!(folder_name("/", None), "/");
+    }
+
+    /// A backslash separates only on Windows; elsewhere it is part of a name.
+    #[test]
+    fn the_machines_system_decides_what_separates() {
+        let weird = "/home/me/weird\\name";
+        assert_eq!(folder_name(weird, Some("linux")), "weird\\name");
+        assert_eq!(folder_name(weird, Some("macos")), "weird\\name");
+        let windows = "C:\\dev\\gsg-issue-871\\";
+        assert_eq!(folder_name(windows, Some("windows")), "gsg-issue-871");
     }
 }
