@@ -4305,17 +4305,25 @@ impl Forwarder {
                 None if record["type"] != "response" => {}
                 Some(_) if answers(state) => {
                     let read = record["success"] == true && record["data"].is_object();
-                    let conversation = conversation.take().flatten().filter(|_| read);
+                    let conversation = conversation.take().flatten();
                     // A wake pages with a serial drawn after the attachment's.
                     let woke = refresh != self.tag;
-                    if conversation.is_none() && woke {
+                    if woke && (conversation.is_none() || !read) {
                         // The new agent could not be read: no made-up
                         // snapshot replaces the conversation the client
-                        // shows. It follows the agent from here, so the
-                        // request that woke it is answered once, as the
-                        // agent answers it, and never sent again.
-                        eprintln!("session {}: no snapshot for a wake", self.session);
-                        for record in held {
+                        // shows. It follows the agent from here: its open
+                        // questions, then what it said, so the request that
+                        // woke it is answered once and never sent again.
+                        let why = if conversation.is_none() {
+                            "get_messages"
+                        } else {
+                            "get_state"
+                        };
+                        eprintln!(
+                            "session {}: no snapshot for a wake: {why} failed",
+                            self.session
+                        );
+                        for record in questions.into_iter().chain(held) {
                             self.forward(record)?;
                         }
                         return Ok(());

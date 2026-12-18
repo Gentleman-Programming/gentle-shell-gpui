@@ -8967,6 +8967,20 @@ fn a_wake_whose_snapshot_fails_answers_the_waking_request_once() {
     assert_eq!(agents_started(&scratch).len(), 2);
 }
 
+/// An attach whose `get_state` fails still shows the conversation its
+/// `get_messages` read: only a wake goes without a snapshot (#1173).
+#[test]
+fn an_attach_whose_state_fails_keeps_its_conversation() {
+    let scratch = Scratch::new("attach-unread");
+    let client = scratch.client();
+    let cwd = scratch.project().join("project");
+    let session = open_for_sweep(&client, &cwd);
+    std::fs::write(state_dir(&scratch).join("no-state"), b"").unwrap();
+    let snapshot = attach_for_sweep(&client, &session);
+    let messages = snapshot["messages"].as_array();
+    assert!(messages.is_some_and(|m| !m.is_empty()), "{snapshot}");
+}
+
 fn client_with_production_idle_floor(scratch: &Scratch) -> Connection {
     let mut command = scratch.command("stdio");
     command.env_remove("GENTLE_SHELL_SERVER_TEST_IDLE_FLOOR_SECS");
