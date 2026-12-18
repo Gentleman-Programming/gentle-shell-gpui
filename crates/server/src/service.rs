@@ -106,8 +106,10 @@ pub fn start(paths: &Paths, options: &Options) -> Result<bool> {
 /// by the default ones: that fails, saying why, before `stop` runs. Once
 /// `stop` returns, what `options` give is saved again over what `web.json`
 /// says then: the switch only with `--web`, the proxy settings only when
-/// given; what they leave out stays as the stopped server last saved it
-/// (saved ones that can't be used then: as saved before `stop`).
+/// given; what they leave out stays as the stopped server last saved it.
+/// When it needs something from `web.json` then and can't read it, or its
+/// proxy settings can't be used, it fails saying the server was stopped,
+/// and leaves the file as it is.
 fn save_web_options(
     paths: &Paths,
     options: &Options,
@@ -138,10 +140,22 @@ fn save_web_options(
     })?;
     stop()?;
     // The stopped server could write `web.json` until it was gone (a change
-    // from Desktop): what was given wins over it, the rest stays.
-    let (switch, saved) = web::read_settings(&file, web::DEFAULT_PORT);
-    let switch = on.unwrap_or(switch);
-    let proxy = given.or_else(|| saved.ok()).unwrap_or(proxy);
+    // from Desktop): what was given wins over it, the rest stays. What it
+    // leaves out is not made up when `web.json` can't be read then.
+    let (switch, proxy) = match (on, given) {
+        (Some(switch), Some(proxy)) => (switch, proxy),
+        (on, given) => {
+            let (switch, saved) = web::read_settings(&file, web::DEFAULT_PORT);
+            let proxy = saved.map_err(|why| {
+                anyhow!(
+                    "stopped any server running here, but could not read the phone access \
+                     settings saved in {}: {why}",
+                    file.display()
+                )
+            })?;
+            (on.unwrap_or(switch), given.unwrap_or(proxy))
+        }
+    };
     web::write_settings(&file, switch, &proxy).with_context(|| {
         format!(
             "stopped any server running here, but could not save the phone access \
@@ -345,8 +359,10 @@ fn phone_text(web: &relay::WebStatus, name: impl FnOnce() -> Option<String>) -> 
         text.push_str(&format!(
             "Tailscale Serve doesn't send the {header} header, so every request through it \
              would get 403.\nSet --web-host and forward through your reverse proxy to \
-             http://{behind}/{prefix}/, or remove --web-identity-header and --web-owner to use \
-             Tailscale.\n",
+             http://{behind}/{prefix}/.\nTo use Tailscale instead, clear the proxy settings in \
+             Desktop, or replace them, for example: gentle-shell-server install --web \
+             --web-bind=127.0.0.1 (proxy options given replace the saved ones; leaving them out \
+             of a later command doesn't clear them).\n",
             prefix = web.prefix
         ));
         return text;
@@ -1032,6 +1048,32 @@ mod tests {
             crate::web::read_settings(&file, crate::web::DEFAULT_PORT),
             (off, Ok(given.proxy.clone().unwrap()))
         );
+        // `web.json` can't be read once the server stopped: what install
+        // wasn't given isn't made up, it says so and leaves the file.
+        let corrupt = r#"{"enabled":true,"port":9090,"owner":"me@example.com"}"#;
+        for (written, options) in [("{not json", &proxy_only), (corrupt, &proxy_only)]
+            .into_iter()
+            .chain([("{not json", &Options::parse(&["--web".into()]).unwrap())])
+        {
+            crate::web::write_settings(&file, off, &Default::default()).unwrap();
+            let failed = save_web_options(&paths, options, || Ok(std::fs::write(&file, written)?))
+                .unwrap_err();
+            let why = format!("{failed:#}");
+            assert!(
+                why.starts_with(
+                    "stopped any server running here, but could not read the phone access \
+                     settings saved in "
+                ),
+                "{why}"
+            );
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), written);
+        }
+        // Given both the switch and the proxy settings, nothing is read.
+        save_web_options(&paths, &given, || Ok(std::fs::write(&file, "{not json")?)).unwrap();
+        assert_eq!(
+            crate::web::read_settings(&file, crate::web::DEFAULT_PORT),
+            (on, Ok(given.proxy.clone().unwrap()))
+        );
         // `web.json` can't be written once the server stopped.
         let unwritable = || {
             std::fs::remove_file(&file)?;
@@ -1133,8 +1175,11 @@ mod tests {
             "Tailscale Serve doesn't send the Cf-Access-Authenticated-User-Email header, so \
              every request through it would get 403.\n\
              Set --web-host and forward through your reverse proxy to \
-             http://127.0.0.1:47472/abc/, or remove --web-identity-header and --web-owner to \
-             use Tailscale.\n"
+             http://127.0.0.1:47472/abc/.\n\
+             To use Tailscale instead, clear the proxy settings in Desktop, or replace them, \
+             for example: gentle-shell-server install --web --web-bind=127.0.0.1 (proxy options \
+             given replace the saved ones; leaving them out of a later command doesn't clear \
+             them).\n"
         );
         let name = || Some("box.tail1.ts.net".to_string());
         let serve = "Run this once on this machine:\n  \

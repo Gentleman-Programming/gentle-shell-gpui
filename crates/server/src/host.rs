@@ -330,7 +330,8 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
     };
     // With --web it serves the phone while host; else as last switched.
     let web_file = paths.dir.join("web.json");
-    let (mut web_switch, saved_proxy) = web::read_settings(&web_file, web::DEFAULT_PORT);
+    let (saved_switch, saved_proxy) = web::read_settings(&web_file, web::DEFAULT_PORT);
+    let mut web_switch = saved_switch;
     let (mut web_proxy, mut web_invalid) = match saved_proxy {
         Ok(proxy) => (proxy, None),
         Err(why) => (WebProxy::default(), Some(why)),
@@ -357,13 +358,22 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
                     ));
                 }
             },
-            // Saved settings that can't be used stay as they are, to be fixed.
-            None if web_invalid.is_none() => {
-                if let Err(error) = web::write_settings(&web_file, web_switch, &web_proxy) {
-                    eprintln!("could not save the phone access switch: {error:#}");
+            // The switch given counts once saved; saved settings that can't
+            // be used stay as they are, to be fixed, and so does the switch.
+            None => {
+                let saved = web_invalid.is_none()
+                    && web::write_settings(&web_file, web_switch, &web_proxy)
+                        .inspect_err(|error| {
+                            eprintln!(
+                                "could not save the phone access switch, so it stays as \
+                                 saved: {error:#}"
+                            );
+                        })
+                        .is_ok();
+                if !saved {
+                    web_switch = saved_switch;
                 }
             }
-            None => {}
         }
     }
     if let Some(why) = &web_invalid {

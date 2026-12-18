@@ -8198,6 +8198,42 @@ fn a_run_whose_proxy_options_cant_be_saved_serves_no_phone_access_until_saved() 
     server.wait().unwrap();
 }
 
+/// `run --web` (no proxy option) whose switch can't be saved in `web.json`
+/// doesn't switch phone access on with it: the switch stays as saved, and it
+/// says why.
+#[test]
+fn a_run_whose_web_switch_cant_be_saved_keeps_the_saved_switch() {
+    let scratch = Scratch::new("webswitchsave");
+    let port = free_port();
+    // A folder where the file goes: it can't be read or written.
+    let file = scratch.0.join("state/web.json");
+    std::fs::create_dir_all(&file).unwrap();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .arg("--web-local")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    let error = web.error.clone().unwrap_or_default();
+    assert!(
+        error.starts_with("phone access: the saved proxy settings are invalid: "),
+        "{error}"
+    );
+    assert_eq!((web.on, web.prefix.as_str()), (false, ""));
+    let get = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+    let answer = std::net::TcpStream::connect(("127.0.0.1", port))
+        .map(|_| raw(port, &get))
+        .unwrap_or_default();
+    assert!(!answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(file.is_dir());
+    drop(client);
+    assert!(scratch.command("stop").output().unwrap().status.success());
+}
+
 /// `start` while a server answers leaves it as it is: phone access options
 /// given to it are not applied, and it says so.
 #[test]
