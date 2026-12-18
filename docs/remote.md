@@ -295,7 +295,7 @@ The options, for `gentle-shell-server run` (also `start` and `install`):
 | `--web-owner=LOGIN` | The login that header must carry. |
 | `--web-host=NAME` | The name your proxy serves it as, let in as `Host`, without scheme or port. |
 
-The same five are in Configuration → Remote access → Phone access, under **Behind your own proxy** (bind address, trusted proxies separated by commas, identity header, owner, public host, **Save**). The app checks them before sending, and the server saves them in `<server state>/web.json`. That file is where they live: `install` and `start` write the options they are given (and `--web`) there instead of putting the proxy options in the service's command line, so the service reads `web.json` each time it starts and a change made later in the app survives a restart. `run` with any of the five options replaces what is saved. If `web.json` can't be written, nothing changes: the previous settings stay, the page shows the error, and saving again tries again. Saved settings that don't pass the rules below are ignored at start, with `phone access: ignoring the saved proxy settings: <why>` on stderr. Changing them while Phone access serves restarts its listener with the new settings; the secret path prefix stays. When an identity header is set, the page shows the address your proxy must forward to, `http://<bind address>:<port>/<prefix>/` (an IPv6 address in brackets), instead of the `tailscale serve` command.
+The same five are in Configuration → Remote access → Phone access, under **Behind your own proxy** (bind address, trusted proxies separated by commas, identity header, owner, public host, **Save**). The app checks them before sending, and the server saves them in `<server state>/web.json`. That file is where they live: `install` and `start` write the five options they are given there, with the `--web` switch and port, and leave them out of the service's command line, so the service reads `web.json` each time it starts and a change made later in the app survives a restart. `--web` itself (the switch and its port) still goes on the service's command line; only the proxy options moved. `run` with any of the five options replaces what is saved. If `web.json` can't be written, nothing changes: the previous settings stay, the page shows the error, and saving again tries again. A `web.json` with no proxy settings (or none at all) means the default. Saved proxy settings that can't be read or don't pass the rules below are not swapped for the default: Phone access doesn't serve, `--web-local` included, and the page and stderr say `phone access: the saved proxy settings are invalid: <why>; save them again or remove web.json`. Until then only new proxy settings are taken (switching it or changing its port waits, and the file is left as it is); saving valid ones in the app, or giving the options to `run`, `start` or `install`, clears the error and serves. Changing them while Phone access serves restarts its listener with the new settings; the secret path prefix stays. When an identity header is set, the page shows the address your proxy must forward to, `http://<bind address>:<port>/<prefix>/` (an IPv6 address in brackets), instead of the `tailscale serve` command.
 
 The rules:
 
@@ -324,8 +324,25 @@ The rules:
    ```
    That is, `https://phone.example.com/<prefix>/` goes to `http://192.168.1.10:47472/<prefix>/`. Cloudflare Access sets `Cf-Access-Authenticated-User-Email` on the requests it lets through, overwriting what the client sent, and Caddy passes it on.
 4. Make sure what reaches the proxy came through your Cloudflare zone, not just through Cloudflare. Either:
-   - **A `cloudflared` tunnel (preferred).** Run `cloudflared` on the proxy's box, with a tunnel whose public hostname `phone.example.com` goes to Caddy on that box's loopback (`http://127.0.0.1:80`). Give the Caddy site as `http://phone.example.com` with `bind 127.0.0.1`, so it listens only there, and open no port to the internet: the tunnel connects out, and only it reaches the proxy.
-   - **Authenticated Origin Pulls with your own certificate for the zone.** Cloudflare then presents that client certificate when it connects to your proxy, and the proxy refuses any connection without it (Caddy: `client_auth` with `require_and_verify` in its `tls` block; nginx: `ssl_verify_client on` with that certificate's CA in `ssl_client_certificate`). Cloudflare's own shared certificate for this proves only that the request came through Cloudflare, not through your zone: upload your own.
+   - **A `cloudflared` tunnel (preferred).** Run `cloudflared` on the proxy's box, with a tunnel whose public hostname `phone.example.com` goes to Caddy on that box's loopback (`http://127.0.0.1:80`). This site block replaces step 3's: give it as `http://phone.example.com` with `bind 127.0.0.1` and the same `handle /<prefix>/*`, so it listens only there, and open no port to the internet: the tunnel connects out, and only it reaches the proxy.
+     ```caddyfile
+     http://phone.example.com {
+       bind 127.0.0.1
+       handle /<prefix>/* {
+         reverse_proxy 192.168.1.10:47472
+       }
+     }
+     ```
+   - **Authenticated Origin Pulls with your own certificate for the zone.** Cloudflare then presents that client certificate when it connects to your proxy, and the proxy refuses any connection without a certificate signed by the CA it trusts: the CA of the certificate you uploaded for the zone. Cloudflare's own origin-pull CA proves only that the request came through Cloudflare, not through your zone: upload your own per-zone certificate and trust its CA. In Caddy, inside step 3's site block:
+     ```caddyfile
+     tls {
+       client_auth {
+         mode require_and_verify
+         trust_pool file /path/ca.pem
+       }
+     }
+     ```
+     In nginx: `ssl_verify_client on;` with that CA in `ssl_client_certificate /path/ca.pem;`.
 
    A firewall that admits only Cloudflare's IP ranges is **not** enough. Those addresses are shared by every Cloudflare customer: someone with another zone can point it at your proxy's address and send requests through Cloudflare with `Host: phone.example.com` and their own `Cf-Access-Authenticated-User-Email: me@example.com`, and the firewall lets them in.
 5. `gentle-shell-server phone-url` prints `https://phone.example.com/<prefix>/`. Open it on the phone, sign in at Cloudflare, add it to the home screen and switch **Notify this phone** on.
@@ -342,6 +359,8 @@ With an identity header set, the page shows the address to forward to, `http://1
 ```sh
 tailscale serve --bg http://127.0.0.1:<port>/<prefix>
 ```
+
+Serve maps its root onto `/<prefix>`, so on the phone open `https://<host>.<tailnet>.ts.net/`, without the prefix. The `https://<host>.<tailnet>.ts.net/<prefix>/` address that the page and `gentle-shell-server phone-url` show is for a proxy that keeps the path as it is; through this Serve command it would reach the server as `/<prefix>/<prefix>/` and get 404.
 
 Tailscale is then not asked who owns the machine: the login `tailscale serve` sends must be yours.
 
