@@ -56,8 +56,39 @@ impl Drop for RemoteLogin {
     }
 }
 
-/// Start `target`'s sign-in helper, under `launch` (the selection its
-/// sessions resolved with): it and what it writes, as this computer's
+/// The launch a sign-in on `fingerprint`'s machine carries: this
+/// computer's local selection only for this machine's own server, whose
+/// local sessions were served with it (only a client on this machine may
+/// choose how an agent starts there). Another machine's sessions open
+/// plainly and its server resolves its own launcher, so its sign-in
+/// carries nothing and resolves likewise — never this app's folders,
+/// which may name a different install on that machine than the one its
+/// sessions run.
+pub(crate) fn sign_in_launch(fingerprint: &str, options: &pi_rpc::LaunchOptions) -> wire::Launch {
+    if fingerprint != gentle_core::remote_machines::THIS_MACHINE {
+        return wire::Launch::default();
+    }
+    wire::Launch {
+        system_prompt: options
+            .system_prompt
+            .as_deref()
+            .map(|path| path.to_string_lossy().into_owned()),
+        extensions: options
+            .extensions
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect(),
+        path: options
+            .extra_path
+            .iter()
+            .map(|dir| dir.to_string_lossy().into_owned())
+            .collect(),
+        ..wire::Launch::default()
+    }
+}
+
+/// Start `target`'s sign-in helper, under `launch` ([`sign_in_launch`]'s
+/// selection for that machine): it and what it writes, as this computer's
 /// helper gives it ([`LoginMessage::Exited`] once it ends); why not,
 /// `unoffered` when the machine's server doesn't sign in there,
 /// `silent` when it doesn't answer in time.
@@ -286,6 +317,31 @@ mod tests {
             },
         ));
         opened.unwrap();
+    }
+
+    /// This computer's launch options must never steer sign-in on another
+    /// machine: its sessions open plainly and its server resolves its own
+    /// launcher, so sign-in there carries no local launch (plain
+    /// `login_open`), even when the local folders also exist on that
+    /// machine. Only this machine's own sign-in carries the local
+    /// selection its local sessions were served with.
+    #[test]
+    fn sign_in_carries_local_options_only_for_this_machine() {
+        let dir = std::env::temp_dir();
+        let options = pi_rpc::LaunchOptions {
+            extra_path: vec![dir.clone()],
+            system_prompt: None,
+            extensions: Vec::new(),
+        };
+        assert_eq!(
+            sign_in_launch("a-paired-host", &options),
+            wire::Launch::default(),
+            "a foreign machine's sign-in resolves there, as its sessions do"
+        );
+        assert_eq!(
+            sign_in_launch(gentle_core::remote_machines::THIS_MACHINE, &options).path,
+            [dir.to_string_lossy().into_owned()]
+        );
     }
 
     /// Each request goes as `login_input`, as the helper reads it; dropping

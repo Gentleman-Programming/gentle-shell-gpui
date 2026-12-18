@@ -45,7 +45,7 @@ mod tests;
 pub use gentle_core::remote_machines::Machine as SavedMachine;
 #[cfg(test)]
 pub(crate) use login::TestLoginConnections;
-pub(crate) use login::{RemoteLogin, open_login};
+pub(crate) use login::{RemoteLogin, open_login, sign_in_launch};
 pub(crate) use machines::AddMachineError;
 pub(crate) use machines::attach_deferred;
 #[cfg(test)]

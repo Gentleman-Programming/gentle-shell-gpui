@@ -579,6 +579,13 @@ impl Via {
             Self::Local | Self::Paired | Self::Tailnet { owner: true }
         )
     }
+
+    /// Whether it may choose how an agent starts here — carry a session
+    /// or sign-in launch: only this machine's own programs, as `choose`
+    /// on open refuses any other client's launch.
+    fn chooses_launch(self) -> bool {
+        matches!(self, Self::Local)
+    }
 }
 
 #[derive(Default)]
@@ -2754,13 +2761,18 @@ impl Server {
                 if !via().is_some_and(Via::runs_programs) {
                     return Err(NOT_OWNER_LOGIN.into());
                 }
-                // A carried launch only steers which of this machine's
-                // own installs the helper runs under (absolute folders
-                // only, as for sessions): whoever may sign in here
-                // (`runs_programs`, above) may send one, so a client on
-                // another machine signs in under the launcher its
-                // sessions selected there. How an agent starts stays
-                // this machine's own choice (`choose`, on open).
+                // A carried launch chooses how sign-in starts here, as
+                // one on open chooses how an agent starts: only a client
+                // on this machine may send one (`choose`, above), because
+                // its folders steer which of this machine's installs the
+                // helper runs under. Anyone else signs in plainly, under
+                // this machine's own selection — as their sessions, which
+                // open plainly, run.
+                if launch.is_some() && !via().is_some_and(Via::chooses_launch) {
+                    return Err(
+                        "only a client on this machine may choose how sign-in starts".into(),
+                    );
+                }
                 let connection = self
                     .state
                     .lock()
@@ -5359,6 +5371,31 @@ mod tests {
         }
         drop(client);
         task.join().unwrap();
+        // A carried launch chooses how sign-in starts, so only this
+        // machine's own client may send one, as `choose` refuses a
+        // session launch from anyone else: a paired device (or the tailnet
+        // owner) signing in must not steer the helper to another of this
+        // machine's installs than its plain sessions run. The owner past
+        // that gate signs in plainly, under this machine's own selection.
+        let carried = wire::login_open_with(
+            "s1",
+            &pi_rpc::remote::relay::Launch {
+                path: vec!["/opt/b/bin".into()],
+                ..pi_rpc::remote::relay::Launch::default()
+            },
+        );
+        for via in [Via::Paired, Via::Tailnet { owner: true }] {
+            let (client, _, task) = join(&server, via);
+            client.send(&carried).unwrap();
+            assert_eq!(
+                plain::first_message(&client, HELLO_DEADLINE).unwrap(),
+                json!({"type":"error", "id":"s1",
+                    "message":"only a client on this machine may choose how sign-in starts"}),
+                "{via:?}: a foreign client may not steer sign-in"
+            );
+            drop(client);
+            task.join().unwrap();
+        }
         // The owner is past the gate: no helper is open by that name.
         for via in [Via::Local, Via::Paired, Via::Tailnet { owner: true }] {
             let (owner, hello, task) = join(&server, via);
@@ -5396,6 +5433,18 @@ mod tests {
         }
         drop(client);
         task.join().unwrap();
+    }
+
+    /// A carried sign-in launch chooses how an agent starts, so only a
+    /// client on this machine may send one — as `choose` refuses a
+    /// session launch from anyone else. Whoever may run a program here
+    /// may still sign in, plainly, under this machine's own selection.
+    #[test]
+    fn only_this_machines_own_client_may_choose_a_sign_in_launch() {
+        assert!(Via::Local.chooses_launch());
+        assert!(!Via::Paired.chooses_launch());
+        assert!(!Via::Tailnet { owner: true }.chooses_launch());
+        assert!(!Via::Tailnet { owner: false }.chooses_launch());
     }
 
     #[test]

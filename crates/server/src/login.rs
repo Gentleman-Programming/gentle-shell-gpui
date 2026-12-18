@@ -54,11 +54,13 @@ impl Logins {
     /// answering on `connection`: `login_opened`, then each message it
     /// writes (`login_message`), and `login_closed` once it ends. Why not,
     /// when the client has one by that id, has as many as it may, or the
-    /// helper can't start here. Under `launch`, when the client sent
-    /// one, the backend and the homes follow the launcher that launch selects
-    /// for its sessions here, so credentials land in those sessions'
-    /// `auth.json` even on Linux, where client PATH folders are
-    /// searched before the server's fallback install.
+    /// helper can't start here. Under `launch`, when this machine's own
+    /// client sent one (the only client the host lets carry one, as on
+    /// open), the backend and the homes follow the launcher that launch
+    /// selects for its sessions here, so credentials land in those
+    /// sessions' `auth.json` even on Linux, where client PATH folders are
+    /// searched before the server's fallback install. Without one, the
+    /// server's own selection resolves, as a plain session's does.
     pub fn open_for(
         self: &Arc<Self>,
         client: u64,

@@ -1939,6 +1939,12 @@ pub fn resolve_node(cwd: &Path) -> Result<PathBuf> {
         .ok_or_else(|| anyhow::anyhow!("node was not found on your PATH"))
 }
 
+/// `node` on `path` itself (a selected spec's PATH, say), absolute
+/// entries only as [`resolve_node`] searches: `None` when it has none.
+pub fn node_on_path(cwd: &Path, path: &OsStr) -> Option<PathBuf> {
+    absolute_program_in("node", path, cwd)
+}
+
 /// `name` on the merged search PATH (with the app's extra dirs first).
 pub fn find_program(name: &str) -> Option<PathBuf> {
     let cwd = std::env::temp_dir();

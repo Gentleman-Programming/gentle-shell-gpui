@@ -180,7 +180,7 @@ pub fn resolve_homes_for_launcher(launcher: &Path) -> Homes {
     if let Some(managed) = crate::launch::managed_install(launcher) {
         return managed.homes();
     }
-    let (agent, isolated) = mode_agent();
+    let (agent, isolated) = mode_agent_at(&config_path_for_launcher(launcher));
     let bundled = crate::launch::bundled_install(launcher)
         .is_some()
         .then_some(launcher);
@@ -206,6 +206,17 @@ fn resolve_homes_uncached() -> Homes {
 /// default), and whether it is the isolated mode (which keeps its
 /// gentle-ai config beside the agent folder).
 fn mode_agent() -> (PathBuf, bool) {
+    mode_agent_at(&launcher_config_path())
+}
+
+/// [`mode_agent`] reading its mode from `config_path` instead of the
+/// chosen launcher's config: the homes of a launcher selected per
+/// request follow that launcher's own `config.json`, so a globally
+/// chosen managed install's (absent) config cannot leave a
+/// PATH-selected launcher's linked home isolated. The explicit
+/// `--link`/`--isolated`/`--home` overrides are this process's, as the
+/// args a session here starts with are.
+fn mode_agent_at(config_path: &Path) -> (PathBuf, bool) {
     let args = extra_args();
     let isolated = || {
         std::env::var_os("GENTLE_SHELL_HOME")
@@ -222,7 +233,7 @@ fn mode_agent() -> (PathBuf, bool) {
     {
         (PathBuf::from(dir), false)
     } else {
-        match read_config_mode() {
+        match read_config_mode_at(config_path) {
             Some(ConfigMode::Link) => (user_pi_home(), false),
             Some(ConfigMode::Path(dir)) => (dir, false),
             Some(ConfigMode::Isolated) | None => (isolated(), true),
@@ -261,9 +272,13 @@ fn config_home_with(agent: &Path, isolated: bool, bundled: Option<&Path>) -> Pat
 }
 
 /// `<prefix>/config/gentle-ai` for a self-contained install's launcher at
-/// `<prefix>/bin/gentle-shell[.cmd]`.
+/// `<prefix>/bin/gentle-shell[.cmd]`. The prefix is the resolved
+/// target's, as [`crate::launch::bundled_install`] recognizes it: a PATH
+/// link (`~/.local/bin/gentle-shell` -> `<prefix>/bin/gentle-shell`)
+/// would otherwise derive `~/.local/config/gentle-ai` lexically.
 fn bundled_config_home(launcher: &Path) -> Option<PathBuf> {
-    let prefix = launcher.parent()?.parent()?;
+    let resolved = dunce::canonicalize(launcher).unwrap_or_else(|_| launcher.to_path_buf());
+    let prefix = resolved.parent()?.parent()?;
     Some(prefix.join("config").join("gentle-ai"))
 }
 
@@ -332,8 +347,21 @@ enum ConfigMode {
     Path(PathBuf),
 }
 
-fn read_config_mode() -> Option<ConfigMode> {
-    parse_config_mode(&std::fs::read_to_string(launcher_config_path()).ok()?)
+fn read_config_mode_at(config_path: &Path) -> Option<ConfigMode> {
+    parse_config_mode(&std::fs::read_to_string(config_path).ok()?)
+}
+
+/// The launcher config `launcher` itself reads: its managed install's
+/// own when it is one (unreachable from [`resolve_homes_for_launcher`],
+/// which returns a managed install's homes first, but the selection
+/// this mirrors), else the normal `GENTLE_SHELL_CONFIG` /
+/// `~/.gentle-shell/config.json` path — never the globally chosen
+/// install's, which is [`launcher_config_path`]'s subject.
+fn config_path_for_launcher(launcher: &Path) -> PathBuf {
+    match crate::launch::managed_install(launcher) {
+        Some(managed) => managed.config_file(),
+        None => config_path_in(std::env::var_os("GENTLE_SHELL_CONFIG"), &home_dir()),
+    }
 }
 
 /// gentle-pi `parseLauncherConfig`: the file is the flat
@@ -618,6 +646,85 @@ mod tests {
             config_path_in(Some("/tmp/other/config.json".into()), home),
             PathBuf::from("/tmp/other/config.json")
         );
+    }
+
+    /// A PATH link to a self-contained install's launcher
+    /// (`~/.local/bin/gentle-shell` -> `~/.gentle-shell/bin/gentle-shell`):
+    /// `bundled_install` recognizes the canonical target, so the config
+    /// folder must derive from that target's prefix, not lexically from
+    /// the link (`~/.local/config/gentle-ai`).
+    #[test]
+    fn a_linked_bundled_launcher_keeps_its_config_under_its_own_prefix() {
+        let root = scratch("bundled-link-config");
+        let prefix = root.join("install");
+        let bin = prefix.join("bin");
+        write(&bin.join("gentle-shell"), "#!/bin/sh\n");
+        let link_bin = root.join("path-bin");
+        #[cfg(windows)]
+        {
+            let comspec = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd".to_string());
+            let status = std::process::Command::new(comspec)
+                .args(["/C", "mklink", "/J"])
+                .arg(&link_bin)
+                .arg(&bin)
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "mklink /J {} -> {}",
+                link_bin.display(),
+                bin.display()
+            );
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&bin, &link_bin).unwrap();
+        #[cfg(not(any(windows, unix)))]
+        let _ = &link_bin;
+        let via_link = link_bin.join("gentle-shell");
+        assert_eq!(
+            bundled_config_home(&via_link),
+            Some(
+                dunce::canonicalize(&prefix)
+                    .unwrap()
+                    .join("config")
+                    .join("gentle-ai")
+            ),
+            "the config folder follows the install the link resolves to"
+        );
+        let _ = std::fs::remove_dir(&link_bin);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Sign-in homes for a launcher selected per request must read the
+    /// mode from that launcher's own config, not the globally chosen
+    /// install's: a PATH-selected launcher B whose config says
+    /// `"home":"link"` resolves `~/.pi/agent` even when the chosen
+    /// install A (whose config is absent) would leave the isolated
+    /// default, and explicit `--link`/`--isolated` overrides still win
+    /// over either file.
+    #[test]
+    fn a_supplied_launcher_reads_its_own_config_mode() {
+        let root = scratch("launcher-mode");
+        // B's normal config: linked home.
+        let b_config = root.join("b").join("config.json");
+        write(&b_config, r#"{"home":"link"}"#);
+        let (agent, isolated) = mode_agent_at(&b_config);
+        assert_eq!(agent, user_pi_home());
+        assert!(!isolated);
+        // A's config absent: the isolated default, as before.
+        let a_config = root.join("a").join("config.json");
+        let (agent, isolated) = mode_agent_at(&a_config);
+        assert_eq!(agent, home_dir().join(".gentle-shell").join("agent"));
+        assert!(isolated);
+        // A launcher that is no managed install reads the normal config
+        // path, never the chosen install's.
+        let npm = root.join("npm-gentle-shell");
+        write(&npm, "#!/usr/bin/env node\n");
+        assert_eq!(
+            config_path_for_launcher(&npm),
+            config_path_in(std::env::var_os("GENTLE_SHELL_CONFIG"), &home_dir())
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

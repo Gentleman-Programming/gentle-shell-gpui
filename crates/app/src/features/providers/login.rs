@@ -9,7 +9,6 @@ use gentle_core::list_nav;
 use gentle_core::login_options::default_option;
 use gpui_kit::component::input::InputState;
 use gpui_kit::*;
-use pi_rpc::remote::relay::Launch;
 use pi_rpc::{
     AuthEvent, AuthPrompt, LoginHelper, LoginMessage, LoginRequest, PromptOption, ProviderInfo,
 };
@@ -65,6 +64,11 @@ impl ProvidersView {
     ) {
         let target = remote::login_target(&machine.fingerprint, &machine.name, cx);
         let name = machine.name.clone();
+        // This machine's own sign-in carries the launch its local tabs
+        // were served with; another machine's resolves there as its
+        // plain sessions do, never under this app's local folders.
+        let launch =
+            remote::sign_in_launch(&machine.fingerprint, &pi_rpc::LaunchOptions::current());
         let target = match target {
             Ok(target) => {
                 self.machine = Some((machine, None));
@@ -77,27 +81,6 @@ impl ProvidersView {
         };
         let unoffered = language::text(cx, "providers.machine.unoffered").replace("{}", &name);
         let silent = language::text(cx, "providers.machine.silent").replace("{}", &name);
-        // The launch this app selects its agents with (the same options
-        // a local tab's served launch snapshots): the machine's sign-in
-        // resolves its launcher and homes under it, as its sessions do.
-        let options = pi_rpc::LaunchOptions::current();
-        let launch = Launch {
-            system_prompt: options
-                .system_prompt
-                .as_deref()
-                .map(|path| path.to_string_lossy().into_owned()),
-            extensions: options
-                .extensions
-                .iter()
-                .map(|path| path.to_string_lossy().into_owned())
-                .collect(),
-            path: options
-                .extra_path
-                .iter()
-                .map(|dir| dir.to_string_lossy().into_owned())
-                .collect(),
-            ..Launch::default()
-        };
         self._io = cx.spawn_in(window, async move |this, cx| {
             let started = remote::open_login(target, &launch, unoffered, silent, cx)
                 .await
