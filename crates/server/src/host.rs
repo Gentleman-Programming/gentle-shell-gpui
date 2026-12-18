@@ -643,9 +643,8 @@ struct State {
     idle_floor: u64,
     idle_worker: Option<(mpsc::Sender<()>, std::thread::JoinHandle<()>)>,
     stopping: bool,
-    /// The client whose clean-stop detach still owes a session announce once
-    /// its detached reply is sent.
-    pending_announce: Option<u64>,
+    /// Clients whose explicit clean-stop detach still owes a sessions list after its reply.
+    pending_announce: Vec<u64>,
 }
 
 struct Session {
@@ -1254,21 +1253,17 @@ impl State {
 
     /// Send every client the session list, after it changed.
     fn announce(&self) {
-        let sessions = self.sessions();
-        for client in &self.clients {
-            let _ = client.connection.send(&sessions);
-        }
+        self.announce_except(&[]);
     }
 
-    /// Whether any client still holds an attachment for `session` whose
-    /// clean stop has not settled.
-    fn clean_stop_unsettled(&self, session: &str) -> bool {
-        self.clients.iter().any(|client| {
-            client
-                .attached
-                .iter()
-                .any(|attachment| attachment.session == session && attachment.clean_stop.is_some())
-        })
+    /// Send the session list to every client except those in `skip`.
+    fn announce_except(&self, skip: &[u64]) {
+        let sessions = self.sessions();
+        for client in &self.clients {
+            if !skip.contains(&client.number) {
+                let _ = client.connection.send(&sessions);
+            }
+        }
     }
 
     /// Save the sessions to bring back after a restart, at `path`. Not
@@ -1736,23 +1731,8 @@ impl Server {
         // Its sign-in helpers stop with it.
         self.logins.detach(number);
         let mut state = self.state.lock().unwrap();
-        let waiting: Vec<String> = state
-            .clients
-            .iter()
-            .find(|client| client.number == number)
-            .into_iter()
-            .flat_map(|client| client.attached.iter())
-            .filter(|attachment| attachment.clean_stop.is_some())
-            .map(|attachment| attachment.session.clone())
-            .collect();
         state.clients.retain(|client| client.number != number);
-        let settled = waiting.iter().any(|session| {
-            !state.clean_stop_unsettled(session)
-                && state.sessions.iter().all(|listed| listed.id != *session)
-        });
-        if settled {
-            state.announce();
-        }
+        state.pending_announce.retain(|&pending| pending != number);
     }
 
     /// Listen for paired devices as `setting` says (saved), or as the saved
@@ -2167,8 +2147,9 @@ impl Server {
         let (connection, pending) = {
             let mut state = self.state.lock().unwrap();
             let connection = state.client(number).map(|client| client.connection.clone());
-            let pending = if state.pending_announce == Some(number) {
-                state.pending_announce = None;
+            let pending = if let Some(at) = state.pending_announce.iter().position(|&n| n == number)
+            {
+                state.pending_announce.remove(at);
                 true
             } else {
                 false
@@ -2177,9 +2158,10 @@ impl Server {
         };
         if let Some(connection) = connection {
             let _ = connection.send(&reply);
-        }
-        if pending {
-            self.state.lock().unwrap().announce();
+            if pending {
+                let sessions = self.state.lock().unwrap().sessions();
+                let _ = connection.send(&sessions);
+            }
         }
         true
     }
@@ -4141,21 +4123,23 @@ impl Server {
         };
         let code = exit.flatten();
         let asked = session.closing || stopping;
-        let mut announce = true;
+        let mut skip = Vec::new();
         match ended_by(exit, asked) {
             None => {
                 if !asked && exit == Some(Some(0)) {
                     let tail = session.stderr_tail.clone();
-                    let mut waiting = 0;
                     for client in &mut state.clients {
+                        let mut waiting = false;
                         for attachment in &mut client.attached {
                             if attachment.session == id {
                                 attachment.clean_stop = Some(tail.clone());
-                                waiting += 1;
+                                waiting = true;
                             }
                         }
+                        if waiting {
+                            skip.push(client.number);
+                        }
                     }
-                    announce = waiting == 0;
                 }
                 state.sessions.retain(|session| session.id != id);
                 state.persist(&self.saved_path());
@@ -4170,8 +4154,10 @@ impl Server {
                 state.refresh(id);
             }
         }
-        if announce {
+        if skip.is_empty() {
             state.announce();
+        } else {
+            state.announce_except(&skip);
         }
     }
 
@@ -4185,11 +4171,8 @@ impl Server {
             .position(|attachment| attachment.session == session)
             .ok_or(NOT_ATTACHED)?;
         let removed = client.attached.remove(at);
-        if removed.clean_stop.is_some()
-            && !state.clean_stop_unsettled(session)
-            && state.sessions.iter().all(|listed| listed.id != session)
-        {
-            state.pending_announce = Some(number);
+        if removed.clean_stop.is_some() && !state.pending_announce.contains(&number) {
+            state.pending_announce.push(number);
         }
         Ok(Some(wire::detached(session, "the client detached")))
     }
@@ -4391,7 +4374,6 @@ impl Server {
         let clean_stop = attachment.clean_stop.is_some();
         let via = client.via;
         let connection = client.connection.clone();
-        let mut behind_settled = false;
         match end {
             End::Stopped => {
                 let (code, stderr) = match attachment.clean_stop.as_ref() {
@@ -4407,27 +4389,12 @@ impl Server {
                     code,
                     &stderr,
                 ));
+                if clean_stop {
+                    let _ = connection.send(&state.sessions());
+                }
             }
-            End::Behind => {
-                let waiting: Vec<String> = state
-                    .clients
-                    .iter()
-                    .find(|client| client.number == number)
-                    .into_iter()
-                    .flat_map(|client| client.attached.iter())
-                    .filter(|attachment| attachment.clean_stop.is_some())
-                    .map(|attachment| attachment.session.clone())
-                    .collect();
-                state.clients.retain(|client| client.number != number);
-                behind_settled = waiting.iter().any(|session| {
-                    !state.clean_stop_unsettled(session)
-                        && state.sessions.iter().all(|listed| listed.id != *session)
-                });
-            }
+            End::Behind => state.clients.retain(|client| client.number != number),
             End::Detached | End::Parked => {}
-        }
-        if (clean_stop && !state.clean_stop_unsettled(&session_id)) || behind_settled {
-            state.announce();
         }
     }
 }
@@ -5083,8 +5050,12 @@ mod tests {
             "sessions"
         );
         follow_exit(&server, "work", Some("x"), Some(0));
+        assert_eq!(
+            plain::first_message(&other, HELLO_DEADLINE).unwrap(),
+            wire::sessions(&[])
+        );
         std::thread::sleep(Duration::from_millis(150));
-        assert!(other.incoming().is_empty());
+        assert!(client.incoming().is_empty());
         client.send(&wire::detach("work")).unwrap();
         assert_eq!(
             plain::first_message(&client, HELLO_DEADLINE).unwrap(),
@@ -5094,10 +5065,8 @@ mod tests {
             plain::first_message(&client, HELLO_DEADLINE).unwrap(),
             wire::sessions(&[])
         );
-        assert_eq!(
-            plain::first_message(&other, HELLO_DEADLINE).unwrap(),
-            wire::sessions(&[])
-        );
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(other.incoming().is_empty());
         drop(other);
         other_task.join().unwrap();
         drop(client);
@@ -5105,7 +5074,7 @@ mod tests {
     }
 
     #[test]
-    fn a_client_leaving_while_a_clean_stop_waits_announces_the_removal() {
+    fn another_client_sees_the_removal_while_a_clean_stop_waits() {
         let (server, client, task, _, _) =
             attached_to_session("clean-stop-leave", "work", Via::Local);
         let (other, _, other_task) = join(&server, Via::Local);
@@ -5115,57 +5084,85 @@ mod tests {
             "sessions"
         );
         follow_exit(&server, "work", Some("x"), Some(0));
-        std::thread::sleep(Duration::from_millis(150));
-        assert!(other.incoming().is_empty());
-        drop(client);
-        task.join().unwrap();
         assert_eq!(
             plain::first_message(&other, HELLO_DEADLINE).unwrap(),
             wire::sessions(&[])
         );
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(client.incoming().is_empty());
+        drop(client);
+        task.join().unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(other.incoming().is_empty());
+        assert_eq!(server.state.lock().unwrap().clients.len(), 1);
         drop(other);
         other_task.join().unwrap();
     }
 
     #[test]
     fn a_concurrent_reply_never_takes_another_clients_pending_announce() {
-        let (server, client, task, number, _) =
-            attached_to_session("clean-stop-race", "work", Via::Local);
-        let (other, _, other_task) = join(&server, Via::Local);
-        other.send(&json!({"type": "list"})).unwrap();
+        let (server, a_client, a_task, a_number, _) =
+            attached_to_session("clean-stop-race", "one", Via::Local);
+        follow_exit(&server, "one", Some("x"), Some(0));
+        server.restore_hibernated(
+            &Saved {
+                id: "two".into(),
+                title: "two".into(),
+                cwd: String::new(),
+                session_file: None,
+                launch: None,
+                bot_id: None,
+                hibernated: true,
+            },
+            PathBuf::new(),
+            None,
+        );
+        let (b_client, _, b_task) = join(&server, Via::Local);
+        b_client.send(&json!({"type": "list"})).unwrap();
         assert_eq!(
-            plain::first_message(&other, HELLO_DEADLINE).unwrap()["type"],
+            plain::first_message(&b_client, HELLO_DEADLINE).unwrap()["type"],
             "sessions"
         );
-        follow_exit(&server, "work", Some("x"), Some(0));
-        std::thread::sleep(Duration::from_millis(150));
-        assert!(other.incoming().is_empty());
-        // A's detach handler set its pending announce and has not replied yet.
-        server.state.lock().unwrap().pending_announce = Some(number);
-        other.send(&json!({"type": "list"})).unwrap();
+        let serial_two = server.next();
+        let b_number = {
+            let mut state = server.state.lock().unwrap();
+            let client = state.clients.last_mut().unwrap();
+            let number = client.number;
+            client.attached.push(Attachment {
+                session: "two".into(),
+                number: serial_two,
+                pending: Arc::default(),
+                paging: None,
+                forwarding: None,
+                clean_stop: None,
+            });
+            number
+        };
+        follow_exit(&server, "two", Some("x"), Some(0));
+        // A waits on one, not two: the unrelated removal reaches A at once.
         assert_eq!(
-            plain::first_message(&other, HELLO_DEADLINE).unwrap(),
+            plain::first_message(&a_client, HELLO_DEADLINE).unwrap(),
             wire::sessions(&[])
         );
         std::thread::sleep(Duration::from_millis(150));
-        assert!(
-            other.incoming().is_empty(),
-            "another client's reply consumed A's pending announce"
-        );
-        assert_eq!(server.state.lock().unwrap().pending_announce, Some(number));
-        client.send(&wire::detach("work")).unwrap();
-        assert_eq!(
-            plain::first_message(&client, HELLO_DEADLINE).unwrap(),
-            wire::detached("work", "the client detached")
-        );
-        assert_eq!(
-            plain::first_message(&client, HELLO_DEADLINE).unwrap(),
-            wire::sessions(&[])
-        );
-        drop(other);
-        other_task.join().unwrap();
-        drop(client);
-        task.join().unwrap();
+        assert!(b_client.incoming().is_empty());
+        server.state.lock().unwrap().pending_announce = vec![a_number, b_number];
+        a_client.send(&wire::detach("one")).unwrap();
+        b_client.send(&wire::detach("two")).unwrap();
+        for (client, session) in [(&a_client, "one"), (&b_client, "two")] {
+            assert_eq!(
+                plain::first_message(client, HELLO_DEADLINE).unwrap(),
+                wire::detached(session, "the client detached")
+            );
+            assert_eq!(
+                plain::first_message(client, HELLO_DEADLINE).unwrap(),
+                wire::sessions(&[])
+            );
+        }
+        drop(a_client);
+        a_task.join().unwrap();
+        drop(b_client);
+        b_task.join().unwrap();
     }
 
     #[test]
@@ -5214,16 +5211,13 @@ mod tests {
             "sessions"
         );
         follow_exit(&server, "one", Some("x"), Some(0));
+        let _ = plain::first_message(&other, HELLO_DEADLINE).unwrap();
         follow_exit(&server, "two", Some("x"), Some(0));
-        std::thread::sleep(Duration::from_millis(150));
-        assert!(other.incoming().is_empty());
-        // Behind ends on a non-clean attachment, so only the two clean-stop
-        // attachments can settle the pending announce.
-        server.ended(number, serial_behind, End::Behind);
         assert_eq!(
             plain::first_message(&other, HELLO_DEADLINE).unwrap(),
             wire::sessions(&[])
         );
+        server.ended(number, serial_behind, End::Behind);
         assert!(
             server
                 .state
