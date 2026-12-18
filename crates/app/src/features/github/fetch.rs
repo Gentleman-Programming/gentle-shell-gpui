@@ -108,7 +108,7 @@ pub fn load(
                 "-R",
                 &slug,
                 "--limit",
-                "30",
+                "50",
                 "--json",
                 "workflowName,displayTitle,headBranch,status,conclusion,updatedAt",
             ],

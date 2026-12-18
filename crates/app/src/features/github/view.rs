@@ -3,7 +3,7 @@
 //! empty, per-repository error and retry states.
 
 use gentle_core::git::github::{
-    Comment, Issue, IssueDetail, PullRequest, PullRequestDetail, WorkflowRun,
+    Comment, Issue, IssueDetail, PullRequest, PullRequestDetail, RunFilter, WorkflowRun,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::spinner::Spinner;
@@ -30,6 +30,17 @@ enum ItemState {
     Closed,
     Merged,
     Other,
+}
+
+fn run_filter_index(filter: RunFilter) -> usize {
+    RunFilter::ALL
+        .iter()
+        .position(|candidate| *candidate == filter)
+        .unwrap_or(0)
+}
+
+fn run_filter_from_index(index: usize) -> RunFilter {
+    RunFilter::ALL.get(index).copied().unwrap_or(RunFilter::Run)
 }
 
 fn tone_color(tone: StatusTone) -> Hsla {
@@ -187,6 +198,7 @@ impl GithubView {
             .runs
             .iter()
             .enumerate()
+            .filter(|(_, run)| self.run_filter.matches(run))
             .map(|(index, run)| run_row(index, run))
             .collect::<Vec<AnyElement>>();
         let (issues_empty, pulls_empty) = match self.filter {
@@ -218,11 +230,46 @@ impl GithubView {
                 pulls_empty,
                 pull_requests,
             ))
-            .child(section(
-                language::text(cx, "github.section.ci"),
-                language::text(cx, "github.empty.runs"),
-                runs,
-            ))
+            .child(self.ci_section(cx, runs))
+            .into_any_element()
+    }
+
+    fn ci_section(&self, cx: &mut Context<Self>, rows: Vec<AnyElement>) -> AnyElement {
+        let labels = RunFilter::ALL.map(|filter| match filter {
+            RunFilter::Run => language::text(cx, "github.ci.filter.run"),
+            RunFilter::Success => language::text(cx, "github.ci.filter.success"),
+            RunFilter::Failed => language::text(cx, "github.ci.filter.failed"),
+        });
+        let empty = match self.run_filter {
+            RunFilter::Run => language::text(cx, "github.empty.runs.run"),
+            RunFilter::Success => language::text(cx, "github.empty.runs.success"),
+            RunFilter::Failed => language::text(cx, "github.empty.runs.failed"),
+        };
+        v_flex()
+            .min_w_0()
+            .gap_1p5()
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .child(ui::section_label(language::text(cx, "github.section.ci")))
+                    .child(
+                        ui::segmented(
+                            "github-ci-filter",
+                            language::text(cx, "github.ci.filter.label"),
+                            &labels,
+                            Some(run_filter_index(self.run_filter)),
+                            cx.listener(|this, index: &usize, _, cx| {
+                                this.set_run_filter(run_filter_from_index(*index), cx)
+                            }),
+                        )
+                        .debug_selector(|| "github-ci-filter".into()),
+                    ),
+            )
+            .when(rows.is_empty(), |d| d.child(empty_box(empty)))
+            .children(rows)
             .into_any_element()
     }
 
@@ -595,23 +642,23 @@ impl GithubView {
     }
 }
 
+fn empty_box(empty: String) -> Div {
+    div()
+        .px_2()
+        .py_2()
+        .rounded_lg()
+        .bg(ui::surface())
+        .text_xs()
+        .text_color(ui::muted())
+        .child(empty)
+}
+
 fn section(title: String, empty: String, rows: Vec<AnyElement>) -> AnyElement {
     v_flex()
         .min_w_0()
         .gap_1p5()
         .child(ui::section_label(title))
-        .when(rows.is_empty(), |d| {
-            d.child(
-                div()
-                    .px_2()
-                    .py_2()
-                    .rounded_lg()
-                    .bg(ui::surface())
-                    .text_xs()
-                    .text_color(ui::muted())
-                    .child(empty),
-            )
-        })
+        .when(rows.is_empty(), |d| d.child(empty_box(empty)))
         .children(rows)
         .into_any_element()
 }
@@ -1081,11 +1128,11 @@ impl Render for GithubView {
 
 #[cfg(test)]
 mod tests {
-    use gentle_core::git::github::WorkflowRun;
+    use gentle_core::git::github::{RunFilter, WorkflowRun};
 
     use super::{
-        ItemState, StatusTone, author_text, branch_text, clip, item_state, short_updated_at,
-        status_label, status_tone,
+        ItemState, StatusTone, author_text, branch_text, clip, item_state, run_filter_from_index,
+        run_filter_index, short_updated_at, status_label, status_tone,
     };
 
     #[test]
@@ -1114,6 +1161,15 @@ mod tests {
         assert_eq!(branch_text("feat/x", ""), "feat/x");
         assert_eq!(branch_text("", "main"), "main");
         assert_eq!(branch_text(" ", " "), "");
+    }
+
+    #[test]
+    fn github_run_filter_index_round_trips() {
+        for (index, filter) in RunFilter::ALL.into_iter().enumerate() {
+            assert_eq!(run_filter_index(filter), index);
+            assert_eq!(run_filter_from_index(index), filter);
+        }
+        assert_eq!(run_filter_from_index(9), RunFilter::Run);
     }
 
     #[test]

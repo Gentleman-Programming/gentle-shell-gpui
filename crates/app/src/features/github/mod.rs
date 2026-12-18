@@ -8,7 +8,7 @@ mod fetch;
 mod view;
 
 use gentle_core::git::github::{
-    Issue, IssueDetail, PullRequest, PullRequestDetail, RepoSlug, WorkflowRun,
+    Issue, IssueDetail, PullRequest, PullRequestDetail, RepoSlug, RunFilter, WorkflowRun,
 };
 use gpui_kit::*;
 
@@ -89,6 +89,7 @@ pub struct GithubView {
     focus: FocusHandle,
     repo: Option<RepoSlug>,
     filter: Filter,
+    run_filter: RunFilter,
     selected: Option<Item>,
     detail: Option<DetailState>,
     issues: Vec<Issue>,
@@ -116,6 +117,7 @@ impl GithubView {
             focus,
             repo: None,
             filter: Filter::Open,
+            run_filter: RunFilter::Run,
             selected: None,
             detail: None,
             issues: Vec::new(),
@@ -145,6 +147,7 @@ impl GithubView {
         }
         self.folder = folder;
         self.repo = None;
+        self.run_filter = RunFilter::Run;
         self.selected = None;
         self.detail = None;
         self.detail_seq = self.detail_seq.wrapping_add(1);
@@ -163,6 +166,14 @@ impl GithubView {
             gh_not_logged_in: language::text(cx, "github.error.gh_not_logged_in"),
             fetch_failed: language::text(cx, "github.error.fetch"),
         }
+    }
+
+    pub(super) fn set_run_filter(&mut self, filter: RunFilter, cx: &mut Context<Self>) {
+        if self.run_filter == filter {
+            return;
+        }
+        self.run_filter = filter;
+        cx.notify();
     }
 
     pub(super) fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
@@ -317,7 +328,7 @@ mod tests {
 
     use super::Filter;
 
-    const KEYS: [&str; 39] = [
+    const KEYS: [&str; 45] = [
         "github.title",
         "github.loading",
         "github.refresh",
@@ -325,6 +336,10 @@ mod tests {
         "github.filter.label",
         "github.filter.open",
         "github.filter.closed",
+        "github.ci.filter.label",
+        "github.ci.filter.run",
+        "github.ci.filter.success",
+        "github.ci.filter.failed",
         "github.state.open",
         "github.state.closed",
         "github.state.merged",
@@ -335,7 +350,9 @@ mod tests {
         "github.empty.closed_issues",
         "github.empty.pull_requests",
         "github.empty.closed_pull_requests",
-        "github.empty.runs",
+        "github.empty.runs.run",
+        "github.empty.runs.success",
+        "github.empty.runs.failed",
         "github.error.not_github",
         "github.error.gh_missing",
         "github.error.gh_not_logged_in",
