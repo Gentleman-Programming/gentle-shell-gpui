@@ -1,6 +1,6 @@
 //! The GitHub panel's models and the parsers for what the `gh` CLI prints:
-//! the repository slug a git remote points at, open issues, open pull
-//! requests and recent workflow runs. The app runs `gh`; this module only
+//! the repository slug a git remote points at, issues, pull requests, their
+//! details and recent workflow runs. The app runs `gh`; this module only
 //! reads its JSON output.
 
 use std::fmt;
@@ -50,12 +50,13 @@ pub fn repo_from_remote(remote: &str) -> Option<RepoSlug> {
 pub struct Issue {
     pub number: u64,
     pub title: String,
+    pub state: String,
     pub author: String,
     pub labels: Vec<String>,
     pub updated_at: String,
 }
 
-/// Parse `gh issue list --json number,title,author,labels,updatedAt`.
+/// Parse `gh issue list --json number,title,state,author,labels,updatedAt`.
 pub fn parse_issues(json: &str) -> Result<Vec<Issue>, String> {
     objects(json, "issue")?
         .into_iter()
@@ -63,6 +64,7 @@ pub fn parse_issues(json: &str) -> Result<Vec<Issue>, String> {
             Ok(Issue {
                 number: number(&issue, "issue")?,
                 title: text(&issue, "title"),
+                state: text(&issue, "state"),
                 author: author(&issue),
                 labels: labels(&issue),
                 updated_at: text(&issue, "updatedAt"),
@@ -96,6 +98,7 @@ pub struct ChecksSummary {
 pub struct PullRequest {
     pub number: u64,
     pub title: String,
+    pub state: String,
     pub branch: String,
     pub author: String,
     pub draft: bool,
@@ -104,7 +107,7 @@ pub struct PullRequest {
     pub updated_at: String,
 }
 
-/// Parse `gh pr list --json number,title,headRefName,author,isDraft,reviewDecision,statusCheckRollup,updatedAt`.
+/// Parse `gh pr list --json number,title,state,headRefName,author,isDraft,reviewDecision,statusCheckRollup,updatedAt`.
 pub fn parse_pull_requests(json: &str) -> Result<Vec<PullRequest>, String> {
     objects(json, "pull request")?
         .into_iter()
@@ -112,6 +115,7 @@ pub fn parse_pull_requests(json: &str) -> Result<Vec<PullRequest>, String> {
             Ok(PullRequest {
                 number: number(&pull, "pull request")?,
                 title: text(&pull, "title"),
+                state: text(&pull, "state"),
                 branch: text(&pull, "headRefName"),
                 author: author(&pull),
                 draft: pull
@@ -124,6 +128,89 @@ pub fn parse_pull_requests(json: &str) -> Result<Vec<PullRequest>, String> {
             })
         })
         .collect()
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Comment {
+    pub author: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct IssueDetail {
+    pub title: String,
+    pub body: String,
+    pub state: String,
+    pub author: String,
+    pub labels: Vec<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub comments: Vec<Comment>,
+}
+
+/// Parse `gh issue view <number> --json title,body,state,author,labels,createdAt,updatedAt,comments`.
+pub fn parse_issue_detail(json: &str) -> Result<IssueDetail, String> {
+    let issue = object(json, "issue")?;
+    Ok(IssueDetail {
+        title: text(&issue, "title"),
+        body: text(&issue, "body"),
+        state: text(&issue, "state"),
+        author: author(&issue),
+        labels: labels(&issue),
+        created_at: text(&issue, "createdAt"),
+        updated_at: text(&issue, "updatedAt"),
+        comments: comments(&issue),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PullRequestDetail {
+    pub title: String,
+    pub body: String,
+    pub state: String,
+    pub author: String,
+    pub head_branch: String,
+    pub base_branch: String,
+    pub review_decision: String,
+    pub checks: ChecksSummary,
+    pub created_at: String,
+    pub updated_at: String,
+    pub comments: Vec<Comment>,
+}
+
+/// Parse `gh pr view <number> --json title,body,state,author,headRefName,baseRefName,reviewDecision,statusCheckRollup,createdAt,updatedAt,comments`.
+pub fn parse_pull_request_detail(json: &str) -> Result<PullRequestDetail, String> {
+    let pull = object(json, "pull request")?;
+    Ok(PullRequestDetail {
+        title: text(&pull, "title"),
+        body: text(&pull, "body"),
+        state: text(&pull, "state"),
+        author: author(&pull),
+        head_branch: text(&pull, "headRefName"),
+        base_branch: text(&pull, "baseRefName"),
+        review_decision: text(&pull, "reviewDecision"),
+        checks: checks_summary(pull.get("statusCheckRollup")),
+        created_at: text(&pull, "createdAt"),
+        updated_at: text(&pull, "updatedAt"),
+        comments: comments(&pull),
+    })
+}
+
+fn comments(object: &Map<String, Value>) -> Vec<Comment> {
+    object
+        .get("comments")
+        .and_then(Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(Value::as_object)
+                .map(|comment| Comment {
+                    author: author(comment),
+                    body: text(comment, "body"),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 enum Verdict {
@@ -239,6 +326,14 @@ fn objects(json: &str, what: &str) -> Result<Vec<Map<String, Value>>, String> {
     }
 }
 
+fn object(json: &str, what: &str) -> Result<Map<String, Value>, String> {
+    let value: Value = serde_json::from_str(json).map_err(|_| "invalid JSON".to_string())?;
+    match value {
+        Value::Object(object) => Ok(object),
+        _ => Err(format!("expected a JSON object for the {what}")),
+    }
+}
+
 fn text(object: &Map<String, Value>, key: &str) -> String {
     object
         .get(key)
@@ -266,7 +361,8 @@ fn author(object: &Map<String, Value>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        ChecksSummary, Issue, PullRequest, RepoSlug, WorkflowRun, parse_issues,
+        ChecksSummary, Comment, Issue, IssueDetail, PullRequest, PullRequestDetail, RepoSlug,
+        WorkflowRun, parse_issue_detail, parse_issues, parse_pull_request_detail,
         parse_pull_requests, parse_runs, repo_from_remote,
     };
 
@@ -336,6 +432,7 @@ mod tests {
             {
                 "number": 12,
                 "title": "Fix the login screen",
+                "state": "OPEN",
                 "author": { "login": "ana" },
                 "labels": [ { "name": "bug" }, { "name": "ui" } ],
                 "updatedAt": "2024-05-01T10:00:00Z"
@@ -343,6 +440,7 @@ mod tests {
             {
                 "number": 13,
                 "title": "Add the panel",
+                "state": "CLOSED",
                 "author": { "login": "bo" },
                 "labels": [],
                 "updatedAt": "2024-05-02T11:30:00Z"
@@ -354,6 +452,7 @@ mod tests {
                 Issue {
                     number: 12,
                     title: "Fix the login screen".to_string(),
+                    state: "OPEN".to_string(),
                     author: "ana".to_string(),
                     labels: vec!["bug".to_string(), "ui".to_string()],
                     updated_at: "2024-05-01T10:00:00Z".to_string(),
@@ -361,6 +460,7 @@ mod tests {
                 Issue {
                     number: 13,
                     title: "Add the panel".to_string(),
+                    state: "CLOSED".to_string(),
                     author: "bo".to_string(),
                     labels: Vec::new(),
                     updated_at: "2024-05-02T11:30:00Z".to_string(),
@@ -384,6 +484,7 @@ mod tests {
             Ok(vec![Issue {
                 number: 7,
                 title: "Bare".to_string(),
+                state: String::new(),
                 author: String::new(),
                 labels: Vec::new(),
                 updated_at: String::new(),
@@ -397,6 +498,7 @@ mod tests {
             {
                 "number": 33,
                 "title": "Add the GitHub panel",
+                "state": "OPEN",
                 "headRefName": "feat/1404-github-panel",
                 "author": { "login": "ana" },
                 "isDraft": true,
@@ -425,6 +527,7 @@ mod tests {
             Ok(vec![PullRequest {
                 number: 33,
                 title: "Add the GitHub panel".to_string(),
+                state: "OPEN".to_string(),
                 branch: "feat/1404-github-panel".to_string(),
                 author: "ana".to_string(),
                 draft: true,
@@ -466,6 +569,7 @@ mod tests {
                 PullRequest {
                     number: 34,
                     title: "No checks yet".to_string(),
+                    state: String::new(),
                     branch: "fix/34".to_string(),
                     author: String::new(),
                     draft: false,
@@ -480,6 +584,7 @@ mod tests {
                 PullRequest {
                     number: 35,
                     title: "Bare".to_string(),
+                    state: String::new(),
                     branch: String::new(),
                     author: String::new(),
                     draft: false,
@@ -578,6 +683,155 @@ mod tests {
                 },
             ])
         );
+    }
+
+    #[test]
+    fn pull_request_state_keeps_open_closed_and_merged() {
+        let json = r#"[
+            { "number": 1, "title": "Open", "state": "OPEN" },
+            { "number": 2, "title": "Closed", "state": "CLOSED" },
+            { "number": 3, "title": "Merged", "state": "MERGED" }
+        ]"#;
+        let states: Vec<String> = parse_pull_requests(json)
+            .unwrap()
+            .into_iter()
+            .map(|pull| pull.state)
+            .collect();
+        assert_eq!(states, ["OPEN", "CLOSED", "MERGED"]);
+    }
+
+    #[test]
+    fn issue_detail_parses_body_labels_and_comments() {
+        let json = r#"{
+            "title": "Fix the login screen",
+            "body": "Steps to reproduce\n\nAnd a fix.",
+            "state": "OPEN",
+            "author": { "login": "ana" },
+            "labels": [ { "name": "bug" }, { "name": "ui" } ],
+            "createdAt": "2024-05-01T09:00:00Z",
+            "updatedAt": "2024-05-02T10:00:00Z",
+            "comments": [
+                { "author": { "login": "bo" }, "body": "Looks good" },
+                { "author": { "login": "cy" }, "body": "Thanks!" }
+            ]
+        }"#;
+        assert_eq!(
+            parse_issue_detail(json),
+            Ok(IssueDetail {
+                title: "Fix the login screen".to_string(),
+                body: "Steps to reproduce\n\nAnd a fix.".to_string(),
+                state: "OPEN".to_string(),
+                author: "ana".to_string(),
+                labels: vec!["bug".to_string(), "ui".to_string()],
+                created_at: "2024-05-01T09:00:00Z".to_string(),
+                updated_at: "2024-05-02T10:00:00Z".to_string(),
+                comments: vec![
+                    Comment {
+                        author: "bo".to_string(),
+                        body: "Looks good".to_string(),
+                    },
+                    Comment {
+                        author: "cy".to_string(),
+                        body: "Thanks!".to_string(),
+                    },
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn pull_request_detail_parses_branches_review_checks_and_comments() {
+        let json = r#"{
+            "title": "Add the GitHub panel",
+            "body": "Read-only panel.",
+            "state": "MERGED",
+            "author": { "login": "ana" },
+            "headRefName": "feat/1404-github-panel",
+            "baseRefName": "main",
+            "reviewDecision": "APPROVED",
+            "statusCheckRollup": [
+                { "__typename": "CheckRun", "conclusion": "SUCCESS" },
+                { "__typename": "StatusContext", "state": "FAILURE" },
+                { "__typename": "StatusContext", "state": "PENDING" }
+            ],
+            "createdAt": "2024-05-01T09:00:00Z",
+            "updatedAt": "2024-05-02T10:00:00Z",
+            "comments": [
+                { "author": { "login": "bo" }, "body": "Nice" }
+            ]
+        }"#;
+        assert_eq!(
+            parse_pull_request_detail(json),
+            Ok(PullRequestDetail {
+                title: "Add the GitHub panel".to_string(),
+                body: "Read-only panel.".to_string(),
+                state: "MERGED".to_string(),
+                author: "ana".to_string(),
+                head_branch: "feat/1404-github-panel".to_string(),
+                base_branch: "main".to_string(),
+                review_decision: "APPROVED".to_string(),
+                checks: ChecksSummary {
+                    passing: 1,
+                    failing: 1,
+                    pending: 1,
+                },
+                created_at: "2024-05-01T09:00:00Z".to_string(),
+                updated_at: "2024-05-02T10:00:00Z".to_string(),
+                comments: vec![Comment {
+                    author: "bo".to_string(),
+                    body: "Nice".to_string(),
+                }],
+            })
+        );
+    }
+
+    #[test]
+    fn details_tolerate_missing_optional_fields() {
+        let json = r#"{ "title": "Bare" }"#;
+        assert_eq!(
+            parse_issue_detail(json),
+            Ok(IssueDetail {
+                title: "Bare".to_string(),
+                body: String::new(),
+                state: String::new(),
+                author: String::new(),
+                labels: Vec::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+                comments: Vec::new(),
+            })
+        );
+        assert_eq!(
+            parse_pull_request_detail(json),
+            Ok(PullRequestDetail {
+                title: "Bare".to_string(),
+                body: String::new(),
+                state: String::new(),
+                author: String::new(),
+                head_branch: String::new(),
+                base_branch: String::new(),
+                review_decision: String::new(),
+                checks: ChecksSummary {
+                    passing: 0,
+                    failing: 0,
+                    pending: 0,
+                },
+                created_at: String::new(),
+                updated_at: String::new(),
+                comments: Vec::new(),
+            })
+        );
+    }
+
+    #[test]
+    fn detail_parsers_reject_bad_json_and_wrong_shapes() {
+        for bad in ["", "{", "not json", "[]", "[{}]", "\"text\"", "42"] {
+            assert!(parse_issue_detail(bad).is_err(), "issue detail {bad}");
+            assert!(
+                parse_pull_request_detail(bad).is_err(),
+                "pull request detail {bad}"
+            );
+        }
     }
 
     #[test]
