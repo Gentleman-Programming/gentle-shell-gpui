@@ -2401,6 +2401,133 @@ mod tests {
         });
     }
 
+    /// A workspace whose active pane is an agent tab, so what the keyboard
+    /// hands it can be read from its Esc marks (#1179). Its folder is only
+    /// where it would work: nothing starts for it here.
+    fn agent_window(cx: &mut TestAppContext) -> (Entity<Workspace>, VisualTestContext) {
+        let saved = SavedPane {
+            kind: PaneKind::Agent,
+            cwd: std::env::temp_dir().join(format!("gs-bots-esc-{}", std::process::id())),
+            path: None,
+            session: None,
+            title: None,
+            served: None,
+        };
+        let (workspace, mut cx) = window(cx, std::env::temp_dir(), 1280., 1.);
+        cx.update(|window, cx| {
+            window.activate_window();
+            workspace.update(cx, |ws, cx| {
+                let pane = ws.restore_pane_in_space(0, &saved, window, cx).unwrap();
+                ws.push_pane_tab(pane, window, cx);
+            });
+        });
+        redraw_until(&mut cx, |cx| {
+            cx.update(|_, cx| workspace.read(cx).active_session().is_some())
+        });
+        (workspace, cx)
+    }
+
+    /// The agent's Esc marks: (held, closed something over it).
+    fn active_escape_marks(
+        workspace: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+    ) -> (bool, bool) {
+        cx.update(|_, cx| {
+            workspace
+                .read(cx)
+                .active_session()
+                .unwrap()
+                .read(cx)
+                .escape_marks()
+        })
+    }
+
+    /// The workspace's Esc route, as its binding calls it.
+    fn close_overlay(cx: &mut VisualTestContext, workspace: &Entity<Workspace>) {
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.on_close_overlay(&CloseOverlay, window, cx))
+        });
+    }
+
+    /// #1002 (#1179): Esc closing the new-bot sheet while the compact
+    /// navigator draws neither it nor its header hands the keyboard to the
+    /// active agent; that Esc settles on the agent, as one over a screen
+    /// does, so its repeats and a quick second press don't cancel a question.
+    #[gpui_kit::test]
+    fn an_esc_that_closes_the_new_bot_sheet_settles_the_agent_it_hands_the_keyboard_to(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, mut cx) = agent_window(cx);
+        let relay = attach(&mut cx, &studio(), &json!({"botDefinitions": true}));
+        listed(&mut cx, &relay, STUDIO, &[bot(BOT, "Notes", "/srv")]);
+        click(&mut cx, &format!("bots-new-{STUDIO}"));
+        redraw_until(&mut cx, |cx| drawn(cx, "new-bot-sheet"));
+        cx.update(|_, cx| workspace.update(cx, |ws, cx| ws.set_sidebar_compact(true, cx)));
+        redraw_until(&mut cx, |cx| {
+            !drawn(cx, &format!("bots-group-{STUDIO}")) && !drawn(cx, "new-bot-sheet")
+        });
+        assert_eq!(active_escape_marks(&workspace, &mut cx), (false, false));
+        close_overlay(&mut cx, &workspace);
+        redraw_until(&mut cx, |cx| {
+            cx.update(|_, cx| workspace.read(cx).bots.new_bot.is_none())
+        });
+        assert_eq!(
+            active_escape_marks(&workspace, &mut cx),
+            (true, true),
+            "the Esc that closed the sheet settled on the agent"
+        );
+        cx.update(|window, cx| {
+            let ws = workspace.read(cx);
+            assert!(
+                ws.active_session()
+                    .unwrap()
+                    .read(cx)
+                    .keyboard_target(cx)
+                    .is_focused(window),
+                "the active agent has the keyboard"
+            );
+        });
+    }
+
+    /// #1002 (#1179): the same for the settings sheet closed while the
+    /// navigator draws neither its row nor the sheet.
+    #[gpui_kit::test]
+    fn an_esc_that_closes_the_settings_sheet_settles_the_agent_it_hands_the_keyboard_to(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, mut cx) = agent_window(cx);
+        let relay = attach(&mut cx, &studio(), &json!({"botDefinitions": true}));
+        listed(&mut cx, &relay, STUDIO, &[bot(BOT, "Notes", "/srv")]);
+        open_sheet(&mut cx, STUDIO, BOT);
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Horizontal, cx))
+        });
+        redraw_until(&mut cx, |cx| {
+            !drawn(cx, &format!("bot-{STUDIO}-{BOT}")) && !drawn(cx, "bot-sheet")
+        });
+        assert_eq!(active_escape_marks(&workspace, &mut cx), (false, false));
+        close_overlay(&mut cx, &workspace);
+        redraw_until(&mut cx, |cx| {
+            cx.update(|_, cx| workspace.read(cx).bots.sheet.is_none())
+        });
+        assert_eq!(
+            active_escape_marks(&workspace, &mut cx),
+            (true, true),
+            "the Esc that closed the sheet settled on the agent"
+        );
+        cx.update(|window, cx| {
+            let ws = workspace.read(cx);
+            assert!(
+                ws.active_session()
+                    .unwrap()
+                    .read(cx)
+                    .keyboard_target(cx)
+                    .is_focused(window),
+                "the active agent has the keyboard"
+            );
+        });
+    }
+
     /// #1002 (S3): with its server's clock known, the schedule's time field
     /// draws, and the room it leaves its own text holds the widest value it
     /// takes, "23:59". At 72 px, its last digit fell outside.
