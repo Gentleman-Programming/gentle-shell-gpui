@@ -643,6 +643,9 @@ struct State {
     idle_floor: u64,
     idle_worker: Option<(mpsc::Sender<()>, std::thread::JoinHandle<()>)>,
     stopping: bool,
+    /// A clean stop's session removal still owes an announce once the
+    /// client that let it settle has its reply.
+    pending_announce: bool,
 }
 
 struct Session {
@@ -1257,6 +1260,17 @@ impl State {
         }
     }
 
+    /// Whether any client still holds an attachment for `session` whose
+    /// clean stop has not settled.
+    fn clean_stop_unsettled(&self, session: &str) -> bool {
+        self.clients.iter().any(|client| {
+            client
+                .attached
+                .iter()
+                .any(|attachment| attachment.session == session && attachment.clean_stop.is_some())
+        })
+    }
+
     /// Save the sessions to bring back after a restart, at `path`. Not
     /// while stopping: they are taken out then, and must stay saved.
     fn persist(&self, path: &Path) {
@@ -1721,11 +1735,24 @@ impl Server {
         }
         // Its sign-in helpers stop with it.
         self.logins.detach(number);
-        self.state
-            .lock()
-            .unwrap()
+        let mut state = self.state.lock().unwrap();
+        let waiting: Vec<String> = state
             .clients
-            .retain(|client| client.number != number);
+            .iter()
+            .find(|client| client.number == number)
+            .into_iter()
+            .flat_map(|client| client.attached.iter())
+            .filter(|attachment| attachment.clean_stop.is_some())
+            .map(|attachment| attachment.session.clone())
+            .collect();
+        state.clients.retain(|client| client.number != number);
+        let settled = waiting.iter().any(|session| {
+            !state.clean_stop_unsettled(session)
+                && state.sessions.iter().all(|listed| listed.id != *session)
+        });
+        if settled {
+            state.announce();
+        }
     }
 
     /// Listen for paired devices as `setting` says (saved), or as the saved
@@ -2137,8 +2164,16 @@ impl Server {
                 &refusal.stderr,
             ),
         };
-        if let Some(client) = self.state.lock().unwrap().client(number) {
-            let _ = client.connection.send(&reply);
+        let (connection, pending) = {
+            let mut state = self.state.lock().unwrap();
+            let connection = state.client(number).map(|client| client.connection.clone());
+            (connection, std::mem::take(&mut state.pending_announce))
+        };
+        if let Some(connection) = connection {
+            let _ = connection.send(&reply);
+        }
+        if pending {
+            self.state.lock().unwrap().announce();
         }
         true
     }
@@ -4143,7 +4178,13 @@ impl Server {
             .iter()
             .position(|attachment| attachment.session == session)
             .ok_or(NOT_ATTACHED)?;
-        client.attached.remove(at);
+        let removed = client.attached.remove(at);
+        if removed.clean_stop.is_some()
+            && !state.clean_stop_unsettled(session)
+            && state.sessions.iter().all(|listed| listed.id != session)
+        {
+            state.pending_announce = true;
+        }
         Ok(Some(wire::detached(session, "the client detached")))
     }
 
@@ -4363,14 +4404,7 @@ impl Server {
             End::Behind => state.clients.retain(|client| client.number != number),
             End::Detached | End::Parked => {}
         }
-        if clean_stop
-            && !state.clients.iter().any(|client| {
-                client
-                    .attached
-                    .iter()
-                    .any(|attachment| attachment.session == session_id)
-            })
-        {
+        if clean_stop && !state.clean_stop_unsettled(&session_id) {
             state.announce();
         }
     }
@@ -5014,6 +5048,61 @@ mod tests {
         );
         drop(client);
         task.join().unwrap();
+    }
+
+    #[test]
+    fn detaching_the_last_clean_stop_attachment_announces_after_the_reply() {
+        let (server, client, task, _, _) =
+            attached_to_session("clean-stop-detach", "work", Via::Local);
+        let (other, _, other_task) = join(&server, Via::Local);
+        other.send(&json!({"type": "list"})).unwrap();
+        assert_eq!(
+            plain::first_message(&other, HELLO_DEADLINE).unwrap()["type"],
+            "sessions"
+        );
+        follow_exit(&server, "work", Some("x"), Some(0));
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(other.incoming().is_empty());
+        client.send(&wire::detach("work")).unwrap();
+        assert_eq!(
+            plain::first_message(&client, HELLO_DEADLINE).unwrap(),
+            wire::detached("work", "the client detached")
+        );
+        assert_eq!(
+            plain::first_message(&client, HELLO_DEADLINE).unwrap(),
+            wire::sessions(&[])
+        );
+        assert_eq!(
+            plain::first_message(&other, HELLO_DEADLINE).unwrap(),
+            wire::sessions(&[])
+        );
+        drop(other);
+        other_task.join().unwrap();
+        drop(client);
+        task.join().unwrap();
+    }
+
+    #[test]
+    fn a_client_leaving_while_a_clean_stop_waits_announces_the_removal() {
+        let (server, client, task, _, _) =
+            attached_to_session("clean-stop-leave", "work", Via::Local);
+        let (other, _, other_task) = join(&server, Via::Local);
+        other.send(&json!({"type": "list"})).unwrap();
+        assert_eq!(
+            plain::first_message(&other, HELLO_DEADLINE).unwrap()["type"],
+            "sessions"
+        );
+        follow_exit(&server, "work", Some("x"), Some(0));
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(other.incoming().is_empty());
+        drop(client);
+        task.join().unwrap();
+        assert_eq!(
+            plain::first_message(&other, HELLO_DEADLINE).unwrap(),
+            wire::sessions(&[])
+        );
+        drop(other);
+        other_task.join().unwrap();
     }
 
     #[test]
