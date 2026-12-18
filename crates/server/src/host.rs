@@ -167,12 +167,12 @@ const NOT_OWNER_FILES: &str = "only this machine's owner may read its files";
 const NOT_OWNER_LOGIN: &str = "only this machine's owner may sign in to its providers";
 
 /// How long an agent has to say which conversation file it writes.
-const FILE_DEADLINE: Duration = Duration::from_secs(5);
+pub(crate) const FILE_DEADLINE: Duration = Duration::from_secs(5);
 
 /// How long a bot's new agent has to start and say which conversation file
 /// it writes: a cold start loads every Pi package and can take far longer
 /// than [`FILE_DEADLINE`] (#987). One that exits fails at once.
-const BOT_START_DEADLINE: Duration = Duration::from_secs(60);
+pub(crate) const BOT_START_DEADLINE: Duration = Duration::from_secs(60);
 
 const DEFAULT_IDLE_TIMEOUT: u64 = 30 * 60;
 const IDLE_SWEEP_STEP: Duration = Duration::from_secs(1);

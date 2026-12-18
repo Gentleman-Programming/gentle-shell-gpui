@@ -50,6 +50,22 @@ const LAST_RETRY: Duration = Duration::from_secs(60);
 /// How long a machine has to answer what the phone asks.
 const ANSWER_DEADLINE: Duration = Duration::from_secs(30);
 
+/// How long a machine has to answer `bot_assignment_start`: its new agent's
+/// start, then the prompt's receipt (`host.rs`), and a little more for the
+/// rest of the start (#987).
+const BOT_START_ANSWER_DEADLINE: Duration = crate::host::BOT_START_DEADLINE
+    .saturating_add(crate::host::FILE_DEADLINE)
+    .saturating_add(Duration::from_secs(5));
+
+/// How long a machine has to answer `message`.
+fn answer_deadline(message: &Value) -> Duration {
+    if message["type"] == "bot_assignment_start" {
+        BOT_START_ANSWER_DEADLINE
+    } else {
+        ANSWER_DEADLINE
+    }
+}
+
 /// How long this machine's own server has to say `hello`.
 const HELLO_DEADLINE: Duration = Duration::from_secs(10);
 
@@ -312,7 +328,7 @@ impl Link {
             None => false,
         };
         let reply = if sent {
-            answered.recv_timeout(ANSWER_DEADLINE).ok()
+            answered.recv_timeout(answer_deadline(message)).ok()
         } else {
             None
         };
@@ -1287,6 +1303,26 @@ fn named(tailnet: Option<&str>, hostname: impl FnOnce() -> Option<String>) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_bot_start_waits_for_its_agent_to_start_and_take_the_prompt() {
+        let start = json!({"type": "bot_assignment_start", "id": "bot-run-1"});
+        let budget = crate::host::BOT_START_DEADLINE + crate::host::FILE_DEADLINE;
+        assert!(
+            answer_deadline(&start) > budget,
+            "{:?} does not cover {budget:?}",
+            answer_deadline(&start)
+        );
+        for kind in [
+            "bot_assignment_status",
+            "bot_assignment_list",
+            "list",
+            "open",
+        ] {
+            let message = json!({"type": kind, "id": "x"});
+            assert_eq!(answer_deadline(&message), ANSWER_DEADLINE, "{kind}");
+        }
+    }
 
     #[test]
     fn a_desktop_widget_is_the_answer_to_its_request() {

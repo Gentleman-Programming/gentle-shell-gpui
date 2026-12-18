@@ -4657,6 +4657,27 @@ fn stop_ends_the_server_and_its_sessions() {
     assert!(String::from_utf8_lossy(&status.stdout).starts_with("not running"));
 }
 
+/// A server that listens but doesn't greet yet (restoring slow bots, say) is
+/// running: `stop` fails saying so, never "not running".
+#[test]
+fn stop_fails_when_the_server_listens_but_does_not_answer() {
+    let scratch = Scratch::new("stopmute");
+    let state = scratch.project().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    // With nothing listening it isn't running, as before.
+    let idle = scratch.command("stop").output().unwrap();
+    assert!(idle.status.success(), "{idle:?}");
+    assert_eq!(String::from_utf8_lossy(&idle.stdout), "not running\n");
+    // Connections wait in its backlog, never accepted or greeted.
+    let listener = std::os::unix::net::UnixListener::bind(state.join("server.sock")).unwrap();
+    let stopped = scratch.command("stop").output().unwrap();
+    let stderr = String::from_utf8_lossy(&stopped.stderr);
+    assert!(!stopped.status.success(), "{stopped:?}");
+    assert_eq!(String::from_utf8_lossy(&stopped.stdout), "");
+    assert!(stderr.contains("the server did not answer"), "{stderr}");
+    drop(listener);
+}
+
 /// `pi_rpc::remote::ssh::connect` as the app runs it, with a stand-in
 /// `ssh` found first on the search PATH: it logs its arguments and runs the
 /// remote command in `sh`, as sshd would in the login shell, on the PATH

@@ -466,6 +466,22 @@ test('a start the server does not confirm says so on its card and never retries 
   assert.equal(reads(calls), 2, 'the list was read again');
 });
 
+test('a start whose answer was lost stops saying so once the list shows its session', async (t) => {
+  let run = { state: 'queued', sessionId: null, sessionAvailable: false };
+  const { root, view } = openBot(t, {
+    list: ({ machine, botId }) => answer({ machine, botId, assignments: [work(3)], runs: { [work(3).id]: run } }),
+    other: () => Promise.reject(new Error('lost')),
+  });
+  await settle();
+  await buttonNamed(root, 'Start').click();
+  await settle();
+  assert.match(cardsOf(root)[0].textContent, /Couldn’t confirm the start\./, 'a list still without a session keeps it');
+  run = { state: 'delivered', sessionId: session(3), sessionAvailable: true, activity: 'working' };
+  view.revive();
+  await settle();
+  assert.doesNotMatch(cardsOf(root)[0].textContent, /Couldn’t confirm the start\./);
+});
+
 test('the composer queues the work and starts it, keeping the text and the submission when it is not confirmed', async (t) => {
   // A non-loopback HTTP origin has getRandomValues, but not randomUUID.
   const httpCrypto = { getRandomValues: crypto.getRandomValues.bind(crypto) };
