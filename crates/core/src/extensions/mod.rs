@@ -13,6 +13,9 @@ pub mod settings;
 pub mod storage;
 pub mod timers;
 
+#[cfg(test)]
+mod examples_test;
+
 pub use budget::{Budget, CpuShare, DisableReason, Fatal, Supervisor, frame_interval};
 pub use localized::Localized;
 pub use log::LogRing;

@@ -10,6 +10,7 @@ Gentle Shell GPUI is a desktop app in Rust ([GPUI](https://www.gpui.rs) + gpui-k
 | Build or change a screen, a component or an animation | [`design-system.md`](design-system.md) |
 | Change a pane, toolbar, sidebar, tabs, breakpoints or responsive layout | [`design-system.md#responsive-layout`](design-system.md#responsive-layout) |
 | Talk to Gentle Shell, read or write its configuration, or add an outside service | [`integrations.md`](integrations.md) |
+| Write a user extension (JavaScript the app runs: notices, commands, settings, a canvas) | [`extensions.md`](extensions.md) |
 | Run agents on another machine (a headless `gentle-shell-server`, Tailscale, a pairing link), or pair devices with this machine's server | [`remote.md`](remote.md) |
 | Build, test without touching your real app, open a PR or publish a release | [`development.md`](development.md) |
 | Review a pull request, add a dependency, or change CI | [`security.md`](security.md) |
@@ -40,5 +41,6 @@ crates/
 | [0002](adr/0002-incremental-pure-core.md) | Pure logic lives in `gentle-core` and grows one complete behavior at a time. |
 | [0003](adr/0003-behavior-preserving-refactors.md) | Refactors don't change behavior; fixes go in separate commits. |
 | [0004](adr/0004-native-mermaid-rendering.md) | Mermaid diagrams are drawn with merman's CLI, downloaded only when someone asks for it. |
+| [0005](adr/0005-user-extensions.md) | User extensions run as JavaScript on their own thread, over generic core surfaces. |
 
 For an AI agent or someone new, the short entry point is [`../AGENTS.md`](../AGENTS.md).

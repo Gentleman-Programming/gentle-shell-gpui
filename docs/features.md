@@ -12,7 +12,7 @@ Everything the Gentle Shell app does, screen by screen. The [README](../README.m
 | [Generative UI](#generative-ui) | Diagrams, panels, run plans, change review, sequence diagrams, data models, state machines, timelines and HTML pages. |
 | [Agents and control](#agents-and-control) | Agents, profiles, permissions, review mode, where agents run, providers, and usage. |
 | [Build, test and preview](#build-test-and-preview) | Gentle Design, the in-app browser, devices, Maestro and architecture docs. |
-| [Make it yours](#make-it-yours) | Configuration, themes, animated backgrounds, music and the water reminder. |
+| [Make it yours](#make-it-yours) | Configuration, themes, animated backgrounds, music, the water reminder and your own extensions. |
 | [Known gaps](#known-gaps) | What is missing or not tested yet. |
 
 <p align="center">
@@ -730,6 +730,21 @@ From the moment the app opens, every so often (20 min to 2 hours, 1 hour by defa
 <br>
 
 On by default; Configuration → Water reminder turns it off, changes how often (it keeps counting from when the app opened) and has Show it now. Saved in the app's `settings.json` (`hydration`). With reduced motion only the card shows.
+
+</details>
+
+---
+
+### User extensions — Your own JavaScript, on its own thread
+
+Drop a folder with `extension.json` and `main.js` into `<app data>/user-extensions/` and the app runs it: timers, notices with actions, palette commands, settings drawn in Configuration, private storage and a short animation over the window. Not Gentle Shell's (Pi's) extensions: these run in the app, not in an agent. Author guide: [`extensions.md`](extensions.md); examples in [`extensions/examples/`](extensions/examples/).
+
+<details>
+<summary><kbd>More</kbd> <strong>Consent, budgets and what it can't do</strong></summary>
+
+<br>
+
+A new package starts disabled; Configuration → Extensions enables it, and a package whose files changed waits to be enabled again. Each extension runs on its own thread, so a slow one never freezes the window: past its CPU budget (50 ms per timer or event, 16 ms per frame) three times within a minute, or out of its 32 MiB, it is disabled and Configuration says why, with its log. Notices stay calm (one center, three corner, the rest wait). No files, network or processes yet ([ADR 0005](adr/0005-user-extensions.md)).
 
 </details>
 

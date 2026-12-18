@@ -13,6 +13,7 @@ How Gentle Shell GPUI connects to Gentle Shell (the `gentle-shell --mode rpc` ba
 | Provider sign-in | `crates/pi-rpc/src/login.rs`, `login-helper.mjs`, `features/providers/` | Node process, JSONL |
 | Launcher subcommands (`upgrade`, `install`, `remove`, `setup`) | `features/settings/upgrade.rs`, `settings/packages.rs` and `docs/` (through `setup::run_gentle_shell`), `setup/gentle.rs` | Child process |
 | Engram (memory) | `features/memory/client.rs`, `gentle_core::engram` | Local HTTP |
+| User extensions | `features/extensions/`, `gentle_core::extensions` | One QuickJS thread per enabled extension, in-process messages (see [User extensions](#user-extensions)) |
 | Maestro (UI testing tools for the agent) | `features/settings/maestro.rs` (the section), `features/setup/maestro.rs`, `setup/fetch.rs` | Downloads into the toolchain; `gentle-shell mcp add` |
 | Music (gentle-stream) | `features/music/`, `features/settings/music.rs`, `features/setup/music.rs`, `gentle_core::music` | `gentle-stream ctl --json` child process |
 | Subscription usage | `features/usage/`, `state::desktop::subscription` | Gentle Desktop RPC when the backend advertises `get_subscription_usage`; HTTPS fallback (legacy) |
@@ -680,6 +681,18 @@ Gentle Shell screens are TUI components (`ctx.ui.custom()` returns nothing over 
 
 Native screens that act on the backend through the shell's own commands: Profiles (`ProfilesEvent::RunCommand`, e.g. `/gentle:profiles publish <name>`), Background subagents on a Shell without `set_background_subagents` (`SettingsEvent::ShellCommand` → `run_extension_command("/gentle:background-subagents enable|disable")`).
 
+## User extensions
+
+JavaScript packages the person adds, run by the app itself ([ADR 0005](adr/0005-user-extensions.md); author guide [`extensions.md`](extensions.md)). They are not Gentle Shell's extensions: nothing here goes through RPC, and the app's own Pi extensions folder (`<data>/gentle-shell-gpui/extensions/`) is a different place. The manifest, settings, budgets, timers, storage limits and notice policy are pure rules in `gentle_core::extensions`; the threads, the files and the screens are the app's.
+
+| Path or key | Written by | Read by | Contents |
+| --- | --- | --- | --- |
+| `<data>/gentle-shell-gpui/user-extensions/<id>/` | The person | App | One package per folder, named after its id: `extension.json` and `main.js`. The app never writes here, except that removing an extension in Configuration deletes its folder. |
+| `<data>/gentle-shell-gpui/user-extension-data/<id>/` | App | App | `storage.json`, the extension's private storage (saved at most once a second, atomically, and on disable and exit); `storage.json.corrupt` when an unreadable file was set aside. Deleted with the extension. |
+| `extensions` in the app's `settings.json` | App | App | Which extensions the person enabled, each with the digest of its content at that moment, and why an extension was disabled. Its exact shape is defined by the host integration (`features/extensions/`). |
+
+An extension sees none of these files: its storage reaches it only through `gentle.storage`, and phase 1 gives it no file, network or process access.
+
 ## Files the app reads and writes
 
 App paths: `dirs::data_dir()/gentle-shell-gpui/` (on macOS, `~/Library/Application Support/gentle-shell-gpui/`).
@@ -709,6 +722,8 @@ App paths: `dirs::data_dir()/gentle-shell-gpui/` (on macOS, `~/Library/Applicati
 | What `gentle-shell-server install` writes: `~/.config/systemd/user/gentle-shell-server.service` (or under `$XDG_CONFIG_HOME`) on Linux, `~/Library/LaunchAgents/dev.gentle-shell.server.plist` on macOS, the `Gentle Shell Server` value of `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` on Windows. The systemd unit carries, as `Environment="PATH=…"`, the search PATH `install` found (login shell's and its own), only its absolute folders that exist; a launcher moved to a folder outside it needs `install` again | Server | W (`install` writes it, `uninstall` removes it) | `crates/server/src/service.rs` |
 | `~/.local/bin/gentle-shell-server` (or `--prefix`, `/usr/local/bin` with `--system`); on Windows `%LOCALAPPDATA%\Programs\gentle-shell-server\gentle-shell-server.exe`, added to the user `Path` | Install scripts | W | `packaging/server/install.sh`, `install.ps1` |
 | `<data>/gentle-shell-gpui/toolchain/` | App | W | `features/setup/` |
+| `<data>/gentle-shell-gpui/user-extensions/<id>/` (user extension packages: `extension.json`, `main.js`) | The person | R (deleted when the person removes the extension) | `features/extensions/`, `gentle_core::extensions::manifest` |
+| `<data>/gentle-shell-gpui/user-extension-data/<id>/storage.json` (an extension's private storage; `storage.json.corrupt` when set aside) | App | R/W | `features/extensions/`, `gentle_core::extensions::storage` |
 | `<data>/gentle-shell-gpui/extensions/gentle-ui.ts` (the generative UI Pi extension, loaded with `--extension`) | App | W | `features/genui/extension.rs` |
 | `<data>/gentle-shell-gpui/genui-templates/*.json` (saved generative UI templates) | App | R/W | `features/genui/store.rs` |
 | `<data>/gentle-shell-gpui/genui-pins.json` (surfaces pinned per conversation) | App | R/W | `features/genui/store.rs` |
