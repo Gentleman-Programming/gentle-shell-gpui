@@ -344,6 +344,39 @@ mod tests {
         );
     }
 
+    /// Every local option — folders, system prompt and extensions —
+    /// rides only this machine's own sign-in; every other machine's
+    /// sign-in carries nothing at all, whatever shape its fingerprint
+    /// takes, and resolves there as its plain sessions do.
+    #[test]
+    fn sign_in_launch_carries_all_local_options_only_for_this_machine() {
+        let dir = std::env::temp_dir().join("sign-in-launch-bin");
+        let prompt = std::env::temp_dir().join("sign-in-launch-prompt.md");
+        let extension = std::env::temp_dir().join("sign-in-launch-extension.mjs");
+        let options = pi_rpc::LaunchOptions {
+            extra_path: vec![dir.clone()],
+            system_prompt: Some(prompt.clone()),
+            extensions: vec![extension.clone()],
+        };
+        for foreign in ["a-paired-host", "ssh://build-box", "tailnet://other"] {
+            assert_eq!(
+                sign_in_launch(foreign, &options),
+                wire::Launch::default(),
+                "{foreign}: no local option may steer another machine's sign-in"
+            );
+        }
+        assert_eq!(
+            sign_in_launch(gentle_core::remote_machines::THIS_MACHINE, &options),
+            wire::Launch {
+                path: vec![dir.to_string_lossy().into_owned()],
+                system_prompt: Some(prompt.to_string_lossy().into_owned()),
+                extensions: vec![extension.to_string_lossy().into_owned()],
+                ..wire::Launch::default()
+            },
+            "this machine's own sign-in carries the selection its local sessions run with"
+        );
+    }
+
     /// Each request goes as `login_input`, as the helper reads it; dropping
     /// it stops the helper there.
     #[test]

@@ -695,6 +695,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// The same, through a link to the launcher file itself
+    /// (`<path-bin>/gentle-shell` -> `<prefix>/bin/gentle-shell`), as a
+    /// PATH folder holds it: the config folder still derives from the
+    /// resolved target's prefix, never lexically from the link.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_link_to_a_bundled_launcher_keeps_its_config_under_its_own_prefix() {
+        let root = scratch("bundled-file-link-config");
+        let prefix = root.join("install");
+        let launcher = prefix.join("bin").join("gentle-shell");
+        write(&launcher, "#!/bin/sh\n");
+        let link_bin = root.join("path-bin");
+        std::fs::create_dir_all(&link_bin).unwrap();
+        let link = link_bin.join("gentle-shell");
+        std::os::unix::fs::symlink(&launcher, &link).unwrap();
+        assert_eq!(
+            bundled_config_home(&link),
+            Some(
+                dunce::canonicalize(&prefix)
+                    .unwrap()
+                    .join("config")
+                    .join("gentle-ai")
+            ),
+            "the config folder follows the install the file link resolves to"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Sign-in homes for a launcher selected per request must read the
     /// mode from that launcher's own config, not the globally chosen
     /// install's: a PATH-selected launcher B whose config says

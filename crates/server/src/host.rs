@@ -5396,6 +5396,23 @@ mod tests {
             drop(client);
             task.join().unwrap();
         }
+        // An empty carried launch is still a carried launch: the gate
+        // reads the launch's presence, not what it selects, so a paired
+        // device (or the tailnet owner) sending one is refused exactly
+        // as for a launch that steers the helper somewhere.
+        let empty = wire::login_open_with("s1", &Launch::default());
+        for via in [Via::Paired, Via::Tailnet { owner: true }] {
+            let (client, _, task) = join(&server, via);
+            client.send(&empty).unwrap();
+            assert_eq!(
+                plain::first_message(&client, HELLO_DEADLINE).unwrap(),
+                json!({"type":"error", "id":"s1",
+                    "message":"only a client on this machine may choose how sign-in starts"}),
+                "{via:?}: even an empty carried launch is a choice"
+            );
+            drop(client);
+            task.join().unwrap();
+        }
         // The owner is past the gate: no helper is open by that name.
         for via in [Via::Local, Via::Paired, Via::Tailnet { owner: true }] {
             let (owner, hello, task) = join(&server, via);

@@ -578,6 +578,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// `node_on_path` searches absolute PATH entries only: a relative
+    /// entry (`tools`) would resolve against the session folder, so a
+    /// workspace's own `tools/node` is never the interpreter — while
+    /// the same folder named absolutely is.
+    #[test]
+    fn node_on_path_searches_only_absolute_entries() {
+        let root = std::env::temp_dir().join(format!("pi-rpc-node-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bindir = root.join("tools");
+        std::fs::create_dir_all(&bindir).unwrap();
+        let name = if cfg!(windows) { "node.exe" } else { "node" };
+        let node = bindir.join(name);
+        std::fs::write(&node, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mut perms = std::fs::metadata(&node).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&node, perms).unwrap();
+        }
+        assert_eq!(
+            node_on_path(&root, &OsString::from("tools")),
+            None,
+            "a relative entry must not resolve against the session folder"
+        );
+        let absolute = std::env::join_paths([bindir]).unwrap();
+        assert_eq!(node_on_path(&root, &absolute), Some(node));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// A scratch folder of its own for test `name`, emptied first.
     #[cfg(unix)]
     fn scratch(name: &str) -> PathBuf {
