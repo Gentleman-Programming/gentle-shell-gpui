@@ -76,18 +76,30 @@ impl Workspace {
 
     /// Workspace `index`'s tabs that match the search.
     pub(super) fn visible_tabs(&self, index: usize, cx: &App) -> Vec<TabEntry> {
+        let listing = self.tab_listing(cx);
+        self.visible_tabs_in(index, cx, &listing)
+    }
+
+    /// [`Self::visible_tabs`] over a listing already computed for this
+    /// render ([`Self::tab_listing`]).
+    pub(super) fn visible_tabs_in(
+        &self,
+        index: usize,
+        cx: &App,
+        listing: &[Vec<usize>],
+    ) -> Vec<TabEntry> {
         let query = self.tab_search.read(cx).value().trim().to_lowercase();
-        let mut tabs = self.sidebar_tabs(index, cx);
+        let mut tabs = self.sidebar_tabs_in(index, cx, listing);
         if !query.is_empty() {
             let workspace_matches = self.spaces[index].name.to_lowercase().contains(&query);
             tabs.retain(|tab| {
                 workspace_matches
                     || tab.title.to_lowercase().contains(&query)
-                    || self.spaces[index].tabs[tab.index]
+                    || self.spaces[tab.space].tabs[tab.index]
                         .leaves()
                         .iter()
                         .any(|id| self.pane_title(*id).to_lowercase().contains(&query))
-                    || self.spaces[index].tabs[tab.index]
+                    || self.spaces[tab.space].tabs[tab.index]
                         .state
                         .unbuilt()
                         .is_some_and(|saved| {
@@ -194,7 +206,9 @@ impl Workspace {
             .when(selected, |d| d.border_color(ui::petal().opacity(0.45)))
             .when(self.is_tab_highlighted(tab.id), |d| {
                 d.bg(ui::petal().opacity(0.18))
-                    .child(self.reveal_highlight(tab.space))
+                    // Reveal scrolls the listing that drew the row, not
+                    // the workspace the tab is stored in (#1090).
+                    .child(self.reveal_highlight(tab.listed))
             })
             .when(!tab.shown && !selected, |d| {
                 d.hover(|s| s.bg(ui::surface_hover()))

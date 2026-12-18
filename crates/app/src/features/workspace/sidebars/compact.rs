@@ -60,7 +60,9 @@ impl Workspace {
             .px(rems(RAIL_INSET / 16.))
             .gap_1();
 
-        let spaces = self.sidebar_spaces(cx);
+        // One attribution snapshot for the counts and every listing below.
+        let listing = self.tab_listing(cx);
+        let spaces = self.sidebar_spaces_in(cx, &listing);
         let sections = self.sidebar_project_sections();
         let entries = sections.iter().flat_map(|section| {
             let members = section.visible_members(&self.collapsed_project_groups, false);
@@ -83,7 +85,7 @@ impl Workspace {
             };
             let space = &spaces[index];
             let color = space.mark.hue();
-            let tabs = self.sidebar_tabs(index, cx);
+            let tabs = self.sidebar_tabs_in(index, cx, &listing);
             let open = self.sidebar_space_open(index);
             // A collapsed workspace names its tabs on hover and carries
             // their state on its tile.
@@ -183,7 +185,7 @@ impl Workspace {
             let mut number = 0;
             for tab in tabs {
                 if tab.panes > 1 {
-                    let model = &self.spaces[index].tabs[tab.index];
+                    let model = &self.spaces[tab.space].tabs[tab.index];
                     let entries: Vec<_> = match &model.state {
                         TabState::Built { tree, .. } => tree
                             .leaves()

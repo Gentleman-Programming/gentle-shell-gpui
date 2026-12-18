@@ -466,6 +466,34 @@ pub fn find_root<'a>(
         .position(|root| root == folder)
 }
 
+/// The position of the innermost root that is `folder` or contains it:
+/// the workspace an agent running in `folder` belongs to, when roots nest
+/// the deepest one. Roots and `folder` are compared canonically, as in
+/// [`find_root`]; `None` when no root contains it.
+pub fn workspace_for_cwd<'a>(
+    roots: impl Iterator<Item = &'a PathBuf>,
+    folder: &std::path::Path,
+) -> Option<usize> {
+    let roots: Vec<PathBuf> = roots.map(|root| root_key(root.clone())).collect();
+    workspace_for_keyed_roots(&roots, &root_key(folder.to_path_buf()))
+}
+
+/// [`workspace_for_cwd`] over roots already passed through [`root_key`]
+/// (and a `folder` that was too): the innermost containing root, without
+/// re-canonicalizing every root per folder. A render that checks many
+/// folders against the same roots keys them once and calls this per folder.
+pub fn workspace_for_keyed_roots(roots: &[PathBuf], folder: &std::path::Path) -> Option<usize> {
+    let folder_text = folder.to_string_lossy();
+    roots
+        .iter()
+        .enumerate()
+        .filter(|(_, root)| {
+            gentle_core::paths::within(&folder_text, &root.to_string_lossy(), cfg!(windows))
+        })
+        .max_by_key(|(_, root)| root.as_os_str().len())
+        .map(|(index, _)| index)
+}
+
 /// `state` without the folders older builds saved inside gentle-ai's managed
 /// install (`install`): before #199 the first tab opened where the Windows
 /// shortcut started the app, inside the install, whose `home` stands in for

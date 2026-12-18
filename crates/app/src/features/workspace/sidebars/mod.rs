@@ -22,8 +22,13 @@ pub(super) use keys::{TabList, TabListKind};
 /// One tab as the sidebar draws it.
 #[derive(Clone)]
 pub(super) struct TabEntry {
-    /// Its workspace's index.
+    /// Its workspace's index: where the tab is stored, which its actions
+    /// act on.
     pub space: usize,
+    /// The workspace whose listing drew this row: where its agent
+    /// session runs, which may differ from `space` (#1090). Selection
+    /// ranges and reveal follow the listing; mutations follow `space`.
+    pub listed: usize,
     /// Its index among its workspace's tabs.
     pub index: usize,
     /// The tab's id.
@@ -232,6 +237,13 @@ impl Workspace {
     /// selected none shows as current: there is one selection, and the
     /// shortcuts act on it.
     pub(super) fn sidebar_spaces(&self, cx: &App) -> Vec<SpaceEntry> {
+        let listing = self.tab_listing(cx);
+        self.sidebar_spaces_in(cx, &listing)
+    }
+
+    /// [`Self::sidebar_spaces`] over a listing already computed for this
+    /// render ([`Self::tab_listing`]).
+    fn sidebar_spaces_in(&self, cx: &App, listing: &[Vec<usize>]) -> Vec<SpaceEntry> {
         self.spaces
             .iter()
             .enumerate()
@@ -241,11 +253,23 @@ impl Workspace {
                 mark: Mark::of(space),
                 current: index == self.current && self.selected_machine.is_none(),
                 activity: self.space_activity(space),
-                tabs: space
-                    .tabs
+                // The count is the listing's: a tab lists under the
+                // workspace its agent runs in, not only where it is stored.
+                tabs: self
+                    .spaces
                     .iter()
-                    .filter(|tab| self.tab_machine(&tab.state, cx).is_none())
-                    .count(),
+                    .enumerate()
+                    .fold(0, |count, (storage, s)| {
+                        count
+                            + s.tabs
+                                .iter()
+                                .enumerate()
+                                .filter(|(tab_index, tab)| {
+                                    self.tab_machine(&tab.state, cx).is_none()
+                                        && listing[storage][*tab_index] == index
+                                })
+                                .count()
+                    }),
             })
             .collect()
     }
@@ -446,97 +470,205 @@ impl Workspace {
         session.remote_session().map(|at| at.machine.clone())
     }
 
-    /// The tabs of workspace `index`: built ones with their panes' titles and
-    /// state, unbuilt ones from what was saved (idle, no live pane). Tabs
-    /// following another machine's session list under that machine.
-    /// They come in the order they are drawn ([`tab_order`]).
-    pub(super) fn sidebar_tabs(&self, index: usize, cx: &App) -> Vec<TabEntry> {
-        let Some(space) = self.spaces.get(index) else {
-            return Vec::new();
-        };
-        let current = index == self.current && self.selected_machine.is_none();
-        let failed = self.failed_here(cx);
-        let mut entries: Vec<Option<TabEntry>> = space
-            .tabs
+    /// The workspace each tab lists under, per stored workspace and tab
+    /// position: the one matching the folder its agent session actually
+    /// runs in, when a workspace contains that folder, else the workspace
+    /// the tab is stored in (#1090). Roots are canonicalized once and each
+    /// session folder once, for the whole render that shares this listing;
+    /// entries still name their stored workspace, so actions act there.
+    pub(super) fn tab_listing(&self, cx: &App) -> Vec<Vec<usize>> {
+        let roots: Vec<PathBuf> = self
+            .spaces
+            .iter()
+            .map(|space| workspaces::root_key(space.root.clone()))
+            .collect();
+        self.spaces
             .iter()
             .enumerate()
-            .map(|(i, tab)| {
-                let shown = current && i == space.active;
-                match &tab.state {
-                    TabState::Unbuilt(saved) => {
-                        let focused = tab.state.saved_focused();
-                        TabEntry {
-                            space: index,
-                            index: i,
-                            id: tab.id,
-                            pane: None,
-                            title: focused
-                                .map(|pane| saved_title(pane, cx))
-                                .unwrap_or_default(),
-                            kind: focused.map_or(PaneKind::Agent, |p| p.kind),
-                            shown,
-                            pinned: tab.pinned,
-                            running: false,
-                            needs_you: false,
-                            failed: false,
-                            asleep: self.tab_asleep(tab, cx),
-                            panes: saved.layout.len(),
-                            todo: None,
-                        }
-                    }
-                    TabState::Built { tree, focused, .. } => {
-                        let leaves = tree.leaves();
-                        TabEntry {
-                            space: index,
-                            index: i,
-                            id: tab.id,
-                            pane: Some(*focused),
-                            title: self.pane_title(*focused),
-                            kind: self
-                                .panes
-                                .get(focused)
-                                .map_or(PaneKind::Agent, |p| p.item.kind),
-                            shown,
-                            pinned: tab.pinned,
-                            running: self.tab_running(tab),
-                            needs_you: leaves
-                                .iter()
-                                .any(|pane| self.panes.get(pane).is_some_and(|p| p.needs_you)),
-                            failed: leaves.iter().any(|pane| {
-                                self.panes
-                                    .get(pane)
-                                    .and_then(|p| p.session.as_ref())
-                                    .and_then(|session| session.read(cx).served())
-                                    .is_some_and(|served| failed.iter().any(|id| id == served))
-                            }),
-                            asleep: self.tab_asleep(tab, cx),
-                            panes: leaves.len(),
-                            todo: self.tab_todo(tab),
-                        }
-                    }
-                }
+            .map(|(storage, space)| {
+                space
+                    .tabs
+                    .iter()
+                    .map(|tab| self.listed_in(storage, &tab.state, &roots, cx))
+                    .collect()
             })
-            .map(Some)
-            .collect();
-        // Another machine's tabs list under it, not here; `entries` stays
-        // indexed by tab, as the display order reads it.
-        for (entry, tab) in entries.iter_mut().zip(&space.tabs) {
-            if self.tab_machine(&tab.state, cx).is_some() {
-                *entry = None;
+            .collect()
+    }
+
+    fn listed_in(&self, storage: usize, state: &TabState, roots: &[PathBuf], cx: &App) -> usize {
+        let TabState::Built { tree, .. } = state else {
+            return storage;
+        };
+        let cwd = tree
+            .leaves()
+            .into_iter()
+            .find_map(|id| self.pane_agent(id, cx))
+            .map(|agent| agent.read(cx).cwd().clone());
+        let Some(cwd) = cwd else {
+            return storage;
+        };
+        let cwd = workspaces::root_key(cwd);
+        match workspaces::workspace_for_keyed_roots(roots, &cwd) {
+            // No workspace contains the folder; or the stored one contains
+            // it at least as deeply as any other (ordinary and tied
+            // roots): the listing is unchanged.
+            None => storage,
+            Some(m) if m == storage => storage,
+            Some(m) => {
+                let storage_root = &roots[storage];
+                let storage_holds = gentle_core::paths::within(
+                    &cwd.to_string_lossy(),
+                    &storage_root.to_string_lossy(),
+                    cfg!(windows),
+                );
+                if storage_holds && roots[m].as_os_str().len() <= storage_root.as_os_str().len() {
+                    storage
+                } else {
+                    m
+                }
             }
         }
-        self.tab_display_order(index, cx)
-            .into_iter()
-            .filter_map(|i| entries.get_mut(i)?.take())
-            .collect()
+    }
+
+    /// The tabs of workspace `index`: built ones with their panes' titles and
+    /// state, unbuilt ones from what was saved (idle, no live pane). Tabs
+    /// following another machine's session list under that machine; an
+    /// agent tab lists under the workspace its session runs in
+    /// ([`Self::tab_listing`]), wherever it is stored.
+    /// They come in the order they are drawn ([`tab_order`]): the combined
+    /// listing is sorted by that order as a whole, so pinned tabs and
+    /// stamps compare across storage workspaces, while each entry keeps
+    /// its stored `space`/`index`.
+    pub(super) fn sidebar_tabs(&self, index: usize, cx: &App) -> Vec<TabEntry> {
+        let listing = self.tab_listing(cx);
+        self.sidebar_tabs_in(index, cx, &listing)
+    }
+
+    /// [`Self::sidebar_tabs`] over a listing already computed for this
+    /// render ([`Self::tab_listing`]).
+    pub(super) fn sidebar_tabs_in(
+        &self,
+        index: usize,
+        cx: &App,
+        listing: &[Vec<usize>],
+    ) -> Vec<TabEntry> {
+        if self.spaces.get(index).is_none() {
+            return Vec::new();
+        }
+        let failed = self.failed_here(cx);
+        let mut listed = Vec::new();
+        for (storage, space) in self.spaces.iter().enumerate() {
+            let current = storage == self.current && self.selected_machine.is_none();
+            let mut entries: Vec<Option<TabEntry>> = space
+                .tabs
+                .iter()
+                .enumerate()
+                .map(|(i, tab)| {
+                    let shown = current && i == space.active;
+                    match &tab.state {
+                        TabState::Unbuilt(saved) => {
+                            let focused = tab.state.saved_focused();
+                            TabEntry {
+                                space: storage,
+                                listed: index,
+                                index: i,
+                                id: tab.id,
+                                pane: None,
+                                title: focused
+                                    .map(|pane| saved_title(pane, cx))
+                                    .unwrap_or_default(),
+                                kind: focused.map_or(PaneKind::Agent, |p| p.kind),
+                                shown,
+                                pinned: tab.pinned,
+                                running: false,
+                                needs_you: false,
+                                failed: false,
+                                asleep: self.tab_asleep(tab, cx),
+                                panes: saved.layout.len(),
+                                todo: None,
+                            }
+                        }
+                        TabState::Built { tree, focused, .. } => {
+                            let leaves = tree.leaves();
+                            TabEntry {
+                                space: storage,
+                                listed: index,
+                                index: i,
+                                id: tab.id,
+                                pane: Some(*focused),
+                                title: self.pane_title(*focused),
+                                kind: self
+                                    .panes
+                                    .get(focused)
+                                    .map_or(PaneKind::Agent, |p| p.item.kind),
+                                shown,
+                                pinned: tab.pinned,
+                                running: self.tab_running(tab),
+                                needs_you: leaves
+                                    .iter()
+                                    .any(|pane| self.panes.get(pane).is_some_and(|p| p.needs_you)),
+                                failed: leaves.iter().any(|pane| {
+                                    self.panes
+                                        .get(pane)
+                                        .and_then(|p| p.session.as_ref())
+                                        .and_then(|session| session.read(cx).served())
+                                        .is_some_and(|served| failed.iter().any(|id| id == served))
+                                }),
+                                asleep: self.tab_asleep(tab, cx),
+                                panes: leaves.len(),
+                                todo: self.tab_todo(tab),
+                            }
+                        }
+                    }
+                })
+                .map(Some)
+                .collect();
+            // Another machine's tabs list under it, not here; `entries` stays
+            // indexed by tab, as the display order reads it.
+            for (entry, tab) in entries.iter_mut().zip(&space.tabs) {
+                if self.tab_machine(&tab.state, cx).is_some() {
+                    *entry = None;
+                }
+            }
+            for i in self.tab_display_order(storage, cx) {
+                if listing[storage][i] != index {
+                    continue;
+                }
+                if let Some(entry) = entries.get_mut(i).and_then(Option::take) {
+                    listed.push(entry);
+                }
+            }
+        }
+        // The per-storage passes above only collect; the drawn order is
+        // the tab order applied to the combined listing.
+        let tabs: Vec<_> = listed
+            .iter()
+            .map(|entry| (entry.pinned, self.tab_stamps(entry.id)))
+            .collect();
+        let order = gentle_core::workspaces::tab_display_order(&tabs, super::tab_order::choice(cx));
+        let mut sorted = Vec::with_capacity(listed.len());
+        let mut taken: Vec<Option<TabEntry>> = listed.into_iter().map(Some).collect();
+        for i in order {
+            if let Some(entry) = taken.get_mut(i).and_then(Option::take) {
+                sorted.push(entry);
+            }
+        }
+        sorted
     }
 
     /// The expanded Workspaces rows. Palette and rail navigation keep every
     /// terminal tab because neither lists the open terminals under Machines.
     fn accordion_tabs(&self, index: usize, cx: &App) -> Vec<TabEntry> {
-        let mut tabs = self.visible_tabs(index, cx);
+        let listing = self.tab_listing(cx);
+        self.accordion_tabs_in(index, cx, &listing)
+    }
+
+    /// [`Self::accordion_tabs`] over a listing already computed for this
+    /// render ([`Self::tab_listing`]).
+    fn accordion_tabs_in(&self, index: usize, cx: &App, listing: &[Vec<usize>]) -> Vec<TabEntry> {
+        let mut tabs = self.visible_tabs_in(index, cx, listing);
         tabs.retain(|tab| {
-            !self.tab_lists_under_machine(&self.spaces[index].tabs[tab.index].state, cx)
+            !self.tab_lists_under_machine(&self.spaces[tab.space].tabs[tab.index].state, cx)
         });
         tabs
     }
@@ -544,10 +676,14 @@ impl Workspace {
     /// A click on a tab of any workspace: switch there first, then show it;
     /// a double-click on one of the shown workspace renames it. Modifier
     /// clicks in the shown workspace update the multi-selection instead.
+    /// `space`/`index` are where the tab is stored (its actions' target);
+    /// `listed` is the workspace whose rows drew it, which the selection
+    /// range follows when the two differ (#1090).
     pub(super) fn open_sidebar_tab(
         &mut self,
         space: usize,
         index: usize,
+        listed: usize,
         event: &ClickEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -562,13 +698,22 @@ impl Workspace {
             }
             self.switch_workspace(space, window, cx);
         } else {
-            // Ranges follow the tabs the search leaves visible.
+            // Ranges follow the tabs the search leaves visible in the
+            // listing the row was drawn in, restricted to tabs stored in
+            // the selection's workspace: a tab listed under another
+            // workspace is in its displayed range but selects only with
+            // its stored fellows.
+            let listing = self.tab_listing(cx);
             let tabs = if self.tab_list.rail_shown.get() {
-                self.visible_tabs(space, cx)
+                self.visible_tabs_in(listed, cx, &listing)
             } else {
-                self.accordion_tabs(space, cx)
+                self.accordion_tabs_in(listed, cx, &listing)
             };
-            let visible: Vec<usize> = tabs.into_iter().map(|t| t.id).collect();
+            let visible: Vec<usize> = tabs
+                .into_iter()
+                .filter(|tab| tab.space == space)
+                .map(|tab| tab.id)
+                .collect();
             self.on_tab_click(index, event, Some(visible), window, cx);
         }
     }
@@ -598,7 +743,7 @@ impl Workspace {
         tab: &TabEntry,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (space, index, id) = (tab.space, tab.index, tab.id);
+        let (space, index, listed, id) = (tab.space, tab.index, tab.listed, tab.id);
         let row = row
             .role(Role::Tab)
             .aria_label(tab.title.clone())
@@ -606,7 +751,7 @@ impl Workspace {
             .debug_selector(|| format!("sidebar-tab-{space}-{index}"))
             .cursor_pointer()
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                this.open_sidebar_tab(space, index, event, window, cx)
+                this.open_sidebar_tab(space, index, listed, event, window, cx)
             }));
         let tabs = &self.spaces[space].tabs;
         let actions = TabMenu {
