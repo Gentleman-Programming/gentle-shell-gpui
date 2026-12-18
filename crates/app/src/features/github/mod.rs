@@ -8,7 +8,7 @@ mod fetch;
 mod view;
 
 use gentle_core::git::github::{
-    Issue, IssueDetail, PullRequest, PullRequestDetail, RepoSlug, RunFilter, WorkflowRun,
+    Issue, IssueDetail, PullRequest, PullRequestDetail, RepoSlug, RunDetail, RunFilter, WorkflowRun,
 };
 use gpui_kit::*;
 
@@ -55,19 +55,27 @@ impl Filter {
 pub(super) enum Item {
     Issue(u64),
     PullRequest(u64),
+    Run(u64),
 }
 
 impl Item {
     pub(super) fn number(self) -> u64 {
         match self {
-            Self::Issue(number) | Self::PullRequest(number) => number,
+            Self::Issue(number) | Self::PullRequest(number) | Self::Run(number) => number,
         }
     }
+}
+
+/// A run row can open its detail only when it has a real id and the current
+/// CI filter still shows it.
+fn run_openable(id: u64, runs: &[WorkflowRun], filter: RunFilter) -> bool {
+    id != 0 && runs.iter().any(|run| run.id == id && filter.matches(run))
 }
 
 pub(super) enum DetailBody {
     Issue(IssueDetail),
     PullRequest(PullRequestDetail),
+    Run(RunDetail),
 }
 
 pub(super) enum DetailState {
@@ -173,6 +181,21 @@ impl GithubView {
             return;
         }
         self.run_filter = filter;
+        if self
+            .selected
+            .is_some_and(|item| !self.selection_exists(item))
+        {
+            self.selected = None;
+        }
+        if self
+            .detail
+            .as_ref()
+            .is_some_and(|state| !self.selection_exists(state.item()))
+        {
+            self.detail_seq = self.detail_seq.wrapping_add(1);
+            self._detail = Task::ready(());
+            self.detail = None;
+        }
         cx.notify();
     }
 
@@ -253,10 +276,14 @@ impl GithubView {
             Item::PullRequest(number) => {
                 self.pull_requests.iter().any(|pull| pull.number == number)
             }
+            Item::Run(id) => run_openable(id, &self.runs, self.run_filter),
         }
     }
 
     pub(super) fn open_detail(&mut self, item: Item, cx: &mut Context<Self>) {
+        if !self.selection_exists(item) {
+            return;
+        }
         self.selected = Some(item);
         self.detail_seq = self.detail_seq.wrapping_add(1);
         let seq = self.detail_seq;
@@ -274,6 +301,9 @@ impl GithubView {
                         Item::PullRequest(number) => {
                             fetch::pull_request_detail(&folder, number, &words)
                                 .map(DetailBody::PullRequest)
+                        }
+                        Item::Run(id) => {
+                            fetch::run_detail(&folder, id, &words).map(DetailBody::Run)
                         }
                     }
                 })
@@ -308,7 +338,9 @@ impl GithubView {
         }
         match event.keystroke.key.as_str() {
             "enter" if self.detail.is_none() => {
-                if let Some(item) = self.selected {
+                if let Some(item) = self.selected
+                    && self.selection_exists(item)
+                {
                     self.open_detail(item, cx);
                     cx.stop_propagation();
                 }
@@ -324,11 +356,12 @@ impl GithubView {
 
 #[cfg(test)]
 mod tests {
+    use gentle_core::git::github::{RunFilter, WorkflowRun};
     use gentle_core::locale::Catalog;
 
-    use super::Filter;
+    use super::{Filter, run_openable};
 
-    const KEYS: [&str; 45] = [
+    const KEYS: [&str; 50] = [
         "github.title",
         "github.loading",
         "github.refresh",
@@ -371,6 +404,11 @@ mod tests {
         "github.detail.created",
         "github.detail.updated",
         "github.detail.branches",
+        "github.detail.run.event",
+        "github.detail.run.branch",
+        "github.detail.run.jobs",
+        "github.detail.run.steps",
+        "github.detail.run.empty_jobs",
         "github.detail.review",
         "github.detail.checks",
         "settings.appearance.layout.tool.github",
@@ -384,6 +422,31 @@ mod tests {
         assert_eq!(Filter::from_index(0), Filter::Open);
         assert_eq!(Filter::from_index(1), Filter::Closed);
         assert_eq!(Filter::from_index(9), Filter::Open);
+    }
+
+    fn run(id: u64, status: &str) -> WorkflowRun {
+        WorkflowRun {
+            id,
+            workflow: "CI".to_string(),
+            title: "Build".to_string(),
+            branch: "main".to_string(),
+            status: status.to_string(),
+            conclusion: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn github_run_selection_requires_an_id_and_visible_run() {
+        let mut finished = run(8, "completed");
+        finished.conclusion = "success".to_string();
+        let runs = vec![run(0, "in_progress"), run(7, "in_progress"), finished];
+        assert!(!run_openable(0, &runs, RunFilter::Run));
+        assert!(run_openable(7, &runs, RunFilter::Run));
+        assert!(!run_openable(8, &runs, RunFilter::Run));
+        assert!(run_openable(8, &runs, RunFilter::Success));
+        assert!(!run_openable(8, &runs, RunFilter::Failed));
+        assert!(!run_openable(99, &runs, RunFilter::Run));
     }
 
     #[test]

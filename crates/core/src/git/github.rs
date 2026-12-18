@@ -276,12 +276,41 @@ fn status_context(state: &str) -> Verdict {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkflowRun {
+    pub id: u64,
     pub workflow: String,
     pub title: String,
     pub branch: String,
     pub status: String,
     pub conclusion: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunStep {
+    pub name: String,
+    pub status: String,
+    pub conclusion: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunJob {
+    pub name: String,
+    pub status: String,
+    pub conclusion: String,
+    pub steps: Vec<RunStep>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunDetail {
+    pub workflow: String,
+    pub title: String,
+    pub branch: String,
+    pub event: String,
+    pub status: String,
+    pub conclusion: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub jobs: Vec<RunJob>,
 }
 
 /// Which workflow runs the CI section shows.
@@ -318,7 +347,7 @@ impl RunFilter {
     }
 }
 
-/// Parse `gh run list --json workflowName,displayTitle,headBranch,status,conclusion,updatedAt`.
+/// Parse `gh run list --json workflowName,displayTitle,headBranch,status,conclusion,updatedAt,databaseId`.
 pub fn parse_runs(json: &str) -> Result<Vec<WorkflowRun>, String> {
     objects(json, "run")?
         .into_iter()
@@ -326,6 +355,7 @@ pub fn parse_runs(json: &str) -> Result<Vec<WorkflowRun>, String> {
             let workflow =
                 workflow_name(&run).ok_or_else(|| "run without a workflow".to_string())?;
             Ok(WorkflowRun {
+                id: run.get("databaseId").and_then(Value::as_u64).unwrap_or(0),
                 workflow,
                 title: text(&run, "displayTitle"),
                 branch: text(&run, "headBranch"),
@@ -335,6 +365,57 @@ pub fn parse_runs(json: &str) -> Result<Vec<WorkflowRun>, String> {
             })
         })
         .collect()
+}
+
+/// Parse `gh run view <id> --json workflowName,displayTitle,headBranch,event,status,conclusion,createdAt,updatedAt,jobs`.
+pub fn parse_run_detail(json: &str) -> Result<RunDetail, String> {
+    let run = object(json, "run")?;
+    Ok(RunDetail {
+        workflow: workflow_name(&run).unwrap_or_default(),
+        title: text(&run, "displayTitle"),
+        branch: text(&run, "headBranch"),
+        event: text(&run, "event"),
+        status: text(&run, "status"),
+        conclusion: text(&run, "conclusion"),
+        created_at: text(&run, "createdAt"),
+        updated_at: text(&run, "updatedAt"),
+        jobs: jobs(&run),
+    })
+}
+
+fn jobs(run: &Map<String, Value>) -> Vec<RunJob> {
+    run.get("jobs")
+        .and_then(Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(Value::as_object)
+                .map(|job| RunJob {
+                    name: text(job, "name"),
+                    status: text(job, "status"),
+                    conclusion: text(job, "conclusion"),
+                    steps: steps(job),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn steps(job: &Map<String, Value>) -> Vec<RunStep> {
+    job.get("steps")
+        .and_then(Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(Value::as_object)
+                .map(|step| RunStep {
+                    name: text(step, "name"),
+                    status: text(step, "status"),
+                    conclusion: text(step, "conclusion"),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// `workflowName`, falling back to `name` for an older `gh`.
@@ -396,8 +477,9 @@ fn author(object: &Map<String, Value>) -> String {
 mod tests {
     use super::{
         ChecksSummary, Comment, Issue, IssueDetail, PullRequest, PullRequestDetail, RepoSlug,
-        RunFilter, WorkflowRun, parse_issue_detail, parse_issues, parse_pull_request_detail,
-        parse_pull_requests, parse_runs, repo_from_remote,
+        RunDetail, RunFilter, RunJob, RunStep, WorkflowRun, parse_issue_detail, parse_issues,
+        parse_pull_request_detail, parse_pull_requests, parse_run_detail, parse_runs,
+        repo_from_remote,
     };
 
     fn slug(owner: &str, name: &str) -> Option<RepoSlug> {
@@ -643,7 +725,8 @@ mod tests {
                 "headBranch": "main",
                 "status": "completed",
                 "conclusion": null,
-                "updatedAt": "2024-05-04T08:00:00Z"
+                "updatedAt": "2024-05-04T08:00:00Z",
+                "databaseId": 1001
             },
             {
                 "workflowName": "Release",
@@ -651,13 +734,15 @@ mod tests {
                 "headBranch": "release/1.2.3",
                 "status": "completed",
                 "conclusion": "SUCCESS",
-                "updatedAt": "2024-05-04T09:00:00Z"
+                "updatedAt": "2024-05-04T09:00:00Z",
+                "databaseId": 1002
             }
         ]"#;
         assert_eq!(
             parse_runs(json),
             Ok(vec![
                 WorkflowRun {
+                    id: 1001,
                     workflow: "CI".to_string(),
                     title: "Fix the login screen".to_string(),
                     branch: "main".to_string(),
@@ -666,6 +751,7 @@ mod tests {
                     updated_at: "2024-05-04T08:00:00Z".to_string(),
                 },
                 WorkflowRun {
+                    id: 1002,
                     workflow: "Release".to_string(),
                     title: "Publish 1.2.3".to_string(),
                     branch: "release/1.2.3".to_string(),
@@ -689,7 +775,8 @@ mod tests {
                 "name": "CI",
                 "displayTitle": "Older gh",
                 "headBranch": "main",
-                "status": "in_progress"
+                "status": "in_progress",
+                "databaseId": 42
             },
             {
                 "workflowName": "Deploy",
@@ -700,6 +787,7 @@ mod tests {
             parse_runs(json),
             Ok(vec![
                 WorkflowRun {
+                    id: 42,
                     workflow: "CI".to_string(),
                     title: "Older gh".to_string(),
                     branch: "main".to_string(),
@@ -708,6 +796,7 @@ mod tests {
                     updated_at: String::new(),
                 },
                 WorkflowRun {
+                    id: 0,
                     workflow: "Deploy".to_string(),
                     title: "Bare".to_string(),
                     branch: String::new(),
@@ -720,8 +809,97 @@ mod tests {
     }
 
     #[test]
+    fn a_run_detail_parses_jobs_and_steps() {
+        let json = r#"{
+            "workflowName": "CI",
+            "displayTitle": "Fix the login screen",
+            "headBranch": "feat/1404-github-panel",
+            "event": "pull_request",
+            "status": "completed",
+            "conclusion": "success",
+            "createdAt": "2024-05-04T08:00:00Z",
+            "updatedAt": "2024-05-04T08:05:00Z",
+            "jobs": [
+                {
+                    "name": "test",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "steps": [
+                        { "name": "checkout", "status": "completed", "conclusion": "success" },
+                        { "name": "cargo test", "status": "completed", "conclusion": "failure" }
+                    ]
+                },
+                {
+                    "name": "lint",
+                    "status": "in_progress",
+                    "conclusion": null,
+                    "steps": []
+                }
+            ]
+        }"#;
+        assert_eq!(
+            parse_run_detail(json),
+            Ok(RunDetail {
+                workflow: "CI".to_string(),
+                title: "Fix the login screen".to_string(),
+                branch: "feat/1404-github-panel".to_string(),
+                event: "pull_request".to_string(),
+                status: "completed".to_string(),
+                conclusion: "success".to_string(),
+                created_at: "2024-05-04T08:00:00Z".to_string(),
+                updated_at: "2024-05-04T08:05:00Z".to_string(),
+                jobs: vec![
+                    RunJob {
+                        name: "test".to_string(),
+                        status: "completed".to_string(),
+                        conclusion: "success".to_string(),
+                        steps: vec![
+                            RunStep {
+                                name: "checkout".to_string(),
+                                status: "completed".to_string(),
+                                conclusion: "success".to_string(),
+                            },
+                            RunStep {
+                                name: "cargo test".to_string(),
+                                status: "completed".to_string(),
+                                conclusion: "failure".to_string(),
+                            },
+                        ],
+                    },
+                    RunJob {
+                        name: "lint".to_string(),
+                        status: "in_progress".to_string(),
+                        conclusion: String::new(),
+                        steps: Vec::new(),
+                    },
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn run_details_tolerate_missing_optional_fields() {
+        let json = r#"{ "displayTitle": "Bare" }"#;
+        assert_eq!(
+            parse_run_detail(json),
+            Ok(RunDetail {
+                workflow: String::new(),
+                title: "Bare".to_string(),
+                branch: String::new(),
+                event: String::new(),
+                status: String::new(),
+                conclusion: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+                jobs: Vec::new(),
+            })
+        );
+    }
+
+    #[test]
     fn run_filter_classifies_running_successful_and_failed_runs() {
         let run = |status: &str, conclusion: &str| WorkflowRun {
+            id: 1,
             workflow: "CI".to_string(),
             title: "Build".to_string(),
             branch: "main".to_string(),
@@ -917,6 +1095,7 @@ mod tests {
                 parse_pull_request_detail(bad).is_err(),
                 "pull request detail {bad}"
             );
+            assert!(parse_run_detail(bad).is_err(), "run detail {bad}");
         }
     }
 
