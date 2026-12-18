@@ -2750,10 +2750,17 @@ impl Server {
             }
             // Signing in to a provider here writes this machine's
             // credentials: the owner's, as running a program here is.
-            DeviceMessage::LoginOpen { id } => {
+            DeviceMessage::LoginOpen { id, launch } => {
                 if !via().is_some_and(Via::runs_programs) {
                     return Err(NOT_OWNER_LOGIN.into());
                 }
+                // A carried launch only steers which of this machine's
+                // own installs the helper runs under (absolute folders
+                // only, as for sessions): whoever may sign in here
+                // (`runs_programs`, above) may send one, so a client on
+                // another machine signs in under the launcher its
+                // sessions selected there. How an agent starts stays
+                // this machine's own choice (`choose`, on open).
                 let connection = self
                     .state
                     .lock()
@@ -2761,7 +2768,9 @@ impl Server {
                     .client(number)
                     .map(|client| client.connection.clone())
                     .ok_or("the client's connection is closed")?;
-                self.logins.open(number, &id, connection).map(|()| None)
+                self.logins
+                    .open_for(number, &id, connection, launch)
+                    .map(|()| None)
             }
             DeviceMessage::LoginInput { id, request } => {
                 if !via().is_some_and(Via::runs_programs) {

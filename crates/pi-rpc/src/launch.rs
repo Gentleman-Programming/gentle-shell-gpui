@@ -683,6 +683,19 @@ fn bundled_candidates(
 mod launcher_preference_tests {
     use super::*;
 
+    /// A launcher fixture `which` can find on Unix: it checks the
+    /// execute bit, which `std::fs::write` does not set. On Windows the
+    /// `.cmd` fixtures need none.
+    fn executable(path: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(not(unix))]
+        let _ = path;
+    }
+
     /// Issue #1089: on Linux a stale gentle-ai managed install (registered
     /// in `~/.gentle-ai/shell-installs.json`) must not take over from the
     /// `gentle-shell` the person actually uses from their PATH.
@@ -919,11 +932,13 @@ mod launcher_preference_tests {
         let temp_bin = root.join("bin");
         std::fs::create_dir_all(&temp_bin).unwrap();
         std::fs::write(temp_bin.join(name), "#!/usr/bin/env node\n").unwrap();
+        executable(&temp_bin.join(name));
         // The host's own absolute folder has no launcher: nothing counts.
         let path = std::env::join_paths([PathBuf::from("bin"), root.clone()]).unwrap();
         assert_eq!(absolute_program_in("gentle-shell", &path, &temp_bin), None);
         // With one there, that absolute launcher is the only candidate.
         std::fs::write(root.join(name), "#!/usr/bin/env node\n").unwrap();
+        executable(&root.join(name));
         assert_eq!(
             absolute_program_in("gentle-shell", &path, &temp_bin),
             Some(root.join(name))
@@ -950,9 +965,11 @@ mod launcher_preference_tests {
         let planted = session.join("bin");
         std::fs::create_dir_all(&planted).unwrap();
         std::fs::write(planted.join(name), "#!/usr/bin/env node\n").unwrap();
+        executable(&planted.join(name));
         let fresh_bin = root.join("fresh");
         std::fs::create_dir_all(&fresh_bin).unwrap();
         std::fs::write(fresh_bin.join(name), "#!/usr/bin/env node\n").unwrap();
+        executable(&fresh_bin.join(name));
         let saved = std::env::join_paths([root.join("saved")]).unwrap();
         let fresh = std::env::join_paths([PathBuf::from("bin"), fresh_bin.clone()]).unwrap();
         // The PATH the lookup is handed changes between the miss and the
@@ -3370,6 +3387,27 @@ mod managed_tests {
         #[cfg(not(unix))]
         std::fs::copy(&binding, &shim).unwrap();
         Layout { dir, root, shim }
+    }
+
+    /// Server sign-in resolves its backend with no launch options while a
+    /// session may have selected another managed install through its
+    /// launch PATH: the homes sign-in writes credentials under must follow
+    /// the launcher the session actually runs, not the chosen one.
+    #[test]
+    fn homes_follow_the_selected_managed_launcher() {
+        #[cfg(windows)]
+        let layout = layout("homes-launcher");
+        #[cfg(not(windows))]
+        let layout = unix_layout("homes-launcher");
+        let homes = crate::home::resolve_homes_for_launcher(&layout.shim);
+        assert_eq!(homes.agent, layout.root.join("agent"));
+        assert_eq!(homes.config, layout.root.join("config"));
+        // A launcher that is no managed install does not take that
+        // install's homes.
+        let npm = layout.dir.join("npm-gentle-shell");
+        std::fs::write(&npm, "#!/usr/bin/env node\n").unwrap();
+        let homes = crate::home::resolve_homes_for_launcher(&npm);
+        assert_ne!(homes.agent, layout.root.join("agent"));
     }
 
     #[test]

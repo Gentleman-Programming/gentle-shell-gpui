@@ -56,19 +56,21 @@ impl Drop for RemoteLogin {
     }
 }
 
-/// Start `target`'s sign-in helper: it and what it writes, as this
-/// computer's helper gives it ([`LoginMessage::Exited`] once it ends);
-/// why not, `unoffered` when the machine's server doesn't sign in there,
+/// Start `target`'s sign-in helper, under `launch` (the selection its
+/// sessions resolved with): it and what it writes, as this computer's
+/// helper gives it ([`LoginMessage::Exited`] once it ends); why not,
+/// `unoffered` when the machine's server doesn't sign in there,
 /// `silent` when it doesn't answer in time.
 pub(crate) async fn open_login(
     target: Target,
+    launch: &wire::Launch,
     unoffered: String,
     silent: String,
     cx: &mut gpui_kit::AsyncApp,
 ) -> Result<(RemoteLogin, async_channel::Receiver<LoginMessage>)> {
     let connection = connect(target, &unoffered, cx).await?;
     let deadline = cx.background_executor().timer(REPLY);
-    let opened = open_on(&connection, deadline, &silent).await;
+    let opened = open_on(&connection, Some(launch), deadline, &silent).await;
     let login = RemoteLogin {
         connection,
         closed: Arc::default(),
@@ -136,14 +138,21 @@ fn eligible(connection: Connection, hello: &Value, unoffered: &str) -> Result<Co
     Ok(connection)
 }
 
-/// Ask `connection`'s server to start its helper and wait for it to say it
-/// runs, or why not; `silent` once `deadline` passes first.
+/// Ask `connection`'s server to start its helper, carrying `launch`
+/// when it selects anything (an empty launch asks plainly, as a server
+/// from before carried none), and wait for it to say it runs, or why
+/// not; `silent` once `deadline` passes first.
 async fn open_on(
     connection: &Connection,
+    launch: Option<&wire::Launch>,
     deadline: impl std::future::Future<Output = ()>,
     silent: &str,
 ) -> Result<()> {
-    connection.send(&wire::login_open(ID))?;
+    let open = match launch {
+        Some(launch) if *launch != wire::Launch::default() => wire::login_open_with(ID, launch),
+        _ => wire::login_open(ID),
+    };
+    connection.send(&open)?;
     let incoming = connection.incoming();
     let answered = async {
         while let Ok(message) = incoming.recv().await {
@@ -208,7 +217,7 @@ mod tests {
     fn opening_waits_for_the_machines_answer() {
         let (desktop, relay) = pair();
         let (opened, ()) = run(smol::future::zip(
-            open_on(&desktop, std::future::pending(), "silent"),
+            open_on(&desktop, None, std::future::pending(), "silent"),
             async {
                 let open = relay.incoming().recv().await.unwrap();
                 assert_eq!(open, wire::login_open(ID));
@@ -220,7 +229,7 @@ mod tests {
 
         let (desktop, relay) = pair();
         let (refused, ()) = run(smol::future::zip(
-            open_on(&desktop, std::future::pending(), "silent"),
+            open_on(&desktop, None, std::future::pending(), "silent"),
             async {
                 relay.incoming().recv().await.unwrap();
                 relay
@@ -233,12 +242,50 @@ mod tests {
         let (desktop, _relay) = pair();
         let late = run(open_on(
             &desktop,
+            None,
             async {
                 smol::Timer::after(Duration::from_millis(50)).await;
             },
             "silent",
         ));
         assert_eq!(late.unwrap_err().to_string(), "silent");
+    }
+
+    /// The open carries the launch it was given (the same selection its
+    /// sessions resolved with), so the machine's sign-in follows that
+    /// launcher and its homes; an empty launch asks plainly, as before.
+    #[test]
+    fn opening_carries_the_launch_it_was_given() {
+        let launch = wire::Launch {
+            path: vec!["/opt/b/bin".into()],
+            ..wire::Launch::default()
+        };
+        let (desktop, relay) = pair();
+        let (opened, ()) = run(smol::future::zip(
+            open_on(&desktop, Some(&launch), std::future::pending(), "silent"),
+            async {
+                let open = relay.incoming().recv().await.unwrap();
+                assert_eq!(open, wire::login_open_with(ID, &launch));
+                relay.send(&wire::login_opened(ID)).unwrap();
+            },
+        ));
+        opened.unwrap();
+
+        let (desktop, relay) = pair();
+        let (opened, ()) = run(smol::future::zip(
+            open_on(
+                &desktop,
+                Some(&wire::Launch::default()),
+                std::future::pending(),
+                "silent",
+            ),
+            async {
+                let open = relay.incoming().recv().await.unwrap();
+                assert_eq!(open, wire::login_open(ID));
+                relay.send(&wire::login_opened(ID)).unwrap();
+            },
+        ));
+        opened.unwrap();
     }
 
     /// Each request goes as `login_input`, as the helper reads it; dropping

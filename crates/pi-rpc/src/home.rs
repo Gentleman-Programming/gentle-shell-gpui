@@ -163,10 +163,49 @@ fn bundled_launcher_selection() -> Option<PathBuf> {
         .flatten()
 }
 
+/// The homes of `launcher` itself, for a caller that resolved it per
+/// request (a server's sign-in for the launcher its client's session
+/// selected): a managed install's own homes, else the mode homes
+/// ([`resolve_homes_uncached`]'s), with `launcher`'s own config folder
+/// when it is a self-contained install. Unlike [`resolve_homes`], the
+/// chosen install never substitutes for it.
+pub fn resolve_homes_for_launcher(launcher: &Path) -> Homes {
+    if let Some(homes) = BACKEND_HOMES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        return homes;
+    }
+    if let Some(managed) = crate::launch::managed_install(launcher) {
+        return managed.homes();
+    }
+    let (agent, isolated) = mode_agent();
+    let bundled = crate::launch::bundled_install(launcher)
+        .is_some()
+        .then_some(launcher);
+    Homes {
+        config: config_home_with(&agent, isolated, bundled),
+        agent,
+    }
+}
+
 fn resolve_homes_uncached() -> Homes {
     if let Some(managed) = crate::launch::chosen_managed_install() {
         return managed.homes();
     }
+    let (agent, isolated) = mode_agent();
+    Homes {
+        config: config_home(&agent, isolated),
+        agent,
+    }
+}
+
+/// The agent folder the launcher mode selects (`--link`, `--isolated`,
+/// `--home`, else `~/.gentle-shell/config.json`, else the isolated
+/// default), and whether it is the isolated mode (which keeps its
+/// gentle-ai config beside the agent folder).
+fn mode_agent() -> (PathBuf, bool) {
     let args = extra_args();
     let isolated = || {
         std::env::var_os("GENTLE_SHELL_HOME")
@@ -174,7 +213,7 @@ fn resolve_homes_uncached() -> Homes {
             .unwrap_or_else(|| home_dir().join(".gentle-shell").join("agent"))
     };
     // Only the isolated mode keeps a Gentle Shell config folder of its own.
-    let (agent, is_isolated) = if args.iter().any(|a| a == "--link") {
+    if args.iter().any(|a| a == "--link") {
         (user_pi_home(), false)
     } else if args.iter().any(|a| a == "--isolated") {
         (isolated(), true)
@@ -188,10 +227,6 @@ fn resolve_homes_uncached() -> Homes {
             Some(ConfigMode::Path(dir)) => (dir, false),
             Some(ConfigMode::Isolated) | None => (isolated(), true),
         }
-    };
-    Homes {
-        config: config_home(&agent, is_isolated),
-        agent,
     }
 }
 
@@ -202,11 +237,16 @@ fn resolve_homes_uncached() -> Homes {
 /// `~/.gentle-shell/agent` keeps its config beside it; `--link` and custom
 /// homes share `~/.pi/gentle-ai`.
 fn config_home(agent: &Path, isolated: bool) -> PathBuf {
+    config_home_with(agent, isolated, bundled_launcher_selection().as_deref())
+}
+
+/// [`config_home`] for a named bundled-launcher selection instead of
+/// the chosen one.
+fn config_home_with(agent: &Path, isolated: bool, bundled: Option<&Path>) -> PathBuf {
     if let Some(dir) = std::env::var_os("GENTLE_PI_CONFIG_HOME").filter(|d| !d.is_empty()) {
         return PathBuf::from(dir);
     }
-    let bundled = bundled_launcher_selection();
-    if let Some(dir) = bundled.as_deref().and_then(bundled_config_home) {
+    if let Some(dir) = bundled.and_then(bundled_config_home) {
         return dir;
     }
     let parent = agent.parent();

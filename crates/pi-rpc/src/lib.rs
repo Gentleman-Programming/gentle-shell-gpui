@@ -17,7 +17,7 @@ pub mod remote;
 
 pub use home::{
     Homes, adopt_standalone_config, backend_homes, gentle_pi_root, launcher_config_path,
-    pi_package, resolve_homes, use_backend_homes,
+    pi_package, resolve_homes, resolve_homes_for_launcher, use_backend_homes,
 };
 pub use login::{
     AuthEvent, AuthPrompt, LoginHelper, LoginMessage, LoginRequest, PromptOption, ProviderInfo,
