@@ -35,8 +35,31 @@ pub fn quote(text: &str) -> String {
 /// (a blank line after each), then `text`. A quote with nothing in it adds
 /// nothing; with no text the last quote ends the message, without the blank
 /// line after it.
+///
+/// A `text` that starts with a skill's `/skill:name` keeps it first: Pi
+/// expands the skill only when the prompt starts with it, and reads its name
+/// up to the first space. So the reference, a space and a blank line go
+/// ahead of the quotes, and the rest of the text follows them.
 pub fn message(quotes: &[String], text: &str) -> String {
-    let mut message: String = quotes.iter().map(|text| quote(text)).collect();
+    let quoted: String = quotes.iter().map(|text| quote(text)).collect();
+    match skill_reference(text).filter(|_| !quoted.is_empty()) {
+        Some((reference, rest)) => format!("{reference} \n\n{}", join(quoted, rest)),
+        None => join(quoted, text),
+    }
+}
+
+/// `text` split into the `/skill:name` it starts with and what follows it
+/// (without the whitespace between them), if it starts with one.
+fn skill_reference(text: &str) -> Option<(&str, &str)> {
+    let end = text.find(char::is_whitespace).unwrap_or(text.len());
+    let reference = &text[..end];
+    (reference.len() > "/skill:".len() && reference.starts_with("/skill:"))
+        .then(|| (reference, text[end..].trim_start()))
+}
+
+/// The quoted block, then `text`; with no text, the block without the blank
+/// line it ends with.
+fn join(mut message: String, text: &str) -> String {
     if text.is_empty() {
         message.truncate(message.trim_end().len());
     } else {
@@ -112,5 +135,34 @@ mod tests {
         assert_eq!(message(&[], ""), "");
         // A quote with nothing in it adds nothing.
         assert_eq!(message(&[" \n".into()], "hi"), "hi");
+    }
+
+    #[test]
+    fn a_skill_reference_stays_ahead_of_the_quotes() {
+        // Pi expands `/skill:name` only at the start, up to the first space.
+        assert_eq!(
+            message(&["fix the parser".into()], "/skill:docs look"),
+            "/skill:docs \n\n> fix the parser\n\nlook"
+        );
+        assert_eq!(
+            message(&["a".into(), "b".into()], "/skill:docs\nlook\nagain"),
+            "/skill:docs \n\n> a\n\n> b\n\nlook\nagain"
+        );
+        assert_eq!(message(&["x".into()], "/skill:docs"), "/skill:docs \n\n> x");
+    }
+
+    #[test]
+    fn a_skill_reference_without_quotes_is_unchanged() {
+        assert_eq!(message(&[], "/skill:docs look"), "/skill:docs look");
+        assert_eq!(message(&[" \n".into()], "/skill:docs"), "/skill:docs");
+    }
+
+    #[test]
+    fn a_skill_reference_later_in_the_text_is_not_moved() {
+        assert_eq!(
+            message(&["x".into()], "see /skill:docs"),
+            "> x\n\nsee /skill:docs"
+        );
+        assert_eq!(message(&["x".into()], "/skill: hi"), "> x\n\n/skill: hi");
     }
 }

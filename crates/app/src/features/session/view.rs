@@ -2864,6 +2864,12 @@ impl Render for SessionView {
                             cx.listener(Self::on_transcript_mouse_down),
                         )
                         .on_mouse_up(MouseButton::Left, cx.listener(Self::on_transcript_mouse_up))
+                        // A drag that ends outside (over the composer) counts
+                        // as a release inside.
+                        .on_mouse_up_out(
+                            MouseButton::Left,
+                            cx.listener(Self::on_transcript_mouse_up_out),
+                        )
                         // A plain click on the conversation's text takes the
                         // keyboard into that text view, where typing goes
                         // nowhere: it goes back to the composer (or the

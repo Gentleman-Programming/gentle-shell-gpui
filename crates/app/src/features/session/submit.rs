@@ -294,7 +294,8 @@ impl SessionView {
         let files = std::mem::take(&mut self.files);
         let quotes = std::mem::take(&mut self.quotes);
         // What the prompt says: the quotes, the text, then where the agent
-        // reads the files.
+        // reads the files. A picked skill's reference stays first, ahead of
+        // the quotes, so Pi still expands it.
         let text = gentle_core::quote::message(&quotes, &text);
         let message = self.prompt_message(&text, &files);
         self.send_prompt_with(message, images, cx);
@@ -519,7 +520,8 @@ impl SessionView {
     /// one inline token, marked in the theme's accent (see the composer's
     /// token renderer), a space after it and the caret there, ready for the
     /// instructions that follow. The text is the command itself, so sending
-    /// the prompt invokes the skill; a skill opens nothing, so nothing is
+    /// the prompt invokes the skill (quote cards go after the reference, not
+    /// ahead of it: `gentle_core::quote::message`); a skill opens nothing, so nothing is
     /// opened or sent here. Only the `/query` at the caret is replaced; a query
     /// gone from the caret (or no longer naming the row) picks nothing.
     pub(super) fn insert_skill_reference(

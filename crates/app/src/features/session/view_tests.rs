@@ -3283,6 +3283,46 @@ fn a_quote_is_sent_before_the_typed_text(cx: &mut TestAppContext) {
     backend.stop(&view, cx);
 }
 
+/// With a picked skill, its reference stays first and the quote follows it:
+/// Pi expands `/skill:name` only at the start of the prompt.
+#[cfg(unix)]
+#[gpui::test]
+fn a_quote_goes_after_a_skill_reference(cx: &mut TestAppContext) {
+    let (view, cx) = selectable_prompt(cx);
+    let backend = Backend::start(&view, cx);
+    select_prompt(cx);
+    click(cx, "quote-selection");
+    type_text(&view, cx, "/skill:docs look");
+    press_enter(&view, cx);
+    backend.settle(&view, cx, |read| read.iter().any(|c| c == "prompt"));
+    let prompt = std::fs::read_to_string(&backend.log)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|command| command["type"] == "prompt")
+        .expect("a prompt was sent");
+    assert_eq!(
+        prompt["message"],
+        "/skill:docs \n\n> fix the parser\n\nlook"
+    );
+    backend.stop(&view, cx);
+}
+
+/// A drag from the conversation's text that ends outside it (over the
+/// composer) offers the pill as a release inside does.
+#[gpui::test]
+fn a_drag_released_over_the_composer_offers_a_quote(cx: &mut TestAppContext) {
+    let (_view, cx) = selectable_prompt(cx);
+    let bounds = cx.debug_bounds("user-text-0").expect("sent prompt");
+    let pane = cx.debug_bounds("transcript").expect("the pane");
+    let start = point(bounds.left() + px(1.), bounds.center().y);
+    let end = point(bounds.right() - px(1.), pane.bottom() + px(20.));
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+    assert!(drawn(cx, "quote-selection"), "the pill follows a selection");
+}
+
 /// Drag across the sent prompt: the pill comes up; where it was drawn.
 fn select_prompt(cx: &mut VisualTestContext) -> gpui_kit::Point<gpui_kit::Pixels> {
     let bounds = cx.debug_bounds("user-text-0").expect("sent prompt");

@@ -189,6 +189,20 @@ impl SessionView {
         cx.notify();
     }
 
+    /// A left release outside the conversation: after a press in it (a drag
+    /// that ended over the composer, say), it counts as a release inside;
+    /// with no press there it is someone else's and offers nothing.
+    pub(super) fn on_transcript_mouse_up_out(
+        &mut self,
+        event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live.quote.pressed.is_some() {
+            self.on_transcript_mouse_up(event, window, cx);
+        }
+    }
+
     /// The pill goes away (a press, a scroll).
     pub(super) fn hide_quote_pill(&mut self, cx: &mut Context<Self>) {
         if self.live.quote.pill.take().is_some() {
