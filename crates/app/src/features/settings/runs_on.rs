@@ -260,6 +260,13 @@ impl SettingsView {
             eprintln!("gentle-shell-gpui: could not save where agents run: {err}");
         }
         self.runs_on.choice = choice;
+        // The Setup checklist embedded in Settings was probed for the
+        // previous backend. Re-check it for the new one now: otherwise its
+        // rows keep showing the old machine (e.g. "This computer", with
+        // the local Windows install found or missing) while Retry/install
+        // already act on the newly saved backend, so pressing Retry ends
+        // up installing on the other machine than the one on screen.
+        self.setup.update(cx, |setup, cx| setup.check_again(cx));
         self.runs_on.found = None;
         self.check_runs_on(cx);
         // The update card follows the new environment at once, without a
