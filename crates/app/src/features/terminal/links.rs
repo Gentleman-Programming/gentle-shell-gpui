@@ -64,7 +64,7 @@ pub(super) struct Seen {
     /// The time of the scan reading the answers.
     now: Instant,
     /// The candidates of the batches asked off the thread, not yet answered.
-    in_flight: Vec<String>,
+    in_flight: HashSet<String>,
     /// The candidates the scan so far found no standing answer for.
     missing: Vec<String>,
     /// The candidates the scan so far asked the disk about, hit or miss
@@ -82,7 +82,7 @@ impl Default for Seen {
         Self {
             answers: HashMap::new(),
             now: Instant::now(),
-            in_flight: Vec::new(),
+            in_flight: HashSet::new(),
             missing: Vec::new(),
             scan: HashSet::new(),
             blocking: false,
@@ -147,8 +147,8 @@ impl Seen {
         }
         // S3 (PR #1310, round 2): a candidate named already by this scan
         // without a standing answer is in the scan's batch: `scan` says so
-        // by key, where the pending vector was scanned. One in flight from
-        // an earlier batch is asked by neither.
+        // by key, and so does `in_flight`. One in flight from
+        // by key. One in flight from an earlier batch is asked by neither.
         if self.scan.insert(key.clone()) && !self.in_flight.contains(&key) {
             self.missing.push(key);
         }
@@ -183,10 +183,9 @@ impl Seen {
     /// the answers or the in-flight entries: it cannot replace a newer one.
     fn store(&mut self, answers: Vec<(String, Option<Found>)>, now: Instant) {
         for (key, found) in answers {
-            if !self.in_flight.contains(&key) {
+            if !self.in_flight.remove(&key) {
                 continue;
             }
-            self.in_flight.retain(|waiting| *waiting != key);
             self.keep_at(key, found, now);
         }
     }
