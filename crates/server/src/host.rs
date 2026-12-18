@@ -1345,10 +1345,19 @@ impl Server {
         for entry in saved {
             let cwd = PathBuf::from(&entry.cwd);
             // Ordinary sessions can start afresh. Bot sessions must resume
-            // their own conversation.
+            // their own conversation: one saved before the embedded Gentle
+            // Shell's home was filled resumes from its copy there, which is
+            // what the checks below (this account's sessions folder) and
+            // its start see (an ordinary session's is mapped as it spawns).
             let resume = entry
                 .session_file
                 .clone()
+                .map(|file| match entry.bot_id {
+                    Some(_) => pi_rpc::migrated_session(Path::new(&file))
+                        .to_string_lossy()
+                        .into_owned(),
+                    None => file,
+                })
                 .filter(|file| entry.bot_id.is_some() || Path::new(file).is_file());
             let started = if entry.bot_id.is_some() && resume.is_none() {
                 Err(

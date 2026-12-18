@@ -52,7 +52,25 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
+        // A test that stopped before giving a frozen folder its bits back
+        // still leaves nothing behind.
+        #[cfg(unix)]
+        owner_access(&self.0);
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Give `dir` and every folder under it its owner's access, never through
+/// a link.
+#[cfg(unix)]
+fn owner_access(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if !dir.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+        return;
+    }
+    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        owner_access(&entry.path());
     }
 }
 
@@ -1215,4 +1233,194 @@ fn a_set_up_read_once_is_kept() {
     assert_eq!(again.copied.len(), 1, "{:?}", again.copied);
     assert_eq!(marker(&new)["setUp"], false);
     assert!(!migrated_set_up(&new));
+}
+
+/// The older config folder never takes the place of a current config file
+/// whose copy failed: it waits for that retry, and the rest of it comes.
+#[cfg(unix)]
+#[test]
+fn a_current_config_that_failed_wins_over_the_older_one_at_the_retry() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = Scratch::new("legacy-precedence");
+    let (old, new) = (scratch.old(), scratch.new_home());
+    populate(&old);
+    let legacy = old.agent.parent().unwrap().join("gentle-ai");
+    write(&legacy.join("profiles.json"), "legacy profiles");
+    write(&legacy.join("routing.json"), "legacy routing");
+    let current = old.config.join("profiles.json");
+    if !unreadable(&current) {
+        eprintln!("skipped: running as root, chmod 000 is readable");
+        return;
+    }
+
+    migrate_home(&old, &new).unwrap();
+
+    assert!(!new.config.join("profiles.json").exists());
+    assert_eq!(read(&new.config.join("routing.json")), "legacy routing");
+
+    std::fs::set_permissions(&current, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let again = migrate_home(&old, &new).unwrap();
+
+    assert!(again.failed.is_empty(), "{:?}", again.failed);
+    assert_eq!(
+        read(&new.config.join("profiles.json")),
+        r#"{"profiles":["mine"]}"#
+    );
+    assert_eq!(marker(&new)["failed"], json!([]));
+}
+
+/// An old home that can't be reached (its folder's permissions) is a
+/// failure the next start retries, not a home that isn't there.
+#[cfg(unix)]
+#[test]
+fn an_old_home_that_cannot_be_reached_is_retried() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = Scratch::new("unreachable-root");
+    let (old, new) = (scratch.old(), scratch.new_home());
+    populate(&old);
+    let parent = old.agent.parent().unwrap().to_path_buf();
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if old.agent.metadata().is_ok() {
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        eprintln!("skipped: running as root, chmod 000 is readable");
+        return;
+    }
+
+    let first = migrate_home(&old, &new);
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let first = first.unwrap();
+    assert!(
+        first.failed.iter().any(|(path, _)| path == &old.agent),
+        "{:?}",
+        first.failed
+    );
+
+    let again = migrate_home(&old, &new).unwrap();
+
+    assert!(again.already_done);
+    assert_eq!(
+        read(&new.agent.join("auth.json")),
+        read(&old.agent.join("auth.json"))
+    );
+    assert_eq!(
+        read(&new.agent.join(SESSION)),
+        read(&old.agent.join(SESSION))
+    );
+}
+
+/// A name that isn't UTF-8 (Linux allows it) is retried under its own
+/// name, not the marker's readable spelling of it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_name_that_is_not_utf8_is_retried() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = Scratch::new("not-utf8");
+    let (old, new) = (scratch.old(), scratch.new_home());
+    populate(&old);
+    let name = std::ffi::OsStr::from_bytes(b"caf\xe9.jsonl");
+    let locked = old.agent.join("sessions/--work-app--").join(name);
+    std::fs::write(&locked, "{}\n").unwrap();
+    if !unreadable(&locked) {
+        eprintln!("skipped: running as root, chmod 000 is readable");
+        return;
+    }
+    let first = migrate_home(&old, &new).unwrap();
+    assert!(first.failed.iter().any(|(path, _)| path == &locked));
+
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let again = migrate_home(&old, &new).unwrap();
+
+    let dest = new.agent.join("sessions/--work-app--").join(name);
+    assert_eq!(again.copied, vec![dest.clone()]);
+    assert_eq!(read(&dest), "{}\n");
+    assert_eq!(marker(&new)["failed"], json!([]));
+}
+
+/// A retry never writes through a folder of the new home that became a
+/// link since: what it would copy there is left out (recorded).
+#[cfg(unix)]
+#[test]
+fn a_retry_never_writes_through_a_folder_replaced_by_a_link() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = Scratch::new("retry-linked-parent");
+    let (old, new) = (scratch.old(), scratch.new_home());
+    populate(&old);
+    let locked = old.agent.join("sessions/--work-app--/locked.jsonl");
+    write(&locked, "{}\n");
+    if !unreadable(&locked) {
+        eprintln!("skipped: running as root, chmod 000 is readable");
+        return;
+    }
+    migrate_home(&old, &new).unwrap();
+    let outside = scratch.0.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let folder = new.agent.join("sessions/--work-app--");
+    std::fs::remove_dir_all(&folder).unwrap();
+    std::os::unix::fs::symlink(&outside, &folder).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let again = migrate_home(&old, &new).unwrap();
+
+    assert!(!outside.join("locked.jsonl").exists());
+    assert!(again.copied.is_empty(), "{:?}", again.copied);
+    assert!(
+        again.skipped.iter().any(|(path, _)| path == &locked),
+        "{:?}",
+        again.skipped
+    );
+}
+
+/// A link a cut-off run left under a file's temporary name is never
+/// written through: the file it names stays as it was.
+#[cfg(unix)]
+#[test]
+fn a_temporary_link_a_cut_off_run_left_is_never_written_through() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = Scratch::new("stale-partial-link");
+    let (old, new) = (scratch.old(), scratch.new_home());
+    populate(&old);
+    let locked = old.agent.join("sessions/--work-app--/locked.jsonl");
+    write(&locked, "{\"turn\":1}\n");
+    if !unreadable(&locked) {
+        eprintln!("skipped: running as root, chmod 000 is readable");
+        return;
+    }
+    migrate_home(&old, &new).unwrap();
+    let victim = scratch.0.join("victim.txt");
+    write(&victim, "untouched");
+    let folder = new.agent.join("sessions/--work-app--");
+    std::os::unix::fs::symlink(&victim, folder.join("locked.jsonl.migrating")).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    migrate_home(&old, &new).unwrap();
+
+    assert_eq!(read(&victim), "untouched");
+    assert_eq!(read(&folder.join("locked.jsonl")), "{\"turn\":1}\n");
+}
+
+/// A copy that can't be brought up to date (it can't be written) isn't
+/// resumed short of the turns the old file has: that resume opens the old
+/// file, and a later one, once it can, the completed copy.
+#[cfg(unix)]
+#[test]
+fn a_copy_that_cannot_catch_up_resumes_the_old_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = Scratch::new("catch-up-fails");
+    let (old, new) = (scratch.old(), scratch.new_home());
+    populate(&old);
+    migrate_home(&old, &new).unwrap();
+    let (saved, copy) = (old.agent.join(SESSION), new.agent.join(SESSION));
+    append(&saved, "{\"turn\":2}\n");
+    std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o400)).unwrap();
+    if std::fs::File::options().append(true).open(&copy).is_ok() {
+        eprintln!("skipped: running as root, chmod 400 is writable");
+        return;
+    }
+
+    assert_eq!(migrated_session_in(&new, &saved), saved);
+
+    std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(migrated_session_in(&new, &saved), copy);
+    assert_eq!(read(&copy), "{\"type\":\"session\"}\n{\"turn\":2}\n");
 }

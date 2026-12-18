@@ -523,9 +523,10 @@ impl SessionView {
         // A session of this machine's server shows its file while it wakes,
         // though it is not resumed from it (it already runs there).
         let served_file = self.served_file.take();
-        match launched.as_ref().or(served_file.as_ref()) {
-            Some(path) => self.preload_session(path.clone(), cx),
-            None => {
+        match (launched.as_ref(), served_file) {
+            (Some(path), _) => self.preload_resumed(path.clone(), cx),
+            (None, Some(path)) => self.preload_session(path, cx),
+            (None, None) => {
                 self.backend.preload = Preload::Off;
                 self._preload = Task::ready(());
             }
@@ -836,6 +837,18 @@ impl SessionView {
     /// side (`backend::read` goes through `cat` there), so its tabs wait
     /// for it as before rather than read a path this computer may not hold.
     pub(super) fn preload_session(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.preload_file(path, false, cx);
+    }
+
+    /// [`Self::preload_session`] for the conversation the tab resumes at
+    /// launch: on this computer, the file the launch resumes (its copy in
+    /// the embedded Gentle Shell's home, `pi_rpc::migrated_session`), not
+    /// the saved path.
+    fn preload_resumed(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.preload_file(path, true, cx);
+    }
+
+    fn preload_file(&mut self, path: PathBuf, resumed: bool, cx: &mut Context<Self>) {
         self.backend.preload = Preload::Reading;
         let runs_on = self.runs_on.clone();
         let cwd = self.cwd.clone();
@@ -844,7 +857,13 @@ impl SessionView {
                 let runs_on = runs_on.unwrap_or_else(|| crate::features::backend::for_tab(&cwd));
                 use gentle_core::backend::Backend;
                 match runs_on {
-                    Backend::Local => crate::features::sessions::server_preload(&path),
+                    Backend::Local => {
+                        let path = match resumed {
+                            true => pi_rpc::migrated_session(&path),
+                            false => path,
+                        };
+                        crate::features::sessions::server_preload(&path)
+                    }
                     Backend::Wsl { .. } => crate::features::sessions::resumed_messages(&path),
                     Backend::Command { .. } => None,
                 }
