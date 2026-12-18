@@ -1,6 +1,7 @@
-//! The window's notification center: extensions' failed `notify` messages
-//! (errors, which also toast) collected from every tab behind a bell in the
-//! title bar. Their info and warnings reach neither.
+//! The window's notification center: every extension `notify` message at
+//! any level collected from every tab behind a bell in the title bar, so a
+//! notice that the agent is waiting stays there to be found. Only errors
+//! also toast.
 
 use std::collections::VecDeque;
 use std::rc::Rc;
