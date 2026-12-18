@@ -55,7 +55,7 @@ const SSH_SESSION_ENV: [&str; 4] = [
 pub fn start(paths: &Paths, options: &Options) -> Result<bool> {
     paths.create()?;
     if local::connect(paths).is_ok() {
-        if options.web.is_some() || options.web_local || options.proxy.is_some() {
+        if options.web.is_some() || options.proxy.is_some() {
             eprintln!(
                 "a server is already running here; its phone access settings were not \
                  changed: change them in Desktop, or stop it and start again"
@@ -420,14 +420,15 @@ pub fn join(socket: local::LocalStream) -> Result<Connection> {
 
 /// Start the server with `options` with the machine or the session, and
 /// now; return once it listens. One started by hand is stopped first: it
-/// would keep the endpoint.
+/// would keep the endpoint. Phone access settings that can't be saved fail
+/// before that, stopping and setting up nothing.
 pub fn install(paths: &Paths, options: &Options) -> Result<()> {
     let exe = dunce_exe()?;
+    paths.create()?;
+    let options = &save_web_options(paths, options)?;
     if local::connect(paths).is_ok() {
         stop(paths)?;
     }
-    paths.create()?;
-    let options = &save_web_options(paths, options)?;
     if cfg!(target_os = "linux") {
         install_systemd(paths, &exe, options)?;
     } else if cfg!(target_os = "macos") {

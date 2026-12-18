@@ -8215,6 +8215,9 @@ fn start_with_phone_access_options_while_a_server_answers_says_they_were_not_app
         String::from_utf8_lossy(&again.stderr).into_owned()
     };
     assert_eq!(again(&[]), "");
+    // `--web-local` alone (the Windows run line at every sign-in) changes no
+    // phone access setting: nothing to say.
+    assert_eq!(again(&["--web-local"]), "");
     let told = "a server is already running here; its phone access settings were not \
                 changed: change them in Desktop, or stop it and start again\n";
     assert_eq!(again(&["--web=8080"]), told);
@@ -8226,6 +8229,36 @@ fn start_with_phone_access_options_while_a_server_answers_says_they_were_not_app
         told
     );
     assert!(!scratch.0.join("state/web.json").exists());
+}
+
+/// `install` whose phone access settings can't be saved fails before it
+/// stops the server running here or sets anything up: it keeps running and
+/// `web.json` stays as it was.
+#[test]
+fn install_that_cannot_save_its_phone_access_settings_leaves_the_running_server() {
+    let scratch = Scratch::new("webinstall");
+    let first = scratch.command("start").output().unwrap();
+    assert!(first.status.success(), "{first:?}");
+    let file = scratch.0.join("state/web.json");
+    let invalid = r#"{"enabled":false,"port":8080,"owner":"me@example.com"}"#;
+    std::fs::write(&file, invalid).unwrap();
+    let install = scratch.command("install").arg("--web").output().unwrap();
+    assert!(!install.status.success(), "{install:?}");
+    assert!(
+        String::from_utf8_lossy(&install.stderr)
+            .contains("phone access: the saved proxy settings are invalid: "),
+        "{install:?}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&install.stdout).contains("stopped"),
+        "{install:?}"
+    );
+    let status = scratch.command("status").output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&status.stdout).starts_with("running; "),
+        "{status:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), invalid);
 }
 
 /// A stand-in `ssh` in `scratch`'s `bin` that notes each call in
