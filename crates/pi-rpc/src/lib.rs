@@ -17,6 +17,7 @@ mod migrate;
 mod process;
 mod record;
 pub mod remote;
+mod stderr_tail;
 
 pub use embedded::{
     EmbeddedEngram, EmbeddedLauncher, embedded_engram, embedded_launcher, engram_version_of,
@@ -35,18 +36,21 @@ pub use migrate::{
     migrated_session_in, migrated_set_up,
 };
 
+#[cfg(windows)]
+pub use job::child_job;
 pub use job::contain;
 #[cfg(windows)]
 pub use launch::neutral_dir;
 pub use launch::{
-    BundledInstall, LaunchOptions, LaunchSpec, PathProbe, backend_version, child_path, command,
-    embedded_install_root, find_program, forget_cached, forget_versions, managed_install_root,
-    output_within, path_probe, remote_backend, resolve_backend, resolve_backend_with, resolve_node,
-    set_extensions, set_extra_path, set_login_path_file, set_system_prompt, split_args,
-    version_output, version_stderr,
+    BundledInstall, LaunchOptions, LaunchSpec, PathProbe, backend_version, bundled_install,
+    child_path, command, embedded_install_root, find_program, forget_cached, forget_versions,
+    managed_install_root, output_within, path_probe, remote_backend, resolve_backend,
+    resolve_backend_with, resolve_node, set_extensions, set_extra_path, set_login_path_file,
+    set_system_prompt, split_args, version_output, version_stderr,
 };
 pub use process::process_cwd;
 pub use record::{Record, Response, UiMethod, UiRequest, parse_record};
+pub use stderr_tail::StderrTail;
 
 use anyhow::{Context as _, Result, anyhow};
 use serde_json::{Value, json};

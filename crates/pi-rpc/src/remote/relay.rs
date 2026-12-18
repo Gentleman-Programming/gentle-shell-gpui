@@ -7,6 +7,49 @@
 //! A device sends:
 //!
 //! - `{"type":"list"}`: the host answers `sessions`.
+//! - With `"idleTimeout": true` ([`supports_idle_timeout`]), the machine's
+//!   owner may read `{"type":"idle_timeout","id":"…"}` or add `"seconds"`
+//!   to set it. Both answer `idle_timeout` with `id` and `seconds`.
+//! - To a headless server whose `hello` says `"botDefinitions": true`
+//!   ([`supports_bot_definitions`]), the machine's owner may send
+//!   `{"type":"bot_create","id":"…","bot":{"name":"…","instructions":"…","cwd":"…"}}`
+//!   or `{"type":"bot_list","id":"…"}`. The server answers `bot_created`
+//!   with one `bot`, or `bots` with an array of `bots`, respectively,
+//!   and echoes the request id. Each definition adds a separate server-issued
+//!   `id`. Neither request starts a session or submits an assignment.
+//! - With `"botDelete": true` ([`supports_bot_delete`]), the owner may send
+//!   `{"type":"bot_delete","id":"…","botId":"…"}`; the server answers
+//!   `bot_deleted` (`id`, `botId`) once the bot is gone, or refuses while one
+//!   of its assignments is being launched or its delivery is unconfirmed.
+//!   Session conversations are never deleted.
+//! - With `"botActivations": true`, the owner may set a daily work rule with
+//!   `bot_activation_daily_set` (`id`, `botId`, `daily`), read it back with
+//!   `bot_activation_daily_get` (`id`, `botId`); both answer
+//!   `bot_activation_daily`. A rule may name a `time` and `days` on the
+//!   machine's clock, which a newer server's read answer carries as `clock`
+//!   ([`MachineClock`]). It may admit a work
+//!   occurrence with `bot_activation_event` (`id`, `botId`, `workKey`,
+//!   `occurrenceId`, `text`). See the integrations docs for the shared
+//!   occurrence keys. These only configure or queue work, never execute it.
+//! - With `"botAssignments": true` ([`supports_bot_assignments`]), the same
+//!   owner may send `{"type":"bot_assignment_submit","id":"…","botId":"…","submissionId":"…","text":"…"}`
+//!   or `{"type":"bot_assignment_list","id":"…","botId":"…"}`. The server
+//!   echoes `id` in `bot_assignment_submitted` (one `assignment`) or
+//!   `bot_assignments` (`botId` and its `assignments`). Within one bot,
+//!   a valid replay of `submissionId` returns the original assignment.
+//!   Intake only records the work as queued; neither operation runs it.
+//!   A server with `botAssignmentRuns` adds `runs` to `bot_assignments`:
+//!   each assignment's run, as `bot_assignment_status` reads it, plus the
+//!   live session's `activity`; listing still starts nothing.
+//! - With `"botAssignmentReplies": true`, the owner may append plain text to
+//!   an existing queued assignment with `bot_assignment_reply_append`
+//!   (`id`, `botId`, `assignmentId`, `replyId`, `text`) or read it with
+//!   `bot_assignment_reply_list` (`id`, `botId`, `assignmentId`). The server
+//!   echoes `id` in `bot_assignment_reply_appended` (one `reply`) or
+//!   `bot_assignment_replies` (`botId`, `assignmentId`, ordered `replies`).
+//!   A valid retry of the same reply id for that bot and assignment returns
+//!   the original reply. Replies do not change the legacy assignment record,
+//!   answer an approval, or start or deliver work.
 //! - `{"type":"attach","session":"…"}`: the host sends `snapshot`, then an
 //!   `event` for each record the session's backend writes, in order.
 //! - `{"type":"detach","session":"…"}`: the host answers `detached`.
@@ -163,14 +206,29 @@
 //!   [`FOLDER_LIMIT`].
 //! - `{"type":"snapshot","session":"…","messages":[…],"state":{…},"questions":[…]}`:
 //!   the backend's `get_messages` and `get_state` data and the open
-//!   questions (`extension_ui_request` records).
+//!   questions (`extension_ui_request` records). With `historyPaging:true` on
+//!   attach, large histories carry the newest page and `historyPage`
+//!   (generation, start, total, before/after cursors). Use host-only
+//!   `get_history_page` with a cursor, or `get_history_chunk` with a
+//!   placeholder's historyRef as ref and byte offset (initially 0).
+//!   A fresh history invalidates both. Without negotiation, if history would
+//!   exceed the line limit, the server sends a suffix of whole messages
+//!   and the count `omittedMessages` alongside `messages`. The same applies
+//!   inside `record.data` for a successful `get_messages` response. Other
+//!   oversized session records yield a session error with the request id
+//!   when applicable.
 //! - `{"type":"event","session":"…","record":{…}}`
 //! - `{"type":"response","session":"…","id":"…","record":{…}}`: the
 //!   backend's response record, its `id` the device's.
 //! - `{"type":"resolved","session":"…","id":"…"}`: a question was answered,
 //!   or ended unanswered (its timeout passed, or its run was aborted).
 //! - `{"type":"detached","session":"…","reason":"…"}`: on `detach`, when the
-//!   session closes or its backend stops, and when the host stops.
+//!   session closes or its backend stops, when a hibernated session wakes for
+//!   a client whose forwarder could not be started (it is let go of instead of
+//!   staying attached to nothing), and when the host stops. When the backend
+//!   stopped, it may also carry `exitCode` (number, left out when unknown) and
+//!   `stderr` (the last lines it wrote to stderr, left out when empty and sent
+//!   only to clients that may run programs here).
 //! - `{"type":"exec_result","id":"…","code":0,"stdout":"…","stderr":"…","truncated":false}`:
 //!   how exec `id` ended ([`ExecOutput`]): its exit code (`null` when a
 //!   signal ended it) and what it printed, read as UTF-8 with invalid bytes
@@ -200,7 +258,9 @@
 //!   `{"type":"login_closed","id":"…"}` once it ended (closed, idle, or
 //!   it exited). Read with [`parse_login_reply`].
 //! - `{"type":"error","message":"…"}`, with the `session` and `id` of the
-//!   message it refuses when it has them; nothing changed.
+//!   message it refuses when it has them; nothing changed. An `attach`
+//!   refused because its backend stopped may also carry the same optional
+//!   `exitCode` and `stderr` as `detached`, with the same gating.
 //! - `{"type":"machines","host":true,"hostMoved":null,"machines":[…]}`:
 //!   a server's machine list while it is the host; not the host, an empty
 //!   list and, once it stepped down, where the host moved (`hostMoved`).
@@ -226,6 +286,10 @@ const PATH_LIMIT: usize = 4096;
 
 /// The most entries a `folder` or an `fs_list_result` lists.
 pub const FOLDER_LIMIT: usize = 5_000;
+
+/// A `get_image` answer's error when the session has no such image: unlike
+/// a lost connection, asking again won't find it.
+pub const IMAGE_GONE: &str = "that image is no longer here";
 
 /// The most bytes of a file an `fs_read` reads: the file pane's soft size
 /// limit, so what it opens at once comes whole, in one relay line.
@@ -391,8 +455,65 @@ impl Launch {
 #[derive(Debug, Clone)]
 pub enum DeviceMessage {
     List,
+    IdleTimeout {
+        id: String,
+        seconds: Option<u64>,
+    },
+    BotCreate {
+        id: String,
+        bot: BotSpec,
+    },
+    BotList {
+        id: String,
+    },
+    BotDelete {
+        id: String,
+        bot_id: String,
+    },
+    BotActivationDailySet {
+        id: String,
+        bot_id: String,
+        daily: Option<BotDailyActivation>,
+    },
+    BotActivationDailyGet {
+        id: String,
+        bot_id: String,
+    },
+    BotActivationEvent {
+        id: String,
+        bot_id: String,
+        work_key: String,
+        occurrence_id: String,
+        text: String,
+    },
+    BotAssignmentSubmit {
+        id: String,
+        bot_id: String,
+        submission_id: String,
+        text: String,
+    },
+    BotAssignmentList {
+        id: String,
+        bot_id: String,
+    },
+    BotAssignmentRun {
+        id: String,
+        bot_id: String,
+        assignment_id: String,
+        start: bool,
+    },
+    BotAssignmentReplyAppend {
+        id: String,
+        reply: BotAssignmentReply,
+    },
+    BotAssignmentReplyList {
+        id: String,
+        bot_id: String,
+        assignment_id: String,
+    },
     Attach {
         session: String,
+        history_paging: bool,
     },
     Detach {
         session: String,
@@ -413,6 +534,7 @@ pub enum DeviceMessage {
         session: String,
         id: String,
         payload: String,
+        pure_read: bool,
     },
     /// `cwd` is not empty; the host checks it is a folder.
     Open {
@@ -437,6 +559,12 @@ pub enum DeviceMessage {
     Close {
         session: String,
         undo: Option<u64>,
+    },
+    /// Put a session that has nothing to do to sleep: its agent stops, its
+    /// conversation stays, and it stays listed, hibernated, until a client
+    /// attaches to it or writes to it (`hibernate`).
+    Hibernate {
+        session: String,
     },
     TerminalList {
         id: String,
@@ -498,6 +626,15 @@ pub enum DeviceMessage {
     MakeHost {
         machines: Vec<Value>,
     },
+    FirstHostApply {
+        id: String,
+        key: String,
+        machines: Vec<Value>,
+    },
+    FirstHostResolve {
+        id: String,
+        key: String,
+    },
     Machines,
     PutMachines {
         machines: Vec<Value>,
@@ -550,6 +687,397 @@ pub enum DeviceMessage {
     LoginClose {
         id: String,
     },
+}
+
+const BOT_NAME_LIMIT: usize = 128;
+const BOT_INSTRUCTIONS_LIMIT: usize = 8192;
+/// Cap a machine's definition list so it fits in one relay reply.
+pub const BOT_LIMIT: usize = 128;
+/// A full list after JSON escaping (up to 6 bytes per input byte), with room
+/// for record keys and bot IDs. The server bounds reads of the stored array.
+pub const BOT_LIST_BYTES_LIMIT: usize =
+    BOT_LIMIT * (6 * (BOT_NAME_LIMIT + BOT_INSTRUCTIONS_LIMIT + PATH_LIMIT) + 128) + 2;
+
+/// The fields a client can set. Instructions are text, not permissions.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct BotSpec {
+    pub name: String,
+    pub instructions: String,
+    pub cwd: String,
+}
+
+impl BotSpec {
+    /// The three fields a client can set, validated once for every writer
+    /// that hands an agent a new private bot.
+    pub fn parse(value: &Value) -> Result<Self, String> {
+        let text = |field: &str, limit: usize| {
+            value[field]
+                .as_str()
+                .filter(|text| !text.trim().is_empty() && text.len() <= limit)
+        };
+        Ok(Self {
+            name: text("name", BOT_NAME_LIMIT)
+                .filter(|name| !name.chars().any(char::is_control))
+                .ok_or(format!(
+                    "name must be nonblank text of up to {BOT_NAME_LIMIT} bytes without control characters"
+                ))?
+                .to_string(),
+            instructions: text("instructions", BOT_INSTRUCTIONS_LIMIT)
+                .filter(|instructions| !instructions.contains('\0'))
+                .ok_or(format!(
+                    "instructions must be nonblank text of up to {BOT_INSTRUCTIONS_LIMIT} bytes without NUL"
+                ))?
+                .to_string(),
+            cwd: bot_workspace(value["cwd"].as_str().unwrap_or_default())?,
+        })
+    }
+}
+
+/// Validate the workspace text, not the client's filesystem. The owning
+/// server resolves it and also checks that the resolved path fits.
+pub fn bot_workspace(cwd: &str) -> Result<String, String> {
+    if !cwd.trim().is_empty() && cwd.len() <= PATH_LIMIT && !cwd.contains('\0') {
+        Ok(cwd.to_string())
+    } else {
+        Err(format!(
+            "cwd must be text of 1 to {PATH_LIMIT} bytes without NUL"
+        ))
+    }
+}
+
+/// A definition on its owning server. Its id is not a request or session id.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct BotDefinition {
+    pub id: String,
+    #[serde(flatten)]
+    pub spec: BotSpec,
+}
+
+/// An ID issued by the server's saved session or private bot stores.
+pub fn saved_id(id: &str) -> bool {
+    id.len() == 16
+        && id
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+impl BotDefinition {
+    fn parse(value: &Value) -> Option<Self> {
+        let id = value["id"].as_str()?;
+        if value.as_object()?.len() != 4 || !saved_id(id) {
+            return None;
+        }
+        Some(Self {
+            id: id.into(),
+            spec: BotSpec::parse(value).ok()?,
+        })
+    }
+}
+
+/// Read a complete list, never a partial one: invalid or repeated records
+/// make the whole list invalid.
+pub fn parse_bot_definitions(value: &Value) -> Option<Vec<BotDefinition>> {
+    let list = value.as_array()?;
+    if list.len() > BOT_LIMIT {
+        return None;
+    }
+    let definitions = list
+        .iter()
+        .map(BotDefinition::parse)
+        .collect::<Option<Vec<_>>>()?;
+    let mut ids = std::collections::HashSet::with_capacity(definitions.len());
+    definitions
+        .iter()
+        .all(|bot| ids.insert(&bot.id))
+        .then_some(definitions)
+}
+
+/// Whether this server offers private definition requests on this connection.
+pub fn supports_bot_definitions(hello: &Value) -> bool {
+    hello["botDefinitions"] == true
+}
+
+pub fn bot_create(id: &str, bot: &BotSpec) -> Value {
+    json!({"type": "bot_create", "id": id, "bot": bot})
+}
+
+pub fn bot_list(id: &str) -> Value {
+    json!({"type": "bot_list", "id": id})
+}
+
+pub fn supports_bot_delete(hello: &Value) -> bool {
+    hello["botDelete"] == true
+}
+
+pub fn bot_deleted(id: &str, bot_id: &str) -> Value {
+    json!({"type": "bot_deleted", "id": id, "botId": bot_id})
+}
+
+pub fn bot_created(id: &str, bot: &BotDefinition) -> Value {
+    json!({"type": "bot_created", "id": id, "bot": bot})
+}
+
+pub fn bots(id: &str, list: &[BotDefinition]) -> Value {
+    json!({"type": "bots", "id": id, "bots": list})
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BotReply {
+    Created(BotDefinition),
+    List(Vec<BotDefinition>),
+}
+
+/// The answer to request `id`, or `None` for another message.
+pub fn parse_bot_reply(message: &Value, id: &str) -> Option<Result<BotReply, String>> {
+    if message["id"].as_str() != Some(id) {
+        return None;
+    }
+    Some(match message["type"].as_str()? {
+        "bot_created" => BotDefinition::parse(&message["bot"])
+            .map(BotReply::Created)
+            .ok_or_else(|| "the server sent an invalid bot definition".into()),
+        "bots" => parse_bot_definitions(&message["bots"])
+            .map(BotReply::List)
+            .ok_or_else(|| "the server sent an invalid bot list".into()),
+        "error" => Err(refusal(message)),
+        _ => return None,
+    })
+}
+
+const ASSIGNMENT_TEXT_LIMIT: usize = 8192;
+/// A full history fits in one relay reply without evicting older work.
+pub const BOT_ASSIGNMENT_LIMIT: usize = 128;
+/// Bound storage reads, allowing for JSON escaping and record metadata.
+pub const BOT_ASSIGNMENT_BYTES_LIMIT: usize =
+    BOT_ASSIGNMENT_LIMIT * (6 * (ASSIGNMENT_TEXT_LIMIT + ID_LIMIT) + 128) + 2;
+
+fn valid_assignment_text(text: &str) -> bool {
+    !text.trim().is_empty() && text.len() <= ASSIGNMENT_TEXT_LIMIT && !text.contains('\0')
+}
+
+fn assignment_text(message: &Value) -> Result<String, String> {
+    message["text"]
+        .as_str()
+        .filter(|text| valid_assignment_text(text))
+        .map(str::to_string)
+        .ok_or_else(|| {
+            format!("text must be nonblank text of up to {ASSIGNMENT_TEXT_LIMIT} bytes without NUL")
+        })
+}
+
+fn private_bot_id(message: &Value) -> Result<String, String> {
+    message["botId"]
+        .as_str()
+        .filter(|bot_id| saved_id(bot_id))
+        .map(str::to_string)
+        .ok_or_else(|| "botId must be a private bot id".into())
+}
+
+fn private_assignment_id(message: &Value) -> Result<String, String> {
+    message["assignmentId"]
+        .as_str()
+        .filter(|assignment_id| saved_id(assignment_id))
+        .map(str::to_string)
+        .ok_or_else(|| "assignmentId must be a private bot assignment id".into())
+}
+
+/// The owner's single optional daily rule for a bot.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotDailyActivation {
+    pub work_key: String,
+    pub text: String,
+    /// `HH:MM` on the bot machine's clock; without it, 00:00 UTC.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time: Option<String>,
+    /// The weekdays it runs, ascending, 0 being Sunday; without it, every day.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub days: Option<Vec<u8>>,
+}
+
+impl BotDailyActivation {
+    /// Validate the same fields when reading the request or the saved rule.
+    pub fn parse(daily: &Value) -> Result<Self, String> {
+        if !daily.as_object().is_some_and(|fields| {
+            fields.contains_key("workKey")
+                && fields.contains_key("text")
+                && fields
+                    .keys()
+                    .all(|key| matches!(key.as_str(), "workKey" | "text" | "time" | "days"))
+        }) {
+            return Err(
+                "daily must be null or contain workKey and text, and optionally time and days"
+                    .into(),
+            );
+        }
+        let time = daily
+            .get("time")
+            .map(|time| {
+                time.as_str()
+                    .filter(|time| minute_of_day(time).is_some())
+                    .map(str::to_string)
+                    .ok_or("time must be HH:MM, from 00:00 to 23:59")
+            })
+            .transpose()?;
+        let days = daily
+            .get("days")
+            .map(|days| {
+                days.as_array()
+                    .and_then(|days| {
+                        days.iter()
+                            .map(|day| day.as_u64().filter(|day| *day < 7).map(|day| day as u8))
+                            .collect::<Option<Vec<u8>>>()
+                    })
+                    .filter(|days| !days.is_empty() && days.windows(2).all(|w| w[0] < w[1]))
+                    .ok_or("days must be weekdays from 0 (Sunday) to 6, ascending, at least one")
+            })
+            .transpose()?;
+        if days.is_some() && time.is_none() {
+            return Err("days needs a time".into());
+        }
+        Ok(Self {
+            work_key: activation_key(daily, "workKey")?,
+            text: assignment_text(daily)?,
+            time,
+            days,
+        })
+    }
+}
+
+/// The minutes since midnight of an `HH:MM` time of day.
+pub fn minute_of_day(time: &str) -> Option<u32> {
+    let (hour, minute) = time.split_once(':')?;
+    let part = |text: &str, limit: u32| {
+        (text.len() == 2 && text.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| text.parse::<u32>().ok())
+            .flatten()
+            .filter(|value| *value < limit)
+    };
+    Some(part(hour, 24)? * 60 + part(minute, 60)?)
+}
+
+/// A bot machine's clock as its server read a rule: its local `HH:MM` and
+/// how far that is from UTC.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MachineClock {
+    pub time: String,
+    pub utc_offset_minutes: i32,
+}
+
+impl MachineClock {
+    pub fn parse(clock: &Value) -> Option<Self> {
+        let fields = clock.as_object().filter(|fields| fields.len() == 2)?;
+        let time = fields
+            .get("time")?
+            .as_str()
+            .filter(|t| minute_of_day(t).is_some())?;
+        let offset = fields.get("utcOffsetMinutes")?.as_i64()?;
+        Some(Self {
+            time: time.to_string(),
+            utc_offset_minutes: i32::try_from(offset).ok().filter(|o| o.abs() <= 24 * 60)?,
+        })
+    }
+}
+
+fn activation_key(message: &Value, field: &str) -> Result<String, String> {
+    message[field]
+        .as_str()
+        .filter(|key| {
+            (1..=64).contains(&key.len())
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        })
+        .map(str::to_string)
+        .ok_or_else(|| {
+            format!("{field} must be 1 to 64 ASCII letters, digits, dots, underscores or hyphens")
+        })
+}
+
+/// Work recorded by a bot's owning server, separate from a session.
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct BotAssignment {
+    pub id: String,
+    pub bot_id: String,
+    pub submission_id: String,
+    pub text: String,
+    pub state: AssignmentState,
+}
+
+impl BotAssignment {
+    /// A record must be complete and belong to the bot whose history was read.
+    pub fn valid_for(&self, bot_id: &str) -> bool {
+        self.bot_id == bot_id
+            && saved_id(&self.id)
+            && !self.submission_id.is_empty()
+            && self.submission_id.len() <= ID_LIMIT
+            && valid_assignment_text(&self.text)
+    }
+}
+
+/// Intake records work but does not execute it.
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AssignmentState {
+    Queued,
+}
+
+pub fn supports_bot_assignments(hello: &Value) -> bool {
+    hello["botAssignments"] == true
+}
+
+pub fn supports_bot_assignment_runs(hello: &Value) -> bool {
+    hello["botAssignmentRuns"] == true
+}
+
+pub fn bot_assignment_submitted(id: &str, assignment: &BotAssignment) -> Value {
+    json!({"type": "bot_assignment_submitted", "id": id, "assignment": assignment})
+}
+
+pub fn bot_assignments(id: &str, bot_id: &str, assignments: &[BotAssignment]) -> Value {
+    json!({"type": "bot_assignments", "id": id, "botId": bot_id, "assignments": assignments})
+}
+
+/// Maximum retained replies across all assignments of one bot.
+pub const BOT_ASSIGNMENT_REPLY_LIMIT: usize = 128;
+/// A bounded on-disk read and a full list both allow for worst-case JSON escaping.
+pub const BOT_ASSIGNMENT_REPLY_BYTES_LIMIT: usize =
+    BOT_ASSIGNMENT_REPLY_LIMIT * (6 * (ASSIGNMENT_TEXT_LIMIT + ID_LIMIT) + 128) + 2;
+
+/// A separately stored reply; legacy assignment records never carry it.
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct BotAssignmentReply {
+    pub bot_id: String,
+    pub assignment_id: String,
+    pub reply_id: String,
+    pub text: String,
+}
+
+impl BotAssignmentReply {
+    pub fn valid_for(&self, bot_id: &str) -> bool {
+        self.bot_id == bot_id
+            && saved_id(&self.assignment_id)
+            && !self.reply_id.is_empty()
+            && self.reply_id.len() <= ID_LIMIT
+            && valid_assignment_text(&self.text)
+    }
+}
+
+pub fn bot_assignment_reply_appended(id: &str, reply: &BotAssignmentReply) -> Value {
+    json!({"type": "bot_assignment_reply_appended", "id": id, "reply": reply})
+}
+
+pub fn bot_assignment_replies(
+    id: &str,
+    bot_id: &str,
+    assignment_id: &str,
+    replies: &[BotAssignmentReply],
+) -> Value {
+    json!({"type": "bot_assignment_replies", "id": id, "botId": bot_id,
+        "assignmentId": assignment_id, "replies": replies})
 }
 
 /// `login_open`, to a server: start its sign-in helper as `id`.
@@ -1370,8 +1898,173 @@ impl DeviceMessage {
         let kind = message["type"].as_str().ok_or("a message needs a type")?;
         Ok(match kind {
             "list" => Self::List,
+            "idle_timeout" => Self::IdleTimeout {
+                id: id(message, "id")?,
+                seconds: message
+                    .get("seconds")
+                    .map(|seconds| {
+                        seconds
+                            .as_u64()
+                            .ok_or("seconds must be a non-negative integer")
+                    })
+                    .transpose()?,
+            },
+            "bot_create" => {
+                let id = id(message, "id")?;
+                if !message.as_object().is_some_and(|fields| fields.len() == 3)
+                    || message.get("bot").is_none()
+                {
+                    return Err("bot_create accepts only type, id and bot".into());
+                }
+                let bot = &message["bot"];
+                if !bot.as_object().is_some_and(|fields| {
+                    fields.len() == 3
+                        && ["name", "instructions", "cwd"]
+                            .iter()
+                            .all(|key| fields.contains_key(*key))
+                }) {
+                    return Err("bot must contain only name, instructions and cwd".into());
+                }
+                Self::BotCreate {
+                    id,
+                    bot: BotSpec::parse(bot)?,
+                }
+            }
+            "bot_list" => {
+                let id = id(message, "id")?;
+                if !message.as_object().is_some_and(|fields| fields.len() == 2) {
+                    return Err("bot_list accepts only type and id".into());
+                }
+                Self::BotList { id }
+            }
+            "bot_delete" => {
+                let request_id = id(message, "id")?;
+                let bot_id = private_bot_id(message)?;
+                if message.as_object().expect("message has a type").len() != 3 {
+                    return Err("bot_delete accepts only type, id and botId".into());
+                }
+                Self::BotDelete {
+                    id: request_id,
+                    bot_id,
+                }
+            }
+            "bot_activation_daily_set" => {
+                let request_id = id(message, "id")?;
+                let bot_id = private_bot_id(message)?;
+                let fields = message.as_object().expect("message has a type");
+                if fields.len() != 4 || !fields.contains_key("daily") {
+                    return Err(
+                        "bot_activation_daily_set accepts only type, id, botId and daily".into(),
+                    );
+                }
+                let daily = &message["daily"];
+                Self::BotActivationDailySet {
+                    id: request_id,
+                    bot_id,
+                    daily: if daily.is_null() {
+                        None
+                    } else {
+                        Some(BotDailyActivation::parse(daily)?)
+                    },
+                }
+            }
+            "bot_activation_daily_get" => {
+                let request_id = id(message, "id")?;
+                let bot_id = private_bot_id(message)?;
+                if message.as_object().expect("message has a type").len() != 3 {
+                    return Err("bot_activation_daily_get accepts only type, id and botId".into());
+                }
+                Self::BotActivationDailyGet {
+                    id: request_id,
+                    bot_id,
+                }
+            }
+            "bot_activation_event" => {
+                let request_id = id(message, "id")?;
+                let bot_id = private_bot_id(message)?;
+                if message.as_object().expect("message has a type").len() != 6 {
+                    return Err("bot_activation_event accepts only type, id, botId, workKey, occurrenceId and text".into());
+                }
+                Self::BotActivationEvent {
+                    id: request_id,
+                    bot_id,
+                    work_key: activation_key(message, "workKey")?,
+                    occurrence_id: activation_key(message, "occurrenceId")?,
+                    text: assignment_text(message)?,
+                }
+            }
+            "bot_assignment_submit" | "bot_assignment_list" => {
+                let request_id = id(message, "id")?;
+                let bot_id = private_bot_id(message)?;
+                let fields = message.as_object().expect("message has a type");
+                if kind == "bot_assignment_submit" {
+                    if fields.len() != 5 {
+                        return Err("bot_assignment_submit accepts only type, id, botId, submissionId and text".into());
+                    }
+                    Self::BotAssignmentSubmit {
+                        id: request_id,
+                        bot_id,
+                        submission_id: id(message, "submissionId")?,
+                        text: assignment_text(message)?,
+                    }
+                } else {
+                    if fields.len() != 3 {
+                        return Err("bot_assignment_list accepts only type, id and botId".into());
+                    }
+                    Self::BotAssignmentList {
+                        id: request_id,
+                        bot_id,
+                    }
+                }
+            }
+            "bot_assignment_start" | "bot_assignment_status" => {
+                let request_id = id(message, "id")?;
+                let bot_id = private_bot_id(message)?;
+                let assignment_id = private_assignment_id(message)?;
+                if message.as_object().expect("message has a type").len() != 4 {
+                    return Err(format!(
+                        "{kind} accepts only type, id, botId and assignmentId"
+                    ));
+                }
+                Self::BotAssignmentRun {
+                    id: request_id,
+                    bot_id,
+                    assignment_id,
+                    start: kind == "bot_assignment_start",
+                }
+            }
+            "bot_assignment_reply_append" | "bot_assignment_reply_list" => {
+                let request_id = id(message, "id")?;
+                let bot_id = private_bot_id(message)?;
+                let assignment_id = private_assignment_id(message)?;
+                let fields = message.as_object().expect("message has a type");
+                if kind == "bot_assignment_reply_append" {
+                    if fields.len() != 6 {
+                        return Err("bot_assignment_reply_append accepts only type, id, botId, assignmentId, replyId and text".into());
+                    }
+                    Self::BotAssignmentReplyAppend {
+                        id: request_id,
+                        reply: BotAssignmentReply {
+                            bot_id,
+                            assignment_id,
+                            reply_id: id(message, "replyId")?,
+                            text: assignment_text(message)?,
+                        },
+                    }
+                } else {
+                    if fields.len() != 4 {
+                        return Err("bot_assignment_reply_list accepts only type, id, botId and assignmentId".into());
+                    }
+                    Self::BotAssignmentReplyList {
+                        id: request_id,
+                        bot_id,
+                        assignment_id,
+                    }
+                }
+            }
             "attach" => Self::Attach {
                 session: id(message, "session")?,
+                history_paging: message["historyPaging"] == true,
             },
             "detach" => Self::Detach {
                 session: id(message, "session")?,
@@ -1381,11 +2074,17 @@ impl DeviceMessage {
                 id: id(message, "id")?,
                 command: command(&message["command"])?,
             },
-            "desktop" => Self::Desktop {
-                session: id(message, "session")?,
-                id: id(message, "id")?,
-                payload: desktop_payload(message)?,
-            },
+            "desktop" => {
+                let session = id(message, "session")?;
+                let id = id(message, "id")?;
+                let (payload, pure_read) = desktop_payload(message)?;
+                Self::Desktop {
+                    session,
+                    id,
+                    payload,
+                    pure_read,
+                }
+            }
             "answer" => Self::Answer {
                 session: id(message, "session")?,
                 id: id(message, "id")?,
@@ -1425,6 +2124,9 @@ impl DeviceMessage {
                             ))?,
                     ),
                 },
+            },
+            "hibernate" => Self::Hibernate {
+                session: id(message, "session")?,
             },
             "terminal_list" => Self::TerminalList {
                 id: id(message, "id")?,
@@ -1502,6 +2204,31 @@ impl DeviceMessage {
             "make_host" => Self::MakeHost {
                 machines: machine_entries(message)?,
             },
+            "first_host_apply" | "first_host_resolve" => {
+                let request_id = id(message, "id")?;
+                let key = id(message, "key")?;
+                let fields = message.as_object().expect("message has a type");
+                if kind == "first_host_apply" {
+                    if fields.len() != 4 || !fields.contains_key("machines") {
+                        return Err(
+                            "first_host_apply accepts only type, id, key and machines".into()
+                        );
+                    }
+                    Self::FirstHostApply {
+                        id: request_id,
+                        key,
+                        machines: machine_entries(message)?,
+                    }
+                } else {
+                    if fields.len() != 3 {
+                        return Err("first_host_resolve accepts only type, id and key".into());
+                    }
+                    Self::FirstHostResolve {
+                        id: request_id,
+                        key,
+                    }
+                }
+            }
             "machines" => Self::Machines,
             "put_machines" => Self::PutMachines {
                 machines: machine_entries(message)?,
@@ -1651,7 +2378,7 @@ fn resume(message: &Value) -> Result<Option<String>, String> {
 
 /// A `desktop` message's payload: a JSON object of at most
 /// [`MAX_REQUEST_BYTES`] whose `requestId` leaves room for the host's tag.
-fn desktop_payload(message: &Value) -> Result<String, String> {
+fn desktop_payload(message: &Value) -> Result<(String, bool), String> {
     let payload = message["payload"]
         .as_str()
         .ok_or("a desktop request needs a payload")?;
@@ -1663,7 +2390,36 @@ fn desktop_payload(message: &Value) -> Result<String, String> {
     let document: Value = serde_json::from_str(payload)
         .map_err(|_| "a desktop payload must be a JSON object".to_string())?;
     match document["requestId"].as_str() {
-        Some(id) if !id.is_empty() && id.len() <= DESKTOP_ID_LIMIT => Ok(payload.to_string()),
+        Some(id) if !id.is_empty() && id.len() <= DESKTOP_ID_LIMIT => {
+            let pure_read = match document["method"].as_str() {
+                Some("get_update_status") => document["params"]["refresh"] != true,
+                Some(
+                    "capabilities"
+                    | "get_snapshot"
+                    | "get_permission_mode"
+                    | "list_subagents"
+                    | "list_jobs"
+                    | "get_subscription_usage"
+                    | "get_design_canvas"
+                    | "get_config"
+                    | "get_job_output"
+                    | "get_subagent_thread"
+                    | "list_sessions"
+                    | "get_changes"
+                    | "get_change_diff"
+                    | "get_review_mode"
+                    | "get_usage_stats"
+                    | "list_agent_definitions"
+                    | "get_status"
+                    | "get_background_subagents"
+                    | "get_profile_binding"
+                    | "get_auth_status"
+                    | "get_telemetry",
+                ) => true,
+                _ => false,
+            };
+            Ok((payload.to_string(), pure_read))
+        }
         _ => Err(format!(
             "a desktop payload's requestId must be text of 1 to {DESKTOP_ID_LIMIT} bytes"
         )),
@@ -1741,6 +2497,9 @@ pub fn desktop_record(mut record: Value, tag: u64) -> Option<Value> {
 /// Anything else goes as it is; an event that isn't a JSON object is
 /// refused.
 pub fn tagged_command(mut command: Value, tag: u64) -> Result<Value, String> {
+    if history_read(&command) {
+        return Err("history paging is unavailable".into());
+    }
     let Some(message) = command["message"].as_str() else {
         return Ok(command);
     };
@@ -1863,8 +2622,8 @@ impl Activity {
     }
 }
 
-/// One entry of `sessions`. `cwd`, `activity`, `since` and `error` are
-/// optional on the wire.
+/// One entry of `sessions`. `cwd`, `activity`, `since`, `error` and
+/// `sessionFile` are optional on the wire.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionInfo {
     pub id: String,
@@ -1881,6 +2640,12 @@ pub struct SessionInfo {
     /// A client closed it with `undo`: its agent still runs, out of every
     /// list a person sees, until attaching undoes the close or it stops.
     pub closed: bool,
+    /// It is asleep: it stays listed, its conversation with it, and no agent
+    /// of its own runs until a client attaches to it or writes to it.
+    pub hibernated: bool,
+    /// Its conversation file on the server's machine: what a tab on that
+    /// machine shows at once while the agent wakes.
+    pub session_file: Option<String>,
 }
 
 impl SessionInfo {
@@ -1895,6 +2660,8 @@ impl SessionInfo {
             error: None,
             restored: false,
             closed: false,
+            hibernated: false,
+            session_file: None,
         }
     }
 
@@ -1917,6 +2684,12 @@ impl SessionInfo {
         }
         if self.closed {
             entry["closed"] = json!(true);
+        }
+        if self.hibernated {
+            entry["hibernated"] = json!(true);
+        }
+        if let Some(file) = &self.session_file {
+            entry["sessionFile"] = json!(file);
         }
         entry
     }
@@ -1946,6 +2719,8 @@ pub fn parse_sessions(message: &Value) -> Vec<SessionInfo> {
                 error: text(entry, "error"),
                 restored: entry["restored"] == true,
                 closed: entry["closed"] == true,
+                hibernated: entry["hibernated"] == true,
+                session_file: text(entry, "sessionFile"),
             })
         })
         .collect()
@@ -1983,6 +2758,31 @@ pub fn close(session: &str) -> Value {
 /// so attaching to it meanwhile undoes the close.
 pub fn close_undoable(session: &str, secs: u64) -> Value {
     json!({"type": "close", "session": session, "undo": secs})
+}
+
+/// `hibernate`, to a server: stop session `session`'s agent and keep the
+/// session listed, asleep, unless it has something to do (a turn, background
+/// work or a question), it is closing or closed, or it ended.
+pub fn hibernate(session: &str) -> Value {
+    json!({"type": "hibernate", "session": session})
+}
+
+/// Whether an owner connection can read and write the server's idle timeout.
+pub fn supports_idle_timeout(hello: &Value) -> bool {
+    hello["idleTimeout"] == true
+}
+
+/// Query or set the server's idle timeout. Zero disables the idle sweep.
+pub fn idle_timeout(id: &str, seconds: Option<u64>) -> Value {
+    match seconds {
+        Some(seconds) => idle_timeout_value(id, seconds),
+        None => json!({"type": "idle_timeout", "id": id}),
+    }
+}
+
+/// A server's configured idle timeout, in seconds (before applying its sweep floor).
+pub fn idle_timeout_value(id: &str, seconds: u64) -> Value {
+    json!({"type": "idle_timeout", "id": id, "seconds": seconds})
 }
 
 /// `host`, to a server: set its pairing host, or with `None` ask how it
@@ -2139,6 +2939,84 @@ pub fn parse_notify_tested(message: &Value) -> Option<(NotifyChannel, Result<(),
     Some((channel, outcome))
 }
 
+/// First-host receipts are independent of the current machine role. A receipt
+/// survives a server process restart, not power loss or state-file rollback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirstHostOutcome {
+    Applied,
+    Cancelled,
+    Unknown,
+}
+
+pub fn first_host_apply(id: &str, key: &str, machines: &[Value]) -> Value {
+    json!({"type":"first_host_apply", "id":id, "key":key, "machines":machines})
+}
+pub fn first_host_resolve(id: &str, key: &str) -> Value {
+    json!({"type":"first_host_resolve", "id":id, "key":key})
+}
+pub fn first_host_result(id: &str, key: &str, outcome: FirstHostOutcome) -> Value {
+    let outcome = match outcome {
+        FirstHostOutcome::Applied => "applied",
+        FirstHostOutcome::Cancelled => "cancelled",
+        FirstHostOutcome::Unknown => "unknown",
+    };
+    json!({"type":"first_host_result", "id":id, "key":key, "outcome":outcome})
+}
+/// An applied receipt with a current role snapshot captured under the role lock.
+/// The snapshot describes the role at receipt processing, not the historical receipt.
+pub fn first_host_applied_with_role(id: &str, key: &str, role: &MachineList) -> Value {
+    let mut result = first_host_result(id, key, FirstHostOutcome::Applied);
+    result["role"] = machine_list(role);
+    result
+}
+
+/// Read only an applied receipt carrying a complete, correlated role snapshot.
+/// The caller must also check the active connection and validate machine entries
+/// before using the snapshot; an old or malformed reply must not release a guard.
+pub fn parse_first_host_applied_role(message: &Value, id: &str, key: &str) -> Option<MachineList> {
+    let fields = message.as_object()?;
+    if fields.len() != 5
+        || message["type"] != "first_host_result"
+        || message["id"] != id
+        || message["key"] != key
+        || message["outcome"] != "applied"
+    {
+        return None;
+    }
+    let role = &message["role"];
+    let fields = role.as_object()?;
+    if fields.len() != 4
+        || role["type"] != "machines"
+        || !role["host"].is_boolean()
+        || !(role["hostMoved"].is_null() || role["hostMoved"].is_string())
+        || !role["machines"]
+            .as_array()
+            .is_some_and(|entries| entries.len() <= MACHINES_LIMIT)
+        || !fields.contains_key("hostMoved")
+    {
+        return None;
+    }
+    parse_machine_list(role)
+}
+
+/// Strictly match both request id and attempt key. Malformed or stale replies
+/// are not confirmation; callers must keep the pending state.
+pub fn parse_first_host_result(message: &Value, id: &str, key: &str) -> Option<FirstHostOutcome> {
+    if message.as_object()?.len() != 4
+        || message["type"] != "first_host_result"
+        || message["id"] != id
+        || message["key"] != key
+    {
+        return None;
+    }
+    match message["outcome"].as_str()? {
+        "applied" => Some(FirstHostOutcome::Applied),
+        "cancelled" => Some(FirstHostOutcome::Cancelled),
+        "unknown" => Some(FirstHostOutcome::Unknown),
+        _ => None,
+    }
+}
+
 /// `make_host`, to a server: keep `machines` as the host.
 pub fn make_host(machines: &[Value]) -> Value {
     json!({"type": "make_host", "machines": machines})
@@ -2293,6 +3171,84 @@ pub fn parse_folder(message: &Value) -> Option<(String, Vec<FolderEntry>)> {
     Some((path, entries))
 }
 
+/// Measure the exact compact JSON encoding without allocating a line or
+/// continuing past the transport limit. The newline is not part of it.
+struct Budget(usize);
+
+impl std::io::Write for Budget {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let used = bytes.len().min(self.0);
+        self.0 -= used;
+        Ok(used)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Exact JSON bytes when they fit; stop encoding as soon as the limit is exceeded.
+pub fn compact_len(value: &(impl serde::Serialize + ?Sized), limit: usize) -> Option<usize> {
+    let mut budget = Budget(limit);
+    serde_json::to_writer(&mut budget, value).ok()?;
+    Some(limit - budget.0)
+}
+
+/// The `error` reason a session record over [`super::LINE_LIMIT`] is sent as.
+pub const RECORD_TOO_LARGE: &str = "session record exceeds the relay line limit";
+
+/// Bound a server attachment's output before it reaches the shared socket.
+/// Only snapshots and successful history requests may lose older messages.
+pub fn bounded_session_message(mut message: Value, history: bool) -> Value {
+    if serde_json::to_writer(Budget(super::LINE_LIMIT), &message).is_ok() {
+        return message;
+    }
+    if history && retain_recent_messages(&mut message) {
+        return message;
+    }
+    error(&message, RECORD_TOO_LARGE)
+}
+
+fn retain_recent_messages(message: &mut Value) -> bool {
+    let path = if message["type"] == "snapshot" {
+        ""
+    } else {
+        "/record/data"
+    };
+    let Some(data) = message.pointer_mut(path) else {
+        return false;
+    };
+    let Some(messages) = data.get_mut("messages").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut messages = std::mem::take(messages);
+    // Reserve the entire envelope (including state, questions and both
+    // ids) and the widest possible omission count, then fill from newest.
+    let mut omitted = messages.len();
+    data["omittedMessages"] = json!(omitted);
+    let mut budget = Budget(super::LINE_LIMIT);
+    if serde_json::to_writer(&mut budget, &message).is_err() {
+        return false;
+    }
+    for item in messages.iter().rev() {
+        if omitted != messages.len() {
+            if budget.0 == 0 {
+                break;
+            }
+            budget.0 -= 1; // comma
+        }
+        if serde_json::to_writer(&mut budget, item).is_err() {
+            break;
+        }
+        omitted -= 1;
+    }
+    messages.drain(..omitted);
+    let data = message.pointer_mut(path).unwrap();
+    data["messages"] = Value::Array(messages);
+    data["omittedMessages"] = json!(omitted);
+    true
+}
+
 pub fn snapshot(session: &str, messages: Value, state: Value, questions: Vec<Value>) -> Value {
     json!({"type": "snapshot", "session": session, "messages": messages, "state": state,
         "questions": questions})
@@ -2317,6 +3273,29 @@ pub fn detached(session: &str, reason: &str) -> Value {
     json!({"type": "detached", "session": session, "reason": reason})
 }
 
+/// `detached` with what a stopped backend left: `exitCode` when known and
+/// `stderr` lines the client may see, each left out when absent. Older
+/// clients ignore both.
+pub fn detached_with_details(
+    session: &str,
+    reason: &str,
+    exit_code: Option<i32>,
+    stderr: &[String],
+) -> Value {
+    let mut message = detached(session, reason);
+    add_stop_details(&mut message, exit_code, stderr);
+    message
+}
+
+fn add_stop_details(message: &mut Value, exit_code: Option<i32>, stderr: &[String]) {
+    if let Some(code) = exit_code {
+        message["exitCode"] = json!(code);
+    }
+    if !stderr.is_empty() {
+        message["stderr"] = json!(stderr);
+    }
+}
+
 pub fn refused(reason: &str) -> Value {
     json!({"type": "refused", "reason": reason})
 }
@@ -2324,6 +3303,21 @@ pub fn refused(reason: &str) -> Value {
 /// `attach`, from a device.
 pub fn attach(session: &str) -> Value {
     json!({"type": "attach", "session": session})
+}
+
+/// Desktop attachments opt in. Older hosts ignore the extra field.
+pub fn paged_attach(session: &str) -> Value {
+    let mut message = attach(session);
+    message["historyPaging"] = Value::Bool(true);
+    message
+}
+
+/// These are host reads, never commands for the agent.
+pub fn history_read(command: &Value) -> bool {
+    matches!(
+        command["type"].as_str(),
+        Some("get_history_page" | "get_history_chunk")
+    )
 }
 
 /// `detach`, from a device.
@@ -2354,20 +3348,65 @@ pub fn answer_to(session: &str, id: &str, answer: &UiAnswer) -> Value {
 }
 
 /// `error` for the device's `message`, refused for `reason`; it carries the
-/// message's `session` and `id` when they are text.
+/// message's `session` and `id` when they are text. Bot requests carry only
+/// a request id, echoed only if valid.
 pub fn error(message: &Value, reason: &str) -> Value {
+    error_with_details(message, reason, None, &[])
+}
+
+/// [`error`] with the optional `exitCode` and `stderr` of a stopped backend,
+/// each left out when absent.
+pub fn error_with_details(
+    message: &Value,
+    reason: &str,
+    exit_code: Option<i32>,
+    stderr: &[String],
+) -> Value {
     let mut error = json!({"type": "error", "message": reason});
+    if matches!(
+        message["type"].as_str(),
+        Some(
+            "bot_create"
+                | "bot_list"
+                | "bot_delete"
+                | "bot_activation_daily_set"
+                | "bot_activation_daily_get"
+                | "bot_activation_event"
+                | "bot_assignment_submit"
+                | "bot_assignment_list"
+                | "bot_assignment_start"
+                | "bot_assignment_status"
+                | "bot_assignment_reply_append"
+                | "bot_assignment_reply_list"
+        )
+    ) {
+        if let Ok(id) = id(message, "id") {
+            error["id"] = json!(id);
+        }
+        return error;
+    }
     for field in ["session", "id"] {
         if let Some(text) = message.get(field).filter(|value| value.is_string()) {
             error[field] = text.clone();
         }
     }
+    add_stop_details(&mut error, exit_code, stderr);
     error
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_snapshot_whose_newest_message_is_over_the_line_limit_still_goes_out() {
+        let giant = json!({"role":"toolResult","content":"x".repeat(crate::remote::LINE_LIMIT)});
+        let messages = json!([{"role":"user","content":"hello"}, giant]);
+        let bounded = bounded_session_message(snapshot("s", messages, json!({}), vec![]), true);
+        assert_eq!(bounded["type"], "snapshot");
+        assert_eq!(bounded["messages"], json!([]));
+        assert_eq!(bounded["omittedMessages"], 2);
+    }
 
     #[test]
     fn hosting_carries_the_device_asking_and_the_tailnet_address() {
@@ -2609,6 +3648,59 @@ mod tests {
             parse_notify_tested(&notify_tested(NotifyChannel::Push, &Ok(()))),
             Some((NotifyChannel::Push, Ok(())))
         );
+    }
+
+    #[test]
+    fn first_host_wire_is_strict_and_receipts_are_correlated() {
+        let apply = first_host_apply("request", "attempt", &[]);
+        assert!(matches!(
+            DeviceMessage::parse(&apply),
+            Ok(DeviceMessage::FirstHostApply { .. })
+        ));
+        assert!(matches!(
+            DeviceMessage::parse(&first_host_resolve("r", "k")),
+            Ok(DeviceMessage::FirstHostResolve { .. })
+        ));
+        for invalid in [
+            json!({"type":"first_host_apply","id":"r","key":"k"}),
+            json!({"type":"first_host_resolve","id":"r","key":"k","extra":true}),
+            json!({"type":"first_host_resolve","id":"r","key":""}),
+        ] {
+            assert!(DeviceMessage::parse(&invalid).is_err());
+        }
+        let role = MachineList {
+            host: false,
+            moved: Some("ssh://host".into()),
+            machines: vec![],
+        };
+        let applied = first_host_applied_with_role("r", "k", &role);
+        assert_eq!(
+            parse_first_host_applied_role(&applied, "r", "k"),
+            Some(role)
+        );
+        assert_eq!(parse_first_host_applied_role(&applied, "old", "k"), None);
+        assert_eq!(parse_first_host_applied_role(&applied, "r", "old"), None);
+        assert_eq!(parse_first_host_result(&applied, "r", "k"), None);
+        for bad in [
+            json!({"type":"first_host_result","id":"r","key":"k","outcome":"applied"}),
+            json!({"type":"first_host_result","id":"r","key":"k","outcome":"applied","role":{"type":"machines","host":false,"machines":[]}}),
+            json!({"type":"first_host_result","id":"r","key":"k","outcome":"cancelled","role":{"type":"machines","host":false,"hostMoved":null,"machines":[]}}),
+        ] {
+            assert_eq!(parse_first_host_applied_role(&bad, "r", "k"), None);
+        }
+        for outcome in [
+            FirstHostOutcome::Applied,
+            FirstHostOutcome::Cancelled,
+            FirstHostOutcome::Unknown,
+        ] {
+            let result = first_host_result("r", "k", outcome);
+            assert_eq!(parse_first_host_result(&result, "r", "k"), Some(outcome));
+            assert_eq!(parse_first_host_result(&result, "old", "k"), None);
+            assert_eq!(parse_first_host_result(&result, "r", "old"), None);
+            let mut extra = result;
+            extra["host"] = json!(true);
+            assert_eq!(parse_first_host_result(&extra, "r", "k"), None);
+        }
     }
 
     #[test]
@@ -3252,6 +4344,23 @@ mod tests {
     }
 
     #[test]
+    fn hibernate_names_the_session_to_put_to_sleep_and_nothing_else() {
+        let message = hibernate("s");
+        assert_eq!(message, json!({"type": "hibernate", "session": "s"}));
+        assert!(matches!(
+            DeviceMessage::parse(&message),
+            Ok(DeviceMessage::Hibernate { session }) if session == "s"
+        ));
+        for bad in [
+            json!({"type": "hibernate"}),
+            json!({"type": "hibernate", "session": ""}),
+            json!({"type": "hibernate", "session": 3}),
+        ] {
+            assert!(DeviceMessage::parse(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn a_desktop_answer_reaches_only_the_attachment_that_asked_with_its_own_id() {
         let payload = json!({"schema": "s", "requestId": "desktop-3", "method": "get_config",
             "params": {"store": "profiles"}})
@@ -3309,6 +4418,55 @@ mod tests {
     }
 
     #[test]
+    fn a_session_says_when_it_hibernated_and_an_older_list_says_nothing() {
+        let list = [
+            SessionInfo {
+                hibernated: true,
+                ..SessionInfo::named("s", "web")
+            },
+            SessionInfo::named("awake", "api"),
+        ];
+        assert_eq!(parse_sessions(&sessions(&list)), list);
+        let sent = sessions(&list);
+        assert_eq!(sent["sessions"][0]["hibernated"], true);
+        assert_eq!(sent["sessions"][1].get("hibernated"), None);
+        // A server from before hibernation sends neither the field nor a
+        // `closed` one: the entry reads as awake and open.
+        let old = json!({"type": "sessions", "sessions": [
+            {"id": "c", "title": "t", "cwd": "/w", "state": "idle", "since": 1}
+        ]});
+        assert_eq!(
+            parse_sessions(&old),
+            [SessionInfo {
+                cwd: Some("/w".into()),
+                activity: Some(Activity::Idle),
+                since: Some(1),
+                ..SessionInfo::named("c", "t")
+            }]
+        );
+    }
+
+    #[test]
+    fn a_session_names_its_conversation_file_and_an_older_list_names_none() {
+        let list = [SessionInfo {
+            session_file: Some("/home/me/.gs/sessions/a.jsonl".into()),
+            ..SessionInfo::named("s", "web")
+        }];
+        let sent = sessions(&list);
+        assert_eq!(
+            sent["sessions"][0]["sessionFile"],
+            "/home/me/.gs/sessions/a.jsonl"
+        );
+        assert_eq!(parse_sessions(&sent), list);
+        let old = json!({"type": "sessions", "sessions": [{"id": "c", "title": "t"}]});
+        assert_eq!(parse_sessions(&old)[0].session_file, None);
+        assert_eq!(
+            sessions(&[SessionInfo::named("c", "t")])["sessions"][0].get("sessionFile"),
+            None
+        );
+    }
+
+    #[test]
     fn session_entries_round_trip_and_unknown_fields_are_dropped() {
         let list = [
             SessionInfo::named("a", "web"),
@@ -3321,6 +4479,8 @@ mod tests {
                 error: Some("the agent exited with code 1".into()),
                 restored: true,
                 closed: true,
+                hibernated: false,
+                session_file: None,
             },
         ];
         assert_eq!(parse_sessions(&sessions(&list)), list);

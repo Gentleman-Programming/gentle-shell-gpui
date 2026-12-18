@@ -14,7 +14,7 @@ impl Workspace {
     /// Show `overlay` and take the keyboard from the pane beneath it, so Esc
     /// (and typing) reach the screen and the workspace's CloseOverlay, never
     /// an agent's Abort or a terminal. `close_overlay` gives it back.
-    fn show_overlay(
+    pub(super) fn show_overlay(
         &mut self,
         overlay: Overlay,
         subscription: Subscription,
@@ -87,11 +87,12 @@ impl Workspace {
         self.show_overlay(Overlay::Palette(view), subscription, window, cx);
     }
 
-    /// Every workspace as the switcher lists it, with what its agents do.
+    /// Every workspace as the switcher lists it, in the order the sidebar
+    /// draws them, with what its agents do.
     pub(super) fn workspace_rows(&self) -> Vec<WorkspaceRow> {
-        self.spaces
-            .iter()
-            .enumerate()
+        self.workspace_sidebar_order()
+            .into_iter()
+            .map(|index| (index, &self.spaces[index]))
             .map(|(index, space)| WorkspaceRow {
                 index,
                 name: space.name.clone(),
@@ -231,11 +232,7 @@ impl Workspace {
                 self.run_install(crate::platform::gsd::install, window, cx)
             }
             #[cfg(target_os = "linux")]
-            PaletteAction::DesktopEntry { install } => self.run_install(
-                move || crate::platform::desktop_entry::run(install),
-                window,
-                cx,
-            ),
+            PaletteAction::DesktopEntry { install } => self.run_desktop_entry(install, window, cx),
             PaletteAction::OpenExplorer => self.open_explorer(window, cx),
             PaletteAction::NewTab => self.on_new_tab(&NewTab, window, cx),
             PaletteAction::NewTerminalTab => self.on_new_terminal_tab(&NewTerminalTab, window, cx),
@@ -266,6 +263,7 @@ impl Workspace {
             PaletteAction::UnsplitTab => self.unsplit_tab(window, cx),
             PaletteAction::ClosePane => self.on_close_pane(&ClosePane, window, cx),
             PaletteAction::ReopenClosed => self.reopen_closed(window, cx),
+            PaletteAction::ContinueLastSession => self.continue_last_session(window, cx),
             PaletteAction::ToggleSidebar => self.request_sidebar(window, cx),
             PaletteAction::BrowseTabs => self.on_browse_tabs(&BrowseTabs, window, cx),
             PaletteAction::ToggleCompactSidebar => self.toggle_sidebar_compact(cx),
@@ -417,8 +415,10 @@ impl Workspace {
                         this.open_tab(PaneKind::Terminal, folder.clone(), None, None, window, cx);
                     }
                     ExplorerEvent::OpenFile(path) => this.open_file(path.clone(), window, cx),
-                    // Only another machine's explorer offers it.
-                    ExplorerEvent::ShowInTab(_) | ExplorerEvent::Close => {}
+                    // Only another machine's explorer offers it; only a
+                    // picking one picks.
+                    ExplorerEvent::ShowInTab(_) | ExplorerEvent::Pick(_) | ExplorerEvent::Close => {
+                    }
                 }
             },
         );
@@ -616,6 +616,40 @@ impl Workspace {
             let _ = cx.update(|window, cx| {
                 let note = match result {
                     Ok(message) => Notification::success(message),
+                    Err(message) => Notification::error(message),
+                };
+                window.push_notification(note, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Install or remove the launcher entry. A failed launcher-cache refresh
+    /// leaves the change in place, so it is a warning that stays on screen.
+    #[cfg(target_os = "linux")]
+    fn run_desktop_entry(&mut self, install: bool, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |_, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::platform::desktop_entry::run(install) })
+                .await;
+            let _ = cx.update(|window, cx| {
+                let note = match result {
+                    Ok(outcome) => {
+                        let text = crate::shared::language::text(cx, outcome.key);
+                        match outcome.refresh_error {
+                            None => Notification::success(text),
+                            Some(error) => Notification::warning(
+                                crate::shared::language::text(
+                                    cx,
+                                    "palette.desktop_entry.refresh_failed",
+                                )
+                                .replacen("{}", &text, 1)
+                                .replacen("{}", &error, 1),
+                            )
+                            .autohide(false),
+                        }
+                    }
                     Err(message) => Notification::error(message),
                 };
                 window.push_notification(note, cx);
@@ -976,15 +1010,23 @@ impl Workspace {
     /// Every conversation a tab of this window shows, in every workspace:
     /// built panes with their agent (a canvas keeps its floating agent's
     /// file), and the saved panes of tabs not built yet.
-    fn open_conversations(&self, cx: &App) -> Vec<OpenTab> {
+    pub(super) fn open_conversations(&self, cx: &App) -> Vec<OpenTab> {
         let mut open: Vec<OpenTab> = self
             .panes
             .values()
             .filter_map(|pane| match &pane.session {
-                Some(session) => session.read(cx).session_file().map(|file| OpenTab {
-                    file,
-                    session: Some(session.clone()),
-                }),
+                Some(session) => {
+                    let file = {
+                        let agent = session.read(cx);
+                        agent
+                            .session_file()
+                            .or_else(|| agent.launching_session().cloned())
+                    };
+                    file.map(|file| OpenTab {
+                        file,
+                        session: Some(session.clone()),
+                    })
+                }
                 None => pane.session_file.clone().map(|file| OpenTab {
                     file,
                     session: None,
@@ -1140,6 +1182,14 @@ impl Workspace {
         self.open_settings(window, cx);
         if let Some((Overlay::Settings(view), _)) = &self.overlay {
             view.update(cx, |view, cx| view.show_bug_report(hint, window, cx));
+        }
+    }
+
+    /// Configuration on Where agents run.
+    pub(super) fn open_runs_on(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings(window, cx);
+        if let Some((Overlay::Settings(view), _)) = &self.overlay {
+            view.update(cx, |view, cx| view.show_runs_on(cx));
         }
     }
 
@@ -1543,12 +1593,19 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::TestAppContext;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    use gpui_kit::{
+        AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+        KeyBinding, ParentElement as _, Render, Styled as _, TestAppContext, VisualTestContext,
+        Window, WindowOptions, div, px,
+    };
 
     use gentle_core::commands::Screen;
 
     use super::super::tab_panel::tests::with_workspace;
-    use super::{Overlay, PaletteAction, PaneKind, SavedPane, Space};
+    use super::{CloseOverlay, Overlay, PaletteAction, PaneKind, SavedPane, Space, Workspace};
 
     /// S24: `/resume` picked in the palette (or routed from an agent's
     /// composer, which emits the same screen) opens the Sessions screen over
@@ -1563,6 +1620,36 @@ mod tests {
             assert!(ws.overlay.is_none());
             ws.run_palette_action(PaletteAction::Screen(Screen::Resume), window, cx);
             assert!(matches!(ws.overlay, Some((Overlay::Sessions(_), _))));
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A tab still launching a resume (its pending session already taken,
+    /// its backend not up yet) counts its conversation as open, so Continue
+    /// last session and the Sessions screen's guards skip it.
+    #[gpui::test]
+    fn a_tab_launching_a_resume_counts_its_conversation_as_open(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir().join(format!("gs-launching-open-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let space = Space::new("A".into(), root.clone());
+        let folder = root.clone();
+        with_workspace(cx, vec![space], 0, move |ws, window, cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+            let conversation = folder.join("conversation.jsonl");
+            let pane = ws.new_agent_pane(folder, None, None, false, window, cx);
+            let session = ws.panes[&pane].session.clone().unwrap();
+            let open = |ws: &Workspace, cx: &mut gpui_kit::Context<Workspace>| {
+                ws.open_conversations(cx)
+                    .into_iter()
+                    .map(|tab| tab.file)
+                    .collect::<Vec<_>>()
+            };
+            assert!(open(ws, cx).is_empty(), "a fresh tab shows no conversation");
+            session.update(cx, |s, _| s.launching_for_test(conversation.clone()));
+            assert_eq!(session.read(cx).session_file(), None);
+            assert_eq!(open(ws, cx), [conversation]);
         });
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -1589,6 +1676,134 @@ mod tests {
 
             ws.open_explorer(window, cx);
             assert!(!ws.focus.is_focused(window) && !pane.is_focused(window));
+            ws.close_overlay(window, cx);
+
+            ws.open_profiles(window, cx);
+            assert!(ws.focus.is_focused(window), "Profiles took the keyboard");
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A screen over the workspace and a field that took the keyboard from it
+    /// and that the next frame no longer renders, as Profiles' model search
+    /// does when its picker closes (and its name field when it is saved): the
+    /// node that held the keyboard is gone from the tree.
+    struct FieldProbe {
+        workspace: Entity<Workspace>,
+        field: FocusHandle,
+        shown: Rc<Cell<bool>>,
+    }
+
+    impl Render for FieldProbe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .relative()
+                .size_full()
+                .child(self.workspace.clone())
+                .children(self.shown.get().then(|| {
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w(px(8.))
+                        .h(px(8.))
+                        .track_focus(&self.field)
+                }))
+        }
+    }
+
+    fn draw(cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    /// A screen's field that took the keyboard can close without rendering
+    /// anything focusable in its place, and then nothing in the window has
+    /// focus: the screen takes the keyboard back, so Esc still reaches
+    /// CloseOverlay instead of doing nothing.
+    #[gpui::test]
+    fn a_screen_takes_the_keyboard_back_when_its_field_closes(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir().join(format!("gs-overlay-field-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let space = Space::new("A".into(), root.clone());
+        let slot: Rc<RefCell<Option<Entity<Workspace>>>> = Rc::default();
+        let found = slot.clone();
+        with_workspace(cx, vec![space], 0, move |_, _, cx| {
+            *found.borrow_mut() = Some(cx.entity())
+        });
+        let workspace = slot.borrow_mut().take().unwrap();
+        cx.update(|cx| {
+            crate::shared::themes::init(cx);
+            crate::shared::backdrop::init(cx);
+            crate::features::browser::init(cx);
+            crate::features::app_update::init(cx);
+            crate::features::hydration::init(cx);
+            cx.bind_keys([KeyBinding::new(
+                "escape",
+                CloseOverlay,
+                Some("GentleWorkspace"),
+            )]);
+        });
+        let shown = Rc::new(Cell::new(true));
+        let opening = cx.update(|cx| {
+            let workspace = workspace.clone();
+            let shown = shown.clone();
+            gpui_kit::open_window(WindowOptions::default(), cx, move |_, cx| {
+                cx.new(move |cx| FieldProbe {
+                    workspace,
+                    field: cx.focus_handle(),
+                    shown,
+                })
+            })
+        });
+        let (window, screen) = cx.foreground_executor().block_test(opening).unwrap();
+        let mut cx = VisualTestContext::from_window(window, cx);
+        let field = cx.update(|_, cx| screen.read(cx).field.clone());
+        // The workspace's own listener, as the app registers it in
+        // `Workspace::new`.
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let watching = Workspace::watch_lost_focus(window, cx);
+                ws._lifecycle.push(watching);
+            })
+        });
+        draw(&mut cx);
+
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.open_profiles(window, cx)));
+        draw(&mut cx);
+        cx.update(|window, cx| {
+            let ws = workspace.read(cx);
+            assert!(ws.overlay.is_some(), "Profiles is open");
+            assert!(ws.focus.is_focused(window), "Profiles took the keyboard");
+        });
+
+        // Its field takes the keyboard, then the field closes: nothing
+        // focusable renders in its place.
+        cx.update(|window, cx| field.focus(window, cx));
+        draw(&mut cx);
+        cx.update(|window, _| assert!(field.is_focused(window)));
+        shown.set(false);
+        // The frame that drops the field hands the keyboard back, and the one
+        // after it draws the screen focused, so Esc has somewhere to go.
+        draw(&mut cx);
+        draw(&mut cx);
+        cx.update(|window, cx| {
+            assert!(
+                workspace.read(cx).focus.is_focused(window),
+                "the screen took the keyboard back"
+            );
+        });
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert!(
+                workspace.read(cx).overlay.is_none(),
+                "Esc closed the screen"
+            );
         });
         std::fs::remove_dir_all(&root).unwrap();
     }

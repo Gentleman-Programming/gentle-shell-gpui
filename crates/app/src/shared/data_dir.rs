@@ -12,6 +12,10 @@
 //! function ([`pi_rpc::data_dir`]), and the `gentle-shell-server` this app
 //! starts inherits the variable, so an isolated copy gets a Gentle Shell
 //! home of its own (docs/integrations.md, Homes).
+//!
+//! Unit tests have no app folder unless they set it: the user's settings
+//! (an interface size, a font) would change what the tests draw, and what
+//! a test saved would reach the user's app.
 
 use std::path::PathBuf;
 
@@ -20,9 +24,13 @@ pub fn overridden() -> bool {
     pi_rpc::data_dir::overridden()
 }
 
-/// The app's folder; `None` when the system has no data directory.
+/// The app's folder; `None` when the system has no data directory, and in
+/// unit tests that set none.
 pub fn app() -> Option<PathBuf> {
-    pi_rpc::data_dir::app()
+    match overridden() {
+        false if cfg!(test) => None,
+        _ => pi_rpc::data_dir::app(),
+    }
 }
 
 #[cfg(test)]
@@ -46,7 +54,12 @@ mod tests {
     /// (`dirs`), also with `HOME` unset or empty (then the user database).
     #[test]
     fn the_app_folder_is_the_one_it_always_was() {
-        assert_eq!(super::app(), previous());
+        assert_eq!(pi_rpc::data_dir::app(), previous());
+        // A unit test that sets no folder has none (the user's is never
+        // read or written).
+        if !super::overridden() {
+            assert_eq!(super::app(), None);
+        }
         assert_eq!(pi_rpc::data_dir::system_data_dir(), dirs::data_dir());
         if !cfg!(unix) || std::env::var_os(CHILD).is_some() {
             return;

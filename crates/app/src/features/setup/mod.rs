@@ -187,6 +187,7 @@ pub struct Words {
     shell_missing: String,
     shell_no_pi: String,
     shell_no_version: String,
+    shell_source_checkout: String,
     shell_no_npm: String,
     shell_needs_go_prefix: String,
     shell_needs_go_suffix: String,
@@ -422,6 +423,7 @@ impl Words {
             shell_missing: text("setup.shell.missing"),
             shell_no_pi: text("setup.shell.no_pi"),
             shell_no_version: text("setup.shell.no_version"),
+            shell_source_checkout: text("setup.shell.source_checkout"),
             shell_no_npm: text("setup.shell.no_npm"),
             shell_needs_go_prefix: text("setup.shell.needs_go_prefix"),
             shell_needs_go_suffix: text("setup.shell.needs_go_suffix"),
@@ -549,6 +551,7 @@ impl Words {
     fn text(&self, key: &'static str) -> String {
         match key {
             "setup.shell.no_version" => self.shell_no_version.clone(),
+            "setup.shell.source_checkout" => self.shell_source_checkout.clone(),
             "setup.install.no_second_copy" => self.install_no_second_copy.clone(),
             other => unreachable!("`{other}` is not a word the setup results build"),
         }
@@ -1145,7 +1148,7 @@ mod tests {
                 spec: test_spec(true),
                 version: Some(gentle::LauncherVersion {
                     gentle_shell: "5.1.0".into(),
-                    pi: Some("1.6.0".into()),
+                    pi: gentle::PiVersion::Found("1.6.0".into()),
                     home_mode: Some("isolated".into()),
                     home_dir: Some(new.agent.clone()),
                 }),

@@ -22,8 +22,11 @@ pub(in crate::features::settings) fn read_files(cwd: &Path) -> Snapshot {
     snapshot
 }
 
-/// The launcher, its `--version` and whether gentle-ai manages it.
-pub(in crate::features::settings) fn probe_launcher(cwd: &Path) -> Probed {
+/// The launcher, its `--version` and whether gentle-ai manages it, and the
+/// environment that answered.
+pub(in crate::features::settings) fn probe_launcher(
+    cwd: &Path,
+) -> (gentle_core::backend::Backend, Probed) {
     let mut probed = Probed::default();
     let spec = crate::features::backend::shell_spec(cwd)
         .or_else(|_| crate::features::backend::home_shell_spec())
@@ -51,7 +54,7 @@ pub(in crate::features::settings) fn probe_launcher(cwd: &Path) -> Probed {
         .is_some_and(pi_rpc::LaunchSpec::managed_by_gentle_ai);
     // The Gentle Shell shipped in the app: the app's update replaces it.
     probed.embedded = spec.as_ref().is_some_and(pi_rpc::LaunchSpec::embedded);
-    probed
+    (choice, probed)
 }
 
 /// Claude Code's sign-in, only for an installed Claude bridge.
