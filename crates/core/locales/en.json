@@ -1160,6 +1160,7 @@
   "session.voice.install_message": "Dictation runs entirely on this computer. The local Parakeet model is a one-time download of about 670 MB; your audio never leaves this machine.",
   "session.voice.install_confirm": "Download",
   "session.voice.install_cancel": "Not now",
+  "session.voice.remote_unavailable": "This tab's agent runs on {}. Dictation records on this computer, so it isn't available for this tab.",
   "session.voice.truncated": "The recording hit its limit, so the transcript may be cut.",
   "session.voice.error.invalid_request": "The voice request was not valid.",
   "session.voice.error.voice_unavailable": "Voice dictation is not available on this computer.",

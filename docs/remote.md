@@ -371,6 +371,7 @@ sequenceDiagram
 - The device's payload must be a JSON object of at most 64 KiB with a `requestId` of 1 to 64 bytes; the tag goes before it.
 - A `/gentle:desktop` prompt is refused inside `request`, in any spelling: Desktop requests go as `desktop`. A `/gentle-ui:event` prompt is tagged per attachment, so its outcome reaches only the client that sent it.
 - A host from before `desktop` answers "unknown message type"; the tab then says that machine's `gentle-shell-server` needs updating, and Profiles stays unavailable there.
+- **Dictation stays on this computer.** The voice methods (`voice_status`, `voice_install`, `voice_start`, `voice_stop`, `voice_cancel`) are answered by the Gentle Shell of the machine the tab's agent runs on, whose worker opens that machine's microphone and keeps the Parakeet model there. Dictation records where the person is, so a remote tab never relays it: the mic shows disabled, saying so and naming the machine, and no install is offered there.
 
 ### Profiles on a remote tab
 

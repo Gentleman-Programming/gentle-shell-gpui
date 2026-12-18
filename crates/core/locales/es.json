@@ -1160,6 +1160,7 @@
   "session.voice.install_message": "El dictado funciona completamente en este equipo. El modelo local Parakeet es una descarga única de unos 670 MB; tu audio nunca sale de esta máquina.",
   "session.voice.install_confirm": "Descargar",
   "session.voice.install_cancel": "Ahora no",
+  "session.voice.remote_unavailable": "El agente de esta pestaña se ejecuta en {}. El dictado graba en esta computadora, así que no está disponible para esta pestaña.",
   "session.voice.truncated": "La grabación llegó a su límite, así que el texto puede estar cortado.",
   "session.voice.error.invalid_request": "La solicitud de voz no es válida.",
   "session.voice.error.voice_unavailable": "El dictado por voz no está disponible en este equipo.",

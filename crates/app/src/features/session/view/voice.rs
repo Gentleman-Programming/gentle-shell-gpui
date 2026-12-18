@@ -21,8 +21,25 @@ type Answer = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 
 impl SessionView {
     /// The mic button beside send: idle mic, recording stop, transcribing
-    /// spinner, installing progress. Nothing without the voice domain.
+    /// spinner, installing progress. Nothing without the voice domain, and a
+    /// disabled mic that says why on a tab whose session runs elsewhere.
     pub(super) fn render_voice_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        // A tab whose agent runs on another machine offers no dictation: the
+        // capture and the model belong to the machine the session runs on,
+        // not to the computer the person is at. The disabled mic says why.
+        if let Some(message) = self.voice_elsewhere(cx) {
+            return Some(
+                ActionButton::new("voice")
+                    .ghost()
+                    .small()
+                    .text_color(ui::faint())
+                    .icon(Icon::new(IconName::Mic))
+                    .tooltip(message)
+                    .disabled(true)
+                    .debug_selector(|| "voice-button".into())
+                    .into_any_element(),
+            );
+        }
         let voice = self.desktop.voice();
         if !voice.available() {
             return None;
@@ -114,9 +131,10 @@ impl SessionView {
     }
 
     /// The app's own confirmation before the model download: it names the
-    /// size and that everything stays local, before anything is sent.
+    /// size and that everything stays local, before anything is sent. Never on
+    /// a tab whose session runs on another machine.
     pub(super) fn render_voice_confirm(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.desktop.voice().confirming() {
+        if !self.desktop.voice().confirming() || self.voice_elsewhere(cx).is_some() {
             return None;
         }
         let weak = cx.entity().downgrade();

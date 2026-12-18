@@ -7,6 +7,7 @@
 //! auto-submits, and only the recognized text they saw.
 
 use gentle_core::voice::VoiceError;
+use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
 
 use super::{SessionView, ToggleVoice};
@@ -22,6 +23,17 @@ pub(super) struct Provisional {
 }
 
 impl SessionView {
+    /// Why dictation is not offered on this tab: it records on the machine
+    /// the session runs on, so on a remote tab that is not the computer the
+    /// person is sitting at. Names that machine.
+    pub(in crate::features::session) fn voice_elsewhere(&self, cx: &App) -> Option<String> {
+        let machine = self.remote_machine()?;
+        Some(
+            crate::shared::language::text(cx, "session.voice.remote_unavailable")
+                .replace("{}", machine),
+        )
+    }
+
     /// `ctrl-shift-space`: the mic toggle, only while the composer has the
     /// keyboard (any other focus keeps the keys for itself).
     pub(super) fn on_toggle_voice(
@@ -40,6 +52,11 @@ impl SessionView {
     /// The mic toggle: start when idle, stop and transcribe when the mic is
     /// open, the install confirmation on first use.
     pub(super) fn toggle_voice(&mut self, cx: &mut Context<Self>) {
+        if let Some(message) = self.voice_elsewhere(cx) {
+            self.toast(Notification::warning(message), cx);
+            cx.notify();
+            return;
+        }
         if self.desktop.voice_toggle() {
             self.sync_voice(cx);
         }
