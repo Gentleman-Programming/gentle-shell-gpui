@@ -103,11 +103,17 @@ pub fn start(paths: &Paths, options: &Options) -> Result<bool> {
 /// every start, so a service restarted later keeps a change made since from
 /// Gentle Shell Desktop instead of going back to the options it was
 /// installed with. Saved proxy settings that can't be used are not replaced
-/// by the default ones: that fails, saying why.
-fn save_web_options(paths: &Paths, options: &Options) -> Result<Options> {
+/// by the default ones: that fails, saying why, before `stop` runs. Once
+/// `stop` returns, the same settings are saved again.
+fn save_web_options(
+    paths: &Paths,
+    options: &Options,
+    stop: impl FnOnce() -> Result<()>,
+) -> Result<Options> {
     let mut service = options.clone();
     let (port, given) = (service.web.take(), service.proxy.take());
     if port.is_none() && given.is_none() {
+        stop()?;
         return Ok(service);
     }
     let file = paths.dir.join("web.json");
@@ -125,6 +131,16 @@ fn save_web_options(paths: &Paths, options: &Options) -> Result<Options> {
     web::write_settings(&file, switch, &proxy).with_context(|| {
         format!(
             "could not save the phone access settings in {}",
+            file.display()
+        )
+    })?;
+    stop()?;
+    // The stopped server could write `web.json` until it was gone (a
+    // switch-only change from Desktop writes its proxy settings back).
+    web::write_settings(&file, switch, &proxy).with_context(|| {
+        format!(
+            "stopped any server running here, but could not save the phone access \
+             settings in {}",
             file.display()
         )
     })?;
@@ -421,14 +437,17 @@ pub fn join(socket: local::LocalStream) -> Result<Connection> {
 /// Start the server with `options` with the machine or the session, and
 /// now; return once it listens. One started by hand is stopped first: it
 /// would keep the endpoint. Phone access settings that can't be saved fail
-/// before that, stopping and setting up nothing.
+/// before that, stopping and setting up nothing; once it stopped, they are
+/// saved again over anything it wrote meanwhile.
 pub fn install(paths: &Paths, options: &Options) -> Result<()> {
     let exe = dunce_exe()?;
     paths.create()?;
-    let options = &save_web_options(paths, options)?;
-    if local::connect(paths).is_ok() {
-        stop(paths)?;
-    }
+    let options = &save_web_options(paths, options, || {
+        if local::connect(paths).is_ok() {
+            stop(paths)?;
+        }
+        Ok(())
+    })?;
     if cfg!(target_os = "linux") {
         install_systemd(paths, &exe, options)?;
     } else if cfg!(target_os = "macos") {
@@ -869,7 +888,7 @@ mod tests {
             .map(String::from),
         )
         .unwrap();
-        let service = save_web_options(&paths, &given).unwrap();
+        let service = save_web_options(&paths, &given, || Ok(())).unwrap();
         assert_eq!(
             crate::web::read_settings(&dir.join("web.json"), crate::web::DEFAULT_PORT),
             (
@@ -900,12 +919,20 @@ mod tests {
             assert!(!text.contains("--web-owner"), "{text}");
         }
         // Without phone access options the saved settings stay.
-        let plain = save_web_options(&paths, &Options::parse(&["--web-local".into()]).unwrap());
+        let plain = save_web_options(
+            &paths,
+            &Options::parse(&["--web-local".into()]).unwrap(),
+            || Ok(()),
+        );
         assert_eq!(plain.unwrap().args(), ["--web-local"]);
         let read = || crate::web::read_settings(&dir.join("web.json"), crate::web::DEFAULT_PORT);
         assert_eq!(read().1, Ok(given.proxy.clone().unwrap()));
         // `--web` alone: the switch is saved with the proxy settings kept.
-        let web = save_web_options(&paths, &Options::parse(&["--web=9090".into()]).unwrap());
+        let web = save_web_options(
+            &paths,
+            &Options::parse(&["--web=9090".into()]).unwrap(),
+            || Ok(()),
+        );
         assert_eq!(web.unwrap().args(), Vec::<String>::new());
         let on = crate::tailnet::Switch {
             enabled: true,
@@ -916,7 +943,9 @@ mod tests {
         // default ones: it says why, and leaves them.
         let invalid = r#"{"enabled":false,"port":8080,"owner":"me@example.com"}"#;
         std::fs::write(dir.join("web.json"), invalid).unwrap();
-        let refused = save_web_options(&paths, &Options::parse(&["--web".into()]).unwrap());
+        let refused = save_web_options(&paths, &Options::parse(&["--web".into()]).unwrap(), || {
+            Ok(())
+        });
         let why = refused.unwrap_err().to_string();
         assert!(
             why.starts_with("phone access: the saved proxy settings are invalid: "),
@@ -925,6 +954,57 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(dir.join("web.json")).unwrap(),
             invalid
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The server `install` stops can write `web.json` until it is gone (a
+    /// switch-only change from Gentle Shell Desktop writes its own proxy
+    /// settings back): `install` saves its settings again once it stopped,
+    /// and says so when that fails.
+    #[test]
+    fn install_saves_its_phone_access_settings_again_after_stopping_the_server() {
+        let dir = std::env::temp_dir().join(format!("gss-svc-restop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::in_dir(&dir);
+        paths.create().unwrap();
+        let file = dir.join("web.json");
+        let given = Options::parse(
+            &[
+                "--web=8080",
+                "--web-identity-header=X-Auth-Email",
+                "--web-owner=me@example.com",
+            ]
+            .map(String::from),
+        )
+        .unwrap();
+        let old_server_writes = || {
+            let off = crate::tailnet::Switch {
+                enabled: false,
+                port: 9090,
+            };
+            crate::web::write_settings(&file, off, &Default::default())
+        };
+        save_web_options(&paths, &given, old_server_writes).unwrap();
+        let on = crate::tailnet::Switch {
+            enabled: true,
+            port: 8080,
+        };
+        assert_eq!(
+            crate::web::read_settings(&file, crate::web::DEFAULT_PORT),
+            (on, Ok(given.proxy.clone().unwrap()))
+        );
+        // `web.json` can't be written once the server stopped.
+        let unwritable = || {
+            std::fs::remove_file(&file)?;
+            std::fs::create_dir_all(file.join("taken"))?;
+            Ok(())
+        };
+        let failed = save_web_options(&paths, &given, unwritable).unwrap_err();
+        let why = format!("{failed:#}");
+        assert!(
+            why.starts_with("stopped any server running here, but could not save"),
+            "{why}"
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
