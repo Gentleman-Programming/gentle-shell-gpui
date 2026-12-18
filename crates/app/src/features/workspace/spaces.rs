@@ -155,6 +155,9 @@ impl Workspace {
         // A rename left by switching keeps its name, like a blur.
         self.finish_workspace_rename(true, window, cx);
         let changed = index != self.current;
+        // The departing workspace keeps the scope its docked history
+        // shows (#1246): switching back recreates that history.
+        self.capture_history_scope(cx);
         self.current = index;
         if !self.spaces[index].tabs.is_empty() {
             let active = self.spaces[index].active;

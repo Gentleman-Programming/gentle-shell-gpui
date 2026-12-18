@@ -460,6 +460,33 @@ struct Space {
     /// Whether this workspace's sessions are visible in the sidebar.
     sidebar_expanded: bool,
     project_group: Option<String>,
+    /// The Git history scope this workspace's docked history last showed
+    /// (#1246): HEAD's until the user picks another in this workspace.
+    history_scope: crate::features::git::Scope,
+}
+
+fn saved_history_scope(
+    scope: &crate::features::git::Scope,
+) -> Option<workspaces::SavedHistoryScope> {
+    match scope {
+        crate::features::git::Scope::Head => None,
+        crate::features::git::Scope::All => Some(workspaces::SavedHistoryScope::All),
+        crate::features::git::Scope::Branch(name) => {
+            Some(workspaces::SavedHistoryScope::Branch(name.clone()))
+        }
+    }
+}
+
+fn restored_history_scope(
+    scope: &Option<workspaces::SavedHistoryScope>,
+) -> crate::features::git::Scope {
+    match scope {
+        None => crate::features::git::Scope::Head,
+        Some(workspaces::SavedHistoryScope::All) => crate::features::git::Scope::All,
+        Some(workspaces::SavedHistoryScope::Branch(name)) => {
+            crate::features::git::Scope::Branch(name.clone())
+        }
+    }
 }
 
 impl Space {
@@ -475,6 +502,7 @@ impl Space {
             badge: Badge::default(),
             sidebar_expanded: true,
             project_group: None,
+            history_scope: crate::features::git::Scope::Head,
         }
     }
 }
@@ -783,6 +811,7 @@ impl Workspace {
                     badge: w.badge,
                     sidebar_expanded: w.sidebar_expanded,
                     project_group: w.project_group,
+                    history_scope: restored_history_scope(&w.history_scope),
                 }
             })
             .collect();
@@ -1146,6 +1175,9 @@ impl Workspace {
         self.sidebar = Some(view);
         self.sidebar_cwd = None;
         self.sidebar_memory = None;
+        if let Some((folder, _)) = &self.sidebar_history.clone() {
+            self.capture_history_scope_of(folder, cx);
+        }
         self.sidebar_history = None;
         if self.sidebar_memory_active {
             self.ensure_sidebar_memory(window, cx);

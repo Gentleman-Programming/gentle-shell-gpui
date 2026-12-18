@@ -330,6 +330,7 @@ impl Workspace {
                     badge: space.badge,
                     sidebar_expanded: space.sidebar_expanded,
                     project_group: space.project_group.clone(),
+                    history_scope: saved_history_scope(&space.history_scope),
                 }
             })
             .collect();
@@ -389,6 +390,7 @@ impl Workspace {
     }
 
     pub(super) fn persist_snapshot(&mut self, cx: &App) -> std::io::Result<()> {
+        self.capture_history_scope(cx);
         let state = self.snapshot(cx);
         workspaces::save(&state)?;
         self.group_logos.saved(&state.project_groups, cx);
