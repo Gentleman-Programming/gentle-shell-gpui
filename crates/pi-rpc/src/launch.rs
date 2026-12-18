@@ -214,8 +214,10 @@ fn protected_launcher(launcher: &Path, candidates: &[PathBuf]) -> bool {
 /// install comes before the PATH, as before. GUI launches
 /// (Finder, a desktop entry) inherit a minimal PATH without the user's Node
 /// version manager, so the login PATH (`login_path`) is merged in first;
-/// the child gets the same PATH so the launcher's `#!/usr/bin/env node`
-/// resolves. gentle-ai's managed install starts its own Node instead.
+/// the child gets that PATH's absolute entries only, so the launcher's
+/// `#!/usr/bin/env node` resolves through the host's folders, never a
+/// relative entry against the session folder. gentle-ai's managed install
+/// starts its own Node instead.
 pub fn resolve_backend(cwd: &Path) -> Result<LaunchSpec> {
     resolve_backend_with(cwd, &LaunchOptions::current())
 }
@@ -264,9 +266,10 @@ pub fn resolve_backend_with(cwd: &Path, options: &LaunchOptions) -> Result<Launc
             // non-local client chooses the workspace, that executable
             // would run under the server account. Absolute entries are
             // the host's PATH as configured; with none, the bundled
-            // fallback stands.
-            absolute_path_dirs(&path())
-                .and_then(|dirs| which::which_in("gentle-shell", Some(dirs), cwd).ok())
+            // fallback stands. The search keeps `find_on_path_in`'s
+            // fresh-PATH confirmation: a miss on a saved login PATH that
+            // lacks a newly installed launcher retries on the fresh read.
+            find_launcher_on_path_in(|| search_path_with(&options.extra_path), cwd)
         },
         bundled_winner,
         cfg!(target_os = "linux"),
@@ -355,6 +358,13 @@ fn launch_spec(
     prompt: Option<&Path>,
     extensions: &[PathBuf],
 ) -> LaunchSpec {
+    // The child PATH, absolute entries only: a launcher's
+    // `#!/usr/bin/env node` (and anything the backend spawns) resolves
+    // `node`/tools against `cwd`, the session folder, so a relative entry
+    // would let a workspace steer interpreter selection under the server
+    // account. A managed install's own runtime folders are prepended by
+    // `ManagedInstall::env` after this filter, so it keeps its Node first.
+    let safe_path = absolute_only_path(&path);
     let managed = managed_install(&launcher);
     // Launcher options such as `--link` or `--home <dir>` go before the Pi
     // args. A managed install takes none: its supervisor refuses them too.
@@ -382,7 +392,7 @@ fn launch_spec(
         vec![("GENTLE_SHELL_INTERACTIVE_HOST".into(), "1".into())];
     match managed {
         Some(managed) => {
-            env.extend(managed.env(&path));
+            env.extend(managed.env(&safe_path));
             LaunchSpec {
                 program: managed.node(),
                 args,
@@ -397,7 +407,7 @@ fn launch_spec(
             }
         }
         None => {
-            env.push(("PATH".into(), path));
+            env.push(("PATH".into(), safe_path));
             LaunchSpec {
                 program: launcher.clone(),
                 args,
@@ -408,6 +418,35 @@ fn launch_spec(
             }
         }
     }
+}
+
+/// `path` with only its absolute entries: the PATH a child gets, so no
+/// relative entry is ever resolved against the child's working folder
+/// (the session folder). Empty when it has none.
+fn absolute_only_path(path: &OsStr) -> OsString {
+    absolute_path_dirs(path).unwrap_or_default()
+}
+
+/// `name` among only the absolute entries of `path`, searched against
+/// `cwd`. Absolute entries do not depend on `cwd`; it is kept for
+/// `which_in`'s contract (and symmetry with the unfiltered searches).
+fn absolute_program_in(name: &str, path: &OsStr, cwd: &Path) -> Option<PathBuf> {
+    absolute_path_dirs(path).and_then(|dirs| which::which_in(name, Some(dirs), cwd).ok())
+}
+
+/// `gentle-shell` on the PATH `path` gives, absolute entries only, with
+/// `find_on_path_in`'s fresh-PATH confirmation after a miss.
+fn find_launcher_on_path_in(path: impl Fn() -> OsString, cwd: &Path) -> Option<PathBuf> {
+    find_on_path_in(path, |dirs| absolute_program_in("gentle-shell", dirs, cwd))
+}
+
+/// `name` on the merged search PATH, absolute entries only (the homes
+/// derivation's counterpart to [`find_launcher_on_path_in`], searched
+/// under `temp_dir()` like [`find_program`]), with fresh-PATH
+/// confirmation after a miss.
+fn find_absolute_program(name: &str) -> Option<PathBuf> {
+    let cwd = std::env::temp_dir();
+    find_on_path(|path| absolute_program_in(name, path, &cwd))
 }
 
 /// The absolute entries of a PATH value, joined back: the entries whose
@@ -469,7 +508,7 @@ fn pick_launcher(
 fn chosen_launcher() -> Option<PathBuf> {
     pick_launcher(
         env_launcher_bin,
-        || find_program("gentle-shell"),
+        || find_absolute_program("gentle-shell"),
         bundled_launcher,
         cfg!(target_os = "linux"),
     )
@@ -536,7 +575,7 @@ pub fn managed_install_root() -> Option<PathBuf> {
 /// from this launcher follow the PATH winner.
 pub fn bundled_launcher() -> Option<PathBuf> {
     let on_path = cfg!(target_os = "linux")
-        .then(|| find_program("gentle-shell"))
+        .then(|| find_absolute_program("gentle-shell"))
         .flatten();
     effective_bundled_launcher(bundled_winner(), on_path, cfg!(target_os = "linux"))
 }
@@ -819,6 +858,120 @@ mod launcher_preference_tests {
         // falling back to the process PATH or the session folder.
         let relative = std::env::join_paths([PathBuf::from("bin")]).unwrap();
         assert_eq!(absolute_path_dirs(&relative), None);
+    }
+
+    /// The session search ignores relative PATH entries (above), but the
+    /// launcher itself still starts with `#!/usr/bin/env node` in the
+    /// session folder: a relative entry ahead of the host's folders would
+    /// resolve `node` to `<session>/bin/node` under the server account
+    /// when a non-local client chose that workspace. The child PATH
+    /// therefore carries only the absolute entries (the host's PATH as
+    /// configured, extra toolchain folders first), never a relative one.
+    #[test]
+    fn a_relative_path_entry_does_not_reach_the_child_path() {
+        let root = std::env::temp_dir().join(format!("pi-rpc-child-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let launcher_name = if cfg!(windows) {
+            "gentle-shell.cmd"
+        } else {
+            "gentle-shell"
+        };
+        let launcher = root.join(launcher_name);
+        std::fs::write(&launcher, "#!/usr/bin/env node\n").unwrap();
+        let absolute = std::env::temp_dir();
+        let path = std::env::join_paths([
+            PathBuf::from("bin"),
+            PathBuf::from("."),
+            absolute.clone(),
+            PathBuf::from("tools"),
+        ])
+        .unwrap();
+        let spec = launch_spec(launcher, &root, path, None, &[]);
+        let child = spec
+            .env
+            .iter()
+            .find(|(key, _)| key == "PATH")
+            .map(|(_, value)| value.clone())
+            .expect("the child PATH");
+        assert_eq!(
+            std::env::split_paths(&child).collect::<Vec<_>>(),
+            vec![absolute]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Homes/config derivation searches under `temp_dir()`, where session
+    /// resolution (against the session folder) does not: an unfiltered
+    /// relative entry there (`bin` -> `<temp>/bin/gentle-shell`) picks a
+    /// different launcher than the session's, so the homes follow another
+    /// install than the one that runs. The homes lookups therefore apply
+    /// the same absolute-entry filter as the session search.
+    #[test]
+    fn a_relative_path_entry_is_not_the_homes_launcher_search_path() {
+        let root = std::env::temp_dir().join(format!("pi-rpc-homes-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let name = if cfg!(windows) {
+            "gentle-shell.cmd"
+        } else {
+            "gentle-shell"
+        };
+        let temp_bin = root.join("bin");
+        std::fs::create_dir_all(&temp_bin).unwrap();
+        std::fs::write(temp_bin.join(name), "#!/usr/bin/env node\n").unwrap();
+        // The host's own absolute folder has no launcher: nothing counts.
+        let path = std::env::join_paths([PathBuf::from("bin"), root.clone()]).unwrap();
+        assert_eq!(absolute_program_in("gentle-shell", &path, &temp_bin), None);
+        // With one there, that absolute launcher is the only candidate.
+        std::fs::write(root.join(name), "#!/usr/bin/env node\n").unwrap();
+        assert_eq!(
+            absolute_program_in("gentle-shell", &path, &temp_bin),
+            Some(root.join(name))
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A saved login PATH can lack a launcher installed since the last
+    /// launch; the lookup that misses on it confirms the fresh PATH and
+    /// retries there (the pre-existing `find_on_path_in` recovery), with
+    /// the absolute-entry filter applied inside each attempt, so a
+    /// relative entry in the fresh PATH still cannot steer the pick.
+    #[test]
+    fn a_launcher_lookup_miss_retries_on_the_fresh_path_absolute_only() {
+        use std::cell::Cell;
+        let root = std::env::temp_dir().join(format!("pi-rpc-fresh-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let name = if cfg!(windows) {
+            "gentle-shell.cmd"
+        } else {
+            "gentle-shell"
+        };
+        let session = root.join("session");
+        let planted = session.join("bin");
+        std::fs::create_dir_all(&planted).unwrap();
+        std::fs::write(planted.join(name), "#!/usr/bin/env node\n").unwrap();
+        let fresh_bin = root.join("fresh");
+        std::fs::create_dir_all(&fresh_bin).unwrap();
+        std::fs::write(fresh_bin.join(name), "#!/usr/bin/env node\n").unwrap();
+        let saved = std::env::join_paths([root.join("saved")]).unwrap();
+        let fresh = std::env::join_paths([PathBuf::from("bin"), fresh_bin.clone()]).unwrap();
+        // The PATH the lookup is handed changes between the miss and the
+        // retry (the fresh login read answering, as `confirm_base`/`retry_
+        // when_changed` arrange): first read the saved one, then the fresh.
+        let reads = Cell::new(0u32);
+        let found = find_launcher_on_path_in(
+            || {
+                reads.set(reads.get() + 1);
+                if reads.get() == 1 {
+                    saved.clone()
+                } else {
+                    fresh.clone()
+                }
+            },
+            &session,
+        );
+        assert_eq!(found, Some(fresh_bin.join(name)));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The agent dirs a launcher switch can orphan: every install the
@@ -1761,9 +1914,11 @@ pub fn split_args(text: &str) -> Vec<String> {
     args
 }
 
-/// `node` on the merged search PATH (Gentle Shell requires it).
+/// `node` on the merged search PATH (Gentle Shell requires it), absolute
+/// entries only: a relative entry would resolve against `cwd`, the
+/// session folder, letting a workspace choose the interpreter.
 pub fn resolve_node(cwd: &Path) -> Result<PathBuf> {
-    find_on_path(|path| which::which_in("node", Some(path), cwd).ok())
+    find_on_path(|path| absolute_program_in("node", path, cwd))
         .ok_or_else(|| anyhow::anyhow!("node was not found on your PATH"))
 }
 
@@ -3068,7 +3223,10 @@ mod managed_tests {
         ]
         .iter()
         .fold(root.clone(), |path, part| path.join(part));
-        let inherited = std::env::join_paths([PathBuf::from("/usr/bin")]).unwrap();
+        // A host-absolute folder stands for the app's PATH tail: the
+        // child PATH keeps absolute entries only.
+        let inherited_dir = std::env::temp_dir();
+        let inherited = std::env::join_paths([inherited_dir.clone()]).unwrap();
         // Found on the PATH (the WindowsApps shim) or in its own folder (the
         // command binding): the same launch.
         for launcher in [
@@ -3109,7 +3267,7 @@ mod managed_tests {
             let path: Vec<PathBuf> =
                 std::env::split_paths(env_of(&spec, "PATH").unwrap()).collect();
             assert_eq!(path.first(), Some(&root.join("runtime").join("node")));
-            assert_eq!(path.last(), Some(&PathBuf::from("/usr/bin")));
+            assert_eq!(path.last(), Some(&inherited_dir));
             // Launcher subcommands reach the launcher, not Pi.
             let version = spec.launcher_command(["--version"]);
             assert_eq!(version.get_program(), spec.program.as_os_str());
@@ -3228,7 +3386,10 @@ mod managed_tests {
         ]
         .iter()
         .fold(root.clone(), |path, part| path.join(part));
-        let inherited = std::env::join_paths([PathBuf::from("/usr/bin")]).unwrap();
+        // A host-absolute folder stands for the app's PATH tail: the
+        // child PATH keeps absolute entries only.
+        let inherited_dir = std::env::temp_dir();
+        let inherited = std::env::join_paths([inherited_dir.clone()]).unwrap();
         for launcher in [layout.shim.clone(), root.join("bin").join("gentle-shell")] {
             let spec = launch_spec(launcher, root, inherited.clone(), None, &[]);
             assert_eq!(spec.program, root.join("runtime/node/bin/node"));
@@ -3278,7 +3439,7 @@ mod managed_tests {
                 path.first(),
                 Some(&root.join("runtime").join("node").join("bin"))
             );
-            assert_eq!(path.last(), Some(&PathBuf::from("/usr/bin")));
+            assert_eq!(path.last(), Some(&inherited_dir));
             let version = spec.launcher_command(["--version"]);
             assert_eq!(version.get_program(), spec.program.as_os_str());
             let args: Vec<&OsStr> = version.get_args().collect();
