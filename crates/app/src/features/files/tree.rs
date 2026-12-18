@@ -814,8 +814,39 @@ impl FileTreeView {
 
     /// Re-list the root and every open folder: here each on its own; on
     /// another machine in one round, one folder after another, and none
-    /// while a round is under way.
+    /// while a round is under way. A closed folder's cached listing is
+    /// dropped, so opening it again lists it as it is now rather than
+    /// serving what it held when it was last open (#1305); a selection
+    /// inside a dropped listing first moves to the nearest ancestor a
+    /// retained listing (the root's, or an open folder's) still shows. When
+    /// that reconciliation moves or clears the selection, notify once here:
+    /// `apply_listings` stays silent when the re-listed folders come back
+    /// unchanged, and the highlight must still follow the selection.
     fn reload_listings(&mut self, cx: &mut Context<Self>) {
+        let selected_before = self.selected.clone();
+        if let Some(selected) = self.selected.clone() {
+            let mut candidate = selected;
+            loop {
+                if candidate == self.root {
+                    self.selected = None;
+                    break;
+                }
+                let Some(parent) = self.parent(&candidate) else {
+                    self.selected = None;
+                    break;
+                };
+                if parent == self.root || self.expanded.contains(&parent) {
+                    self.selected = Some(candidate);
+                    break;
+                }
+                candidate = parent;
+            }
+        }
+        if self.selected != selected_before {
+            cx.notify();
+        }
+        self.children
+            .retain(|dir, _| dir == &self.root || self.expanded.contains(dir));
         let mut dirs: Vec<PathBuf> = self.expanded.iter().cloned().collect();
         dirs.push(self.root.clone());
         if self.there.is_none() {
@@ -3582,6 +3613,195 @@ mod remote_tests {
         assert_eq!(rows(&tree, cx), vec![second.join("two.rs")]);
         tree.update(cx, |tree, cx| tree.follow_files(None, cx));
         assert_eq!(rows(&tree, cx), here, "as it was left");
+        let _ = std::fs::remove_dir_all(&local);
+    }
+
+    /// A folder expanded once, then collapsed, must not serve its stale
+    /// cached listing after a refresh: a file added outside while it was
+    /// closed appears when it is opened again (#1305).
+    #[gpui::test]
+    fn a_collapsed_folder_relists_on_expand_after_refresh(cx: &mut TestAppContext) {
+        let local = scratch("stale-collapsed");
+        std::fs::create_dir_all(local.join("docs")).unwrap();
+        std::fs::write(local.join("docs/old.txt"), "x").unwrap();
+        std::fs::write(local.join("top.txt"), "x").unwrap();
+        let (tree, cx) = open_tree(local.clone(), cx);
+        let docs = local.join("docs");
+        assert_eq!(rows(&tree, cx), vec![docs.clone(), local.join("top.txt")]);
+        cx.update(|_, cx| tree.update(cx, |tree, cx| tree.toggle_dir(&docs, cx)));
+        assert_eq!(
+            rows(&tree, cx),
+            vec![docs.clone(), docs.join("old.txt"), local.join("top.txt")]
+        );
+        // Collapse it, add a file outside the app, then refresh.
+        cx.update(|_, cx| tree.update(cx, |tree, cx| tree.toggle_dir(&docs, cx)));
+        assert_eq!(rows(&tree, cx), vec![docs.clone(), local.join("top.txt")]);
+        std::fs::write(docs.join("new.txt"), "x").unwrap();
+        tree.update(cx, |tree, cx| tree.refresh(cx));
+        assert_eq!(
+            rows(&tree, cx),
+            vec![docs.clone(), local.join("top.txt")],
+            "still collapsed after the refresh"
+        );
+        // Opening it again lists the folder as it is now.
+        cx.update(|_, cx| tree.update(cx, |tree, cx| tree.toggle_dir(&docs, cx)));
+        assert_eq!(
+            rows(&tree, cx),
+            vec![
+                docs.clone(),
+                docs.join("new.txt"),
+                docs.join("old.txt"),
+                local.join("top.txt"),
+            ],
+            "the file added outside shows after refresh and expand"
+        );
+        let _ = std::fs::remove_dir_all(&local);
+    }
+
+    /// An expanded folder still reloads on refresh, showing a file added
+    /// outside while it stayed open.
+    #[gpui::test]
+    fn an_expanded_folder_reloads_on_refresh(cx: &mut TestAppContext) {
+        let local = scratch("stale-expanded");
+        std::fs::create_dir_all(local.join("docs")).unwrap();
+        std::fs::write(local.join("docs/old.txt"), "x").unwrap();
+        std::fs::write(local.join("top.txt"), "x").unwrap();
+        let (tree, cx) = open_tree(local.clone(), cx);
+        let docs = local.join("docs");
+        cx.update(|_, cx| tree.update(cx, |tree, cx| tree.toggle_dir(&docs, cx)));
+        assert_eq!(
+            rows(&tree, cx),
+            vec![docs.clone(), docs.join("old.txt"), local.join("top.txt")]
+        );
+        std::fs::write(docs.join("new.txt"), "x").unwrap();
+        tree.update(cx, |tree, cx| tree.refresh(cx));
+        assert_eq!(
+            rows(&tree, cx),
+            vec![
+                docs.clone(),
+                docs.join("new.txt"),
+                docs.join("old.txt"),
+                local.join("top.txt"),
+            ],
+            "the open folder re-reads on refresh"
+        );
+        let _ = std::fs::remove_dir_all(&local);
+    }
+
+    /// A folder never opened loads as it is on its first expand.
+    #[gpui::test]
+    fn a_never_opened_folder_loads_on_first_expand(cx: &mut TestAppContext) {
+        let local = scratch("stale-never");
+        std::fs::create_dir_all(local.join("docs")).unwrap();
+        std::fs::write(local.join("docs/old.txt"), "x").unwrap();
+        std::fs::write(local.join("top.txt"), "x").unwrap();
+        let (tree, cx) = open_tree(local.clone(), cx);
+        let docs = local.join("docs");
+        std::fs::write(docs.join("new.txt"), "x").unwrap();
+        cx.update(|_, cx| tree.update(cx, |tree, cx| tree.toggle_dir(&docs, cx)));
+        assert_eq!(
+            rows(&tree, cx),
+            vec![
+                docs.clone(),
+                docs.join("new.txt"),
+                docs.join("old.txt"),
+                local.join("top.txt"),
+            ],
+            "the first expand lists the folder as it is now"
+        );
+        let _ = std::fs::remove_dir_all(&local);
+    }
+
+    /// Selecting a file, collapsing every folder and refreshing must keep
+    /// the selection on a folder that still shows: the collapsed folder's
+    /// listing is dropped, so the file no longer resolves, and New File
+    /// would otherwise draft in the root instead of that folder.
+    #[gpui::test]
+    fn selection_moves_to_its_folder_when_collapse_and_refresh_drop_its_listing(
+        cx: &mut TestAppContext,
+    ) {
+        let local = scratch("stale-selected");
+        std::fs::create_dir_all(local.join("docs")).unwrap();
+        std::fs::write(local.join("docs/old.txt"), "x").unwrap();
+        std::fs::write(local.join("top.txt"), "x").unwrap();
+        let (tree, cx) = open_tree(local.clone(), cx);
+        let docs = local.join("docs");
+        cx.update(|_, cx| tree.update(cx, |tree, cx| tree.toggle_dir(&docs, cx)));
+        tree.update(cx, |tree, _| tree.selected = Some(docs.join("old.txt")));
+        tree.update(cx, |tree, cx| tree.collapse_all(cx));
+        assert_eq!(rows(&tree, cx), vec![docs.clone(), local.join("top.txt")]);
+        std::fs::write(docs.join("new.txt"), "x").unwrap();
+        tree.update(cx, |tree, cx| tree.refresh(cx));
+        let (selected, target) =
+            tree.read_with(cx, |tree, _| (tree.selected.clone(), tree.target()));
+        assert_eq!(
+            selected,
+            Some(docs.clone()),
+            "the selection stays on a shown folder"
+        );
+        assert_eq!(
+            target,
+            (docs.clone(), true),
+            "actions apply to that folder, not the root"
+        );
+        // New File drafts in that folder, and opening it lists it fresh.
+        cx.update(|window, cx| tree.update(cx, |tree, cx| tree.new_file(&NewFile, window, cx)));
+        let draft_dir = tree.read_with(cx, |tree, _| {
+            match tree.editing.as_ref().map(|e| &e.target) {
+                Some(super::EditTarget::New { dir, .. }) => Some(dir.clone()),
+                _ => None,
+            }
+        });
+        assert_eq!(draft_dir, Some(docs.clone()), "the new file drafts in docs");
+        assert!(
+            rows(&tree, cx).contains(&docs.join("new.txt")),
+            "reopening docs lists the file added outside"
+        );
+        let _ = std::fs::remove_dir_all(&local);
+    }
+
+    /// Reconciliation that moves (or clears) the selection on reload must
+    /// notify once even when the re-listed folders are unchanged, so the
+    /// highlight follows the selection instead of waiting for a listing
+    /// change `apply_listings` would report; an unchanged selection stays
+    /// silent.
+    #[gpui::test]
+    fn selection_reconciliation_on_reload_notifies_when_listings_unchanged(
+        cx: &mut TestAppContext,
+    ) {
+        let local = scratch("selected-notify");
+        std::fs::create_dir_all(local.join("docs")).unwrap();
+        std::fs::write(local.join("docs/old.txt"), "x").unwrap();
+        std::fs::write(local.join("top.txt"), "x").unwrap();
+        let (tree, cx) = open_tree(local.clone(), cx);
+        let docs = local.join("docs");
+        cx.update(|_, cx| tree.update(cx, |tree, cx| tree.toggle_dir(&docs, cx)));
+        tree.update(cx, |tree, _| tree.selected = Some(docs.join("old.txt")));
+        tree.update(cx, |tree, cx| tree.collapse_all(cx));
+        cx.run_until_parked();
+        let notified = Rc::new(std::cell::Cell::new(0usize));
+        let seen = notified.clone();
+        let _observer = cx.update(|cx| cx.observe(&tree, move |_, _| seen.set(seen.get() + 1)));
+        // docs/old.txt -> docs, with the root listing unchanged.
+        tree.update(cx, |tree, cx| tree.reload_listings(cx));
+        cx.run_until_parked();
+        assert_eq!(
+            tree.read_with(cx, |tree, _| tree.selected.clone()),
+            Some(docs.clone())
+        );
+        assert_eq!(notified.get(), 1, "reconciliation notifies once");
+        // An unchanged selection stays silent.
+        notified.set(0);
+        tree.update(cx, |tree, cx| tree.reload_listings(cx));
+        cx.run_until_parked();
+        assert_eq!(notified.get(), 0, "unchanged selection stays silent");
+        // The branch that clears the selection notifies too.
+        tree.update(cx, |tree, _| tree.selected = Some(local.clone()));
+        notified.set(0);
+        tree.update(cx, |tree, cx| tree.reload_listings(cx));
+        cx.run_until_parked();
+        assert_eq!(tree.read_with(cx, |tree, _| tree.selected.clone()), None);
+        assert_eq!(notified.get(), 1, "clearing the selection notifies");
         let _ = std::fs::remove_dir_all(&local);
     }
 }
