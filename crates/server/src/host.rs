@@ -233,7 +233,12 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
     paths.create()?;
     // Keep the lock file stable: the OS releases its lock when the last
     // holder closes it, including after an unexpected process exit.
-    let ownership = Arc::new(local::InstanceLock::acquire(paths)?);
+    let instance = saved::new_id();
+    let ownership = Arc::new(local::InstanceLock::acquire_for_server(
+        paths,
+        &instance,
+        &options.args(),
+    )?);
     // An older server may not participate in the lock but can still answer.
     // Check without publishing our endpoint before fallible initialization.
     local::ensure_available(paths)?;
@@ -303,7 +308,7 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
             error: None,
         }),
         role: Mutex::new(Role::load(&paths.dir)),
-        instance: saved::new_id(),
+        instance,
         hub: Mutex::default(),
         #[cfg(unix)]
         terminals,
