@@ -120,6 +120,11 @@ impl PathLookup {
 fn probe_path(span: paths::SpanPath) -> Option<Found> {
     let meta = std::fs::metadata(&span.path).ok()?;
     let dir = meta.is_dir();
+    // As in a link's probe: a FIFO or other special file never becomes a
+    // path span (reading one in the viewer would block).
+    if !dir && !meta.is_file() {
+        return None;
+    }
     // Opening a symlink opens its target: its name has to pass too.
     let system_open = !executable(&meta)
         && safe_to_open(&span.path, dir)
