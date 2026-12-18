@@ -3,7 +3,8 @@
 //! empty, per-repository error and retry states.
 
 use gentle_core::git::github::{
-    Comment, Issue, IssueDetail, PullRequest, PullRequestDetail, RunFilter, WorkflowRun,
+    Comment, Issue, IssueDetail, PullRequest, PullRequestDetail, RunDetail, RunFilter, RunJob,
+    RunStep, WorkflowRun,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::spinner::Spinner;
@@ -182,6 +183,25 @@ fn check_chips(cx: &App, checks: &gentle_core::git::github::ChecksSummary) -> Ve
     ]
 }
 
+fn run_state_chips(status: &str, conclusion: &str) -> Vec<Div> {
+    let mut chips = Vec::new();
+    let status = status.trim();
+    if !status.is_empty() {
+        chips.push(ui::chip(status.to_string(), tone_color(status_tone(status, ""))).flex_none());
+    }
+    let conclusion = conclusion.trim();
+    if !conclusion.is_empty() {
+        chips.push(
+            ui::chip(
+                conclusion.to_string(),
+                tone_color(status_tone("", conclusion)),
+            )
+            .flex_none(),
+        );
+    }
+    chips
+}
+
 impl GithubView {
     fn render_sections(&self, cx: &mut Context<Self>) -> AnyElement {
         let issues = self
@@ -199,7 +219,7 @@ impl GithubView {
             .iter()
             .enumerate()
             .filter(|(_, run)| self.run_filter.matches(run))
-            .map(|(index, run)| run_row(index, run))
+            .map(|(index, run)| self.run_row(index, run, cx))
             .collect::<Vec<AnyElement>>();
         let (issues_empty, pulls_empty) = match self.filter {
             Filter::Open => (
@@ -532,6 +552,113 @@ impl GithubView {
             .into_any_element()
     }
 
+    fn run_row(&self, index: usize, run: &WorkflowRun, cx: &mut Context<Self>) -> AnyElement {
+        let status = status_label(run);
+        let color = tone_color(status_tone(&run.status, &run.conclusion));
+        let updated = short_updated_at(&run.updated_at);
+        let id = run.id;
+        let selected = id != 0 && self.selected == Some(Item::Run(id));
+        v_flex()
+            .id(("github-run-row", index))
+            .min_w_0()
+            .px_2()
+            .py_1p5()
+            .gap_1()
+            .rounded_lg()
+            .bg(ui::surface())
+            .when(selected, |d| d.bg(ui::raised()))
+            .when(!selected, |d| d.hover(|d| d.bg(ui::surface_hover())))
+            .cursor_pointer()
+            .role(Role::ListBoxOption)
+            .aria_label(run.title.clone())
+            .aria_selected(selected)
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                this.focus.focus(window, cx);
+                if id == 0 {
+                    this.selected = None;
+                } else {
+                    this.selected = Some(Item::Run(id));
+                    if event.click_count() > 1 {
+                        this.open_detail(Item::Run(id), cx);
+                    }
+                }
+                cx.notify();
+            }))
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        Icon::new(IconName::Workflow)
+                            .xsmall()
+                            .text_color(ui::info())
+                            .flex_none(),
+                    )
+                    .child(
+                        truncated_text(("github-run-workflow", index), run.workflow.clone())
+                            .flex_1()
+                            .text_sm()
+                            .text_color(ui::fg()),
+                    )
+                    .when(!status.is_empty(), |d| {
+                        d.child(ui::chip(status.clone(), color).flex_none())
+                    }),
+            )
+            .when(!run.title.is_empty(), |d| {
+                d.child(
+                    truncated_text(("github-run-title", index), run.title.clone())
+                        .text_xs()
+                        .text_color(ui::muted()),
+                )
+            })
+            .when(!run.branch.is_empty() || !updated.is_empty(), |d| {
+                d.child(
+                    h_flex()
+                        .min_w_0()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .when(!run.branch.is_empty(), |d| {
+                            d.child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        Icon::new(IconName::GitBranch)
+                                            .xsmall()
+                                            .text_color(ui::faint()),
+                                    )
+                                    .child(
+                                        truncated_text(
+                                            ("github-run-branch", index),
+                                            run.branch.clone(),
+                                        )
+                                        .flex_1()
+                                        .font_family(ui::mono())
+                                        .text_size(ui::code_rems(11.))
+                                        .text_color(ui::muted()),
+                                    ),
+                            )
+                        })
+                        .when(!updated.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .font_family(ui::mono())
+                                    .text_size(ui::code_rems(11.))
+                                    .text_color(ui::faint())
+                                    .child(updated),
+                            )
+                        }),
+                )
+            })
+            .test_support()
+            .into_any_element()
+    }
+
     fn render_detail(&self, state: &DetailState, cx: &mut Context<Self>) -> AnyElement {
         let item = state.item();
         let back = language::text(cx, "github.detail.back");
@@ -617,6 +744,7 @@ impl GithubView {
                 let content: AnyElement = match body.as_ref() {
                     DetailBody::Issue(detail) => issue_detail_body(detail, cx),
                     DetailBody::PullRequest(detail) => pull_request_detail_body(detail, cx),
+                    DetailBody::Run(detail) => run_detail_body(detail, cx),
                 };
                 v_flex()
                     .id("github-detail-body")
@@ -924,11 +1052,143 @@ fn pull_request_detail_body(detail: &PullRequestDetail, cx: &App) -> AnyElement 
         .into_any_element()
 }
 
-fn run_row(index: usize, run: &WorkflowRun) -> AnyElement {
-    let status = status_label(run);
-    let color = tone_color(status_tone(&run.status, &run.conclusion));
-    let updated = short_updated_at(&run.updated_at);
+fn run_detail_body(detail: &RunDetail, cx: &App) -> AnyElement {
+    let workflow = detail.workflow.trim().to_string();
+    let title = detail.title.trim().to_string();
+    let branch = detail.branch.trim().to_string();
+    let event = detail.event.trim().to_string();
+    let created = short_updated_at(&detail.created_at);
+    let updated = short_updated_at(&detail.updated_at);
+    let mut times = Vec::new();
+    if !created.is_empty() {
+        times.push(format!(
+            "{} {created}",
+            language::text(cx, "github.detail.created")
+        ));
+    }
+    if !updated.is_empty() {
+        times.push(format!(
+            "{} {updated}",
+            language::text(cx, "github.detail.updated")
+        ));
+    }
+    let times = times.join(" · ");
     v_flex()
+        .min_w_0()
+        .gap_3()
+        .when(!workflow.is_empty(), |d| {
+            d.child(
+                h_flex()
+                    .min_w_0()
+                    .items_center()
+                    .gap_1()
+                    .child(Icon::new(IconName::Workflow).small().text_color(ui::info()))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ui::info())
+                            .child(workflow),
+                    ),
+            )
+        })
+        .when(!title.is_empty(), |d| d.child(detail_title(&title)))
+        .child(
+            h_flex()
+                .flex_wrap()
+                .min_w_0()
+                .items_center()
+                .gap_1p5()
+                .text_xs()
+                .children(run_state_chips(&detail.status, &detail.conclusion))
+                .when(!times.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .font_family(ui::mono())
+                            .text_size(ui::code_rems(11.))
+                            .text_color(ui::faint())
+                            .child(times),
+                    )
+                }),
+        )
+        .when(!event.is_empty(), |d| {
+            d.child(
+                h_flex()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .child(ui::section_label(language::text(
+                        cx,
+                        "github.detail.run.event",
+                    )))
+                    .child(ui::chip(event, ui::purple())),
+            )
+        })
+        .when(!branch.is_empty(), |d| {
+            d.child(
+                v_flex()
+                    .min_w_0()
+                    .gap_1()
+                    .child(ui::section_label(language::text(
+                        cx,
+                        "github.detail.run.branch",
+                    )))
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .items_start()
+                            .gap_1()
+                            .child(
+                                Icon::new(IconName::GitBranch)
+                                    .xsmall()
+                                    .text_color(ui::faint()),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .font_family(ui::mono())
+                                    .text_size(ui::code_rems(11.))
+                                    .text_color(ui::fg())
+                                    .child(branch),
+                            ),
+                    ),
+            )
+        })
+        .child(
+            v_flex()
+                .min_w_0()
+                .gap_2()
+                .child(ui::section_label(language::text(
+                    cx,
+                    "github.detail.run.jobs",
+                )))
+                .when(detail.jobs.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .text_sm()
+                            .text_color(ui::muted())
+                            .child(language::text(cx, "github.detail.run.empty_jobs")),
+                    )
+                })
+                .children(
+                    detail
+                        .jobs
+                        .iter()
+                        .enumerate()
+                        .map(|(index, job)| run_job_card(index, job, cx)),
+                ),
+        )
+        .into_any_element()
+}
+
+fn run_job_card(index: usize, job: &RunJob, cx: &App) -> AnyElement {
+    v_flex()
+        .id(("github-run-job", index))
         .min_w_0()
         .px_2()
         .py_1p5()
@@ -937,75 +1197,72 @@ fn run_row(index: usize, run: &WorkflowRun) -> AnyElement {
         .bg(ui::surface())
         .child(
             h_flex()
+                .flex_wrap()
                 .min_w_0()
                 .items_center()
                 .gap_1p5()
                 .child(
-                    Icon::new(IconName::Workflow)
-                        .xsmall()
-                        .text_color(ui::info())
-                        .flex_none(),
-                )
-                .child(
-                    truncated_text(("github-run-workflow", index), run.workflow.clone())
+                    div()
                         .flex_1()
-                        .text_sm()
-                        .text_color(ui::fg()),
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ui::fg())
+                        .child(job.name.clone()),
                 )
-                .when(!status.is_empty(), |d| {
-                    d.child(ui::chip(status.clone(), color).flex_none())
-                }),
+                .children(run_state_chips(&job.status, &job.conclusion)),
         )
-        .when(!run.title.is_empty(), |d| {
+        .when(!job.steps.is_empty(), |d| {
             d.child(
-                truncated_text(("github-run-title", index), run.title.clone())
-                    .text_xs()
-                    .text_color(ui::muted()),
-            )
-        })
-        .when(!run.branch.is_empty() || !updated.is_empty(), |d| {
-            d.child(
-                h_flex()
+                v_flex()
                     .min_w_0()
-                    .items_center()
-                    .gap_2()
-                    .text_xs()
-                    .when(!run.branch.is_empty(), |d| {
-                        d.child(
-                            h_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    Icon::new(IconName::GitBranch)
-                                        .xsmall()
-                                        .text_color(ui::faint()),
-                                )
-                                .child(
-                                    truncated_text(
-                                        ("github-run-branch", index),
-                                        run.branch.clone(),
-                                    )
-                                    .flex_1()
-                                    .font_family(ui::mono())
-                                    .text_size(ui::code_rems(11.))
-                                    .text_color(ui::muted()),
-                                ),
-                        )
-                    })
-                    .when(!updated.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .flex_none()
-                                .font_family(ui::mono())
-                                .text_size(ui::code_rems(11.))
-                                .text_color(ui::faint())
-                                .child(updated),
-                        )
-                    }),
+                    .gap_1()
+                    .pt_1()
+                    .child(ui::section_label(language::text(
+                        cx,
+                        "github.detail.run.steps",
+                    )))
+                    .children(
+                        job.steps
+                            .iter()
+                            .enumerate()
+                            .map(|(step_index, step)| run_step_row(index, step_index, step)),
+                    ),
             )
         })
+        .into_any_element()
+}
+
+fn run_step_row(job_index: usize, step_index: usize, step: &RunStep) -> AnyElement {
+    v_flex()
+        .id((
+            "github-run-step",
+            (job_index.saturating_mul(1024) + step_index) as u64,
+        ))
+        .min_w_0()
+        .px_1p5()
+        .py_1()
+        .gap_0p5()
+        .rounded_md()
+        .bg(ui::well())
+        .child(
+            h_flex()
+                .flex_wrap()
+                .min_w_0()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(ui::muted())
+                        .child(step.name.clone()),
+                )
+                .children(run_state_chips(&step.status, &step.conclusion)),
+        )
         .into_any_element()
 }
 
@@ -1175,6 +1432,7 @@ mod tests {
     #[test]
     fn github_run_status_prefers_conclusion_and_names_its_tone() {
         let mut run = WorkflowRun {
+            id: 1,
             workflow: "CI".into(),
             title: "Build".into(),
             branch: "main".into(),

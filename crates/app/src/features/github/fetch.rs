@@ -6,7 +6,7 @@
 use std::process::Stdio;
 
 use gentle_core::git::github::{
-    self, Issue, IssueDetail, PullRequest, PullRequestDetail, RepoSlug, WorkflowRun,
+    self, Issue, IssueDetail, PullRequest, PullRequestDetail, RepoSlug, RunDetail, WorkflowRun,
 };
 
 use super::Filter;
@@ -110,7 +110,7 @@ pub fn load(
                 "--limit",
                 "50",
                 "--json",
-                "workflowName,displayTitle,headBranch,status,conclusion,updatedAt",
+                "workflowName,displayTitle,headBranch,status,conclusion,updatedAt,databaseId",
             ],
             words,
         )?;
@@ -169,6 +169,29 @@ pub fn pull_request_detail(
         words,
     )?;
     github::parse_pull_request_detail(&json).map_err(|_| words.fetch_failed.clone())
+}
+
+/// One workflow run's full detail, with its event and its jobs and steps.
+pub fn run_detail(folder: &Folder, id: u64, words: &Words) -> Result<RunDetail, String> {
+    if id == 0 {
+        return Err(words.fetch_failed.clone());
+    }
+    let repo = repository(folder).ok_or_else(|| words.not_github.clone())?;
+    let slug = repo.to_string();
+    let id = id.to_string();
+    let json = run_gh(
+        &[
+            "run",
+            "view",
+            &id,
+            "-R",
+            &slug,
+            "--json",
+            "workflowName,displayTitle,headBranch,event,status,conclusion,createdAt,updatedAt,jobs",
+        ],
+        words,
+    )?;
+    github::parse_run_detail(&json).map_err(|_| words.fetch_failed.clone())
 }
 
 /// Runs `gh` with `args` read-only. Never prints or stores its stderr, which
