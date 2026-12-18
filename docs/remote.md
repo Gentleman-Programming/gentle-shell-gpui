@@ -280,8 +280,8 @@ Use this when `tailscale serve` isn't an option: a corporate VPN that conflicts 
 ```mermaid
 flowchart LR
   Phone -->|HTTPS| Access["Cloudflare Access"]
-  Access --> Proxy["your reverse proxy, 192.168.1.2"]
-  Proxy -->|HTTP + identity header| Web["host server, 192.168.1.10:47472"]
+  Access --> Proxy["your reverse proxy, on the host"]
+  Proxy -->|HTTP over loopback + identity header| Web["host server, 127.0.0.1:47472"]
   Web --> Hub
 ```
 
@@ -295,7 +295,7 @@ The options, for `gentle-shell-server run` (also `start` and `install`):
 | `--web-owner=LOGIN` | The login that header must carry. |
 | `--web-host=NAME` | The name your proxy serves it as, let in as `Host`, without scheme or port. |
 
-The same five are in Configuration → Remote access → Phone access, under **Behind your own proxy** (bind address, trusted proxies separated by commas, identity header, owner, public host, **Save**). The app checks them before sending, and the server saves them in `<server state>/web.json`. That file is where they live: `install` writes the `--web` switch and port and the five options it is given there, and leaves all of them out of the service's command line (`--web-local` and the tailnet options stay on it), so the service reads `web.json` each time it starts and a change made later in the app (other proxy settings, Phone access switched off, another port) survives a restart. `start` passes them to the server it starts, which writes them to `web.json` once it owns the server's state, so of two `start`s at the same time only the one whose server runs keeps its settings; when a server already answers, `start` changes nothing and, when any of them was given (`--web-local` alone isn't), says so on stderr: `a server is already running here; its phone access settings were not changed: change them in Desktop, or stop it and start again`. `run` with any of the five options replaces what is saved once `web.json` is written; when it can't be, Phone access doesn't serve, the page and stderr say `could not save the phone access settings: <why>`, the file is left as it was, and saving the same settings again in the app tries again. If `web.json` can't be written when the app saves, nothing changes: the previous settings stay, the page shows the error, and saving again tries again. A `web.json` with no proxy settings (or none at all) means the default. Saved proxy settings that can't be read or don't pass the rules below are not swapped for the default: Phone access doesn't serve, `--web-local` included, and the page and stderr say `phone access: the saved proxy settings are invalid: <why>; save them again or remove web.json`. Until then only new proxy settings are taken (switching it or changing its port waits, and the file is left as it is); saving valid ones in the app, or giving the options to `run`, `start` or `install`, clears the error and serves (`install --web` without them fails with that message instead, before it stops a running server or sets anything up). Changing them while Phone access serves restarts its listener with the new settings; the secret path prefix stays. When an identity header is set, the page shows the address your proxy must forward to, `http://<bind address>:<port>/<prefix>/` (an IPv6 address in brackets), instead of the `tailscale serve` command.
+The same five are in Configuration → Remote access → Phone access, under **Behind your own proxy** (bind address, trusted proxies separated by commas, identity header, owner, public host, **Save**). The app checks them before sending, and the server saves them in `<server state>/web.json`. That file is where they live: `install` writes the `--web` switch and port and the five options it is given there (before it stops a server running here, and again once that server stopped, so nothing it wrote meanwhile wins; if that second write fails, `install` says the server was stopped and the settings couldn't be saved), and leaves all of them out of the service's command line (`--web-local` and the tailnet options stay on it), so the service reads `web.json` each time it starts and a change made later in the app (other proxy settings, Phone access switched off, another port) survives a restart. A service installed by an earlier `gentle-shell-server` still has `--web` and any of the five options on its command line, and they replace what `web.json` says each time it starts: reinstall it once (`gentle-shell-server install …`). `start` passes them to the server it starts, which writes them to `web.json` once it owns the server's state, so of two `start`s at the same time only the one whose server runs keeps its settings; when a server already answers, `start` changes nothing and, when any of them was given (`--web-local` alone isn't), says so on stderr: `a server is already running here; its phone access settings were not changed: change them in Desktop, or stop it and start again`. `run` with any of the five options replaces what is saved once `web.json` is written; when it can't be, Phone access doesn't serve, the page and stderr say `could not save the phone access settings: <why>`, the file is left as it was, and saving the same settings again in the app tries again. If `web.json` can't be written when the app saves, nothing changes: the previous settings stay, the page shows the error, and saving again tries again. A `web.json` with no proxy settings (or none at all) means the default. Saved proxy settings that can't be read or don't pass the rules below are not swapped for the default: Phone access doesn't serve, `--web-local` included, and the page and stderr say `phone access: the saved proxy settings are invalid: <why>; save them again or remove web.json`. Until then only new proxy settings are taken (switching it or changing its port waits, and the file is left as it is); saving valid ones in the app, or giving the options to `run`, `start` or `install`, clears the error and serves (`install --web` without them fails with that message instead, before it stops a running server or sets anything up). Changing them while Phone access serves restarts its listener with the new settings; the secret path prefix stays. When an identity header is set, the page shows the address your proxy must forward to, `http://<bind address>:<port>/<prefix>/` (an IPv6 address in brackets), instead of the `tailscale serve` command.
 
 The rules:
 
@@ -304,32 +304,31 @@ The rules:
 - Trusted proxies need an identity header and an owner, and the header and the owner go together: either one alone is refused.
 - A loopback bind (or none) needs no trusted proxy.
 
-**Recipe: Cloudflare Access and a reverse proxy.** Say the host is `192.168.1.10`, your proxy (a Caddy on a small box, `192.168.1.2`) is the only thing that talks to it, and the phone uses `phone.example.com`.
+**Recipe: Cloudflare Access and a reverse proxy.** Say your proxy (a Caddy) runs on the host itself and forwards to the server over loopback, and the phone uses `phone.example.com`. The hop from the proxy to the server is plain HTTP, so keep it on the host (another box needs an encrypted link, below).
 
 1. In Cloudflare Zero Trust, add a Self-hosted application on `phone.example.com`, with a policy that lets in only your e-mail. Cloudflare adds `Cf-Access-Authenticated-User-Email`, the signed-in e-mail, to what it forwards.
-2. On the host:
+2. On the host, with no bind address (loopback, which needs no trusted proxy):
    ```sh
-   gentle-shell-server install --web --web-bind=192.168.1.10 \
-     --web-trusted-proxy=192.168.1.2 \
+   gentle-shell-server install --web \
      --web-identity-header=Cf-Access-Authenticated-User-Email \
      --web-owner=me@example.com --web-host=phone.example.com
    ```
-3. On the proxy, forward the public address to the host under the secret prefix (the page and `gentle-shell-server phone-url` show it). In Caddy:
+3. In the proxy, forward the public address to the server under the secret prefix (the page and `gentle-shell-server phone-url` show it). In Caddy:
    ```caddyfile
    phone.example.com {
      handle /<prefix>/* {
-       reverse_proxy 192.168.1.10:47472
+       reverse_proxy 127.0.0.1:47472
      }
    }
    ```
-   That is, `https://phone.example.com/<prefix>/` goes to `http://192.168.1.10:47472/<prefix>/`. Cloudflare Access sets `Cf-Access-Authenticated-User-Email` on the requests it lets through, overwriting what the client sent, and Caddy passes it on.
+   That is, `https://phone.example.com/<prefix>/` goes to `http://127.0.0.1:47472/<prefix>/`. Cloudflare Access sets `Cf-Access-Authenticated-User-Email` on the requests it lets through, overwriting what the client sent, and Caddy passes it on.
 4. Make sure what reaches the proxy came through your Cloudflare zone, not just through Cloudflare. Either:
-   - **A `cloudflared` tunnel (preferred).** Run `cloudflared` on the proxy's box, with a tunnel whose public hostname `phone.example.com` goes to Caddy on that box's loopback (`http://127.0.0.1:80`). This site block replaces step 3's: give it as `http://phone.example.com` with `bind 127.0.0.1` and the same `handle /<prefix>/*`, so it listens only there, and open no port to the internet: the tunnel connects out, and only it reaches the proxy.
+   - **A `cloudflared` tunnel (preferred).** Run `cloudflared` on the host, with a tunnel whose public hostname `phone.example.com` goes to Caddy on the host's loopback (`http://127.0.0.1:80`). This site block replaces step 3's: give it as `http://phone.example.com` with `bind 127.0.0.1` and the same `handle /<prefix>/*`, so it listens only there, and open no port to the internet: the tunnel connects out, and from outside only it reaches the proxy; on the host itself, every local account can.
      ```caddyfile
      http://phone.example.com {
        bind 127.0.0.1
        handle /<prefix>/* {
-         reverse_proxy 192.168.1.10:47472
+         reverse_proxy 127.0.0.1:47472
        }
      }
      ```
@@ -346,6 +345,18 @@ The rules:
 
    A firewall that admits only Cloudflare's IP ranges is **not** enough. Those addresses are shared by every Cloudflare customer: someone with another zone can point it at your proxy's address and send requests through Cloudflare with `Host: phone.example.com` and their own `Cf-Access-Authenticated-User-Email: me@example.com`, and the firewall lets them in.
 5. `gentle-shell-server phone-url` prints `https://phone.example.com/<prefix>/`. Open it on the phone, sign in at Cloudflare, add it to the home screen and switch **Notify this phone** on.
+
+**The proxy on another box.** The hop from the proxy to the server carries the secret prefix, the identity header and every request and answer in plain HTTP. Put the proxy on another box only when that hop goes over an encrypted link you control, never across a network others can read (a shared LAN, Wi-Fi):
+
+- **WireGuard.** Say the host is `10.8.0.10` and the proxy's box `10.8.0.2` on a WireGuard link between them. Bind to the host's WireGuard address and trust only the proxy's:
+  ```sh
+  gentle-shell-server install --web --web-bind=10.8.0.10 \
+    --web-trusted-proxy=10.8.0.2 \
+    --web-identity-header=Cf-Access-Authenticated-User-Email \
+    --web-owner=me@example.com --web-host=phone.example.com
+  ```
+  and in step 3, `reverse_proxy 10.8.0.10:47472`.
+- **An SSH tunnel.** On the proxy's box, `ssh -N -L 127.0.0.1:47472:127.0.0.1:47472 <host>` carries that box's loopback port to the host's. Install as in step 2 (the server sees the tunnel as a loopback peer) and keep step 3's `reverse_proxy 127.0.0.1:47472`. The tunnel's end listens on the proxy box's loopback, so every local account there can reach it too.
 
 **Recipe: a host tagged in Tailscale.** A tagged machine has no owner in Tailscale, so the default refuses everyone (`this machine is tagged in Tailscale, so it has no owner to let in`). `tailscale serve` can still be the proxy: name its header and your login, on the default loopback bind.
 
@@ -369,6 +380,8 @@ Web Push works as before, with any publicly trusted certificate on the proxy (Cl
 **Read this before you rely on it.**
 
 - The server believes the identity header: whoever can send it as the owner is the owner. So the proxy must remove the header from what clients send and set it itself from the identity layer's answer; a proxy that passes a client's own value through hands Phone access to anyone who can reach it.
+- The hop from the proxy to the server is plain HTTP: the prefix, the identity header and every request cross it readable. Keep it off any network others can read: put the proxy on the host and forward over loopback, or carry the hop over an encrypted link you control (WireGuard, an SSH tunnel). Listening on a Unix socket instead is planned (#918).
+- A proxy that listens on loopback (on the host, Caddy behind `cloudflared`, an SSH tunnel's end) can be reached by every account on that machine: any process there, another account's included, can connect to it and forge the identity header. Use a machine that only you log in to.
 - The proxy must be the only way in. Keep `--web-trusted-proxy` as narrow as you can (the proxy's own address, not its whole network), and let nothing else on that network reach the bind address: any machine inside a trusted range that connects directly can claim to be the owner.
 - A proxy in Docker reaches the server from its container's address, not loopback. Trust only that container's address (give it a fixed one), not the whole Docker network: any other container on it could claim to be the owner.
 - The proxy must keep the public `Host` (`phone.example.com`). Caddy does by default; nginx needs `proxy_set_header Host $host;`. Otherwise pages load but every `POST` gets 403 (`phone access answers only its own pages`), or, forwarding to an address other than loopback, every request does.
