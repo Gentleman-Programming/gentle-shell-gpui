@@ -90,14 +90,16 @@ grep -qxF "gentle-shell $carried" <<<"$version" \
 npm_env=()
 for entry in "${sandbox[@]}"; do [[ "$entry" == npm_config_cache=* ]] || npm_env+=("$entry"); done
 npm_prefix="$(native "$work/npm-global")" npm_cache="$(native "$work/npm-cache")"
-npm_says="$(env -i "${npm_env[@]}" GENTLE_SHELL_NPM_DIR="$(native "$work")/" \
+# Both npm checks run from an empty project folder, so no .npmrc in the
+# caller's working folder (npm reads a project's config) changes their answer.
+mkdir "$work/project"
+npm_says="$(cd "$work/project" && env -i "${npm_env[@]}" GENTLE_SHELL_NPM_DIR="$(native "$work")/" \
   "$node" "$(native "$npm_cli")" config get prefix cache | tr -d '\r')" || npm_says=""
 [[ "$npm_says" == "prefix=$npm_prefix"$'\n'"cache=$npm_cache" ]] \
   || { echo "the embedded npm does not take its prefix and cache from GENTLE_SHELL_NPM_DIR: $npm_says" >&2; exit 1; }
 # Run without the app (the variables unset, e.g. by hand), from a project
 # folder: its prefix and cache fall back to the user's home folder, never to
 # the project (a literal `${...}` folder there) nor inside <shell-dir>.
-mkdir "$work/project"
 npm_unset="$(cd "$work/project" && env -i "${npm_env[@]}" \
   "$node" "$(native "$npm_cli")" config get prefix cache | tr -d '\r')" || npm_unset=""
 npm_home="$(native "$work/home")"

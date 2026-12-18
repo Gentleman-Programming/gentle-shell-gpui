@@ -83,7 +83,7 @@ The app icon (the Gentle Shell pixel rose) lives in `packaging/icons/`. `generat
 
 Build packages locally:
 
-- macOS: `packaging/macos/bundle.sh aarch64-apple-darwin 0.1.0` → `dist/Gentle Shell.app`, `dist/gentle-shell-gpui-0.1.0-macos-aarch64.zip` and `.dmg` (`x86_64-apple-darwin` for Intel; it cross-compiles from Apple silicon). `GENTLE_BIN=<path>` packages an existing build instead.
+- macOS: `packaging/macos/bundle.sh aarch64-apple-darwin 0.1.0` → `dist/Gentle Shell.app`, `dist/gentle-shell-gpui-0.1.0-macos-aarch64.zip` and `.dmg` (`x86_64-apple-darwin` for Intel). `GENTLE_BIN=<path>` packages an existing build instead. Without `GENTLE_SHELL_DIR` the script builds the embedded Gentle Shell (`shell/`) with `packaging/shell/build.sh`, which runs only on the target's own OS and architecture, so the Intel package needs an Intel Mac; on Apple silicon the Rust binaries cross-compile, but the payload must be built on an Intel Mac and passed as `GENTLE_SHELL_DIR=<path to its shell/>`.
 - Linux: `packaging/linux/package.sh x86_64-unknown-linux-gnu 0.1.0` → `dist/gentle-shell-gpui-0.1.0-linux-x86_64.tar.gz`.
 - Windows: the icon and version info are embedded in the exe by `crates/app/build.rs`; the installer is `packaging/windows/installer.iss` (Inno Setup 6: `ISCC /DAppVersion=<v> /DSourceExe=<exe> /DOutputDir=dist /DIconFile=packaging\icons\icon.ico packaging\windows\installer.iss`).
 

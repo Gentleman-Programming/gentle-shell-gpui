@@ -73,10 +73,12 @@ jobs:
   # launcher only answers `--version` (never `--mode rpc`). It records the
   # tarball's SHA-256 as an output named after the target; `build` checks it
   # before unpacking. Its targets and outputs must match `build`'s matrix
-  # (packaging/shell/check-targets.sh, run by `version`). Every build leg waits
-  # for all of its legs (a job's outputs are only known once its whole matrix
-  # ends); re-running a failed leg and the 7-day artifacts: docs/development.md.
+  # (packaging/shell/check-targets.sh, run by `version`), and it starts only
+  # once `version` passed. Every build leg waits for all of its legs (a job's
+  # outputs are only known once its whole matrix ends); re-running a failed
+  # leg and the 7-day artifacts: docs/development.md.
   shell:
+    needs: version
     permissions:
       contents: read
     strategy:
@@ -214,8 +216,9 @@ jobs:
           path: ${{ runner.temp }}/shell-download
       # shell/, the Gentle Shell every artifact carries, from the `shell` job:
       # its tarball must have the SHA-256 that job recorded, checked before
-      # anything in it is read. No npm or payload code runs here before the
-      # smoke test below (under `env -i`).
+      # anything in it is read. No npm or payload code runs in this job: the
+      # artifacts are uploaded as they were packaged, and `smoke` runs the
+      # payload from its own copy.
       - name: Embedded Gentle Shell
         shell: bash
         env:
@@ -268,23 +271,71 @@ jobs:
           # The headless server, for install.ps1 (same static CRT).
           & ./packaging/server/package.ps1 -Version $env:VERSION -Target "${{ matrix.target }}"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      # The shell/ each artifact ships, as people get it: from the signed macOS
-      # bundle (whose seal must cover it), and extracted from the Linux tarball
-      # and the Windows zip the in-app updater downloads.
+      - name: Check the macOS bundle's signature
+        if: runner.os == 'macOS'
+        run: codesign --verify --deep --strict "dist/Gentle Shell.app"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: asset-${{ matrix.target }}
+          path: |
+            dist/gentle-shell-gpui-${{ env.VERSION }}-*.zip
+            dist/gentle-shell-gpui-${{ env.VERSION }}-*.dmg
+            dist/gentle-shell-gpui-${{ env.VERSION }}-*.tar.gz
+            dist/gentle-shell-gpui-${{ env.VERSION }}-*-setup.exe
+            dist/gentle-shell-server-${{ env.VERSION }}-*.tar.gz
+            dist/gentle-shell-server-${{ env.VERSION }}-*.zip
+          if-no-files-found: error
+
+  # The shell/ each artifact ships, as people get it, checked in a job of its
+  # own: it runs the payload's Node, launcher, Engram and gentle-ai, so it
+  # must not share a file system with the files that get published. It
+  # downloads the artifacts `build` uploaded before any payload code ran (the
+  # ones `release` publishes, which `release` waits for this job to pass) and
+  # uploads nothing: the
+  # signed macOS bundle (whose seal must cover it) extracted from its zip,
+  # and the Linux tarball and the Windows zip the in-app updater downloads.
+  # Its targets must match `build`'s matrix (packaging/shell/check-targets.sh).
+  smoke:
+    needs: [version, build]
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: macos-latest
+            target: x86_64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: asset-${{ matrix.target }}
+          path: ${{ runner.temp }}/assets
       - name: Smoke-test the shipped Gentle Shell
         shell: bash
         run: |
+          assets="$RUNNER_TEMP/assets"
           check="$RUNNER_TEMP/shipped"
           rm -rf "$check" && mkdir -p "$check"
           # The one artifact of this leg matching <pattern>.
           one() {
-            local found=(dist/gentle-shell-gpui-"$VERSION"-$1)
-            [[ ${#found[@]} == 1 && -f "${found[0]}" ]] || { echo "expected one $1 in dist/: ${found[*]}" >&2; exit 1; }
+            local found=("$assets"/gentle-shell-gpui-"$VERSION"-$1)
+            [[ ${#found[@]} == 1 && -f "${found[0]}" ]] || { echo "expected one $1 in $assets: ${found[*]}" >&2; exit 1; }
             echo "${found[0]}"
           }
           case "$RUNNER_OS" in
             macOS)
-              codesign --verify --deep --strict "dist/Gentle Shell.app"
               artifact="$(one 'macos-*.zip')"
               ditto -x -k "$artifact" "$check"
               codesign --verify --deep --strict "$check/Gentle Shell.app"
@@ -302,17 +353,6 @@ jobs:
               ;;
           esac
           packaging/shell/smoke.sh "$shell"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: asset-${{ matrix.target }}
-          path: |
-            dist/gentle-shell-gpui-${{ env.VERSION }}-*.zip
-            dist/gentle-shell-gpui-${{ env.VERSION }}-*.dmg
-            dist/gentle-shell-gpui-${{ env.VERSION }}-*.tar.gz
-            dist/gentle-shell-gpui-${{ env.VERSION }}-*-setup.exe
-            dist/gentle-shell-server-${{ env.VERSION }}-*.tar.gz
-            dist/gentle-shell-server-${{ env.VERSION }}-*.zip
-          if-no-files-found: error
 
   # The headless server for Linux: static musl binaries, which run on any
   # distribution (glibc or musl, Alpine included), each built natively.
@@ -356,7 +396,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: [version, build, server-linux]
+    needs: [version, build, smoke, server-linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write

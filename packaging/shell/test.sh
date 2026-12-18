@@ -24,17 +24,22 @@
 #   this OS's tar gives back the same tree (names compared NFC-normalized on
 #   macOS, where bsdtar extracts them in NFD).
 # - tar-members.mjs itself, on tarballs no tar may read the same way: a bad
-#   header checksum, data after the end-of-archive blocks, GNU.sparse pax
+#   header checksum, data after the end-of-archive blocks (a whole block or
+#   a final partial one), GNU.sparse pax
 #   keys, a malformed pax record, a pax path and a GNU long name on one
 #   member, a pax size on a link and a truncated gzip stream each exit 66
-#   with the reason, and archive.sh unpack refuses them extracting nothing.
+#   with the reason, and archive.sh unpack refuses them extracting nothing;
+#   two spellings of one path (NFC and NFD, two letter cases) are listed
+#   twice under macOS's and Windows's rule (process.platform, set for the
+#   check) and not under Linux's, a hard link still names its target by its
+#   exact spelling there, and archive.sh applies this OS's rule.
 # - sandbox.sh: `sandboxed` passes exactly its allow-list (none of GITHUB_ENV,
 #   GITHUB_PATH, GITHUB_OUTPUT, GITHUB_STEP_SUMMARY, ACTIONS_*, tokens or npm
 #   and Node settings), and `same_fields` accepts the same fields in any order
 #   and formatting and rejects any other difference. The only other variables
 #   tolerated are the ones the OS adds to every process (os_injected).
-# - check-targets.sh accepts release.yml and fails on copies whose shell and
-#   build target lists differ.
+# - check-targets.sh accepts release.yml and fails on copies whose shell,
+#   build and smoke target lists differ.
 #
 # Scratch goes to a fresh `mktemp -d`, removed on exit.
 set -euo pipefail
@@ -45,6 +50,9 @@ command -v node >/dev/null 2>&1 || { echo "packaging/shell/test.sh needs node on
 node="$(command -v node)"
 windows=0
 command -v cygpath >/dev/null 2>&1 && windows=1
+platform_name=linux
+[[ "$(uname -s)" != Darwin ]] || platform_name=darwin
+[[ "$windows" == 0 ]] || platform_name=windows
 native() {
   if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else printf '%s\n' "$1"; fi
 }
@@ -66,7 +74,8 @@ sha256_of() {
 # entry). Names are UTF-8. MKTAR_UNAME sets every header's owner name;
 # MKTAR_MAGIC=v7 writes v7 headers (no magic); MKTAR_BADSUM=<name> stores a
 # wrong checksum in <name>'s header; MKTAR_TRAILER=1 writes a block of data
-# after the end-of-archive blocks; MKTAR_TRUNCATE=<n> drops the gzip
+# after the end-of-archive blocks; MKTAR_TAIL=<n> writes <n> nonzero bytes
+# there instead (less than a block); MKTAR_TRUNCATE=<n> drops the gzip
 # stream's last <n> bytes. The
 # entries go on stdin, never as arguments: Git Bash rewrites an argument such
 # as `l:shell/a=/etc/passwd` into a Windows path for a Windows program.
@@ -113,6 +122,7 @@ for (const entry of entries) {
 }
 blocks.push(Buffer.alloc(1024));
 if (process.env.MKTAR_TRAILER) blocks.push(Buffer.alloc(512, "x"));
+if (process.env.MKTAR_TAIL) blocks.push(Buffer.alloc(Number(process.env.MKTAR_TAIL), "x"));
 const gz = zlib.gzipSync(Buffer.concat(blocks));
 fs.writeFileSync(out, gz.subarray(0, gz.length - Number(process.env.MKTAR_TRUNCATE || 0)));' "$(native "$out")"
 }
@@ -429,12 +439,50 @@ unread_case() {
 # R3-003 of T7d's review.
 MKTAR_BADSUM=shell/x unread_case bad-checksum "a header with a bad checksum after 2 members" f:shell/x
 MKTAR_TRAILER=1 unread_case data-after-end "data after the end-of-archive block" f:shell/x
+# Less than a block after the end: still checked, byte by byte.
+MKTAR_TAIL=1 unread_case data-after-end-partial "data after the end-of-archive block" f:shell/x
+MKTAR_TAIL=511 unread_case data-after-end-511 "data after the end-of-archive block" f:shell/x
 unread_case gnu-sparse "a sparse member" x:GNU.sparse.major=1 f:shell/x
 unread_case pax-malformed "a malformed pax record" "X:99 path=shell/x" f:shell/x
 unread_case pax-and-long-name "a member named by both a pax header and a GNU long name" \
   x:path=shell/a L:shell/b f:shell/c
 unread_case pax-size-on-link "shell/a carries data but is not a regular file" x:size=5 l:shell/a=payload.json
 MKTAR_TRUNCATE=12 unread_case truncated-gzip "unexpected end of file" f:shell/x
+
+# Two spellings of one path where the archive is extracted: macOS (APFS)
+# and Windows (NTFS) open NFC and NFD, or two letter cases, as one file, so
+# there a second spelling is listed twice; Linux compares bytes. Each
+# platform's rule is checked here on every OS, through process.platform; a
+# hard link still names its target by its exact spelling.
+# dup_case <case> <platform> <exit> <stdout> <entry>...: tar-members.mjs on
+# a tarball of shell/, shell/payload.json and <entry>s, listed as tar would.
+dup_case() {
+  local name="$1" platform="$2" want="$3" reason="$4" file="$scratch/archives/$1-$2.tar.gz" code=0 said
+  shift 4
+  mktar "$file" d:shell/ f:shell/payload.json "$@"
+  said="$(printf '%s\n' shell/ shell/payload.json "${@#?:}" | sed 's/=.*//' \
+    | "$node" --import "data:text/javascript,Object.defineProperty(process,'platform',{value:'$platform'})" \
+      "$(native "$here/tar-members.mjs")" "$(native "$file")" 2>"$scratch/$name.checker.err")" || code=$?
+  if [[ "$code" == "$want" && "$said" == "$reason" ]]; then
+    pass "tar-members $name on $platform"
+  else
+    fail "tar-members $name on $platform: exit $code, said '$said', expected $want and '$reason'"
+    cat "$scratch/$name.checker.err" >&2
+  fi
+}
+for platform in darwin win32; do
+  dup_case duplicate-nfc-nfd "$platform" 64 "$cafe_nfd (listed twice)" "f:$cafe_nfc" "f:$cafe_nfd"
+  dup_case duplicate-case "$platform" 64 "shell/a (listed twice)" f:shell/A f:shell/a
+  dup_case hardlink-exact-name "$platform" 0 "" f:shell/x h:shell/y=shell/x
+done
+dup_case duplicate-nfc-nfd linux 0 "" "f:$cafe_nfc" "f:$cafe_nfd"
+dup_case duplicate-case linux 0 "" f:shell/A f:shell/a
+# And on this OS's own tar, through archive.sh.
+if [[ "$platform_name" == linux ]]; then
+  expect_unpacked duplicate-case-here d:shell/ f:shell/payload.json f:shell/A f:shell/a
+else
+  refused_archive duplicate-case-here "$links" "shell/a (listed twice)" f:shell/A f:shell/a
+fi
 
 mktar "$scratch/archives/shell-link.tar.gz" l:shell=. f:shell/payload.json
 expect_refused shell-link "$scratch/archives/shell-link.tar.gz" "$(sha256_of "$scratch/archives/shell-link.tar.gz")" \
@@ -562,7 +610,7 @@ targets_case() {
   awk "$2" "$workflow" >"$copy"
   if cmp -s "$copy" "$workflow"; then fail "check-targets $1: the edit changed nothing"; return; fi
   "$here/check-targets.sh" "$copy" >/dev/null 2>"$scratch/targets.err" || status=$?
-  if [[ "$status" == 1 ]] && grep -qF "the shell legs, their outputs and the build legs must name the same targets" "$scratch/targets.err"; then
+  if [[ "$status" == 1 ]] && grep -qF "the shell legs, their outputs, the build legs and the smoke legs must name the same targets" "$scratch/targets.err"; then
     pass "check-targets $1"
   else
     fail "check-targets $1: exit $status"; cat "$scratch/targets.err" >&2
@@ -573,6 +621,8 @@ targets_case build-leg-without-shell "$in_job"' job == "build:" && /target: x86_
 targets_case shell-leg-missing "$in_job"' job == "shell:" && /target: x86_64-pc-windows-msvc$/ { next } 1'
 targets_case output-missing "$in_job"' job == "shell:" && /^      x86_64-pc-windows-msvc: / { next } 1'
 targets_case output-reads-another "$in_job"' job == "shell:" && /^      x86_64-apple-darwin: / { sub(/outputs\[\047x86_64-apple-darwin/, "outputs[\047aarch64-apple-darwin") } 1'
+targets_case smoke-leg-missing "$in_job"' job == "smoke:" && /target: x86_64-pc-windows-msvc$/ { next } 1'
+targets_case smoke-leg-other "$in_job"' job == "smoke:" && /target: x86_64-unknown-linux-gnu$/ { sub(/x86_64-unknown-linux-gnu/, "aarch64-unknown-linux-gnu") } 1'
 targets_case build-leg-twice "$in_job"' { print } job == "build:" && /target: x86_64-unknown-linux-gnu$/ { print "          - os: ubuntu-24.04"; print "            target: x86_64-unknown-linux-gnu" }'
 
 if (( failures > 0 )); then

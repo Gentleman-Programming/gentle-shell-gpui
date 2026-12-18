@@ -121,9 +121,15 @@ begin
   // digits only, the separator after the folder required): never
   // {app}\shellcheck.exe or {app}\shell-tools\. {app} is compared as plain
   // text (it may hold [ ] or regex characters); only what follows its
-  // separator goes through -match.
+  // separator goes through -match. PowerShell reads the typographic single
+  // quotes (U+2018 to U+201B) as quotes too, so each is doubled like the
+  // ASCII one.
   Root := ExpandConstant('{app}');
   StringChangeEx(Root, '''', '''''', True);
+  StringChangeEx(Root, #8216, #8216#8216, True);
+  StringChangeEx(Root, #8217, #8217#8217, True);
+  StringChangeEx(Root, #8218, #8218#8218, True);
+  StringChangeEx(Root, #8219, #8219#8219, True);
   Command := '$r = ''' + Root + '''; ' +
     'Get-Process -ErrorAction SilentlyContinue | Where-Object { $p = $_.Path; $p -and ' +
     '$p.StartsWith($r + ''\'', [StringComparison]::OrdinalIgnoreCase) -and ' +
@@ -227,13 +233,16 @@ end;
 // short left of one, by a file only a payload holds: its payload.json marker
 // (RemovePayload, and the server's cleanup in crates/pi-rpc/src/embedded.rs
 // with the same signal, delete it last), its Node (node\node.exe) or
-// gentle-pi's package.json, each a real file. A node\ or node_modules\gentle-pi\
-// folder alone is not enough: {app} may be a folder the user picked and
-// shares, and its shell\ theirs.
+// gentle-pi's package.json, each a real file in real folders (Windows goes
+// through a junction on the way, so a file reached through one is another
+// folder's). A node\ or node_modules\gentle-pi\ folder alone is not enough:
+// {app} may be a folder the user picked and shares, and its shell\ theirs.
 function IsPayload(Dir: string): Boolean;
 begin
-  Result := IsMarker(Dir + '\payload.json') or IsRealFile(Dir + '\node\node.exe') or
-    IsRealFile(Dir + '\node_modules\gentle-pi\package.json');
+  Result := IsMarker(Dir + '\payload.json') or
+    (IsRealDir(Dir + '\node') and IsRealFile(Dir + '\node\node.exe')) or
+    (IsRealDir(Dir + '\node_modules') and IsRealDir(Dir + '\node_modules\gentle-pi') and
+      IsRealFile(Dir + '\node_modules\gentle-pi\package.json'));
 end;
 
 // Whether Dir holds nothing at all. Not when it can't be listed (access
@@ -433,7 +442,10 @@ end;
 
 // Removes the payload Dir (IsPayload). Its launcher goes first, so whatever
 // a removal cut short leaves never starts (crates/pi-rpc/src/embedded.rs
-// needs node_modules\gentle-pi\bin\gentle-shell.mjs); then everything but
+// needs node_modules\gentle-pi\bin\gentle-shell.mjs), only when every folder
+// on its way is real: through a junction it would be another folder's file
+// (and a payload whose launcher is reached through one doesn't start from
+// it once that junction is removed below); then everything but
 // payload.json (a link or junction inside is removed, never followed); and
 // payload.json and the folder last, only once nothing else is left, so a
 // folder a running program kept still carries its marker and the next run
@@ -446,7 +458,9 @@ var
   Name, Path: string;
   I, N: Integer;
 begin
-  DeleteFile(Dir + '\node_modules\gentle-pi\bin\gentle-shell.mjs');
+  if IsRealDir(Dir + '\node_modules') and IsRealDir(Dir + '\node_modules\gentle-pi') and
+    IsRealDir(Dir + '\node_modules\gentle-pi\bin') then
+    DeleteFile(Dir + '\node_modules\gentle-pi\bin\gentle-shell.mjs');
   N := 0;
   if FindFirst(Dir + '\*', FindRec) then
   try

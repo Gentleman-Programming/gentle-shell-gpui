@@ -9,15 +9,17 @@ It runs the installer's own Pascal: a small interpreter for the subset the
 integers, booleans, records and arrays) translates every routine to Python,
 and the routines run against a fake Inno runtime with an in-memory Windows
 file system (folders, files, files a running program keeps locked, links and
-junctions; FindFirst lists `.` and `..` as Windows does). Nothing touches the
-real disk.
+junctions, a junction gone through to its target when it is not the last
+component of a path, as Windows does; FindFirst lists `.` and `..` as
+Windows does). Nothing touches the real disk.
 
 - Name predicates: IsDigits, IsVersionedShellName and IsStagingName on a
   table of names (shell-1.2.3.4, shell-1..3, .shell-staging-,
   .shell-staging-12a, ...).
 - StopShellProcesses: the PowerShell command it builds for several {app}
-  folders (brackets, an apostrophe, `$`) is parsed back as Windows splits
-  the command line and PowerShell reads its quoted root, and its filter
+  folders (brackets, an apostrophe, typographic single quotes, `$`) is
+  parsed back as Windows splits the command line and PowerShell reads its
+  quoted root (any of its five single-quote characters ends it), and its filter
   (StartsWith the root plus a separator, then -match on the rest) is
   evaluated with Python's re against image paths: {app}\\shell\\node.exe and
   {app}\\shell-1.2.3\\x.exe match; {app}\\shellcheck.exe, {app}\\shell-tools\\x.exe
@@ -34,8 +36,11 @@ real disk.
   locked file leaves a folder the next run still recognizes and removes,
   that an install never goes on with an {app}\\shell it could not remove (so
   [Files] never merges into it), that a Setup cancelled after
-  PrepareToInstall (on its in-use page) has deleted nothing, and that every
-  candidate it keeps is logged with the reason.
+  PrepareToInstall (on its in-use page) has deleted nothing, that a
+  junction inside a shell-* folder is never gone through (a folder is no
+  payload by what it reaches through one, and removing a payload never
+  deletes the launcher of the installation one points to), and that every
+  candidate it keeps, and every removal cut short, is logged with its reason.
 
 Not covered (needs Windows): Inno's real DelTree/FindFirst/RemoveDir on NTFS
 (junctions, read-only and locked files), PowerShell's Get-Process paths,
@@ -460,8 +465,9 @@ ATTR_DIR, ATTR_FILE, ATTR_REPARSE = 0x10, 0x20, 0x400
 
 
 class Node:
-    def __init__(self, name, kind, content="", locked=False):
+    def __init__(self, name, kind, content="", locked=False, target=None):
         self.name, self.kind, self.content, self.locked = name, kind, content, locked
+        self.target = target  # a junction's (dirlink's) folder, when it has one
         self.children = {}  # lower name -> Node (folders only)
         self.unlistable = False  # FindFirst(<it>\*) fails (access denied)
 
@@ -492,19 +498,34 @@ class FakeInno:
         return [p for p in path.split("\\")[1:] if p]
 
     def lookup(self, path):
+        """The entry at path. A junction met on the way (not the last
+        component) is gone through to its target, as Windows does; the last
+        component is the entry itself, a junction included."""
         node = self.root
         for part in self.parts(path):
             if part in (".",):
                 continue
+            hops = 0
+            while node.kind == "dirlink" and node.target is not None and hops < 8:
+                node = self.lookup(node.target)
+                hops += 1
+                if node is None:
+                    return None
             if node.kind != "dir":
-                return None  # links are never entered in this fake
+                return None
             node = node.children.get(part.lower())
             if node is None:
                 return None
         return node
 
     def parent(self, path):
-        return self.lookup(path.rsplit("\\", 1)[0]), path.rsplit("\\", 1)[1]
+        """The folder holding path's entry (a junction on the way, its last
+        component included, gone through), and the entry's name."""
+        head, name = path.rsplit("\\", 1)
+        node, hops = self.lookup(head), 0
+        while node is not None and node.kind == "dirlink" and node.target is not None and hops < 8:
+            node, hops = self.lookup(node.target), hops + 1
+        return node, name
 
     def mkdir(self, path):
         node = self.root
@@ -512,9 +533,9 @@ class FakeInno:
             node = node.children.setdefault(part.lower(), Node(part, "dir"))
         return node
 
-    def put(self, path, kind="file", content="x", locked=False):
+    def put(self, path, kind="file", content="x", locked=False, target=None):
         parent, name = self.parent_mk(path)
-        parent.children[name.lower()] = Node(name, kind, content, locked)
+        parent.children[name.lower()] = Node(name, kind, content, locked, target)
 
     def parent_mk(self, path):
         head, name = path.rsplit("\\", 1)
@@ -802,7 +823,24 @@ def argv_windows(cmdline):
     return args
 
 
-PS_LITERAL = r"'((?:[^']|'')*)'"
+# PowerShell's single-quote characters: the ASCII apostrophe and U+2018,
+# U+2019, U+201A and U+201B. Any of them opens or closes a verbatim string,
+# and two in a row inside one stand for the second.
+PS_QUOTES = "'\u2018\u2019\u201a\u201b"
+PS_LITERAL = f"[{PS_QUOTES}]((?:[^{PS_QUOTES}]|[{PS_QUOTES}]{{2}})*)[{PS_QUOTES}]"
+
+
+def ps_unquote(body):
+    """A verbatim string's text from what PS_LITERAL captured."""
+    out, i = "", 0
+    while i < len(body):
+        if body[i] in PS_QUOTES:
+            out += body[i + 1]
+            i += 2
+        else:
+            out += body[i]
+            i += 1
+    return out
 
 
 def stop_filter(command):
@@ -810,7 +848,7 @@ def stop_filter(command):
     literal, and a predicate equivalent to its Where-Object filter."""
     m = re.match(r"\$r = " + PS_LITERAL + r"; ", command)
     assert m, command
-    root = m.group(1).replace("''", "'")
+    root = ps_unquote(m.group(1))
     rest = command[m.end():]
     m = re.fullmatch(
         r"Get-Process -ErrorAction SilentlyContinue \| Where-Object \{ \$p = \$_\.Path; \$p -and "
@@ -820,7 +858,7 @@ def stop_filter(command):
         rest,
     )
     assert m, rest
-    pattern = m.group(1).replace("''", "'")
+    pattern = ps_unquote(m.group(1))
     prefix = (root + "\\").lower()
 
     def matches(image):
@@ -837,6 +875,8 @@ def test_stop_filter(parser):
         FakeInno.APP,
         r"C:\Apps\[x] Gentle (Shell)+.^",
         r"C:\Users\O'Brien\Gentle Shell",
+        "C:\\Users\\O\u2019Brien\\Gentle Shell",
+        "C:\\Users\\\u2018a\u201ab\u201b\\Gentle Shell'",
         r"C:\Users\a$b\Gentle Shell",
     ]:
         fake = FakeInno(app)
@@ -875,8 +915,18 @@ def fresh(parser):
     return fake, Installer(parser, fake)
 
 
-def logged(fake, path):
-    return [l for l in fake.logs if path in l]
+def logged(fake, path, reason):
+    """The log lines about path that give reason (a stable fragment of the
+    installer's message)."""
+    return [l for l in fake.logs if l.startswith(path) and reason in l]
+
+
+NOT_FOLDER = "kept, not a folder"
+NOT_PAYLOAD = "kept, no payload.json, node\\node.exe or node_modules\\gentle-pi\\package.json"
+NOT_NAMED = "kept, not named shell-<X.Y.Z>"
+NOT_STAGING = "kept, it holds something an update does not unpack"
+FOREIGN = "kept, not a folder with payload.json"
+CUT_SHORT = "removal cut short (a file in it is in use)"
 
 
 def test_install(parser):
@@ -907,8 +957,11 @@ def test_install(parser):
     for kept in ["gentle-shell-gpui.exe", "shellcheck.exe", "shell-tools", "shell-1.2.3.4",
                  "shell-1..3", "shell-9.9.9", "shell-9.9.8", "shell-9.9.7"]:
         check(fake.exists(app + "\\" + kept), f"install: {kept} stays")
-    for kept in ["shell-1.2.3.4", "shell-1..3", "shell-9.9.9", "shell-9.9.8", "shell-9.9.7"]:
-        check(logged(fake, app + "\\" + kept + ":"), f"install: keeping {kept} is logged with a reason")
+    for kept, reason in [("shell-1.2.3.4", NOT_NAMED), ("shell-1..3", NOT_NAMED),
+                         ("shell-9.9.9", NOT_FOLDER), ("shell-9.9.8", NOT_FOLDER),
+                         ("shell-9.9.7", NOT_PAYLOAD)]:
+        check(logged(fake, app + "\\" + kept + ":", reason),
+              f"install: keeping {kept} is logged with its reason ({reason})")
 
     # R1-001: a file still in use cuts the removal short. The folder keeps
     # its marker, nothing in it can start, the install stops before [Files]
@@ -940,7 +993,7 @@ def test_install(parser):
     stopped = inno.install()
     check(stopped is not None, "a user's own shell\\ stops the install")
     check(fake.exists(app + r"\shell\mine.txt"), "and is left untouched")
-    check(logged(fake, app + r"\shell:"), "keeping it is logged with a reason")
+    check(logged(fake, app + r"\shell:", FOREIGN), "keeping it is logged with its reason")
     fake, inno = fresh(parser)
     fake.put(app + r"\shell", kind="dirlink")
     check(inno.install() is not None and fake.exists(app + r"\shell"),
@@ -963,7 +1016,7 @@ def test_install(parser):
     stopped = inno.install()
     check(stopped is not None, "a user's shell\\node\\ stops the install")
     check(fake.exists(app + r"\shell\node\mine.txt"), "and its node\\ is left untouched")
-    check(logged(fake, app + r"\shell:"), "keeping it is logged with a reason")
+    check(logged(fake, app + r"\shell:", FOREIGN), "keeping it is logged with its reason")
     fake, inno = fresh(parser)
     fake.put(app + r"\shell-1.0.1\node\mine.txt")
     fake.put(app + r"\shell-1.0.2\node_modules\gentle-pi\README.md")
@@ -980,11 +1033,55 @@ def test_install(parser):
                       ("shell-1.0.4", "a node.exe that is a link"),
                       ("shell-1.0.5", "a package.json that is a folder")]:
         check(fake.exists(app + "\\" + kept), f"install: {kept} ({why}) stays")
-        check(logged(fake, app + "\\" + kept + ":"), f"install: keeping {kept} is logged with a reason")
+        check(logged(fake, app + "\\" + kept + ":", NOT_PAYLOAD),
+              f"install: keeping {kept} is logged with its reason")
     check(not fake.exists(app + r"\shell-1.0.6"),
           "install: a removal cut short after node\\ and payload.json (gentle-pi's package.json left) is removed")
     check(not fake.exists(app + r"\shell-1.0.7"),
           "install: a removal cut short with only node\\node.exe left is removed")
+
+    # A junction on the way to a payload's files is gone through by
+    # Windows: neither recognizing a payload nor deleting its launcher may
+    # go through one into another folder (another installation's files).
+    others = r"C:\Users\ana\Other"
+
+    def other_install(name):
+        base = others + "\\" + name
+        fake.put(base + r"\node\node.exe")
+        fake.put(base + r"\node_modules\gentle-pi\bin\gentle-shell.mjs")
+        fake.put(base + r"\node_modules\gentle-pi\package.json")
+        return base
+
+    fake, inno = fresh(parser)
+    marker = '{"node": "24.21.0", "gentle-pi": "5.1.0", "pi": "1.6.0", "engram": "3.7.2"}'
+    # Payloads (marked) whose node_modules\ or gentle-pi\bin\ is a junction.
+    fake.put(app + r"\shell-1.3.0\payload.json", content=marker)
+    fake.put(app + r"\shell-1.3.0\node_modules", kind="dirlink",
+             target=other_install("a") + r"\node_modules")
+    fake.payload("shell-1.3.4")
+    fake.lookup(app + r"\shell-1.3.4\node_modules\gentle-pi").children.pop("bin")
+    fake.put(app + r"\shell-1.3.4\node_modules\gentle-pi\bin", kind="dirlink",
+             target=other_install("e") + r"\node_modules\gentle-pi\bin")
+    # Not payloads: their only likeness is reached through a junction.
+    fake.put(app + r"\shell-1.3.1\node", kind="dirlink", target=other_install("b") + r"\node")
+    fake.put(app + r"\shell-1.3.2\node_modules", kind="dirlink",
+             target=other_install("c") + r"\node_modules")
+    fake.put(app + r"\shell-1.3.3\node_modules\gentle-pi", kind="dirlink",
+             target=other_install("d") + r"\node_modules\gentle-pi")
+    check(inno.install() is None, "junctions inside shell-* folders don't stop the install")
+    for name in "abcde":
+        for rel in (r"node\node.exe", r"node_modules\gentle-pi\bin\gentle-shell.mjs",
+                    r"node_modules\gentle-pi\package.json"):
+            check(fake.exists(others + "\\" + name + "\\" + rel),
+                  f"install: {others}\\{name}\\{rel}, behind a junction, is untouched")
+    for gone in ("shell-1.3.0", "shell-1.3.4"):
+        check(not fake.exists(app + "\\" + gone),
+              f"install: {gone}\\ (marked) is removed, its junction removed, not followed")
+    for kept in ("shell-1.3.1", "shell-1.3.2", "shell-1.3.3"):
+        check(fake.exists(app + "\\" + kept),
+              f"install: {kept}\\, a payload only through a junction, stays")
+        check(logged(fake, app + "\\" + kept + ":", NOT_PAYLOAD),
+              f"install: keeping {kept} is logged with its reason")
 
     # R3-001 of T8b: PrepareToInstall deletes nothing. Setup may still stop
     # after it (Cancel on its in-use page, a later failure) and Inno can't
@@ -1142,7 +1239,10 @@ def test_uninstall(parser):
                  ".shell-staging-31", ".shell-staging-32", ".shell-staging-33",
                  ".shell-staging-34", ".shell-staging-35", ".shell-staging-37"]:
         check(fake.exists(app + "\\" + kept), f"uninstall: {kept} stays")
-        check(logged(fake, app + "\\" + kept + ":"), f"uninstall: keeping {kept} is logged with a reason")
+        reason = {".shell-staging-12a": NOT_NAMED, ".shell-staging-": NOT_NAMED,
+                  ".shell-staging-16": NOT_FOLDER, "shell-3.0.0": NOT_PAYLOAD}.get(kept, NOT_STAGING)
+        check(logged(fake, app + "\\" + kept + ":", reason),
+              f"uninstall: keeping {kept} is logged with its reason ({reason})")
     check(fake.exists(app + r"\.shell-staging-19\shell\mine.txt")
           and fake.exists(app + r"\.shell-staging-20\shell\node\mine.txt")
           and fake.exists(app + r"\.shell-staging-21\shell\docs\notes.txt")
@@ -1165,7 +1265,7 @@ def test_uninstall(parser):
     inno.uninstall()
     check(fake.exists(app + r"\shell-2.0.0\payload.json"),
           "uninstall cut short: the folder keeps payload.json")
-    check(logged(fake, app + r"\shell-2.0.0"), "uninstall cut short: it is logged")
+    check(logged(fake, app + r"\shell-2.0.0:", CUT_SHORT), "uninstall cut short: it is logged with its reason")
 
 
 def main():

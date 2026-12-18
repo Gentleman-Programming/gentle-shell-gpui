@@ -23,12 +23,16 @@
 // folding, an approximation of APFS's and of NTFS's upcase table), and on top
 // trailing dots and spaces dropped as Windows does. A link named `UP` or `up.`
 // is then the link `up`. Linux compares bytes, so this only refuses more
-// there. Out of scope: Windows 8.3 short names (`PROGRA~1`) and NTFS
-// alternate data streams (`name:stream`). That is acceptable because this is
-// a defence in depth on our own artifact, which the job that built it records
-// by SHA-256 and archive.sh checks before reading anything in it, and because
-// on Windows Git Bash's tar copies a symlink's target instead of making a
-// link, so no path is written through one there.
+// there. A member is listed twice when its path is another's where it is
+// extracted: compared as bytes on Linux, folded that same way on macOS and
+// Windows (process.platform), so NFC and NFD spellings, or two letter cases,
+// of one path are one destination there. Out of scope: Windows 8.3 short
+// names (`PROGRA~1`) and NTFS alternate data streams (`name:stream`). That
+// is acceptable because this is a defence in depth on our own artifact,
+// which the job that built it records by SHA-256 and archive.sh checks
+// before reading anything in it, and because on Windows Git Bash's tar
+// copies a symlink's target instead of making a link, so no path is written
+// through one there.
 //
 // Exit codes, each its own and none of Node's (1 an uncaught error, 2 usage,
 // 9 a bad option, 10 an internal JavaScript failure, 12 a bad debug option,
@@ -172,10 +176,12 @@ async function members() {
     if (header === null) throw new Unreadable("the archive ends without its end-of-archive blocks");
     if (header.every((byte) => byte === 0)) {
       if (extended || longName !== null || longLink !== null) throw new Unreadable("an extended header with no member after it");
-      // Nothing but zeros may follow: tar stops reading here.
-      for (let rest = await read(512); rest !== null; rest = await read(512)) {
-        if (!rest.every((byte) => byte === 0)) throw new Unreadable("data after the end-of-archive block");
-      }
+      // Nothing but zeros may follow, to the last byte (a final partial
+      // block included): tar stops reading here.
+      do {
+        if (!chunk.subarray(offset).every((byte) => byte === 0)) throw new Unreadable("data after the end-of-archive block");
+        offset = chunk.length;
+      } while (await more());
       return found;
     }
     if (!checksumOk(header)) throw new Unreadable(`a header with a bad checksum after ${found.length} members`);
@@ -300,16 +306,24 @@ function key(path) {
 // a separator.
 const unsafe = (path) => /[\0-\x1f\x7f\\]/.test(path);
 
+// Where a path is extracted: its bytes on Linux, as macOS and Windows
+// compare names elsewhere.
+const destination = process.platform === "darwin" || process.platform === "win32" ? key : (path) => path;
+
 function check(found) {
   const bad = [];
   const raw = found.map(({ name }) => name.replace(/\/+$/, ""));
   const member = raw.map(norm);
+  // Exact spellings, for hard links; destinations, for members listed twice.
   const first = new Map();
+  const destinations = new Set();
   const twice = new Set();
   const symlink = new Set();
   found.forEach(({ kind }, i) => {
-    if (first.has(member[i])) twice.add(i);
-    else first.set(member[i], i);
+    if (!first.has(member[i])) first.set(member[i], i);
+    const at = destination(member[i]);
+    if (destinations.has(at)) twice.add(i);
+    else destinations.add(at);
     if (kind === "l") symlink.add(key(member[i]));
   });
   // Whether target, read from the folder of member, stays inside shell/ at
