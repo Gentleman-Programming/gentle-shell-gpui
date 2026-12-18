@@ -1221,6 +1221,11 @@ impl SessionView {
             self.refresh_model_default(cx);
             self.run_pending_actions(cx);
         }
+        // The prompt a session was started with goes once it is shown, so
+        // the reset above can't drop it: attached, its host answers it.
+        if let Some(prompt) = self.backend.pending_prompt.take() {
+            self.run_text(prompt, cx);
+        }
     }
 
     fn note_incomplete_history(&mut self, empty: bool, warning: String) {

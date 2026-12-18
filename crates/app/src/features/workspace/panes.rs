@@ -304,9 +304,12 @@ impl Workspace {
                 if answered && self.read_notices_of(id, cx) {
                     cx.notify();
                 }
-                // An agent that just started may have the docs skill.
+                // An agent that just started on the screen's machine may
+                // have the docs skill.
                 if let Some((Overlay::Docs(view), _)) = &self.overlay {
-                    let (view, dir) = (view.clone(), self.docs_skill_dir(cx));
+                    let machine = view.read(cx).machine().map(|m| m.fingerprint().to_string());
+                    let dir = self.docs_skill_dir(machine.as_deref(), cx);
+                    let view = view.clone();
                     view.update(cx, |view, cx| view.set_skill_dir(dir, cx));
                 }
                 if changed {
