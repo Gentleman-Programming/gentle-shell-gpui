@@ -491,7 +491,8 @@ pub fn download_engram(
 /// target's folder, then renamed into place (executable on Unix). On Windows
 /// a running program can't be overwritten but can be renamed: when the rename
 /// fails, the old file moves aside to `.<exe>.old`, the new one takes its
-/// place and the old one is removed when it is no longer locked.
+/// place and the old one is removed when it is no longer locked. A `.old`
+/// left with no target (a replacement cut short) is put back first.
 pub(super) fn place_binary(found: &Path, target: &Path, words: &Words) -> Result<(), String> {
     let dir = target
         .parent()
@@ -502,6 +503,16 @@ pub(super) fn place_binary(found: &Path, target: &Path, words: &Words) -> Result
     fs::create_dir_all(dir)
         .map_err(|e| format!("{} {}: {e}", words.error_create, dir.display()))?;
     let staged = dir.join(format!(".{}.new", name.to_string_lossy()));
+    #[cfg(windows)]
+    let old = dir.join(format!(".{}.old", name.to_string_lossy()));
+    #[cfg(windows)]
+    if old.is_file() {
+        if target.exists() {
+            let _ = fs::remove_file(&old);
+        } else {
+            let _ = fs::rename(&old, target);
+        }
+    }
     fs::copy(found, &staged)
         .map_err(|e| format!("{} {}: {e}", words.error_install, target.display()))?;
     #[cfg(unix)]
@@ -514,25 +525,27 @@ pub(super) fn place_binary(found: &Path, target: &Path, words: &Words) -> Result
         Ok(()) => Ok(()),
         Err(error) => {
             #[cfg(windows)]
-            {
-                let old = dir.join(format!(".{}.old", name.to_string_lossy()));
-                if fs::rename(target, &old).is_ok() {
-                    return match fs::rename(&staged, target) {
-                        Ok(()) => {
-                            let _ = fs::remove_file(&old);
-                            Ok(())
-                        }
-                        Err(retry) => {
-                            let _ = fs::rename(&old, target);
-                            let _ = fs::remove_file(&staged);
-                            Err(format!(
-                                "{} {}: {retry}",
-                                words.error_install,
-                                target.display()
-                            ))
-                        }
-                    };
-                }
+            if fs::rename(target, &old).is_ok() {
+                return match fs::rename(&staged, target) {
+                    Ok(()) => {
+                        let _ = fs::remove_file(&old);
+                        Ok(())
+                    }
+                    Err(retry) => {
+                        let _ = fs::remove_file(&staged);
+                        // The old file stays at `.old` when it can't go back:
+                        // named, and put back on the next run.
+                        let restore = fs::rename(&old, target)
+                            .err()
+                            .map(|e| format!(" ({}: {e})", old.display()))
+                            .unwrap_or_default();
+                        Err(format!(
+                            "{} {}: {retry}{restore}",
+                            words.error_install,
+                            target.display()
+                        ))
+                    }
+                };
             }
             let _ = fs::remove_file(&staged);
             Err(format!(

@@ -2285,14 +2285,7 @@ mod tests {
             std::fs::write(&exe, "#!/bin/sh\nexit 0\n").unwrap();
             std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let path = |dirs: &[&Path]| {
-            OsString::from(
-                dirs.iter()
-                    .map(|d| d.to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    .join(":"),
-            )
-        };
+        let path = |dirs: &[&Path]| std::env::join_paths(dirs).unwrap();
         let app_first = path(&[app.as_path(), base.as_path()]);
         let outside = path(&[base.as_path()]);
         assert_eq!(

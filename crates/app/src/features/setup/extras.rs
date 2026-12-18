@@ -520,12 +520,18 @@ pub(super) fn engram_version_of(text: &str) -> Option<String> {
 }
 
 /// The real path of an existing Engram binary: `ENGRAM_BIN` may be a bare
-/// name or a Windows path without `.exe`, resolved the way it is run.
+/// name or a Windows path without `.exe`, resolved the way it is run. Only a
+/// file named `engram` that answers `version` as Engram itself counts, so a
+/// version manager's shim a symlink leads to is never replaced.
 fn existing_engram_path(path: Option<PathBuf>) -> Option<PathBuf> {
     let path = path?;
     let resolved = pi_rpc::find_program(&path.to_string_lossy()).unwrap_or(path);
     let real = dunce::canonicalize(&resolved).unwrap_or(resolved);
-    real.is_file().then_some(real)
+    let named_engram = real.file_stem().is_some_and(|stem| stem == "engram");
+    (real.is_file()
+        && named_engram
+        && output_of(&real, &["version"]).is_some_and(|text| engram_version_of(&text).is_some()))
+    .then_some(real)
 }
 
 /// Update Engram where it is installed: `brew upgrade` for Homebrew's, else
