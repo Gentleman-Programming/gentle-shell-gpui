@@ -597,14 +597,20 @@ pub fn upgrade_engram(log: &Log, words: &Words) -> Result<String, String> {
 /// How long the update waits for the local Engram `/health` answer.
 const ENGRAM_HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// The Engram endpoint the Memory screen reads: `ENGRAM_URL`, else this
+/// computer's `ENGRAM_PORT` (default 7437).
+fn engram_base_url() -> String {
+    let url = std::env::var("ENGRAM_URL").ok();
+    let port = std::env::var("ENGRAM_PORT").ok();
+    gentle_core::engram::base_url(url.as_deref(), port.as_deref())
+}
+
 /// The version the local Engram server serves, from `/health`; `None` when
 /// nothing answers, or it isn't Engram's answer with a version. The same
 /// endpoint, token and no-proxy rule as the Memory screen's reads
 /// (`features::memory::client`), with a shorter timeout.
 fn engram_health_version() -> Option<String> {
-    let url = std::env::var("ENGRAM_URL").ok();
-    let port = std::env::var("ENGRAM_PORT").ok();
-    let base = gentle_core::engram::base_url(url.as_deref(), port.as_deref());
+    let base = engram_base_url();
     let agent: ureq::Agent = crate::shared::http::config()
         .proxy(None)
         .max_redirects(0)
@@ -639,18 +645,16 @@ fn restart_engram_server(installed: &str, log: &Log, words: &Words) {
     };
     let ps = output_of(&engram, &["ps"]).unwrap_or_default();
     let managed_port = gentle_core::engram::managed_daemon_port(&ps);
-    match gentle_core::engram::server_update(Some(&served), installed, managed_port) {
+    let health_port = gentle_core::engram::loopback_port(&engram_base_url());
+    match gentle_core::engram::server_update(Some(&served), installed, managed_port, health_port) {
         gentle_core::engram::ServerUpdate::Nothing => {}
         gentle_core::engram::ServerUpdate::Report => {
             log(words.engram_server_unmanaged.clone());
         }
         gentle_core::engram::ServerUpdate::Restart { port } => {
             let mut command = pi_rpc::command(&engram);
-            command.arg("restart");
-            // Engram's default port needs no `-p`; another one does.
-            if port != 7437 {
-                command.args(["-p", &port.to_string()]);
-            }
+            // The port `ps` named, never one `ENGRAM_PORT` would pick.
+            command.args(["restart", "-p", &port.to_string()]);
             log(words.engram_restarting.replace("{version}", installed));
             if let Err(error) = run_logged(command, "engram restart", log, words) {
                 log(error);

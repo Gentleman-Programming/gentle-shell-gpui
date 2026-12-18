@@ -69,6 +69,17 @@ pub fn base_url(engram_url: Option<&str>, engram_port: Option<&str>) -> String {
     format!("http://127.0.0.1:{port}")
 }
 
+/// The port of a [`base_url`] on this computer (`http://` to `127.0.0.1`,
+/// `localhost` or `[::1]` with an explicit port); `None` for another host,
+/// scheme or no port: no local daemon is that endpoint.
+pub fn loopback_port(base: &str) -> Option<u16> {
+    let authority = base.strip_prefix("http://")?.split('/').next()?;
+    let (host, port) = authority.rsplit_once(':')?;
+    matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+        .then(|| port.parse().ok())
+        .flatten()
+}
+
 /// The version a local Engram `/health` answer serves: `{"service":"engram",
 /// "version":"3.7.2",…}`. Another service, or an answer without a version,
 /// names none.
@@ -124,12 +135,15 @@ pub enum ServerUpdate {
 }
 
 /// Decide from the version `/health` serves (`served`: `None` when nothing
-/// answered) and `managed_port` (the port `engram ps` reports for a pidfile
-/// daemon, `None` when it reports none).
+/// answered), `managed_port` (the port `engram ps` reports for a pidfile
+/// daemon, `None` when it reports none) and `health_port` (the
+/// [`loopback_port`] of the endpoint asked). Only the managed daemon that is
+/// the endpoint that answered is restarted.
 pub fn server_update(
     served: Option<&str>,
     installed: &str,
     managed_port: Option<u16>,
+    health_port: Option<u16>,
 ) -> ServerUpdate {
     let Some(served) = served else {
         return ServerUpdate::Nothing;
@@ -138,8 +152,8 @@ pub fn server_update(
         return ServerUpdate::Nothing;
     }
     match managed_port {
-        Some(port) => ServerUpdate::Restart { port },
-        None => ServerUpdate::Report,
+        Some(port) if health_port == Some(port) => ServerUpdate::Restart { port },
+        _ => ServerUpdate::Report,
     }
 }
 
@@ -425,9 +439,9 @@ pub fn state_text(state: &str) -> Option<(&'static str, &str)> {
 mod tests {
     use super::{
         ContentSection, MemoryTarget, ProjectSummary, SectionKind, ServerUpdate, base_url,
-        bundled_runtime_engram, health_version, homebrew_cellar, managed_daemon_port,
-        parse_observations, parse_projects, parse_sections, recent_page, server_update,
-        server_version_older, state_text, status_target, update_targets,
+        bundled_runtime_engram, health_version, homebrew_cellar, loopback_port,
+        managed_daemon_port, parse_observations, parse_projects, parse_sections, recent_page,
+        server_update, server_version_older, state_text, status_target, update_targets,
     };
     use std::path::{Path, PathBuf};
 
@@ -799,6 +813,40 @@ Learned: preload() avoids the N+1.";
     /// already serves the installed (or a newer) version, restart only an
     /// older daemon `engram run -d` manages, and report any other older one.
     #[test]
+    fn server_update_restarts_only_the_daemon_that_answered() {
+        // The managed daemon listens elsewhere than the endpoint asked.
+        assert_eq!(
+            server_update(Some("3.6.2"), "3.7.2", Some(7437), Some(7500)),
+            ServerUpdate::Report
+        );
+        // The endpoint asked isn't this computer's.
+        assert_eq!(
+            server_update(Some("3.6.2"), "3.7.2", Some(7437), None),
+            ServerUpdate::Report
+        );
+    }
+
+    /// Only an endpoint on this computer names the port a local daemon
+    /// listens on.
+    #[test]
+    fn loopback_port_reads_only_a_local_endpoint() {
+        assert_eq!(loopback_port("http://127.0.0.1:7437"), Some(7437));
+        assert_eq!(loopback_port("http://localhost:7500/"), Some(7500));
+        assert_eq!(loopback_port("http://[::1]:7437"), Some(7437));
+        assert_eq!(loopback_port("http://other-host:7437"), None);
+        assert_eq!(loopback_port("https://127.0.0.1:7437"), None);
+        assert_eq!(loopback_port("http://127.0.0.1"), None);
+    }
+
+    /// Versions it can't compare are never older, so nothing restarts.
+    #[test]
+    fn server_version_older_ignores_what_it_cannot_compare() {
+        assert!(!server_version_older("3.6.2-rc1", "3.7.2"));
+        assert!(!server_version_older("", "3.7.2"));
+        assert!(!server_version_older("3.6", "3.7.2"));
+    }
+
+    #[test]
     fn server_update_restarts_only_an_older_managed_daemon() {
         assert!(!server_version_older("3.7.2", "3.7.2"));
         assert!(!server_version_older("3.10.0", "3.9.0"));
@@ -807,27 +855,27 @@ Learned: preload() avoids the N+1.";
         assert!(server_version_older("v3.6.2", "3.7.2"));
         assert!(server_version_older("3.9.0", "3.10.0"));
         assert_eq!(
-            server_update(None, "3.7.2", Some(7437)),
+            server_update(None, "3.7.2", Some(7437), Some(7437)),
             ServerUpdate::Nothing
         );
         assert_eq!(
-            server_update(Some("3.7.2"), "3.7.2", Some(7437)),
+            server_update(Some("3.7.2"), "3.7.2", Some(7437), Some(7437)),
             ServerUpdate::Nothing
         );
         assert_eq!(
-            server_update(Some("3.7.3"), "3.7.2", None),
+            server_update(Some("3.7.3"), "3.7.2", None, Some(7437)),
             ServerUpdate::Nothing
         );
         assert_eq!(
-            server_update(Some("dev"), "3.7.2", Some(7437)),
+            server_update(Some("dev"), "3.7.2", Some(7437), Some(7437)),
             ServerUpdate::Nothing
         );
         assert_eq!(
-            server_update(Some("3.6.2"), "3.7.2", Some(7438)),
+            server_update(Some("3.6.2"), "3.7.2", Some(7438), Some(7438)),
             ServerUpdate::Restart { port: 7438 }
         );
         assert_eq!(
-            server_update(Some("3.6.2"), "3.7.2", None),
+            server_update(Some("3.6.2"), "3.7.2", None, Some(7437)),
             ServerUpdate::Report
         );
     }
