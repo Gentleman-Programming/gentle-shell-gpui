@@ -227,7 +227,8 @@ fn staging_beside(exe: &Path) -> PathBuf {
 /// Linux and Windows: the release's `shell/`, beside its executable
 /// `payload`, becomes `<dir>/shell-<version>`, the payload that version
 /// runs, without touching the `shell/` or `shell-*` running agents use. One
-/// already complete there is kept; an incomplete one is replaced. A release
+/// already complete there ([`shell_complete`]) is kept; an incomplete one,
+/// even with its marker, is replaced. A release
 /// without `shell/` installs none; one whose `shell` is a link or a file, or
 /// without its [`SHELL_MARKER`] as a regular file, fails.
 fn install_shell(payload: &Path, dir: &Path, version: &str) -> io::Result<()> {
@@ -246,8 +247,7 @@ fn install_shell(payload: &Path, dir: &Path, version: &str) -> io::Result<()> {
     // that is one doesn't make it complete.
     match fs::symlink_metadata(&installed) {
         Ok(meta) if meta.is_dir() => {
-            let marker = fs::symlink_metadata(installed.join(SHELL_MARKER));
-            if marker.is_ok_and(|meta| meta.is_file()) {
+            if shell_complete(&installed) {
                 return Ok(());
             }
             fs::remove_dir_all(&installed)?;
@@ -263,6 +263,23 @@ fn install_shell(payload: &Path, dir: &Path, version: &str) -> io::Result<()> {
         Err(error) => return Err(error),
     }
     fs::rename(&new, &installed)
+}
+
+/// Whether the payload at `root` is one discovery runs (`pi_rpc`'s
+/// `embedded::complete`): its Node (`node/bin/node`, `node\node.exe` on
+/// Windows), `gentle-shell.mjs`, and its [`SHELL_MARKER`], a regular file.
+fn shell_complete(root: &Path) -> bool {
+    let node = if cfg!(windows) {
+        root.join("node").join("node.exe")
+    } else {
+        root.join("node").join("bin").join("node")
+    };
+    let cli = ["node_modules", "gentle-pi", "bin", "gentle-shell.mjs"]
+        .iter()
+        .fold(root.to_path_buf(), |path, part| path.join(part));
+    node.is_file()
+        && cli.is_file()
+        && fs::symlink_metadata(root.join(SHELL_MARKER)).is_ok_and(|meta| meta.is_file())
 }
 
 /// Unpacks `archive` (the `os` release of `version`) and installs it over
@@ -583,19 +600,43 @@ mod tests {
     }
 
     /// A complete `shell-<version>` already there (an update retried) is
-    /// kept; an incomplete one is replaced.
+    /// kept: its Node, `gentle-shell.mjs` and marker, what discovery needs
+    /// (`pi_rpc`'s `embedded::complete`). An incomplete one, even one that
+    /// kept its marker, is replaced: discovery would skip it for `shell/`.
     #[test]
     fn a_complete_shell_of_that_version_is_kept() {
         let installed = temp_dir("shell-kept");
         let exe = installed_in(&installed);
         let staged = installed.join("shell-2.0.0");
-        fs::create_dir_all(&staged).unwrap();
+        let node = if cfg!(windows) {
+            staged.join("node").join("node.exe")
+        } else {
+            staged.join("node").join("bin").join("node")
+        };
+        let cli = staged.join("node_modules/gentle-pi/bin/gentle-shell.mjs");
+        for file in [&node, &cli] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "kept").unwrap();
+        }
         fs::write(staged.join("payload.json"), "kept").unwrap();
         let payload = temp_dir("shell-kept-payload");
         let new = release_in(&payload, true);
         replace(&Target::Exe(exe.clone()), &new, "2.0.0", &Words::english()).unwrap();
         assert_eq!(read(&staged.join("payload.json")), "kept");
         assert_eq!(read(&exe), "new app");
+        // The marker kept, Node or the launcher gone: replaced.
+        for lost in [&node, &cli] {
+            fs::remove_file(lost).unwrap();
+            fs::remove_dir_all(&payload).unwrap();
+            let new = release_in(&payload, true);
+            replace(&Target::Exe(exe.clone()), &new, "2.0.0", &Words::english()).unwrap();
+            assert_eq!(read(&staged.join("payload.json")), "new", "{lost:?}");
+            assert!(!node.exists() && !cli.exists(), "{lost:?}");
+            for file in [&node, &cli] {
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, "kept").unwrap();
+            }
+        }
         // Incomplete: what was there goes, the release's takes its place.
         fs::remove_file(staged.join("payload.json")).unwrap();
         fs::write(staged.join("partial"), "partial").unwrap();

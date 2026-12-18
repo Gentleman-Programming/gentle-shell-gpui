@@ -17,9 +17,32 @@ pub fn overridden() -> bool {
     std::env::var_os(OVERRIDE).is_some_and(|dir| !dir.is_empty())
 }
 
-/// The app's folder; `None` when the system has no data directory.
+/// The app's folder; `None` when the system has no data directory. A
+/// relative override counts from the folder the process started in
+/// ([`start_dir`]), so its homes and launchers are absolute.
 pub fn app() -> Option<PathBuf> {
-    app_in(std::env::var_os(OVERRIDE), system_data_dir)
+    app_from(std::env::var_os(OVERRIDE), start_dir, system_data_dir)
+}
+
+/// [`app_in`], a relative override joined to `started()`.
+fn app_from(
+    over: Option<OsString>,
+    started: impl FnOnce() -> Option<PathBuf>,
+    system: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let app = app_in(over, system)?;
+    if app.is_absolute() {
+        return Some(app);
+    }
+    Some(started().map_or(app.clone(), |dir| dir.join(&app)))
+}
+
+/// The folder this process was in the first time it looked for the app's
+/// folder (early at start, before Windows moves the app to a neutral one),
+/// never a later current folder.
+fn start_dir() -> Option<PathBuf> {
+    static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| std::env::current_dir().ok()).clone()
 }
 
 /// The app's folder: `over` (`GENTLE_SHELL_GPUI_DATA_DIR`) when not empty,
@@ -63,10 +86,12 @@ pub fn system_data_dir() -> Option<PathBuf> {
     };
     // SAFETY: the returned string is read once and then freed as documented.
     unsafe {
+        use std::os::windows::ffi::OsStringExt as _;
         let path = SHGetKnownFolderPath(&FOLDERID_RoamingAppData, KF_FLAG_DEFAULT, None).ok()?;
-        let dir = path.to_string().ok().map(PathBuf::from);
+        // Its UTF-16 as is (like `dirs`), even what isn't valid Unicode.
+        let dir = PathBuf::from(OsString::from_wide(path.as_wide()));
         CoTaskMemFree(Some(path.0 as *const _));
-        dir
+        Some(dir)
     }
 }
 
@@ -93,6 +118,36 @@ mod tests {
             Some(PathBuf::from("/tmp/iso"))
         );
         assert_eq!(app_in(None, || None), None);
+    }
+
+    /// CR 868: a relative override is taken from where the app started,
+    /// once, never from whatever folder is current later (an agent's
+    /// workspace, Windows' neutral folder): its homes and launchers are
+    /// absolute, so `-profile` is no option either.
+    #[test]
+    fn a_relative_override_is_taken_from_where_the_app_started() {
+        let launch = PathBuf::from("/launch");
+        let started = || Some(launch.clone());
+        let system = || -> Option<PathBuf> { panic!("not looked up") };
+        assert_eq!(
+            app_from(Some("isolated".into()), started, system),
+            Some(launch.join("isolated"))
+        );
+        assert_eq!(
+            app_from(Some("-profile".into()), started, system),
+            Some(launch.join("-profile"))
+        );
+        let absolute = std::env::temp_dir().join("iso");
+        assert_eq!(
+            app_from(
+                Some(absolute.clone().into_os_string()),
+                || -> Option<PathBuf> { panic!("not needed") },
+                system
+            ),
+            Some(absolute)
+        );
+        // The process's start folder is read once.
+        assert_eq!(start_dir(), start_dir());
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]

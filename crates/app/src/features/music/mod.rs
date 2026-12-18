@@ -138,10 +138,35 @@ const LAUNCHER_TEMP_ATTEMPTS: u32 = 16;
 /// place; a temporary name already taken, by a crashed run whose process
 /// id this one reuses, is stepped over up to 16 times) only when its text
 /// or mode changes; a variable whose name the shell can't export is left
-/// out.
+/// out. One the system won't run (a data folder on a `noexec` mount) is an
+/// error naming it, here rather than at the mood request.
 #[cfg(unix)]
 fn stream_launcher(launcher: &pi_rpc::EmbeddedLauncher, dir: &Path) -> std::io::Result<PathBuf> {
-    stream_launcher_counting(launcher, dir, &LAUNCHER_TEMPS)
+    let path = stream_launcher_counting(launcher, dir, &LAUNCHER_TEMPS)?;
+    runnable(&path)?;
+    Ok(path)
+}
+
+/// Whether `path` may run (`access(X_OK)`, which also refuses a file on a
+/// `noexec` mount); the error names it.
+#[cfg(unix)]
+fn runnable(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt as _;
+    unsafe extern "C" {
+        fn access(path: *const std::ffi::c_char, mode: i32) -> i32;
+    }
+    const X_OK: i32 = 1;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+    // SAFETY: `c_path` is a live, NUL-terminated C string.
+    if unsafe { access(c_path.as_ptr(), X_OK) } == 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    Err(std::io::Error::new(
+        error.kind(),
+        format!("{}: {error}", path.display()),
+    ))
 }
 
 /// [`stream_launcher`] numbering its temporary names from `temps`.
@@ -242,10 +267,27 @@ fn run_request(
     shell: Option<&Path>,
     timeout: Duration,
 ) -> Result<Option<MusicState>, String> {
-    let Some(player) = setup::player() else {
+    run_request_in(
+        setup::player_backend().as_ref(),
+        action,
+        value,
+        shell,
+        timeout,
+    )
+}
+
+/// [`run_request`] against the player in `backend` (`None`: this computer).
+fn run_request_in(
+    backend: Option<&gentle_core::backend::Backend>,
+    action: &str,
+    value: Option<&str>,
+    shell: Option<&Path>,
+    timeout: Duration,
+) -> Result<Option<MusicState>, String> {
+    let Some(player) = setup::player_in(backend) else {
         return Ok(None);
     };
-    match client::run(&player, action, value, shell, timeout) {
+    match client::run(&player, backend, action, value, shell, timeout) {
         Ok(state) => Ok(state),
         Err(client::Error::NoPlayer) => Ok(None),
         Err(client::Error::Failed(error)) => Err(error),
@@ -599,7 +641,15 @@ impl Music {
 
     /// Start the player (the default lo-fi piece).
     pub fn start(&mut self, cx: &mut Context<Self>) {
-        self.run_job(Job::Starting, vec![Request::slow("start")], false, None, cx);
+        let backend = setup::player_backend();
+        self.run_job(
+            Job::Starting,
+            vec![Request::slow("start")],
+            false,
+            None,
+            backend,
+            cx,
+        );
     }
 
     /// Recompose to `mood` (starting the player when nothing plays).
@@ -607,7 +657,8 @@ impl Music {
         // In a backend the player runs there, with its login PATH: its
         // `gentle-shell` reads the mood.
         // Here it is found with the job, off the UI thread.
-        let shell = if crate::features::backend::saved() != gentle_core::backend::Backend::Local {
+        let backend = setup::player_backend();
+        let shell = if backend.is_some() {
             MoodShell::InBackend
         } else {
             MoodShell::Here {
@@ -627,71 +678,92 @@ impl Music {
             value: Some(mood.clone()),
             timeout: SLOW_TIMEOUT,
         });
-        self.run_job(Job::Composing(mood), requests, true, Some(shell), cx);
+        self.run_job(
+            Job::Composing(mood),
+            requests,
+            true,
+            Some(shell),
+            backend,
+            cx,
+        );
     }
 
-    /// Runs `requests` in order off the UI thread, until one fails. With
-    /// `shell`, the Gentle Shell `mood` passes is found first; without one,
-    /// nothing runs.
+    /// Runs `requests` in order off the UI thread, until one fails, against
+    /// the player in `backend` (`None`: this computer) for the whole job,
+    /// even if the user switches backends meanwhile. With `shell`, the
+    /// Gentle Shell `mood` passes is found first; without one, nothing runs.
+    /// Starting (or a mood with nothing playing) makes the player ours only
+    /// once that Shell is ready, right before the first request: a quit
+    /// while it is prepared leaves a player started elsewhere alone.
     fn run_job(
         &mut self,
         job: Job,
         requests: Vec<Request>,
         note_on_success: bool,
         shell: Option<MoodShell>,
+        backend: Option<gentle_core::backend::Backend>,
         cx: &mut Context<Self>,
     ) {
         if self.job.is_some() {
             return;
         }
-        let was_ours = self.started_here;
-        // Starting (or a mood with nothing playing) makes the player ours.
-        if self.state.is_none() {
-            self.started_here = true;
-        }
+        let claim = self.state.is_none();
         self.job = Some(job);
         self.note = None;
         cx.notify();
         self._job = cx.spawn(async move |this, cx| {
-            let result = cx
+            let prepared = cx
                 .background_executor()
                 .spawn(async move {
-                    let shell = match shell {
-                        None => None,
-                        Some(MoodShell::InBackend) => Some(PathBuf::from("gentle-shell")),
+                    match shell {
+                        None => Ok(None),
+                        Some(MoodShell::InBackend) => Ok(Some(PathBuf::from("gentle-shell"))),
                         Some(MoodShell::Here {
                             missing,
                             unwritable,
-                        }) => match local_mood_shell(missing, unwritable) {
-                            Ok(shell) => Some(shell),
-                            Err(note) => return (Err(note), false),
-                        },
-                    };
-                    let mut last: Result<Option<MusicState>, String> = Ok(None);
-                    for request in requests {
-                        let shell = (request.action == "mood")
-                            .then_some(shell.as_deref())
-                            .flatten();
-                        last = run_request(
-                            request.action,
-                            request.value.as_deref(),
-                            shell,
-                            request.timeout,
-                        );
-                        if last.is_err() {
-                            break;
-                        }
+                        }) => local_mood_shell(missing, unwritable).map(Some),
                     }
-                    (last, true)
                 })
                 .await;
-            let (result, ran) = result;
+            // No Gentle Shell to read the mood: nothing starts.
+            let result = match prepared {
+                Err(note) => Err(note),
+                Ok(shell) => {
+                    if this
+                        .update(cx, |this, _| {
+                            if claim {
+                                this.started_here = true;
+                            }
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                    cx.background_executor()
+                        .spawn(async move {
+                            let mut last: Result<Option<MusicState>, String> = Ok(None);
+                            for request in requests {
+                                let shell = (request.action == "mood")
+                                    .then_some(shell.as_deref())
+                                    .flatten();
+                                last = run_request_in(
+                                    backend.as_ref(),
+                                    request.action,
+                                    request.value.as_deref(),
+                                    shell,
+                                    request.timeout,
+                                );
+                                if last.is_err() {
+                                    break;
+                                }
+                            }
+                            last
+                        })
+                        .await
+                }
+            };
             let _ = this.update(cx, |this, cx| {
                 this.job = None;
-                // No Gentle Shell to read the mood: nothing started.
-                if !ran {
-                    this.started_here = was_ours;
-                }
                 this.note = match &result {
                     Ok(Some(state)) if note_on_success => Some((
                         format!(
@@ -844,15 +916,67 @@ mod tests {
             "{text}"
         );
 
+        // Another Node (in a folder whose name needs quoting): the launcher
+        // runs that one.
+        executable(&other_env.node, "echo first");
         let mut other_node = other_env.clone();
-        other_node.node = dir.0.join("other").join("node");
+        other_node.node = dir.0.join("it's other").join("node");
+        std::fs::create_dir_all(other_node.node.parent().unwrap()).unwrap();
+        executable(&other_node.node, "echo second");
+        let runs = || {
+            let out = std::process::Command::new(&shell).output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        assert_eq!(runs(), "first\n");
         stream_launcher(&other_node, &launchers).unwrap();
-        let text = std::fs::read_to_string(&shell).unwrap();
-        assert!(
-            text.contains(&format!("exec '{}' ", other_node.node.display())),
-            "{text}"
-        );
+        assert_eq!(runs(), "second\n");
         assert!(temps(&launchers).is_empty());
+    }
+
+    /// A folder where nothing may run (a `noexec` mount) that this user
+    /// can write to, found by running a script there; `None` when there is
+    /// none.
+    fn noexec_dir() -> Option<PathBuf> {
+        let candidates = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .into_iter()
+            .chain(["/dev/shm", "/run/lock"].map(PathBuf::from));
+        candidates.into_iter().find(|dir| {
+            let probe = dir.join(format!("music-noexec-probe-{}", std::process::id()));
+            if std::fs::write(&probe, "#!/bin/sh\nexit 0\n").is_err() {
+                return false;
+            }
+            let _ = std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o700));
+            let denied = std::process::Command::new(&probe)
+                .status()
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied);
+            let _ = std::fs::remove_file(&probe);
+            denied
+        })
+    }
+
+    /// CR 111: a launcher written where nothing may run (a data folder on a
+    /// `noexec` mount) fails its preparation, naming it, rather than the
+    /// mood request later.
+    #[test]
+    fn a_launcher_that_cannot_run_fails_its_preparation() {
+        let Some(base) = noexec_dir() else {
+            eprintln!("skipped: no writable noexec folder here");
+            return;
+        };
+        let dir = Scratch(base.join(format!("music-noexec-{}", std::process::id())));
+        let launchers = dir.0.join("launchers");
+        let error = stream_launcher(&launcher(&dir.0, "/home"), &launchers).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        let shown = error.to_string();
+        assert!(
+            shown.contains(&launchers.join("gentle-shell").display().to_string()),
+            "{shown}"
+        );
+        // Unchanged, it is still not one that runs.
+        let again = stream_launcher(&launcher(&dir.0, "/home"), &launchers).unwrap_err();
+        assert_eq!(again.kind(), std::io::ErrorKind::PermissionDenied);
     }
 
     /// R3-001: writes overlapping in one process each get their own

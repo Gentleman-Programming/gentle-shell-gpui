@@ -375,16 +375,39 @@ impl UserVersions {
 
     /// `probe(path)` as kept (asked at `now` when it has to be asked), or
     /// the answer of the start already asking; `None` past `wait` for it.
-    /// A binary that can't be stat'ed is not run.
+    /// A binary that can't be stat'ed is not run. A binary replaced while
+    /// it was asked answered for its old build: the new one is asked,
+    /// within `wait`, else its version is unknown.
     fn version(
         &self,
         path: &Path,
         now: std::time::Instant,
-        probe: impl FnOnce(&Path) -> Option<String>,
+        probe: impl Fn(&Path) -> Option<String>,
     ) -> Option<String> {
-        // Stat before running, so a change mid-run only costs another run later.
-        let stamp = crate::file_cache::Stamp::of(path)?;
         let deadline = std::time::Instant::now() + self.wait;
+        loop {
+            // Stat before running, so a change mid-run is seen after it.
+            let stamp = crate::file_cache::Stamp::of(path)?;
+            let version = self.version_of_build(path, stamp, now, deadline, &probe);
+            if crate::file_cache::Stamp::of(path) == Some(stamp) {
+                return version;
+            }
+            if std::time::Instant::now() >= deadline {
+                return None;
+            }
+        }
+    }
+
+    /// [`Self::version`] of the build of `path` with `stamp`, waiting for
+    /// another start's run until `deadline`.
+    fn version_of_build(
+        &self,
+        path: &Path,
+        stamp: crate::file_cache::Stamp,
+        now: std::time::Instant,
+        deadline: std::time::Instant,
+        probe: &impl Fn(&Path) -> Option<String>,
+    ) -> Option<String> {
         let mut entries = self.lock();
         loop {
             match entries.get(path) {
@@ -476,7 +499,7 @@ impl Drop for Asking<'_> {
 fn user_engram_version(
     path: &Path,
     now: std::time::Instant,
-    probe: impl FnOnce(&Path) -> Option<String>,
+    probe: impl Fn(&Path) -> Option<String>,
 ) -> Option<String> {
     USER_VERSIONS.version(path, now, probe)
 }
@@ -488,8 +511,9 @@ fn probe_engram_version(path: &Path, timeout: std::time::Duration) -> Option<Str
         .arg("version")
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    let (_, stdout) = crate::launch::output_within(&mut command, timeout)?;
-    engram_version_of(&stdout)
+    let (succeeded, stdout) = crate::launch::output_within(&mut command, timeout)?;
+    // A run that failed answered nothing, whatever it printed.
+    succeeded.then(|| engram_version_of(&stdout)).flatten()
 }
 
 /// `engram` on `path` (a PATH value), in its order, searching only its
@@ -798,8 +822,10 @@ fn bundle_of(exe: &Path) -> Option<PathBuf> {
 }
 
 /// Removes `path` as the Windows installer does (`RemovePayload`): its
-/// launcher first, so whatever a removal cut short leaves never starts;
-/// then everything but its [`MARKER`] (links removed, never followed); and
+/// launcher first, so whatever a removal cut short leaves never starts (a
+/// launcher that is there but can't go stops the removal right there, so
+/// a payload that still starts is never left without its files); then
+/// everything but its [`MARKER`] (links removed, never followed); and
 /// the marker and the folder last, only once nothing else is left, so a
 /// folder a running program kept still carries it and the next start (or
 /// the installer) recognizes it ([`looks_like_payload`]). The launcher goes
@@ -815,10 +841,17 @@ fn remove_payload(path: &Path) -> bool {
                 let dir = dir.join(part);
                 is_real_dir(&dir).then_some(dir)
             });
-    if let Some(bin) = bin {
-        let _ = std::fs::remove_file(bin.join("gentle-shell.mjs"));
-    }
     let mut failed = None;
+    if let Some(bin) = bin
+        && let Err(error) = std::fs::remove_file(bin.join("gentle-shell.mjs"))
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!(
+            "could not remove the old Gentle Shell payload {}: {error} (it stays whole, so the next start tries again)",
+            path.display()
+        );
+        return false;
+    }
     let entries = std::fs::read_dir(path)
         .map_err(|error| failed = Some(error))
         .into_iter()
@@ -1825,6 +1858,46 @@ mod tests {
         assert_eq!(runs.get(), 2);
     }
 
+    /// CR 437-438: a binary replaced while it was asked its version: that
+    /// answer was the old build's, so the new build is asked (within the
+    /// wait), and its answer is the one kept.
+    #[test]
+    fn a_binary_replaced_while_asked_is_asked_again() {
+        let dir = scratch("engram-replaced");
+        let bin = dir.0.join("engram");
+        std::fs::write(&bin, "one").unwrap();
+        let cache = UserVersions::new(PROBE_WAIT);
+        let now = std::time::Instant::now();
+        let runs = std::cell::Cell::new(0);
+        let version = cache.version(&bin, now, |path| {
+            runs.set(runs.get() + 1);
+            if runs.get() == 1 {
+                std::fs::write(path, "an older replacement build").unwrap();
+                Some("3.9.0".to_string())
+            } else {
+                Some("3.0.0".to_string())
+            }
+        });
+        assert_eq!(version.as_deref(), Some("3.0.0"));
+        assert_eq!(runs.get(), 2);
+        assert_eq!(
+            cache
+                .version(&bin, now, |_| panic!("kept for this build"))
+                .as_deref(),
+            Some("3.0.0")
+        );
+        // Replaced on every run: past the wait, the version is unknown.
+        let cache = UserVersions::new(std::time::Duration::ZERO);
+        let other = dir.0.join("churning");
+        std::fs::write(&other, "0").unwrap();
+        let version = cache.version(&other, now, |path| {
+            let len = std::fs::metadata(path).unwrap().len();
+            std::fs::write(path, "x".repeat(len as usize + 1)).unwrap();
+            Some("9.9.9".to_string())
+        });
+        assert_eq!(version, None);
+    }
+
     /// R3-002: tab starts resolving the same binary at once share one
     /// `engram version`, its answer or its miss.
     #[test]
@@ -1954,6 +2027,47 @@ mod tests {
         let started = std::time::Instant::now();
         assert_eq!(probe_engram_version(&slow, short), None);
         assert!(started.elapsed() < std::time::Duration::from_secs(4));
+    }
+
+    /// CR 491: an `engram version` that exits with an error is no answer,
+    /// whatever it printed.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_engram_version_is_no_answer() {
+        let dir = scratch("engram-probe-failed");
+        let failed = script(&dir.0, "engram", "echo 'engram 3.9.0'; exit 1");
+        let short = std::time::Duration::from_secs(2);
+        assert_eq!(probe_engram_version(&failed, short), None);
+    }
+
+    /// CR 819: a launcher that can't be removed (not merely gone) stops the
+    /// removal before anything else goes: the payload stays whole, with its
+    /// marker, and the next start removes it.
+    #[cfg(unix)]
+    #[test]
+    fn a_launcher_that_cannot_go_stops_the_removal() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("launcher-stays");
+        let exe = dir.0.join("gentle-shell-gpui");
+        payload(&dir.0.join("shell-2.0.0"), false);
+        let old = dir.0.join("shell-1.0.0");
+        let node = payload(&old, false);
+        let bin = cli_of(&old).parent().unwrap().to_path_buf();
+        touch(&bin.join("probe"));
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o500)).unwrap();
+        if std::fs::remove_file(bin.join("probe")).is_ok() {
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+            eprintln!("skipped: running as root, a read-only folder's files can go");
+            return;
+        }
+        let removed = remove_stale_payloads_at(&exe, "2.0.0", false, false);
+        let node_left = node.is_file();
+        let marker = std::fs::read_to_string(old.join("payload.json"));
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(removed.is_empty(), "{removed:?}");
+        assert!(node_left, "nothing else went");
+        assert_eq!(marker.unwrap(), MARKER_TEXT);
+        assert_eq!(remove_stale_payloads_at(&exe, "2.0.0", false, false), [old]);
     }
 
     /// An executable shell script `dir/name` running `body`.

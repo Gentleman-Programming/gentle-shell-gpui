@@ -73,6 +73,12 @@ mod tests {
                     "--test-threads=1",
                 ])
                 .env(CHILD, "1");
+            // Neither may skip the home lookup the copy is there to check
+            // (an absolute XDG folder would), and the copy compares the
+            // default folder even when this run has an override.
+            for key in ["XDG_DATA_HOME", pi_rpc::data_dir::OVERRIDE] {
+                std::process::Command::env_remove(&mut command, key);
+            }
             match home {
                 Some(home) => {
                     command.env("HOME", home);
