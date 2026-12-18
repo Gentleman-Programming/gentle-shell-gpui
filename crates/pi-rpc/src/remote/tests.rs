@@ -1608,7 +1608,7 @@ mod remote_session {
         let (_host, _listener, client, served) = both_with(&temp, LIMITS);
         let (tab, rx) = RemoteSession::new("s");
         tab.attach(Arc::new(client));
-        assert_eq!(next(&served), relay::paged_attach("s"));
+        assert_eq!(next(&served), relay::desktop_attach("s"));
         let stopped = relay::detached_with_details(
             "s",
             "the session's agent stopped",
@@ -1631,7 +1631,7 @@ mod remote_session {
         let (_host, _listener, client, served) = both_with(&temp, LIMITS);
         let (tab, rx) = RemoteSession::new("s");
         tab.attach(Arc::new(client));
-        assert_eq!(next(&served), relay::paged_attach("s"));
+        assert_eq!(next(&served), relay::desktop_attach("s"));
         tab.deliver(&relay::detached("s", "the session's agent stopped"));
         assert!(!tab.following());
         assert!(matches!(rx.try_recv(),
@@ -1646,7 +1646,7 @@ mod remote_session {
         let (_host, _listener, client, served) = both_with(&temp, LIMITS);
         let (tab, rx) = RemoteSession::new("s");
         tab.attach(Arc::new(client));
-        assert_eq!(next(&served), relay::paged_attach("s"));
+        assert_eq!(next(&served), relay::desktop_attach("s"));
         tab.deliver(&relay::detached("s", "the session's agent restarted"));
         assert!(tab.following());
         assert!(rx.try_recv().is_err());
@@ -1658,7 +1658,7 @@ mod remote_session {
         let (_host, _listener, client, served) = both_with(&temp, LIMITS);
         let (tab, rx) = RemoteSession::new("s");
         tab.attach(Arc::new(client));
-        assert_eq!(next(&served), relay::paged_attach("s"));
+        assert_eq!(next(&served), relay::desktop_attach("s"));
         snapshot(&tab);
         assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == SNAPSHOT));
         let stopped = relay::detached_with_details(
@@ -1668,7 +1668,7 @@ mod remote_session {
             &["first line".to_string()],
         );
         tab.deliver(&stopped);
-        assert_eq!(next(&served), relay::paged_attach("s"));
+        assert_eq!(next(&served), relay::desktop_attach("s"));
         assert!(tab.following());
         assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == RECONNECTING));
         assert!(rx.try_recv().is_err());
@@ -1912,7 +1912,7 @@ mod remote_session {
         let (_host, _listener, client, served) = both_with(&temp, LIMITS);
         let (tab, rx) = RemoteSession::new("s");
         tab.attach(Arc::new(client));
-        assert_eq!(next(&served), relay::paged_attach("s"));
+        assert_eq!(next(&served), relay::desktop_attach("s"));
         let mut refusal = relay::error(&relay::attach("s"), "the agent stopped");
         refusal["exitCode"] = json!(7);
         refusal["stderr"] = json!(["first line", "second line"]);
@@ -1932,7 +1932,7 @@ mod remote_session {
         let (_host, _listener, client, served) = both_with(&temp, LIMITS);
         let (tab, rx) = RemoteSession::new("s");
         tab.attach(Arc::new(client));
-        assert_eq!(next(&served), relay::paged_attach("s"));
+        assert_eq!(next(&served), relay::desktop_attach("s"));
         let mut refusal = relay::error(&relay::attach("s"), "that session hibernated");
         refusal["exitCode"] = json!("7");
         refusal["stderr"] = json!("not an array");
@@ -1949,7 +1949,7 @@ mod remote_session {
         let (_host, _listener, client, served) = both_with(&temp, LIMITS);
         let (tab, rx) = RemoteSession::new("s");
         tab.attach(Arc::new(client));
-        assert_eq!(next(&served), relay::paged_attach("s"));
+        assert_eq!(next(&served), relay::desktop_attach("s"));
         let mut refusal = relay::error(&relay::attach("s"), "the agent stopped");
         refusal["stderr"] = json!(["kept", 5, null, {"at": 1}, "also kept"]);
         tab.deliver(&refusal);
@@ -1968,7 +1968,7 @@ mod remote_session {
         let (_host, _listener, client, served) = both_with(&temp, LIMITS);
         let (tab, rx) = RemoteSession::new("s");
         tab.attach(Arc::new(client));
-        assert_eq!(next(&served), relay::paged_attach("s"));
+        assert_eq!(next(&served), relay::desktop_attach("s"));
         let mut refusal = relay::error(&relay::attach("s"), "the agent stopped");
         refusal["stderr"] = json!((1..=20).map(|i| format!("line {i}")).collect::<Vec<_>>());
         tab.deliver(&refusal);
@@ -1989,7 +1989,7 @@ mod remote_session {
         let (_host, _listener, client, served) = both_with(&temp, LIMITS);
         let (tab, rx) = RemoteSession::new("s");
         tab.attach(Arc::new(client));
-        assert_eq!(next(&served), relay::paged_attach("s"));
+        assert_eq!(next(&served), relay::desktop_attach("s"));
         snapshot(&tab);
         assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == SNAPSHOT));
         let backlog = crate::remote::session::TAB_BACKLOG;
@@ -2032,7 +2032,7 @@ mod remote_session {
         let (_host, _listener, client, served) = both_with(&temp, LIMITS);
         let (tab, rx) = RemoteSession::new("s");
         tab.attach(Arc::new(client));
-        assert_eq!(next(&served), relay::paged_attach("s"));
+        assert_eq!(next(&served), relay::desktop_attach("s"));
         let mut refusal = relay::error(&relay::attach("s"), "the agent stopped");
         refusal["stderr"] = json!(["a".repeat(1000)]);
         tab.deliver(&refusal);
