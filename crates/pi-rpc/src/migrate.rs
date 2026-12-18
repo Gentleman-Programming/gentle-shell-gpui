@@ -311,7 +311,7 @@ fn migrate(
     let mut run = Run::new(&home, locked);
     if same_dir(&from.agent, &to.agent) {
         run.set_up = Some(false);
-        return run.finish(from);
+        return run.finish(from, to);
     }
     run.set_up = set_up(from);
     run.tree = AGENT_TREE;
@@ -331,7 +331,7 @@ fn migrate(
     }
     run.tree = SETUP_TREE;
     run.provisioned(from, to);
-    run.finish(from)
+    run.finish(from, to)
 }
 
 /// Whether `from` was set up: its settings list gentle-engram (all a
@@ -732,7 +732,7 @@ impl Run {
                 self.given_up.push(failure);
             }
         }
-        let mut migration = self.finish(&from)?;
+        let mut migration = self.finish(&from, to)?;
         migration.already_done = true;
         Ok(migration)
     }
@@ -756,10 +756,12 @@ impl Run {
             return true;
         }
         let dest = to.join(rest);
-        // A folder of the new home on the way that became a link (or a
-        // file) since: never written through.
+        // A folder of the new home on the way (below `to`, or `to` itself
+        // when it is no folder even through a link) that became a link or
+        // a file since: never written through.
         if let Some(parent) = dest.parent()
-            && let Some(blocked) = not_a_folder_on_the_way(to, parent)
+            && let Some(blocked) =
+                not_a_folder_root(to).or_else(|| not_a_folder_on_the_way(to, parent))
         {
             self.skip(
                 source,
@@ -788,7 +790,12 @@ impl Run {
                 self.copy_link(root, source, parent, &dest, &name);
             }
         } else if kind.is_dir() {
-            if missing || dest.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            // The destination root itself is gone through when a link.
+            let folder = match rest.as_os_str().is_empty() {
+                true => dest.metadata(),
+                false => dest.symlink_metadata(),
+            };
+            if missing || folder.is_ok_and(|m| m.is_dir()) {
                 self.copy_missing(root, source, &dest, rest.components().count(), skip);
             } else {
                 self.skip(
@@ -842,7 +849,7 @@ impl Run {
         if self.deferred(root) {
             return;
         }
-        if let Some(blocked) = not_a_folder_on_the_way(to, to) {
+        if let Some(blocked) = not_a_folder_root(to) {
             return self.skip(
                 root,
                 format!(
@@ -1131,11 +1138,21 @@ impl Run {
     /// source's permission bits once nothing under them is retried any
     /// more, then write the marker (last) and report. A folder that can't
     /// be flushed leaves no marker: the next start runs it again.
-    fn finish(mut self, from: &HomeLayout) -> io::Result<Migration> {
+    fn finish(mut self, from: &HomeLayout, to: &HomeLayout) -> io::Result<Migration> {
         for dir in &self.dirs {
             sync_dir(dir)?;
         }
-        let (failed, home) = (&self.failed, &self.home);
+        let failed = &self.failed;
+        // The destination root a kept folder lies in (a link the user made
+        // there is gone through), else the new home.
+        let root_of = |dir: &Path| {
+            [&to.agent, &to.config]
+                .into_iter()
+                .filter(|root| dir.starts_with(root))
+                .max_by_key(|root| root.components().count())
+                .unwrap_or(&self.home)
+                .clone()
+        };
         self.private.retain(|(dir, source)| {
             if failed
                 .iter()
@@ -1144,9 +1161,12 @@ impl Run {
                 return true;
             }
             // Gone from the old home: it stays private. Never through a
-            // link (or a file) that took its place or a folder's above it.
+            // link (or a file) that took its place or a folder's above it
+            // below its destination root.
+            let root = root_of(dir);
             if let Ok(meta) = source.metadata()
-                && not_a_folder_on_the_way(home, dir).is_none()
+                && not_a_folder_root(&root).is_none()
+                && not_a_folder_on_the_way(&root, dir).is_none()
             {
                 keep_permissions(dir, meta.permissions());
             }
@@ -1331,18 +1351,28 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
     }
 }
 
-/// The first of `top` and the folders between it and `path` (included)
-/// that is a link or anything but a folder: what the migration never
-/// writes through. Missing ones are fine (they are created).
+/// The first of the folders strictly below `top` on the way to `path`
+/// (included) that is a link or anything but a folder: what the migration
+/// never writes through. Missing ones are fine (they are created). `top`
+/// itself is not checked here: see [`not_a_folder_root`].
 fn not_a_folder_on_the_way(top: &Path, path: &Path) -> Option<PathBuf> {
     let way: Vec<&Path> = path
         .ancestors()
-        .take_while(|a| a.starts_with(top))
+        .take_while(|a| a.starts_with(top) && *a != top)
         .collect();
     way.into_iter()
         .rev()
         .find(|dir| dir.symlink_metadata().is_ok_and(|meta| !meta.is_dir()))
         .map(Path::to_path_buf)
+}
+
+/// `root`, a destination root of the new home, when something is there
+/// that is no folder even through a link (a file, a dangling link, a link
+/// to a file). A link to a folder is fine: a user who moved that folder
+/// elsewhere gets it filled through the link. Missing is fine (created).
+fn not_a_folder_root(root: &Path) -> Option<PathBuf> {
+    (root.symlink_metadata().is_ok() && !root.metadata().is_ok_and(|meta| meta.is_dir()))
+        .then(|| root.to_path_buf())
 }
 
 /// Put the finished `partial` at `dest` unless something is there already

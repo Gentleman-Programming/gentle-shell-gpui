@@ -1371,6 +1371,75 @@ fn a_retry_never_writes_through_a_folder_replaced_by_a_link() {
     );
 }
 
+/// A new home's agent folder the user moved elsewhere and replaced with a
+/// link to it: the migration goes through that link, as for a folder.
+#[cfg(unix)]
+#[test]
+fn a_destination_folder_replaced_by_a_link_is_migrated_through_it() {
+    let scratch = Scratch::new("linked-root");
+    let (old, new) = (scratch.old(), scratch.new_home());
+    populate(&old);
+    let moved = scratch.0.join("moved-agent");
+    std::fs::create_dir_all(&moved).unwrap();
+    std::fs::create_dir_all(new.agent.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&moved, &new.agent).unwrap();
+
+    let migration = migrate_home(&old, &new).unwrap();
+
+    for item in ["auth.json", "settings.json", SESSION, "extensions/mine.ts"] {
+        assert_eq!(
+            read(&moved.join(item)),
+            read(&old.agent.join(item)),
+            "{item}"
+        );
+    }
+    assert!(new.agent.symlink_metadata().unwrap().is_symlink());
+    assert!(migration.skipped.is_empty(), "{:?}", migration.skipped);
+    assert!(migration.failed.is_empty(), "{:?}", migration.failed);
+    let marker = marker(&new);
+    assert_eq!(marker["skipped"], json!([]), "{marker}");
+    assert_eq!(marker["failed"], json!([]), "{marker}");
+}
+
+/// A failure under a linked destination folder is retried through the
+/// link, and the folder kept private for it gets the source's bits then.
+#[cfg(unix)]
+#[test]
+fn a_retry_goes_through_a_destination_folder_replaced_by_a_link() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = Scratch::new("retry-linked-root");
+    let (old, new) = (scratch.old(), scratch.new_home());
+    populate(&old);
+    let locked = old.agent.join("sessions/--work-app--/locked.jsonl");
+    write(&locked, "{}\n");
+    if !unreadable(&locked) {
+        eprintln!("skipped: running as root, chmod 000 is readable");
+        return;
+    }
+    let source = old.agent.join("sessions/--work-app--");
+    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o750)).unwrap();
+    let moved = scratch.0.join("moved-agent");
+    std::fs::create_dir_all(&moved).unwrap();
+    std::fs::create_dir_all(new.agent.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&moved, &new.agent).unwrap();
+    let first = migrate_home(&old, &new).unwrap();
+    assert!(
+        first.failed.iter().any(|(path, _)| path == &locked),
+        "{:?}",
+        first.failed
+    );
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let again = migrate_home(&old, &new).unwrap();
+
+    let folder = moved.join("sessions/--work-app--");
+    assert_eq!(read(&folder.join("locked.jsonl")), "{}\n");
+    assert!(again.skipped.is_empty(), "{:?}", again.skipped);
+    assert!(again.failed.is_empty(), "{:?}", again.failed);
+    let mode = folder.metadata().unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o750);
+}
+
 /// A link a cut-off run left under a file's temporary name is never
 /// written through: the file it names stays as it was.
 #[cfg(unix)]
