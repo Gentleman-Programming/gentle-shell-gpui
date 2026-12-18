@@ -66,8 +66,15 @@ fn utc_offset(secs: u64) -> i64 {
     tm.tm_gmtoff as i64
 }
 
-/// Without the C library's zone, the machine's clock is UTC.
-#[cfg(not(unix))]
+/// The local time zone's offset at `secs`, from the Win32 time-zone API:
+/// Windows has no `localtime_r`, and UTC there ran rules hours off (#1001).
+#[cfg(windows)]
+fn utc_offset(secs: u64) -> i64 {
+    pi_rpc::utc_offset_secs(secs).unwrap_or(0)
+}
+
+/// Without the C library's zone or Win32's, the machine's clock is UTC.
+#[cfg(not(any(unix, windows)))]
 fn utc_offset(_: u64) -> i64 {
     0
 }
