@@ -365,22 +365,29 @@ fn unix_connect_with_timeout(path: &Path, timeout: Duration) -> std::io::Result<
     let addr_len =
         (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
 
+    #[cfg(target_os = "linux")]
+    let sock_type = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let sock_type = libc::SOCK_STREAM;
     // SAFETY: `socket` creates a new AF_UNIX stream descriptor; checked for `< 0` below.
-    let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    let raw_fd = unsafe { libc::socket(libc::AF_UNIX, sock_type, 0) };
     if raw_fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
     // SAFETY: `raw_fd` is a freshly created, unowned valid file descriptor.
     let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
 
-    // SAFETY: reading/setting FD_CLOEXEC and O_NONBLOCK on our owned open descriptor.
-    let fd_flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
-    if fd_flags < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: setting FD_CLOEXEC on our owned open descriptor.
-    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) } < 0 {
-        return Err(std::io::Error::last_os_error());
+    #[cfg(not(target_os = "linux"))]
+    {
+        // SAFETY: reading FD flags on our owned open descriptor.
+        let fd_flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+        if fd_flags < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: setting FD_CLOEXEC on our owned open descriptor.
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
     }
     // SAFETY: reading status flags on our owned open descriptor.
     let status_flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
@@ -1019,7 +1026,16 @@ mod tests {
         let mut saturation_err = None;
         for _ in 0..64 {
             match connect_with_timeout(&paths, Duration::from_millis(30)) {
-                Ok(stream) => clients.push(stream),
+                Ok(stream) => {
+                    if clients.is_empty() {
+                        let fd_flags = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_GETFD) };
+                        assert!(fd_flags >= 0 && (fd_flags & libc::FD_CLOEXEC) != 0);
+                        let status_flags =
+                            unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_GETFL) };
+                        assert!(status_flags >= 0 && (status_flags & libc::O_NONBLOCK) == 0);
+                    }
+                    clients.push(stream);
+                }
                 Err(err) => {
                     saturation_err = Some(err);
                     break;
