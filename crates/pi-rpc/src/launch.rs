@@ -258,9 +258,15 @@ pub fn resolve_backend_with(cwd: &Path, options: &LaunchOptions) -> Result<Launc
     let launcher = pick_launcher(
         env_launcher_bin,
         || {
-            find_on_path_in(path, |path| {
-                which::which_in("gentle-shell", Some(path), cwd).ok()
-            })
+            // Only absolute entries search: a relative entry resolves
+            // against `cwd` (the session folder), so a workspace could
+            // plant the launcher this picks — on the server, where a
+            // non-local client chooses the workspace, that executable
+            // would run under the server account. Absolute entries are
+            // the host's PATH as configured; with none, the bundled
+            // fallback stands.
+            absolute_path_dirs(&path())
+                .and_then(|dirs| which::which_in("gentle-shell", Some(dirs), cwd).ok())
         },
         bundled_winner,
         cfg!(target_os = "linux"),
@@ -404,6 +410,19 @@ fn launch_spec(
     }
 }
 
+/// The absolute entries of a PATH value, joined back: the entries whose
+/// meaning does not depend on a working folder. `None` when it has none
+/// (or they do not join), so the caller searches nothing rather than
+/// falling back to the process PATH.
+fn absolute_path_dirs(path: &OsStr) -> Option<OsString> {
+    let dirs: Vec<PathBuf> = std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .collect();
+    (!dirs.is_empty())
+        .then(|| std::env::join_paths(dirs).ok())
+        .flatten()
+}
+
 /// `$GENTLE_SHELL_BIN`, when set and non-empty: the explicit launcher,
 /// always first in [`pick_launcher`].
 fn env_launcher_bin() -> Option<PathBuf> {
@@ -460,6 +479,43 @@ fn chosen_launcher() -> Option<PathBuf> {
 /// searching the PATH: the homes and the launcher config follow it.
 pub(crate) fn chosen_managed_install() -> Option<ManagedInstall> {
     chosen_launcher().as_deref().and_then(managed_install)
+}
+
+/// The agent folder of every install the launcher resolver enumerates
+/// as a candidate ([`bundled_candidates`]): a managed install's own
+/// agent folder, else `<prefix>/agent` for `<prefix>/bin/gentle-shell[.cmd]`.
+/// Includes installs a launcher switch superseded, so a conversation
+/// saved under one stays findable; which of them sessions run under now
+/// is [`crate::home::resolve_homes`]' business, not this list's.
+pub fn candidate_agent_dirs() -> Vec<PathBuf> {
+    let home = crate::home::home_dir();
+    let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let registered = unix_registered_managed_targets(&home);
+    let candidates =
+        bundled_candidates(&home, local_app_data.as_deref(), &registered, cfg!(windows));
+    agent_dirs_of_candidates(&candidates)
+}
+
+/// [`candidate_agent_dirs`] of `candidates`: only a candidate whose
+/// launcher is there contributes, once, in enumeration order.
+fn agent_dirs_of_candidates(candidates: &[PathBuf]) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for candidate in candidates {
+        if !candidate.is_file() {
+            continue;
+        }
+        let agent = match managed_install(candidate) {
+            Some(managed) => managed.agent(),
+            None => match candidate.parent().and_then(Path::parent) {
+                Some(prefix) => prefix.join("agent"),
+                None => continue,
+            },
+        };
+        if !dirs.contains(&agent) {
+            dirs.push(agent);
+        }
+    }
+    dirs
 }
 
 /// The folder of gentle-ai's managed install
@@ -735,6 +791,54 @@ mod launcher_preference_tests {
         );
         assert_eq!(picked, Some(winner));
         assert_eq!(path_searches.get(), 1);
+    }
+
+    /// A relative PATH entry resolves against the session folder, so a
+    /// workspace can plant the `gentle-shell` the resolver picks when an
+    /// entry such as `.` or `bin` precedes the host's own folders: on the
+    /// server an authorized non-local client chooses that workspace, and
+    /// the executable would run under the server account. Session
+    /// resolution therefore counts only absolute PATH entries, whose
+    /// meaning no workspace can steer (the host's PATH as configured).
+    #[test]
+    fn a_relative_path_entry_is_not_the_session_launcher_search_path() {
+        let absolute = std::env::temp_dir();
+        let path = std::env::join_paths([
+            PathBuf::from("bin"),
+            PathBuf::from("."),
+            absolute.clone(),
+            PathBuf::from("tools"),
+        ])
+        .unwrap();
+        let searched = absolute_path_dirs(&path).expect("absolute entries");
+        assert_eq!(
+            std::env::split_paths(&searched).collect::<Vec<_>>(),
+            vec![absolute]
+        );
+        // No absolute entry at all: nothing is searched, rather than
+        // falling back to the process PATH or the session folder.
+        let relative = std::env::join_paths([PathBuf::from("bin")]).unwrap();
+        assert_eq!(absolute_path_dirs(&relative), None);
+    }
+
+    /// The agent dirs a launcher switch can orphan: every install the
+    /// resolver enumerates as a candidate (a managed install's own agent
+    /// folder, else `<prefix>/agent` beside its `bin`), whether or not it
+    /// is the current winner. A candidate whose launcher is gone, and
+    /// duplicates, contribute nothing.
+    #[test]
+    fn candidate_agent_dirs_come_from_the_resolver_candidates() {
+        let root =
+            std::env::temp_dir().join(format!("pi-rpc-candidate-agents-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let former = root.join("install");
+        let former_bin = former.join("bin").join("gentle-shell");
+        std::fs::create_dir_all(former_bin.parent().unwrap()).unwrap();
+        std::fs::write(&former_bin, "#!/bin/sh\n").unwrap();
+        let missing_bin = root.join("gone").join("bin").join("gentle-shell");
+        let dirs = agent_dirs_of_candidates(&[former_bin.clone(), missing_bin, former_bin]);
+        assert_eq!(dirs, vec![former.join("agent")]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A PATH symlink to a self-contained install's launcher (the usual

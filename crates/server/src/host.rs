@@ -4144,17 +4144,47 @@ fn bot_backend(cwd: &Path) -> Result<LaunchSpec, String> {
     pi_rpc::resolve_backend(cwd).map_err(|err| format!("{err:#}"))
 }
 
-/// [`bot_session_file`] in the account's sessions folder or, for a saved
-/// conversation, in `legacy`.
+/// [`bot_conversation_in`] over the account's current sessions folder,
+/// the legacy per-bot folder and — for a saved conversation — every
+/// agent folder the launcher resolver enumerates as a candidate
+/// (`pi_rpc::candidate_agent_dirs`): a launcher switch (on Linux a PATH
+/// winner superseding a stale managed install) moves the current home,
+/// but a bot's saved conversation under the superseded install is still
+/// its own, so resume must not lose it. Nothing outside those
+/// host-enumerated folders counts, and a fresh conversation is accepted
+/// only under the current or legacy folder, as before.
 fn bot_conversation(legacy: Option<&Path>, file: &str, existing: bool) -> bool {
     let sessions = pi_rpc::resolve_homes().agent.join("sessions");
-    bot_session_file(&sessions, file, existing)
+    let candidates = if existing {
+        pi_rpc::candidate_agent_dirs()
+    } else {
+        Vec::new()
+    };
+    bot_conversation_in(&sessions, &candidates, legacy, file, existing)
+}
+
+/// [`bot_session_file`] in `current_sessions`, in `legacy`, or — when
+/// `existing` (a saved conversation is being resumed) — in the sessions
+/// folder of any of `candidate_agents`.
+fn bot_conversation_in(
+    current_sessions: &Path,
+    candidate_agents: &[PathBuf],
+    legacy: Option<&Path>,
+    file: &str,
+    existing: bool,
+) -> bool {
+    bot_session_file(current_sessions, file, existing)
         || legacy.is_some_and(|root| bot_session_file(root, file, existing))
+        || (existing
+            && candidate_agents
+                .iter()
+                .any(|agent| bot_session_file(&agent.join("sessions"), file, existing)))
 }
 
 /// `file` is inside the `sessions` folder. The launcher may report a
-/// not-yet-written file for a fresh conversation. No fallback to another
-/// folder or a fresh conversation on resume.
+/// not-yet-written file for a fresh conversation. No fallback to a
+/// folder outside the enumerated homes, and no fresh conversation on
+/// resume.
 fn bot_session_file(sessions: &Path, file: &str, existing: bool) -> bool {
     let mut path = sessions.to_path_buf();
     let Ok(relative) = Path::new(file).strip_prefix(&path) else {
@@ -4439,6 +4469,64 @@ fn is_question(record: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A bot conversation saved under a former install's agent folder
+    /// (the managed/bundled home a launcher switch superseded) is still
+    /// the bot's own conversation: accepted for resume. An arbitrary
+    /// folder, a not-yet-written file under a former home, and a `..`
+    /// escape stay rejected — the acceptance bound is the enumerated
+    /// candidate homes, nothing else.
+    #[test]
+    fn a_saved_bot_conversation_under_a_former_candidate_home_is_accepted() {
+        let root = std::env::temp_dir().join(format!("gs-bot-former-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let former_agent = root.join("former").join("agent");
+        let saved = former_agent.join("sessions").join("2026").join("bot.jsonl");
+        std::fs::create_dir_all(saved.parent().unwrap()).unwrap();
+        std::fs::write(&saved, "saved\n").unwrap();
+        let current_sessions = root.join("current").join("sessions");
+        std::fs::create_dir_all(&current_sessions).unwrap();
+        let elsewhere = root.join("elsewhere").join("sessions").join("bot.jsonl");
+        std::fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+        std::fs::write(&elsewhere, "not ours\n").unwrap();
+        let text = |path: &Path| path.to_string_lossy().into_owned();
+        let former = [former_agent.clone()];
+        // Saved under the former candidate home: resume may proceed.
+        assert!(bot_conversation_in(
+            &current_sessions,
+            &former,
+            None,
+            &text(&saved),
+            true
+        ));
+        // The same file under no enumerated home: rejected.
+        assert!(!bot_conversation_in(
+            &current_sessions,
+            &former,
+            None,
+            &text(&elsewhere),
+            true
+        ));
+        // A fresh (not yet written) conversation is not accepted under a
+        // former home: candidates are for saved conversations only.
+        let fresh = former_agent.join("sessions").join("fresh.jsonl");
+        assert!(!bot_conversation_in(
+            &current_sessions,
+            &former,
+            None,
+            &text(&fresh),
+            false
+        ));
+        // No `..` escape out of an enumerated sessions folder.
+        assert!(!bot_conversation_in(
+            &current_sessions,
+            &former,
+            None,
+            &format!("{}/../bot.jsonl", text(&former_agent.join("sessions"))),
+            true
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn git_owner_is_only_on_the_desktop_servers_child() {

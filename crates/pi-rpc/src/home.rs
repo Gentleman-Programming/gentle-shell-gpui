@@ -49,12 +49,18 @@ fn config_path_in(over: Option<std::ffi::OsString>, home: &Path) -> PathBuf {
     }
 }
 
-/// The last resolution, the config path it was derived for and that
-/// file's stamp; everything else it depends on is this process's
-/// environment. The path is part of the key: a login-PATH refresh can
-/// swap the chosen install while both configs are absent (both stamp
-/// `None`), and the new install's homes must not read as the old one's.
-static HOMES: Mutex<Option<(PathBuf, Option<Stamp>, Homes)>> = Mutex::new(None);
+/// The last resolution, the config path and bundled-launcher selection
+/// it was derived for and that file's stamp; everything else it depends on
+/// is this process's environment. The path is part of the key: a
+/// login-PATH refresh can swap the chosen install while both configs are
+/// absent (both stamp `None`), and the new install's homes must not read
+/// as the old one's. The bundled selection is too: a self-contained
+/// install and an external PATH winner share one config path, but
+/// `config_home` derives `<prefix>/config/gentle-ai` only while the
+/// bundled launcher stands.
+type MemoEntry<T> = (PathBuf, Option<PathBuf>, Option<Stamp>, T);
+
+static HOMES: Mutex<Option<MemoEntry<Homes>>> = Mutex::new(None);
 
 /// The homes of the backend agents run on (a WSL distro's, as this computer
 /// reaches them), when the app runs them there: see [`use_backend_homes`].
@@ -97,7 +103,8 @@ pub fn backend_homes(agent: PathBuf) -> Homes {
 /// gentle-ai's managed install (its own homes, whatever the app
 /// inherited), then `--link`, `--isolated`, `--home <dir>` (from
 /// `GENTLE_SHELL_ARGS`), then `~/.gentle-shell/config.json`, then the
-/// isolated default. Cached until the config path or that file changes.
+/// isolated default. Cached until the config path, that file, or the
+/// bundled-launcher selection changes.
 pub fn resolve_homes() -> Homes {
     if let Some(homes) = BACKEND_HOMES
         .lock()
@@ -106,30 +113,54 @@ pub fn resolve_homes() -> Homes {
     {
         return homes;
     }
-    memo_by_path_and_stamp(&HOMES, &launcher_config_path(), resolve_homes_uncached)
+    let bundled = bundled_launcher_selection();
+    memo_by_path_and_stamp(
+        &HOMES,
+        &launcher_config_path(),
+        bundled.as_deref(),
+        resolve_homes_uncached,
+    )
 }
 
-/// `slot`'s value while `path` and the stamp it had when `compute` last
-/// ran both stand. The identity lives in the key here, not in `Stamp`:
-/// `Stamp` is a shared file-content version (the version cache keys its
-/// entries by launcher path already), and only this memo ever lacked
-/// the path it stamped.
+/// `slot`'s value while `path`, the bundled-launcher selection and the
+/// stamp they had when `compute` last ran all stand. The identity lives
+/// in the key here, not in `Stamp`: `Stamp` is a shared file-content
+/// version (the version cache keys its entries by launcher path already),
+/// and only this memo ever lacked the path it stamped — and the bundled
+/// selection its config folder derives from.
 fn memo_by_path_and_stamp<T: Clone>(
-    slot: &Mutex<Option<(PathBuf, Option<Stamp>, T)>>,
+    slot: &Mutex<Option<MemoEntry<T>>>,
     path: &Path,
+    bundled_launcher: Option<&Path>,
     compute: impl FnOnce() -> T,
 ) -> T {
     let stamp = Stamp::of(path);
     let mut cached = slot.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at_path, at, value)) = cached.as_ref()
+    if let Some((at_path, at_bundled, at, value)) = cached.as_ref()
         && at_path == path
+        && at_bundled.as_deref() == bundled_launcher
         && *at == stamp
     {
         return value.clone();
     }
     let value = compute();
-    *cached = Some((path.to_path_buf(), stamp, value.clone()));
+    *cached = Some((
+        path.to_path_buf(),
+        bundled_launcher.map(Path::to_path_buf),
+        stamp,
+        value.clone(),
+    ));
     value
+}
+
+/// The bundled-launcher selection the config folder derives from
+/// (`config_home`): the own-folder install still in effect, unless
+/// `GENTLE_SHELL_BIN` pins the launcher, in which case there is none.
+fn bundled_launcher_selection() -> Option<PathBuf> {
+    std::env::var_os("GENTLE_SHELL_BIN")
+        .is_none_or(|bin| bin.is_empty())
+        .then(crate::launch::bundled_launcher)
+        .flatten()
 }
 
 fn resolve_homes_uncached() -> Homes {
@@ -174,10 +205,7 @@ fn config_home(agent: &Path, isolated: bool) -> PathBuf {
     if let Some(dir) = std::env::var_os("GENTLE_PI_CONFIG_HOME").filter(|d| !d.is_empty()) {
         return PathBuf::from(dir);
     }
-    let bundled = std::env::var_os("GENTLE_SHELL_BIN")
-        .is_none_or(|bin| bin.is_empty())
-        .then(crate::launch::bundled_launcher)
-        .flatten();
+    let bundled = bundled_launcher_selection();
     if let Some(dir) = bundled.as_deref().and_then(bundled_config_home) {
         return dir;
     }
@@ -604,12 +632,12 @@ mod tests {
         let path = std::env::temp_dir().join(format!("pi-rpc-homes-{}.json", std::process::id()));
         let slot = Mutex::new(None);
         let read = || std::fs::read_to_string(&path).ok();
-        assert_eq!(memo_by_path_and_stamp(&slot, &path, read), None);
+        assert_eq!(memo_by_path_and_stamp(&slot, &path, None, read), None);
 
         std::fs::write(&path, "link").unwrap();
         set_mtime(&path, 2_000_000);
         assert_eq!(
-            memo_by_path_and_stamp(&slot, &path, read).as_deref(),
+            memo_by_path_and_stamp(&slot, &path, None, read).as_deref(),
             Some("link")
         );
 
@@ -617,19 +645,19 @@ mod tests {
         std::fs::write(&path, "path").unwrap();
         set_mtime(&path, 2_000_000);
         assert_eq!(
-            memo_by_path_and_stamp(&slot, &path, read).as_deref(),
+            memo_by_path_and_stamp(&slot, &path, None, read).as_deref(),
             Some("link")
         );
 
         // `gentle-shell home` rewrote it.
         set_mtime(&path, 2_000_001);
         assert_eq!(
-            memo_by_path_and_stamp(&slot, &path, read).as_deref(),
+            memo_by_path_and_stamp(&slot, &path, None, read).as_deref(),
             Some("path")
         );
 
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(memo_by_path_and_stamp(&slot, &path, read), None);
+        assert_eq!(memo_by_path_and_stamp(&slot, &path, None, read), None);
     }
 
     /// The selected install can change while both configs are absent: a
@@ -644,16 +672,56 @@ mod tests {
         let path_b = dir.join("b").join("config.json");
         let slot = Mutex::new(None);
 
-        assert_eq!(memo_by_path_and_stamp(&slot, &path_a, || "a"), "a");
+        assert_eq!(memo_by_path_and_stamp(&slot, &path_a, None, || "a"), "a");
         // Same path, still absent: the cached resolution stands.
         assert_eq!(
-            memo_by_path_and_stamp(&slot, &path_a, || panic!("same path must not recompute")),
+            memo_by_path_and_stamp(&slot, &path_a, None, || panic!(
+                "same path must not recompute"
+            )),
             "a"
         );
         // The other install's (also absent) config: B's homes, not A's.
-        assert_eq!(memo_by_path_and_stamp(&slot, &path_b, || "b"), "b");
+        assert_eq!(memo_by_path_and_stamp(&slot, &path_b, None, || "b"), "b");
         // And switching back recomputes A rather than serving B.
-        assert_eq!(memo_by_path_and_stamp(&slot, &path_a, || "a"), "a");
+        assert_eq!(memo_by_path_and_stamp(&slot, &path_a, None, || "a"), "a");
+    }
+
+    /// The config folder also depends on the bundled-launcher selection,
+    /// which the config path does not capture: a self-contained install
+    /// (`~/.gentle-shell/bin/gentle-shell`) and an external PATH winner
+    /// share `~/.gentle-shell/config.json` (same path, same stamp, here
+    /// absent), but `config_home` derives `<prefix>/config/gentle-ai` only
+    /// while the bundled launcher stands. A login-PATH refresh that
+    /// supersedes it on Linux must recompute, not serve the old folder.
+    #[test]
+    fn memo_recomputes_when_the_bundled_selection_changes_with_same_path_and_stamp() {
+        let dir =
+            std::env::temp_dir().join(format!("pi-rpc-homes-launcher-{}", std::process::id()));
+        let path = dir.join("config.json");
+        let bundled = PathBuf::from("/home/me/.gentle-shell/bin/gentle-shell");
+        let slot = Mutex::new(None);
+
+        assert_eq!(
+            memo_by_path_and_stamp(&slot, &path, Some(&bundled), || "bundled"),
+            "bundled"
+        );
+        // Same selection, same path and stamp: the cached resolution stands.
+        assert_eq!(
+            memo_by_path_and_stamp(&slot, &path, Some(&bundled), || panic!(
+                "same selection must not recompute"
+            )),
+            "bundled"
+        );
+        // The PATH winner superseded the bundled install: recompute.
+        assert_eq!(
+            memo_by_path_and_stamp(&slot, &path, None, || "external"),
+            "external"
+        );
+        // And back again.
+        assert_eq!(
+            memo_by_path_and_stamp(&slot, &path, Some(&bundled), || "bundled"),
+            "bundled"
+        );
     }
 
     /// `config.json` as `gentle-shell home` writes it: a `home` key, beside
@@ -758,7 +826,14 @@ mod tests {
         ] {
             let (prefix, spec) = bundled_prefix(windows);
             let bundled = spec.bundled.clone().expect("bundled install");
-            assert_eq!(bundled.node, prefix.join(node));
+            // `bundled_install` canonicalizes the launcher, so a temp
+            // folder spelled through a link (`/var` on macOS) differs
+            // from `prefix` lexically; compare canonical paths, as the
+            // Pi assertion below already does.
+            assert_eq!(
+                bundled.node,
+                dunce::canonicalize(prefix.join(node)).unwrap()
+            );
             let pi = prefix
                 .join(version)
                 .join("node_modules/@earendil-works/pi-coding-agent");
