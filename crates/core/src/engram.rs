@@ -54,6 +54,95 @@ pub fn update_targets(app: Option<&Path>, system: Option<&Path>) -> Vec<PathBuf>
     targets
 }
 
+/// The endpoint the app asks Engram at, from its environment: `ENGRAM_URL`
+/// (trimmed, as the server trims it), else `ENGRAM_PORT` on loopback, else
+/// Engram's default port `7437`.
+pub fn base_url(engram_url: Option<&str>, engram_port: Option<&str>) -> String {
+    if let Some(url) = engram_url
+        && !url.trim().is_empty()
+    {
+        return url.trim().trim_end_matches('/').to_string();
+    }
+    let port = engram_port
+        .filter(|port| port.parse::<u16>().is_ok())
+        .unwrap_or("7437");
+    format!("http://127.0.0.1:{port}")
+}
+
+/// The version a local Engram `/health` answer serves: `{"service":"engram",
+/// "version":"3.7.2",…}`. Another service, or an answer without a version,
+/// names none.
+pub fn health_version(value: &serde_json::Value) -> Option<String> {
+    if value.get("service").and_then(serde_json::Value::as_str) != Some("engram") {
+        return None;
+    }
+    let version = value
+        .get("version")
+        .and_then(serde_json::Value::as_str)?
+        .trim();
+    (!version.is_empty()).then(|| version.to_string())
+}
+
+/// The port of the daemon `engram ps` reports on its "running (pid N) on port
+/// P" line. Anything else (nothing running, a listener `engram run -d` doesn't
+/// manage) is no managed daemon.
+pub fn managed_daemon_port(ps_output: &str) -> Option<u16> {
+    let rest = ps_output.split_once("running (pid ")?.1;
+    let (pid, rest) = rest.split_once(") on port ")?;
+    let pid = pid.trim();
+    if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    port.parse().ok()
+}
+
+/// Whether `served` is older than `installed`, both stable `X.Y.Z` (an
+/// optional `v` prefix). Versions that can't be compared (a dev build) are not
+/// older.
+pub fn server_version_older(served: &str, installed: &str) -> bool {
+    fn parts(version: &str) -> Option<[&str; 3]> {
+        crate::version::stable_parts(version.strip_prefix('v').unwrap_or(version))
+    }
+    match (parts(served), parts(installed)) {
+        (Some(served), Some(installed)) => crate::version::is_newer(installed, served),
+        _ => false,
+    }
+}
+
+/// What to do about the local Engram server after its binary was updated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerUpdate {
+    /// Nothing answers, or it already serves the installed (or a newer)
+    /// version.
+    Nothing,
+    /// An older server that `engram run -d` started on `port`: restart it.
+    Restart { port: u16 },
+    /// An older server started another way (or not tracked by `ps`): report
+    /// it, never kill or restart it.
+    Report,
+}
+
+/// Decide from the version `/health` serves (`served`: `None` when nothing
+/// answered) and `managed_port` (the port `engram ps` reports for a pidfile
+/// daemon, `None` when it reports none).
+pub fn server_update(
+    served: Option<&str>,
+    installed: &str,
+    managed_port: Option<u16>,
+) -> ServerUpdate {
+    let Some(served) = served else {
+        return ServerUpdate::Nothing;
+    };
+    if !server_version_older(served, installed) {
+        return ServerUpdate::Nothing;
+    }
+    match managed_port {
+        Some(port) => ServerUpdate::Restart { port },
+        None => ServerUpdate::Report,
+    }
+}
+
 /// Engram's `store.Observation` (internal/store/store.go), the fields shown here.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct Observation {
@@ -335,9 +424,10 @@ pub fn state_text(state: &str) -> Option<(&'static str, &str)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ContentSection, MemoryTarget, ProjectSummary, SectionKind, bundled_runtime_engram,
-        homebrew_cellar, parse_observations, parse_projects, parse_sections, recent_page,
-        state_text, status_target, update_targets,
+        ContentSection, MemoryTarget, ProjectSummary, SectionKind, ServerUpdate, base_url,
+        bundled_runtime_engram, health_version, homebrew_cellar, managed_daemon_port,
+        parse_observations, parse_projects, parse_sections, recent_page, server_update,
+        server_version_older, state_text, status_target, update_targets,
     };
     use std::path::{Path, PathBuf};
 
@@ -642,5 +732,119 @@ Learned: preload() avoids the N+1.";
         );
         assert_eq!(parse_sections("Intro line\n**What**: something"), None);
         assert_eq!(parse_sections("   \n  "), None);
+    }
+
+    /// A local Engram `/health` answer names the version it serves; another
+    /// service, or an answer without one, names none.
+    #[test]
+    fn health_version_reads_only_engram_answers() {
+        assert_eq!(
+            health_version(&serde_json::json!({
+                "status": "ok", "service": "engram", "version": "3.7.2",
+                "instance_id": "0123456789abcdef0123456789abcdef"
+            })),
+            Some("3.7.2".to_string())
+        );
+        assert_eq!(
+            health_version(&serde_json::json!({"service": "engram", "version": "v3.7.2"})),
+            Some("v3.7.2".to_string())
+        );
+        assert_eq!(
+            health_version(&serde_json::json!({"service": "other", "version": "3.7.2"})),
+            None
+        );
+        assert_eq!(
+            health_version(&serde_json::json!({"version": "3.7.2"})),
+            None,
+            "another service that omits its name is not Engram either"
+        );
+        assert_eq!(
+            health_version(&serde_json::json!({"service": "engram", "status": "starting"})),
+            None
+        );
+        assert_eq!(
+            health_version(&serde_json::json!({"service": "engram", "version": "  "})),
+            None
+        );
+    }
+
+    /// `engram ps` tracks a pidfile daemon with its "running (pid N) on port
+    /// P" line; anything else (nothing running, a listener started another way)
+    /// is no daemon `engram run -d` manages.
+    #[test]
+    fn managed_daemon_port_reads_only_the_ps_running_line() {
+        assert_eq!(
+            managed_daemon_port("running (pid 4321) on port 7437\n"),
+            Some(7437)
+        );
+        assert_eq!(
+            managed_daemon_port(
+                "engram ps\nrunning (pid 99) on port 7438\nversion skew: cli 3.7.2, server 3.6.2\n"
+            ),
+            Some(7438)
+        );
+        for other in [
+            "",
+            "not running\n",
+            "a listener answers on port 7437, not started by `engram run -d`\n",
+            "running (pid x) on port 7437\n",
+            "running (pid 12) on port 99999\n",
+            "running (pid 12) on port\n",
+        ] {
+            assert_eq!(managed_daemon_port(other), None, "{other:?}");
+        }
+    }
+
+    /// After updating the binary: nothing to do when no server answers or it
+    /// already serves the installed (or a newer) version, restart only an
+    /// older daemon `engram run -d` manages, and report any other older one.
+    #[test]
+    fn server_update_restarts_only_an_older_managed_daemon() {
+        assert!(!server_version_older("3.7.2", "3.7.2"));
+        assert!(!server_version_older("3.10.0", "3.9.0"));
+        assert!(!server_version_older("dev", "3.7.2"));
+        assert!(server_version_older("3.6.2", "3.7.2"));
+        assert!(server_version_older("v3.6.2", "3.7.2"));
+        assert!(server_version_older("3.9.0", "3.10.0"));
+        assert_eq!(
+            server_update(None, "3.7.2", Some(7437)),
+            ServerUpdate::Nothing
+        );
+        assert_eq!(
+            server_update(Some("3.7.2"), "3.7.2", Some(7437)),
+            ServerUpdate::Nothing
+        );
+        assert_eq!(
+            server_update(Some("3.7.3"), "3.7.2", None),
+            ServerUpdate::Nothing
+        );
+        assert_eq!(
+            server_update(Some("dev"), "3.7.2", Some(7437)),
+            ServerUpdate::Nothing
+        );
+        assert_eq!(
+            server_update(Some("3.6.2"), "3.7.2", Some(7438)),
+            ServerUpdate::Restart { port: 7438 }
+        );
+        assert_eq!(
+            server_update(Some("3.6.2"), "3.7.2", None),
+            ServerUpdate::Report
+        );
+    }
+
+    /// The endpoint the app asks follows `ENGRAM_URL`, else `ENGRAM_PORT` on
+    /// loopback, else Engram's default port, trimmed as the server trims it.
+    #[test]
+    fn base_url_reads_engram_url_else_loopback_port() {
+        assert_eq!(
+            base_url(Some(" http://127.0.0.1:7500/ "), Some("7438")),
+            "http://127.0.0.1:7500"
+        );
+        assert_eq!(base_url(None, Some("7438")), "http://127.0.0.1:7438");
+        assert_eq!(
+            base_url(Some("   "), Some("not a port")),
+            "http://127.0.0.1:7437"
+        );
+        assert_eq!(base_url(None, None), "http://127.0.0.1:7437");
     }
 }

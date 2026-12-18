@@ -589,7 +589,78 @@ pub fn upgrade_engram(log: &Log, words: &Words) -> Result<String, String> {
         }
     }
     refresh_paths();
-    engram_version().ok_or_else(|| words.engram_updated_but_no_run.clone())
+    let version = engram_version().ok_or_else(|| words.engram_updated_but_no_run.clone())?;
+    restart_engram_server(&version, log, words);
+    Ok(version)
+}
+
+/// How long the update waits for the local Engram `/health` answer.
+const ENGRAM_HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The version the local Engram server serves, from `/health`; `None` when
+/// nothing answers, or it isn't Engram's answer with a version. The same
+/// endpoint, token and no-proxy rule as the Memory screen's reads
+/// (`features::memory::client`), with a shorter timeout.
+fn engram_health_version() -> Option<String> {
+    let url = std::env::var("ENGRAM_URL").ok();
+    let port = std::env::var("ENGRAM_PORT").ok();
+    let base = gentle_core::engram::base_url(url.as_deref(), port.as_deref());
+    let agent: ureq::Agent = crate::shared::http::config()
+        .proxy(None)
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .timeout_global(Some(ENGRAM_HEALTH_TIMEOUT))
+        .build()
+        .into();
+    let mut request = agent.get(format!("{base}/health"));
+    if let Ok(token) = std::env::var("ENGRAM_HTTP_TOKEN")
+        && !token.is_empty()
+    {
+        request = request.header("Authorization", format!("Bearer {token}"));
+    }
+    let mut response = request.call().ok()?;
+    let body = response.body_mut().read_to_string().ok()?;
+    let json: Value = serde_json::from_str(&body).ok()?;
+    gentle_core::engram::health_version(&json)
+}
+
+/// After the binary was updated, a server already running may still serve the
+/// old version: restart it when `engram ps` reports a daemon `engram run -d`
+/// manages, and leave — only report — any other listener.
+fn restart_engram_server(installed: &str, log: &Log, words: &Words) {
+    let Some(served) = engram_health_version() else {
+        return;
+    };
+    if !gentle_core::engram::server_version_older(&served, installed) {
+        return;
+    }
+    let Some(engram) = engram() else {
+        return;
+    };
+    let ps = output_of(&engram, &["ps"]).unwrap_or_default();
+    let managed_port = gentle_core::engram::managed_daemon_port(&ps);
+    match gentle_core::engram::server_update(Some(&served), installed, managed_port) {
+        gentle_core::engram::ServerUpdate::Nothing => {}
+        gentle_core::engram::ServerUpdate::Report => {
+            log(words.engram_server_unmanaged.clone());
+        }
+        gentle_core::engram::ServerUpdate::Restart { port } => {
+            let mut command = pi_rpc::command(&engram);
+            command.arg("restart");
+            // Engram's default port needs no `-p`; another one does.
+            if port != 7437 {
+                command.args(["-p", &port.to_string()]);
+            }
+            log(words.engram_restarting.replace("{version}", installed));
+            if let Err(error) = run_logged(command, "engram restart", log, words) {
+                log(error);
+            }
+            match engram_health_version() {
+                Some(now) => log(words.engram_server_serves.replace("{version}", &now)),
+                None => log(words.engram_server_no_answer.clone()),
+            }
+        }
+    }
 }
 
 // ── Provider and Claude Code ───────────────────────────────────────────────
