@@ -146,10 +146,12 @@ fn keep_std_handles_here() {
 
 /// Ask the server to stop its sessions and exit, and wait until it has.
 pub fn stop(paths: &Paths) -> Result<()> {
-    let Ok(connection) = connect(paths) else {
+    let Ok(socket) = local::connect(paths) else {
         println!("not running");
         return Ok(());
     };
+    // One that listens but doesn't answer (restoring slow bots) still runs.
+    let connection = join(socket)?;
     connection.send(&json!({"type": "stop_server"}))?;
     let until = Instant::now() + ANSWER_DEADLINE;
     while local::connect(paths).is_ok() {

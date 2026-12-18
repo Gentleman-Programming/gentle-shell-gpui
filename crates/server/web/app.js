@@ -3303,6 +3303,8 @@ export function botsScreen(root, texts, target) {
       items = data.assignments;
       runs = data.runs && typeof data.runs === 'object' ? data.runs : {};
       listError = '';
+      // The list confirms a start whose answer was lost: its run has a session.
+      for (const id of notes.keys()) if (validRun(runs[id]) && runs[id].sessionId !== null) notes.delete(id);
       // The list confirms a submission whose answer was lost.
       const attempt = pendingBots.get(scope);
       if (attempt && !attempt.sending && items.some((item) => item.submissionId === attempt.submissionId)) {
