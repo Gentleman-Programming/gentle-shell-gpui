@@ -223,7 +223,7 @@ fn probe_offset_secs() -> Option<i64> {
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
         .as_secs();
-    super::local_time::utc_offset_secs(secs)
+    super::local_time::utc_offset_secs(i64::try_from(secs).ok()?)
 }
 
 /// Asks the system for the local UTC offset; `None` when it cannot tell.

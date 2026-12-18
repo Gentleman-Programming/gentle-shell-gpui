@@ -11,7 +11,7 @@
 /// since the Unix epoch), daylight saving included. `None` when the platform
 /// can't convert that instant.
 #[cfg(windows)]
-pub fn utc_offset_secs(secs: u64) -> Option<i64> {
+pub fn utc_offset_secs(secs: i64) -> Option<i64> {
     use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
     use windows::Win32::System::Time::{
         DYNAMIC_TIME_ZONE_INFORMATION, FileTimeToSystemTime, GetDynamicTimeZoneInformation,
@@ -20,12 +20,13 @@ pub fn utc_offset_secs(secs: u64) -> Option<i64> {
     };
     /// Seconds between 1601-01-01, where `FILETIME` counts from, and the Unix
     /// epoch.
-    const EPOCH_GAP_SECS: u64 = 11_644_473_600;
+    const EPOCH_GAP_SECS: i64 = 11_644_473_600;
     /// `FILETIME` ticks (100 ns) in a second.
-    const TICKS_PER_SEC: u64 = 10_000_000;
-    let utc_ticks = secs
-        .checked_add(EPOCH_GAP_SECS)?
-        .checked_mul(TICKS_PER_SEC)?;
+    const TICKS_PER_SEC: i64 = 10_000_000;
+    // Signed: timestamps before 1970 (a clock set back, an old session file)
+    // are representable as long as they fall after 1601-01-01.
+    let ticks = (i128::from(secs) + i128::from(EPOCH_GAP_SECS)) * i128::from(TICKS_PER_SEC);
+    let utc_ticks = u64::try_from(ticks).ok()?;
     let utc_file = FILETIME {
         dwLowDateTime: utc_ticks as u32,
         dwHighDateTime: (utc_ticks >> 32) as u32,
@@ -49,7 +50,7 @@ pub fn utc_offset_secs(secs: u64) -> Option<i64> {
     let local_ticks =
         (u64::from(local_file.dwHighDateTime) << 32) | u64::from(local_file.dwLowDateTime);
     let difference = i64::try_from(local_ticks).ok()? - i64::try_from(utc_ticks).ok()?;
-    Some(difference / TICKS_PER_SEC as i64)
+    Some(difference / TICKS_PER_SEC)
 }
 
 /// Seconds east of UTC at `secs` (seconds since the Unix epoch) from the C
@@ -69,9 +70,7 @@ pub fn utc_offset_secs(secs: i64) -> Option<i64> {
 pub fn offset_secs_at(ms: i64) -> Option<i64> {
     #[cfg(windows)]
     {
-        u64::try_from(ms.div_euclid(1000))
-            .ok()
-            .and_then(utc_offset_secs)
+        utc_offset_secs(ms.div_euclid(1000))
     }
     #[cfg(unix)]
     {
@@ -114,11 +113,11 @@ mod windows_tests {
     const STANDARD: u32 = 1;
     const DAYLIGHT: u32 = 2;
 
-    fn now() -> u64 {
+    fn now() -> i64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
-            .as_secs()
+            .as_secs() as i64
     }
 
     #[test]
@@ -133,7 +132,7 @@ mod windows_tests {
         };
         let expected = -i64::from(zone.Bias + extra) * 60;
         assert_eq!(utc_offset_secs(now()), Some(expected));
-        assert_eq!(offset_secs_at((now() * 1000) as i64), Some(expected));
+        assert_eq!(offset_secs_at(now() * 1000), Some(expected));
     }
 
     #[test]
@@ -145,6 +144,16 @@ mod windows_tests {
 
     #[test]
     fn an_instant_past_what_filetime_holds_has_no_offset() {
-        assert_eq!(utc_offset_secs(u64::MAX), None);
+        assert_eq!(utc_offset_secs(i64::MAX), None);
+        assert_eq!(utc_offset_secs(-EPOCH_LIMIT), None);
+    }
+
+    /// 1601-01-01, where `FILETIME` counts from, in Unix seconds.
+    const EPOCH_LIMIT: i64 = 11_644_473_600;
+
+    #[test]
+    fn a_pre_epoch_instant_converts() {
+        let offset = offset_secs_at(-86_400_000).expect("a 1969 instant converts");
+        assert!(offset.abs() <= 14 * 3600, "{offset}");
     }
 }
