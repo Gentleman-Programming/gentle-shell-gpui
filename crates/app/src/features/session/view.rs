@@ -812,7 +812,7 @@ impl SessionView {
             // runs before any bubble is built, so a pending prompt that is not
             // a skill invocation costs one prefix check per pass.
             if pending.idle
-                && let Some(item @ Item::User { text, images }) = items.get(pending.base)
+                && let Some(item @ Item::User { text, images, .. }) = items.get(pending.base)
                 && !live
                     .skills
                     .get(&pending.base)
@@ -1388,8 +1388,72 @@ impl SessionView {
         narrow: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let body = self.render_item_body(ix, item, narrow, cx);
+        match self.day_opened(ix) {
+            Some(day) => v_flex()
+                .w_full()
+                .child(self.render_day_divider(ix, day, cx))
+                .child(body)
+                .into_any_element(),
+            None => body,
+        }
+    }
+
+    /// The local day message `ix` opens, when it is the first message of
+    /// that day the conversation shows ([`gentle_core::transcript::opens_day`]).
+    fn day_opened(&self, ix: usize) -> Option<i64> {
+        let thinking = self.list.thinking();
+        gentle_core::transcript::opens_day(
+            &self.transcript.items,
+            ix,
+            self.local_offset(),
+            |item| assistant_visible(item, thinking),
+        )
+    }
+
+    fn local_offset(&self) -> i64 {
+        *self
+            .local_offset
+            .get_or_init(crate::features::usage::local_offset_secs)
+    }
+
+    /// Above the first message of a day: "Today", "Yesterday" or its date.
+    fn render_day_divider(&self, ix: usize, day: i64, cx: &App) -> Div {
+        use gentle_core::usage::time::{day_heading, local_day};
+        let today = local_day(crate::features::usage::now_ms(), self.local_offset());
+        h_flex()
+            .w_full()
+            .justify_center()
+            .pt_2()
+            .pb_3()
+            .text_xs()
+            .text_color(ui::faint())
+            .debug_selector(move || format!("day-divider-{ix}"))
+            .child(day_heading(day, today, &|key| language::text(cx, key)))
+    }
+
+    /// The local time of a message, on the interface language's clock.
+    fn message_clock(&self, ix: usize, ms: i64, cx: &App) -> Div {
+        div()
+            .text_xs()
+            .text_color(ui::faint())
+            .debug_selector(move || format!("message-time-{ix}"))
+            .child(gentle_core::usage::time::time_of_day(
+                ms,
+                self.local_offset(),
+                &|key| language::text(cx, key),
+            ))
+    }
+
+    fn render_item_body(
+        &self,
+        ix: usize,
+        item: &Item,
+        narrow: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         match item {
-            Item::User { text, images } => {
+            Item::User { text, images, time } => {
                 let images: Vec<_> = images.iter().map(|i| self.image_cache.get(i)).collect();
                 let computed;
                 let shown = match (self.live.confirmed(ix, item), self.list.prepared(ix)) {
@@ -1420,13 +1484,14 @@ impl SessionView {
                     .w_full()
                     .group("user")
                     .child(bubble)
-                    .child(self.render_message_actions(ix, cx))
+                    .child(self.render_message_actions(ix, *time, cx))
                     .into_any_element()
             }
             Item::Assistant {
                 blocks,
                 streaming,
                 error,
+                time,
             } => {
                 let mut column = v_flex().w_full().gap_3();
                 // The answer shows whole once the message ends, not as it
@@ -1495,10 +1560,10 @@ impl SessionView {
                 if let Some(hint) = self.balance_hint(ix, cx) {
                     column = column.child(hint);
                 }
-                if !*streaming && has_text {
+                if !*streaming && (has_text || time.is_some()) {
                     column = column
                         .group("assistant")
-                        .child(self.render_answer_actions(ix, cx));
+                        .child(self.render_answer_actions(ix, *time, has_text, cx));
                 }
                 match self.petal_line(settle, narrow) {
                     Some(line) => div()
@@ -1837,49 +1902,68 @@ impl SessionView {
             .into_any_element()
     }
 
-    /// Under a finished answer, shown on hover: copy it.
-    fn render_answer_actions(&self, ix: usize, cx: &mut Context<Self>) -> Div {
+    /// Under a finished answer: when it was written, always, and on hover
+    /// a button to copy it (when it has text to copy).
+    fn render_answer_actions(
+        &self,
+        ix: usize,
+        time: Option<i64>,
+        copy: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         h_flex()
             .h(rems(20. / 16.))
             .mt(rems(-4. / 16.))
-            .invisible()
-            .group_hover("assistant", |s| s.visible())
-            .child(
-                ActionButton::new(("copy-answer", ix))
-                    .ghost()
-                    .xsmall()
-                    .text_color(ui::faint())
-                    .icon(Icon::new(IconName::Copy))
-                    .tooltip(language::text(cx, "session.view.copy_answer"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let Some(Item::Assistant { blocks, .. }) = this.transcript.items.get(ix)
-                        else {
-                            return;
-                        };
-                        let text = blocks
-                            .iter()
-                            .filter_map(|b| match b {
-                                Block::Text(t) if !t.trim().is_empty() => Some(t.trim()),
-                                _ => None,
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n\n");
-                        this.copy_text(text, cx);
-                    })),
-            )
+            .gap_1()
+            .when(copy, |row| {
+                row.child(
+                    div()
+                        .invisible()
+                        .group_hover("assistant", |s| s.visible())
+                        .child(
+                            ActionButton::new(("copy-answer", ix))
+                                .ghost()
+                                .xsmall()
+                                .text_color(ui::faint())
+                                .icon(Icon::new(IconName::Copy))
+                                .tooltip(language::text(cx, "session.view.copy_answer"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let Some(Item::Assistant { blocks, .. }) =
+                                        this.transcript.items.get(ix)
+                                    else {
+                                        return;
+                                    };
+                                    let text = blocks
+                                        .iter()
+                                        .filter_map(|b| match b {
+                                            Block::Text(t) if !t.trim().is_empty() => {
+                                                Some(t.trim())
+                                            }
+                                            _ => None,
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join("\n\n");
+                                    this.copy_text(text, cx);
+                                })),
+                        ),
+                )
+            })
+            .when_some(time, |row, ms| row.child(self.message_clock(ix, ms, cx)))
     }
 
-    /// Under a message you sent, shown on hover: copy its text.
-    fn render_message_actions(&self, ix: usize, cx: &mut Context<Self>) -> Div {
+    /// Under a message you sent: when you sent it, always, and on hover a
+    /// button to copy its text.
+    fn render_message_actions(&self, ix: usize, time: Option<i64>, cx: &mut Context<Self>) -> Div {
         h_flex()
             .w_full()
             .justify_end()
+            .gap_1()
             .h(rems(20. / 16.))
             .mt(px(2.))
-            .invisible()
-            .group_hover("user", |s| s.visible())
             .child(
                 div()
+                    .invisible()
+                    .group_hover("user", |s| s.visible())
                     .debug_selector(move || format!("copy-message-{ix}"))
                     .child(
                         ActionButton::new(("copy-message", ix))
@@ -1889,7 +1973,7 @@ impl SessionView {
                             .icon(Icon::new(IconName::Copy))
                             .tooltip(language::text(cx, "session.view.copy_message"))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                let Some(item @ Item::User { text, images }) =
+                                let Some(item @ Item::User { text, images, .. }) =
                                     this.transcript.items.get(ix)
                                 else {
                                     return;
@@ -1907,6 +1991,7 @@ impl SessionView {
                             })),
                     ),
             )
+            .when_some(time, |row, ms| row.child(self.message_clock(ix, ms, cx)))
     }
 
     fn render_card(
@@ -4689,6 +4774,7 @@ mod tests {
 
     fn textless() -> Item {
         Item::Assistant {
+            time: None,
             blocks: vec![Block::ToolCall],
             streaming: false,
             error: None,
@@ -4697,6 +4783,7 @@ mod tests {
 
     fn text(text: &str) -> Item {
         Item::Assistant {
+            time: None,
             blocks: vec![Block::Text(text.into())],
             streaming: false,
             error: None,

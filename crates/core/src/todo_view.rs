@@ -427,6 +427,7 @@ mod tests {
         let items = vec![
             tool("read", "old.rs", ToolStatus::Done),
             Item::User {
+                time: None,
                 text: "go".into(),
                 images: Vec::new(),
             },

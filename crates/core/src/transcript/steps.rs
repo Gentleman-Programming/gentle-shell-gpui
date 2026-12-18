@@ -138,6 +138,7 @@ mod tests {
     /// A finished assistant message that only called tools: shows nothing.
     fn calls() -> Item {
         Item::Assistant {
+            time: None,
             blocks: vec![Block::ToolCall],
             streaming: false,
             error: None,
@@ -146,6 +147,7 @@ mod tests {
 
     fn answer(text: &str) -> Item {
         Item::Assistant {
+            time: None,
             blocks: vec![Block::Text(text.into())],
             streaming: false,
             error: None,
@@ -179,6 +181,7 @@ mod tests {
     #[test]
     fn with_thinking_hidden_a_run_flows_across_a_message_that_only_thought() {
         let thought = Item::Assistant {
+            time: None,
             blocks: vec![Block::Thinking("which file next?".into()), Block::ToolCall],
             streaming: false,
             error: None,
@@ -196,6 +199,7 @@ mod tests {
     #[test]
     fn a_visible_item_or_an_unfinished_step_breaks_a_run() {
         let user = Item::User {
+            time: None,
             text: "hi".into(),
             images: vec![],
         };

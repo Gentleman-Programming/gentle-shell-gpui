@@ -86,11 +86,16 @@ pub enum Item {
     User {
         text: String,
         images: Vec<UserImage>,
+        /// When it was sent (Unix milliseconds, Pi's `message.timestamp`);
+        /// `None` when the message carries no time.
+        time: Option<i64>,
     },
     Assistant {
         blocks: Vec<Block>,
         streaming: bool,
         error: Option<String>,
+        /// When the answer started (Unix milliseconds), as for `User`.
+        time: Option<i64>,
     },
     Tool {
         call_id: String,
@@ -129,6 +134,36 @@ pub enum Item {
     },
 }
 
+/// When a message you or the model wrote was sent (Unix milliseconds);
+/// `None` for other items and for messages that carry no time.
+pub fn message_time(item: &Item) -> Option<i64> {
+    match item {
+        Item::User { time, .. } | Item::Assistant { time, .. } => *time,
+        _ => None,
+    }
+}
+
+/// The local day (days since the epoch, `offset_secs` from UTC) that
+/// message `ix` opens: it has a time, and the closest message before it that
+/// has one and shows (`visible`) is from another day, or there is none.
+/// Items without a time are passed over, so they never open a day.
+pub fn opens_day(
+    items: &[Item],
+    ix: usize,
+    offset_secs: i64,
+    visible: impl Fn(&Item) -> bool,
+) -> Option<i64> {
+    use crate::usage::time::local_day;
+    let day = local_day(message_time(items.get(ix)?)?, offset_secs);
+    let previous = items[..ix]
+        .iter()
+        .rev()
+        .filter(|item| visible(item))
+        .find_map(message_time)
+        .map(|ms| local_day(ms, offset_secs));
+    (previous != Some(day)).then_some(day)
+}
+
 /// Whether a step starts open, from its kind and status: a failed tool
 /// step does (its error is why you'd look at it), every other collapsible
 /// step starts folded to its quiet one-line row. `None` for items that
@@ -159,6 +194,7 @@ pub fn assistant_visible(item: &Item, thinking: bool) -> bool {
             blocks,
             streaming,
             error,
+            ..
         } => {
             *streaming
                 || error.is_some()
@@ -666,7 +702,11 @@ impl Transcript {
                 if images.is_empty() && is_agent_wake(&text) {
                     return;
                 }
-                self.push(Item::User { text, images });
+                self.push(Item::User {
+                    text,
+                    images,
+                    time: message["timestamp"].as_i64(),
+                });
             }
             Some("assistant") => {
                 self.close_stream();
@@ -674,6 +714,7 @@ impl Transcript {
                     blocks: parse_blocks(&message["content"]),
                     streaming: true,
                     error: None,
+                    time: message["timestamp"].as_i64(),
                 });
                 self.streaming = Some(self.items.len() - 1);
             }
@@ -731,6 +772,7 @@ impl Transcript {
             blocks,
             streaming,
             error,
+            ..
         }) = self.items.get_mut(index)
         {
             *blocks = parse_blocks(&message["content"]);
@@ -904,6 +946,77 @@ mod tests {
     }
 
     #[test]
+    fn a_message_keeps_the_time_it_was_sent() {
+        let mut t = Transcript::default();
+        // Live, as Pi sends it.
+        t.apply(&json!({"type":"message_start","message":{"role":"user","content":"hi","timestamp":1_000}}));
+        t.apply(&json!({"type":"message_start","message":{"role":"assistant","content":[],"timestamp":2_000}}));
+        t.apply(&json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"hello"}],"timestamp":2_000}}));
+        let times: Vec<_> = t.items.iter().map(message_time).collect();
+        assert_eq!(times, [Some(1_000), Some(2_000)]);
+        // Reloaded from the session, and an old session without times.
+        t.load_messages(&[
+            json!({"role":"user","content":"hi","timestamp":3_000}),
+            json!({"role":"assistant","content":[{"type":"text","text":"hello"}],"timestamp":4_000}),
+            json!({"role":"user","content":"old"}),
+            json!({"role":"bashExecution","command":"ls","output":"","timestamp":5_000}),
+        ]);
+        let times: Vec<_> = t.items.iter().map(message_time).collect();
+        assert_eq!(times, [Some(3_000), Some(4_000), None, None]);
+    }
+
+    /// A user message at `ms`.
+    fn said_at(ms: Option<i64>) -> Item {
+        Item::User {
+            text: "hi".into(),
+            images: Vec::new(),
+            time: ms,
+        }
+    }
+
+    #[test]
+    fn the_first_message_of_each_local_day_opens_it() {
+        const H: i64 = 3_600_000;
+        let day = |ms: i64| crate::usage::time::local_day(ms, 0);
+        let notice = Item::Notice {
+            level: NoticeLevel::Info,
+            text: "note".into(),
+        };
+        let items = [
+            said_at(Some(10 * H)), // 0: first timed message, opens its day
+            said_at(Some(11 * H)), // 1: same day
+            said_at(None),         // 2: no time, opens nothing
+            notice,                // 3: not a message
+            said_at(Some(25 * H)), // 4: the next day, across 2 and 3
+            said_at(Some(26 * H)), // 5: hidden below
+            said_at(Some(49 * H)), // 6: the day after
+        ];
+        let all = |_: &Item| true;
+        let opened: Vec<_> = (0..items.len())
+            .map(|ix| opens_day(&items, ix, 0, all))
+            .collect();
+        assert_eq!(
+            opened,
+            [
+                Some(day(10 * H)),
+                None,
+                None,
+                None,
+                Some(day(25 * H)),
+                None,
+                Some(day(49 * H))
+            ]
+        );
+        // A message that renders nothing does not count as the one before.
+        let but_4 = |item: &Item| message_time(item) != Some(25 * H);
+        assert_eq!(opens_day(&items, 5, 0, but_4), Some(day(26 * H)));
+        // Local days: two hours west of UTC, 01:00 is still the day before…
+        assert_eq!(opens_day(&items, 4, -2 * 3_600, all), None);
+        // …and eleven hours west, 10:00 UTC is the last day of 1969.
+        assert_eq!(opens_day(&items, 0, -11 * 3_600, all), Some(-1));
+    }
+
+    #[test]
     fn the_agent_wake_is_not_a_user_message() {
         let wake =
             format!("{AGENT_WAKE} [gentle-agents wake: 44edcc0e-0c33-4c24-92ee-0bd7363ce726]");
@@ -934,6 +1047,7 @@ mod tests {
     fn a_textless_assistant_message_shows_nothing() {
         let assistant =
             |blocks: Vec<Block>, streaming: bool, error: Option<&str>| Item::Assistant {
+                time: None,
                 blocks,
                 streaming,
                 error: error.map(String::from),
@@ -975,6 +1089,7 @@ mod tests {
         // Anything else always shows.
         assert!(assistant_visible(
             &Item::User {
+                time: None,
                 text: "hi".into(),
                 images: vec![],
             },
@@ -1087,6 +1202,7 @@ mod tests {
         );
         assert_eq!(
             step_open_by_default(&Item::User {
+                time: None,
                 text: "hi".into(),
                 images: vec![],
             }),
@@ -1137,6 +1253,7 @@ mod tests {
             blocks,
             streaming,
             error,
+            ..
         } = &t.items[1]
         else {
             panic!()
@@ -1246,7 +1363,7 @@ mod tests {
         ]);
         assert!(matches!(
             &t.items[0],
-            Item::User { text, images } if text == "go"
+            Item::User { text, images, .. } if text == "go"
                 && images.len() == 1
                 && images[0].mime_type == "image/png"
                 && &*images[0].data == "AAAA"

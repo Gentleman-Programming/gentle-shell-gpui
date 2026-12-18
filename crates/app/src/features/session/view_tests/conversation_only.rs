@@ -47,6 +47,7 @@ fn answer_paths_belong_only_to_local_transcripts(cx: &mut TestAppContext) {
         for source in ["`src/fixture.rs`", "`src/fixture.rs`\n\n```text\nx\n```"] {
             tab.update(cx, |tab, cx| {
                 tab.transcript.items = vec![Item::Assistant {
+                    time: None,
                     blocks: vec![Block::Text(source.into())],
                     streaming: false,
                     error: None,

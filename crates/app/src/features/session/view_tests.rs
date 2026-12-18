@@ -1329,6 +1329,7 @@ fn unchanged_answer_reuses_segment_plan_on_redraw(cx: &mut TestAppContext) {
     let (view, cx) = tab(cx);
     view.update(cx, |view, cx| {
         view.transcript.items.push(Item::Assistant {
+            time: None,
             blocks: vec![Block::Text("before\n\n```rust\nx\n```".into())],
             streaming: false,
             error: None,
@@ -1450,6 +1451,7 @@ fn assistant_code_header_shows_language_and_copy_icon(cx: &mut TestAppContext) {
             view.transcript
                 .items
                 .push(gentle_core::transcript::Item::Assistant {
+                    time: None,
                     blocks: vec![gentle_core::transcript::Block::Text(
                         "```markdown\nhello\n```".into(),
                     )],
@@ -1516,6 +1518,7 @@ fn long_answer_code_card_can_expand_and_collapse(cx: &mut TestAppContext) {
     let (view, cx) = tab(cx);
     view.update(cx, |view, cx| {
         view.transcript.items.push(Item::Assistant {
+            time: None,
             blocks: vec![Block::Text(format!(
                 "```text\n{}\n```",
                 (1..=13)
@@ -1571,6 +1574,7 @@ fn folded_code_card_copies_full_code_and_selects_only_visible_lines(cx: &mut Tes
             let mut view = SessionView::new(std::env::temp_dir(), None, window, cx, false);
             view.backend.started = true;
             view.transcript.items.push(Item::Assistant {
+                time: None,
                 blocks: vec![Block::Text(source)],
                 streaming: false,
                 error: None,
@@ -1643,6 +1647,7 @@ fn code_cards_fold_independently_and_remeasure_row(cx: &mut TestAppContext) {
     );
     view.update(cx, |view, cx| {
         view.transcript.items.push(Item::Assistant {
+            time: None,
             blocks: vec![Block::Text(code.clone()), Block::Text(code)],
             streaming: false,
             error: None,
@@ -1691,6 +1696,7 @@ fn tilde_code_card_with_backtick_in_language_keeps_code_selectable(cx: &mut Test
             let mut view = SessionView::new(std::env::temp_dir(), None, window, cx, false);
             view.backend.started = true;
             view.transcript.items.push(Item::Assistant {
+                time: None,
                 blocks: vec![Block::Text(source)],
                 streaming: false,
                 error: None,
@@ -1741,6 +1747,7 @@ fn code_card_tilde_language_preview_is_literal_and_copies_full_code(cx: &mut Tes
             let mut view = SessionView::new(std::env::temp_dir(), None, window, cx, false);
             view.backend.started = true;
             view.transcript.items.push(Item::Assistant {
+                time: None,
                 blocks: vec![Block::Text(source)],
                 streaming: false,
                 error: None,
@@ -1805,6 +1812,7 @@ fn code_card_folding_follows_line_count_changes(cx: &mut TestAppContext) {
         .join("\n");
     view.update(cx, |view, cx| {
         view.transcript.items.push(Item::Assistant {
+            time: None,
             blocks: vec![Block::Text(format!("```text\n{lines}"))],
             streaming: false,
             error: None,
@@ -1862,6 +1870,7 @@ fn code_card_counts_a_final_blank_thirteenth_source_line(cx: &mut TestAppContext
         .join("\n");
     view.update(cx, |view, cx| {
         view.transcript.items.push(Item::Assistant {
+            time: None,
             blocks: vec![Block::Text(format!("```text\n{lines}\n\n```"))],
             streaming: false,
             error: None,
@@ -1887,6 +1896,7 @@ fn code_card_counts_crlf_and_trailing_blank_lines(cx: &mut TestAppContext) {
         .join("\r\n");
     view.update(cx, |view, cx| {
         view.transcript.items.push(Item::Assistant {
+            time: None,
             blocks: vec![Block::Text(format!("```text\r\n{lines}\r\n\r\n```"))],
             streaming: false,
             error: None,
@@ -1911,6 +1921,7 @@ fn short_code_card_never_offers_folding_for_wrapped_or_blank_lines(cx: &mut Test
         view.update(cx, |view, cx| {
             view.transcript.items.clear();
             view.transcript.items.push(Item::Assistant {
+                time: None,
                 blocks: vec![Block::Text(format!("```text\n{code}\n```"))],
                 streaming: false,
                 error: None,
@@ -3057,6 +3068,7 @@ fn a_sent_prompt_can_be_selected(cx: &mut TestAppContext) {
             view.transcript
                 .items
                 .push(gentle_core::transcript::Item::User {
+                    time: None,
                     text: "fix the parser".into(),
                     images: Vec::new(),
                 });
@@ -3110,6 +3122,7 @@ fn user_bubble_inline_code_selection_omits_matched_delimiters(cx: &mut TestAppCo
             view.transcript
                 .items
                 .push(gentle_core::transcript::Item::User {
+                    time: None,
                     text: "fix `café` and `x` then `open".into(),
                     images: Vec::new(),
                 });
@@ -3163,6 +3176,7 @@ fn user_bubble_authored_newlines_and_clipboard(cx: &mut TestAppContext) {
             view.transcript
                 .items
                 .push(gentle_core::transcript::Item::User {
+                    time: None,
                     text: "1- `code`\n2- **bold**\n3- ~~strike~~".into(),
                     images: Vec::new(),
                 });
@@ -3233,6 +3247,7 @@ fn user_bubble_list_and_fenced_code_preserved(cx: &mut TestAppContext) {
                 view.transcript
                     .items
                     .push(gentle_core::transcript::Item::User {
+                        time: None,
                         text: source.into(),
                         images: Vec::new(),
                     });
@@ -3287,6 +3302,7 @@ fn assert_user_bubble_copy(
             view.transcript
                 .items
                 .push(gentle_core::transcript::Item::User {
+                    time: None,
                     text: source.into(),
                     images: Vec::new(),
                 });
@@ -3470,6 +3486,7 @@ fn prompts<'a>(messages: &[&str], cx: &'a mut TestAppContext) -> &'a mut VisualT
                 view.transcript
                     .items
                     .push(gentle_core::transcript::Item::User {
+                        time: None,
                         text,
                         images: Vec::new(),
                     });
@@ -3539,6 +3556,7 @@ fn a_sent_strip_is_one_row_of_equal_tiles(cx: &mut TestAppContext) {
             view.transcript
                 .items
                 .push(gentle_core::transcript::Item::User {
+                    time: None,
                     text: text.to_string(),
                     images: vec![gentle_core::transcript::UserImage::new(
                         "image/png",
@@ -4162,6 +4180,7 @@ fn history_recall_leaves_the_file_block_out(cx: &mut TestAppContext) {
             view.transcript
                 .items
                 .push(gentle_core::transcript::Item::User {
+                    time: None,
                     text: text.into(),
                     images: Vec::new(),
                 });
@@ -4452,6 +4471,7 @@ fn history_recall_keeps_resumed_skill_text(cx: &mut TestAppContext) {
             view.transcript
                 .items
                 .push(gentle_core::transcript::Item::User {
+                    time: None,
                     text,
                     images: Vec::new(),
                 });
@@ -5391,6 +5411,7 @@ fn ctrl_insert_copies_and_shift_insert_pastes_off_macos(cx: &mut TestAppContext)
         view.transcript
             .items
             .push(gentle_core::transcript::Item::User {
+                time: None,
                 text: "fix the parser".into(),
                 images: Vec::new(),
             });
@@ -7727,6 +7748,7 @@ fn the_task_drawer_covers_the_working_indicator(cx: &mut TestAppContext) {
     view.update(cx, |view, cx| {
         for i in 0..12 {
             view.transcript.items.push(Item::Assistant {
+                time: None,
                 blocks: vec![Block::Text(format!("Answer {i}."))],
                 streaming: false,
                 error: None,
@@ -7979,6 +8001,7 @@ fn full_width_gives_the_conversation_the_pane(cx: &mut TestAppContext) {
     cx.simulate_resize(gpui_kit::size(px(1600.), px(900.)));
     view.update_in(cx, |view, _, cx| {
         view.transcript.items.push(Item::Assistant {
+            time: None,
             blocks: vec![Block::Text("a long answer ".repeat(80))],
             streaming: false,
             error: None,
@@ -8033,6 +8056,7 @@ fn the_task_panel_floats_only_beside_the_reading_column(cx: &mut TestAppContext)
     cx.simulate_resize(gpui_kit::size(px(1800.), px(900.)));
     view.update_in(cx, |view, _, cx| {
         view.transcript.items.push(Item::Assistant {
+            time: None,
             blocks: vec![Block::Text("a long answer ".repeat(120))],
             streaming: false,
             error: None,
@@ -8092,6 +8116,7 @@ fn hidden_thinking_leaves_only_the_answer(cx: &mut TestAppContext) {
     let (view, cx) = rooted_tab(cx);
     view.update_in(cx, |view, _, cx| {
         view.transcript.items.push(Item::Assistant {
+            time: None,
             blocks: vec![
                 Block::Thinking("plan it".into()),
                 Block::Text("the answer".into()),
@@ -8100,6 +8125,7 @@ fn hidden_thinking_leaves_only_the_answer(cx: &mut TestAppContext) {
             error: None,
         });
         view.transcript.items.push(Item::Assistant {
+            time: None,
             blocks: vec![Block::Thinking("only a thought".into()), Block::ToolCall],
             streaming: false,
             error: None,
@@ -8137,6 +8163,7 @@ fn copying_an_answer_selection_says_so(cx: &mut TestAppContext) {
     let (view, cx) = rooted_tab(cx);
     view.update_in(cx, |view, window, cx| {
         view.transcript.items.push(Item::Assistant {
+            time: None,
             blocks: vec![Block::Text("the parser is fixed".into())],
             streaming: false,
             error: None,
@@ -8201,6 +8228,7 @@ fn a_link_in_an_answer_copies_its_address(cx: &mut TestAppContext) {
     let (view, cx) = rooted_tab(cx);
     view.update_in(cx, |view, _, cx| {
         view.transcript.items.push(Item::Assistant {
+            time: None,
             blocks: vec![Block::Text(
                 "[Read the guide](https://example.com/guide) first".into(),
             )],
@@ -8274,6 +8302,7 @@ fn a_link_that_is_not_a_web_page_opens_as_the_system_does(cx: &mut TestAppContex
     let (view, cx) = rooted_tab(cx);
     view.update_in(cx, |view, _, cx| {
         view.transcript.items.push(Item::Assistant {
+            time: None,
             blocks: vec![Block::Text(
                 "[Write to us](mailto:hello@example.com) first".into(),
             )],
@@ -8792,6 +8821,7 @@ fn a_plain_transcript_click_refocuses_the_composer(cx: &mut TestAppContext) {
     let (view, cx) = rooted_tab(cx);
     view.update_in(cx, |view, window, cx| {
         view.transcript.items.push(Item::Assistant {
+            time: None,
             blocks: vec![Block::Text("the parser is fixed".into())],
             streaming: false,
             error: None,
@@ -8851,6 +8881,7 @@ fn a_plain_transcript_click_returns_the_keyboard_to_a_waiting_question(cx: &mut 
     let (view, cx) = rooted_tab(cx);
     view.update_in(cx, |view, _, cx| {
         view.transcript.items.push(Item::Assistant {
+            time: None,
             blocks: vec![Block::Text("the parser is fixed".into())],
             streaming: false,
             error: None,
@@ -8917,6 +8948,37 @@ fn the_zai_balance_hint_shows_once_under_the_last_failure(cx: &mut TestAppContex
         assert!(!drawn(cx, retried), "{retried}");
     }
     assert!(drawn(cx, "balance-hint-3"));
+}
+
+/// Every message with a time shows it, and the first message of each day
+/// opens it with a divider; a message without a time shows neither.
+#[gpui::test]
+fn messages_show_their_time_and_each_day_opens_with_a_divider(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    // Twelve hours from midnight on either side, so whatever the local
+    // offset, the first two fall on one day and the third on the next.
+    let noon = 1_772_625_600_000_i64;
+    let hour = 3_600_000;
+    view.update(cx, |view, cx| {
+        view.transcript.load_messages(&[
+            json!({"role": "user", "content": "first", "timestamp": noon}),
+            json!({"role": "assistant", "timestamp": noon + hour,
+                "content": [{"type": "text", "text": "answer"}]}),
+            json!({"role": "user", "content": "next day", "timestamp": noon + 24 * hour}),
+            json!({"role": "user", "content": "old"}),
+        ]);
+        cx.notify();
+    });
+    assert!(drawn(cx, "message-time-0"));
+    assert!(drawn(cx, "message-time-1"));
+    assert!(drawn(cx, "message-time-2"));
+    assert!(!drawn(cx, "message-time-3"));
+    assert!(drawn(cx, "day-divider-0"));
+    assert!(!drawn(cx, "day-divider-1"));
+    assert!(drawn(cx, "day-divider-2"));
+    assert!(!drawn(cx, "day-divider-3"));
+    // Copying a message still works beside its time.
+    assert!(drawn(cx, "copy-message-0"));
 }
 
 /// A screen over the tab (Profiles, Settings…) closed with Esc and handed
