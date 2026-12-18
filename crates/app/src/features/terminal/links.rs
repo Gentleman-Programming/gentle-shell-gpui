@@ -529,7 +529,14 @@ pub(super) fn cut(text: &[char]) -> Readings {
                 path.starts_with(|c: char| c.is_ascii_alphabetic()) && path[1..].starts_with(':');
             let word =
                 from > 0 && (text[from - 1] == '_' || text[from - 1].is_ascii_alphanumeric());
-            if SCHEME.is_match(&string[..found.start()]) {
+            // PR #1310, round 3: the scheme is glued to the match: from the
+            // last whitespace on, and none after a space. A word and a colon
+            // before (`label: src/a.rs`, `error: b.rs`, `absoluta: C:\x`, after
+            // another word or not) is a label, not a scheme.
+            let before = string[..found.start()]
+                .rsplit_once(|c: char| c.is_whitespace())
+                .map_or(&string[..found.start()], |(_, rest)| rest);
+            if SCHEME.is_match(before) {
                 previous_end = end;
                 continue;
             }
@@ -1888,6 +1895,30 @@ mod tests {
         assert_eq!(shown("psql:/a.sql:12"), Vec::<String>::new());
         assert_eq!(shown("https://x/y.rs"), Vec::<String>::new());
         assert_eq!(shown("see (src/a.rs),"), ["src/a.rs"]);
+    }
+
+    /// PR #1310, round 3: a word and a colon before a path is no URL
+    /// scheme, be it the row's first word or not (`label: src/main.rs`,
+    /// `error: src/err.rs`, `warning: src/warn.rs`, `absoluta: C:\x`):
+    /// a scheme is the path's own word (`psql:/a.sql:12`).
+    #[test]
+    fn a_word_and_a_colon_before_a_path_is_no_url_scheme() {
+        let cwd = folder("prefix", &["src/main.rs", "src/err.rs", "src/warn.rs"]);
+        for (text, path) in [
+            ("label: src/main.rs", "src/main.rs"),
+            ("error: src/err.rs", "src/err.rs"),
+            ("warning: src/warn.rs", "src/warn.rs"),
+        ] {
+            assert_eq!(linked(text, &cwd), [cwd.join(path)], "{text:?}");
+            assert_eq!(linked(&format!("01 {text}"), &cwd), [cwd.join(path)]);
+        }
+        assert_eq!(shown(r"absoluta: C:\x\src\main.rs"), [r"C:\x\src\main.rs"]);
+        assert_eq!(
+            shown(r"x absoluta: C:\x\src\main.rs"),
+            [r"C:\x\src\main.rs"]
+        );
+        assert_eq!(shown("psql:/a.sql:12"), Vec::<String>::new());
+        std::fs::remove_dir_all(&cwd).unwrap();
     }
 
     /// S5 (mouse-hyperlinks): the punctuation around a path separates bare
