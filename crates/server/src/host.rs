@@ -2950,8 +2950,10 @@ impl Server {
             .ok_or(NOT_ATTACHED)?
             .number;
         let command = command(serial)?;
-        let history = (command["type"] == "get_messages").then(|| self.next());
         self.wake_locked(session)?;
+        // After the wake: its snapshot pages with a serial of its own, which
+        // this request's later one must not lose to.
+        let history = (command["type"] == "get_messages").then(|| self.next());
         let mut state = self.state.lock().unwrap();
         // A wake can detach a client if its forwarder could not be started.
         let pending = state

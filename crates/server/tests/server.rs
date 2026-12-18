@@ -8869,6 +8869,49 @@ fn a_paged_attachment_keeps_its_history_pages_after_a_wake() {
     assert!(woken["historyPage"].is_object(), "{woken}");
 }
 
+/// A paged session woken by a client's own `get_messages` answers it with a
+/// page and a cursor that reads on, not a refresh refused as superseded by
+/// the wake's snapshot (#1173).
+#[test]
+fn a_get_messages_that_wakes_a_paged_session_answers_with_its_page() {
+    let scratch = Scratch::new("hib-get");
+    let client = scratch.client();
+    let cwd = scratch.project().join("project");
+    let session = open_for_sweep(&client, &cwd);
+    let messages = vec![json!({"role":"user","content":"hello"}); 51];
+    std::fs::write(cwd.join("pages"), serde_json::to_vec(&messages).unwrap()).unwrap();
+    history_attach(&client, &session);
+    client
+        .send(&relay::request(
+            &session,
+            "p1",
+            json!({"type": "prompt", "message": "hi"}),
+        ))
+        .unwrap();
+    next(&client, "response");
+    waiting_for_its_file(&scratch);
+    quiet();
+    hibernated(&client, &session);
+
+    let answer = history_request(&client, &session, json!({"type": "get_messages"}));
+    assert_eq!(answer["success"], true, "{answer}");
+    assert_eq!(answer["data"].get("historyError"), None, "{answer}");
+    let cursor = &answer["data"]["historyPage"]["before"];
+    assert!(cursor.is_string(), "{answer}");
+    let page = history_request(
+        &client,
+        &session,
+        json!({"type": "get_history_page", "cursor": cursor}),
+    );
+    assert_eq!(page["success"], true, "{page}");
+    assert!(
+        page["data"]["messages"]
+            .as_array()
+            .is_some_and(|m| !m.is_empty()),
+        "{page}"
+    );
+}
+
 fn client_with_production_idle_floor(scratch: &Scratch) -> Connection {
     let mut command = scratch.command("stdio");
     command.env_remove("GENTLE_SHELL_SERVER_TEST_IDLE_FLOOR_SECS");
