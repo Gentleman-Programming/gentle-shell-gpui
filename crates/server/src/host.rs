@@ -1035,6 +1035,10 @@ struct Attachment {
     /// written to the new agent, and what that agent says follows through
     /// the forwarder of the new [`Forwarding`].
     forwarding: Option<Forwarding>,
+    /// Its agent's stderr tail and exit code when the session left the list
+    /// before this attachment's forwarder ended: the final `detached` reads
+    /// them here, since the session it would ask is gone.
+    stopped: Option<(StderrTail, Option<i32>)>,
 }
 
 /// One client's follow of one session's agent: its forwarder's records and
@@ -4097,10 +4101,26 @@ impl Server {
             return;
         };
         let code = exit.flatten();
-        match ended_by(exit, session.closing || stopping) {
+        let asked = session.closing || stopping;
+        match ended_by(exit, asked) {
             None => {
+                // No failure to list. A client still following a clean exit
+                // hears its exit code and the stderr the agent left when its
+                // forwarder ends, after the records that forwarder already
+                // has; one whose close was asked for says nothing more.
+                let stopped = (!asked).then(|| (session.stderr_tail.clone(), code));
                 state.sessions.retain(|session| session.id != id);
                 state.persist(&self.saved_path());
+                if let Some(stopped) = stopped {
+                    for attachment in state
+                        .clients
+                        .iter_mut()
+                        .flat_map(|client| client.attached.iter_mut())
+                        .filter(|attachment| attachment.session == id)
+                    {
+                        attachment.stopped = Some(stopped.clone());
+                    }
+                }
             }
             Some(why) => {
                 session.ended = Some(why);
@@ -4250,6 +4270,7 @@ impl Server {
             pending,
             paging,
             forwarding: Some(Forwarding { gate, records }),
+            stopped: None,
         });
         // Attached again: a close waiting to stop it is undone.
         if let Some(found) = state.session(&session)
@@ -4324,9 +4345,15 @@ impl Server {
         let connection = client.connection.clone();
         match end {
             End::Stopped => {
-                let (code, stderr) = state
-                    .session(&attachment.session)
-                    .map(|session| session_stop_details(Some(via), session))
+                let (code, stderr) = attachment
+                    .stopped
+                    .as_ref()
+                    .map(|(tail, code)| stop_details(Some(via), tail, *code))
+                    .or_else(|| {
+                        state
+                            .session(&attachment.session)
+                            .map(|session| session_stop_details(Some(via), session))
+                    })
                     .unwrap_or((None, Vec::new()));
                 let _ = connection.send(&wire::detached_with_details(
                     &attachment.session,
@@ -4788,6 +4815,89 @@ mod tests {
         assert_eq!(refusal.reason, reason);
         assert_eq!(refusal.exit_code, Some(3));
         assert!(refusal.stderr.is_empty());
+    }
+
+    /// Issue #1389: an agent that exits 0 before the first snapshot is no
+    /// failure to list, and the client following it still hears its exit
+    /// code and the stderr it left.
+    #[test]
+    fn a_clean_exit_tells_the_client_following_it_its_exit_and_stderr() {
+        #[cfg(unix)]
+        let server = test_server("clean-exit-details", None);
+        #[cfg(not(unix))]
+        let server = test_server("clean-exit-details");
+        std::fs::create_dir_all(&server.paths.dir).unwrap();
+        server.restore_hibernated(
+            &Saved {
+                id: "work".into(),
+                title: "work".into(),
+                cwd: String::new(),
+                session_file: None,
+                launch: None,
+                bot_id: None,
+                hibernated: true,
+            },
+            PathBuf::new(),
+            None,
+        );
+        let (client, _, task) = join(&server, Via::Local);
+        // Answering `list` proves the client is registered.
+        client.send(&json!({"type":"list"})).unwrap();
+        assert_eq!(
+            plain::first_message(&client, HELLO_DEADLINE).unwrap()["type"],
+            "sessions"
+        );
+        let number = {
+            let mut state = server.state.lock().unwrap();
+            let client = state.clients.first_mut().expect("the client is registered");
+            let number = client.number;
+            client.attached.push(Attachment {
+                session: "work".into(),
+                number: 1,
+                pending: Pending::default(),
+                paging: None,
+                forwarding: None,
+                stopped: None,
+            });
+            number
+        };
+        let (send, incoming) = async_channel::unbounded();
+        send.try_send(Incoming::Stderr("last words".into()))
+            .unwrap();
+        send.try_send(Incoming::Exited(Some(0))).unwrap();
+        drop(send);
+        server.follow("work", 0, &incoming);
+        // Unlisted, and still followed: the forwarder keeps the records it
+        // already has and reports the details when it ends.
+        {
+            let state = server.state.lock().unwrap();
+            assert!(state.sessions.is_empty());
+            assert_eq!(state.clients[0].attached.len(), 1);
+        }
+        server.ended(number, 1, End::Stopped);
+
+        let mut detached = None;
+        while let Some(message) = plain::first_message(&client, HELLO_DEADLINE) {
+            if message["type"] == "detached" {
+                detached = Some(message);
+                break;
+            }
+        }
+        let detached = detached.expect("the client following the session is told it stopped");
+        assert_eq!(detached["reason"], "the session's agent stopped");
+        assert_eq!(detached["exitCode"], 0);
+        assert_eq!(detached["stderr"], json!(["last words"]));
+        // No longer followed.
+        let state = server.state.lock().unwrap();
+        assert!(
+            state
+                .clients
+                .iter()
+                .all(|client| client.attached.is_empty())
+        );
+        drop(state);
+        drop(client);
+        task.join().unwrap();
     }
 
     #[test]
