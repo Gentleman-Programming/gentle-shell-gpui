@@ -1565,8 +1565,10 @@ const foldedRow = (root, text) => classed(root, 'tool-line').find((b) => textOf(
 const opened = (root, text) => foldedRow(root, text).getAttribute('aria-expanded');
 
 // The reader opens `recent` in the shorter conversation (after `meanwhile`
-// arrives live) and asks for the whole one, where `old` comes before it.
-async function openThenShowEarlier(t, { omitted, retained, meanwhile = [], recent }) {
+// arrives live) and asks for the whole one, where `old` comes before it and
+// `unrecorded`, messages that reached the history with no live record, come
+// before `meanwhile`.
+async function openThenShowEarlier(t, { omitted, retained, unrecorded = [], meanwhile = [], recent }) {
   const { root, stream, sources } = conversationOf(t, { id: 's2', state: 'idle', title: 'Long', cwd: '/work/x' });
   stream.fire('snapshot', { messages: retained, state: { isStreaming: false }, questions: [], earlier: { messages: omitted.length } });
   await settle();
@@ -1575,7 +1577,7 @@ async function openThenShowEarlier(t, { omitted, retained, meanwhile = [], recen
   foldedRow(root, recent).click();
   assert.equal(opened(root, recent), 'true');
   await earlierButton(root).click();
-  wholeStream(sources)[0].fire('snapshot', { messages: [...omitted, ...retained, ...meanwhile.map((r) => r.message)], state: { isStreaming: false }, questions: [] });
+  wholeStream(sources)[0].fire('snapshot', { messages: [...omitted, ...retained, ...unrecorded, ...meanwhile.map((r) => r.message)], state: { isStreaming: false }, questions: [] });
   await settle();
   return root;
 }
@@ -1600,6 +1602,14 @@ test('an extension message that arrived live and was opened stays the one open o
     meanwhile: [{ type: 'message_end', message: note('live note') }], recent: 'live note',
   });
   assert.deepEqual(['old note', 'recent note', 'live note'].map((text) => opened(root, text)), ['false', 'false', 'true']);
+});
+
+test('an extension message opened live stays the one open when a shell command with no live record comes before it in the whole conversation', async (t) => {
+  const root = await openThenShowEarlier(t, {
+    omitted: [said('user', 'first ask'), note('old note')], retained: [said('user', 'latest ask'), note('recent note')],
+    unrecorded: [ran('unrecorded command')], meanwhile: [{ type: 'message_end', message: note('live note') }], recent: 'live note',
+  });
+  assert.deepEqual(['old note', 'recent note', 'unrecorded command', 'live note'].map((text) => opened(root, text)), ['false', 'false', 'false', 'true']);
 });
 
 test('an opened extension message stays open when the same whole conversation comes again', async (t) => {

@@ -1190,8 +1190,8 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
   }
 
   // Its place in the transcript names it, the same in every snapshot of the
-  // same messages; the whole conversation taking over moves the opened ones
-  // (`listen`).
+  // same messages; the whole conversation taking over finds the opened ones
+  // by their order (`listen`).
   function customItem(m) {
     return { kind: 'custom', id: `custom-${c.items.length}`, customType: m.customType || '', details: m.details || null, text: textOf(m.content) };
   }
@@ -2330,13 +2330,25 @@ export function conversation(machineId, sessionId) {
           showBanner();
         }
         if (self !== live) return;
+        // The extension messages and shell commands the reader opened are named
+        // by their place, which the whole conversation changes: it starts
+        // earlier, and shell commands, never built live, can sit between the
+        // rows. Each keeps its order among the rows of its kind from where the
+        // shorter conversation began: its shell commands all came from its
+        // snapshot, and its extension messages, from the snapshot or live, come
+        // in the same order.
+        const opened = [];
+        if (anchorAt != null) {
+          for (const key of expanded) {
+            const item = /^(custom|shell)-\d+$/.test(key) && c.items.find((it) => it.id === key);
+            if (item) opened.push({ key, kind: item.kind, k: c.items.filter((it) => it.kind === item.kind).indexOf(item) });
+          }
+        }
         loadSnapshot(snap, anchorAt);
-        // The extension messages and shell commands the reader opened, named by
-        // their place, sit `c.anchor` items further down in the whole one.
-        if (anchorAt != null && c.anchor) {
-          const opened = [...expanded].filter((key) => /^(custom|shell)-\d+$/.test(key));
-          for (const key of opened) expanded.delete(key);
-          for (const key of opened) expanded.add(key.replace(/\d+$/, (n) => Number(n) + c.anchor));
+        for (const { key } of opened) expanded.delete(key);
+        for (const { kind, k } of opened) {
+          const item = c.items.slice(c.anchor ?? c.items.length).filter((it) => it.kind === kind)[k];
+          if (item) expanded.add(item.id);
         }
         schedule();
         refreshAll();
