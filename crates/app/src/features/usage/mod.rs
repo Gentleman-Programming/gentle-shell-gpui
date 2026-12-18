@@ -29,6 +29,8 @@ use crate::features::session::{
 
 mod credentials;
 mod fetch;
+#[cfg(windows)]
+mod local_time;
 mod shell_stats;
 mod stats;
 mod view;
