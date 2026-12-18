@@ -643,9 +643,9 @@ struct State {
     idle_floor: u64,
     idle_worker: Option<(mpsc::Sender<()>, std::thread::JoinHandle<()>)>,
     stopping: bool,
-    /// A clean stop's session removal still owes an announce once the
-    /// client that let it settle has its reply.
-    pending_announce: bool,
+    /// The client whose clean-stop detach still owes a session announce once
+    /// its detached reply is sent.
+    pending_announce: Option<u64>,
 }
 
 struct Session {
@@ -2167,7 +2167,13 @@ impl Server {
         let (connection, pending) = {
             let mut state = self.state.lock().unwrap();
             let connection = state.client(number).map(|client| client.connection.clone());
-            (connection, std::mem::take(&mut state.pending_announce))
+            let pending = if state.pending_announce == Some(number) {
+                state.pending_announce = None;
+                true
+            } else {
+                false
+            };
+            (connection, pending)
         };
         if let Some(connection) = connection {
             let _ = connection.send(&reply);
@@ -4183,7 +4189,7 @@ impl Server {
             && !state.clean_stop_unsettled(session)
             && state.sessions.iter().all(|listed| listed.id != session)
         {
-            state.pending_announce = true;
+            state.pending_announce = Some(number);
         }
         Ok(Some(wire::detached(session, "the client detached")))
     }
@@ -4385,6 +4391,7 @@ impl Server {
         let clean_stop = attachment.clean_stop.is_some();
         let via = client.via;
         let connection = client.connection.clone();
+        let mut behind_settled = false;
         match end {
             End::Stopped => {
                 let (code, stderr) = match attachment.clean_stop.as_ref() {
@@ -4401,10 +4408,25 @@ impl Server {
                     &stderr,
                 ));
             }
-            End::Behind => state.clients.retain(|client| client.number != number),
+            End::Behind => {
+                let waiting: Vec<String> = state
+                    .clients
+                    .iter()
+                    .find(|client| client.number == number)
+                    .into_iter()
+                    .flat_map(|client| client.attached.iter())
+                    .filter(|attachment| attachment.clean_stop.is_some())
+                    .map(|attachment| attachment.session.clone())
+                    .collect();
+                state.clients.retain(|client| client.number != number);
+                behind_settled = waiting.iter().any(|session| {
+                    !state.clean_stop_unsettled(session)
+                        && state.sessions.iter().all(|listed| listed.id != *session)
+                });
+            }
             End::Detached | End::Parked => {}
         }
-        if clean_stop && !state.clean_stop_unsettled(&session_id) {
+        if (clean_stop && !state.clean_stop_unsettled(&session_id)) || behind_settled {
             state.announce();
         }
     }
@@ -5101,6 +5123,120 @@ mod tests {
             plain::first_message(&other, HELLO_DEADLINE).unwrap(),
             wire::sessions(&[])
         );
+        drop(other);
+        other_task.join().unwrap();
+    }
+
+    #[test]
+    fn a_concurrent_reply_never_takes_another_clients_pending_announce() {
+        let (server, client, task, number, _) =
+            attached_to_session("clean-stop-race", "work", Via::Local);
+        let (other, _, other_task) = join(&server, Via::Local);
+        other.send(&json!({"type": "list"})).unwrap();
+        assert_eq!(
+            plain::first_message(&other, HELLO_DEADLINE).unwrap()["type"],
+            "sessions"
+        );
+        follow_exit(&server, "work", Some("x"), Some(0));
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(other.incoming().is_empty());
+        // A's detach handler set its pending announce and has not replied yet.
+        server.state.lock().unwrap().pending_announce = Some(number);
+        other.send(&json!({"type": "list"})).unwrap();
+        assert_eq!(
+            plain::first_message(&other, HELLO_DEADLINE).unwrap(),
+            wire::sessions(&[])
+        );
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            other.incoming().is_empty(),
+            "another client's reply consumed A's pending announce"
+        );
+        assert_eq!(server.state.lock().unwrap().pending_announce, Some(number));
+        client.send(&wire::detach("work")).unwrap();
+        assert_eq!(
+            plain::first_message(&client, HELLO_DEADLINE).unwrap(),
+            wire::detached("work", "the client detached")
+        );
+        assert_eq!(
+            plain::first_message(&client, HELLO_DEADLINE).unwrap(),
+            wire::sessions(&[])
+        );
+        drop(other);
+        other_task.join().unwrap();
+        drop(client);
+        task.join().unwrap();
+    }
+
+    #[test]
+    fn a_behind_client_with_two_clean_stop_attachments_announces_both_removals() {
+        let (server, client, task, number, _) =
+            attached_to_session("clean-stop-behind", "one", Via::Local);
+        server.restore_hibernated(
+            &Saved {
+                id: "two".into(),
+                title: "two".into(),
+                cwd: String::new(),
+                session_file: None,
+                launch: None,
+                bot_id: None,
+                hibernated: true,
+            },
+            PathBuf::new(),
+            None,
+        );
+        let serial_two = server.next();
+        let serial_behind = server.next();
+        {
+            let mut state = server.state.lock().unwrap();
+            let attached = &mut state.client(number).unwrap().attached;
+            attached.push(Attachment {
+                session: "two".into(),
+                number: serial_two,
+                pending: Arc::default(),
+                paging: None,
+                forwarding: None,
+                clean_stop: None,
+            });
+            attached.push(Attachment {
+                session: "behind".into(),
+                number: serial_behind,
+                pending: Arc::default(),
+                paging: None,
+                forwarding: None,
+                clean_stop: None,
+            });
+        }
+        let (other, _, other_task) = join(&server, Via::Local);
+        other.send(&json!({"type": "list"})).unwrap();
+        assert_eq!(
+            plain::first_message(&other, HELLO_DEADLINE).unwrap()["type"],
+            "sessions"
+        );
+        follow_exit(&server, "one", Some("x"), Some(0));
+        follow_exit(&server, "two", Some("x"), Some(0));
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(other.incoming().is_empty());
+        // Behind ends on a non-clean attachment, so only the two clean-stop
+        // attachments can settle the pending announce.
+        server.ended(number, serial_behind, End::Behind);
+        assert_eq!(
+            plain::first_message(&other, HELLO_DEADLINE).unwrap(),
+            wire::sessions(&[])
+        );
+        assert!(
+            server
+                .state
+                .lock()
+                .unwrap()
+                .clients
+                .iter()
+                .all(|client| client.number != number)
+        );
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(other.incoming().is_empty());
+        drop(client);
+        task.join().unwrap();
         drop(other);
         other_task.join().unwrap();
     }
