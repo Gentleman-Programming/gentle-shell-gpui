@@ -4845,6 +4845,112 @@ mod tests {
     }
 
     #[test]
+    fn a_nonzero_exit_keeps_forwarding_until_its_forwarder_ends() {
+        let (server, client, task, number, serial) =
+            attached_to_session("forwarding-close", "work", Via::Local);
+        let (sender, records) = async_channel::bounded(BACKLOG);
+        let records = Arc::new(records);
+        let gate = Gate::default();
+        {
+            let mut state = server.state.lock().unwrap();
+            let attachment = state
+                .client(number)
+                .unwrap()
+                .attached
+                .iter_mut()
+                .find(|attachment| attachment.number == serial)
+                .unwrap();
+            attachment.forwarding = Some(Forwarding {
+                gate: gate.clone(),
+                records: records.clone(),
+            });
+        }
+        follow_exit(&server, "work", Some("boom"), Some(3));
+        {
+            let mut state = server.state.lock().unwrap();
+            assert!(
+                state
+                    .client(number)
+                    .unwrap()
+                    .attached
+                    .iter()
+                    .any(|attachment| attachment.number == serial),
+                "nonzero exit removed its attachment before the forwarder ended"
+            );
+        }
+        assert!(!gate.0.lock().unwrap().closed);
+        assert!(!records.is_closed());
+        assert!(sender.try_send(json!({"type": "tick", "n": 1})).is_ok());
+        server.ended(number, serial, End::Stopped);
+        {
+            let mut state = server.state.lock().unwrap();
+            assert!(
+                state
+                    .client(number)
+                    .unwrap()
+                    .attached
+                    .iter()
+                    .all(|attachment| attachment.number != serial),
+                "the attachment stayed after the forwarder ended"
+            );
+        }
+        assert!(gate.0.lock().unwrap().closed);
+        assert!(records.is_closed());
+        assert!(sender.try_send(json!({"type": "tick", "n": 2})).is_err());
+        let (detached, lists) = detached_messages(&client, 2);
+        assert_eq!(
+            detached,
+            vec![json!({
+                "type": "detached",
+                "session": "work",
+                "reason": "the session's agent stopped",
+                "exitCode": 3,
+                "stderr": ["boom"],
+            })]
+        );
+        assert_eq!(lists.len(), 1);
+        assert_eq!(
+            lists[0]["sessions"][0]["error"],
+            "the agent exited with code 3"
+        );
+        assert_eq!(
+            plain::first_message(&client, Duration::from_millis(150)),
+            None
+        );
+        drop(client);
+        task.join().unwrap();
+    }
+
+    #[test]
+    fn an_exit_zero_before_any_client_attaches_removes_the_session() {
+        let server = stopped_agent_server(
+            "exit-zero-pre-attach",
+            "work",
+            &["quiet line".to_string()],
+            0,
+        );
+        assert!(
+            server
+                .state
+                .lock()
+                .unwrap()
+                .sessions
+                .iter()
+                .all(|session| session.id != "work")
+        );
+        let (client, _, task) = join(&server, Via::Local);
+        client.send(&wire::attach("work")).unwrap();
+        let refused = plain::first_message(&client, HELLO_DEADLINE).unwrap();
+        assert_eq!(refused["type"], "error");
+        assert_eq!(refused["message"], NO_SESSION);
+        assert_eq!(refused["session"], "work");
+        assert!(refused.get("exitCode").is_none(), "{refused}");
+        assert!(refused.get("stderr").is_none(), "{refused}");
+        drop(client);
+        task.join().unwrap();
+    }
+
+    #[test]
     fn an_unprompted_exit_with_code_zero_tells_attached_clients_the_details_once() {
         let (server, client, task, number, serial) =
             attached_to_session("exit-zero-owner", "work", Via::Local);
