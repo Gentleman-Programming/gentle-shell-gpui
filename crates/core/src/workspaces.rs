@@ -404,6 +404,71 @@ pub fn tab_label(name: &str, folder: &str, limit: usize) -> Option<String> {
     Some(name[..end].to_string()).filter(|label| !label.is_empty())
 }
 
+/// What the server running a tab's session says of that session's label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerLabel {
+    /// It doesn't keep labels (its `hello` didn't say `labels`: a server
+    /// from before them, or one not heard from yet), or the tab's session
+    /// runs on no server.
+    Untaken,
+    /// It keeps them, but doesn't list the session (not yet, or no more).
+    Unlisted,
+    /// It lists the session (a closed one still in its undo window too)
+    /// with this label (`None`: none).
+    Listed(Option<String>),
+}
+
+/// What to do so a tab's label and its server's agree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LabelSync {
+    /// The tab's label stands, and the server isn't told anything.
+    Keep,
+    /// The server is told the tab's label (`None`: that it has none).
+    Send,
+    /// The tab takes the server's label (`None`: none).
+    Take(Option<String>),
+}
+
+impl LabelSync {
+    /// The label the tab shows, its own being `label`.
+    pub fn shown(self, label: Option<&str>) -> Option<String> {
+        match self {
+            Self::Take(listed) => listed,
+            Self::Keep | Self::Send => label.map(str::to_string),
+        }
+    }
+}
+
+/// How a tab's label `label` and the one its server keeps agree: the one
+/// rule for a local tab of this machine's server and another machine's
+/// tab, when the tab starts and whenever its server lists its sessions.
+/// `unsent`: a person changed the label (a clear too) and the server hasn't
+/// been told yet; `created`: the server just made a new session for the tab
+/// (also when the tab asked to follow one it no longer had).
+///
+/// - A server that keeps no labels lists none, which never takes the tab's.
+/// - A change not sent yet wins: it is sent.
+/// - A session just created gets the tab's label.
+/// - Otherwise the server's listed label is the newest (another client may
+///   have changed or cleared it) and the tab takes it; while it doesn't list
+///   the session, the tab's stands, and an existing session is never sent it
+///   for that.
+pub fn sync_label(
+    label: Option<&str>,
+    unsent: bool,
+    server: &ServerLabel,
+    created: bool,
+) -> LabelSync {
+    match server {
+        ServerLabel::Untaken => LabelSync::Keep,
+        _ if unsent || (created && label.is_some()) => LabelSync::Send,
+        _ if created => LabelSync::Keep,
+        ServerLabel::Unlisted => LabelSync::Keep,
+        ServerLabel::Listed(listed) if listed.as_deref() == label => LabelSync::Keep,
+        ServerLabel::Listed(listed) => LabelSync::Take(listed.clone()),
+    }
+}
+
 /// When a tab was opened and when it last had activity (a message sent or
 /// a reply finished), as increasing stamps. Zero: unknown (a tab saved
 /// before they existed), which keeps its saved place among equals.
@@ -1384,5 +1449,84 @@ mod tab_label_tests {
     fn a_long_name_is_cut_to_the_limit_on_a_character() {
         assert_eq!(tab_label("abcdef", "x", 4), Some("abcd".into()));
         assert_eq!(tab_label("añob", "x", 2), Some("a".into()));
+    }
+}
+
+#[cfg(test)]
+mod sync_label_tests {
+    use super::{LabelSync, ServerLabel, sync_label};
+
+    fn listed(label: Option<&str>) -> ServerLabel {
+        ServerLabel::Listed(label.map(str::to_string))
+    }
+
+    /// A server from before labels lists none: the tab keeps its own, and
+    /// isn't sent anything, even a change it waits to send.
+    #[test]
+    fn a_server_that_keeps_no_labels_never_takes_the_tabs() {
+        for unsent in [false, true] {
+            for created in [false, true] {
+                let sync = sync_label(Some("reviewer"), unsent, &ServerLabel::Untaken, created);
+                assert_eq!(sync, LabelSync::Keep);
+                assert_eq!(sync.shown(Some("reviewer")).as_deref(), Some("reviewer"));
+            }
+        }
+    }
+
+    /// A change not sent yet wins over what the server lists, a clear too.
+    #[test]
+    fn a_change_not_sent_yet_is_sent() {
+        let sync = sync_label(Some("reviewer"), true, &listed(Some("debugger")), false);
+        assert_eq!(sync, LabelSync::Send);
+        assert_eq!(sync.shown(Some("reviewer")).as_deref(), Some("reviewer"));
+        let cleared = sync_label(None, true, &listed(Some("debugger")), false);
+        assert_eq!(cleared, LabelSync::Send);
+        assert_eq!(cleared.shown(None), None);
+        assert_eq!(
+            sync_label(None, true, &ServerLabel::Unlisted, false),
+            LabelSync::Send
+        );
+    }
+
+    /// A session the server just made gets the tab's label, whatever its
+    /// listing (none yet) says; a tab with none has nothing to send.
+    #[test]
+    fn a_new_session_gets_the_tabs_label() {
+        for server in [listed(None), ServerLabel::Unlisted] {
+            assert_eq!(
+                sync_label(Some("reviewer"), false, &server, true),
+                LabelSync::Send
+            );
+            assert_eq!(sync_label(None, false, &server, true), LabelSync::Keep);
+        }
+    }
+
+    /// Once sent, the server's label is the newest: another client's rename
+    /// and its clear reach the tab.
+    #[test]
+    fn an_existing_session_takes_its_listed_label() {
+        let renamed = sync_label(Some("reviewer"), false, &listed(Some("debugger")), false);
+        assert_eq!(renamed, LabelSync::Take(Some("debugger".into())));
+        assert_eq!(renamed.shown(Some("reviewer")).as_deref(), Some("debugger"));
+        let cleared = sync_label(Some("reviewer"), false, &listed(None), false);
+        assert_eq!(cleared, LabelSync::Take(None));
+        assert_eq!(cleared.shown(Some("reviewer")), None);
+        assert_eq!(
+            sync_label(None, false, &listed(Some("debugger")), false),
+            LabelSync::Take(Some("debugger".into()))
+        );
+        assert_eq!(
+            sync_label(Some("reviewer"), false, &listed(Some("reviewer")), false),
+            LabelSync::Keep
+        );
+    }
+
+    /// An existing session its server doesn't list (not yet) keeps the
+    /// tab's label, and isn't sent it as a new one would be.
+    #[test]
+    fn an_unlisted_existing_session_keeps_the_tabs_label_unsent() {
+        let sync = sync_label(Some("reviewer"), false, &ServerLabel::Unlisted, false);
+        assert_eq!(sync, LabelSync::Keep);
+        assert_eq!(sync.shown(Some("reviewer")).as_deref(), Some("reviewer"));
     }
 }

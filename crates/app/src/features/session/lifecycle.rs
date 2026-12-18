@@ -635,12 +635,16 @@ impl SessionView {
                             cx,
                         )
                     });
+                    let mut created = false;
                     let started = match asked {
                         Err(_) => return,
                         Ok(Err(why)) => Err(local_agent_error(ServerTrouble::Down(&why))),
-                        Ok(Ok(answer)) => match answer.recv().await {
-                            Ok(started) => started
-                                .map_err(|why| local_agent_error(ServerTrouble::Refused(&why))),
+                        Ok(Ok((answer, new))) => match answer.recv().await {
+                            Ok(started) => {
+                                created = new;
+                                started
+                                    .map_err(|why| local_agent_error(ServerTrouble::Refused(&why)))
+                            }
                             Err(_) => Err(local_agent_error(ServerTrouble::Down(
                                 "its connection closed",
                             ))),
@@ -665,20 +669,10 @@ impl SessionView {
                             session: id,
                             title,
                         };
-                        match crate::features::remote::listed_label(&at, cx) {
-                            // It ran there already: the label it lists is
-                            // the newest (another client may have renamed it).
-                            Some(listed) if attach && !this.label_unsent => {
-                                this.set_label(listed, cx)
-                            }
-                            // A new session there doesn't know the tab's
-                            // label, and one renamed while the server was
-                            // away doesn't know its new one.
-                            _ if this.label().is_some() || this.label_unsent => {
-                                this.label_unsent = !this.send_label(cx);
-                            }
-                            _ => {}
-                        }
+                        // As the server answered: a new session there gets
+                        // the tab's label; one it ran already lists the
+                        // newest (another client may have renamed it).
+                        this.reconcile_label(created, cx);
                         crate::features::remote::follow(&at, cx)
                     });
                     match followed {
@@ -2192,6 +2186,117 @@ mod tests {
         });
         let cleared = serde_json::json!({"type": "label", "session": "served", "label": null});
         assert_eq!(follow(None, cx), (None, vec![cleared]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// This machine's server, played over a socket pair and read as the
+    /// app reads its own: `list` gets `sessions`, and `open` lists the new
+    /// session `fresh` (with no label yet) before saying it opened. What
+    /// the app sends comes on the receiver; the connection sends the
+    /// server's own news.
+    #[cfg(unix)]
+    fn play_this_machine(
+        sessions: Vec<pi_rpc::remote::relay::SessionInfo>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> (
+        std::sync::Arc<pi_rpc::remote::Connection>,
+        std::sync::mpsc::Receiver<serde_json::Value>,
+    ) {
+        use pi_rpc::remote::{Connection, Stream, relay};
+
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let app = Connection::plain(Stream::Unix(ours), "this machine".into()).unwrap();
+        let server =
+            std::sync::Arc::new(Connection::plain(Stream::Unix(theirs), "app".into()).unwrap());
+        let (sent, received) = std::sync::mpsc::channel();
+        let incoming = server.incoming();
+        let answering = server.clone();
+        std::thread::spawn(move || {
+            while let Ok(message) = incoming.recv_blocking() {
+                match message["type"].as_str() {
+                    Some("list") => {
+                        let _ = answering.send(&relay::sessions(&sessions));
+                    }
+                    Some("open") => {
+                        let mut listed = sessions.clone();
+                        listed.push(relay::SessionInfo::named("fresh", "fresh"));
+                        let _ = answering.send(&relay::sessions(&listed));
+                        let _ = answering.send(&serde_json::json!(
+                            {"type": "opened", "id": message["id"], "session": "fresh"}
+                        ));
+                    }
+                    _ => {}
+                }
+                let _ = sent.send(message);
+            }
+        });
+        let hello = serde_json::json!(
+            {"type": "hello", "version": 1, "closeUndo": true, "labels": true}
+        );
+        cx.update(|_, cx| {
+            crate::features::remote::set_this_machine(
+                crate::features::remote::MachineState::Connected,
+                cx,
+            );
+            crate::features::remote::reconnect(
+                gentle_core::remote_machines::THIS_MACHINE,
+                Some(app),
+                &hello,
+                cx,
+            );
+        });
+        let listed = within(|| {
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                crate::features::remote::get(cx).unwrap().machines()[0].sessions_listed() > 0
+            })
+        });
+        assert!(listed, "this machine never listed its sessions");
+        (server, received)
+    }
+
+    /// A restored tab whose session its server no longer has (it ended
+    /// while the app was closed) gets a new session there, which takes the
+    /// tab's label: the new session's listing, with none yet, doesn't
+    /// clear it.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_restored_tab_whose_session_is_gone_gives_its_label_to_the_new_one(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        if crate::features::workspace::isolated_with_shell(
+            "features::session::lifecycle::tests::a_restored_tab_whose_session_is_gone_gives_its_label_to_the_new_one",
+            false,
+        ) {
+            return;
+        }
+        let dir = temp_dir("gone-label");
+        cx.executor().allow_parking();
+        let (view, cx) = tab_on(&dir.join("gentle-shell"), cx);
+        cx.update(|_, cx| crate::features::remote::load(None, None, false, cx));
+        let (_server, heard) = play_this_machine(Vec::new(), cx);
+        view.update_in(cx, |view, window, cx| {
+            view.runs_on = Some(gentle_core::backend::Backend::Local);
+            view.set_label(Some("reviewer".into()), cx);
+            view.follow_served(Some("gone".into()));
+            view.start(window, cx);
+        });
+        let mut asked = Vec::new();
+        within(|| {
+            cx.run_until_parked();
+            asked.extend(heard.try_iter());
+            asked.iter().any(|sent| sent["type"] == "attach")
+        });
+        let labels: Vec<_> = asked
+            .into_iter()
+            .filter(|sent| sent["type"] == "label")
+            .collect();
+        assert_eq!(
+            labels,
+            [serde_json::json!({"type": "label", "session": "fresh", "label": "reviewer"})]
+        );
+        let label = view.read_with(cx, |view, _| view.label().map(str::to_string));
+        assert_eq!(label.as_deref(), Some("reviewer"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

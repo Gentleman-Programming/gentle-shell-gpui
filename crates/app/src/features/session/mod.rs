@@ -920,6 +920,33 @@ impl SessionView {
         crate::features::remote::label_session(&machine, &session, self.label.as_deref(), cx)
     }
 
+    /// What the server running the tab's session (another machine's, or
+    /// this machine's own) says of its label.
+    fn server_label(&self, cx: &App) -> gentle_core::workspaces::ServerLabel {
+        match (&self.remote, &self.served) {
+            (Some(at), _) => crate::features::remote::server_label(&at.machine, &at.session, cx),
+            (None, Some(served)) => crate::features::remote::server_label(
+                gentle_core::remote_machines::THIS_MACHINE,
+                served,
+                cx,
+            ),
+            (None, None) => gentle_core::workspaces::ServerLabel::Untaken,
+        }
+    }
+
+    /// Make the tab's label and its server's agree
+    /// ([`gentle_core::workspaces::sync_label`]); `created`: the server
+    /// just made a new session for the tab.
+    fn reconcile_label(&mut self, created: bool, cx: &mut Context<Self>) {
+        use gentle_core::workspaces::{LabelSync, sync_label};
+        let server = self.server_label(cx);
+        match sync_label(self.label.as_deref(), self.label_unsent, &server, created) {
+            LabelSync::Keep => {}
+            LabelSync::Send => self.label_unsent = !self.send_label(cx),
+            LabelSync::Take(listed) => self.set_label(listed, cx),
+        }
+    }
+
     /// What the conversation is about, when something says so: the session's
     /// name (`/name`, the one a model wrote from the first prompt, or the one
     /// Gentle Shell gives it from the task the agent declared), the title an

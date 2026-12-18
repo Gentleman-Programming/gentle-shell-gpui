@@ -38,6 +38,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use gentle_core::remote_machines::{self, HostOffer, Machine as Saved, NewMachine, ServerAddress};
+use gentle_core::workspaces::ServerLabel;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
@@ -3209,10 +3210,25 @@ pub fn listed_title(at: &SessionRef, cx: &App) -> Option<String> {
     Some(machine.shown_title(info, cx))
 }
 
-/// The label `at` has as its machine last listed it (`Some(None)`: none);
-/// `None` when the machine doesn't list it.
-pub fn listed_label(at: &SessionRef, cx: &App) -> Option<Option<String>> {
-    listed(at, cx).map(|(_, info)| info.label.clone())
+/// What the server of the machine whose key is `fingerprint` says of the
+/// label of its session `session`, as it last listed it.
+pub fn server_label(fingerprint: &str, session: &str, cx: &App) -> ServerLabel {
+    let Some(machine) = cx.try_global::<Remote>().and_then(|remote| {
+        remote
+            .machines
+            .list
+            .iter()
+            .find(|machine| machine.saved.fingerprint == fingerprint)
+    }) else {
+        return ServerLabel::Untaken;
+    };
+    if !machine.labels {
+        return ServerLabel::Untaken;
+    }
+    match machine.sessions.iter().find(|info| info.id == session) {
+        Some(info) => ServerLabel::Listed(info.label.clone()),
+        None => ServerLabel::Unlisted,
+    }
 }
 
 /// The name of the folder `at` runs in, as its machine last listed it.
@@ -3313,7 +3329,8 @@ pub(crate) fn reconnect(
 /// in `cwd`, resuming `resume`: the session `served` again when the server
 /// still has it (just followed when `attach`, else restarted), a closed one
 /// it keeps running hidden too, else a new one. The receiver gets the
-/// session's id, or why not.
+/// session's id, or why not; the flag says whether it is a new one (also
+/// when `served` was asked for but the server no longer lists it).
 pub fn start_here(
     served: Option<&str>,
     attach: bool,
@@ -3321,7 +3338,7 @@ pub fn start_here(
     launch: &pi_rpc::remote::relay::Launch,
     resume: Option<&str>,
     cx: &mut App,
-) -> Result<async_channel::Receiver<Result<String, String>>, String> {
+) -> Result<(async_channel::Receiver<Result<String, String>>, bool), String> {
     if !cx.has_global::<Remote>() {
         return Err(GONE.into());
     }
@@ -3363,7 +3380,7 @@ pub fn start_here(
         }
     };
     sent.map_err(|err| format!("{err:#}"))?;
-    Ok(answered)
+    Ok((answered, listed.is_none()))
 }
 
 /// Follow `at` in a tab: what its host sends for it comes on the receiver.
