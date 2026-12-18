@@ -415,6 +415,7 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
             running: None,
             error: None,
             retry: None,
+            stopping: false,
         }),
     });
     server.restore();
@@ -612,6 +613,10 @@ struct Web {
     error: Option<String>,
     /// While it is tried again ([`WEB_RETRY`]); dropped to stop that.
     retry: Option<mpsc::Sender<()>>,
+    /// The server is stopping: nothing changes or is saved any more, so a
+    /// change from Desktop can't land in `web.json` after `stop` (the
+    /// command) returned, over what `install` saved then.
+    stopping: bool,
 }
 
 /// The tailnet listener: how it is switched, and while it listens, where.
@@ -1853,6 +1858,9 @@ impl Server {
     ) {
         let stopped = {
             let mut web = self.web.lock().unwrap();
+            if web.stopping {
+                return;
+            }
             if proxy.is_none()
                 && let Some(why) = web.invalid.clone()
             {
@@ -2040,6 +2048,9 @@ impl Server {
         self.pairing.lock().unwrap().close();
         let serving = {
             let mut web = self.web.lock().unwrap();
+            // Before the local endpoint closes, which `stop` (the command)
+            // waits for: a change saved before this did so before it returns.
+            web.stopping = true;
             web.retry = None;
             web.running.take()
         };
@@ -4679,6 +4690,7 @@ mod tests {
                 running: None,
                 error: None,
                 retry: None,
+                stopping: false,
             }),
             paths,
         })
@@ -5453,6 +5465,40 @@ mod tests {
         // Not the host here, so that is all that keeps it from serving.
         assert_eq!(told.error.as_deref(), Some(NOT_HOST));
         assert!(server.web.lock().unwrap().invalid.is_none());
+        std::fs::remove_dir_all(&server.paths.dir).unwrap();
+    }
+
+    /// Once the server starts stopping it no longer saves phone access
+    /// settings: a change from Desktop arriving then can't land in
+    /// `web.json` after `stop` (the command) returned, over what `install`
+    /// saved, and changes nothing.
+    #[test]
+    fn a_stopping_server_no_longer_saves_phone_access_settings() {
+        #[cfg(unix)]
+        let server = test_server("web-stopping", None);
+        #[cfg(not(unix))]
+        let server = test_server("web-stopping");
+        let file = server.paths.dir.join("web.json");
+        std::fs::create_dir_all(&server.paths.dir).unwrap();
+        let saved = r#"{"enabled":true,"port":8080}"#;
+        std::fs::write(&file, saved).unwrap();
+        server.web.lock().unwrap().switch = tailnet::Switch {
+            enabled: true,
+            port: 8080,
+        };
+        let before = wire::WebStatus::parse(&server.hosting_message()).unwrap();
+        server.stop();
+        let proxy = WebProxy {
+            host: Some("phone.example.com".into()),
+            ..WebProxy::default()
+        };
+        server.apply_web(Some(false), Some(9090), Some(proxy));
+        server.apply_web(Some(false), None, None);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
+        assert_eq!(
+            wire::WebStatus::parse(&server.hosting_message()).unwrap(),
+            before
+        );
         std::fs::remove_dir_all(&server.paths.dir).unwrap();
     }
 

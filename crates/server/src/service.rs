@@ -104,7 +104,10 @@ pub fn start(paths: &Paths, options: &Options) -> Result<bool> {
 /// Gentle Shell Desktop instead of going back to the options it was
 /// installed with. Saved proxy settings that can't be used are not replaced
 /// by the default ones: that fails, saying why, before `stop` runs. Once
-/// `stop` returns, the same settings are saved again.
+/// `stop` returns, what `options` give is saved again over what `web.json`
+/// says then: the switch only with `--web`, the proxy settings only when
+/// given; what they leave out stays as the stopped server last saved it
+/// (saved ones that can't be used then: as saved before `stop`).
 fn save_web_options(
     paths: &Paths,
     options: &Options,
@@ -117,15 +120,14 @@ fn save_web_options(
         return Ok(service);
     }
     let file = paths.dir.join("web.json");
-    let (mut switch, saved) = web::read_settings(&file, web::DEFAULT_PORT);
-    if let Some(port) = port {
-        switch = crate::tailnet::Switch {
-            enabled: true,
-            port,
-        };
-    }
-    let proxy = match given {
-        Some(proxy) => proxy,
+    let on = port.map(|port| crate::tailnet::Switch {
+        enabled: true,
+        port,
+    });
+    let (switch, saved) = web::read_settings(&file, web::DEFAULT_PORT);
+    let switch = on.unwrap_or(switch);
+    let proxy = match &given {
+        Some(proxy) => proxy.clone(),
         None => saved.map_err(|why| anyhow!(why))?,
     };
     web::write_settings(&file, switch, &proxy).with_context(|| {
@@ -135,8 +137,11 @@ fn save_web_options(
         )
     })?;
     stop()?;
-    // The stopped server could write `web.json` until it was gone (a
-    // switch-only change from Desktop writes its proxy settings back).
+    // The stopped server could write `web.json` until it was gone (a change
+    // from Desktop): what was given wins over it, the rest stays.
+    let (switch, saved) = web::read_settings(&file, web::DEFAULT_PORT);
+    let switch = on.unwrap_or(switch);
+    let proxy = given.or_else(|| saved.ok()).unwrap_or(proxy);
     web::write_settings(&file, switch, &proxy).with_context(|| {
         format!(
             "stopped any server running here, but could not save the phone access \
@@ -330,6 +335,20 @@ fn phone_text(web: &relay::WebStatus, name: impl FnOnce() -> Option<String>) -> 
                 prefix = web.prefix
             ));
         }
+        return text;
+    }
+    // `tailscale serve` sends `Tailscale-User-Login` and no other identity
+    // header: through it, another one would leave every request refused.
+    if let Some(header) = web.proxy.identity_header.as_deref()
+        && !header.eq_ignore_ascii_case("Tailscale-User-Login")
+    {
+        text.push_str(&format!(
+            "Tailscale Serve doesn't send the {header} header, so every request through it \
+             would get 403.\nSet --web-host and forward through your reverse proxy to \
+             http://{behind}/{prefix}/, or remove --web-identity-header and --web-owner to use \
+             Tailscale.\n",
+            prefix = web.prefix
+        ));
         return text;
     }
     // `tailscale serve --bg` serves HTTPS on this machine's MagicDNS name.
@@ -994,6 +1013,25 @@ mod tests {
             crate::web::read_settings(&file, crate::web::DEFAULT_PORT),
             (on, Ok(given.proxy.clone().unwrap()))
         );
+        // Only proxy options given: the switch the old server wrote while it
+        // stopped (Phone access switched off from Desktop) stays.
+        let proxy_only = Options::parse(
+            &[
+                "--web-identity-header=X-Auth-Email",
+                "--web-owner=me@example.com",
+            ]
+            .map(String::from),
+        )
+        .unwrap();
+        save_web_options(&paths, &proxy_only, old_server_writes).unwrap();
+        let off = crate::tailnet::Switch {
+            enabled: false,
+            port: 9090,
+        };
+        assert_eq!(
+            crate::web::read_settings(&file, crate::web::DEFAULT_PORT),
+            (off, Ok(given.proxy.clone().unwrap()))
+        );
         // `web.json` can't be written once the server stopped.
         let unwritable = || {
             std::fs::remove_file(&file)?;
@@ -1071,6 +1109,44 @@ mod tests {
                  http://127.0.0.1:47472/abc/"
             )
         );
+    }
+
+    /// `tailscale serve` sends only `Tailscale-User-Login`: with another
+    /// identity header and no public host, `phone-url` doesn't give its
+    /// command, which would only lead to 403s, but says what to do instead.
+    #[test]
+    fn phone_url_gives_the_serve_command_only_when_serve_sends_the_identity_header() {
+        let with_header = |header: Option<&str>| relay::WebStatus {
+            proxy: pi_rpc::remote::proxy::WebProxy {
+                identity_header: header.map(String::from),
+                owner: header.map(|_| "me@example.com".to_string()),
+                ..Default::default()
+            },
+            ..serving(47472, None, None)
+        };
+        let unasked = || -> Option<String> { panic!("Tailscale was asked") };
+        assert_eq!(
+            phone_text(
+                &with_header(Some("Cf-Access-Authenticated-User-Email")),
+                unasked
+            ),
+            "Tailscale Serve doesn't send the Cf-Access-Authenticated-User-Email header, so \
+             every request through it would get 403.\n\
+             Set --web-host and forward through your reverse proxy to \
+             http://127.0.0.1:47472/abc/, or remove --web-identity-header and --web-owner to \
+             use Tailscale.\n"
+        );
+        let name = || Some("box.tail1.ts.net".to_string());
+        let serve = "Run this once on this machine:\n  \
+             tailscale serve --bg http://127.0.0.1:47472/abc\n\
+             Then open https://box.tail1.ts.net/ on your phone, on the same tailnet, \
+             signed in to Tailscale as this machine's owner.\n";
+        // The tagged-host recipe: Serve sends that header.
+        assert_eq!(
+            phone_text(&with_header(Some("tailscale-user-login")), name),
+            serve
+        );
+        assert_eq!(phone_text(&with_header(None), name), serve);
     }
 
     #[test]
