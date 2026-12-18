@@ -1986,6 +1986,26 @@ async fn serve(
     refused.unwrap_or(State::Connecting)
 }
 
+#[cfg(test)]
+pub(super) fn test_connection(fingerprint: &str, cx: &mut App) -> Arc<Connection> {
+    machine(fingerprint, cx)
+        .unwrap()
+        .connection
+        .as_ref()
+        .unwrap()
+        .clone()
+}
+
+#[cfg(test)]
+pub(super) fn test_first_host_result(
+    fingerprint: &str,
+    source: &Arc<Connection>,
+    message: &Value,
+    cx: &mut App,
+) {
+    receive_first_host_result(fingerprint, &Arc::downgrade(source), message, cx);
+}
+
 fn recovery_epoch(machine: &Machine, hello: &Value) -> Option<Value> {
     if machine.saved.is_this_machine()
         && machine.os.as_deref() == Some("windows")
@@ -2296,8 +2316,16 @@ fn receive_first_host_result(
     {
         return;
     }
+    let was_host = role.host;
     heard_list(fingerprint, role, cx);
-    cx.global_mut::<Remote>().machines.first_host = None;
+    let machines = &mut cx.global_mut::<Remote>().machines;
+    machines.first_host = None;
+    if was_host
+        && machines.host.as_deref() == Some(fingerprint)
+        && let Some(connection) = machines.host_connection()
+    {
+        let _ = connection.send(&wire::machines());
+    }
     cx.refresh_windows();
 }
 

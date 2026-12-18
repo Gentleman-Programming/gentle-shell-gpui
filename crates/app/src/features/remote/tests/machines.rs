@@ -1068,6 +1068,29 @@ mod host_role {
         }
     }
 
+    fn assert_no_recovery_requests(
+        source: &Connection,
+        peer: &Connection,
+        cx: &mut TestAppContext,
+    ) {
+        static NEXT_MARKER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let marker = json!({"type":"test_marker", "id": NEXT_MARKER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)});
+        source.send(&marker).unwrap();
+        let incoming = peer.incoming();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(message) = incoming.try_recv() {
+                if message == marker {
+                    break;
+                }
+                assert_ne!(message["type"], "machines", "unexpected refresh");
+                assert_ne!(message["type"], "first_host_apply", "promotion resent");
+            }
+            assert!(Instant::now() < deadline, "marker not received");
+            tick(cx);
+        }
+    }
+
     fn recovery_guarded(cx: &mut TestAppContext, before: u64) {
         cx.update(|cx| add_machine("me@known", "laptop", cx));
         assert_eq!(
@@ -1240,6 +1263,8 @@ mod host_role {
         let (connection, retired) = recovery_peer();
         cx.update(|cx| super::super::super::machines::reconnect(key, Some(connection), &hello, cx));
         let old = recovery_message(&retired, "first_host_resolve", cx);
+        let retired_source =
+            cx.update(|cx| super::super::super::machines::test_connection(key, cx));
         assert_eq!(old["key"], apply["key"]);
         assert_ne!(old["id"], apply["id"]);
         recovery_guarded(cx, before);
@@ -1254,10 +1279,20 @@ mod host_role {
         assert_ne!(resolve["id"], old["id"]);
         assert_eq!(host(cx).as_deref(), Some(key));
         recovery_guarded(cx, before);
+        recovery_message(&current, "machines", cx); // The host hello's initial request.
 
-        // The old transport can be closed as part of reconnect; a late reply
-        // on it must not authorize an add even if sending succeeds.
-        let _ = retired.send(&json!({"type":"first_host_result", "id":resolve["id"], "key":resolve["key"], "outcome":"applied"}));
+        // Deliver a complete matching result through the actual source gate,
+        // retaining the old connection even when reconnect closes its transport.
+        let current_source =
+            cx.update(|cx| super::super::super::machines::test_connection(key, cx));
+        let valid = json!({"type":"first_host_result", "id":resolve["id"], "key":resolve["key"], "outcome":"applied", "role":{"type":"machines","host":true,"hostMoved":null,"machines":[]}});
+        cx.update(|cx| {
+            super::super::super::machines::test_first_host_result(key, &retired_source, &valid, cx)
+        });
+        cx.update(|cx| super::super::super::machines::test_first_host_result(key, &current_source, &json!({"type":"first_host_result", "id":resolve["id"], "key":resolve["key"], "outcome":"unknown"}), cx));
+        recovery_guarded(cx, before);
+        assert!(saved(&scratch).is_empty());
+        assert_no_recovery_requests(&current_source, &current, cx);
         for response in [
             json!({"type":"first_host_result", "id":resolve["id"], "key":resolve["key"], "outcome":"unknown"}),
             json!({"type":"first_host_result", "id":resolve["id"], "key":resolve["key"], "outcome":"applied"}),
@@ -1367,6 +1402,85 @@ mod host_role {
     }
 
     #[gpui_kit::test]
+    fn windows_first_host_refreshes_after_applied(cx: &mut TestAppContext) {
+        for resolve in [false, true] {
+            let scratch = Scratch::new("windows-first-host-refresh");
+            start(&scratch, cx);
+            let key = remote_machines::THIS_MACHINE;
+            let hello =
+                json!({"type":"hello", "version":1, "os":"windows", "firstHostRecovery":true});
+            let (initial, _) = recorded();
+            let (connection, mut peer) = recovery_peer();
+            cx.update(|cx| {
+                super::super::super::serve_machine(
+                    Saved::this_machine(),
+                    initial,
+                    &hello,
+                    Vec::new(),
+                    cx,
+                );
+                super::super::super::machines::reconnect(key, Some(connection), &hello, cx);
+            });
+            save_machines(&scratch, &[]);
+            cx.update(|cx| make_host(key, cx)).unwrap();
+            let incoming = peer.incoming();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let apply = loop {
+                if let Ok(message) = incoming.try_recv()
+                    && message["type"] == "first_host_apply"
+                {
+                    break message;
+                }
+                assert!(Instant::now() < deadline);
+                tick(cx);
+            };
+            let request = if resolve {
+                let (connection, next) = recovery_peer();
+                cx.update(|cx| {
+                    super::super::super::machines::reconnect(key, Some(connection), &hello, cx)
+                });
+                peer = next;
+                recovery_message(&peer, "first_host_resolve", cx)
+            } else {
+                apply
+            };
+            let other = Other::new(&scratch, "refresh-far");
+            let far = Saved {
+                name: "far".into(),
+                host: "127.0.0.1".into(),
+                port: other.port,
+                fingerprint: other.host.identity().fingerprint(),
+            };
+            let list = json!({"type":"machines", "host":true, "hostMoved":null, "machines":[far]});
+            // FIFO on the peer delivers the early publication before the stale receipt.
+            peer.send(&list).unwrap();
+            peer.send(&json!({"type":"first_host_result", "id":request["id"], "key":request["key"], "outcome":"applied", "role":{"type":"machines", "host":true, "hostMoved":null, "machines":[]}})).unwrap();
+            // A second client edits the authoritative peer state before the refresh.
+            let mut state = vec![far.clone()];
+            state[0].name = "Far edited".into();
+            recovery_message(&peer, "machines", cx);
+            let current_source =
+                cx.update(|cx| super::super::super::machines::test_connection(key, cx));
+            assert_no_recovery_requests(&current_source, &peer, cx);
+            peer.send(&json!({"type":"machines", "host":true, "hostMoved":null, "machines":state}))
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while saved(&scratch).is_empty() {
+                tick(cx);
+                assert!(Instant::now() < deadline, "refreshed list not adopted");
+            }
+            let mut expected = far;
+            expected.name = "Far edited".into();
+            assert_eq!(saved(&scratch), vec![expected]);
+            assert_eq!(host(cx).as_deref(), Some(key));
+            assert_eq!(
+                std::fs::read_to_string(scratch.0.join("remote/machines-host")).unwrap(),
+                key
+            );
+        }
+    }
+
+    #[gpui_kit::test]
     fn windows_first_host_applied_non_host_snapshot_settles_attempt(cx: &mut TestAppContext) {
         let scratch = Scratch::new("windows-first-host-applied-non-host");
         start(&scratch, cx);
@@ -1393,6 +1507,7 @@ mod host_role {
         let resolve = recovery_message(&peer, "first_host_resolve", cx);
         assert_eq!(resolve["key"], apply["key"]);
         assert_eq!(host(cx).as_deref(), Some(key));
+        recovery_message(&peer, "machines", cx); // Host hello's initial list request.
         peer.send(&json!({"type":"first_host_result", "id":resolve["id"], "key":resolve["key"], "outcome":"applied", "role":{"type":"machines", "host":false, "hostMoved":null, "machines":[]}})).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -1408,11 +1523,12 @@ mod host_role {
         let incoming = peer.incoming();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            if let Ok(message) = incoming.try_recv()
-                && message["type"] == "first_host_apply"
-            {
-                assert_ne!(message["key"], apply["key"]);
-                break;
+            if let Ok(message) = incoming.try_recv() {
+                assert_ne!(message["type"], "machines", "non-host refreshed");
+                if message["type"] == "first_host_apply" {
+                    assert_ne!(message["key"], apply["key"]);
+                    break;
+                }
             }
             assert!(
                 Instant::now() < deadline,
@@ -1461,17 +1577,16 @@ mod host_role {
         });
         assert_eq!(host(cx), Some(other.fingerprint.clone()));
         let before = cx.update(|cx| get(cx).unwrap().adds());
-        peer.send(&json!({"type":"first_host_result", "id":resolve["id"], "key":resolve["key"], "outcome":"applied", "role":{"type":"machines", "host":true, "hostMoved":null, "machines":[]}})).unwrap();
-        for _ in 0..50 {
-            tick(cx);
-        }
+        let source = cx.update(|cx| super::super::super::machines::test_connection(key, cx));
+        let result = json!({"type":"first_host_result", "id":resolve["id"], "key":resolve["key"], "outcome":"applied", "role":{"type":"machines", "host":true, "hostMoved":null, "machines":[]}});
+        cx.update(|cx| {
+            super::super::super::machines::test_first_host_result(key, &source, &result, cx)
+        });
         recovery_guarded(cx, before);
         assert!(cx.update(|cx| make_host(key, cx)).is_err());
         assert_eq!(host(cx), Some(other.fingerprint.clone()));
         assert_eq!(saved(&scratch), vec![other]);
-        while let Ok(message) = peer.incoming().try_recv() {
-            assert_ne!(message["type"], "first_host_apply", "promotion resent");
-        }
+        assert_no_recovery_requests(&source, &peer, cx);
     }
 
     #[gpui_kit::test]
@@ -1508,6 +1623,21 @@ mod host_role {
                 Instant::now() < deadline,
                 "cancellation did not allow retry"
             );
+        }
+        let incoming = peer.incoming();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(message) = incoming.try_recv() {
+                assert_ne!(message["type"], "machines", "cancelled attempt refreshed");
+                if message["type"] == "first_host_apply" {
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no new promotion after cancellation"
+            );
+            tick(cx);
         }
         assert!(saved(&scratch).is_empty());
     }
