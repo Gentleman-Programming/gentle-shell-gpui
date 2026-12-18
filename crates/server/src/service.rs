@@ -107,9 +107,9 @@ pub fn start(paths: &Paths, options: &Options) -> Result<bool> {
 /// `stop` returns, what `options` give is saved again over what `web.json`
 /// says then: the switch only with `--web`, the proxy settings only when
 /// given; what they leave out stays as the stopped server last saved it.
-/// When it needs something from `web.json` then and can't read it, or its
-/// proxy settings can't be used, it fails saying the server was stopped,
-/// and leaves the file as it is.
+/// When it needs something from `web.json` then and can't read it, it is
+/// gone, or its proxy settings can't be used, it fails saying the server was
+/// stopped, and leaves the file as it is.
 fn save_web_options(
     paths: &Paths,
     options: &Options,
@@ -141,11 +141,15 @@ fn save_web_options(
     stop()?;
     // The stopped server could write `web.json` until it was gone (a change
     // from Desktop): what was given wins over it, the rest stays. What it
-    // leaves out is not made up when `web.json` can't be read then.
+    // leaves out is not made up when `web.json` can't be read then, nor when
+    // it is gone: the save above wrote it, so something removed it.
     let (switch, proxy) = match (on, given) {
         (Some(switch), Some(proxy)) => (switch, proxy),
         (on, given) => {
-            let (switch, saved) = web::read_settings(&file, web::DEFAULT_PORT);
+            let (switch, mut saved) = web::read_settings(&file, web::DEFAULT_PORT);
+            if matches!(file.try_exists(), Ok(false)) {
+                saved = Err("it is gone".into());
+            }
             let proxy = saved.map_err(|why| {
                 anyhow!(
                     "stopped any server running here, but could not read the phone access \
@@ -1068,12 +1072,33 @@ mod tests {
             );
             assert_eq!(std::fs::read_to_string(&file).unwrap(), written);
         }
+        // `web.json` removed while the server stopped (install's first save
+        // wrote it): what install wasn't given isn't made up from defaults.
+        for options in [&proxy_only, &Options::parse(&["--web".into()]).unwrap()] {
+            crate::web::write_settings(&file, off, &Default::default()).unwrap();
+            let failed =
+                save_web_options(&paths, options, || Ok(std::fs::remove_file(&file)?)).unwrap_err();
+            let why = format!("{failed:#}");
+            assert!(
+                why.starts_with(
+                    "stopped any server running here, but could not read the phone access \
+                     settings saved in "
+                ) && why.ends_with(": it is gone"),
+                "{why}"
+            );
+            assert!(!file.exists());
+        }
         // Given both the switch and the proxy settings, nothing is read.
-        save_web_options(&paths, &given, || Ok(std::fs::write(&file, "{not json")?)).unwrap();
-        assert_eq!(
-            crate::web::read_settings(&file, crate::web::DEFAULT_PORT),
-            (on, Ok(given.proxy.clone().unwrap()))
-        );
+        for stop in [
+            &(|| Ok(std::fs::write(&file, "{not json")?)) as &dyn Fn() -> Result<()>,
+            &|| Ok(std::fs::remove_file(&file)?),
+        ] {
+            save_web_options(&paths, &given, stop).unwrap();
+            assert_eq!(
+                crate::web::read_settings(&file, crate::web::DEFAULT_PORT),
+                (on, Ok(given.proxy.clone().unwrap()))
+            );
+        }
         // `web.json` can't be written once the server stopped.
         let unwritable = || {
             std::fs::remove_file(&file)?;
