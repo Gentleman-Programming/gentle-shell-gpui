@@ -10,6 +10,7 @@
 pub mod activity;
 pub mod avatar;
 pub mod commit;
+pub mod github;
 pub mod log;
 pub mod ops;
 pub mod refs;

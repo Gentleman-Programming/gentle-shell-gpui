@@ -1,0 +1,593 @@
+//! The GitHub panel's models and the parsers for what the `gh` CLI prints:
+//! the repository slug a git remote points at, open issues, open pull
+//! requests and recent workflow runs. The app runs `gh`; this module only
+//! reads its JSON output.
+
+use std::fmt;
+
+use serde_json::{Map, Value};
+
+/// A GitHub repository as `owner/name`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RepoSlug {
+    pub owner: String,
+    pub name: String,
+}
+
+impl fmt::Display for RepoSlug {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.owner, self.name)
+    }
+}
+
+/// The prefixes a GitHub remote URL is written with.
+const GITHUB_PREFIXES: [&str; 3] = [
+    "https://github.com/",
+    "ssh://git@github.com/",
+    "git@github.com:",
+];
+
+/// The GitHub repository a git remote URL points at: `https://github.com/o/r`,
+/// `git@github.com:o/r` or `ssh://git@github.com/o/r`, with or without a
+/// trailing `.git` or slash. `None` for any other host or path shape.
+pub fn repo_from_remote(remote: &str) -> Option<RepoSlug> {
+    let path = GITHUB_PREFIXES
+        .iter()
+        .find_map(|prefix| remote.strip_prefix(prefix))?;
+    let path = path.strip_suffix('/').unwrap_or(path);
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let (owner, name) = path.split_once('/')?;
+    if owner.is_empty() || name.is_empty() || name.contains('/') {
+        return None;
+    }
+    Some(RepoSlug {
+        owner: owner.to_string(),
+        name: name.to_string(),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Issue {
+    pub number: u64,
+    pub title: String,
+    pub author: String,
+    pub labels: Vec<String>,
+    pub updated_at: String,
+}
+
+/// Parse `gh issue list --json number,title,author,labels,updatedAt`.
+pub fn parse_issues(json: &str) -> Result<Vec<Issue>, String> {
+    objects(json, "issue")?
+        .into_iter()
+        .map(|issue| {
+            Ok(Issue {
+                number: number(&issue, "issue")?,
+                title: text(&issue, "title"),
+                author: author(&issue),
+                labels: labels(&issue),
+                updated_at: text(&issue, "updatedAt"),
+            })
+        })
+        .collect()
+}
+
+fn labels(issue: &Map<String, Value>) -> Vec<String> {
+    issue
+        .get("labels")
+        .and_then(Value::as_array)
+        .map(|labels| {
+            labels
+                .iter()
+                .filter_map(|label| label.get("name").and_then(Value::as_str))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChecksSummary {
+    pub passing: u32,
+    pub failing: u32,
+    pub pending: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PullRequest {
+    pub number: u64,
+    pub title: String,
+    pub branch: String,
+    pub author: String,
+    pub draft: bool,
+    pub review_decision: String,
+    pub checks: ChecksSummary,
+    pub updated_at: String,
+}
+
+/// Parse `gh pr list --json number,title,headRefName,author,isDraft,reviewDecision,statusCheckRollup,updatedAt`.
+pub fn parse_pull_requests(json: &str) -> Result<Vec<PullRequest>, String> {
+    objects(json, "pull request")?
+        .into_iter()
+        .map(|pull| {
+            Ok(PullRequest {
+                number: number(&pull, "pull request")?,
+                title: text(&pull, "title"),
+                branch: text(&pull, "headRefName"),
+                author: author(&pull),
+                draft: pull
+                    .get("isDraft")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                review_decision: text(&pull, "reviewDecision"),
+                checks: checks_summary(pull.get("statusCheckRollup")),
+                updated_at: text(&pull, "updatedAt"),
+            })
+        })
+        .collect()
+}
+
+enum Verdict {
+    Passing,
+    Failing,
+    Pending,
+}
+
+/// The checks a pull request's `statusCheckRollup` carries: a `CheckRun`
+/// reports a `conclusion`, a `StatusContext` a `state`.
+fn checks_summary(rollup: Option<&Value>) -> ChecksSummary {
+    let mut summary = ChecksSummary {
+        passing: 0,
+        failing: 0,
+        pending: 0,
+    };
+    let entries = rollup
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    for entry in entries.iter().filter(|entry| entry.is_object()) {
+        let verdict = if entry.get("conclusion").is_some() {
+            check_run(
+                entry
+                    .get("conclusion")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            )
+        } else {
+            status_context(
+                entry
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            )
+        };
+        match verdict {
+            Verdict::Passing => summary.passing += 1,
+            Verdict::Failing => summary.failing += 1,
+            Verdict::Pending => summary.pending += 1,
+        }
+    }
+    summary
+}
+
+fn check_run(conclusion: &str) -> Verdict {
+    match conclusion {
+        "SUCCESS" | "NEUTRAL" | "SKIPPED" => Verdict::Passing,
+        "FAILURE" | "CANCELLED" | "TIMED_OUT" | "ACTION_REQUIRED" | "STARTUP_FAILURE" => {
+            Verdict::Failing
+        }
+        _ => Verdict::Pending,
+    }
+}
+
+fn status_context(state: &str) -> Verdict {
+    match state {
+        "SUCCESS" => Verdict::Passing,
+        "FAILURE" | "ERROR" => Verdict::Failing,
+        _ => Verdict::Pending,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkflowRun {
+    pub workflow: String,
+    pub title: String,
+    pub branch: String,
+    pub status: String,
+    pub conclusion: String,
+    pub updated_at: String,
+}
+
+/// Parse `gh run list --json workflowName,displayTitle,headBranch,status,conclusion,updatedAt`.
+pub fn parse_runs(json: &str) -> Result<Vec<WorkflowRun>, String> {
+    objects(json, "run")?
+        .into_iter()
+        .map(|run| {
+            let workflow =
+                workflow_name(&run).ok_or_else(|| "run without a workflow".to_string())?;
+            Ok(WorkflowRun {
+                workflow,
+                title: text(&run, "displayTitle"),
+                branch: text(&run, "headBranch"),
+                status: text(&run, "status"),
+                conclusion: text(&run, "conclusion"),
+                updated_at: text(&run, "updatedAt"),
+            })
+        })
+        .collect()
+}
+
+/// `workflowName`, falling back to `name` for an older `gh`.
+fn workflow_name(run: &Map<String, Value>) -> Option<String> {
+    ["workflowName", "name"]
+        .iter()
+        .find_map(|key| run.get(*key).and_then(Value::as_str))
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+}
+
+fn objects(json: &str, what: &str) -> Result<Vec<Map<String, Value>>, String> {
+    let value: Value = serde_json::from_str(json).map_err(|_| "invalid JSON".to_string())?;
+    match value {
+        Value::Array(items) => items
+            .into_iter()
+            .map(|item| match item {
+                Value::Object(object) => Ok(object),
+                _ => Err(format!("{what} entry is not an object")),
+            })
+            .collect(),
+        _ => Err("expected a JSON array".to_string()),
+    }
+}
+
+fn text(object: &Map<String, Value>, key: &str) -> String {
+    object
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn number(object: &Map<String, Value>, what: &str) -> Result<u64, String> {
+    object
+        .get("number")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| format!("{what} without a number"))
+}
+
+fn author(object: &Map<String, Value>) -> String {
+    object
+        .get("author")
+        .and_then(|author| author.get("login"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ChecksSummary, Issue, PullRequest, RepoSlug, WorkflowRun, parse_issues,
+        parse_pull_requests, parse_runs, repo_from_remote,
+    };
+
+    fn slug(owner: &str, name: &str) -> Option<RepoSlug> {
+        Some(RepoSlug {
+            owner: owner.to_string(),
+            name: name.to_string(),
+        })
+    }
+
+    #[test]
+    fn a_github_remote_names_its_repository() {
+        assert_eq!(repo_from_remote("https://github.com/o/r"), slug("o", "r"));
+        assert_eq!(
+            repo_from_remote("https://github.com/o/r.git"),
+            slug("o", "r")
+        );
+        assert_eq!(repo_from_remote("https://github.com/o/r/"), slug("o", "r"));
+        assert_eq!(
+            repo_from_remote("https://github.com/o/r.git/"),
+            slug("o", "r")
+        );
+        assert_eq!(repo_from_remote("git@github.com:o/r"), slug("o", "r"));
+        assert_eq!(repo_from_remote("git@github.com:o/r.git"), slug("o", "r"));
+        assert_eq!(repo_from_remote("ssh://git@github.com/o/r"), slug("o", "r"));
+        assert_eq!(
+            repo_from_remote("ssh://git@github.com/o/r.git"),
+            slug("o", "r")
+        );
+        assert_eq!(
+            repo_from_remote("ssh://git@github.com/o/r/"),
+            slug("o", "r")
+        );
+    }
+
+    #[test]
+    fn the_slug_prints_owner_and_name() {
+        assert_eq!(slug("o", "r").unwrap().to_string(), "o/r");
+    }
+
+    #[test]
+    fn other_hosts_paths_and_garbage_are_not_github() {
+        for remote in [
+            "",
+            "not a url",
+            "https://gitlab.com/o/r",
+            "https://gitlab.com/o/r.git",
+            "git@gitlab.com:o/r.git",
+            "ssh://git@gitlab.com/o/r",
+            "https://github.com/",
+            "https://github.com/owner-only",
+            "https://github.com/o/r/extra",
+            "git@github.com:o/r/extra",
+            "https://github.com/o",
+            "/local/path/repo",
+            "git@github.com:o/.git",
+            "https://github.com//r",
+            "https://notgithub.com/o/r",
+        ] {
+            assert_eq!(repo_from_remote(remote), None, "{remote}");
+        }
+    }
+
+    #[test]
+    fn an_issue_payload_becomes_issues() {
+        let json = r#"[
+            {
+                "number": 12,
+                "title": "Fix the login screen",
+                "author": { "login": "ana" },
+                "labels": [ { "name": "bug" }, { "name": "ui" } ],
+                "updatedAt": "2024-05-01T10:00:00Z"
+            },
+            {
+                "number": 13,
+                "title": "Add the panel",
+                "author": { "login": "bo" },
+                "labels": [],
+                "updatedAt": "2024-05-02T11:30:00Z"
+            }
+        ]"#;
+        assert_eq!(
+            parse_issues(json),
+            Ok(vec![
+                Issue {
+                    number: 12,
+                    title: "Fix the login screen".to_string(),
+                    author: "ana".to_string(),
+                    labels: vec!["bug".to_string(), "ui".to_string()],
+                    updated_at: "2024-05-01T10:00:00Z".to_string(),
+                },
+                Issue {
+                    number: 13,
+                    title: "Add the panel".to_string(),
+                    author: "bo".to_string(),
+                    labels: Vec::new(),
+                    updated_at: "2024-05-02T11:30:00Z".to_string(),
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn an_empty_issue_list_is_empty() {
+        assert_eq!(parse_issues("[]"), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn issues_tolerate_missing_optional_fields() {
+        let json = r#"[
+            { "number": 7, "title": "Bare" }
+        ]"#;
+        assert_eq!(
+            parse_issues(json),
+            Ok(vec![Issue {
+                number: 7,
+                title: "Bare".to_string(),
+                author: String::new(),
+                labels: Vec::new(),
+                updated_at: String::new(),
+            }])
+        );
+    }
+
+    #[test]
+    fn a_pull_request_payload_becomes_pull_requests() {
+        let json = r#"[
+            {
+                "number": 33,
+                "title": "Add the GitHub panel",
+                "headRefName": "feat/1404-github-panel",
+                "author": { "login": "ana" },
+                "isDraft": true,
+                "reviewDecision": "APPROVED",
+                "statusCheckRollup": [
+                    { "__typename": "CheckRun", "conclusion": "SUCCESS" },
+                    { "__typename": "CheckRun", "conclusion": "NEUTRAL" },
+                    { "__typename": "CheckRun", "conclusion": "SKIPPED" },
+                    { "__typename": "CheckRun", "conclusion": "FAILURE" },
+                    { "__typename": "CheckRun", "conclusion": "CANCELLED" },
+                    { "__typename": "CheckRun", "conclusion": "TIMED_OUT" },
+                    { "__typename": "CheckRun", "conclusion": "ACTION_REQUIRED" },
+                    { "__typename": "CheckRun", "conclusion": "STARTUP_FAILURE" },
+                    { "__typename": "CheckRun", "conclusion": null, "status": "IN_PROGRESS" },
+                    { "__typename": "CheckRun", "conclusion": "" },
+                    { "__typename": "StatusContext", "state": "SUCCESS" },
+                    { "__typename": "StatusContext", "state": "FAILURE" },
+                    { "__typename": "StatusContext", "state": "ERROR" },
+                    { "__typename": "StatusContext", "state": "PENDING" }
+                ],
+                "updatedAt": "2024-05-03T09:15:00Z"
+            }
+        ]"#;
+        assert_eq!(
+            parse_pull_requests(json),
+            Ok(vec![PullRequest {
+                number: 33,
+                title: "Add the GitHub panel".to_string(),
+                branch: "feat/1404-github-panel".to_string(),
+                author: "ana".to_string(),
+                draft: true,
+                review_decision: "APPROVED".to_string(),
+                checks: ChecksSummary {
+                    passing: 4,
+                    failing: 7,
+                    pending: 3,
+                },
+                updated_at: "2024-05-03T09:15:00Z".to_string(),
+            }])
+        );
+    }
+
+    #[test]
+    fn an_empty_pull_request_list_is_empty() {
+        assert_eq!(parse_pull_requests("[]"), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn pull_requests_tolerate_missing_optional_fields() {
+        let json = r#"[
+            {
+                "number": 34,
+                "title": "No checks yet",
+                "headRefName": "fix/34",
+                "isDraft": false,
+                "reviewDecision": null,
+                "statusCheckRollup": []
+            },
+            {
+                "number": 35,
+                "title": "Bare"
+            }
+        ]"#;
+        assert_eq!(
+            parse_pull_requests(json),
+            Ok(vec![
+                PullRequest {
+                    number: 34,
+                    title: "No checks yet".to_string(),
+                    branch: "fix/34".to_string(),
+                    author: String::new(),
+                    draft: false,
+                    review_decision: String::new(),
+                    checks: ChecksSummary {
+                        passing: 0,
+                        failing: 0,
+                        pending: 0,
+                    },
+                    updated_at: String::new(),
+                },
+                PullRequest {
+                    number: 35,
+                    title: "Bare".to_string(),
+                    branch: String::new(),
+                    author: String::new(),
+                    draft: false,
+                    review_decision: String::new(),
+                    checks: ChecksSummary {
+                        passing: 0,
+                        failing: 0,
+                        pending: 0,
+                    },
+                    updated_at: String::new(),
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn a_run_payload_becomes_runs() {
+        let json = r#"[
+            {
+                "workflowName": "CI",
+                "displayTitle": "Fix the login screen",
+                "headBranch": "main",
+                "status": "completed",
+                "conclusion": null,
+                "updatedAt": "2024-05-04T08:00:00Z"
+            },
+            {
+                "workflowName": "Release",
+                "displayTitle": "Publish 1.2.3",
+                "headBranch": "release/1.2.3",
+                "status": "completed",
+                "conclusion": "SUCCESS",
+                "updatedAt": "2024-05-04T09:00:00Z"
+            }
+        ]"#;
+        assert_eq!(
+            parse_runs(json),
+            Ok(vec![
+                WorkflowRun {
+                    workflow: "CI".to_string(),
+                    title: "Fix the login screen".to_string(),
+                    branch: "main".to_string(),
+                    status: "completed".to_string(),
+                    conclusion: String::new(),
+                    updated_at: "2024-05-04T08:00:00Z".to_string(),
+                },
+                WorkflowRun {
+                    workflow: "Release".to_string(),
+                    title: "Publish 1.2.3".to_string(),
+                    branch: "release/1.2.3".to_string(),
+                    status: "completed".to_string(),
+                    conclusion: "SUCCESS".to_string(),
+                    updated_at: "2024-05-04T09:00:00Z".to_string(),
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn an_empty_run_list_is_empty() {
+        assert_eq!(parse_runs("[]"), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn runs_tolerate_missing_optional_fields() {
+        let json = r#"[
+            {
+                "name": "CI",
+                "displayTitle": "Older gh",
+                "headBranch": "main",
+                "status": "in_progress"
+            },
+            {
+                "workflowName": "Deploy",
+                "displayTitle": "Bare"
+            }
+        ]"#;
+        assert_eq!(
+            parse_runs(json),
+            Ok(vec![
+                WorkflowRun {
+                    workflow: "CI".to_string(),
+                    title: "Older gh".to_string(),
+                    branch: "main".to_string(),
+                    status: "in_progress".to_string(),
+                    conclusion: String::new(),
+                    updated_at: String::new(),
+                },
+                WorkflowRun {
+                    workflow: "Deploy".to_string(),
+                    title: "Bare".to_string(),
+                    branch: String::new(),
+                    status: String::new(),
+                    conclusion: String::new(),
+                    updated_at: String::new(),
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn malformed_json_and_wrong_shapes_are_errors() {
+        for bad in ["", "{", "not json", "{}", "\"text\"", "42", "[1]", "[{}]"] {
+            assert!(parse_issues(bad).is_err(), "issues {bad}");
+            assert!(parse_pull_requests(bad).is_err(), "pulls {bad}");
+            assert!(parse_runs(bad).is_err(), "runs {bad}");
+        }
+        assert!(parse_issues("[{\"title\":\"no number\"}]").is_err());
+        assert!(parse_pull_requests("[{\"title\":\"no number\"}]").is_err());
+    }
+}
