@@ -1520,6 +1520,22 @@ test('Show earlier messages loads the whole conversation on a second stream; wha
   assert.equal(wholeStream(sources).length, 1);
 });
 
+test('the whole conversation taking over clears a drop the shorter stream reported meanwhile', async (t) => {
+  const { root, stream, sources, view } = conversationOf(t, { id: 's2', state: 'idle', title: 'Long', cwd: '/work/x' });
+  stream.fire('snapshot', trimmed);
+  await settle();
+  await earlierButton(root).click();
+  await settle();
+  const [whole] = wholeStream(sources);
+  // The whole stream comes up before the shown one drops: not live yet, its open says nothing.
+  whole.fire('open');
+  stream.fire('error');
+  assert.equal(view.streamDown(), true, 'the shown stream dropped');
+  whole.fire('snapshot', { messages: [...older, ...latest], state: { isStreaming: false }, questions: [] });
+  await settle();
+  assert.equal(view.streamDown(), false, 'the stream that took over is up');
+});
+
 test('after Show earlier messages the reader stays where the shorter conversation began', async (t) => {
   const { root, stream, sources } = conversationOf(t, { id: 's2', state: 'idle', title: 'Long', cwd: '/work/x' });
   stream.fire('snapshot', trimmed);

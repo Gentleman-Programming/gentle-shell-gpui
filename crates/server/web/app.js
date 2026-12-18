@@ -2321,6 +2321,11 @@ export function conversation(machineId, sessionId) {
           live.close();
           live = self;
           whole = null;
+          // Its snapshot came: this stream is up, whatever the one it
+          // replaces last said.
+          c.linked = true;
+          c.refusals = 0;
+          showBanner();
         }
         if (self !== live) return;
         loadSnapshot(snap, anchorAt);
