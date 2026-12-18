@@ -338,7 +338,7 @@ fn phone_target(cx: &App) -> Option<String> {
         return None;
     }
     let web = state.web().filter(|web| web.on && web.error.is_none())?;
-    Some(format!("http://127.0.0.1:{}/{}", web.port, web.prefix))
+    Some(remote::web_serve_target(web))
 }
 
 pub(super) struct RemoteUi {

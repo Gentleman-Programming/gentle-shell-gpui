@@ -604,15 +604,22 @@ pub fn web_proxy_from_text(
     Ok(proxy)
 }
 
-/// The address the proxy must forward to while phone access serves:
-/// the bind address (loopback by default) and port, then the secret path.
-pub fn web_forward_url(web: &wire::WebStatus) -> String {
+/// Where phone access listens while it serves, for `tailscale serve`: the
+/// bind address (`127.0.0.1` by default, IPv6 bracketed) and port, then
+/// the secret path, without a trailing slash.
+pub fn web_serve_target(web: &wire::WebStatus) -> String {
     let address = match web.proxy.bind {
         None => "127.0.0.1".to_string(),
         Some(std::net::IpAddr::V6(bind)) => format!("[{bind}]"),
         Some(bind) => bind.to_string(),
     };
-    format!("http://{address}:{}/{}/", web.port, web.prefix)
+    format!("http://{address}:{}/{}", web.port, web.prefix)
+}
+
+/// The address the proxy must forward to while phone access serves:
+/// [`web_serve_target`] with a trailing slash.
+pub fn web_forward_url(web: &wire::WebStatus) -> String {
+    format!("{}/", web_serve_target(web))
 }
 
 /// The address the proxy serves it at, when it has a public host.

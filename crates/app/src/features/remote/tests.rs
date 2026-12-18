@@ -11,7 +11,7 @@ use serde_json::json;
 // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
 use super::{
     KEY, decide, get, heard_from_this_machine, listening, load, set, test_notify,
-    this_machine_lost, web_forward_url, web_proxy_from_text, web_public_url,
+    this_machine_lost, web_forward_url, web_proxy_from_text, web_public_url, web_serve_target,
 };
 use crate::shared::themes;
 
@@ -159,6 +159,28 @@ fn the_proxy_is_told_where_to_forward_and_where_the_phone_opens() {
     );
     web.proxy = web_proxy_from_text("fd00::5", "fd00::/8", "X-User", "me", "").unwrap();
     assert_eq!(web_forward_url(&web), "http://[fd00::5]:8123/secret/");
+}
+
+/// `tailscale serve` is told the bind address too, so it reaches the
+/// listener wherever it listens: the address the proxy forwards to.
+#[test]
+fn tailscale_serve_targets_the_address_phone_access_listens_on() {
+    let mut web = wire::WebStatus {
+        on: true,
+        port: 47472,
+        error: None,
+        prefix: "secret".into(),
+        proxy: Default::default(),
+    };
+    assert_eq!(web_serve_target(&web), "http://127.0.0.1:47472/secret");
+    web.proxy = web_proxy_from_text("192.168.1.10", "10.0.0.0/8", "X-User", "me", "").unwrap();
+    assert_eq!(web_serve_target(&web), "http://192.168.1.10:47472/secret");
+    web.proxy = web_proxy_from_text("::1", "", "", "", "").unwrap();
+    assert_eq!(web_serve_target(&web), "http://[::1]:47472/secret");
+    assert_eq!(
+        web_forward_url(&web),
+        format!("{}/", web_serve_target(&web))
+    );
 }
 
 /// The relay tags the generative UI's events and routes their outcome by
