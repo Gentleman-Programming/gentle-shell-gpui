@@ -4752,6 +4752,7 @@ mod tests {
                 cwd: String::new(),
                 session_file: None,
                 launch: None,
+                label: None,
                 bot_id: None,
                 hibernated: true,
             },
