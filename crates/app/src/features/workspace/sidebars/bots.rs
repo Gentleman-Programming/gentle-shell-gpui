@@ -1417,6 +1417,7 @@ mod tests {
     }
 
     /// The next request of `kind` the server gets; others are passed over.
+    #[track_caller]
     fn next_of(cx: &mut VisualTestContext, relay: &Connection, kind: &str) -> Value {
         loop {
             let record = next_record(cx, relay);
@@ -1445,6 +1446,7 @@ mod tests {
         cx.debug_bounds(sel(selector.into())).is_some()
     }
 
+    #[track_caller]
     fn click(cx: &mut VisualTestContext, selector: &str) {
         let selector = sel(selector.into());
         redraw_until(cx, |cx| cx.debug_bounds(selector).is_some());
@@ -1519,6 +1521,7 @@ mod tests {
 
     /// `bots` listed on the machine whose server is `relay`, their rows
     /// drawn.
+    #[track_caller]
     fn listed(
         cx: &mut VisualTestContext,
         relay: &Connection,
@@ -1536,6 +1539,7 @@ mod tests {
 
     /// Open `bot` of `target`, answering its first read and the one opening
     /// it makes with `records` and `runs`.
+    #[track_caller]
     fn expand(
         cx: &mut VisualTestContext,
         relay: &Connection,
@@ -1588,6 +1592,7 @@ mod tests {
 
     /// `sessions` listed by the server at `relay`, the window drawn with
     /// them (they move the rows below them).
+    #[track_caller]
     fn sessions(
         cx: &mut VisualTestContext,
         relay: &Connection,
@@ -2268,6 +2273,7 @@ mod tests {
     }
 
     /// Bot `bot`'s settings sheet of `target`, opened from its row's gear.
+    #[track_caller]
     fn open_sheet(cx: &mut VisualTestContext, target: &str, bot: &str) {
         let at = cx
             .debug_bounds(sel(format!("bot-{target}-{bot}")))
@@ -2365,6 +2371,7 @@ mod tests {
     }
 
     /// Confirm the deletion of `bot` from its sheet.
+    #[track_caller]
     fn confirm_deletion(cx: &mut VisualTestContext, target: &str, bot: &str) {
         open_sheet(cx, target, bot);
         redraw_until(cx, |cx| drawn(cx, "bot-sheet-delete"));

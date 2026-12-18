@@ -582,6 +582,18 @@ fn desktop_requests(played: &Played) -> Vec<Value> {
         .collect()
 }
 
+/// How many `get_config` reads the tab sent from message `from` on.
+fn config_reads(played: &Played, from: usize) -> usize {
+    played.sent[from..]
+        .iter()
+        .filter(|message| message["type"] == "desktop")
+        .filter(|message| {
+            serde_json::from_str::<Value>(message["payload"].as_str().unwrap()).unwrap()["method"]
+                == "get_config"
+        })
+        .count()
+}
+
 /// A Gentle Shell there that serves its config but can't apply a profile:
 /// Make default says so, naming the machine, and never writes this
 /// computer's files for it.
@@ -650,11 +662,19 @@ fn refused_once<'a>(
 ) -> (Entity<ProfilesView>, impl Fn(&Value) -> Vec<Value> + 'a) {
     let studio = move |message: &Value| studio_answering(true, refuses.get(), message);
     played.play(view, cx, &studio, connected(view));
+    let opened = played.sent.len();
     let screen = profiles(view, cx);
     played.play(view, cx, &studio, listing(&screen));
+    let listed = config_reads(played, opened);
     refuses.set(true);
+    let pressed = played.sent.len();
     screen.update(cx, |screen, cx| screen.press_refresh(cx));
-    played.play(view, cx, &studio, failed(&screen));
+    // The refresh sends its reads one at a time and the screen says why at
+    // the first refusal: wait for every read the listing made, so none is
+    // still on its way once this returns.
+    played.play(view, cx, &studio, |played, cx| {
+        config_reads(played, pressed) >= listed && failed(&screen)(played, cx)
+    });
     screen.read_with(cx, |screen, _| {
         assert!(!screen.on_rpc());
         assert!(!screen.on_this_computers_files());
