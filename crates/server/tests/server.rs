@@ -8912,6 +8912,61 @@ fn a_get_messages_that_wakes_a_paged_session_answers_with_its_page() {
     );
 }
 
+/// A wake whose new agent can't be read for a snapshot (its `get_state`
+/// fails) sends no made-up snapshot: the client keeps following, and the
+/// waking prompt is answered once, as the agent answered it (#1173).
+#[test]
+fn a_wake_whose_snapshot_fails_answers_the_waking_request_once() {
+    let scratch = Scratch::new("hib-unread");
+    let client = scratch.client();
+    let cwd = scratch.project().join("project");
+    let session = open_for_sweep(&client, &cwd);
+    attach_for_sweep(&client, &session);
+    client
+        .send(&relay::request(
+            &session,
+            "p1",
+            json!({"type": "prompt", "message": "hi"}),
+        ))
+        .unwrap();
+    next(&client, "response");
+    waiting_for_its_file(&scratch);
+    quiet();
+    hibernated(&client, &session);
+    std::fs::write(state_dir(&scratch).join("no-state"), b"").unwrap();
+
+    let prompt = |id: &str| relay::request(&session, id, json!({"type": "prompt", "message": id}));
+    client.send(&prompt("p2")).unwrap();
+    let mut seen = Vec::new();
+    loop {
+        let message = plain::first_message(&client, Duration::from_secs(10)).expect("no answer");
+        let answered = message["type"] == "response" && message["id"] == "p2";
+        seen.push(message);
+        if answered {
+            break;
+        }
+    }
+    assert!(
+        !seen
+            .iter()
+            .any(|m| m["type"] == "snapshot" || m["type"] == "detached"),
+        "{seen:?}"
+    );
+    // Still following: the next request is answered too, and p2 never again.
+    client.send(&prompt("p3")).unwrap();
+    let mut after = Vec::new();
+    loop {
+        let message = plain::first_message(&client, Duration::from_secs(10)).expect("no p3");
+        let answered = message["type"] == "response" && message["id"] == "p3";
+        after.push(message);
+        if answered {
+            break;
+        }
+    }
+    assert!(!after.iter().any(|m| m["id"] == "p2"), "{after:?}");
+    assert_eq!(agents_started(&scratch).len(), 2);
+}
+
 fn client_with_production_idle_floor(scratch: &Scratch) -> Connection {
     let mut command = scratch.command("stdio");
     command.env_remove("GENTLE_SHELL_SERVER_TEST_IDLE_FLOOR_SECS");

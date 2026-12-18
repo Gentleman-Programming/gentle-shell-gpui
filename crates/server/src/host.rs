@@ -4289,11 +4289,13 @@ impl Forwarder {
             let answers = |id: &str| record["type"] == "response" && record["id"] == id;
             match &conversation {
                 None if answers(messages) => {
+                    // A failed answer, or one with no conversation, is none.
                     conversation = Some(
-                        record
-                            .pointer_mut("/data/messages")
-                            .map(Value::take)
-                            .unwrap_or_default(),
+                        (record["success"] == true)
+                            .then(|| record.pointer_mut("/data/messages"))
+                            .flatten()
+                            .filter(|messages| messages.is_array())
+                            .map(Value::take),
                     );
                 }
                 None if is_question(&record) => questions.push(record),
@@ -4302,7 +4304,23 @@ impl Forwarder {
                 }
                 None if record["type"] != "response" => {}
                 Some(_) if answers(state) => {
-                    let mut conversation = conversation.take().unwrap();
+                    let read = record["success"] == true && record["data"].is_object();
+                    let conversation = conversation.take().flatten().filter(|_| read);
+                    // A wake pages with a serial drawn after the attachment's.
+                    let woke = refresh != self.tag;
+                    if conversation.is_none() && woke {
+                        // The new agent could not be read: no made-up
+                        // snapshot replaces the conversation the client
+                        // shows. It follows the agent from here, so the
+                        // request that woke it is answered once, as the
+                        // agent answers it, and never sent again.
+                        eprintln!("session {}: no snapshot for a wake", self.session);
+                        for record in held {
+                            self.forward(record)?;
+                        }
+                        return Ok(());
+                    }
+                    let mut conversation = conversation.unwrap_or_default();
                     self.keep_large_images(&mut conversation);
                     let mut snapshot = wire::snapshot(
                         &self.session,
