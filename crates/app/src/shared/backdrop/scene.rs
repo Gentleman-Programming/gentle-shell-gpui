@@ -18,7 +18,7 @@ const KIT: &str = include_str!("kit.js");
 /// Numbers per drawing command in a frame (`op` and up to 9 arguments).
 pub const STRIDE: usize = 10;
 /// How long one frame of the scene may compute.
-const FRAME_BUDGET: Duration = Duration::from_millis(250);
+const FRAME_BUDGET: Duration = Duration::from_millis(500);
 /// Memory for the whole JS runtime.
 const MEMORY_LIMIT: usize = 64 << 20;
 /// The most shapes a frame keeps; the rest aren't drawn. The window paints
@@ -31,7 +31,7 @@ const MAX_POINTS: usize = 1 << 17;
 /// The longest a frame shows. A scene that costs more than its share of the
 /// CPU draws less often instead, down to this: even a frame at the
 /// `FRAME_BUDGET` then takes at most an eighth of a core.
-const SLOWEST: Duration = Duration::from_secs(2);
+const SLOWEST: Duration = Duration::from_secs(4);
 /// How long before a frame is due its turn starts: the display shows a
 /// frame at its next refresh, so asking a little early lands on the refresh
 /// that is due instead of the one after it. At most a sixteenth of the
@@ -60,6 +60,7 @@ pub struct Frame {
     pub patches: Vec<super::effects::Patch>,
     pub size: (f32, f32),
     pub follows: bool,
+    rosefall: bool,
     pub at: Instant,
 }
 
@@ -111,21 +112,29 @@ pub fn tween(from: &Frame, to: &Frame, u: f32) -> Frame {
             }
         }
     }
-    // A subpath's end (NaN, closed flag) stays as it is.
-    let points = from
-        .points
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .zip(to.points.as_chunks::<2>().0)
-        .flat_map(|(a, b)| {
-            if b[0].is_nan() {
-                *b
-            } else {
-                [lerp(a[0], b[0]), lerp(a[1], b[1])]
-            }
-        })
-        .collect();
+    // Leave subpath ends (NaN, closed flag) alone. A falling shape that
+    // wraps from below the window to above it mustn't fly back through it.
+    let mut points = to.points.clone();
+    let height = f64::from(to.size.1);
+    let mut previous = from.points.as_chunks::<2>().0;
+    for path in points.as_chunks_mut::<2>().0.split_mut(|p| p[0].is_nan()) {
+        let (before, rest) = previous.split_at(path.len());
+        previous = rest.get(1..).unwrap_or_default();
+        // Rosefall sways horizontally and falls through 44 px margins.
+        // A fast step can eat into the wrap, but rolling alone can't lift
+        // a whole petal half a window. Other scenes can move freely.
+        if to.rosefall
+            && before
+                .iter()
+                .zip(path.iter())
+                .all(|(a, b)| a[1] - b[1] > height / 2.)
+        {
+            continue;
+        }
+        for (a, b) in before.iter().zip(path) {
+            *b = [lerp(a[0], b[0]), lerp(a[1], b[1])];
+        }
+    }
     let image = match (from.image, to.image) {
         (Some(a), Some(b)) => Some(std::array::from_fn(|i| {
             lerp(f64::from(a[i]), f64::from(b[i])) as f32
@@ -139,6 +148,7 @@ pub fn tween(from: &Frame, to: &Frame, u: f32) -> Frame {
         patches: to.patches.clone(),
         size: to.size,
         follows: to.follows,
+        rosefall: to.rosefall,
         at: to.at,
     }
 }
@@ -244,6 +254,15 @@ pub struct Pace {
 pub(super) fn pace(cost: Duration, limit: Pace) -> Duration {
     cost.div_f64(limit.share)
         .clamp(limit.period, SLOWEST.max(limit.period))
+}
+
+/// Scene time one frame advances from a real step of `elapsed`, after a
+/// frame paced `interval` apart: capped at that interval (plus its slack) so
+/// a slow scene keeps time, and never below a 250 ms minimum cap so a stall
+/// on a fast scene can't jump the scene far.
+fn scene_step(interval: Duration, elapsed: Duration) -> Duration {
+    const MIN_CAP: Duration = Duration::from_millis(250);
+    elapsed.min(MIN_CAP.max(interval + slack(interval)))
 }
 
 /// A running scene. Dropping it ends its thread.
@@ -484,6 +503,7 @@ pub struct Engine {
     /// Milliseconds since `epoch` after which running JS is cut off.
     deadline: Arc<AtomicU64>,
     cell: f32,
+    rosefall: bool,
 }
 
 impl Engine {
@@ -504,6 +524,9 @@ impl Engine {
             epoch,
             deadline,
             cell,
+            // Include identical copies shipped with imported themes, not
+            // unrelated scripts with the same name.
+            rosefall: super::builtin_scene("rosefall") == Some(code),
         };
         engine.arm(Duration::from_secs(2));
         engine.context.with(|ctx| -> Result<(), String> {
@@ -613,7 +636,8 @@ fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Resu
         let started = Instant::now();
         let size = shared.size();
         let moving = shared.moving.load(Ordering::Relaxed);
-        let elapsed = last.elapsed().min(Duration::from_millis(250));
+        let previous = Duration::from_micros(shared.interval.load(Ordering::Relaxed));
+        let elapsed = scene_step(previous, last.elapsed());
         last = Instant::now();
         let app_changed = shared.app_changed.swap(false, Ordering::Relaxed);
         if app_changed {
@@ -667,6 +691,7 @@ fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Resu
                     patches,
                     size,
                     follows,
+                    rosefall: engine.rosefall,
                     at: started,
                 });
                 // A window moving between frames already draws at its own
@@ -805,6 +830,7 @@ mod tests {
                 patches: Vec::new(),
                 size,
                 follows,
+                rosefall: engine.rosefall,
                 at: start + elapsed,
             });
             drawn += 1;
@@ -870,6 +896,7 @@ mod tests {
                 patches: Vec::new(),
                 size: (1., 1.),
                 follows,
+                rosefall: false,
                 at,
             })
         };
@@ -896,6 +923,118 @@ mod tests {
     }
 
     #[test]
+    fn fast_upward_motion_from_inside_the_window_is_not_a_wrap() {
+        let frame = |y: f64, height: f64| Frame {
+            commands: vec![],
+            points: vec![0., y, 10., y + height, f64::NAN, 1.],
+            image: None,
+            patches: Vec::new(),
+            size: (100., 100.),
+            follows: true,
+            rosefall: false,
+            at: Instant::now(),
+        };
+        let half = tween(&frame(70., 20.), &frame(-40., 20.), 0.5);
+        assert_eq!(&half.points[..4], &[0., 15., 10., 35.]);
+        // A shape clipped at the bottom can still travel through the window.
+        let half = tween(&frame(60., 41.), &frame(-50., 41.), 0.5);
+        assert_eq!(&half.points[..4], &[0., 5., 10., 46.]);
+    }
+
+    #[test]
+    fn turning_a_curve_after_a_nonuniform_scale_keeps_its_point_count() {
+        let engine = Engine::new(
+            "const curve = path().moveTo(0, 0).quadTo(0, 30, 30, 30);
+             SCENES.x = { draw(g, t) {
+               g.scale(2, 1); g.rotate(t); curve.stroke('#fff');
+             } }",
+            COLORS,
+            22.,
+        )
+        .unwrap();
+        let count = |angle| engine.frame((800., 600.), angle, None).unwrap().1.len() / 2;
+        let initial = count(0.);
+        assert!(initial > 0);
+        for angle in [std::f64::consts::FRAC_PI_4, 1., 2.] {
+            assert_eq!(count(angle), initial, "angle {angle}");
+        }
+    }
+
+    #[test]
+    fn rosefall_tweens_rolling_petals_without_sweeping_wrapped_ones_back_up() {
+        let code = super::super::builtin_scene("rosefall").unwrap();
+        let engine = Engine::new(code, r##"{"accent":"#f4a1b5"}"##, 22.).unwrap();
+        let size = (945., 1007.);
+        let draw = |time| {
+            let (commands, points) = engine.frame(size, time, None).unwrap();
+            Frame {
+                commands,
+                points,
+                image: None,
+                patches: Vec::new(),
+                size,
+                follows: true,
+                rosefall: engine.rosefall,
+                at: Instant::now(),
+            }
+        };
+        let mut before = draw(0.);
+        let mut wrapped = false;
+        for tick in 1..=15 {
+            let after = draw(f64::from(tick) / 15.);
+            assert!(
+                same_shapes(&before, &after.commands, &after.points),
+                "tick {tick}"
+            );
+            let half = tween(&before, &after, 0.5);
+            for i in (1..after.points.len()).step_by(2) {
+                let (a, b) = (before.points[i], after.points[i]);
+                if a > f64::from(size.1) && b < 0. {
+                    wrapped = true;
+                    assert!(half.points[i] < 0. || half.points[i] > f64::from(size.1));
+                } else {
+                    assert!((half.points[i] - (a + b) / 2.).abs() < 1e-8);
+                }
+            }
+            before = after;
+        }
+        assert!(wrapped);
+
+        // At 8× (or 2× with a 250 ms worker step) the edge of a petal can
+        // still be visible on one side when it wraps to the other.
+        for (start, end) in [(16. / 15., 24. / 15.), (1., 1.5)] {
+            let before = draw(start);
+            let after = draw(end);
+            assert!(same_shapes(&before, &after.commands, &after.points));
+            let half = tween(&before, &after, 0.5);
+            for i in (1..after.points.len()).step_by(2) {
+                let (a, b) = (before.points[i], after.points[i]);
+                if a - b > f64::from(size.1) {
+                    assert_eq!(half.points[i], b, "wrapped point {} at {start}", i / 2);
+                } else {
+                    assert!((half.points[i] - (a + b) / 2.).abs() < 1e-8);
+                }
+            }
+        }
+
+        // At 16× the worker's longest step advances the scene four seconds.
+        let before = draw(0.);
+        let after = draw(4.);
+        assert!(same_shapes(&before, &after.commands, &after.points));
+        let half = tween(&before, &after, 0.5);
+        let height = f64::from(size.1);
+        let mut crossed = false;
+        for i in (1..after.points.len()).step_by(2) {
+            let (a, b) = (before.points[i], after.points[i]);
+            if a > 0.75 * height && b < 0.25 * height && a - b < height {
+                crossed = true;
+                assert_eq!(half.points[i], b, "recycled point {}: {a} to {b}", i / 2);
+            }
+        }
+        assert!(crossed);
+    }
+
+    #[test]
     fn frames_that_follow_one_another_tween_and_others_do_not() {
         let frame = |commands: Vec<f64>, points: Vec<f64>| Frame {
             commands,
@@ -904,6 +1043,7 @@ mod tests {
             patches: Vec::new(),
             size: (800., 600.),
             follows: true,
+            rosefall: false,
             at: Instant::now(),
         };
         // A rect (x 0 → 10, color 0x111111 → 0x222222, alpha .2 → .6) and a
@@ -953,6 +1093,37 @@ mod tests {
         assert!((heavy - 1.25).abs() < 1e-6, "{heavy}");
         // At the frame budget, never rarer than one frame every `SLOWEST`.
         assert_eq!(pace(FRAME_BUDGET * 4, calm), SLOWEST);
+    }
+
+    #[test]
+    fn scene_time_advances_with_the_previous_interval_and_caps_a_stall() {
+        // A scene paced `SLOWEST` apart advances its scene time by the whole
+        // interval, not by a fixed 250 ms cap.
+        assert_eq!(scene_step(SLOWEST, SLOWEST), SLOWEST);
+        // A stall much longer than the interval still advances only about one
+        // interval, not the whole stall.
+        let stalled = scene_step(SLOWEST, Duration::from_secs(30));
+        assert!(
+            stalled >= SLOWEST && stalled <= SLOWEST + slack(SLOWEST),
+            "{stalled:?}"
+        );
+        // A fast scene keeps the 250 ms cap against a stall.
+        assert_eq!(
+            scene_step(Duration::from_millis(17), Duration::from_secs(1)),
+            Duration::from_millis(250)
+        );
+    }
+
+    #[test]
+    fn a_half_second_frame_keeps_the_one_eighth_cpu_limit() {
+        let limit = Pace {
+            period: Duration::from_secs_f64(1. / 12.),
+            share: 0.125,
+        };
+        assert_eq!(
+            pace(Duration::from_millis(500), limit),
+            Duration::from_secs(4)
+        );
     }
 
     #[test]
