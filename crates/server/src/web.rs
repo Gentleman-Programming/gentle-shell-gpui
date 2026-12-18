@@ -553,11 +553,12 @@ fn admit<'a>(
     if !named {
         return Err("phone access answers only as this machine or its own tailnet name".into());
     }
+    // With the proxy's header, a request without it is refused from every
+    // peer, this machine included: `--web-local` doesn't open it.
     if let (Some(name), Some(owner)) = (&proxy.identity_header, &proxy.owner) {
         return match header(name).as_slice() {
             [login] if login.trim().eq_ignore_ascii_case(owner.trim()) => Ok(()),
             [login] => Err(format!("{} is not phone access's owner", login.trim())),
-            [] if local && here => Ok(()),
             _ => Err("phone access answers through your proxy, to its owner".into()),
         };
     }
@@ -1763,15 +1764,23 @@ mod tests {
             ),
             Ok(())
         );
-        // No header: refused, unless --web-local from this machine.
+        // No header: refused from every peer, this machine included, even
+        // with --web-local.
         let nobody = Err("phone access answers through your proxy, to its owner".to_string());
         assert_eq!(ask(peer, host, &[], false, &proxy, silent), nobody);
         assert_eq!(ask(peer, host, &[], true, &proxy, silent), nobody);
         assert_eq!(ask(loopback, host, &[], false, &proxy, silent), nobody);
-        assert_eq!(ask(loopback, host, &[], true, &proxy, silent), Ok(()));
+        assert_eq!(ask(loopback, host, &[], true, &proxy, silent), nobody);
         assert_eq!(
-            ask(loopback, Some("[::1]:47472"), &[], true, &proxy, silent),
-            Ok(())
+            ask(
+                "::1".parse().unwrap(),
+                Some("[::1]:47472"),
+                &[],
+                true,
+                &proxy,
+                silent
+            ),
+            nobody
         );
         // A proxy on this machine: no bind, no trusted proxy.
         let here = WebProxy {
@@ -1801,6 +1810,14 @@ mod tests {
             ),
             Err("x@example.com is not phone access's owner".into())
         );
+        // Nor does --web-local let a header-less request in from loopback.
+        for peer in [loopback, "::1".parse().unwrap()] {
+            assert_eq!(
+                ask(peer, Some("127.0.0.1:47472"), &[], true, &here, silent),
+                nobody,
+                "{peer}"
+            );
+        }
     }
 
     #[test]
