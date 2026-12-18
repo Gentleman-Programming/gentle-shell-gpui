@@ -1035,6 +1035,8 @@ struct Attachment {
     /// written to the new agent, and what that agent says follows through
     /// the forwarder of the new [`Forwarding`].
     forwarding: Option<Forwarding>,
+    /// Details of an unprompted clean exit whose forwarder hasn't drained yet.
+    clean_stop: Option<StderrTail>,
 }
 
 /// One client's follow of one session's agent: its forwarder's records and
@@ -4098,30 +4100,21 @@ impl Server {
         };
         let code = exit.flatten();
         let asked = session.closing || stopping;
+        let mut announce = true;
         match ended_by(exit, asked) {
             None => {
                 if !asked && exit == Some(Some(0)) {
                     let tail = session.stderr_tail.clone();
-                    let mut told = Vec::new();
+                    let mut waiting = 0;
                     for client in &mut state.clients {
-                        let via = client.via;
-                        let before = client.attached.len();
-                        client
-                            .attached
-                            .retain(|attachment| attachment.session != id);
-                        if client.attached.len() < before {
-                            told.push((client.connection.clone(), via));
+                        for attachment in &mut client.attached {
+                            if attachment.session == id {
+                                attachment.clean_stop = Some(tail.clone());
+                                waiting += 1;
+                            }
                         }
                     }
-                    for (connection, via) in told {
-                        let (code, stderr) = stop_details(Some(via), &tail, Some(0));
-                        let _ = connection.send(&wire::detached_with_details(
-                            id,
-                            "the session's agent stopped",
-                            code,
-                            &stderr,
-                        ));
-                    }
+                    announce = waiting == 0;
                 }
                 state.sessions.retain(|session| session.id != id);
                 state.persist(&self.saved_path());
@@ -4136,7 +4129,9 @@ impl Server {
                 state.refresh(id);
             }
         }
-        state.announce();
+        if announce {
+            state.announce();
+        }
     }
 
     /// Client `number` stops following `session`, which runs on.
@@ -4274,6 +4269,7 @@ impl Server {
             pending,
             paging,
             forwarding: Some(Forwarding { gate, records }),
+            clean_stop: None,
         });
         // Attached again: a close waiting to stop it is undone.
         if let Some(found) = state.session(&session)
@@ -4344,16 +4340,21 @@ impl Server {
             return;
         }
         let attachment = client.attached.remove(at);
+        let session_id = attachment.session.clone();
+        let clean_stop = attachment.clean_stop.is_some();
         let via = client.via;
         let connection = client.connection.clone();
         match end {
             End::Stopped => {
-                let (code, stderr) = state
-                    .session(&attachment.session)
-                    .map(|session| session_stop_details(Some(via), session))
-                    .unwrap_or((None, Vec::new()));
+                let (code, stderr) = match attachment.clean_stop.as_ref() {
+                    Some(tail) => stop_details(Some(via), tail, Some(0)),
+                    None => state
+                        .session(&session_id)
+                        .map(|session| session_stop_details(Some(via), session))
+                        .unwrap_or((None, Vec::new())),
+                };
                 let _ = connection.send(&wire::detached_with_details(
-                    &attachment.session,
+                    &session_id,
                     "the session's agent stopped",
                     code,
                     &stderr,
@@ -4361,6 +4362,16 @@ impl Server {
             }
             End::Behind => state.clients.retain(|client| client.number != number),
             End::Detached | End::Parked => {}
+        }
+        if clean_stop
+            && !state.clients.iter().any(|client| {
+                client
+                    .attached
+                    .iter()
+                    .any(|attachment| attachment.session == session_id)
+            })
+        {
+            state.announce();
         }
     }
 }
@@ -4811,6 +4822,7 @@ mod tests {
                 pending: Arc::default(),
                 paging: None,
                 forwarding: None,
+                clean_stop: None,
             });
             client.number
         };
@@ -4922,6 +4934,89 @@ mod tests {
     }
 
     #[test]
+    fn an_unprompted_exit_zero_keeps_forwarding_until_the_records_drain() {
+        let (server, client, task, number, serial) =
+            attached_to_session("exit-zero-forwarding", "work", Via::Local);
+        let (sender, records) = async_channel::bounded(BACKLOG);
+        let records = Arc::new(records);
+        let gate = Gate::default();
+        {
+            let mut state = server.state.lock().unwrap();
+            let attachment = state
+                .client(number)
+                .unwrap()
+                .attached
+                .iter_mut()
+                .find(|attachment| attachment.number == serial)
+                .unwrap();
+            attachment.forwarding = Some(Forwarding {
+                gate: gate.clone(),
+                records: records.clone(),
+            });
+        }
+        let first = json!({"type": "tick", "n": 1});
+        let second = json!({"type": "tick", "n": 2});
+        sender.try_send(first.clone()).unwrap();
+        sender.try_send(second.clone()).unwrap();
+        follow_exit(&server, "work", Some("last line"), Some(0));
+        {
+            let mut state = server.state.lock().unwrap();
+            assert!(
+                state
+                    .client(number)
+                    .unwrap()
+                    .attached
+                    .iter()
+                    .any(|attachment| attachment.number == serial),
+                "exit 0 removed its attachment before the forwarder drained"
+            );
+        }
+        assert!(!gate.0.lock().unwrap().closed);
+        assert!(!records.is_closed());
+        assert_eq!(records.try_recv().unwrap(), first);
+        assert_eq!(records.try_recv().unwrap(), second);
+        assert!(sender.try_send(json!({"type": "tick", "n": 3})).is_ok());
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(client.incoming().is_empty());
+        server.ended(number, serial, End::Stopped);
+        {
+            let mut state = server.state.lock().unwrap();
+            assert!(
+                state
+                    .client(number)
+                    .unwrap()
+                    .attached
+                    .iter()
+                    .all(|attachment| attachment.number != serial),
+                "the attachment stayed after the forwarder ended"
+            );
+        }
+        assert!(gate.0.lock().unwrap().closed);
+        assert!(records.is_closed());
+        assert!(sender.try_send(json!({"type": "tick", "n": 4})).is_err());
+        assert_eq!(
+            plain::first_message(&client, HELLO_DEADLINE).unwrap(),
+            json!({
+                "type": "detached",
+                "session": "work",
+                "reason": "the session's agent stopped",
+                "exitCode": 0,
+                "stderr": ["last line"],
+            })
+        );
+        assert_eq!(
+            plain::first_message(&client, HELLO_DEADLINE).unwrap(),
+            wire::sessions(&[])
+        );
+        assert_eq!(
+            plain::first_message(&client, Duration::from_millis(150)),
+            None
+        );
+        drop(client);
+        task.join().unwrap();
+    }
+
+    #[test]
     fn an_exit_zero_before_any_client_attaches_removes_the_session() {
         let server = stopped_agent_server(
             "exit-zero-pre-attach",
@@ -4955,7 +5050,7 @@ mod tests {
         let (server, client, task, number, serial) =
             attached_to_session("exit-zero-owner", "work", Via::Local);
         follow_exit(&server, "work", Some("last line"), Some(0));
-        // The forwarder's own late end has nothing left to tell.
+        // The forwarder's end delivers the stop, then the session list.
         server.ended(number, serial, End::Stopped);
         let (detached, lists) = detached_messages(&client, 2);
         assert_eq!(
@@ -4986,7 +5081,7 @@ mod tests {
         let (server, client, task, number, serial) =
             attached_to_session("exit-zero-tailnet", "work", Via::Tailnet { owner: false });
         follow_exit(&server, "work", Some("secret line"), Some(0));
-        // The forwarder's own late end has nothing left to tell.
+        // The forwarder's end delivers the stop, then the session list.
         server.ended(number, serial, End::Stopped);
         let (detached, lists) = detached_messages(&client, 2);
         assert_eq!(
