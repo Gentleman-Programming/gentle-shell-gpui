@@ -348,14 +348,18 @@ pub const UNDO_CLOSE_SECS: u64 = 300;
 
 /// The variables a local tab's agent may be given (`launch.env`), as the
 /// app sets them per tab: its Agent UI mode, where design pages open, the
-/// canvas it works on, and the app's instance record. Any other is refused:
-/// never `NODE_OPTIONS`, `LD_PRELOAD` or the like. The app's tests check
-/// they match its own names.
-pub const LAUNCH_ENV: [&str; 4] = [
+/// canvas it works on, the app's instance record, and the Engram endpoint
+/// the desktop probes (pinning the agent to it over the server's inherited
+/// environment; an empty `ENGRAM_URL` clears one the server inherited).
+/// Any other is refused: never `NODE_OPTIONS`, `LD_PRELOAD` or the like.
+/// The app's tests check they match its own names.
+pub const LAUNCH_ENV: [&str; 6] = [
     "GENTLE_UI_MODE",
     "GENTLE_DESIGN_OPEN_BROWSER",
     "GENTLE_CANVAS_FILE",
     "GENTLE_SHELL_GPUI_INSTANCE",
+    "ENGRAM_URL",
+    "ENGRAM_PORT",
 ];
 
 /// The generative UI's event prompt (`gentle_core::genui::EVENT_COMMAND`,
@@ -420,9 +424,11 @@ impl Launch {
                     if !LAUNCH_ENV.contains(&key.as_str()) {
                         return Err(format!("{key} is not a variable an agent may be given"));
                     }
+                    // Only `ENGRAM_URL` may be empty: it clears a URL the
+                    // server inherited (an empty URL counts as none).
                     let value = value
                         .as_str()
-                        .filter(|v| v.len() <= PATH_LIMIT)
+                        .filter(|v| v.len() <= PATH_LIMIT && (!v.is_empty() || key == "ENGRAM_URL"))
                         .ok_or(format!(
                             "a launch's value must be text of up to {PATH_LIMIT} bytes"
                         ))?;
@@ -4263,6 +4269,22 @@ mod tests {
         assert!(bad(json!({"env": [["GENTLE_UI_MODE"]]})).contains("[name, value]"));
         assert!(bad(json!({"extensions": [""]})).contains("extension"));
         assert!(bad(json!({"path": "/x"})).contains("list"));
+        // The Engram endpoint pin: a URL (or an empty one, clearing a
+        // server-inherited URL) and a port pass; an empty port does not.
+        let pinned = Launch::parse(&json!({
+            "env": [["ENGRAM_PORT", "7437"], ["ENGRAM_URL", ""]]
+        }))
+        .expect("pin refused");
+        assert_eq!(
+            pinned.env,
+            vec![
+                ("ENGRAM_PORT".to_string(), "7437".to_string()),
+                ("ENGRAM_URL".to_string(), String::new()),
+            ]
+        );
+        assert!(Launch::parse(&json!({"env": [["ENGRAM_URL", "http://127.0.0.1:7438"]]})).is_ok());
+        assert!(Launch::parse(&json!({"env": [["ENGRAM_PORT", ""]]})).is_err());
+        assert!(Launch::parse(&json!({"env": [["GENTLE_UI_MODE", ""]]})).is_err());
         // Nothing but the server's own choice.
         assert!(
             DeviceMessage::parse(&json!({"type": "open", "id": "o", "cwd": "/x", "launch": {}}))

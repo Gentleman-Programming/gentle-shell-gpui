@@ -60,6 +60,36 @@ fn memory_status_active(statuses: &std::collections::BTreeMap<String, String>) -
     statuses.get("engram").is_some() && !memory_disabled(statuses)
 }
 
+/// The variables that pin a local tab's agent to the Engram endpoint this
+/// desktop probes (`memory::client::base_url`): the desktop's
+/// `ENGRAM_URL` when set (trimmed as the probe trims it), else its
+/// `ENGRAM_PORT` on loopback — or Engram's default port — with
+/// `ENGRAM_URL` emptied so a URL the server inherited cannot win (an
+/// empty URL counts as none, as `backend::engram::use_port` relies on).
+/// The server applies `launch.env` over the environment its agents
+/// inherit, so probe and agent resolve one endpoint even when the
+/// server's own environment names another.
+fn engram_endpoint_pin(url: Option<&str>, port: Option<&str>) -> Vec<(String, String)> {
+    if let Some(url) = url.filter(|url| !url.trim().is_empty()) {
+        return vec![(
+            "ENGRAM_URL".to_string(),
+            url.trim().trim_end_matches('/').to_string(),
+        )];
+    }
+    let port = port.filter(|p| p.parse::<u16>().is_ok()).unwrap_or("7437");
+    vec![
+        ("ENGRAM_PORT".to_string(), port.to_string()),
+        ("ENGRAM_URL".to_string(), String::new()),
+    ]
+}
+
+/// [`engram_endpoint_pin`] for this desktop process's environment.
+fn desktop_engram_pin() -> Vec<(String, String)> {
+    let url = std::env::var("ENGRAM_URL").ok();
+    let port = std::env::var("ENGRAM_PORT").ok();
+    engram_endpoint_pin(url.as_deref(), port.as_deref())
+}
+
 /// What one Engram watcher step does next.
 enum EngramProbe {
     /// Probe this folder's Engram now.
@@ -770,6 +800,13 @@ impl SessionView {
                     // holds (asked before the distro's first agent).
                     let mut env = env;
                     env.extend(crate::features::backend::engram::launch_env(&runs_on));
+                    // A local tab's agent inherits this machine's server's
+                    // environment, which may name another Engram endpoint
+                    // than this desktop probes; pin it to the probed one
+                    // (the watcher only ever probes local tabs).
+                    if matches!(runs_on, gentle_core::backend::Backend::Local) {
+                        env.extend(desktop_engram_pin());
+                    }
                     let spec = crate::features::backend::launch_spec(&runs_on, &cwd, &env, &files)?;
                     let resolved = std::time::Instant::now();
                     // A conversation listed from this computer's view of the
@@ -1358,6 +1395,74 @@ mod tests {
         // Up at start, tools active: unchanged, never due.
         assert!(!engram_reload_due(false, false, true));
         assert!(!engram_reload_due(false, false, false));
+    }
+
+    /// The endpoint a local tab's agent is pinned to is the endpoint the
+    /// watcher probes (`memory::client::base_url`): the desktop's
+    /// `ENGRAM_URL` when set, else its `ENGRAM_PORT` (or Engram's default)
+    /// on loopback with any server-set URL cleared (an empty URL counts
+    /// as none, as `backend::engram::use_port` relies on). A server whose
+    /// own environment names port 7438 must not move the agent off the
+    /// desktop's default 7437: the pin overrides the inherited values, so
+    /// divergent desktop/server environments resolve to one endpoint.
+    #[test]
+    fn engram_endpoint_pin_matches_the_probed_desktop_endpoint() {
+        use super::engram_endpoint_pin;
+        // Desktop sets a URL (as the probe trims it): the agent gets it.
+        assert_eq!(
+            engram_endpoint_pin(Some(" http://127.0.0.1:7438/ "), None),
+            vec![(
+                "ENGRAM_URL".to_string(),
+                "http://127.0.0.1:7438".to_string()
+            )]
+        );
+        // Desktop sets only a port: the agent gets that port and no URL,
+        // even if the server inherited one of its own.
+        assert_eq!(
+            engram_endpoint_pin(None, Some("7438")),
+            vec![
+                ("ENGRAM_PORT".to_string(), "7438".to_string()),
+                ("ENGRAM_URL".to_string(), String::new()),
+            ]
+        );
+        // Desktop sets neither (a server at 7438 notwithstanding): the
+        // agent is pinned to the probed default, loopback 7437.
+        assert_eq!(
+            engram_endpoint_pin(Some("  "), None),
+            vec![
+                ("ENGRAM_PORT".to_string(), "7437".to_string()),
+                ("ENGRAM_URL".to_string(), String::new()),
+            ]
+        );
+        // A port that is not a port falls back to the default, as the
+        // probe's base_url falls back.
+        assert_eq!(
+            engram_endpoint_pin(None, Some("not-a-port")),
+            vec![
+                ("ENGRAM_PORT".to_string(), "7437".to_string()),
+                ("ENGRAM_URL".to_string(), String::new()),
+            ]
+        );
+    }
+
+    /// A local (served) tab's launch carries the pin: the server applies
+    /// `launch.env` over the environment its agents inherit, so the agent
+    /// and the watcher resolve the same endpoint.
+    #[test]
+    fn served_launch_carries_the_engram_endpoint_pin() {
+        use super::{engram_endpoint_pin, served_launch};
+        let pin = engram_endpoint_pin(None, None);
+        let launch = served_launch(&pin, &[]);
+        assert!(
+            launch
+                .env
+                .contains(&("ENGRAM_PORT".to_string(), "7437".to_string()))
+        );
+        assert!(
+            launch
+                .env
+                .contains(&("ENGRAM_URL".to_string(), String::new()))
+        );
     }
 
     /// Only the extension's own stored `engram` status saying memory is

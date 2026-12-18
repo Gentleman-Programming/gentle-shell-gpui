@@ -113,6 +113,8 @@ fn the_server_allows_the_variables_a_tab_sets() {
         gentle_core::web_browsers::DESIGN_OPEN_BROWSER_ENV,
         crate::features::canvas::AGENT_ENV,
         crate::platform::instance::AGENT_ENV,
+        "ENGRAM_URL",
+        "ENGRAM_PORT",
     ];
     ours.sort_unstable();
     assert_eq!(allowed, ours);
