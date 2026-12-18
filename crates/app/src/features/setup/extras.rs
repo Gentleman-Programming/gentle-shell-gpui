@@ -521,8 +521,9 @@ pub(super) fn engram_version_of(text: &str) -> Option<String> {
 
 /// The real path of an existing Engram binary: `ENGRAM_BIN` may be a bare
 /// name or a Windows path without `.exe`, resolved the way it is run. Only a
-/// file named `engram` that answers `version` as Engram itself counts, so a
-/// version manager's shim a symlink leads to is never replaced.
+/// file named `engram` that is Engram's own build
+/// (`gentle_core::engram::is_engram_binary`) and answers `version` counts, so
+/// a shim, wrapper script or launcher in front of Engram is never replaced.
 fn existing_engram_path(path: Option<PathBuf>) -> Option<PathBuf> {
     let path = path?;
     let resolved = pi_rpc::find_program(&path.to_string_lossy()).unwrap_or(path);
@@ -530,6 +531,7 @@ fn existing_engram_path(path: Option<PathBuf>) -> Option<PathBuf> {
     let named_engram = real.file_stem().is_some_and(|stem| stem == "engram");
     (real.is_file()
         && named_engram
+        && std::fs::read(&real).is_ok_and(|bytes| gentle_core::engram::is_engram_binary(&bytes))
         && output_of(&real, &["version"]).is_some_and(|text| engram_version_of(&text).is_some()))
     .then_some(real)
 }

@@ -34,6 +34,14 @@ pub fn bundled_runtime_engram(path: &Path) -> bool {
     )
 }
 
+/// Whether `bytes` (a file's contents) are Engram's own build: its Go build
+/// info names Engram's module. A shim, wrapper script or launcher in front of
+/// Engram doesn't, so an update never replaces one.
+pub fn is_engram_binary(bytes: &[u8]) -> bool {
+    const MODULE: &[u8] = b"path\tgithub.com/Gentleman-Programming/engram/";
+    bytes.windows(MODULE.len()).any(|window| window == MODULE)
+}
+
 /// Whether `path` (canonicalized) is a Homebrew install's Cellar copy: only
 /// `brew` may replace it.
 pub fn homebrew_cellar(path: &Path) -> bool {
@@ -439,7 +447,7 @@ pub fn state_text(state: &str) -> Option<(&'static str, &str)> {
 mod tests {
     use super::{
         ContentSection, MemoryTarget, ProjectSummary, SectionKind, ServerUpdate, base_url,
-        bundled_runtime_engram, health_version, homebrew_cellar, loopback_port,
+        bundled_runtime_engram, health_version, homebrew_cellar, is_engram_binary, loopback_port,
         managed_daemon_port, parse_observations, parse_projects, parse_sections, recent_page,
         server_update, server_version_older, state_text, status_target, update_targets,
     };
@@ -705,6 +713,22 @@ Learned: preload() avoids the N+1.";
         ] {
             assert!(!bundled_runtime_engram(&path), "{}", path.display());
         }
+    }
+
+    /// Only Engram's own build (its Go build info names its module) may be
+    /// replaced: never a shim, wrapper script or launcher in front of it.
+    #[test]
+    fn is_engram_binary_needs_engrams_build_info() {
+        assert!(is_engram_binary(
+            b"MZ...path\tgithub.com/Gentleman-Programming/engram/v3/cmd/engram\n..."
+        ));
+        assert!(!is_engram_binary(
+            b"#!/bin/sh\nexec ~/.asdf/shims/engram \"$@\"\n"
+        ));
+        assert!(!is_engram_binary(
+            b"@\"%~dp0\\..\\apps\\engram\\engram.exe\" %*\r\n"
+        ));
+        assert!(!is_engram_binary(b"MZ...path\tgithub.com/other/tool\n..."));
     }
 
     /// A Homebrew install resolves into its Cellar; only `brew` may replace it.

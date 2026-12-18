@@ -2274,6 +2274,8 @@ mod tests {
 
     /// A program is found on the PATH it is given: the app's PATH reaches
     /// the folder the app installed into, looking outside the app does not.
+    // Unix-only like this whole module: an executable shell script.
+    #[cfg(unix)]
     #[test]
     fn a_program_is_found_on_the_path_it_is_given() {
         let dir = login_dir("lookup");
