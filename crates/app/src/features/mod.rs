@@ -14,6 +14,7 @@ pub mod explorer;
 pub mod files;
 pub mod genui;
 pub mod git;
+pub mod github;
 pub mod history;
 pub mod hydration;
 pub mod memory;

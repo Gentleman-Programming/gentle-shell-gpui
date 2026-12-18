@@ -22,6 +22,7 @@ use crate::features::canvas::{CanvasEvent, CanvasView};
 use crate::features::docs::{DocsEvent, DocsView};
 use crate::features::explorer::{ExplorerEvent, ExplorerView};
 use crate::features::files::FileTreeView;
+use crate::features::github::{GithubEvent, GithubView};
 use crate::features::memory::{MemoryEvent, MemoryView};
 use crate::features::notices::{self, Notices};
 use crate::features::onboarding::{OnboardingEvent, OnboardingView, Probe};
@@ -615,6 +616,8 @@ pub struct Workspace {
         Entity<crate::features::agents_dock::AgentsDock>,
         Subscription,
     )>,
+    sidebar_github_active: bool,
+    sidebar_github: Option<(Entity<GithubView>, Subscription)>,
     sidebar_history_active: bool,
     sidebar_history: Option<(
         crate::features::git::Folder,
@@ -890,6 +893,8 @@ impl Workspace {
             sidebar_memory: None,
             sidebar_agents_active: presentation.dock == LayoutTool::Agents,
             sidebar_agents: None,
+            sidebar_github_active: presentation.dock == LayoutTool::Github,
+            sidebar_github: None,
             sidebar_history_active: presentation.dock == LayoutTool::History,
             sidebar_history: None,
             sidebar_visible: presentation.sidebar_visible,
@@ -1147,12 +1152,15 @@ impl Workspace {
         self.sidebar_cwd = None;
         self.sidebar_memory = None;
         self.sidebar_history = None;
+        self.sidebar_github = None;
         if self.sidebar_memory_active {
             self.ensure_sidebar_memory(window, cx);
         } else if self.sidebar_history_active {
             self.ensure_sidebar_history(self.history_folder(cx), window, cx);
         } else if self.sidebar_agents_active {
             self.ensure_sidebar_agents(window, cx);
+        } else if self.sidebar_github_active {
+            self.ensure_sidebar_github(window, cx);
         }
         cx.notify();
     }

@@ -16,6 +16,8 @@ impl Workspace {
             LayoutTool::Engram
         } else if self.sidebar_agents_active {
             LayoutTool::Agents
+        } else if self.sidebar_github_active {
+            LayoutTool::Github
         } else if self
             .sidebar
             .as_ref()
@@ -40,6 +42,10 @@ impl Workspace {
                 .map(|(view, _)| view.clone().into())
         } else if self.sidebar_agents_active {
             self.sidebar_agents
+                .as_ref()
+                .map(|(view, _)| view.clone().into())
+        } else if self.sidebar_github_active {
+            self.sidebar_github
                 .as_ref()
                 .map(|(view, _)| view.clone().into())
         } else {
@@ -93,6 +99,29 @@ impl Workspace {
             },
         );
         self.sidebar_agents = Some((view, subscription));
+    }
+
+    pub(super) fn ensure_sidebar_github(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sidebar_github.is_some() {
+            return;
+        }
+        let folder = self.github_folder(cx);
+        let view = cx.new(|cx| GithubView::new_docked(folder, window, cx));
+        let subscription =
+            cx.subscribe_in(&view, window, |this, _, _: &GithubEvent, window, cx| {
+                if this.sidebar_github_active && this.sidebar_visible {
+                    this.toggle_sidebar(window, cx);
+                }
+            });
+        self.sidebar_github = Some((view, subscription));
+    }
+
+    /// The session folder whose GitHub repository the panel reads.
+    fn github_folder(&self, cx: &App) -> crate::features::git::Folder {
+        match self.focused_remote_git(cx) {
+            Some(Ok(folder)) => folder,
+            _ => crate::features::git::Folder::here(self.active_cwd(cx)),
+        }
     }
 
     /// Point the docked Agents panel at the shown tab's agent while it is on
@@ -284,6 +313,10 @@ impl Workspace {
                 }
             });
         }
+        if let Some((github, _)) = &self.sidebar_github {
+            let folder = self.github_folder(cx);
+            github.update(cx, |github, cx| github.read_for(folder, cx));
+        }
         let Some((shown, history)) = self.sidebar_history.clone() else {
             return;
         };
@@ -316,6 +349,7 @@ impl Workspace {
         self.sidebar_history_active = true;
         self.sidebar_memory_active = false;
         self.sidebar_agents_active = false;
+        self.sidebar_github_active = false;
         self.layout_profiles.current_mut().dock = LayoutTool::History;
         self.schedule_save(cx);
         if self.sidebar_visible {
@@ -335,6 +369,7 @@ impl Workspace {
         self.sidebar_history_active = false;
         self.sidebar_memory_active = false;
         self.sidebar_agents_active = false;
+        self.sidebar_github_active = false;
         self.layout_profiles.current_mut().dock = LayoutTool::Git;
         self.files_sidebar_motion.requested_at = Some(std::time::Instant::now());
         if let Some(tree) = self.sidebar.clone() {
@@ -398,12 +433,15 @@ impl Workspace {
         self.sidebar_history_active = false;
         self.sidebar_memory_active = tool == LayoutTool::Engram;
         self.sidebar_agents_active = tool == LayoutTool::Agents;
+        self.sidebar_github_active = tool == LayoutTool::Github;
         self.layout_profiles.current_mut().dock = tool;
         self.schedule_save(cx);
         if self.sidebar_memory_active {
             self.ensure_sidebar_memory(window, cx);
         } else if self.sidebar_agents_active {
             self.ensure_sidebar_agents(window, cx);
+        } else if self.sidebar_github_active {
+            self.ensure_sidebar_github(window, cx);
         } else if let Some(tree) = self.sidebar.clone() {
             tree.update(cx, |tree, cx| {
                 tree.select_sidebar_tool(tool == LayoutTool::Git, window, cx);
@@ -561,12 +599,15 @@ impl Workspace {
             self.sidebar_memory_active = p.dock == LayoutTool::Engram;
             self.sidebar_history_active = p.dock == LayoutTool::History;
             self.sidebar_agents_active = p.dock == LayoutTool::Agents;
+            self.sidebar_github_active = p.dock == LayoutTool::Github;
             if self.sidebar_memory_active {
                 self.ensure_sidebar_memory(window, cx);
             } else if self.sidebar_agents_active {
                 self.ensure_sidebar_agents(window, cx);
             } else if self.sidebar_history_active {
                 self.ensure_sidebar_history(self.history_folder(cx), window, cx);
+            } else if self.sidebar_github_active {
+                self.ensure_sidebar_github(window, cx);
             } else if let Some(tree) = self.sidebar.clone() {
                 tree.update(cx, |tree, cx| {
                     tree.select_sidebar_tool(p.dock == LayoutTool::Git, window, cx);
