@@ -163,6 +163,26 @@ pub(super) fn find_payload(
     }
 }
 
+/// The marker `packaging/shell/build.sh` writes last in `shell/`: without
+/// it the payload is incomplete (`crates/pi-rpc/src/embedded.rs`).
+pub(super) const SHELL_MARKER: &str = "payload.json";
+
+/// The embedded Gentle Shell a Linux or Windows release carries beside its
+/// executable `payload`; `None` for releases from before it shipped one.
+/// Only a real folder counts: a `shell` that is a link (which could point
+/// outside the release) or a file is an error.
+pub(super) fn shell_beside(payload: &Path) -> io::Result<Option<PathBuf>> {
+    let Some(shell) = payload.parent().map(|dir| dir.join("shell")) else {
+        return Ok(None);
+    };
+    match fs::symlink_metadata(&shell) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+        Ok(meta) if meta.is_dir() => Ok(Some(shell)),
+        Ok(_) => Err(invalid(format!("{} is not a folder", shell.display()))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write as _;
@@ -313,6 +333,33 @@ mod tests {
         // Not xz at all: an error, nothing unpacked.
         fs::write(&archive, b"not xz").unwrap();
         assert!(super::extract_tar_xz(&archive, &dir.join("bad"), &text).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// R3-005: only a real `shell/` folder beside the executable counts; a
+    /// link (which could point outside the release) or a file is an error.
+    #[test]
+    fn finds_only_a_real_shell_folder() {
+        let dir = temp_dir("shell-beside");
+        let payload = dir.join(BINARY);
+        assert_eq!(shell_beside(&payload).unwrap(), None);
+        fs::write(dir.join("shell"), "a file").unwrap();
+        let error = shell_beside(&payload).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("is not a folder"), "{error}");
+        fs::remove_file(dir.join("shell")).unwrap();
+        fs::create_dir_all(dir.join("shell")).unwrap();
+        assert_eq!(shell_beside(&payload).unwrap(), Some(dir.join("shell")));
+        #[cfg(unix)]
+        {
+            let outside = temp_dir("shell-beside-outside");
+            fs::remove_dir_all(dir.join("shell")).unwrap();
+            std::os::unix::fs::symlink(&outside, dir.join("shell")).unwrap();
+            let error = shell_beside(&payload).unwrap_err();
+            assert!(error.to_string().contains("is not a folder"), "{error}");
+            assert!(outside.is_dir());
+            fs::remove_dir_all(&outside).unwrap();
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 

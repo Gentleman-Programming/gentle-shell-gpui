@@ -14,7 +14,7 @@ use super::claude::forget_claude_auth;
 use super::layout::{Tone, note, row, section, setting};
 use super::snapshot::Snapshot;
 use super::{SettingsEvent, SettingsView};
-use crate::features::updates::status::Words;
+use crate::features::updates::status::{Updater, Words};
 use crate::shared::{language, ui};
 
 /// The Advanced / Packages page's input, status and event subscription.
@@ -55,6 +55,25 @@ impl PackageUiState {
     }
 }
 
+/// Whether Packages offers "Update packages" (`gentle-shell update
+/// --extensions`): only once the launcher's probe answered who updates the
+/// install. gentle-ai updates the packages of one it manages; the packages
+/// of the Gentle Shell shipped in the app live in its home, not in the
+/// app's payload, so the app's update never touches them and the button
+/// stays (whatever `channel` that Shell names).
+fn offers_package_update(
+    probed: bool,
+    updater: Updater,
+    channel: Option<pi_rpc::desktop_rpc::ShellChannel>,
+) -> bool {
+    probed
+        && match updater {
+            Updater::App => true,
+            Updater::Itself => channel != Some(pi_rpc::desktop_rpc::ShellChannel::GentleAiManaged),
+            Updater::GentleAi => false,
+        }
+}
+
 impl SettingsView {
     /// `gentle-shell install|remove <source>`: Pi's own package manager
     /// against the resolved home.
@@ -70,12 +89,17 @@ impl SettingsView {
         self.package.running = Some(format!("{verb} {source}"));
         self.package.log.clear();
         let cwd = self.cwd.clone();
+        let refusal = language::text(cx, "setup.embedded.updated_with_app");
         self._job = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(
-                    async move { crate::features::setup::run_gentle_shell(&cwd, &[verb, &source]) },
-                )
+                .spawn(async move {
+                    crate::features::setup::run_gentle_shell_refusing(
+                        &cwd,
+                        &[verb, &source],
+                        &refusal,
+                    )
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.package.running = None;
@@ -108,14 +132,11 @@ impl SettingsView {
         let updates = self.shell_updates.status.as_ref();
         let updating_shell = self.shell_update.blocks_packages();
         let available = updates.map_or(0, crate::features::updates::status::packages_with_updates);
-        // "Update packages" is offered only for an install known not to be
-        // managed: gentle-ai updates the packages of one it manages, and
-        // until the launcher's probe answers whether it does is unknown.
-        let offer_update = self.load.probed()
-            && !s.managed
-            && !updates.is_some_and(|status| {
-                status.gentle_shell.channel == pi_rpc::desktop_rpc::ShellChannel::GentleAiManaged
-            });
+        let offer_update = offers_package_update(
+            self.load.probed(),
+            s.updater(),
+            updates.map(|status| status.gentle_shell.channel),
+        );
         let words = Words::read(cx);
         section(
             IconName::Layers,
@@ -264,5 +285,47 @@ impl SettingsView {
                 ),
             )
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Updater, offers_package_update};
+    use pi_rpc::desktop_rpc::ShellChannel;
+
+    /// S17: the packages the user installed with the Gentle Shell shipped
+    /// in the app live in its home, so "Update packages" stays for it.
+    #[test]
+    fn the_embedded_shell_offers_update_packages() {
+        for channel in [
+            None,
+            Some(ShellChannel::Bundled),
+            Some(ShellChannel::GentleAiManaged),
+        ] {
+            assert!(
+                offers_package_update(true, Updater::App, channel),
+                "{channel:?}"
+            );
+        }
+        assert!(!offers_package_update(false, Updater::App, None));
+    }
+
+    /// S17 (preserved): an install the app doesn't ship keeps its rule:
+    /// offered for its own launcher once probed, never for gentle-ai's.
+    #[test]
+    fn other_installs_keep_their_update_packages_rule() {
+        assert!(offers_package_update(true, Updater::Itself, None));
+        assert!(offers_package_update(
+            true,
+            Updater::Itself,
+            Some(ShellChannel::Release)
+        ));
+        assert!(!offers_package_update(false, Updater::Itself, None));
+        assert!(!offers_package_update(
+            true,
+            Updater::Itself,
+            Some(ShellChannel::GentleAiManaged)
+        ));
+        assert!(!offers_package_update(true, Updater::GentleAi, None));
     }
 }

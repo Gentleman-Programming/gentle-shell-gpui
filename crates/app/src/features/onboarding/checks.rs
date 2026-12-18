@@ -172,6 +172,27 @@ mod tests {
         );
     }
 
+    /// The embedded Shell's setup, set up before by another install (a
+    /// migrated home), comes as a Recommended row: it doesn't reopen
+    /// onboarding, while the same row Required does.
+    #[test]
+    fn an_outdated_setup_only_holds_up_onboarding_when_required() {
+        let setup = |need| {
+            vec![
+                ok(CheckId::Provider, Need::Required),
+                check(
+                    CheckId::Setup,
+                    need,
+                    Status::Outdated("Set up with gentle-pi 5.0.0; 5.1.0 is installed".into()),
+                    Fix::Auto,
+                ),
+            ]
+        };
+        assert!(required_ok(&setup(Need::Recommended)));
+        assert_eq!(install_plan(&setup(Need::Recommended)), [CheckId::Setup]);
+        assert!(!required_ok(&setup(Need::Required)));
+    }
+
     fn check(id: CheckId, need: Need, status: Status, fix: Fix) -> Check {
         Check {
             id,
@@ -271,6 +292,35 @@ mod tests {
             Fix::Auto,
         ));
         assert!(!required_ok(&checks));
+    }
+
+    /// S14: with the Gentle Shell shipped in the app there is no Node, Go or
+    /// Gentle Shell row, and it can start as it is; its Setup still holds up
+    /// Continue until it passes.
+    #[test]
+    fn the_embedded_shell_is_usable_without_its_install_rows() {
+        let mut checks = vec![
+            check(
+                CheckId::Setup,
+                Need::Required,
+                Status::Missing("not yet".into()),
+                Fix::Auto,
+            ),
+            check(
+                CheckId::Provider,
+                Need::Required,
+                Status::Missing("none".into()),
+                Fix::SignIn,
+            ),
+            ok(CheckId::Git, Need::Recommended),
+            ok(CheckId::Engram, Need::Recommended),
+        ];
+        assert!(usable(&checks));
+        assert!(!required_ok(&checks));
+        assert_eq!(install_plan(&checks), VecDeque::from([CheckId::Setup]));
+        checks[0] = ok(CheckId::Setup, Need::Required);
+        assert!(required_ok(&checks));
+        assert!(install_plan(&checks).is_empty());
     }
 
     #[test]

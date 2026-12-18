@@ -518,15 +518,15 @@ impl SessionView {
         // `switch_session` after: Gentle Shell treats the launch session as
         // fresh, so it starts in the saved permission mode, while a switched
         // one starts in Normal.
-        let resume = self.backend.pending_session.take();
-        let launched = resume.clone();
+        let launched = self.backend.pending_session.take();
         self.backend.launching_session = launched.clone();
         // A session of this machine's server shows its file while it wakes,
         // though it is not resumed from it (it already runs there).
         let served_file = self.served_file.take();
-        match resume.as_ref().or(served_file.as_ref()) {
-            Some(path) => self.preload_session(path.clone(), cx),
-            None => {
+        match (launched.as_ref(), served_file) {
+            (Some(path), _) => self.preload_resumed(path.clone(), cx),
+            (None, Some(path)) => self.preload_session(path, cx),
+            (None, None) => {
                 self.backend.preload = Preload::Off;
                 self._preload = Task::ready(());
             }
@@ -592,19 +592,27 @@ impl SessionView {
                     env.extend(crate::features::backend::engram::launch_env(&runs_on));
                     let spec = crate::features::backend::launch_spec(&runs_on, &cwd, &env, &files)?;
                     let resolved = std::time::Instant::now();
+                    // A conversation saved before the embedded Gentle
+                    // Shell's home was filled resumes from its copy there
+                    // (`main` filled it before any tab existed; this waits
+                    // for, or runs, a migration still pending).
+                    let launched = launched.map(|path| match here {
+                        true => pi_rpc::migrated_session(&path),
+                        false => path,
+                    });
                     // A conversation listed from this computer's view of the
                     // backend's home reads there as the backend's path.
-                    let resume = resume.map(|path| {
+                    let resume = launched.as_ref().map(|path| {
                         let path = path.to_string_lossy();
                         runs_on.path(&path).unwrap_or_else(|| path.into_owned())
                     });
                     // What this machine's server adds to its own launch for
                     // the tab.
                     let launch = here.then(|| served_launch(&env, &files));
-                    anyhow::Ok((spec, runs_on, resume, resolved, launch))
+                    anyhow::Ok((spec, runs_on, resume, launched, resolved, launch))
                 })
                 .await;
-            let (mut spec, runs_on, resume, resolved, launch) = match built {
+            let (mut spec, runs_on, resume, launched, resolved, launch) = match built {
                 Ok(built) => built,
                 Err(error) => {
                     let _ = this.update(cx, |this, cx| {
@@ -829,6 +837,18 @@ impl SessionView {
     /// side (`backend::read` goes through `cat` there), so its tabs wait
     /// for it as before rather than read a path this computer may not hold.
     pub(super) fn preload_session(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.preload_file(path, false, cx);
+    }
+
+    /// [`Self::preload_session`] for the conversation the tab resumes at
+    /// launch: on this computer, the file the launch resumes (its copy in
+    /// the embedded Gentle Shell's home, `pi_rpc::migrated_session`), not
+    /// the saved path.
+    fn preload_resumed(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.preload_file(path, true, cx);
+    }
+
+    fn preload_file(&mut self, path: PathBuf, resumed: bool, cx: &mut Context<Self>) {
         self.backend.preload = Preload::Reading;
         let runs_on = self.runs_on.clone();
         let cwd = self.cwd.clone();
@@ -837,7 +857,13 @@ impl SessionView {
                 let runs_on = runs_on.unwrap_or_else(|| crate::features::backend::for_tab(&cwd));
                 use gentle_core::backend::Backend;
                 match runs_on {
-                    Backend::Local => crate::features::sessions::server_preload(&path),
+                    Backend::Local => {
+                        let path = match resumed {
+                            true => pi_rpc::migrated_session(&path),
+                            false => path,
+                        };
+                        crate::features::sessions::server_preload(&path)
+                    }
                     Backend::Wsl { .. } => crate::features::sessions::resumed_messages(&path),
                     Backend::Command { .. } => None,
                 }

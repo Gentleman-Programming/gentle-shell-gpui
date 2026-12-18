@@ -28,6 +28,8 @@ pub struct Words {
     channel_bundled: String,
     channel_unknown: String,
     updated_by_gentle_ai: String,
+    channel_app: String,
+    comes_with_app: String,
     newer_commit: String,
     on_main: String,
     available: String,
@@ -61,6 +63,8 @@ impl Words {
             channel_bundled: language::text(cx, "updates.status.channel_bundled"),
             channel_unknown: language::text(cx, "updates.status.channel_unknown"),
             updated_by_gentle_ai: language::text(cx, "updates.status.updated_by_gentle_ai"),
+            channel_app: language::text(cx, "updates.status.channel_app"),
+            comes_with_app: language::text(cx, "updates.status.comes_with_app"),
             newer_commit: language::text(cx, "updates.status.newer_commit"),
             on_main: language::text(cx, "updates.status.on_main"),
             available: language::text(cx, "updates.status.available"),
@@ -99,6 +103,8 @@ impl Words {
             channel_bundled: text("updates.status.channel_bundled"),
             channel_unknown: text("updates.status.channel_unknown"),
             updated_by_gentle_ai: text("updates.status.updated_by_gentle_ai"),
+            channel_app: text("updates.status.channel_app"),
+            comes_with_app: text("updates.status.comes_with_app"),
             newer_commit: text("updates.status.newer_commit"),
             on_main: text("updates.status.on_main"),
             available: text("updates.status.available"),
@@ -120,17 +126,42 @@ impl Words {
     }
 }
 
+/// Who updates the Gentle Shell the active tab runs, as the app's own
+/// launcher check sees it (the Shell's `channel` can still say gentle-ai).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Updater {
+    /// Its own launcher (`gentle-shell upgrade`, `gentle-shell update`).
+    #[default]
+    Itself,
+    /// gentle-ai's managed install: gentle-ai updates it.
+    GentleAi,
+    /// The Gentle Shell shipped inside the app: the app's update replaces it.
+    App,
+}
+
+impl Updater {
+    /// From the launcher probe: `managed` by gentle-ai, `embedded` in the app.
+    pub fn of(managed: bool, embedded: bool) -> Self {
+        if embedded {
+            Self::App
+        } else if managed {
+            Self::GentleAi
+        } else {
+            Self::Itself
+        }
+    }
+}
+
 /// The "Gentle Shell X is available" offer from Gentle Shell's answer: only
 /// a release (or bundled) install with a newer stable release, never a
-/// skipped version, and never when gentle-ai manages the install (it updates
-/// it itself; `managed` is the app's own launcher check, the `channel` the
-/// Shell's).
+/// skipped version, and never when gentle-ai or the app updates the install
+/// (`updater` is the app's own launcher check, the `channel` the Shell's).
 pub fn offer_from_status(
     shell: &ShellUpdate,
-    managed: bool,
+    updater: Updater,
     skipped: Option<&str>,
 ) -> Option<UpdateOffer> {
-    if managed
+    if updater != Updater::Itself
         || shell.state != UpdateState::UpdateAvailable
         || !matches!(shell.channel, ShellChannel::Release | ShellChannel::Bundled)
     {
@@ -140,8 +171,10 @@ pub fn offer_from_status(
 }
 
 /// The commit offered by Update now for a self-managed main install.
-pub fn main_update_target(shell: &ShellUpdate, managed: bool) -> Option<&str> {
-    if managed || shell.channel != ShellChannel::Main || shell.state != UpdateState::UpdateAvailable
+pub fn main_update_target(shell: &ShellUpdate, updater: Updater) -> Option<&str> {
+    if updater != Updater::Itself
+        || shell.channel != ShellChannel::Main
+        || shell.state != UpdateState::UpdateAvailable
     {
         return None;
     }
@@ -149,8 +182,9 @@ pub fn main_update_target(shell: &ShellUpdate, managed: bool) -> Option<&str> {
 }
 
 /// Pi's update can be offered even when the Shell doesn't name a version.
-pub fn pi_update_available(status: &UpdateStatus, managed: bool) -> bool {
-    !is_managed(status.gentle_shell.channel, managed)
+pub fn pi_update_available(status: &UpdateStatus, updater: Updater) -> bool {
+    updater != Updater::App
+        && !is_managed(status.gentle_shell.channel, updater == Updater::GentleAi)
         && status.pi.state == UpdateState::UpdateAvailable
 }
 
@@ -161,10 +195,18 @@ fn is_managed(channel: ShellChannel, managed: bool) -> bool {
 /// The rows shown beside the versions, always: the channel, Gentle Shell's
 /// state, the update command Gentle Shell reports,
 /// Pi's state, and when the answer was looked up. An `unknown` state is
-/// never shown as up to date. A managed install says gentle-ai updates it.
-pub fn status_rows(status: &UpdateStatus, managed: bool, words: &Words) -> Vec<(String, String)> {
+/// never shown as up to date. A managed install says gentle-ai updates it;
+/// the Gentle Shell shipped in the app, that it is updated with the app.
+pub fn status_rows(
+    status: &UpdateStatus,
+    updater: Updater,
+    words: &Words,
+) -> Vec<(String, String)> {
     let shell = &status.gentle_shell;
-    let managed = is_managed(shell.channel, managed);
+    if updater == Updater::App {
+        return app_rows(status, words);
+    }
+    let managed = is_managed(shell.channel, updater == Updater::GentleAi);
     let mut rows = vec![(
         words.channel.clone(),
         channel_label(shell.channel, managed, words),
@@ -216,6 +258,32 @@ pub fn status_rows(status: &UpdateStatus, managed: bool, words: &Words) -> Vec<(
     };
     rows.push((words.pi.clone(), pi_state));
     if let Some(at) = &shell.checked_at {
+        rows.push((words.last_checked.clone(), checked_at_label(at)));
+    }
+    rows
+}
+
+/// The Gentle Shell shipped in the app, whatever channel it reports: the app's
+/// update brings its Gentle Shell and its Pi, so no command and no update.
+fn app_rows(status: &UpdateStatus, words: &Words) -> Vec<(String, String)> {
+    let comes_with_app = |current: Option<&str>| {
+        current.map_or_else(
+            || words.comes_with_app.clone(),
+            |c| format!("{} ({c})", words.comes_with_app),
+        )
+    };
+    let mut rows = vec![
+        (words.channel.clone(), words.channel_app.clone()),
+        (
+            words.gentle_shell.clone(),
+            comes_with_app(status.gentle_shell.current.as_deref()),
+        ),
+        (
+            words.pi.clone(),
+            comes_with_app(status.pi.current.as_deref()),
+        ),
+    ];
+    if let Some(at) = &status.gentle_shell.checked_at {
         rows.push((words.last_checked.clone(), checked_at_label(at)));
     }
     rows
@@ -331,6 +399,7 @@ pub fn packages_with_updates(status: &UpdateStatus) -> usize {
 mod tests {
     use pi_rpc::desktop_rpc::{DesktopRecord, SCHEMA, UpdateState, UpdateStatus, decode_payload};
 
+    use super::Updater::{self, App, GentleAi, Itself};
     use super::{
         Words, checked_at_label, main_update_target, offer_from_status, package_chip,
         package_status, packages_note, packages_with_updates, pi_update_available, status_rows,
@@ -370,7 +439,7 @@ mod tests {
     #[test]
     fn a_release_update_is_offered_like_the_npm_path() {
         let status = example("release", "4.9.0", "unknown");
-        let offer = offer_from_status(&status.gentle_shell, false, None).unwrap();
+        let offer = offer_from_status(&status.gentle_shell, Itself, None).unwrap();
         assert_eq!(
             (offer.current.as_str(), offer.latest.as_str()),
             ("4.8.0", "4.9.0")
@@ -378,14 +447,17 @@ mod tests {
         assert!(offer.notes_url.ends_with("/v4.9.0"));
         // Skipped, managed by gentle-ai (either way), or another channel: none.
         assert_eq!(
-            offer_from_status(&status.gentle_shell, false, Some("4.9.0")),
+            offer_from_status(&status.gentle_shell, Itself, Some("4.9.0")),
             None
         );
-        assert_eq!(offer_from_status(&status.gentle_shell, true, None), None);
+        assert_eq!(
+            offer_from_status(&status.gentle_shell, GentleAi, None),
+            None
+        );
         for channel in ["gentle-ai-managed", "main", "unknown"] {
             let other = example(channel, "4.9.0", "unknown");
             assert_eq!(
-                offer_from_status(&other.gentle_shell, false, None),
+                offer_from_status(&other.gentle_shell, Itself, None),
                 None,
                 "{channel}"
             );
@@ -393,7 +465,7 @@ mod tests {
         assert!(
             offer_from_status(
                 &example("bundled", "4.9.0", "unknown").gentle_shell,
-                false,
+                Itself,
                 None
             )
             .is_some()
@@ -404,18 +476,18 @@ mod tests {
     fn update_action_main_requires_a_new_commit_on_unmanaged_main() {
         let commit = "ce64a9a708e5";
         let mut main = example("main", commit, "unknown").gentle_shell;
-        assert_eq!(main_update_target(&main, false), Some(commit));
-        assert_eq!(main_update_target(&main, true), None);
+        assert_eq!(main_update_target(&main, Itself), Some(commit));
+        assert_eq!(main_update_target(&main, GentleAi), None);
         for state in [UpdateState::UpToDate, UpdateState::Unknown] {
             main.state = state;
-            assert_eq!(main_update_target(&main, false), None, "{state:?}");
+            assert_eq!(main_update_target(&main, Itself), None, "{state:?}");
         }
         main.state = UpdateState::UpdateAvailable;
         main.latest = None;
-        assert_eq!(main_update_target(&main, false), None);
+        assert_eq!(main_update_target(&main, Itself), None);
         for channel in ["release", "bundled", "gentle-ai-managed", "unknown"] {
             let shell = example(channel, "4.9.0", "unknown").gentle_shell;
-            assert_eq!(main_update_target(&shell, false), None, "{channel}");
+            assert_eq!(main_update_target(&shell, Itself), None, "{channel}");
         }
     }
 
@@ -426,21 +498,21 @@ mod tests {
         assert_eq!(bundled.pi.latest, None);
         assert_eq!(
             [
-                pi_update_available(&bundled, false),
-                pi_update_available(&bundled, true),
+                pi_update_available(&bundled, Itself),
+                pi_update_available(&bundled, GentleAi),
                 pi_update_available(
                     &example("gentle-ai-managed", "4.9.0", "update_available"),
-                    false,
+                    Itself,
                 ),
-                pi_update_available(&example("bundled", "4.9.0", "up_to_date"), false),
-                pi_update_available(&example("bundled", "4.9.0", "unknown"), false),
+                pi_update_available(&example("bundled", "4.9.0", "up_to_date"), Itself),
+                pi_update_available(&example("bundled", "4.9.0", "unknown"), Itself),
             ],
             [true, false, false, false, false]
         );
     }
 
     fn rows(status: &UpdateStatus, managed: bool) -> Vec<(String, String)> {
-        status_rows(status, managed, &Words::english())
+        status_rows(status, Updater::of(managed, false), &Words::english())
     }
 
     fn owned(rows: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -566,6 +638,58 @@ mod tests {
                 .iter()
                 .all(|(label, _)| label != "Update command")
         );
+    }
+
+    /// The launcher probe decides who updates the Shell; the app's own
+    /// `shell/` wins over everything else.
+    #[test]
+    fn the_updater_comes_from_the_launcher_probe() {
+        assert_eq!(Updater::of(false, false), Itself);
+        assert_eq!(Updater::of(true, false), GentleAi);
+        assert_eq!(Updater::of(false, true), App);
+        assert_eq!(Updater::of(true, true), App);
+    }
+
+    /// S14: the Gentle Shell shipped in the app is never offered a release,
+    /// main or Pi update, whatever channel it reports.
+    #[test]
+    fn the_embedded_shell_is_offered_no_update() {
+        for channel in ["release", "bundled", "main", "gentle-ai-managed", "unknown"] {
+            let status = example(channel, "4.9.0", "update_available");
+            assert_eq!(
+                offer_from_status(&status.gentle_shell, App, None),
+                None,
+                "{channel}"
+            );
+            assert_eq!(
+                main_update_target(&status.gentle_shell, App),
+                None,
+                "{channel}"
+            );
+            assert!(!pi_update_available(&status, App), "{channel}");
+        }
+    }
+
+    /// S14: its channel reads as updated with the app, with no update
+    /// command and no Pi update to run.
+    #[test]
+    fn the_embedded_shell_reads_as_updated_with_the_app() {
+        for channel in ["release", "bundled", "main", "gentle-ai-managed", "unknown"] {
+            assert_eq!(
+                status_rows(
+                    &example(channel, "4.9.0", "update_available"),
+                    App,
+                    &Words::english()
+                ),
+                owned(&[
+                    ("Channel", "updated with the app"),
+                    ("Gentle Shell", "comes with the app (4.8.0)"),
+                    ("Pi", "comes with the app (1.5.2)"),
+                    ("Last checked", "2026-11-17 12:00 UTC"),
+                ]),
+                "{channel}"
+            );
+        }
     }
 
     #[test]
