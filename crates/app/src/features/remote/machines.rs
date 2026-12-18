@@ -129,6 +129,7 @@ pub struct Machine {
     /// The system its server runs on, as its `hello` said.
     os: Option<String>,
     first_host_recovery: bool,
+    first_host_recovery_epoch: Option<Value>,
     /// Its server said in its `hello` that it runs `exec` for the machine's
     /// owner: its tabs' git runs there ([`session_folder`]).
     exec: bool,
@@ -767,6 +768,7 @@ impl Machine {
             shell_folders: ShellFolders::default(),
             os: None,
             first_host_recovery: false,
+            first_host_recovery_epoch: None,
             exec: false,
             engram: false,
             files: false,
@@ -1984,6 +1986,17 @@ async fn serve(
     refused.unwrap_or(State::Connecting)
 }
 
+fn recovery_epoch(machine: &Machine, hello: &Value) -> Option<Value> {
+    if machine.saved.is_this_machine()
+        && machine.os.as_deref() == Some("windows")
+        && machine.first_host_recovery
+    {
+        hello.get("firstHostRecoveryEpoch").cloned()
+    } else {
+        None
+    }
+}
+
 fn is_current_connection(fingerprint: &str, source: &Weak<Connection>, cx: &App) -> bool {
     cx.try_global::<Remote>()
         .and_then(|remote| {
@@ -2035,6 +2048,7 @@ fn attached(
     let close_undo = plain::closes_with_undo(hello);
     machine.first_host_recovery = plain::supports_first_host_recovery(hello);
     machine.os = plain::server_os(hello).map(str::to_string);
+    machine.first_host_recovery_epoch = recovery_epoch(machine, hello);
     machine.exec = plain::runs_exec(hello);
     machine.engram = plain::runs_engram(hello);
     machine.files = plain::runs_files(hello);
@@ -2618,14 +2632,26 @@ pub fn make_host(fingerprint: &str, cx: &mut App) -> Result<(), String> {
             let machine = machines.list.iter().find(|m| m.saved.fingerprint == host)?;
             Some((machine.saved.name.clone(), machine.connection.clone()?))
         });
+    let id = format!("host-{}", machines.opens + 1);
+    let key = if windows_first_host {
+        let nonce = RandomState::new().hash_one(&id);
+        Some(match &target.first_host_recovery_epoch {
+            Some(epoch) => epoch
+                .as_str()
+                .and_then(|epoch| wire::first_host_recovery_key(epoch, &format!("{nonce:016x}")))
+                .ok_or_else(|| {
+                    language::text(cx, "settings.remote.machines.windows_host_unverified")
+                })?,
+            None => format!("first-host-{nonce:016x}-{id}"),
+        })
+    } else {
+        None
+    };
     let at = remote_machines::reached_at(&target.saved, this_machine.as_deref());
     let name = target.saved.name.clone();
     let machines = &mut cx.global_mut::<Remote>().machines;
     machines.opens += 1;
-    let id = format!("host-{}", machines.opens);
-    if windows_first_host {
-        let nonce = RandomState::new().hash_one(&id);
-        let key = format!("first-host-{nonce:016x}-{id}");
+    if let Some(key) = key {
         machines.first_host = Some(FirstHostAttempt {
             key: key.clone(),
             id: id.clone(),
@@ -2965,6 +2991,7 @@ fn unreached(saved: Saved, state: State) -> Machine {
         shell_folders: ShellFolders::default(),
         os: None,
         first_host_recovery: false,
+        first_host_recovery_epoch: None,
         exec: false,
         engram: false,
         files: false,
@@ -3195,6 +3222,7 @@ pub(crate) fn serve_machine(
     machine.terminal_sessions = terminal_capability(&machine.saved, hello);
     machine.first_host_recovery = plain::supports_first_host_recovery(hello);
     machine.os = plain::server_os(hello).map(str::to_string);
+    machine.first_host_recovery_epoch = recovery_epoch(&machine, hello);
     machine.exec = plain::runs_exec(hello);
     machine.engram = plain::runs_engram(hello);
     machine.files = plain::runs_files(hello);

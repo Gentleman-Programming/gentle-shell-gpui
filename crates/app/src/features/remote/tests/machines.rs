@@ -921,6 +921,93 @@ mod host_role {
         assert_eq!(request["machines"], json!([]));
     }
 
+    #[gpui_kit::test]
+    fn windows_first_host_advertised_epoch_keys_and_reconnect(cx: &mut TestAppContext) {
+        let scratch = Scratch::new("windows-recovery-epoch");
+        start(&scratch, cx);
+        let epoch = "0123456789abcdef0123456789abcdef";
+        let hello = json!({"type":"hello", "version":1, "os":"windows", "firstHostRecovery":true, "firstHostRecoveryEpoch":epoch});
+        let (connection, requests) = recorded();
+        cx.update(|cx| {
+            super::super::super::serve_machine(
+                Saved::this_machine(),
+                connection,
+                &hello,
+                Vec::new(),
+                cx,
+            )
+        });
+        save_machines(&scratch, &[]);
+        cx.update(|cx| make_host(remote_machines::THIS_MACHINE, cx))
+            .unwrap();
+        let apply = sent(&requests, "first_host_apply").unwrap();
+        let key = apply["key"].as_str().unwrap();
+        assert_eq!(
+            pi_rpc::remote::relay::first_host_recovery_key_epoch(key),
+            Some(epoch)
+        );
+        let next = json!({"type":"hello", "version":1, "os":"windows", "firstHostRecovery":true, "firstHostRecoveryEpoch":"fedcba9876543210fedcba9876543210"});
+        let (connection, requests) = recorded();
+        cx.update(|cx| {
+            super::super::super::machines::reconnect(
+                remote_machines::THIS_MACHINE,
+                Some(connection),
+                &next,
+                cx,
+            )
+        });
+        assert_eq!(sent(&requests, "first_host_resolve").unwrap()["key"], key);
+        assert_eq!(sent(&requests, "first_host_apply"), None);
+    }
+
+    #[gpui_kit::test]
+    fn windows_first_host_non_string_epoch_is_rejected(cx: &mut TestAppContext) {
+        let scratch = Scratch::new("windows-invalid-recovery-number");
+        start(&scratch, cx);
+        let hello = json!({"type":"hello", "version":1, "os":"windows", "firstHostRecovery":true, "firstHostRecoveryEpoch":42});
+        let (connection, requests) = recorded();
+        cx.update(|cx| {
+            super::super::super::serve_machine(
+                Saved::this_machine(),
+                connection,
+                &hello,
+                Vec::new(),
+                cx,
+            )
+        });
+        save_machines(&scratch, &[]);
+        assert!(
+            cx.update(|cx| make_host(remote_machines::THIS_MACHINE, cx))
+                .is_err()
+        );
+        assert_eq!(sent(&requests, "first_host_apply"), None);
+        assert!(saved(&scratch).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn windows_first_host_malformed_epoch_is_rejected(cx: &mut TestAppContext) {
+        let scratch = Scratch::new("windows-invalid-recovery-epoch");
+        start(&scratch, cx);
+        let hello = json!({"type":"hello", "version":1, "os":"windows", "firstHostRecovery":true, "firstHostRecoveryEpoch":"not-an-epoch"});
+        let (connection, requests) = recorded();
+        cx.update(|cx| {
+            super::super::super::serve_machine(
+                Saved::this_machine(),
+                connection,
+                &hello,
+                Vec::new(),
+                cx,
+            )
+        });
+        save_machines(&scratch, &[]);
+        assert!(
+            cx.update(|cx| make_host(remote_machines::THIS_MACHINE, cx))
+                .is_err()
+        );
+        assert_eq!(sent(&requests, "first_host_apply"), None);
+        assert!(saved(&scratch).is_empty());
+    }
+
     /// A lost request is indistinguishable from one still executing: a
     /// non-host hello cannot authorize another promotion.
     #[gpui_kit::test]

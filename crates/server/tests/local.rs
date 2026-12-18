@@ -558,6 +558,71 @@ fn until_exit(client: &Connection, terminal: &str, input: &str) -> String {
 
 #[cfg(windows)]
 #[test]
+fn first_host_rollback_recovers_new_attempt_across_server_restarts() {
+    use pi_rpc::remote::relay::first_host_recovery_key;
+
+    let state = State::new("first-host-rollback");
+    let (client, _) = relay_client(&state);
+    assert_eq!(
+        request(
+            &client,
+            json!({"type":"first_host_resolve", "id":"old", "key":"old"})
+        )["outcome"],
+        "cancelled"
+    );
+    drop(client);
+    assert_eq!(state.output("stop").trim(), "stopped");
+    let path = state.0.join("machines.json");
+    std::fs::write(&path, br#"{"host":false,"machines":[]}"#).unwrap();
+    let (client, hello) = relay_client(&state);
+    assert_eq!(hello["firstHostRecovery"], true);
+    let epoch = hello["firstHostRecoveryEpoch"]
+        .as_str()
+        .expect("recovery epoch");
+    let key = first_host_recovery_key(epoch, "0123456789abcdef").unwrap();
+    let stale = first_host_recovery_key(epoch, "fedcba9876543210").unwrap();
+    let before = std::fs::read(&path).unwrap();
+    for message in [
+        json!({"type":"first_host_resolve", "id":"r", "key":"old"}),
+        json!({"type":"first_host_apply", "id":"a", "key":"old", "machines":[]}),
+    ] {
+        assert_eq!(request(&client, message)["outcome"], "unknown");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+    client
+        .send(&json!({"type":"first_host_apply", "id":"new", "key":key, "machines":[]}))
+        .unwrap();
+    loop {
+        let reply = receive(&client);
+        if reply["type"] == "first_host_result" {
+            assert_eq!(reply["outcome"], "applied");
+            assert_eq!(reply["key"], key);
+            break;
+        }
+    }
+    drop(client);
+    assert_eq!(state.output("stop").trim(), "stopped");
+    let (client, hello) = relay_client(&state);
+    assert_ne!(hello["firstHostRecoveryEpoch"], epoch);
+    assert_eq!(
+        request(
+            &client,
+            json!({"type":"first_host_resolve", "id":"persisted", "key":key})
+        )["outcome"],
+        "applied"
+    );
+    let before = std::fs::read(&path).unwrap();
+    for message in [
+        json!({"type":"first_host_resolve", "id":"stale-r", "key":stale}),
+        json!({"type":"first_host_apply", "id":"stale-a", "key":stale, "machines":[]}),
+    ] {
+        assert_eq!(request(&client, message)["outcome"], "unknown");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+}
+
+#[cfg(windows)]
+#[test]
 fn first_host_recovery_fences_late_requests_and_survives_restart() {
     let state = State::new("first-host-wire");
     let (client, hello) = relay_client(&state);
