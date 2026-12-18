@@ -41,8 +41,20 @@ fn base_url() -> String {
 /// What `folder`'s Engram answers `read`: its JSON, or why not. Another
 /// machine's says which machine it was.
 fn get(folder: &Folder, read: &EngramRead, words: &Words) -> Result<Value, String> {
+    get_at(folder, read, words, None)
+}
+
+/// [`get`] at an explicit local endpoint instead of this desktop's
+/// environment-derived one (`None` keeps [`base_url`]).
+fn get_at(
+    folder: &Folder,
+    read: &EngramRead,
+    words: &Words,
+    endpoint: Option<&str>,
+) -> Result<Value, String> {
     let Some(machine) = folder.machine() else {
-        let (status, body) = here(read, words)?;
+        let base = endpoint.map(str::to_string).unwrap_or_else(base_url);
+        let (status, body) = here(read, words, &base)?;
         return answer(status, body, words);
     };
     let answered = machine.engram(read)?;
@@ -61,7 +73,7 @@ fn stopped(error: &ureq::Error) -> bool {
 /// This computer's Engram's status and JSON body for `read` (`None` when
 /// the body isn't JSON): straight there, never through a proxy the
 /// environment names, which would get the token.
-fn here(read: &EngramRead, words: &Words) -> Result<(u16, Option<Value>), String> {
+fn here(read: &EngramRead, words: &Words, base: &str) -> Result<(u16, Option<Value>), String> {
     let agent: ureq::Agent = crate::shared::http::config()
         .proxy(None)
         .max_redirects(0)
@@ -69,7 +81,7 @@ fn here(read: &EngramRead, words: &Words) -> Result<(u16, Option<Value>), String
         .timeout_global(Some(Duration::from_secs(8)))
         .build()
         .into();
-    let mut request = agent.get(format!("{}{}", base_url(), read.path()));
+    let mut request = agent.get(format!("{}{}", base.trim_end_matches('/'), read.path()));
     if let Ok(token) = std::env::var("ENGRAM_HTTP_TOKEN")
         && !token.is_empty()
     {
@@ -114,6 +126,86 @@ pub(super) fn current_project(folder: &Folder, words: &Words) -> Result<Option<S
         .as_str()
         .filter(|p| !p.is_empty())
         .map(str::to_string))
+}
+
+/// Whether this computer's Engram answers at all: the reachability probe
+/// a session watcher polls after its backend started while Engram was
+/// down. The error's words are discarded, so they are left empty.
+/// Whether `url` names this computer: a loopback host literal. Anything
+/// else — a DNS name, a private-range address, text that is not a URL —
+/// is not.
+fn url_is_loopback(url: &str) -> bool {
+    let Some((_, rest)) = url.trim().split_once("://") else {
+        return false;
+    };
+    // The authority is what the transport connects to: an '@' in it is
+    // userinfo, and the host is the text after it — `localhost:secret@`
+    // names a remote host, not this computer. Reject userinfo outright
+    // rather than classify the text before the first colon.
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return false;
+    }
+    let host = if let Some(v6) = authority.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host == "localhost" || host == "::1" {
+        return true;
+    }
+    let octets: Vec<&str> = host.split('.').collect();
+    octets.len() == 4
+        && octets.first() == Some(&"127")
+        && octets.iter().all(|o| o.parse::<u8>().is_ok())
+}
+
+/// Whether the endpoint the automatic watcher would probe is loopback:
+/// `ENGRAM_URL`'s host when set, else the `ENGRAM_PORT`/default endpoint
+/// on loopback by construction. An off-machine endpoint gets no automatic
+/// background requests (workspace path, configured token); opening the
+/// Memory screen still reads it on request, as before.
+pub(crate) fn endpoint_is_loopback() -> bool {
+    match std::env::var("ENGRAM_URL") {
+        Ok(url) if !url.trim().is_empty() => url_is_loopback(&url),
+        _ => true,
+    }
+}
+
+/// Whether `url` names this computer, for a server-reported endpoint:
+/// the same userinfo-rejecting authority classification the desktop-env
+/// gate uses.
+pub(crate) fn endpoint_url_is_loopback(url: &str) -> bool {
+    url_is_loopback(url)
+}
+
+/// The reachability probe at `endpoint` when the session's server
+/// reported one (the endpoint its agent actually uses), else at this
+/// desktop's environment-derived endpoint. A reported endpoint is
+/// probed only when it is loopback, exactly like the env-derived one:
+/// the automatic watcher never sends the workspace path or the token
+/// off-machine.
+pub(crate) fn reachable_at(folder: &Folder, endpoint: Option<&str>) -> bool {
+    match endpoint {
+        Some(url) if !url_is_loopback(url) => return false,
+        None if !endpoint_is_loopback() => return false,
+        _ => {}
+    }
+    let words = Words {
+        not_running: String::new(),
+        no_answer: String::new(),
+        answered: String::new(),
+        without_json: String::new(),
+    };
+    get_at(
+        folder,
+        &EngramRead::Project {
+            cwd: folder.to_string_lossy().into_owned(),
+        },
+        &words,
+        endpoint,
+    )
+    .is_ok()
 }
 
 /// The `shown` newest observations for an empty search, else `/search`'s best
@@ -298,6 +390,94 @@ mod tests {
             return;
         }
         run_apart(TEST, &format!("http://127.0.0.1:{}", nothing_listening()));
+    }
+
+    /// The reachability probe the session watcher uses: nothing listening
+    /// means unreachable.
+    #[test]
+    fn unreachable_when_nothing_listens() {
+        const TEST: &str = "features::memory::client::tests::unreachable_when_nothing_listens";
+        if std::env::var_os(CHILD).is_some() {
+            let folder = Folder::here(std::env::temp_dir());
+            assert!(!super::reachable_at(&folder, None));
+            return;
+        }
+        run_apart(TEST, &format!("http://127.0.0.1:{}", nothing_listening()));
+    }
+
+    /// The reachability probe the session watcher uses: an answering
+    /// Engram means reachable.
+    #[test]
+    fn reachable_when_engram_answers() {
+        const TEST: &str = "features::memory::client::tests::reachable_when_engram_answers";
+        if std::env::var_os(CHILD).is_some() {
+            let folder = Folder::here(std::env::temp_dir());
+            assert!(super::reachable_at(&folder, None));
+            return;
+        }
+        let (engram, _) = listening();
+        run_apart(TEST, &format!("http://127.0.0.1:{engram}"));
+    }
+
+    /// A server-reported endpoint wins over this desktop's environment:
+    /// with ENGRAM_URL naming a dead port in this process, the probe
+    /// still answers at the reported listener, and an off-loopback or
+    /// userinfo reported endpoint is never probed.
+    #[test]
+    fn reachable_uses_the_reported_endpoint_over_the_desktop_env() {
+        const TEST: &str = "features::memory::client::tests::reachable_uses_the_reported_endpoint_over_the_desktop_env";
+        if std::env::var_os(CHILD).is_some() {
+            let folder = Folder::here(std::env::temp_dir());
+            let (engram, _) = listening();
+            let reported = format!("http://127.0.0.1:{engram}");
+            assert!(
+                super::reachable_at(&folder, Some(&reported)),
+                "reported endpoint must be probed over the desktop env"
+            );
+            assert!(
+                !super::reachable_at(&folder, Some("http://127.0.0.1@evil.example:7437")),
+                "userinfo reported endpoint must not be probed"
+            );
+            assert!(
+                !super::reachable_at(&folder, Some("http://engram.example.com:7437")),
+                "off-loopback reported endpoint must not be probed"
+            );
+            return;
+        }
+        // This process's ENGRAM_URL (the desktop env) names nothing.
+        run_apart(TEST, &format!("http://127.0.0.1:{}", nothing_listening()));
+    }
+
+    /// The automatic watcher only ever probes a loopback endpoint: an
+    /// operator-configured off-machine `ENGRAM_URL` gets no background
+    /// requests (workspace path, token) from merely opening a session.
+    #[test]
+    fn only_loopback_urls_are_probed_automatically() {
+        for url in [
+            "http://127.0.0.1:7437",
+            "http://localhost:7437",
+            "https://[::1]:7437",
+            "http://127.0.0.1",
+            // An '@' in the path is not userinfo: the authority is loopback.
+            "http://127.0.0.1:7437/@weird",
+        ] {
+            assert!(super::url_is_loopback(url), "{url}");
+        }
+        for url in [
+            "http://engram.example.com:7437",
+            "http://127.0.0.1.evil.example",
+            "http://10.0.0.5:7437",
+            "not a url",
+            "127.0.0.1:7437",
+            "",
+            // Userinfo: the transport connects to the host after the '@',
+            // not to the loopback-looking text before the first colon.
+            "http://localhost:secret@engram.example.com:7437",
+            "http://127.0.0.1@evil.example:7437",
+            "http://user@127.0.0.1:7437",
+        ] {
+            assert!(!super::url_is_loopback(url), "{url}");
+        }
     }
 
     /// This computer's Engram is asked at `ENGRAM_URL` (trimmed as the

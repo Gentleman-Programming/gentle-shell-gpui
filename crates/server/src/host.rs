@@ -1206,6 +1206,11 @@ impl State {
     }
 
     fn sessions(&self) -> Value {
+        // The endpoint every agent here inherits from this server's
+        // environment: reported so the desktop's Engram watcher probes
+        // the endpoint the agent actually uses, whatever the desktop's
+        // own environment says.
+        let engram_url = crate::engram::endpoint();
         let list: Vec<SessionInfo> = self
             .sessions
             .iter()
@@ -1220,6 +1225,7 @@ impl State {
                 closed: s.closed.is_some(),
                 hibernated: !s.awake(),
                 session_file: s.session_file.clone(),
+                engram_url: Some(engram_url.clone()),
             })
             .collect();
         wire::sessions(&list)
