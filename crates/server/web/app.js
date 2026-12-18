@@ -2309,10 +2309,11 @@ export function conversation(machineId, sessionId) {
   function showEarlier(e) {
     if (whole) return;
     e.currentTarget.disabled = true;
-    whole = listen(`${sessionUrl}&full=1`);
+    whole = listen(sessionUrl);
   }
 
-  let live = listen(sessionUrl);
+  // A long conversation opens on its latest turns.
+  let live = listen(`${sessionUrl}&latest=1`);
   function listen(url) {
     const self = stream(url, {
       snapshot(snap) {

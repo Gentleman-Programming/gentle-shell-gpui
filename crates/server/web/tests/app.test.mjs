@@ -1465,19 +1465,20 @@ test('an ended session that did send its conversation keeps it above the card', 
   assert.ok(!classed(root, 'ended')[0].className.includes('error'));
 });
 
-// A long conversation's first snapshot holds its latest turns (`earlier`:
-// how many messages the host left out); Show earlier messages asks for the
-// whole one with `&full=1`.
+// A long conversation's first snapshot, asked for with `&latest=1`, holds its
+// latest turns (`earlier`: how many messages the host left out); Show earlier
+// messages asks for the whole one without it.
 const said = (role, text) => ({ role, content: role === 'user' ? text : [{ type: 'text', text }] });
 const older = [said('user', 'first ask'), said('assistant', 'first answer')];
 const latest = [said('user', 'latest ask'), said('assistant', 'latest answer')];
 const trimmed = { messages: latest, state: { isStreaming: false }, questions: [], earlier: { messages: older.length } };
 const earlierButton = (root) => buttonNamed(root, 'Show earlier messages');
-const wholeStream = (sources) => sources.filter((s) => s.url === 'api/session?machine=m&session=s2&full=1');
+const wholeStream = (sources) => sources.filter((s) => s.url === 'api/session?machine=m&session=s2');
 const times = (root, text) => textOf(classed(root, 'tx')[0]).split(text).length - 1;
 
 test('a trimmed conversation opens with Show earlier messages above it; one sent whole has no such button', async (t) => {
   const { root, stream } = conversationOf(t, { id: 's2', state: 'idle', title: 'Long', cwd: '/work/x' });
+  assert.equal(stream.url, 'api/session?machine=m&session=s2&latest=1', 'the latest turns asked for');
   stream.fire('snapshot', trimmed);
   await settle();
   const tx = classed(root, 'tx')[0];

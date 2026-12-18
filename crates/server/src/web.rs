@@ -9,10 +9,10 @@
 //!   `/icon.svg`: the client, built into the server (`crates/server/web`).
 //! - `GET /api/events`: Server-Sent Events, `machines` with every machine
 //!   of the hub (`hub.rs`) on connect and on every change.
-//! - `GET /api/session?machine=<id>&session=<id>[&full=1]`: Server-Sent
-//!   Events, `snapshot` `{messages,state,questions}` (a long one trimmed to
-//!   its latest turns, with `earlier` and maybe `gentleTodo`, unless
-//!   `full=1`: [`first_snapshot`]), then `record` per Pi record,
+//! - `GET /api/session?machine=<id>&session=<id>[&latest=1]`: Server-Sent
+//!   Events, `snapshot` `{messages,state,questions}` (with `latest=1`, a
+//!   long one trimmed to its latest turns, with `earlier` and maybe
+//!   `gentleTodo`: [`first_snapshot`]), then `record` per Pi record,
 //!   `resolved` `{id}`, and `ended` `{reason}` last.
 //! - `POST /api/command` `{machine,session,command}`: the Pi response.
 //! - `POST /api/answer` `{machine,session,id,value|confirmed|cancelled}`:
@@ -1266,7 +1266,7 @@ fn session(mut stream: TcpStream, hub: &Hub, request: &Request, stop: &AtomicBoo
             return;
         }
     };
-    let first = first_snapshot(&watching.snapshot, request.query("full"));
+    let first = first_snapshot(&watching.snapshot, request.query("latest"));
     if event(&mut stream, "snapshot", &first).is_err() {
         return;
     }
@@ -1320,19 +1320,21 @@ const PLAN_CAP: usize = 16 * 1024;
 /// not the person's (`AGENT_WAKE` in `web/app.js`), so no turn starts there.
 const AGENT_WAKE: &str = "[System-generated Gentle Agents notification, not written by the user]";
 
-/// The phone's first snapshot of a session. Whole when `full` is `1` (the
-/// phone's Show earlier messages; any other value is not that ask and gets
-/// the default, as unknown parameters are ignored) or when its messages fit
-/// in [`SNAPSHOT_BUDGET`]. Otherwise the latest whole turns, each from one
-/// of the person's messages on (so a call never loses its result), within
-/// that budget (the latest turn at least), marked `earlier` `{messages}`
-/// with how many were left out, and with `gentleTodo`, the latest plan left
-/// out (within [`PLAN_CAP`]), when none kept is newer: the phone rebuilds
-/// its plan from the messages it gets.
-fn first_snapshot(snapshot: &Value, full: Option<&str>) -> Value {
+/// The phone's first snapshot of a session. Whole unless `latest` is `1`
+/// (the page's first stream asks for it; Show earlier messages and a page
+/// shipped before it, which takes what it gets as the whole transcript, do
+/// not, and any other value is not that ask, as unknown parameters are
+/// ignored), and whole when its messages fit in [`SNAPSHOT_BUDGET`].
+/// Otherwise the latest whole turns, each from one of the person's messages
+/// on (so a call never loses its result), within that budget (the latest
+/// turn at least), marked `earlier` `{messages}` with how many were left
+/// out, and with `gentleTodo`, the latest plan left out (within
+/// [`PLAN_CAP`]), when none kept is newer: the phone rebuilds its plan from
+/// the messages it gets.
+fn first_snapshot(snapshot: &Value, latest: Option<&str>) -> Value {
     let mut first = json!({"messages": snapshot["messages"], "state": snapshot["state"],
         "questions": snapshot["questions"]});
-    if full == Some("1") || snapshot["messages"].to_string().len() <= SNAPSHOT_BUDGET {
+    if latest != Some("1") || snapshot["messages"].to_string().len() <= SNAPSHOT_BUDGET {
         return first;
     }
     let messages = snapshot["messages"]
@@ -1727,7 +1729,7 @@ mod tests {
     #[test]
     fn the_phones_first_snapshot_holds_the_latest_whole_turns_within_its_budget() {
         let messages: Vec<Value> = long().collect();
-        let first = first_snapshot(&snapshot_of(messages.clone()), None);
+        let first = first_snapshot(&snapshot_of(messages.clone()), Some("1"));
         let kept = first["messages"].as_array().unwrap();
         let earlier = messages.len() - kept.len();
         // The latest messages as they came (nothing heavy here), from one of
@@ -1774,7 +1776,7 @@ mod tests {
         messages.push(wake.clone());
         messages.push(big.clone());
         // The latest turn alone takes more than the budget: still sent whole.
-        let first = first_snapshot(&snapshot_of(messages.clone()), None);
+        let first = first_snapshot(&snapshot_of(messages.clone()), Some("1"));
         assert_eq!(
             first["messages"],
             json!([{"role": "user", "content": "last"}, big, wake, big])
@@ -1786,7 +1788,7 @@ mod tests {
     fn a_conversation_of_one_turn_larger_than_the_budget_is_sent_whole_with_no_mark() {
         // Nothing could be left out without cutting the latest turn.
         let snapshot = snapshot_of(turn(0, SNAPSHOT_BUDGET));
-        assert_eq!(first_snapshot(&snapshot, None), whole(&snapshot));
+        assert_eq!(first_snapshot(&snapshot, Some("1")), whole(&snapshot));
     }
 
     #[test]
@@ -1797,18 +1799,32 @@ mod tests {
             {"type": "image", "mimeType": "image/png", "data": "AAAA"}]}),
         );
         let snapshot = snapshot_of(messages);
-        assert_eq!(first_snapshot(&snapshot, None), whole(&snapshot));
+        assert_eq!(first_snapshot(&snapshot, Some("1")), whole(&snapshot));
     }
 
     #[test]
-    fn only_full_1_asks_for_the_whole_conversation() {
+    fn a_page_that_does_not_ask_for_the_latest_turns_gets_the_whole_conversation() {
+        // A page shipped before the trimmed snapshot takes what it gets as
+        // the whole transcript.
         let snapshot = snapshot_of(long().collect());
-        assert_eq!(first_snapshot(&snapshot, Some("1")), whole(&snapshot));
-        // Any other value is not that ask: the trimmed one, as with none.
-        let trimmed = first_snapshot(&snapshot, None);
+        assert!(snapshot["messages"].to_string().len() > SNAPSHOT_BUDGET);
+        let first = first_snapshot(&snapshot, None);
+        assert_eq!(first, whole(&snapshot));
+        assert!(first.get("earlier").is_none(), "{}", first["earlier"]);
+    }
+
+    #[test]
+    fn only_latest_1_asks_for_the_latest_turns() {
+        let snapshot = snapshot_of(long().collect());
+        let trimmed = first_snapshot(&snapshot, Some("1"));
         assert!(trimmed["earlier"].is_object(), "{}", trimmed["earlier"]);
+        // Any other value is not that ask: the whole one, as with none.
         for other in ["", "0", "true", "01", "1 ", "yes"] {
-            assert_eq!(first_snapshot(&snapshot, Some(other)), trimmed, "{other:?}");
+            assert_eq!(
+                first_snapshot(&snapshot, Some(other)),
+                whole(&snapshot),
+                "{other:?}"
+            );
         }
     }
 
@@ -1826,7 +1842,7 @@ mod tests {
 
     #[test]
     fn the_trimmed_snapshot_carries_the_latest_plan_it_left_out_when_none_kept_is_newer() {
-        let first = |messages: Vec<Value>| first_snapshot(&snapshot_of(messages), None);
+        let first = |messages: Vec<Value>| first_snapshot(&snapshot_of(messages), Some("1"));
         let tasks = |title: &str| json!({"tasks": [{"title": title, "status": "in_progress"}]});
         // Two plans left out: the later one, as its todo result carried it.
         let two = planned("p1", "First")
