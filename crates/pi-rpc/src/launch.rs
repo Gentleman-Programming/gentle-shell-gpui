@@ -135,6 +135,47 @@ impl LaunchSpec {
         command
     }
 
+    /// [`Self::print_command`] with stdin piped, for a run whose first
+    /// prompt Pi reads from stdin (its piped-stdin contract under
+    /// `--print`): argv carries only `sub`'s flags, never prompt text.
+    /// A multi-line prompt as an argument is rejected by std's Windows
+    /// batch-file escaper for the `.cmd` launcher, and any prompt meets
+    /// cmd.exe's command-line length limit; on stdin neither applies.
+    pub fn print_command_with_piped_stdin<S: AsRef<OsStr>>(
+        &self,
+        sub: impl IntoIterator<Item = S>,
+    ) -> std::process::Command {
+        let mut command = self.print_command(sub);
+        command.stdin(Stdio::piped());
+        command
+    }
+
+    /// Run [`Self::print_command_with_piped_stdin`] with `prompt` as the
+    /// child's piped stdin (Pi's first prompt under `--print`) and
+    /// capture its stdout, like `Command::output` but with an optional
+    /// deadline: past `timeout` the child is killed and the run is
+    /// `Ok(None)`, as in [`output_within`]; `None` waits without a
+    /// deadline, as `Command::output` does. Stderr is captured into the
+    /// returned [`Output`](std::process::Output) only when
+    /// `capture_stderr`; otherwise it goes to the null sink, so a
+    /// launcher's diagnostics the caller discards (the automatic title
+    /// run) never accumulate in this process's memory. The prompt is
+    /// written from its own thread while the output pipes are drained
+    /// on theirs, so a prompt (or reply) larger than a pipe buffer
+    /// cannot deadlock against a full stdout. A spawn failure is the
+    /// `Err` (an [`std::io::ErrorKind::InvalidInput`] from a batch
+    /// launcher keeps its kind for the caller to map).
+    pub fn run_print_with_stdin_prompt<S: AsRef<OsStr>>(
+        &self,
+        sub: impl IntoIterator<Item = S>,
+        prompt: &str,
+        timeout: Option<Duration>,
+        capture_stderr: bool,
+    ) -> std::io::Result<Option<std::process::Output>> {
+        let mut command = self.print_command_with_piped_stdin(sub);
+        run_captured_with_stdin(&mut command, prompt.as_bytes(), timeout, capture_stderr)
+    }
+
     /// Start the RPC backend this spec describes once, with no session and
     /// its input already closed, and wait (up to `timeout`) for it to exit:
     /// Pi loads its extensions, then ends at the end of its input. Pi keeps
@@ -1520,11 +1561,11 @@ const BUSY_SPAWN_GRACE: std::time::Duration = std::time::Duration::from_millis(5
 fn spawn_retrying_busy(
     command: &mut std::process::Command,
     deadline: std::time::Instant,
-) -> Option<std::process::Child> {
+) -> std::io::Result<std::process::Child> {
     let retry_until = deadline.min(std::time::Instant::now() + BUSY_SPAWN_GRACE);
     loop {
         match command.spawn() {
-            Ok(child) => return Some(child),
+            Ok(child) => return Ok(child),
             Err(err)
                 if err.kind() == std::io::ErrorKind::ExecutableFileBusy
                     && std::time::Instant::now() < retry_until =>
@@ -1532,9 +1573,27 @@ fn spawn_retrying_busy(
                 let remaining = retry_until.saturating_duration_since(std::time::Instant::now());
                 std::thread::sleep(std::time::Duration::from_millis(5).min(remaining));
             }
-            Err(_) => return None,
+            Err(err) => return Err(err),
         }
     }
+}
+
+/// Pipe `reader`'s chunks to `tx` tagged with `is_stderr`, on its own
+/// thread, until it closes or the receiver is gone.
+fn spawn_reader(
+    reader: impl std::io::Read + Send + 'static,
+    is_stderr: bool,
+    tx: std::sync::mpsc::Sender<(bool, Vec<u8>)>,
+) {
+    std::thread::spawn(move || {
+        let mut reader = reader;
+        let mut buf = [0u8; 8192];
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 || tx.send((is_stderr, buf[..n].to_vec())).is_err() {
+                break;
+            }
+        }
+    });
 }
 
 /// Run `command` with its stdout piped and return whether it succeeded and
@@ -1551,7 +1610,8 @@ pub fn output_within(
     use std::time::Instant;
 
     let deadline = Instant::now() + timeout;
-    let mut child = spawn_retrying_busy(command.stdout(std::process::Stdio::piped()), deadline)?;
+    let mut child =
+        spawn_retrying_busy(command.stdout(std::process::Stdio::piped()), deadline).ok()?;
     // A run killed at its deadline may leave processes it started; they end
     // with the app at the latest (Windows; elsewhere a no-op).
     crate::job::contain(&child);
@@ -1595,6 +1655,161 @@ pub fn output_within(
     }
     let (status, _) = exited?;
     Some((status.success(), String::from_utf8_lossy(&out).into_owned()))
+}
+
+/// Run `command` (stdin already piped by the caller) with stdout piped
+/// and captured — and stderr likewise, unless `capture_stderr` sends it
+/// to the null sink instead of buffering it here — writing `prompt` to
+/// its stdin from a thread, and return what it printed; `Ok(None)` when
+/// it outlives `timeout` (it is killed then), as [`output_within`].
+/// Deadline, busy-spawn retry and (for a deadline run) drain grace are
+/// [`output_within`]'s; a run with no deadline instead waits for pipe
+/// EOF after the exit, as `Command::output` did, so its capture is
+/// never a silently truncated prefix. The writer thread is what a
+/// stdin prompt adds, so a prompt larger than the stdin pipe buffer is
+/// written while the readers drain stdout, not before them; it writes
+/// in chunks between cancellation checks, and every return path
+/// cancels it and waits a drain grace for it to finish, so the thread
+/// and its copy of the prompt are released with the run — short of a
+/// descendant holding the read end of a full pipe, against which a
+/// blocking write cannot be cancelled and the thread stays detached
+/// until the descendant releases it.
+fn run_captured_with_stdin(
+    command: &mut std::process::Command,
+    prompt: &[u8],
+    timeout: Option<Duration>,
+    capture_stderr: bool,
+) -> std::io::Result<Option<std::process::Output>> {
+    use std::io::Write as _;
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::time::Instant;
+
+    let started = Instant::now();
+    let deadline = timeout.map(|timeout| started + timeout);
+    let spawn_by = deadline.unwrap_or_else(|| started + BUSY_SPAWN_GRACE);
+    let stderr_stdio = if capture_stderr {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    };
+    let mut child = spawn_retrying_busy(
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(stderr_stdio),
+        spawn_by,
+    )?;
+    // A run killed at its deadline may leave processes it started; they end
+    // with the app at the latest (Windows; elsewhere a no-op).
+    crate::job::contain(&child);
+    // Take every pipe before spawning any thread, so a failed take
+    // cannot strand a writer or reader behind an early return.
+    let Some(mut stdin) = child.stdin.take() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "child stdin unavailable",
+        ));
+    };
+    let Some(stdout) = child.stdout.take() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "child stdout unavailable",
+        ));
+    };
+    let stderr = if capture_stderr {
+        let Some(stderr) = child.stderr.take() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "child stderr unavailable",
+            ));
+        };
+        Some(stderr)
+    } else {
+        None
+    };
+    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (writer_done_tx, writer_done_rx) = mpsc::channel::<()>();
+    {
+        let cancelled = cancelled.clone();
+        let prompt = prompt.to_vec();
+        std::thread::spawn(move || {
+            // A child that exits before reading its prompt ends these
+            // writes with a broken pipe; the exit, not the write, is the
+            // result. Between chunks the run's cancellation is honoured
+            // so a prompt nobody is draining is dropped promptly.
+            for chunk in prompt.chunks(8192) {
+                if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                if stdin.write_all(chunk).is_err() {
+                    break;
+                }
+            }
+            let _ = stdin.flush();
+            let _ = writer_done_tx.send(());
+        });
+    }
+    let (tx, rx) = mpsc::channel::<(bool, Vec<u8>)>();
+    if let Some(stderr) = stderr {
+        spawn_reader(stdout, false, tx.clone());
+        spawn_reader(stderr, true, tx);
+    } else {
+        spawn_reader(stdout, false, tx);
+    }
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut exited: Option<(std::process::ExitStatus, Instant)> = None;
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(20)) {
+            Ok((true, chunk)) => stderr.extend_from_slice(&chunk),
+            Ok((false, chunk)) => stdout.extend_from_slice(&chunk),
+            // Both pipes closed: everything the child printed is in.
+            Err(RecvTimeoutError::Disconnected) if exited.is_some() => break,
+            // Pipes closed while the child still runs: poll its exit
+            // without spinning on the disconnected channel.
+            Err(RecvTimeoutError::Disconnected) => {
+                std::thread::sleep(std::time::Duration::from_millis(5))
+            }
+            Err(_) => {}
+        }
+        if exited.is_none()
+            && let Ok(Some(status)) = child.try_wait()
+        {
+            exited = Some((status, Instant::now()));
+        }
+        match exited {
+            // A deadline run stops waiting on an inherited pipe after
+            // the drain grace, as output_within does; a run with no
+            // deadline waits for EOF above, as Command::output did.
+            Some((_, at)) if deadline.is_some() && at.elapsed() >= DRAIN_GRACE => break,
+            None if deadline.is_some_and(|deadline| Instant::now() >= deadline) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+                let _ = writer_done_rx.recv_timeout(DRAIN_GRACE);
+                return Ok(None);
+            }
+            _ => {}
+        }
+    }
+    // Late chunks that arrived in the same instant.
+    while let Ok((is_stderr, chunk)) = rx.try_recv() {
+        if is_stderr {
+            stderr.extend_from_slice(&chunk);
+        } else {
+            stdout.extend_from_slice(&chunk);
+        }
+    }
+    cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = writer_done_rx.recv_timeout(DRAIN_GRACE);
+    let Some((status, _)) = exited else {
+        return Ok(None);
+    };
+    Ok(Some(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    }))
 }
 
 static EXTRA_PATH: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
@@ -2068,6 +2283,172 @@ mod tests {
                 .get_args()
                 .any(|a| a == "GENTLE_SHELL_INTERACTIVE_HOST=1")
         );
+    }
+
+    /// A prompt run carries only flags in argv: the prompt itself travels
+    /// on piped stdin, so a multi-line prompt never reaches the Windows
+    /// `.cmd` launcher's argument escaper (which rejects newlines) and
+    /// never meets cmd.exe's command-line length limit.
+    #[test]
+    fn a_stdin_prompt_run_carries_only_flags_not_the_prompt() {
+        let spec = LaunchSpec {
+            program: "/bin/sh".into(),
+            args: vec!["--mode".into(), "rpc".into()],
+            cwd: PathBuf::from("/tmp"),
+            env: Vec::new(),
+            launcher: "/bin/sh".into(),
+            bundled: None,
+        };
+        let prompt = "line one\nline two secret-prompt-text\n";
+        let command =
+            spec.print_command_with_piped_stdin(["--print", "--no-session", "--no-tools"]);
+        let args: Vec<_> = command.get_args().map(|a| a.to_string_lossy()).collect();
+        assert_eq!(args, ["--print", "--no-session", "--no-tools"]);
+        assert!(args.iter().all(|a| !a.contains('\n')));
+        assert!(args.iter().all(|a| !a.contains("secret-prompt-text")));
+        assert!(args.iter().all(|a| !a.contains(prompt)));
+    }
+
+    /// The prompt reaches the child on stdin (Pi's piped-stdin prompt),
+    /// even when it is far larger than both pipe buffers: the writer runs
+    /// on its own thread while stdout is drained, so neither side blocks
+    /// the other into a deadlock.
+    #[test]
+    fn a_stdin_prompt_run_delivers_the_prompt_on_stdin() {
+        let spec = LaunchSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into()],
+            cwd: PathBuf::from("/tmp"),
+            env: Vec::new(),
+            launcher: "/bin/sh".into(),
+            bundled: None,
+        };
+        let prompt = "prompt line\n".repeat(20_000);
+        let out = spec
+            .run_print_with_stdin_prompt(["cat"], &prompt, Some(Duration::from_secs(10)), true)
+            .unwrap()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, prompt.as_bytes());
+        assert!(out.stderr.is_empty());
+    }
+
+    /// A stdin-prompt run past its deadline is killed and reports no
+    /// output, exactly as [`output_within`] does.
+    #[test]
+    fn a_stdin_prompt_run_past_its_deadline_is_killed() {
+        let spec = LaunchSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into()],
+            cwd: PathBuf::from("/tmp"),
+            env: Vec::new(),
+            launcher: "/bin/sh".into(),
+            bundled: None,
+        };
+        let started = std::time::Instant::now();
+        let out = spec
+            .run_print_with_stdin_prompt(
+                ["sleep 30"],
+                "ignored prompt\n",
+                Some(Duration::from_millis(300)),
+                false,
+            )
+            .unwrap();
+        assert!(out.is_none());
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// A run that does not need stderr discards it at the OS sink instead
+    /// of buffering it here: a talkative launcher's diagnostics (the
+    /// automatic title run's, discarded since before stdin prompts)
+    /// never accumulate in this process's memory. Capturing it, when
+    /// asked, still returns it as before.
+    #[test]
+    fn a_stdin_prompt_run_can_discard_stderr_instead_of_buffering_it() {
+        let spec = LaunchSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into()],
+            cwd: PathBuf::from("/tmp"),
+            env: Vec::new(),
+            launcher: "/bin/sh".into(),
+            bundled: None,
+        };
+        let script = "cat; printf 'diagnostics on stderr' >&2";
+        let prompt = "asked line one\nasked line two\n";
+        let discarded = spec
+            .run_print_with_stdin_prompt([script], prompt, Some(Duration::from_secs(10)), false)
+            .unwrap()
+            .unwrap();
+        assert!(discarded.status.success());
+        assert_eq!(discarded.stdout, prompt.as_bytes());
+        assert!(discarded.stderr.is_empty());
+        let captured = spec
+            .run_print_with_stdin_prompt([script], prompt, Some(Duration::from_secs(10)), true)
+            .unwrap()
+            .unwrap();
+        assert!(captured.status.success());
+        assert_eq!(captured.stdout, prompt.as_bytes());
+        assert_eq!(captured.stderr, b"diagnostics on stderr");
+    }
+
+    /// A run with no deadline is complete only at EOF, as
+    /// `Command::output` was: a descendant that inherited stdout and
+    /// writes after the child exits is waited for, not cut off by the
+    /// drain grace a deadline run applies. (The timeout test above pins
+    /// the deadline behaviour; this pins the no-deadline one.)
+    #[test]
+    fn a_stdin_prompt_run_without_a_deadline_waits_for_stdout_eof() {
+        let spec = LaunchSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into()],
+            cwd: PathBuf::from("/tmp"),
+            env: Vec::new(),
+            launcher: "/bin/sh".into(),
+            bundled: None,
+        };
+        let started = std::time::Instant::now();
+        let out = spec
+            .run_print_with_stdin_prompt(
+                ["cat >/dev/null; (sleep 1; printf 'late-tail') & printf 'early'"],
+                "prompt\n",
+                None,
+                true,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"earlylate-tail");
+        assert!(started.elapsed() >= Duration::from_millis(900));
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// The deadline return does not hang on the prompt writer: a prompt
+    /// far larger than the stdin pipe, whose read end a surviving
+    /// descendant holds without draining, still ends the run at the
+    /// deadline (the writer is cancelled and given a bounded moment to
+    /// finish, never joined unboundedly).
+    #[test]
+    fn a_stdin_prompt_run_deadline_does_not_hang_on_a_blocked_writer() {
+        let spec = LaunchSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into()],
+            cwd: PathBuf::from("/tmp"),
+            env: Vec::new(),
+            launcher: "/bin/sh".into(),
+            bundled: None,
+        };
+        let prompt = "prompt line\n".repeat(20_000);
+        let started = std::time::Instant::now();
+        let out = spec
+            .run_print_with_stdin_prompt(
+                ["sleep 30 & wait"],
+                &prompt,
+                Some(Duration::from_millis(300)),
+                false,
+            )
+            .unwrap();
+        assert!(out.is_none());
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     /// The tab's variables (the design canvas's browser switch among them)
