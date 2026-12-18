@@ -7938,10 +7938,10 @@ fn phone_access_behind_the_owners_proxy_is_set_kept_changed_and_told_by_phone_ur
     );
 }
 
-/// `start` keeps the phone access options it is given in `web.json` and
-/// starts the server without the proxy ones, as `install` writes the service:
-/// started again as the service would (no proxy option), the server keeps a
-/// change made since through the `web` message.
+/// `start` passes the phone access options it is given to the server it
+/// starts, which keeps them in `web.json` once it owns the state: started
+/// again as the service would (no proxy option), the server keeps a change
+/// made since through the `web` message.
 #[test]
 fn start_keeps_the_proxy_options_in_web_json_so_a_restart_keeps_later_changes() {
     use pi_rpc::remote::proxy::WebProxy;
@@ -7971,7 +7971,7 @@ fn start_keeps_the_proxy_options_in_web_json_so_a_restart_keeps_later_changes() 
             "identityHeader": "X-Auth-Email", "owner": "me@example.com",
             "host": "phone.example.com"})
     );
-    // The server's own command line: `run`, without the proxy options.
+    // The server's own command line: `run`, with the options given.
     let client = scratch.client();
     let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
     client
@@ -7984,7 +7984,13 @@ fn start_keeps_the_proxy_options_in_web_json_so_a_restart_keeps_later_changes() 
         .unwrap();
     let answer = exec_answer(&client);
     let args = answer["stdout"].as_str().unwrap_or_default().trim();
-    assert!(args.ends_with(&format!(" run --web={port}")), "{answer}");
+    assert!(
+        args.ends_with(&format!(
+            " run --web={port} --web-identity-header=X-Auth-Email \
+             --web-owner=me@example.com --web-host=phone.example.com"
+        )),
+        "{answer}"
+    );
 
     // Changed from this machine, then started again as the service would.
     let other = WebProxy {
@@ -8100,6 +8106,126 @@ fn a_web_change_that_cant_be_saved_leaves_phone_access_serving_as_it_was() {
     assert_eq!(http((port, &serving.prefix), "GET", "/", None, None).0, 200);
     client.send(&relay::web(Some(true))).unwrap();
     assert_eq!(web_of(&client), serving);
+}
+
+/// `run` with proxy options it can't save in `web.json` doesn't serve phone
+/// access with them: it says why (stderr and `hosting`), leaves `web.json`
+/// as it was, and the same settings sent again once it can save them are
+/// saved and served.
+#[test]
+fn a_run_whose_proxy_options_cant_be_saved_serves_no_phone_access_until_saved() {
+    use pi_rpc::remote::proxy::WebProxy;
+    use std::io::BufRead as _;
+    let scratch = Scratch::new("webrunsave");
+    let port = free_port();
+    // A folder where the file goes: writing it fails.
+    let file = scratch.0.join("state/web.json");
+    std::fs::create_dir_all(&file).unwrap();
+    let mut server = scratch
+        .command("run")
+        .arg(format!("--web={port}"))
+        .arg("--web-identity-header=X-Auth-Email")
+        .arg("--web-owner=me@example.com")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (said, lines) = std::sync::mpsc::channel();
+    let stderr = std::io::BufReader::new(server.stderr.take().unwrap());
+    // Read to its end: a full pipe would stop the server.
+    std::thread::spawn(move || {
+        for line in stderr.lines().map_while(Result::ok) {
+            let _ = said.send(line);
+        }
+    });
+    let mut before = Vec::new();
+    loop {
+        let line = lines.recv_timeout(Duration::from_secs(20)).unwrap();
+        if line.contains(" listening at ") {
+            break;
+        }
+        before.push(line);
+    }
+    assert!(
+        before
+            .iter()
+            .any(|line| line.starts_with("could not save the phone access settings: ")),
+        "{before:?}"
+    );
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    let error = web.error.clone().unwrap_or_default();
+    assert!(
+        error.starts_with("could not save the phone access settings: "),
+        "{error}"
+    );
+    assert_eq!((web.on, web.port, web.prefix.as_str()), (true, port, ""));
+    let get =
+        format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Auth-Email: me@example.com\r\n\r\n");
+    let answer = std::net::TcpStream::connect(("127.0.0.1", port))
+        .map(|_| raw(port, &get))
+        .unwrap_or_default();
+    assert!(!answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(file.is_dir());
+
+    // The same settings again, once the file can be written.
+    std::fs::remove_dir(&file).unwrap();
+    let proxy = WebProxy {
+        identity_header: Some("X-Auth-Email".into()),
+        owner: Some("me@example.com".into()),
+        ..WebProxy::default()
+    };
+    client.send(&relay::web_proxy(&proxy)).unwrap();
+    let web = web_of(&client);
+    assert_eq!(
+        (web.error.as_deref(), web.prefix.len(), web.proxy),
+        (None, 64, proxy)
+    );
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(
+        (&saved["enabled"], &saved["port"], &saved["owner"]),
+        (&json!(true), &json!(port), &json!("me@example.com"))
+    );
+    let get = format!(
+        "GET /{}/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Auth-Email: me@example.com\r\n\r\n",
+        web.prefix
+    );
+    assert!(raw(port, &get).starts_with("HTTP/1.1 200"));
+    drop(client);
+    assert!(scratch.command("stop").output().unwrap().status.success());
+    server.wait().unwrap();
+}
+
+/// `start` while a server answers leaves it as it is: phone access options
+/// given to it are not applied, and it says so.
+#[test]
+fn start_with_phone_access_options_while_a_server_answers_says_they_were_not_applied() {
+    let scratch = Scratch::new("webanswers");
+    let first = scratch.command("start").output().unwrap();
+    assert!(first.status.success(), "{first:?}");
+    let again = |args: &[&str]| {
+        let again = scratch.command("start").args(args).output().unwrap();
+        assert!(again.status.success(), "{again:?}");
+        assert!(
+            String::from_utf8_lossy(&again.stdout).starts_with("already running; endpoint "),
+            "{again:?}"
+        );
+        String::from_utf8_lossy(&again.stderr).into_owned()
+    };
+    assert_eq!(again(&[]), "");
+    let told = "a server is already running here; its phone access settings were not \
+                changed: change them in Desktop, or stop it and start again\n";
+    assert_eq!(again(&["--web=8080"]), told);
+    assert_eq!(
+        again(&[
+            "--web-identity-header=X-Auth-Email",
+            "--web-owner=me@example.com"
+        ]),
+        told
+    );
+    assert!(!scratch.0.join("state/web.json").exists());
 }
 
 /// A stand-in `ssh` in `scratch`'s `bin` that notes each call in

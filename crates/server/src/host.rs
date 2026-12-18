@@ -76,8 +76,9 @@ pub struct Options {
     pub web_local: bool,
     /// Phone access behind the owner's own proxy (`--web-bind`,
     /// `--web-trusted-proxy`, `--web-identity-header`, `--web-owner`,
-    /// `--web-host`); given, it replaces the saved settings. `install` and
-    /// `start` save it in `web.json` instead of passing it on.
+    /// `--web-host`); given, it replaces the saved settings once saved.
+    /// `install` saves it in `web.json` instead of passing it on; `start`
+    /// passes it to the server it starts.
     pub proxy: Option<WebProxy>,
 }
 
@@ -341,16 +342,28 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
                 port,
             };
         }
-        // The proxy options replace the saved settings.
-        if let Some(proxy) = &options.proxy {
-            web_proxy = proxy.clone();
-            web_invalid = None;
-        }
-        // Saved settings that can't be used stay as they are, to be fixed.
-        if web_invalid.is_none()
-            && let Err(error) = web::write_settings(&web_file, web_switch, &web_proxy)
-        {
-            eprintln!("could not save the phone access switch: {error:#}");
+        match &options.proxy {
+            // The proxy options replace the saved settings once saved; until
+            // then it doesn't serve, and a `web` message with them saves
+            // them again.
+            Some(proxy) => match web::write_settings(&web_file, web_switch, proxy) {
+                Ok(()) => {
+                    web_proxy = proxy.clone();
+                    web_invalid = None;
+                }
+                Err(error) => {
+                    web_invalid = Some(format!(
+                        "could not save the phone access settings: {error:#}"
+                    ));
+                }
+            },
+            // Saved settings that can't be used stay as they are, to be fixed.
+            None if web_invalid.is_none() => {
+                if let Err(error) = web::write_settings(&web_file, web_switch, &web_proxy) {
+                    eprintln!("could not save the phone access switch: {error:#}");
+                }
+            }
+            None => {}
         }
     }
     if let Some(why) = &web_invalid {

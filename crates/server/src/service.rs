@@ -47,14 +47,22 @@ const SSH_SESSION_ENV: [&str; 4] = [
 ];
 
 /// Start a server with `options` in the background unless one answers at
-/// the endpoint (whatever its options). `true` when this started one; it
-/// listens once this returns.
+/// the endpoint (whatever its options; phone access options given are then
+/// not applied, and it says so). `true` when this started one; it listens
+/// once this returns. The server keeps the phone access options in
+/// `web.json` itself, once it owns the state: of two started at once, only
+/// the one that serves keeps its own.
 pub fn start(paths: &Paths, options: &Options) -> Result<bool> {
     paths.create()?;
     if local::connect(paths).is_ok() {
+        if options.web.is_some() || options.web_local || options.proxy.is_some() {
+            eprintln!(
+                "a server is already running here; its phone access settings were not \
+                 changed: change them in Desktop, or stop it and start again"
+            );
+        }
         return Ok(false);
     }
-    let options = save_web_options(paths, options)?;
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -88,25 +96,32 @@ pub fn start(paths: &Paths, options: &Options) -> Result<bool> {
     bridge::wait_for(paths, Duration::ZERO).map(|_| true)
 }
 
-/// Keep the phone access proxy settings `options` give (checked when they
-/// were parsed) in `web.json`, with phone access switched on at the
-/// `--web` port if given; the options for the server `install` or `start`
-/// sets up, without them. The server reads `web.json` at every start, so a
-/// service restarted later keeps a change made since from Gentle Shell
-/// Desktop instead of going back to the options it was installed with.
+/// Keep the phone access switch (`--web`, switched on at its port) and the
+/// proxy settings `options` give (checked when they were parsed) in
+/// `web.json`, either kept as saved when not given; the options for the
+/// service `install` sets up, without them. The server reads `web.json` at
+/// every start, so a service restarted later keeps a change made since from
+/// Gentle Shell Desktop instead of going back to the options it was
+/// installed with. Saved proxy settings that can't be used are not replaced
+/// by the default ones: that fails, saying why.
 fn save_web_options(paths: &Paths, options: &Options) -> Result<Options> {
     let mut service = options.clone();
-    let Some(proxy) = service.proxy.take() else {
+    let (port, given) = (service.web.take(), service.proxy.take());
+    if port.is_none() && given.is_none() {
         return Ok(service);
-    };
+    }
     let file = paths.dir.join("web.json");
-    let (mut switch, _) = web::read_settings(&file, web::DEFAULT_PORT);
-    if let Some(port) = options.web {
+    let (mut switch, saved) = web::read_settings(&file, web::DEFAULT_PORT);
+    if let Some(port) = port {
         switch = crate::tailnet::Switch {
             enabled: true,
             port,
         };
     }
+    let proxy = match given {
+        Some(proxy) => proxy,
+        None => saved.map_err(|why| anyhow!(why))?,
+    };
     web::write_settings(&file, switch, &proxy).with_context(|| {
         format!(
             "could not save the phone access settings in {}",
@@ -830,8 +845,8 @@ mod tests {
         assert!(text.contains("<key>SuccessfulExit</key>"));
     }
 
-    /// `install` and `start` keep the phone access options in `web.json`,
-    /// which the server reads at every start, and leave the proxy ones off
+    /// `install` keeps the phone access switch and proxy options in
+    /// `web.json`, which the server reads at every start, and leaves them off
     /// the service's command line: a restart keeps a change made since from
     /// Gentle Shell Desktop.
     #[test]
@@ -864,10 +879,10 @@ mod tests {
                 Ok(given.proxy.clone().unwrap())
             )
         );
-        assert_eq!(service.args(), ["--web=8080", "--web-local"]);
+        assert_eq!(service.args(), ["--web-local"]);
         let exe = Path::new("/home/me/.local/bin/gentle-shell-server");
         let unit = unit_text(exe, &service.args(), &paths.log, None);
-        assert!(unit.contains("\" run --web=8080 --web-local\n"), "{unit}");
+        assert!(unit.contains("\" run --web-local\n"), "{unit}");
         let plist = plist_text(
             &[exe.display().to_string(), "run".into()]
                 .into_iter()
@@ -877,17 +892,38 @@ mod tests {
         );
         assert!(plist.contains("<string>--web-local</string>\n"), "{plist}");
         let line = run_line(exe, &service.args());
-        assert!(line.ends_with("\" start --web=8080 --web-local"), "{line}");
+        assert!(line.ends_with("\" start --web-local"), "{line}");
         for text in [&unit, &plist, &line] {
+            assert!(!text.contains("--web="), "{text}");
             assert!(!text.contains("--web-bind"), "{text}");
             assert!(!text.contains("--web-owner"), "{text}");
         }
-        // Without proxy options the saved ones stay.
+        // Without phone access options the saved settings stay.
         let plain = save_web_options(&paths, &Options::parse(&["--web-local".into()]).unwrap());
         assert_eq!(plain.unwrap().args(), ["--web-local"]);
+        let read = || crate::web::read_settings(&dir.join("web.json"), crate::web::DEFAULT_PORT);
+        assert_eq!(read().1, Ok(given.proxy.clone().unwrap()));
+        // `--web` alone: the switch is saved with the proxy settings kept.
+        let web = save_web_options(&paths, &Options::parse(&["--web=9090".into()]).unwrap());
+        assert_eq!(web.unwrap().args(), Vec::<String>::new());
+        let on = crate::tailnet::Switch {
+            enabled: true,
+            port: 9090,
+        };
+        assert_eq!(read(), (on, Ok(given.proxy.unwrap())));
+        // Saved proxy settings that can't be used are not replaced by the
+        // default ones: it says why, and leaves them.
+        let invalid = r#"{"enabled":false,"port":8080,"owner":"me@example.com"}"#;
+        std::fs::write(dir.join("web.json"), invalid).unwrap();
+        let refused = save_web_options(&paths, &Options::parse(&["--web".into()]).unwrap());
+        let why = refused.unwrap_err().to_string();
+        assert!(
+            why.starts_with("phone access: the saved proxy settings are invalid: "),
+            "{why}"
+        );
         assert_eq!(
-            crate::web::read_settings(&dir.join("web.json"), crate::web::DEFAULT_PORT).1,
-            Ok(given.proxy.unwrap())
+            std::fs::read_to_string(dir.join("web.json")).unwrap(),
+            invalid
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
