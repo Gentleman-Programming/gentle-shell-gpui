@@ -1189,7 +1189,9 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     return verb ? { lead: verb, code: subject } : { lead: toolTitle(name), code: subject };
   }
 
-  // Its place in the history names it, the same in every snapshot.
+  // Its place in the transcript names it, the same in every snapshot of the
+  // same messages; the whole conversation taking over moves the opened ones
+  // (`listen`).
   function customItem(m) {
     return { kind: 'custom', id: `custom-${c.items.length}`, customType: m.customType || '', details: m.details || null, text: textOf(m.content) };
   }
@@ -1258,7 +1260,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
           break;
         }
         case 'bashExecution':
-          // Its place in the history names it, the same in every snapshot.
+          // Named by its place in the transcript, as an extension's message.
           push({ kind: 'shell', id: `shell-${c.items.length}`, command: m.command || '', output: m.output || '', exitCode: m.exitCode ?? null, status: m.exitCode ? 'failed' : 'done' });
           break;
         case 'custom':
@@ -2329,6 +2331,13 @@ export function conversation(machineId, sessionId) {
         }
         if (self !== live) return;
         loadSnapshot(snap, anchorAt);
+        // The extension messages and shell commands the reader opened, named by
+        // their place, sit `c.anchor` items further down in the whole one.
+        if (anchorAt != null && c.anchor) {
+          const opened = [...expanded].filter((key) => /^(custom|shell)-\d+$/.test(key));
+          for (const key of opened) expanded.delete(key);
+          for (const key of opened) expanded.add(key.replace(/\d+$/, (n) => Number(n) + c.anchor));
+        }
         schedule();
         refreshAll();
       },

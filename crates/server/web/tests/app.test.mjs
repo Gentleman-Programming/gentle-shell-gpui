@@ -1558,6 +1558,61 @@ test('after Show earlier messages the reader stays where the shorter conversatio
   assert.equal(tx.scrollTop, 800);
 });
 
+// An extension's message and a shell command fold to one line the reader opens.
+const note = (text) => ({ role: 'custom', customType: '', content: text });
+const ran = (command) => ({ role: 'bashExecution', command, output: 'ok', exitCode: 0 });
+const foldedRow = (root, text) => classed(root, 'tool-line').find((b) => textOf(b).includes(text));
+const opened = (root, text) => foldedRow(root, text).getAttribute('aria-expanded');
+
+// The reader opens `recent` in the shorter conversation (after `meanwhile`
+// arrives live) and asks for the whole one, where `old` comes before it.
+async function openThenShowEarlier(t, { omitted, retained, meanwhile = [], recent }) {
+  const { root, stream, sources } = conversationOf(t, { id: 's2', state: 'idle', title: 'Long', cwd: '/work/x' });
+  stream.fire('snapshot', { messages: retained, state: { isStreaming: false }, questions: [], earlier: { messages: omitted.length } });
+  await settle();
+  for (const r of meanwhile) stream.fire('record', r);
+  await settle();
+  foldedRow(root, recent).click();
+  assert.equal(opened(root, recent), 'true');
+  await earlierButton(root).click();
+  wholeStream(sources)[0].fire('snapshot', { messages: [...omitted, ...retained, ...meanwhile.map((r) => r.message)], state: { isStreaming: false }, questions: [] });
+  await settle();
+  return root;
+}
+
+test('an extension message the reader opened stays the one open once the whole conversation loads', async (t) => {
+  const root = await openThenShowEarlier(t, {
+    omitted: [said('user', 'first ask'), note('old note')], retained: [said('user', 'latest ask'), note('recent note')], recent: 'recent note',
+  });
+  assert.deepEqual([opened(root, 'old note'), opened(root, 'recent note')], ['false', 'true']);
+});
+
+test('a shell command the reader opened stays the one open once the whole conversation loads', async (t) => {
+  const root = await openThenShowEarlier(t, {
+    omitted: [said('user', 'first ask'), ran('old command')], retained: [said('user', 'latest ask'), ran('recent command')], recent: 'recent command',
+  });
+  assert.deepEqual([opened(root, 'old command'), opened(root, 'recent command')], ['false', 'true']);
+});
+
+test('an extension message that arrived live and was opened stays the one open once the whole conversation loads', async (t) => {
+  const root = await openThenShowEarlier(t, {
+    omitted: [said('user', 'first ask'), note('old note')], retained: [said('user', 'latest ask'), note('recent note')],
+    meanwhile: [{ type: 'message_end', message: note('live note') }], recent: 'live note',
+  });
+  assert.deepEqual(['old note', 'recent note', 'live note'].map((text) => opened(root, text)), ['false', 'false', 'true']);
+});
+
+test('an opened extension message stays open when the same whole conversation comes again', async (t) => {
+  const { root, stream } = conversationOf(t, { id: 's2', state: 'idle', title: 'Long', cwd: '/work/x' });
+  const snap = { messages: [said('user', 'first ask'), note('old note'), said('user', 'latest ask'), note('recent note')], state: { isStreaming: false }, questions: [] };
+  stream.fire('snapshot', snap);
+  await settle();
+  foldedRow(root, 'recent note').click();
+  stream.fire('snapshot', snap);
+  await settle();
+  assert.deepEqual([opened(root, 'old note'), opened(root, 'recent note')], ['false', 'true']);
+});
+
 test('a whole load the host refuses leaves the trimmed conversation live and can be asked again', async (t) => {
   const { root, stream, sources } = conversationOf(t, { id: 's2', state: 'idle', title: 'Long', cwd: '/work/x' });
   stream.fire('snapshot', trimmed);
