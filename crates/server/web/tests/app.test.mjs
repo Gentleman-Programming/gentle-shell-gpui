@@ -1577,7 +1577,9 @@ async function openThenShowEarlier(t, { omitted, retained, unrecorded = [], mean
   foldedRow(root, recent).click();
   assert.equal(opened(root, recent), 'true');
   await earlierButton(root).click();
-  wholeStream(sources)[0].fire('snapshot', { messages: [...omitted, ...retained, ...unrecorded, ...meanwhile.map((r) => r.message)], state: { isStreaming: false }, questions: [] });
+  // Only a record that carries a message of the history is in a snapshot.
+  const recorded = meanwhile.map((r) => r.message).filter((m) => m?.role);
+  wholeStream(sources)[0].fire('snapshot', { messages: [...omitted, ...retained, ...unrecorded, ...recorded], state: { isStreaming: false }, questions: [] });
   await settle();
   return root;
 }
@@ -1610,6 +1612,15 @@ test('an extension message opened live stays the one open when a shell command w
     unrecorded: [ran('unrecorded command')], meanwhile: [{ type: 'message_end', message: note('live note') }], recent: 'live note',
   });
   assert.deepEqual(['old note', 'recent note', 'unrecorded command', 'live note'].map((text) => opened(root, text)), ['false', 'false', 'false', 'true']);
+});
+
+test('an extension message opened live stays the one open when a notice, which no snapshot holds, came before it', async (t) => {
+  const root = await openThenShowEarlier(t, {
+    omitted: [said('user', 'first ask'), note('old note')], retained: [said('user', 'latest ask'), note('recent note')],
+    meanwhile: [{ type: 'extension_ui_request', method: 'notify', message: 'Saved the plan' }, { type: 'message_end', message: note('note A') }, { type: 'message_end', message: note('note B') }],
+    recent: 'note A',
+  });
+  assert.deepEqual(['old note', 'recent note', 'note A', 'note B'].map((text) => opened(root, text)), ['false', 'false', 'true', 'false']);
 });
 
 test('an opened extension message stays open when the same whole conversation comes again', async (t) => {
