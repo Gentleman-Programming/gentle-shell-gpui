@@ -385,6 +385,11 @@ pub fn install_engram(log: &Log, words: &Words) -> Result<(), String> {
     if let Some(why) = engram_bin_problem(words) {
         return Err(why);
     }
+    // An Engram that is there but too old is updated where it is, never
+    // shadowed by a second copy.
+    if engram().is_some() {
+        return upgrade_engram(log, words).map(drop);
+    }
     if !cfg!(windows)
         && let Some(brew) = brew()
     {
@@ -514,9 +519,19 @@ pub(super) fn engram_version_of(text: &str) -> Option<String> {
     gentle_core::version::stable_parts(version).map(|_| version.to_string())
 }
 
-/// Update Engram the way it was installed: `brew upgrade` for Homebrew's,
-/// else the latest release binary into the app's toolchain (which comes
-/// first on the app's PATH). The version it runs afterwards.
+/// The real path of an existing Engram binary: `ENGRAM_BIN` may be a bare
+/// name or a Windows path without `.exe`, resolved the way it is run.
+fn existing_engram_path(path: Option<PathBuf>) -> Option<PathBuf> {
+    let path = path?;
+    let resolved = pi_rpc::find_program(&path.to_string_lossy()).unwrap_or(path);
+    let real = dunce::canonicalize(&resolved).unwrap_or(resolved);
+    real.is_file().then_some(real)
+}
+
+/// Update Engram where it is installed: `brew upgrade` for Homebrew's, else
+/// the latest release binary replaces every existing Engram binary in place
+/// (`engram()` and the one on the base PATH outside the app), never a copy
+/// Gentle Shell itself manages. The version that runs afterwards.
 pub fn upgrade_engram(log: &Log, words: &Words) -> Result<String, String> {
     if let Some(choice) = super::remote::backend() {
         return super::remote::install_engram(&choice, log, words);
@@ -524,18 +539,48 @@ pub fn upgrade_engram(log: &Log, words: &Words) -> Result<String, String> {
     if let Some(why) = engram_bin_problem(words) {
         return Err(why);
     }
-    let installed = engram().ok_or_else(|| words.engram_not_installed.clone())?;
-    let real = dunce::canonicalize(&installed).unwrap_or(installed);
-    let from_brew = real.components().any(|c| c.as_os_str() == "Cellar");
-    match brew().filter(|_| from_brew && !cfg!(windows)) {
-        Some(brew) => {
-            let _ = output_of(&brew, &["trust", "gentleman-programming/tap"]);
-            let mut command = pi_rpc::command(&brew);
-            command.args(["upgrade", "gentleman-programming/tap/engram"]);
-            log(words.engram_brew_updating.clone());
-            run_logged(command, "brew upgrade", log, words)?;
+    let app_path = existing_engram_path(engram());
+    let system_path = existing_engram_path(pi_rpc::find_program_outside_app("engram"));
+    let bundled = [app_path.as_deref(), system_path.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(gentle_core::engram::bundled_runtime_engram);
+    let targets = gentle_core::engram::update_targets(app_path.as_deref(), system_path.as_deref());
+    if targets.is_empty() {
+        return Err(if bundled {
+            words.engram_managed_by_shell.clone()
+        } else {
+            words.engram_not_installed.clone()
+        });
+    }
+    // Homebrew's copy is only ever updated by `brew`, never replaced in place.
+    let (cellar, replace): (Vec<PathBuf>, Vec<PathBuf>) = targets
+        .into_iter()
+        .partition(|target| !cfg!(windows) && gentle_core::engram::homebrew_cellar(target));
+    if let Some(target) = cellar.first() {
+        let brew =
+            brew().ok_or_else(|| format!("{} {}", words.engram_brew_missing, target.display()))?;
+        let _ = output_of(&brew, &["trust", "gentleman-programming/tap"]);
+        let mut command = pi_rpc::command(&brew);
+        command.args(["upgrade", "gentleman-programming/tap/engram"]);
+        log(words.engram_brew_updating.clone());
+        run_logged(command, "brew upgrade", log, words)?;
+    }
+    if !replace.is_empty() {
+        let (_staging, found, version) =
+            fetch::download_engram(std::env::consts::OS, std::env::consts::ARCH, log, words)?;
+        for target in &replace {
+            if let Err(error) = fetch::place_binary(&found, target, words) {
+                // An earlier target may already run the new version.
+                refresh_paths();
+                return Err(error);
+            }
+            log(format!(
+                "Engram {version} {} {}.",
+                words.installed_in,
+                target.display()
+            ));
         }
-        None => fetch::install_engram_release(log, words)?,
     }
     refresh_paths();
     engram_version().ok_or_else(|| words.engram_updated_but_no_run.clone())

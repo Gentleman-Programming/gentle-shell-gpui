@@ -1359,8 +1359,18 @@ pub fn resolve_node(cwd: &Path) -> Result<PathBuf> {
 
 /// `name` on the merged search PATH (with the app's extra dirs first).
 pub fn find_program(name: &str) -> Option<PathBuf> {
+    find_program_on(search_path, name)
+}
+
+/// `name` on the base PATH alone (the login PATH and the inherited one,
+/// without the app's extra dirs): the one a terminal or another tool resolves.
+pub fn find_program_outside_app(name: &str) -> Option<PathBuf> {
+    find_program_on(base_path, name)
+}
+
+fn find_program_on(path: impl Fn() -> OsString, name: &str) -> Option<PathBuf> {
     let cwd = std::env::temp_dir();
-    find_on_path(|path| which::which_in(name, Some(path), &cwd).ok())
+    find_on_path_in(path, |path| which::which_in(name, Some(path), &cwd).ok())
 }
 
 /// The merged search PATH handed to every child.
@@ -2260,6 +2270,42 @@ mod tests {
         let file = File::options().write(true).open(path).unwrap();
         file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
             .unwrap();
+    }
+
+    /// A program is found on the PATH it is given: the app's PATH reaches
+    /// the folder the app installed into, looking outside the app does not.
+    #[test]
+    fn a_program_is_found_on_the_path_it_is_given() {
+        let dir = login_dir("lookup");
+        let base = dir.join("base");
+        let app = dir.join("app");
+        for folder in [&base, &app] {
+            std::fs::create_dir_all(folder).unwrap();
+            let exe = folder.join("engram");
+            std::fs::write(&exe, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let path = |dirs: &[&Path]| {
+            OsString::from(
+                dirs.iter()
+                    .map(|d| d.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join(":"),
+            )
+        };
+        let app_first = path(&[app.as_path(), base.as_path()]);
+        let outside = path(&[base.as_path()]);
+        assert_eq!(
+            find_program_on(|| app_first.clone(), "engram"),
+            Some(app.join("engram"))
+        );
+        assert_eq!(
+            find_program_on(|| outside.clone(), "engram"),
+            Some(base.join("engram")),
+            "the app's folder is not searched"
+        );
+        assert_eq!(find_program_on(|| outside.clone(), "no-such-program"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

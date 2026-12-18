@@ -4,7 +4,55 @@
 //! machine).
 //! Also what gentle-engram's session status points at ([`status_target`]).
 
+use std::path::{Path, PathBuf};
+
 use serde::Deserialize;
+
+/// Whether `path` is the Engram a self-contained Gentle Shell pins in its
+/// `runtime/engram-<stable version>/engram[.exe]` folder. Gentle Shell owns
+/// that copy: updating it is Gentle Shell's job, not the app's.
+pub fn bundled_runtime_engram(path: &Path) -> bool {
+    let mut parts = path.components().rev();
+    let Some(file) = parts.next().and_then(|c| c.as_os_str().to_str()) else {
+        return false;
+    };
+    if !matches!(file, "engram" | "engram.exe") {
+        return false;
+    }
+    let Some(folder) = parts.next().and_then(|c| c.as_os_str().to_str()) else {
+        return false;
+    };
+    let Some(version) = folder.strip_prefix("engram-") else {
+        return false;
+    };
+    if crate::version::stable_parts(version).is_none() {
+        return false;
+    }
+    matches!(
+        parts.next().and_then(|c| c.as_os_str().to_str()),
+        Some("runtime")
+    )
+}
+
+/// Whether `path` (canonicalized) is a Homebrew install's Cellar copy: only
+/// `brew` may replace it.
+pub fn homebrew_cellar(path: &Path) -> bool {
+    path.components().any(|c| c.as_os_str() == "Cellar")
+}
+
+/// The existing Engram binaries an update replaces, in order: the app's copy
+/// first, then the one on the system PATH, deduplicated and without the
+/// self-contained Gentle Shell runtime copies it must not replace.
+pub fn update_targets(app: Option<&Path>, system: Option<&Path>) -> Vec<PathBuf> {
+    let mut targets: Vec<PathBuf> = Vec::new();
+    for path in [app, system].into_iter().flatten() {
+        if bundled_runtime_engram(path) || targets.iter().any(|target| target == path) {
+            continue;
+        }
+        targets.push(path.to_path_buf());
+    }
+    targets
+}
 
 /// Engram's `store.Observation` (internal/store/store.go), the fields shown here.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -287,9 +335,11 @@ pub fn state_text(state: &str) -> Option<(&'static str, &str)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ContentSection, MemoryTarget, ProjectSummary, SectionKind, parse_observations,
-        parse_projects, parse_sections, recent_page, state_text, status_target,
+        ContentSection, MemoryTarget, ProjectSummary, SectionKind, bundled_runtime_engram,
+        homebrew_cellar, parse_observations, parse_projects, parse_sections, recent_page,
+        state_text, status_target, update_targets,
     };
+    use std::path::{Path, PathBuf};
 
     /// `/projects` lists each project with its memory count, most memories
     /// first (ties by name); a project without a name is left out, one
@@ -521,6 +571,67 @@ Learned: preload() avoids the N+1.";
             sections[0].body,
             "Intro with **ordinary emphasis**.\n\n**Decisions:** Keep it.\n\n**Fact-check**: Verified.\n\n- Keep **Note:** in a list.\n\n`**Example:**` stays code.\n\n```md\nText **Example:** literal.\n```"
         );
+    }
+
+    /// The Engram a self-contained Gentle Shell pins lives in
+    /// `runtime/engram-<stable version>/engram[.exe]`; anything else is not
+    /// managed by Gentle Shell.
+    #[test]
+    fn bundled_runtime_engrams_are_the_ones_gentle_shell_pins() {
+        let runtime = |version: &str, file: &str| {
+            Path::new("gentle-shell")
+                .join("runtime")
+                .join(format!("engram-{version}"))
+                .join(file)
+        };
+        for path in [runtime("3.7.2", "engram"), runtime("3.8.0", "engram.exe")] {
+            assert!(bundled_runtime_engram(&path), "{}", path.display());
+        }
+        for path in [
+            PathBuf::from("gentle-shell").join("bin").join("engram"),
+            runtime("dev", "engram"),
+            runtime("3.7", "engram"),
+            runtime("3.7.2-beta.1", "engram"),
+            runtime("3.7.2", "other"),
+            Path::new("gentle-shell")
+                .join("runtime")
+                .join("engram-3.7.2")
+                .join("nested")
+                .join("engram"),
+        ] {
+            assert!(!bundled_runtime_engram(&path), "{}", path.display());
+        }
+    }
+
+    /// A Homebrew install resolves into its Cellar; only `brew` may replace it.
+    #[test]
+    fn homebrew_cellar_is_only_the_cellar_copy() {
+        assert!(homebrew_cellar(Path::new(
+            "/opt/homebrew/Cellar/engram/3.7.2/bin/engram"
+        )));
+        assert!(!homebrew_cellar(Path::new("/opt/homebrew/bin/engram")));
+        assert!(!homebrew_cellar(Path::new("/home/me/.local/bin/engram")));
+    }
+
+    /// The update targets are the app's Engram first, then the system one,
+    /// deduplicated, and a Gentle Shell runtime copy is never one of them.
+    #[test]
+    fn update_targets_keeps_distinct_real_engrams_app_first() {
+        let app = Path::new("/app/toolchain/bin/engram");
+        let system = Path::new("/home/me/.local/bin/engram");
+        let bundled = Path::new("/opt/gentle-shell/runtime/engram-3.7.2/engram");
+        assert!(update_targets(None, None).is_empty());
+        assert_eq!(update_targets(Some(app), Some(app)), [app.to_path_buf()]);
+        assert_eq!(
+            update_targets(Some(app), Some(system)),
+            [app.to_path_buf(), system.to_path_buf()]
+        );
+        assert_eq!(
+            update_targets(Some(bundled), Some(system)),
+            [system.to_path_buf()]
+        );
+        assert!(update_targets(Some(bundled), None).is_empty());
+        assert!(update_targets(Some(bundled), Some(bundled)).is_empty());
     }
 
     #[test]
