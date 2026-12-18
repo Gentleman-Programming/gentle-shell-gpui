@@ -647,6 +647,10 @@ pub struct Workspace {
     sidebar_history: Option<(
         crate::features::git::Folder,
         Entity<crate::features::history::HistoryView>,
+        // The Space (`Space::id`) that owns this docked view's scope
+        // (#1246), recorded when it was created; `None` only when no
+        // workspace existed then.
+        Option<u64>,
     )>,
     sidebar_visible: bool,
     layout_profiles: LayoutProfiles,
@@ -1175,9 +1179,7 @@ impl Workspace {
         self.sidebar = Some(view);
         self.sidebar_cwd = None;
         self.sidebar_memory = None;
-        if let Some((folder, _)) = &self.sidebar_history.clone() {
-            self.capture_history_scope_of(folder, cx);
-        }
+        self.capture_history_scope(cx);
         self.sidebar_history = None;
         if self.sidebar_memory_active {
             self.ensure_sidebar_memory(window, cx);

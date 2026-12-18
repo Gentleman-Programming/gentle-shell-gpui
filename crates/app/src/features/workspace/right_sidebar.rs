@@ -33,7 +33,7 @@ impl Workspace {
         if self.sidebar_history_active {
             self.sidebar_history
                 .as_ref()
-                .map(|(_, view)| view.clone().into())
+                .map(|(_, view, _)| view.clone().into())
         } else if self.sidebar_memory_active {
             self.sidebar_memory
                 .as_ref()
@@ -142,40 +142,51 @@ impl Workspace {
         })?
     }
 
-    /// Remember the docked history's shown scope for the workspace the
-    /// folder it shows is rooted at (#1246), before that view goes away.
-    pub(super) fn capture_history_scope_of(
-        &mut self,
-        folder: &crate::features::git::Folder,
-        cx: &App,
-    ) {
-        let Some(index) = self.space_at_root(folder) else {
-            return;
-        };
-        let Some((_, view)) = self.sidebar_history.clone() else {
-            return;
-        };
-        self.spaces[index].history_scope = view.read(cx).scope().clone();
+    /// The Space a new docked history at `folder` belongs to (#1246): the
+    /// shown one when its root is `folder` (so a second Space at the same
+    /// root keeps its own scope), else the workspace rooted at `folder`
+    /// (a history opened from a tab working in another workspace's
+    /// repository), else the shown one (a remote folder, or a folder no
+    /// workspace is rooted at).
+    fn history_owner(&self, folder: &crate::features::git::Folder) -> Option<usize> {
+        let shown_at_folder = self.space().is_some_and(|space| {
+            folder.machine().is_none()
+                && workspaces::root_key(space.root.clone())
+                    == workspaces::root_key(folder.path().to_path_buf())
+        });
+        if shown_at_folder {
+            return Some(self.current);
+        }
+        self.space_at_root(folder)
+            .or_else(|| self.space().map(|_| self.current))
     }
 
-    /// Remember the docked history's shown scope for the shown workspace
-    /// (#1246): switching away from it, or saving the workspaces.
+    /// Remember the docked history's shown scope for the Space that owns
+    /// that view (#1246): switching away from it, saving the workspaces,
+    /// replacing the view, or changing the shown workspace's root. The
+    /// owner is the Space recorded when the view was created, so capture
+    /// still resolves after the root (or the shown workspace) has moved
+    /// on, and a view showing another workspace's repository writes to
+    /// that workspace, never to the shown one.
     pub(super) fn capture_history_scope(&mut self, cx: &App) {
-        let Some((_, view)) = self.sidebar_history.clone() else {
+        let Some((folder, view, owner)) = self.sidebar_history.clone() else {
             return;
         };
         let scope = view.read(cx).scope().clone();
-        if let Some(space) = self.space_mut() {
-            space.history_scope = scope;
+        let index = match owner {
+            Some(id) => self.spaces.iter().position(|space| space.id == id),
+            None => self.history_owner(&folder),
+        };
+        if let Some(index) = index {
+            self.spaces[index].history_scope = scope;
         }
     }
 
-    /// The scope a new docked history at `cwd` opens with: the workspace
-    /// rooted there remembers its own (#1246), else the shown one's.
+    /// The scope a new docked history at `cwd` opens with: its owning
+    /// workspace's remembered scope (#1246), else HEAD's.
     fn history_scope_for(&self, cwd: &crate::features::git::Folder) -> crate::features::git::Scope {
-        self.space_at_root(cwd)
+        self.history_owner(cwd)
             .and_then(|index| self.spaces.get(index))
-            .or_else(|| self.space())
             .map_or(crate::features::git::Scope::Head, |space| {
                 space.history_scope.clone()
             })
@@ -188,15 +199,14 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let integrated = self.layout_profiles.active == LayoutPreset::Expanded;
-        if let Some((path, view)) = &self.sidebar_history
+        if let Some((path, view, _)) = &self.sidebar_history
             && *path == cwd
         {
             view.update(cx, |view, cx| view.set_integrated_git(integrated, cx));
             return;
         }
-        if let Some((shown, _)) = &self.sidebar_history.clone() {
-            self.capture_history_scope_of(shown, cx);
-        }
+        self.capture_history_scope(cx);
+        let owner = self.history_owner(&cwd).map(|index| self.spaces[index].id);
         let scope = self.history_scope_for(&cwd);
         let view = cx.new(|cx| {
             let mut view = crate::features::history::HistoryView::new_docked_scoped(
@@ -251,7 +261,7 @@ impl Workspace {
             },
         )
         .detach();
-        self.sidebar_history = Some((cwd, view));
+        self.sidebar_history = Some((cwd, view, owner));
     }
 
     /// Changes or Branches ran a Git action in the work tree at `toplevel`
@@ -262,7 +272,7 @@ impl Workspace {
         toplevel: &crate::features::git::Folder,
         cx: &mut Context<Self>,
     ) {
-        if let Some((_, history)) = &self.sidebar_history {
+        if let Some((_, history, _)) = &self.sidebar_history {
             history.update(cx, |history, cx| history.reload_if_shows(toplevel, cx));
         }
     }
@@ -342,7 +352,7 @@ impl Workspace {
                 }
             });
         }
-        let Some((shown, history)) = self.sidebar_history.clone() else {
+        let Some((shown, history, _)) = self.sidebar_history.clone() else {
             return;
         };
         let reason = match &remote {
@@ -602,7 +612,7 @@ impl Workspace {
                 tree.set_integrated_history(integrated, cx);
             });
         }
-        if let Some((_, view)) = &self.sidebar_history {
+        if let Some((_, view, _)) = &self.sidebar_history {
             view.update(cx, |view, cx| view.set_integrated_git(integrated, cx));
         }
         self.tab_layout = p.tab_layout;
@@ -1432,6 +1442,186 @@ mod history_refresh_tests {
         assert!(
             docked(&workspace, &mut cx).iter().any(|s| s == "on side"),
             "back in A, all branches is still shown"
+        );
+    }
+
+    /// `root` gains a `side` branch (and switches back to `main`).
+    fn with_side_branch(root: &Path, subject: &str) {
+        let here = Folder::here(root);
+        git::run(&here, &["switch", "-q", "-c", "side"]).unwrap();
+        commit(root, "side.txt", subject);
+        git::run(&here, &["switch", "-q", "main"]).unwrap();
+    }
+
+    fn set_docked_scope(
+        workspace: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+        scope: crate::features::git::Scope,
+    ) {
+        cx.update(|_, cx| {
+            let history = workspace
+                .read(cx)
+                .sidebar_history
+                .as_ref()
+                .unwrap()
+                .1
+                .clone();
+            history.update(cx, |view, cx| view.show(scope, cx));
+        });
+    }
+
+    fn show_history_at(workspace: &Entity<Workspace>, cx: &mut VisualTestContext, folder: &Path) {
+        let folder = Folder::here(folder);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.show_git_history(folder, window, cx))
+        });
+    }
+
+    fn switch_to(workspace: &Entity<Workspace>, cx: &mut VisualTestContext, index: usize) {
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.switch_workspace(index, window, cx))
+        });
+        cx.run_until_parked();
+    }
+
+    /// #1246/#1430 CR 4983054966: showing B's history while in A must not
+    /// write B's shown scope into A when saving/switching away.
+    #[gpui_kit::test]
+    fn cross_workspace_history_scope_does_not_overwrite_the_shown_workspace(
+        cx: &mut TestAppContext,
+    ) {
+        let scratch = crate::TestDir::new();
+        let (root, other) = (scratch.0.join("app"), scratch.0.join("other"));
+        if !repository(&root, "first") || !repository(&other, "bee first") {
+            return;
+        }
+        with_side_branch(&root, "on side");
+        with_side_branch(&other, "bee on side");
+        let (workspace, mut cx) = super::super::render::tests::drawn_workspaces(
+            cx,
+            vec![
+                Space::new("A".into(), root.clone()),
+                Space::new("B".into(), other.clone()),
+            ],
+            0,
+            1280.,
+            1.,
+        );
+        cx.update(|window, cx| {
+            crate::features::files::init(cx);
+            crate::app::integration::attach_sidebar(&workspace, window, cx);
+        });
+        show_history_at(&workspace, &mut cx, &root);
+        set_docked_scope(&workspace, &mut cx, crate::features::git::Scope::All);
+        cx.run_until_parked();
+        assert!(docked(&workspace, &mut cx).iter().any(|s| s == "on side"));
+        switch_to(&workspace, &mut cx, 1);
+        assert_eq!(docked(&workspace, &mut cx), ["bee first"]);
+        switch_to(&workspace, &mut cx, 0);
+        assert!(docked(&workspace, &mut cx).iter().any(|s| s == "on side"));
+        // In A, open B's repository: B's own HEAD scope shows there.
+        show_history_at(&workspace, &mut cx, &other);
+        cx.run_until_parked();
+        assert_eq!(docked(&workspace, &mut cx), ["bee first"]);
+        // Switching/saving from here must capture B's scope for B, not A.
+        switch_to(&workspace, &mut cx, 1);
+        assert_eq!(docked(&workspace, &mut cx), ["bee first"]);
+        switch_to(&workspace, &mut cx, 0);
+        assert!(
+            docked(&workspace, &mut cx).iter().any(|s| s == "on side"),
+            "A still shows all branches after B's history was shown in A"
+        );
+    }
+
+    /// #1246/#1430 CR 4983054951: a just-picked scope survives the shown
+    /// workspace changing its root (capture must still find its owner).
+    #[gpui_kit::test]
+    fn history_scope_survives_a_root_change(cx: &mut TestAppContext) {
+        let scratch = crate::TestDir::new();
+        let (root, moved) = (scratch.0.join("app"), scratch.0.join("moved"));
+        if !repository(&root, "first") || !repository(&moved, "moved first") {
+            return;
+        }
+        with_side_branch(&root, "on side");
+        with_side_branch(&moved, "on moved side");
+        let (workspace, mut cx) = super::super::render::tests::drawn_workspaces(
+            cx,
+            vec![Space::new("A".into(), root.clone())],
+            0,
+            1280.,
+            1.,
+        );
+        cx.update(|window, cx| {
+            crate::features::files::init(cx);
+            crate::app::integration::attach_sidebar(&workspace, window, cx);
+        });
+        show_history_at(&workspace, &mut cx, &root);
+        set_docked_scope(&workspace, &mut cx, crate::features::git::Scope::All);
+        cx.run_until_parked();
+        assert!(docked(&workspace, &mut cx).iter().any(|s| s == "on side"));
+        let target = moved.clone();
+        cx.update(|_, cx| workspace.update(cx, |ws, cx| ws.set_root(target, cx)));
+        cx.run_until_parked();
+        assert!(
+            docked(&workspace, &mut cx)
+                .iter()
+                .any(|s| s == "on moved side"),
+            "the just-picked all-branches scope survives the root change"
+        );
+    }
+
+    /// #1246/#1430 architecture finding: two Spaces at the same root keep
+    /// separate history scopes (owner is the Space, not the first root match).
+    #[gpui_kit::test]
+    fn same_root_workspaces_keep_separate_history_scopes(cx: &mut TestAppContext) {
+        let scratch = crate::TestDir::new();
+        let root = scratch.0.join("app");
+        if !repository(&root, "first") {
+            return;
+        }
+        with_side_branch(&root, "on side");
+        let (workspace, mut cx) = super::super::render::tests::drawn_workspaces(
+            cx,
+            vec![
+                Space::new("A".into(), root.clone()),
+                Space::new("B".into(), root.clone()),
+            ],
+            0,
+            1280.,
+            1.,
+        );
+        cx.update(|window, cx| {
+            crate::features::files::init(cx);
+            crate::app::integration::attach_sidebar(&workspace, window, cx);
+        });
+        show_history_at(&workspace, &mut cx, &root);
+        set_docked_scope(&workspace, &mut cx, crate::features::git::Scope::All);
+        cx.run_until_parked();
+        assert!(docked(&workspace, &mut cx).iter().any(|s| s == "on side"));
+        switch_to(&workspace, &mut cx, 1);
+        assert_eq!(
+            docked(&workspace, &mut cx),
+            ["first"],
+            "the second Space at the same root starts at its own HEAD, not A's All"
+        );
+        set_docked_scope(
+            &workspace,
+            &mut cx,
+            crate::features::git::Scope::Branch("main".into()),
+        );
+        cx.run_until_parked();
+        assert_eq!(docked(&workspace, &mut cx), ["first"]);
+        switch_to(&workspace, &mut cx, 0);
+        assert!(
+            docked(&workspace, &mut cx).iter().any(|s| s == "on side")
+                && docked(&workspace, &mut cx).iter().any(|s| s == "first"),
+            "A still shows all branches after B chose a branch scope"
+        );
+        switch_to(&workspace, &mut cx, 1);
+        assert_eq!(
+            docked(&workspace, &mut cx),
+            ["first"],
+            "the second Space keeps its own branch scope, not A's All"
         );
     }
 }
