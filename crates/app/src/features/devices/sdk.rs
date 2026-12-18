@@ -81,22 +81,43 @@ pub(super) fn forget_avds() {
 }
 
 fn list_avds() -> Vec<String> {
-    let Some(emulator) = android_sdk()
+    query_emulator("-list-avds")
+        .map(|out| gentle_core::devices::parse_avd_list(&out))
+        .unwrap_or_default()
+}
+
+/// Whether the SDK's emulator can show a picture as its camera
+/// (`-camera-back imagefile:<png>`), which the hub passes on every Android
+/// boot. Emulators before 36 lack the mode and exit at once when given it.
+/// A 36 or later counts as having it even when its help is worded in a way
+/// the check doesn't read, so a working camera is never turned off.
+/// `None` when there is no emulator or it didn't answer; asking it boots
+/// nothing.
+pub(super) fn emulator_has_image_camera() -> Option<bool> {
+    let listed = query_emulator("-help-camera-back")
+        .map(|out| gentle_core::devices::camera_help_lists_image(&out))?;
+    if listed {
+        return Some(true);
+    }
+    let major = query_emulator("-version")
+        .and_then(|out| gentle_core::devices::emulator_major_version(&out))?;
+    Some(major >= 36)
+}
+
+/// Run the SDK's emulator with one query flag and read its stdout; `None`
+/// without an emulator, or when it fails to start or takes over 10 s.
+fn query_emulator(flag: &str) -> Option<String> {
+    let emulator = android_sdk()
         .map(|sdk| sdk.join("emulator").join(exe("emulator")))
         .filter(|path| path.is_file())
-        .or_else(|| pi_rpc::find_program("emulator"))
-    else {
-        return Vec::new();
-    };
-    let Ok(mut child) = pi_rpc::command(&emulator)
-        .arg("-list-avds")
+        .or_else(|| pi_rpc::find_program("emulator"))?;
+    let mut child = pi_rpc::command(&emulator)
+        .arg(flag)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-    else {
-        return Vec::new();
-    };
+        .ok()?;
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         match child.try_wait() {
@@ -107,7 +128,7 @@ fn list_avds() -> Vec<String> {
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Vec::new();
+                return None;
             }
         }
     }
@@ -116,7 +137,7 @@ fn list_avds() -> Vec<String> {
         use std::io::Read as _;
         let _ = stdout.read_to_string(&mut out);
     }
-    gentle_core::devices::parse_avd_list(&out)
+    Some(out)
 }
 
 /// Xcode's `simctl`. `xcode-select` may point at the Command Line Tools,
