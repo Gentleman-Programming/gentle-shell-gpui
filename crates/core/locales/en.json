@@ -918,6 +918,7 @@
   "session.builtins.changelog": "Browse release notes in Configuration",
   "session.builtins.compact": "Compact the conversation context (optional: what to keep)",
   "session.builtins.copy": "Copy the last answer to the clipboard",
+  "session.builtins.exit": "Close this agent's tab and end its session",
   "session.builtins.export": "Export the conversation as an HTML file",
   "session.builtins.fork": "Fork a conversation from an earlier user message",
   "session.builtins.gentle_customize": "Open Desktop Configuration",
