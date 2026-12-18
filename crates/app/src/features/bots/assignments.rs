@@ -82,6 +82,14 @@ pub(crate) fn doing(machine: &Machine, bot: &str, record: &BotAssignment) -> Doi
     }
 }
 
+/// Whether `assignment` has a live session in the machine's list: its
+/// run is delivered and available, and the session itself is listed.
+/// Once it is, the session lists in its workspace only, marked as the
+/// bot's, and not again under the bot (#1162).
+pub(crate) fn has_session(machine: &Machine, bot: &str, assignment: &str) -> bool {
+    machine.assignment_session(bot, assignment).is_some()
+}
+
 /// Why `assignment` isn't running, when its server said.
 pub(crate) fn reason(machine: &Machine, bot: &str, assignment: &str) -> Option<String> {
     match machine.assignment_run(bot, assignment)? {
