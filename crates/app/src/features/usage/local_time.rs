@@ -16,6 +16,7 @@ pub fn utc_offset_secs(secs: u64) -> Option<i64> {
     use windows::Win32::System::Time::{
         DYNAMIC_TIME_ZONE_INFORMATION, FileTimeToSystemTime, GetDynamicTimeZoneInformation,
         SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime, SystemTimeToTzSpecificLocalTimeEx,
+        TIME_ZONE_ID_INVALID,
     };
     /// Seconds between 1601-01-01, where `FILETIME` counts from, and the Unix
     /// epoch.
@@ -38,7 +39,7 @@ pub fn utc_offset_secs(secs: u64) -> Option<i64> {
     // plain call, with the machine's active zone, is the fallback.
     unsafe {
         FileTimeToSystemTime(&utc_file, &mut utc).ok()?;
-        let converted = GetDynamicTimeZoneInformation(&mut zone) != 0
+        let converted = GetDynamicTimeZoneInformation(&mut zone) != TIME_ZONE_ID_INVALID
             && SystemTimeToTzSpecificLocalTimeEx(Some(&zone), &utc, &mut local).is_ok();
         if !converted {
             SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).ok()?;
