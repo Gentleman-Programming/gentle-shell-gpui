@@ -8312,6 +8312,8 @@ fn a_local_file_link_opens_as_a_path_under_the_tab_folder(cx: &mut TestAppContex
     // `opened_path` keeps the last value, so asserting the same path
     // could not tell a dropped leading `/` from a working URI.
     let file_url = format!("file://localhost/{}", dir.join("docs/second.md").display());
+    let missing_file_url = format!("file://localhost/{}", dir.join("docs/missing.md").display());
+    let upper_file_url = format!("FILE://LOCALHOST/{}", dir.join("docs/example.md").display());
     let second = dir.join("docs/second.md");
     let shown = Rc::new(RefCell::new(Vec::new()));
     let opened = shown.clone();
@@ -8343,6 +8345,16 @@ fn a_local_file_link_opens_as_a_path_under_the_tab_folder(cx: &mut TestAppContex
         });
         view.transcript.items.push(Item::Assistant {
             blocks: vec![Block::Text("[Setup](./docs/setup.py) last".into())],
+            streaming: false,
+            error: None,
+        });
+        view.transcript.items.push(Item::Assistant {
+            blocks: vec![Block::Text(format!("[Gone]({missing_file_url}) then"))],
+            streaming: false,
+            error: None,
+        });
+        view.transcript.items.push(Item::Assistant {
+            blocks: vec![Block::Text(format!("[Upper]({upper_file_url}) last"))],
             streaming: false,
             error: None,
         });
@@ -8396,6 +8408,28 @@ fn a_local_file_link_opens_as_a_path_under_the_tab_folder(cx: &mut TestAppContex
         [dir.join("docs/setup.py")],
         "a target that might run opens in the viewer, as a path span does"
     );
+    click(cx, 4);
+    assert_eq!(
+        cx.opened_path(),
+        Some(second.clone()),
+        "a missing file:// target opens nothing new"
+    );
+    assert_eq!(
+        cx.opened_url(),
+        None,
+        "a missing file:// target is not opened as a URL"
+    );
+    click(cx, 5);
+    assert_eq!(
+        cx.opened_path(),
+        Some(dir.join("docs/example.md")),
+        "an uppercase FILE://LOCALHOST/ link opens its file as a path"
+    );
+    assert_eq!(
+        cx.opened_url(),
+        None,
+        "an uppercase file link is not opened as a URL"
+    );
     view.update_in(cx, |view, _, _| {
         view.remote = Some(crate::features::remote::SessionRef {
             machine: "fp".into(),
@@ -8407,7 +8441,7 @@ fn a_local_file_link_opens_as_a_path_under_the_tab_folder(cx: &mut TestAppContex
     click(cx, 0);
     assert_eq!(
         cx.opened_path(),
-        Some(second),
+        Some(dir.join("docs/example.md")),
         "a remote tab resolves no local link on this computer"
     );
     assert_eq!(
@@ -8416,6 +8450,76 @@ fn a_local_file_link_opens_as_a_path_under_the_tab_folder(cx: &mut TestAppContex
         "a remote path is not opened as a URL"
     );
     assert_eq!(shown.borrow().len(), 1, "a remote click shows nothing here");
+    click(cx, 1);
+    assert_eq!(
+        cx.opened_path(),
+        Some(dir.join("docs/example.md")),
+        "a remote file:// click opens no local path"
+    );
+    assert_eq!(
+        cx.opened_url(),
+        None,
+        "a remote file:// link is not opened as a URL on this computer"
+    );
+    click(cx, 4);
+    assert_eq!(
+        cx.opened_url(),
+        None,
+        "a remote missing file:// link is not opened as a URL either"
+    );
+    assert_eq!(
+        shown.borrow().len(),
+        1,
+        "a remote file click shows nothing here"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A link to a FIFO (or other non-regular, non-directory target) opens
+/// nothing: the probe rejects it, so the viewer never blocks reading it.
+#[cfg(unix)]
+#[gpui::test]
+fn a_link_to_a_fifo_opens_nothing(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Block, Item};
+
+    let dir = std::env::temp_dir().join(format!("gs-link-fifo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let pipe = dir.join("pipe.py");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(
+        matches!(made, Ok(s) if s.success()),
+        "mkfifo worked: {made:?}"
+    );
+    let (view, cx) = rooted_tab(cx);
+    let shown = Rc::new(RefCell::new(Vec::new()));
+    let opened = shown.clone();
+    let _subscription = cx.cx.update(|cx| {
+        cx.subscribe(&view, move |_, event: &super::SessionEvent, _| {
+            if let super::SessionEvent::OpenFile { path, .. } = event {
+                opened.borrow_mut().push(path.clone());
+            }
+        })
+    });
+    view.update_in(cx, |view, _, cx| {
+        view.cwd = dir.clone();
+        view.transcript.items.push(Item::Assistant {
+            blocks: vec![Block::Text("[Pipe](./pipe.py)".into())],
+            streaming: false,
+            error: None,
+        });
+        view.sync_view(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let answer = cx.debug_bounds("answer-0-0").expect("the answer is drawn");
+    let link = point(answer.left() + px(12.), answer.top() + px(8.));
+    cx.simulate_click(link, Modifiers::none());
+    assert_eq!(cx.opened_path(), None, "a FIFO link opens no path");
+    assert_eq!(cx.opened_url(), None, "a FIFO link opens no URL");
+    assert!(shown.borrow().is_empty(), "a FIFO never reaches the viewer");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

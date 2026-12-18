@@ -8,6 +8,7 @@
 //! button is released, after the answer's selection menu has already
 //! looked for something to offer.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::assets::IconName;
@@ -70,7 +71,11 @@ pub(super) fn on_link_click(
                     .and_then(probe_link)
                 {
                     Some(found) => open_path(&found, true, &view, cx),
-                    None if has_scheme(&url) => cx.open_url(&url),
+                    // A `file:` link never falls back to the URL opener: on
+                    // a remote tab it would open this computer's file, and
+                    // for a missing local target it would open nothing
+                    // useful there either. Only non-file schemes do.
+                    None if has_scheme(&url) && !is_file_scheme(&url) => cx.open_url(&url),
                     None => {}
                 }
             }
@@ -156,15 +161,35 @@ impl SessionView {
 /// a bare anchor, which goes nowhere. A fragment or query is not part
 /// of the place, and neither is a `localhost` authority.
 fn local_link_path(url: &str, cwd: &Path) -> Option<PathBuf> {
-    let url = url.trim();
-    let rest = match url.strip_prefix("file://") {
-        // `file://localhost/…` names this host: the authority is no folder.
-        Some(rest) => rest
-            .strip_prefix("localhost")
-            .filter(|r| r.starts_with('/'))
-            .unwrap_or(rest),
-        None if has_scheme(url) => return None,
-        None => url,
+    let url = unwrapped(url);
+    let rest: Cow<'_, str> = if is_file_scheme(url) {
+        let after = &url["file:".len()..];
+        match after.strip_prefix("//") {
+            Some(authority_and_path) => {
+                let (authority, path) = match authority_and_path.find('/') {
+                    Some(ix) => authority_and_path.split_at(ix),
+                    None => (authority_and_path, ""),
+                };
+                // An empty or `localhost` authority names this host: the
+                // authority is no folder. Another host's path is a UNC
+                // place on Windows and no local place elsewhere.
+                if authority.is_empty()
+                    || authority.eq_ignore_ascii_case("localhost")
+                    || authority == "127.0.0.1"
+                {
+                    Cow::Borrowed(path)
+                } else if cfg!(windows) {
+                    Cow::Owned(format!("//{authority}{path}"))
+                } else {
+                    return None;
+                }
+            }
+            None => Cow::Borrowed(after),
+        }
+    } else if has_scheme(url) {
+        return None;
+    } else {
+        Cow::Borrowed(url)
     };
     let end = rest.find(['?', '#']).unwrap_or(rest.len());
     let path = percent_decode(&rest[..end]);
@@ -182,6 +207,14 @@ fn local_link_path(url: &str, cwd: &Path) -> Option<PathBuf> {
     } else {
         path
     };
+    // `~/…` is the reader's home, as a path span resolves it; `~user/…`
+    // names someone else's home and resolves nowhere here.
+    if let Some(home_rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
+        return dirs::home_dir().map(|home| home.join(home_rest));
+    }
+    if path.starts_with('~') {
+        return None;
+    }
     // An absolute path replaces `cwd`.
     (!path.is_empty()).then(|| cwd.join(path))
 }
@@ -194,6 +227,11 @@ fn local_link_path(url: &str, cwd: &Path) -> Option<PathBuf> {
 fn probe_link(path: PathBuf) -> Option<Found> {
     let meta = std::fs::metadata(&path).ok()?;
     let dir = meta.is_dir();
+    // A FIFO or other special file is neither read in the viewer (which
+    // would block on it) nor handed to the system opener.
+    if !dir && !meta.is_file() {
+        return None;
+    }
     let system_open = !executable(&meta)
         && safe_to_open(&path, dir)
         && std::fs::canonicalize(&path).is_ok_and(|target| safe_to_open(&target, dir));
@@ -232,6 +270,30 @@ fn has_scheme(url: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
+/// `url` carries the `file` scheme, in any case or wrapping: the one
+/// scheme a click must never hand to the URL opener as a local place.
+fn is_file_scheme(url: &str) -> bool {
+    unwrapped(url)
+        .split_once(':')
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("file"))
+}
+
+/// `url` without surrounding whitespace or matching quotes/angle brackets
+/// a link destination may still wear (`"…"`, `'…'`, `<…>`).
+fn unwrapped(url: &str) -> &str {
+    let mut url = url.trim();
+    loop {
+        let wrapped = url.len() >= 2
+            && ((url.starts_with('"') && url.ends_with('"'))
+                || (url.starts_with('\'') && url.ends_with('\''))
+                || (url.starts_with('<') && url.ends_with('>')));
+        if !wrapped {
+            return url;
+        }
+        url = url[1..url.len() - 1].trim();
+    }
+}
+
 /// `%XX` escapes decoded; text that doesn't decode to UTF-8 stays as is.
 fn percent_decode(text: &str) -> String {
     if !text.contains('%') {
@@ -254,4 +316,131 @@ fn percent_decode(text: &str) -> String {
         }
     }
     String::from_utf8(out).unwrap_or_else(|_| text.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    // Explicit imports: `super::*` would pull gpui_kit's glob `test` macro
+    // in front of the builtin `#[test]`.
+    use super::{is_file_scheme, local_link_path};
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn file_spellings_resolve_as_local_paths() {
+        let cwd = Path::new("/work");
+        let at = |url: &str| local_link_path(url, cwd);
+        for url in [
+            "file:///tmp/a.md",
+            "FILE:///tmp/a.md",
+            "File:///tmp/a.md",
+            "file:/tmp/a.md",
+            "file://localhost/tmp/a.md",
+            "file://LOCALHOST/tmp/a.md",
+            "file://127.0.0.1/tmp/a.md",
+            "file:///tmp/a.md#frag?x=1",
+        ] {
+            assert_eq!(at(url), Some(PathBuf::from("/tmp/a.md")), "{url}");
+        }
+        assert_eq!(at("file:docs/a.md"), Some(PathBuf::from("/work/docs/a.md")));
+        assert_eq!(
+            at("file:///tmp/a%20b.md"),
+            Some(PathBuf::from("/tmp/a b.md"))
+        );
+        // Quoted and angle-bracketed destinations keep their spaces.
+        assert_eq!(
+            at("\"file:///tmp/a b.md\""),
+            Some(PathBuf::from("/tmp/a b.md"))
+        );
+        assert_eq!(
+            at("<file:///tmp/a b.md>"),
+            Some(PathBuf::from("/tmp/a b.md"))
+        );
+        assert_eq!(
+            at("./docs/a b.md"),
+            Some(PathBuf::from("/work/docs/a b.md"))
+        );
+        assert_eq!(at("docs/a:b.md"), Some(PathBuf::from("/work/docs/a:b.md")));
+        assert_eq!(
+            at("//server/share/a.md"),
+            Some(PathBuf::from("//server/share/a.md"))
+        );
+    }
+
+    #[test]
+    fn drive_and_unc_spellings_resolve() {
+        let cwd = Path::new("/work");
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                local_link_path("file://server/share/a.md", cwd),
+                Some(PathBuf::from(r"\\server\share\a.md"))
+            );
+            assert_eq!(
+                local_link_path("file:///C:/docs/a.md", cwd),
+                Some(PathBuf::from("C:/docs/a.md"))
+            );
+            assert_eq!(
+                local_link_path("C:/docs/a.md", cwd),
+                Some(PathBuf::from("C:/docs/a.md"))
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(local_link_path("file://server/share/a.md", cwd), None);
+            assert_eq!(
+                local_link_path("file:///C:/docs/a.md", cwd),
+                Some(PathBuf::from("/C:/docs/a.md"))
+            );
+        }
+    }
+
+    #[test]
+    fn home_alias_resolves_and_other_users_do_not() {
+        let cwd = Path::new("/work");
+        match dirs::home_dir() {
+            Some(home) => assert_eq!(
+                local_link_path("~/notes.md", cwd),
+                Some(home.join("notes.md"))
+            ),
+            None => assert_eq!(local_link_path("~/notes.md", cwd), None),
+        }
+        assert_eq!(local_link_path("~other/notes.md", cwd), None);
+    }
+
+    #[test]
+    fn non_file_schemes_and_anchors_are_not_local_paths() {
+        let cwd = Path::new("/work");
+        for url in [
+            "mailto:me@example.com",
+            "https://example.com/a.md",
+            "tel:+123",
+            "#top",
+            "",
+            "file://",
+            "file://localhost",
+        ] {
+            assert_eq!(local_link_path(url, cwd), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn only_the_file_scheme_is_a_file_scheme() {
+        for url in [
+            "file:///tmp/a.md",
+            "FILE:///tmp/a.md",
+            "file:/tmp/a.md",
+            "\"file:///tmp/a.md\"",
+            " file:///tmp/a.md ",
+        ] {
+            assert!(is_file_scheme(url), "{url}");
+        }
+        for url in [
+            "filex:///tmp/a.md",
+            "mailto:a@b",
+            "./docs/a:b.md",
+            "C:/a.md",
+        ] {
+            assert!(!is_file_scheme(url), "{url}");
+        }
+    }
 }
