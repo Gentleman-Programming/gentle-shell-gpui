@@ -8919,6 +8919,286 @@ fn the_zai_balance_hint_shows_once_under_the_last_failure(cx: &mut TestAppContex
     assert!(drawn(cx, "balance-hint-3"));
 }
 
+/// The tab with the app's Esc and minimize bindings, as the keymap binds
+/// them in a session, and the keyboard in it: a question only takes the
+/// keyboard of a session that holds it.
+fn tab_with_question_keys(
+    cx: &mut TestAppContext,
+) -> (Entity<SessionView>, &mut VisualTestContext) {
+    let (view, cx) = tab(cx);
+    cx.update(|_, cx| {
+        cx.bind_keys([
+            gpui_kit::KeyBinding::new("escape", super::Abort, Some(super::CONTEXT)),
+            gpui_kit::KeyBinding::new("ctrl-shift-m", super::ToggleQuestion, Some(super::CONTEXT)),
+        ])
+    });
+    view.update_in(cx, |view, window, cx| view.focus_composer(window, cx));
+    (view, cx)
+}
+
+/// A minimized question folds into one line in the conversation flow and
+/// keeps waiting: its keys answer nothing and Esc doesn't cancel it. The
+/// line, the header button or the shortcut restore it with the option it
+/// was left on.
+#[gpui::test]
+fn a_minimized_question_waits_as_one_line_and_restores_as_left(cx: &mut TestAppContext) {
+    let (view, cx) = tab_with_question_keys(cx);
+    show_select(&view, cx, "Pick one".into(), &["First", "Second", "Third"]);
+    cx.simulate_keystrokes("down");
+    assert_eq!(view.read_with(cx, |view, _| view.dialog_choice()), 1);
+
+    click(cx, "dialog-minimize");
+    assert!(!drawn(cx, "extension-dialog"), "the card folds away");
+    assert!(drawn(cx, "dialog-strip"), "its one line stays");
+    let pending = |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.needs_you());
+
+    cx.simulate_keystrokes("enter");
+    cx.simulate_keystrokes("1");
+    press_escape(cx);
+    assert!(
+        pending(cx),
+        "keys and Esc leave the hidden question waiting"
+    );
+    assert!(drawn(cx, "dialog-strip"));
+
+    click(cx, "dialog-strip");
+    assert!(
+        drawn(cx, "extension-dialog"),
+        "a click on the line restores it"
+    );
+    assert!(!drawn(cx, "dialog-strip"));
+    assert_eq!(
+        view.read_with(cx, |view, _| view.dialog_choice()),
+        1,
+        "with the option it was left on"
+    );
+
+    cx.simulate_keystrokes("ctrl-shift-m");
+    assert!(drawn(cx, "dialog-strip"), "the shortcut minimizes");
+    cx.simulate_keystrokes("ctrl-shift-m");
+    assert!(drawn(cx, "extension-dialog"), "and restores");
+
+    cx.simulate_keystrokes("enter");
+    assert!(!pending(cx), "restored, its keys answer again");
+}
+
+/// Text typed in a question's field survives minimizing it, and the
+/// restored field has the keyboard back.
+#[gpui::test]
+fn a_minimized_input_keeps_what_was_typed(cx: &mut TestAppContext) {
+    let (view, cx) = tab_with_question_keys(cx);
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            vec![pi_rpc::Incoming::Ui(UiRequest {
+                id: "name".into(),
+                timeout: None,
+                method: UiMethod::Input {
+                    title: "Name the branch".into(),
+                    placeholder: None,
+                },
+            })],
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    cx.simulate_input("feat/half");
+
+    cx.simulate_keystrokes("ctrl-shift-m");
+    assert!(drawn(cx, "dialog-strip"));
+    cx.update(|window, cx| {
+        let target = view.read(cx).keyboard_target(cx);
+        assert!(
+            target.is_focused(window),
+            "minimized, the pane's keyboard is the session, not the hidden field"
+        );
+    });
+    cx.simulate_keystrokes("ctrl-shift-m");
+    assert!(drawn(cx, "extension-dialog"));
+    assert_eq!(
+        view.read_with(cx, |view, cx| view.dialog_text(cx)),
+        "feat/half"
+    );
+    cx.update(|window, cx| {
+        let target = view.read(cx).keyboard_target(cx);
+        assert!(target.is_focused(window), "the field has the keyboard");
+    });
+    cx.simulate_input("-done");
+    assert_eq!(
+        view.read_with(cx, |view, cx| view.dialog_text(cx)),
+        "feat/half-done"
+    );
+}
+
+/// Minimizing is for the question it was asked on: the next one arrives
+/// open.
+#[gpui::test]
+fn the_next_question_arrives_open_after_a_minimized_one(cx: &mut TestAppContext) {
+    let (view, cx) = tab_with_question_keys(cx);
+    show_select(&view, cx, "Pick one".into(), &["First", "Second"]);
+    cx.simulate_keystrokes("ctrl-shift-m");
+    assert!(drawn(cx, "dialog-strip"));
+    view.update_in(cx, |view, window, cx| {
+        view.answer_dialog(pi_rpc::UiAnswer::Value("First".into()), window, cx)
+    });
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            vec![pi_rpc::Incoming::Ui(UiRequest {
+                id: "next".into(),
+                timeout: None,
+                method: UiMethod::Select {
+                    title: "Pick again".into(),
+                    options: vec!["A".into(), "B".into()],
+                },
+            })],
+            window,
+            cx,
+        );
+    });
+    assert!(drawn(cx, "extension-dialog"));
+    assert!(!drawn(cx, "dialog-strip"));
+}
+
+/// The restore strip is a button the accessibility tree exposes: a role, a
+/// localized name, that it is folded (`expanded: false`) and a click action.
+#[gpui::test]
+fn the_restore_strip_is_a_named_button_for_the_driver(cx: &mut TestAppContext) {
+    let (view, cx) = tab_with_question_keys(cx);
+    show_select(&view, cx, "Pick one".into(), &["First", "Second"]);
+    cx.simulate_keystrokes("ctrl-shift-m");
+    assert!(drawn(cx, "dialog-strip"));
+    let expected = cx.update(|_, cx| crate::shared::language::text(cx, "session.dialogs.restore"));
+
+    cx.simulate_accessibility_activation();
+    let tree = cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        window
+            .debug_a11y_tree_json()
+            .expect("the accessibility tree was captured")
+    });
+    let tree: Value = serde_json::from_str(&tree).unwrap();
+    let strip = tree["nodes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|node| {
+            node["element_id"]
+                .as_str()
+                .is_some_and(|id| id.contains("dialog-strip"))
+        })
+        .unwrap_or_else(|| panic!("the restore strip is in the accessibility tree: {tree:#}"));
+    assert_eq!(strip["aria"]["role"], "Button");
+    assert_eq!(strip["aria"]["label"], expected.as_str());
+    assert_eq!(strip["aria"]["expanded"], false);
+    assert!(
+        strip["aria"]["on_action"]
+            .as_array()
+            .is_some_and(|actions| actions.iter().any(|action| action == "Click")),
+        "a screen reader presses the strip through its click action: {strip:#}"
+    );
+}
+
+/// Esc still cancels a question whose card is open, as it always did: only a
+/// minimized one is left waiting.
+#[gpui::test]
+fn escape_still_cancels_a_question_left_open(cx: &mut TestAppContext) {
+    let (view, cx) = tab_with_question_keys(cx);
+    show_select(&view, cx, "Pick one".into(), &["First", "Second"]);
+    assert!(view.read_with(cx, |view, _| view.needs_you()));
+
+    press_escape(cx);
+    assert!(!view.read_with(cx, |view, _| view.needs_you()));
+    assert!(!drawn(cx, "extension-dialog"));
+    assert!(!drawn(cx, "dialog-strip"));
+}
+
+/// A folded question still waits after the first Esc that arms the stop; the
+/// second Esc, which stops the running turn, resolves it: Pi ends the
+/// question with the turn and sends no completion of its own for it.
+#[gpui::test]
+fn the_escape_that_stops_the_turn_resolves_a_minimized_question(cx: &mut TestAppContext) {
+    let (view, cx) = tab_with_question_keys(cx);
+    #[cfg(unix)]
+    let backend = {
+        let backend = Backend::start(&view, cx);
+        let queue = json!({"steering": ["change course"], "followUp": []});
+        std::fs::write(backend.dir.join("queue.json"), queue.to_string()).unwrap();
+        backend
+    };
+    view.update(cx, |view, cx| {
+        view.transcript.running = true;
+        view.sync_view(cx);
+    });
+    show_select(&view, cx, "Pick one".into(), &["First", "Second"]);
+    cx.simulate_keystrokes("ctrl-shift-m");
+    assert!(drawn(cx, "dialog-strip"));
+    let turn = view.read_with(cx, |view, _| view.turn_since());
+
+    press_escape(cx);
+    assert!(
+        view.read_with(cx, |view, _| view.needs_you()),
+        "the first Esc only arms the stop"
+    );
+    assert!(drawn(cx, "dialog-strip"));
+    assert!(
+        view.read_with(cx, |view, _| view.live.stopping.is_none()),
+        "nothing stops yet"
+    );
+
+    press_escape(cx);
+    assert_eq!(
+        view.read_with(cx, |view, _| view.live.stopping),
+        turn,
+        "the second Esc stops the turn"
+    );
+    assert!(
+        !view.read_with(cx, |view, _| view.needs_you()),
+        "and resolves the folded question"
+    );
+    assert!(!drawn(cx, "dialog-strip"));
+    assert!(!drawn(cx, "extension-dialog"));
+
+    #[cfg(unix)]
+    {
+        backend.settle(&view, cx, |read| read.iter().any(|kind| kind == "abort"));
+        backend.settle(&view, cx, |_| true);
+        let commands = read_commands(&backend);
+        backend.stop(&view, cx);
+        let prompt = commands.iter().find(|c| c["type"] == "prompt");
+        assert_eq!(
+            prompt.map(|c| &c["message"]),
+            Some(&json!("change course")),
+            "the queued message is still sent: {commands:?}"
+        );
+    }
+}
+
+/// Minimize sits in the card's top-right corner, not beside the middle of
+/// a title that wraps.
+#[gpui::test]
+fn the_minimize_button_sits_in_the_cards_top_right_corner(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    cx.simulate_resize(gpui_kit::size(px(700.), px(700.)));
+    let long = "Idioma: ¿En qué idioma quieres los artefactos técnicos (código, comentarios, commits, docs del repo) en esta sesión?";
+    show_select(&view, cx, long.into(), &["Inglés", "Español"]);
+    let card = cx.debug_bounds("extension-dialog").unwrap();
+    let button = cx.debug_bounds("dialog-minimize").unwrap();
+    let first = cx.debug_bounds("dialog-option-0").unwrap();
+    assert!(
+        button.top() - card.top() <= px(24.),
+        "at the top: {:?} in {:?}",
+        button,
+        card
+    );
+    assert!(
+        card.right() - button.right() <= px(24.),
+        "at the right: {:?} in {:?}",
+        button,
+        card
+    );
+    assert!(button.bottom() < first.top());
+}
+
 /// A screen over the tab (Profiles, Settings…) closed with Esc and handed
 /// the keyboard back to a question the agent is waiting on: the same Esc
 /// held down (its key repeats), or a quick second press, leaves the
