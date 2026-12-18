@@ -8001,6 +8001,61 @@ fn start_keeps_the_proxy_options_in_web_json_so_a_restart_keeps_later_changes() 
     assert_eq!(web_of(&client).proxy, other);
 }
 
+/// Saved proxy settings that can't be used are not swapped for the default
+/// ones: phone access doesn't serve, even with `--web-local`, and says why
+/// until valid ones are saved.
+#[test]
+fn invalid_saved_proxy_settings_keep_phone_access_from_serving_until_saved_again() {
+    use pi_rpc::remote::proxy::WebProxy;
+    let scratch = Scratch::new("webinvalid");
+    let port = free_port();
+    let file = scratch.0.join("state/web.json");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    // An identity header without its owner.
+    let saved = json!({"enabled": true, "port": port, "identityHeader": "X-Auth-Email"});
+    std::fs::write(&file, saved.to_string()).unwrap();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .arg("--web-local")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    assert_eq!(
+        (web.on, web.prefix.as_str(), web.error.as_deref()),
+        (
+            true,
+            "",
+            Some(
+                "phone access: the saved proxy settings are invalid: an identity header and an \
+                 owner go together; save them again or remove web.json"
+            )
+        )
+    );
+    // Nothing answers a request without a login from this machine.
+    let get = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+    let answer = std::net::TcpStream::connect(("127.0.0.1", port))
+        .map(|_| raw(port, &get))
+        .unwrap_or_default();
+    assert!(!answer.starts_with("HTTP/1.1 200"), "{answer}");
+    // The saved settings stay as they were.
+    let kept: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(kept, saved);
+
+    // Saved again, valid: it serves.
+    client
+        .send(&relay::web_proxy(&WebProxy::default()))
+        .unwrap();
+    let web = web_of(&client);
+    assert_eq!((web.error.as_deref(), web.prefix.len()), (None, 64));
+    assert_eq!(http((port, &web.prefix), "GET", "/", None, None).0, 200);
+    let kept: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(kept, json!({"enabled": true, "port": port}));
+}
+
 /// A phone access change that can't be saved, while it serves, changes
 /// nothing: it serves on as it was, local clients hear why, and asked for
 /// what it serves, it says it serves again.

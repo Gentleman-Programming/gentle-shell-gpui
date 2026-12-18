@@ -101,7 +101,8 @@ Options (run, start, install):
                               behind `tailscale serve` (secret path); only this
                               machine's owner in Tailscale gets in
   --web-local                 Also serve requests that don't come through
-                              tailscale serve (testing on this machine)
+                              tailscale serve (testing on this machine); does
+                              nothing once --web-identity-header is set
   --web-bind=ADDRESS          Listen on this one address (not a wildcard)
                               instead of loopback, for your own reverse proxy
   --web-trusted-proxy=IP|CIDR Serve this proxy besides this machine (repeat);
@@ -115,7 +116,11 @@ Options (run, start, install):
 Without --tailnet, the server listens on the tailnet when Gentle Shell Desktop
 on this machine switched it on (Configuration > Remote access > Reachable from
 the tailnet); it keeps that choice across restarts. Phone access is kept the
-same way (Configuration > Remote access > Phone access).
+same way (Configuration > Remote access > Phone access), in
+<server state>/web.json: install and start save the --web-bind,
+--web-trusted-proxy, --web-identity-header, --web-owner and --web-host they
+are given there, not in the service's command line, so a later change in
+Gentle Shell Desktop survives a restart.
 
 The server listens on its own machine only (a socket in its state folder, or
 on Windows a loopback port with a private token). Connect from Gentle Shell

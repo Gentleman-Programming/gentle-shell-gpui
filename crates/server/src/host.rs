@@ -329,7 +329,11 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
     };
     // With --web it serves the phone while host; else as last switched.
     let web_file = paths.dir.join("web.json");
-    let (mut web_switch, mut web_proxy) = web::read_settings(&web_file, web::DEFAULT_PORT);
+    let (mut web_switch, saved_proxy) = web::read_settings(&web_file, web::DEFAULT_PORT);
+    let (mut web_proxy, mut web_invalid) = match saved_proxy {
+        Ok(proxy) => (proxy, None),
+        Err(why) => (WebProxy::default(), Some(why)),
+    };
     if options.web.is_some() || options.proxy.is_some() {
         if let Some(port) = options.web {
             web_switch = tailnet::Switch {
@@ -340,10 +344,17 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
         // The proxy options replace the saved settings.
         if let Some(proxy) = &options.proxy {
             web_proxy = proxy.clone();
+            web_invalid = None;
         }
-        if let Err(error) = web::write_settings(&web_file, web_switch, &web_proxy) {
+        // Saved settings that can't be used stay as they are, to be fixed.
+        if web_invalid.is_none()
+            && let Err(error) = web::write_settings(&web_file, web_switch, &web_proxy)
+        {
             eprintln!("could not save the phone access switch: {error:#}");
         }
+    }
+    if let Some(why) = &web_invalid {
+        eprintln!("{why}");
     }
     let listener = local::Listener::bind(paths)?;
     eprintln!(
@@ -386,6 +397,7 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
         web: Mutex::new(Web {
             switch: web_switch,
             proxy: web_proxy,
+            invalid: web_invalid,
             local: options.web_local,
             running: None,
             error: None,
@@ -577,6 +589,9 @@ struct Web {
     switch: tailnet::Switch,
     /// How it sits behind the owner's own proxy; the default without.
     proxy: WebProxy,
+    /// Why the proxy settings saved in `web.json` can't be used: until new
+    /// ones are saved, it doesn't serve and changes nothing else.
+    invalid: Option<String>,
     /// `--web-local`.
     local: bool,
     running: Option<web::Running>,
@@ -1814,7 +1829,9 @@ impl Server {
     /// [`WEB_RETRY`]. A new port or proxy settings serve it again, with the
     /// same prefix. A change is applied only once saved: one that can't be
     /// leaves everything as it was, says why (`error`), and is tried again
-    /// when asked again. Every local client is told how it stands.
+    /// when asked again. While the saved proxy settings can't be used, only
+    /// new ones are taken; until then it doesn't serve and says why. Every
+    /// local client is told how it stands.
     fn apply_web(
         self: &Arc<Self>,
         enabled: Option<bool>,
@@ -1823,6 +1840,14 @@ impl Server {
     ) {
         let stopped = {
             let mut web = self.web.lock().unwrap();
+            if proxy.is_none()
+                && let Some(why) = web.invalid.clone()
+            {
+                web.error = Some(why);
+                drop(web);
+                self.tell_local(&self.hosting_message());
+                return;
+            }
             let mut switch = web.switch;
             if let Some(enabled) = enabled {
                 switch.enabled = enabled;
@@ -1831,7 +1856,7 @@ impl Server {
                 switch.port = port;
             }
             let proxy = proxy.unwrap_or_else(|| web.proxy.clone());
-            if (switch, &proxy) != (web.switch, &web.proxy) {
+            if (switch, &proxy) != (web.switch, &web.proxy) || web.invalid.is_some() {
                 let file = self.paths.dir.join("web.json");
                 if let Err(error) = web::write_settings(&file, switch, &proxy) {
                     let why = format!("could not save the phone access settings: {error:#}");
@@ -1843,6 +1868,7 @@ impl Server {
                 }
                 web.switch = switch;
                 web.proxy = proxy;
+                web.invalid = None;
             }
             let (port, local, proxy) = (web.switch.port, web.local, web.proxy.clone());
             let host = self.role.lock().unwrap().list().host;
@@ -4635,6 +4661,7 @@ mod tests {
             web: Mutex::new(Web {
                 switch: tailnet::Switch::read(&paths.dir.join("web.json"), web::DEFAULT_PORT),
                 proxy: WebProxy::default(),
+                invalid: None,
                 local: false,
                 running: None,
                 error: None,
@@ -5352,13 +5379,67 @@ mod tests {
         };
         assert_eq!(
             web::read_settings(&file, web::DEFAULT_PORT),
-            (on, proxy.clone())
+            (on, Ok(proxy.clone()))
         );
         let web = wire::WebStatus::parse(&server.hosting_message()).unwrap();
         assert_eq!(
             (web.on, web.port, web.proxy, web.error.as_deref()),
             (true, 8080, proxy, Some(NOT_HOST))
         );
+        std::fs::remove_dir_all(&server.paths.dir).unwrap();
+    }
+
+    /// Saved proxy settings that can't be used keep phone access from
+    /// serving: it says why, a change of its switch alone is not taken and
+    /// leaves them saved as they were, and valid ones saved clear it.
+    #[test]
+    fn invalid_saved_proxy_settings_are_kept_and_told_until_new_ones_are_saved() {
+        #[cfg(unix)]
+        let server = test_server("web-invalid", None);
+        #[cfg(not(unix))]
+        let server = test_server("web-invalid");
+        let file = server.paths.dir.join("web.json");
+        std::fs::create_dir_all(&server.paths.dir).unwrap();
+        let saved = r#"{"enabled":true,"port":8080,"trustedProxies":["10.0.0.1"]}"#;
+        std::fs::write(&file, saved).unwrap();
+        let (switch, proxy) = web::read_settings(&file, web::DEFAULT_PORT);
+        let why = proxy.unwrap_err();
+        assert_eq!(
+            why,
+            "phone access: the saved proxy settings are invalid: trusted proxies need an \
+             identity header and an owner; save them again or remove web.json"
+        );
+        {
+            // As the server starts with them.
+            let mut web = server.web.lock().unwrap();
+            web.switch = switch;
+            web.invalid = Some(why.clone());
+        }
+
+        server.apply_web(None, None, None);
+        let told = wire::WebStatus::parse(&server.hosting_message()).unwrap();
+        assert_eq!(told.error.as_deref(), Some(why.as_str()));
+        server.apply_web(Some(false), Some(9090), None);
+        let told = wire::WebStatus::parse(&server.hosting_message()).unwrap();
+        assert_eq!(
+            (told.on, told.port, told.error.as_deref()),
+            (true, 8080, Some(why.as_str()))
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
+
+        server.apply_web(None, None, Some(WebProxy::default()));
+        let on = tailnet::Switch {
+            enabled: true,
+            port: 8080,
+        };
+        assert_eq!(
+            web::read_settings(&file, web::DEFAULT_PORT),
+            (on, Ok(WebProxy::default()))
+        );
+        let told = wire::WebStatus::parse(&server.hosting_message()).unwrap();
+        // Not the host here, so that is all that keeps it from serving.
+        assert_eq!(told.error.as_deref(), Some(NOT_HOST));
+        assert!(server.web.lock().unwrap().invalid.is_none());
         std::fs::remove_dir_all(&server.paths.dir).unwrap();
     }
 

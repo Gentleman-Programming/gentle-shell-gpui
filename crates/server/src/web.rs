@@ -280,23 +280,28 @@ pub struct Bound {
 }
 
 /// What `web.json` in `file` keeps: whether phone access is on and its port
-/// (`default_port` without), and how it sits behind the owner's own proxy;
-/// the default proxy when none is saved or the saved one fails
-/// [`WebProxy::validate`] (said on stderr).
-pub fn read_settings(file: &Path, default_port: u16) -> (crate::tailnet::Switch, WebProxy) {
+/// (`default_port` without), and how it sits behind the owner's own proxy:
+/// the default proxy when there is no file or it names none; when the file
+/// can't be read or its proxy settings fail [`WebProxy::from_json`], why,
+/// for phone access not to serve with others than the owner saved.
+pub fn read_settings(
+    file: &Path,
+    default_port: u16,
+) -> (crate::tailnet::Switch, Result<WebProxy, String>) {
     let switch = crate::tailnet::Switch::read(file, default_port);
-    let saved = std::fs::read_to_string(file)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .filter(Value::is_object);
-    let proxy = saved
-        .map(|saved| WebProxy::from_json(&saved))
-        .transpose()
-        .unwrap_or_else(|why| {
-            eprintln!("phone access: ignoring the saved proxy settings: {why}");
-            None
-        })
-        .unwrap_or_default();
+    let proxy = match std::fs::read_to_string(file) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(WebProxy::default()),
+        Err(error) => Err(error.to_string()),
+        Ok(text) => serde_json::from_str::<Value>(&text)
+            .map_err(|error| error.to_string())
+            .and_then(|saved| WebProxy::from_json(&saved)),
+    };
+    let proxy = proxy.map_err(|why| {
+        format!(
+            "phone access: the saved proxy settings are invalid: {why}; \
+             save them again or remove web.json"
+        )
+    });
     (switch, proxy)
 }
 
@@ -1913,7 +1918,7 @@ mod tests {
     }
 
     #[test]
-    fn the_proxy_settings_are_kept_with_the_switch_and_bad_saved_ones_are_ignored() {
+    fn the_proxy_settings_are_kept_with_the_switch_and_bad_saved_ones_say_why() {
         use crate::tailnet::Switch;
         let dir = scratch("settings");
         let file = dir.join("web.json");
@@ -1924,12 +1929,12 @@ mod tests {
         // Nothing saved: off, on the default port, no proxy.
         let (switch, proxy) = read_settings(&file, 47472);
         assert_eq!((switch.enabled, switch.port), (false, 47472));
-        assert_eq!(proxy, WebProxy::default());
+        assert_eq!(proxy, Ok(WebProxy::default()));
         // The default proxy adds nothing to the switch's two fields.
         write_settings(&file, on, &WebProxy::default()).unwrap();
         let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(saved, json!({"enabled": true, "port": 8080}));
-        assert_eq!(read_settings(&file, 47472), (on, WebProxy::default()));
+        assert_eq!(read_settings(&file, 47472), (on, Ok(WebProxy::default())));
         // Another one is kept next to them, owner only.
         write_settings(&file, on, &behind_proxy()).unwrap();
         let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
@@ -1940,7 +1945,7 @@ mod tests {
         assert_eq!(saved["identityHeader"], HEADER);
         assert_eq!(saved["owner"], "me@example.com");
         assert_eq!(saved["host"], "phone.example.com");
-        assert_eq!(read_settings(&file, 47472), (on, behind_proxy()));
+        assert_eq!(read_settings(&file, 47472), (on, Ok(behind_proxy())));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -1948,18 +1953,36 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
         // Saved settings that can't go together: the switch stays, the
-        // proxy is the default.
+        // proxy is not the default but why it can't be used.
         std::fs::write(
             &file,
             r#"{"enabled":true,"port":8080,"bind":"0.0.0.0","trustedProxies":["10.0.0.1"]}"#,
         )
         .unwrap();
-        assert_eq!(read_settings(&file, 47472), (on, WebProxy::default()));
-        // As a file of an older server, or one that isn't JSON.
-        std::fs::write(&file, r#"{"enabled":true,"port":8080}"#).unwrap();
-        assert_eq!(read_settings(&file, 47472), (on, WebProxy::default()));
+        assert_eq!(
+            read_settings(&file, 47472),
+            (
+                on,
+                Err(
+                    "phone access: the saved proxy settings are invalid: the bind address \
+                     can't be a wildcard (0.0.0.0 or ::); name one address; save them again \
+                     or remove web.json"
+                        .into()
+                )
+            )
+        );
+        // One that can't be read as settings either.
         std::fs::write(&file, "not json").unwrap();
-        assert_eq!(read_settings(&file, 47472).1, WebProxy::default());
+        let (switch, proxy) = read_settings(&file, 47472);
+        assert!(!switch.enabled);
+        let why = proxy.unwrap_err();
+        assert!(
+            why.starts_with("phone access: the saved proxy settings are invalid: "),
+            "{why}"
+        );
+        // As a file of an older server: the default.
+        std::fs::write(&file, r#"{"enabled":true,"port":8080}"#).unwrap();
+        assert_eq!(read_settings(&file, 47472), (on, Ok(WebProxy::default())));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -861,7 +861,7 @@ mod tests {
                     enabled: true,
                     port: 8080
                 },
-                given.proxy.clone().unwrap()
+                Ok(given.proxy.clone().unwrap())
             )
         );
         assert_eq!(service.args(), ["--web=8080", "--web-local"]);
@@ -887,7 +887,7 @@ mod tests {
         assert_eq!(plain.unwrap().args(), ["--web-local"]);
         assert_eq!(
             crate::web::read_settings(&dir.join("web.json"), crate::web::DEFAULT_PORT).1,
-            given.proxy.unwrap()
+            Ok(given.proxy.unwrap())
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
