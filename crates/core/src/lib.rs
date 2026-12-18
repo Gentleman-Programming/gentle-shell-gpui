@@ -59,6 +59,7 @@ pub mod provider_brand;
 pub mod provider_region;
 pub mod questionnaire;
 pub mod quit;
+pub mod quote;
 pub mod remote_host;
 pub mod remote_machines;
 pub mod remote_path;

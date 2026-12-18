@@ -46,6 +46,8 @@ pub(in crate::features::session) struct Live {
     pub(super) slash_dismissed: Option<String>,
     /// The menu a right-click on a link in an answer opened.
     pub(in crate::features::session) link_menu: Option<super::links::LinkMenu>,
+    /// The Reply pill a selection in the conversation offers.
+    pub(in crate::features::session) quote: super::quote::Quote,
     /// Whether the composer's reasoning effort popover is open.
     pub(in crate::features::session) effort_picker: bool,
     /// Where the effort knob springs from (0..=1 along the slider), when the

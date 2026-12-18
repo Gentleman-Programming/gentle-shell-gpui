@@ -31,6 +31,7 @@ gpui_kit::assets::icon_assets!(
         Rows2,
         GripHorizontal,
         Pencil,
+        Reply,
         Bot,
         Brain,
         Command,
