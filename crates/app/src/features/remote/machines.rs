@@ -98,9 +98,9 @@ pub struct Machine {
     /// Its sessions as it last listed them. They stay while it is
     /// unreachable, as last seen then.
     pub sessions: Vec<SessionInfo>,
-    /// Session ids hidden during the close-with-undo window, with their
-    /// last listed hibernation flag. They never appear in the visible list.
-    closed: Vec<(String, bool)>,
+    /// Sessions hidden during the close-with-undo window. They never appear
+    /// in the visible list.
+    closed: Vec<Closed>,
     /// Its server said in its `hello` that a `close` with `undo` keeps the
     /// agent running that long; one that didn't stops it at once.
     close_undo: bool,
@@ -814,10 +814,7 @@ impl Machine {
             .into_iter()
             .partition::<Vec<_>, _>(|session| session.closed);
         self.sessions = shown;
-        self.closed = closed
-            .into_iter()
-            .map(|session| (session.id, session.hibernated))
-            .collect();
+        self.closed = closed.into_iter().map(Closed::listed).collect();
         if !self.listed {
             self.reattach_waiting();
         }
@@ -858,12 +855,36 @@ impl Machine {
     }
 }
 
+/// A session hidden during its close-with-undo window, as last listed:
+/// reopening its tab follows it again, and reconciles the tab's label
+/// with the one it has now.
+struct Closed {
+    id: String,
+    /// Its last listed hibernation flag.
+    asleep: bool,
+    /// Its last listed label (`Some(None)`: none); `None` when it was
+    /// hidden before its server listed it.
+    label: Option<Option<String>>,
+}
+
+impl Closed {
+    fn listed(info: SessionInfo) -> Self {
+        Self {
+            id: info.id,
+            asleep: info.hibernated,
+            label: Some(info.label),
+        }
+    }
+}
+
 /// Whether this session's server last listed it asleep.
-fn listed_asleep(sessions: &[SessionInfo], closed: &[(String, bool)], session: &str) -> bool {
+fn listed_asleep(sessions: &[SessionInfo], closed: &[Closed], session: &str) -> bool {
     sessions
         .iter()
         .any(|listed| listed.id == session && listed.hibernated)
-        || closed.iter().any(|(id, asleep)| id == session && *asleep)
+        || closed
+            .iter()
+            .any(|hidden| hidden.id == session && hidden.asleep)
 }
 
 struct Follower {
@@ -2829,8 +2850,19 @@ pub fn close(
         .map_err(|err| format!("{err:#}"))?;
     // Hidden now, not once the server says so: no detached row between.
     let asleep = listed_asleep(&machine.sessions, &machine.closed, session);
-    machine.sessions.retain(|listed| listed.id != session);
-    machine.closed.push((session.to_string(), asleep));
+    let hidden = match machine
+        .sessions
+        .iter()
+        .position(|listed| listed.id == session)
+    {
+        Some(at) => Closed::listed(machine.sessions.remove(at)),
+        None => Closed {
+            id: session.to_string(),
+            asleep,
+            label: None,
+        },
+    };
+    machine.closed.push(hidden);
     cx.refresh_windows();
     Ok(())
 }
@@ -3225,9 +3257,18 @@ pub fn server_label(fingerprint: &str, session: &str, cx: &App) -> ServerLabel {
     if !machine.labels {
         return ServerLabel::Untaken;
     }
+    // A closed one too: its tab reopened (undo) takes the label another
+    // client gave it meanwhile.
+    let closed = || {
+        machine
+            .closed
+            .iter()
+            .find(|closed| closed.id == session)
+            .and_then(|closed| closed.label.clone())
+    };
     match machine.sessions.iter().find(|info| info.id == session) {
         Some(info) => ServerLabel::Listed(info.label.clone()),
-        None => ServerLabel::Unlisted,
+        None => closed().map_or(ServerLabel::Unlisted, ServerLabel::Listed),
     }
 }
 
@@ -3357,7 +3398,7 @@ pub fn start_here(
     let (answer, answered) = async_channel::bounded(1);
     let listed = served.filter(|served| {
         machine.sessions.iter().any(|s| s.id == *served)
-            || machine.closed.iter().any(|(closed, _)| closed == served)
+            || machine.closed.iter().any(|closed| closed.id == *served)
     });
     let sent = match listed {
         Some(session) if attach => {

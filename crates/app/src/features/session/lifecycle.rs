@@ -2300,6 +2300,84 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A tab reopened (⇧⌘T) on the session its server kept running hidden
+    /// after it closed takes the label another client gave that session
+    /// meanwhile, and doesn't send its older one over it.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn undoing_a_close_takes_the_label_another_client_gave_meanwhile(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use pi_rpc::remote::relay::{self, SessionInfo};
+
+        if crate::features::workspace::isolated_with_shell(
+            "features::session::lifecycle::tests::undoing_a_close_takes_the_label_another_client_gave_meanwhile",
+            false,
+        ) {
+            return;
+        }
+        let dir = temp_dir("undo-label");
+        cx.executor().allow_parking();
+        let (view, cx) = tab_on(&dir.join("gentle-shell"), cx);
+        cx.update(|_, cx| crate::features::remote::load(None, None, false, cx));
+        let served = SessionInfo {
+            label: Some("reviewer".into()),
+            ..SessionInfo::named("served", "served")
+        };
+        let (server, heard) = play_this_machine(vec![served.clone()], cx);
+        let listings = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| {
+                crate::features::remote::get(cx).unwrap().machines()[0].sessions_listed()
+            })
+        };
+        // The tab closes, with the undo window; another client renames the
+        // hidden session.
+        cx.update(|_, cx| {
+            crate::features::remote::close_session(
+                gentle_core::remote_machines::THIS_MACHINE,
+                "served",
+                Some(300),
+                cx,
+            )
+            .unwrap()
+        });
+        let before = listings(cx);
+        server
+            .send(&relay::sessions(&[SessionInfo {
+                closed: true,
+                label: Some("debugger".into()),
+                ..served
+            }]))
+            .unwrap();
+        assert!(within(|| {
+            cx.run_until_parked();
+            listings(cx) > before
+        }));
+
+        // Undone: the tab comes back with the label it was saved with.
+        view.update_in(cx, |view, window, cx| {
+            view.runs_on = Some(gentle_core::backend::Backend::Local);
+            view.set_label(Some("reviewer".into()), cx);
+            view.follow_served(Some("served".into()));
+            view.start(window, cx);
+        });
+        let mut asked = Vec::new();
+        within(|| {
+            cx.run_until_parked();
+            asked.extend(heard.try_iter());
+            asked.iter().any(|sent| sent["type"] == "attach")
+        });
+        let sent: Vec<_> = asked
+            .iter()
+            .filter(|sent| ["attach", "open", "label"].contains(&sent["type"].as_str().unwrap()))
+            .cloned()
+            .collect();
+        assert_eq!(sent, [relay::paged_attach("served")]);
+        let label = view.read_with(cx, |view, _| view.label().map(str::to_string));
+        assert_eq!(label.as_deref(), Some("debugger"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A tab opened on a session of this machine's server shows the
     /// conversation file the server listed for it at once, before its
     /// (sleeping) agent answers the attach.
