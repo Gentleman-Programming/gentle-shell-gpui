@@ -482,6 +482,10 @@ impl Workspace {
                             TerminalEvent::Exited => this.close_pane_now(id, window, cx),
                             TerminalEvent::CloseRequested => this.close_pane(id, window, cx),
                             TerminalEvent::TitleChanged => {}
+                            // A clicked file link opens like an agent's file.
+                            TerminalEvent::OpenPath { path, line } => {
+                                this.open_file_at(path.clone(), *line, window, cx)
+                            }
                             // It may have moved (`cd`): the docked panels
                             // follow the focused shell without a redraw.
                             TerminalEvent::ShellWrote => {
@@ -677,6 +681,9 @@ impl Workspace {
                         }
                     }
                     TerminalEvent::CloseRequested => this.close_pane(id, window, cx),
+                    TerminalEvent::OpenPath { path, line } => {
+                        this.open_file_at(path.clone(), *line, window, cx)
+                    }
                     // Only a shell of this computer tells it.
                     TerminalEvent::ShellWrote => {}
                 },
