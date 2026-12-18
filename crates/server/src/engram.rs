@@ -16,6 +16,13 @@ use pi_rpc::remote::relay::{self as wire, EngramAnswer, EngramRead};
 /// client's wait for an answer is made for.
 const ANSWER_LIMIT: usize = wire::EXEC_OUTPUT_LIMIT;
 
+/// The endpoint this machine's agents resolve Engram at, from the
+/// environment they inherit: reported per session (`engramUrl`) so a
+/// watching desktop probes the agent's true endpoint.
+pub(crate) fn endpoint() -> String {
+    base_url()
+}
+
 /// Where this machine's Engram listens, from the server's environment.
 fn base_url() -> String {
     if let Ok(url) = std::env::var("ENGRAM_URL")

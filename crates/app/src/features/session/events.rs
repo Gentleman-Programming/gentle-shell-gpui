@@ -68,6 +68,14 @@ impl SessionView {
                 self.restart_backend(window, cx);
                 break;
             }
+            // A deferred automatic Engram recovery executes here only
+            // after rechecking its safety conditions (still due, idle, no
+            // running job in either source); while blocked it stays
+            // pending and the watcher rechecks it on its next probe.
+            if self.engram_pending_may_restart() {
+                self.restart_backend(window, cx);
+                break;
+            }
         }
         self.sync_view(cx);
         self.sync_chrome(cx);

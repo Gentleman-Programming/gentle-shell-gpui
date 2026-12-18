@@ -561,6 +561,13 @@ impl SessionView {
         }
     }
 
+    /// Whether any background job runs, by the same authoritative source
+    /// selection as [`Self::job_tally`] (structured list once seeded, the
+    /// legacy records otherwise) — never the legacy list alone.
+    pub(super) fn any_job_running(&self) -> bool {
+        self.job_tally().running > 0
+    }
+
     /// What job `id`'s row shows of its output.
     pub(super) fn job_tail(&self, id: &str) -> JobTail {
         let output = self.desktop.output();

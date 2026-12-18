@@ -60,40 +60,23 @@ fn memory_status_active(statuses: &std::collections::BTreeMap<String, String>) -
     statuses.get("engram").is_some() && !memory_disabled(statuses)
 }
 
-/// The variables that pin a local tab's agent to the Engram endpoint this
-/// desktop probes (`memory::client::base_url`): the desktop's
-/// `ENGRAM_URL` when set (trimmed as the probe trims it), else its
-/// `ENGRAM_PORT` on loopback — or Engram's default port — with
-/// `ENGRAM_URL` emptied so a URL the server inherited cannot win (an
-/// empty URL counts as none, as `backend::engram::use_port` relies on).
-/// The server applies `launch.env` over the environment its agents
-/// inherit, so probe and agent resolve one endpoint even when the
-/// server's own environment names another.
-fn engram_endpoint_pin(url: Option<&str>, port: Option<&str>) -> Vec<(String, String)> {
-    if let Some(url) = url.filter(|url| !url.trim().is_empty()) {
-        return vec![(
-            "ENGRAM_URL".to_string(),
-            url.trim().trim_end_matches('/').to_string(),
-        )];
-    }
-    let port = port.filter(|p| p.parse::<u16>().is_ok()).unwrap_or("7437");
-    vec![
-        ("ENGRAM_PORT".to_string(), port.to_string()),
-        ("ENGRAM_URL".to_string(), String::new()),
-    ]
-}
-
-/// [`engram_endpoint_pin`] for this desktop process's environment.
-fn desktop_engram_pin() -> Vec<(String, String)> {
-    let url = std::env::var("ENGRAM_URL").ok();
-    let port = std::env::var("ENGRAM_PORT").ok();
-    engram_endpoint_pin(url.as_deref(), port.as_deref())
+/// The endpoint a watcher probe uses when this tab's server reported
+/// one for its session: the endpoint the agent actually resolves from
+/// the environment it inherited there, trimmed as the probe trims it.
+/// `None` (no report — an older server, or the session not listed yet)
+/// keeps the desktop-env-derived endpoint.
+fn effective_probe_endpoint(reported: Option<&str>) -> Option<String> {
+    reported
+        .filter(|url| !url.trim().is_empty())
+        .map(|url| url.trim().trim_end_matches('/').to_string())
 }
 
 /// What one Engram watcher step does next.
 enum EngramProbe {
-    /// Probe this folder's Engram now.
-    Probe(crate::features::backend::Folder),
+    /// Probe this folder's Engram now, at the carried endpoint when the
+    /// server reported one (`None`: this desktop's environment-derived
+    /// endpoint).
+    Probe(crate::features::backend::Folder, Option<String>),
     /// The backend is still starting: check again shortly.
     Wait,
     /// Nothing left to watch: not a local tab, the backend stopped, or it
@@ -412,9 +395,29 @@ impl SessionView {
             )
     }
 
+    /// The Engram endpoint this tab's server reported for its session
+    /// (`served`), from this machine's last session list: the endpoint
+    /// the agent resolves where it runs, whatever this desktop's own
+    /// environment says. `None` when no report is available yet.
+    fn reported_engram_endpoint(&self, cx: &App) -> Option<String> {
+        let served = self.served.as_deref()?;
+        let remote = crate::features::remote::get(cx)?;
+        let machine = remote
+            .machines()
+            .iter()
+            .find(|machine| machine.saved.is_this_machine())?;
+        let reported = machine
+            .sessions
+            .iter()
+            .find(|session| session.id == served)?
+            .engram_url
+            .as_deref()?;
+        effective_probe_endpoint(Some(reported))
+    }
+
     /// One watcher step's probe decision: probe only a ready local backend
     /// that has not answered reachable with active tools yet.
-    fn engram_probe_input(&self) -> EngramProbe {
+    fn engram_probe_input(&self, cx: &App) -> EngramProbe {
         if !self.engram_local() {
             return EngramProbe::Stop;
         }
@@ -426,8 +429,16 @@ impl SessionView {
         // Only the tab that started this backend may auto-reload it; a
         // follower surfaces the disabled status as-is instead of seizing
         // a shared Pi. Same for an off-loopback endpoint: no background
-        // request was ever authorized there.
-        if !self.backend.engram_owned || !crate::features::memory::client::endpoint_is_loopback() {
+        // request was ever authorized there. The endpoint probed is the
+        // one the server reported for this session when it reported
+        // one, else this desktop's environment-derived one; either is
+        // gated on loopback before any background request.
+        let reported = self.reported_engram_endpoint(cx);
+        let may_probe = match &reported {
+            Some(url) => crate::features::memory::client::endpoint_url_is_loopback(url),
+            None => crate::features::memory::client::endpoint_is_loopback(),
+        };
+        if !self.backend.engram_owned || !may_probe {
             return EngramProbe::Stop;
         }
         match &self.backend.status {
@@ -438,7 +449,10 @@ impl SessionView {
                 {
                     EngramProbe::Stop
                 } else {
-                    EngramProbe::Probe(crate::features::backend::Folder::here(self.cwd.clone()))
+                    EngramProbe::Probe(
+                        crate::features::backend::Folder::here(self.cwd.clone()),
+                        reported,
+                    )
                 }
             }
             BackendStatus::Starting => EngramProbe::Wait,
@@ -478,17 +492,33 @@ impl SessionView {
             reachable,
         ) {
             // Background work this tab can see also blocks the restart a
-            // manual `/reload` would defer only for a running turn.
-            if self.activity.jobs.iter().any(|job| job.is_running()) {
+            // manual `/reload` would defer only for a running turn. The
+            // structured job list is authoritative when seeded (the same
+            // selection `job_tally` makes), not the legacy list alone.
+            // While blocked — a running job, a running turn or an open
+            // dialog — the recovery stays pending instead of borrowing
+            // the manual `restart_pending` (which executes at turn settle
+            // unchecked): the watcher keeps watching, and the deferred
+            // restart rechecks these conditions when it executes.
+            if self.any_job_running()
+                || self.transcript.running
+                || !self.extension.dialogs.is_empty()
+            {
+                self.backend.engram_restart_pending = true;
                 return true;
             }
             self.backend.engram_down_at_start = false;
+            self.backend.engram_restart_pending = false;
             self.reload(cx);
             return false;
         }
-        !(self.backend.engram_probed
+        let settled = self.backend.engram_probed
             && !self.backend.engram_down_at_start
-            && memory_status_active(&self.extension.statuses))
+            && memory_status_active(&self.extension.statuses);
+        if settled {
+            self.backend.engram_restart_pending = false;
+        }
+        !settled
     }
 
     /// Watch this computer's Engram after a start: probe until a backend
@@ -502,17 +532,20 @@ impl SessionView {
         }
         self._engram_watch = cx.spawn_in(window, async move |this, cx| {
             loop {
-                let folder = match this.update_in(cx, |this, _, _| this.engram_probe_input()) {
-                    Ok(EngramProbe::Probe(folder)) => folder,
-                    Ok(EngramProbe::Wait) => {
-                        cx.background_executor().timer(ENGRAM_READY_POLL).await;
-                        continue;
-                    }
-                    _ => return,
-                };
+                let (folder, endpoint) =
+                    match this.update_in(cx, |this, _, cx| this.engram_probe_input(cx)) {
+                        Ok(EngramProbe::Probe(folder, endpoint)) => (folder, endpoint),
+                        Ok(EngramProbe::Wait) => {
+                            cx.background_executor().timer(ENGRAM_READY_POLL).await;
+                            continue;
+                        }
+                        _ => return,
+                    };
                 let reachable = cx
                     .background_executor()
-                    .spawn(async move { crate::features::memory::client::reachable(&folder) })
+                    .spawn(async move {
+                        crate::features::memory::client::reachable_at(&folder, endpoint.as_deref())
+                    })
                     .await;
                 match this.update_in(cx, |this, window, cx| {
                     this.engram_apply_probe(reachable, window, cx)
@@ -625,8 +658,23 @@ impl SessionView {
         }
     }
 
+    /// Whether a deferred automatic Engram restart may execute now, at
+    /// turn settle: still due (down at start or tools still disabled),
+    /// idle, and no background job running in either job source. The
+    /// turn-settled handler checks this instead of executing the
+    /// automatic restart unchecked; while it does not hold, the watcher
+    /// keeps the recovery pending and rechecks on its next probe.
+    pub(super) fn engram_pending_may_restart(&self) -> bool {
+        self.backend.engram_restart_pending
+            && !self.transcript.running
+            && self.extension.dialogs.is_empty()
+            && (self.backend.engram_down_at_start || memory_disabled(&self.extension.statuses))
+            && !self.any_job_running()
+    }
+
     pub(super) fn restart_backend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.backend.restart_pending = false;
+        self.backend.engram_restart_pending = false;
         if let Some(path) = self.session_file() {
             self.backend.pending_session = Some(path);
         }
@@ -663,6 +711,7 @@ impl SessionView {
         // seeds it from its first probe and reloads once Engram answers.
         self.backend.engram_probed = false;
         self.backend.engram_down_at_start = false;
+        self.backend.engram_restart_pending = false;
         // This start owns the backend unless it follows one already
         // running (`attach_served`, taken again below at launch).
         self.backend.engram_owned = !self.attach_served;
@@ -800,13 +849,11 @@ impl SessionView {
                     // holds (asked before the distro's first agent).
                     let mut env = env;
                     env.extend(crate::features::backend::engram::launch_env(&runs_on));
-                    // A local tab's agent inherits this machine's server's
-                    // environment, which may name another Engram endpoint
-                    // than this desktop probes; pin it to the probed one
-                    // (the watcher only ever probes local tabs).
-                    if matches!(runs_on, gentle_core::backend::Backend::Local) {
-                        env.extend(desktop_engram_pin());
-                    }
+                    // No Engram variables are added for a local tab: its
+                    // agent keeps the endpoint its launcher/server
+                    // resolved (an explicit port would disable memory on
+                    // a bundled launcher), and the watcher probes the
+                    // endpoint the server reports for the session.
                     let spec = crate::features::backend::launch_spec(&runs_on, &cwd, &env, &files)?;
                     let resolved = std::time::Instant::now();
                     // A conversation listed from this computer's view of the
@@ -1397,72 +1444,56 @@ mod tests {
         assert!(!engram_reload_due(false, false, false));
     }
 
-    /// The endpoint a local tab's agent is pinned to is the endpoint the
-    /// watcher probes (`memory::client::base_url`): the desktop's
-    /// `ENGRAM_URL` when set, else its `ENGRAM_PORT` (or Engram's default)
-    /// on loopback with any server-set URL cleared (an empty URL counts
-    /// as none, as `backend::engram::use_port` relies on). A server whose
-    /// own environment names port 7438 must not move the agent off the
-    /// desktop's default 7437: the pin overrides the inherited values, so
-    /// divergent desktop/server environments resolve to one endpoint.
+    /// The probe endpoint is the server-reported one when a server
+    /// reports it (trimmed as base_url trims), else the desktop-env
+    /// derived endpoint (None here): an absent or blank report never
+    /// invents an endpoint.
     #[test]
-    fn engram_endpoint_pin_matches_the_probed_desktop_endpoint() {
-        use super::engram_endpoint_pin;
-        // Desktop sets a URL (as the probe trims it): the agent gets it.
+    fn probe_endpoint_prefers_the_server_reported_endpoint() {
+        use super::effective_probe_endpoint;
         assert_eq!(
-            engram_endpoint_pin(Some(" http://127.0.0.1:7438/ "), None),
-            vec![(
-                "ENGRAM_URL".to_string(),
-                "http://127.0.0.1:7438".to_string()
-            )]
+            effective_probe_endpoint(Some(" http://127.0.0.1:7438/ ")),
+            Some("http://127.0.0.1:7438".to_string())
         );
-        // Desktop sets only a port: the agent gets that port and no URL,
-        // even if the server inherited one of its own.
-        assert_eq!(
-            engram_endpoint_pin(None, Some("7438")),
-            vec![
-                ("ENGRAM_PORT".to_string(), "7438".to_string()),
-                ("ENGRAM_URL".to_string(), String::new()),
-            ]
-        );
-        // Desktop sets neither (a server at 7438 notwithstanding): the
-        // agent is pinned to the probed default, loopback 7437.
-        assert_eq!(
-            engram_endpoint_pin(Some("  "), None),
-            vec![
-                ("ENGRAM_PORT".to_string(), "7437".to_string()),
-                ("ENGRAM_URL".to_string(), String::new()),
-            ]
-        );
-        // A port that is not a port falls back to the default, as the
-        // probe's base_url falls back.
-        assert_eq!(
-            engram_endpoint_pin(None, Some("not-a-port")),
-            vec![
-                ("ENGRAM_PORT".to_string(), "7437".to_string()),
-                ("ENGRAM_URL".to_string(), String::new()),
-            ]
+        assert_eq!(effective_probe_endpoint(None), None);
+        assert_eq!(effective_probe_endpoint(Some("  ")), None);
+    }
+
+    /// A served launch carries no ENGRAM_* variables: the agent keeps
+    /// its launcher's/server's own endpoint resolution (a bundled
+    /// launcher's memory stays on), and the watcher follows the
+    /// reported endpoint instead of pinning the launch.
+    #[test]
+    fn served_launch_carries_no_engram_variables() {
+        use super::served_launch;
+        let launch = served_launch(&[("GENTLE_UI_MODE".into(), "on".into())], &[]);
+        assert!(
+            launch
+                .env
+                .iter()
+                .all(|(name, _)| !name.starts_with("ENGRAM_")),
+            "served launch must not set ENGRAM_*: {:?}",
+            launch.env
         );
     }
 
-    /// A local (served) tab's launch carries the pin: the server applies
-    /// `launch.env` over the environment its agents inherit, so the agent
-    /// and the watcher resolve the same endpoint.
-    #[test]
-    fn served_launch_carries_the_engram_endpoint_pin() {
-        use super::{engram_endpoint_pin, served_launch};
-        let pin = engram_endpoint_pin(None, None);
-        let launch = served_launch(&pin, &[]);
+    /// No server report available (an older server, or this tab's
+    /// session not listed yet): the watcher falls back to the
+    /// desktop-env-derived probe (endpoint None), cleanly.
+    #[gpui::test]
+    fn engram_probe_without_a_server_report_falls_back_to_the_desktop_env(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, starts) = inert_tab(cx);
+        view.update_in(cx, |view, window, cx| view.start(window, cx));
+        mark_ready(&view, cx);
+        view.update(cx, |view, _| view.served = Some("s1".into()));
+        let input = view.read_with(cx, |view, cx| view.engram_probe_input(cx));
         assert!(
-            launch
-                .env
-                .contains(&("ENGRAM_PORT".to_string(), "7437".to_string()))
+            matches!(input, super::EngramProbe::Probe(_, None)),
+            "no report: env-derived probe expected"
         );
-        assert!(
-            launch
-                .env
-                .contains(&("ENGRAM_URL".to_string(), String::new()))
-        );
+        assert_eq!(starts.get(), 1);
     }
 
     /// Only the extension's own stored `engram` status saying memory is
@@ -1616,7 +1647,7 @@ mod tests {
         assert_eq!(starts.get(), 1);
         mark_ready(&view, cx);
         set_engram_status(&view, cx, "\u{1f9e0} memory disabled");
-        let input = view.read_with(cx, |view, _| view.engram_probe_input());
+        let input = view.read_with(cx, |view, cx| view.engram_probe_input(cx));
         assert!(matches!(input, super::EngramProbe::Stop));
         assert!(!apply_probe(&view, cx, true));
         cx.run_until_parked();
@@ -1690,6 +1721,151 @@ mod tests {
         assert!(!apply_probe(&view, cx, true));
         cx.run_until_parked();
         assert_eq!(starts.get(), 2);
+    }
+
+    /// Seed the structured desktop job list with one running job
+    /// (`job-1`), as `list_jobs` would: the legacy `activity.jobs` stays
+    /// empty, exactly the split the Jobs UI and `job_tally` already read.
+    fn seed_structured_running_job(
+        view: &gpui_kit::Entity<super::SessionView>,
+        cx: &mut gpui::VisualTestContext,
+    ) {
+        use pi_rpc::desktop_rpc::{PROMPT_COMMAND, SCHEMA, WIDGET_KEY};
+        use pi_rpc::{UiMethod, UiRequest};
+        use serde_json::json;
+        fn response(request_id: &str, data: serde_json::Value) -> UiRequest {
+            UiRequest {
+                id: "ui-1".into(),
+                timeout: None,
+                method: UiMethod::SetWidget {
+                    key: WIDGET_KEY.into(),
+                    lines: Some(vec![
+                        json!({
+                            "schema": SCHEMA, "kind": "response", "requestId": request_id,
+                            "ok": true, "data": data,
+                        })
+                        .to_string(),
+                    ]),
+                    placement: None,
+                },
+            }
+        }
+        view.update(cx, |view, _| {
+            let desktop = &mut view.desktop;
+            let probe = desktop.ready(true).sends.remove(0);
+            let snapshot = desktop
+                .ui(&response(
+                    probe.request.request_id(),
+                    json!({
+                        "schema": SCHEMA, "command": PROMPT_COMMAND, "widget": WIDGET_KEY,
+                        "methods": ["capabilities", "get_snapshot", "list_jobs", "list_subagents"],
+                        "events": ["jobs_update", "agents_update"],
+                    }),
+                ))
+                .sends
+                .remove(0);
+            desktop.ui(&response(
+                snapshot.request.request_id(),
+                json!({"schema": SCHEMA, "sequence": 1, "state": {}}),
+            ));
+            let agents = desktop.supervision_seed().sends.remove(0);
+            desktop.supervision_apply(&response(
+                agents.request.request_id(),
+                json!({"agents": []}),
+            ));
+            let list = desktop.supervision_seed().sends.remove(0);
+            desktop.supervision_apply(&response(
+                list.request.request_id(),
+                json!({"jobs": [{"id": "job-1", "label": "build", "status": "running", "startedAt": 1}]}),
+            ));
+            assert!(desktop.jobs_ready());
+            assert!(view.activity.jobs.is_empty());
+        });
+    }
+
+    /// A running job known only to the structured list (the legacy list
+    /// empty) also defers the automatic reload, with the same source
+    /// selection `job_tally` uses; once no job runs there, the next
+    /// reachable answer reloads once.
+    #[gpui::test]
+    fn engram_structured_running_job_defers_auto_reload(cx: &mut gpui::TestAppContext) {
+        let (view, cx, starts) = inert_tab(cx);
+        view.update_in(cx, |view, window, cx| view.start(window, cx));
+        mark_ready(&view, cx);
+        assert!(apply_probe(&view, cx, false));
+        seed_structured_running_job(&view, cx);
+        assert!(
+            apply_probe(&view, cx, true),
+            "structured job running: keep watching"
+        );
+        cx.run_until_parked();
+        assert_eq!(
+            starts.get(),
+            1,
+            "must not restart under a running structured job"
+        );
+        // The tally the composer shows counts that same job as running:
+        // the guard and the UI read one authoritative source.
+        view.read_with(cx, |view, _| assert_eq!(view.job_tally().running, 1));
+    }
+
+    /// Automatic recovery deferred by a running turn stays pending (the
+    /// watcher keeps watching, the generic manual `restart_pending` is
+    /// not armed) and rechecks running jobs when the deferred restart
+    /// executes at turn settle: a job started during the turn blocks it
+    /// until it settles.
+    #[gpui::test]
+    fn engram_deferred_recovery_rechecks_jobs_at_turn_settle(cx: &mut gpui::TestAppContext) {
+        let (view, cx, starts) = inert_tab(cx);
+        view.update_in(cx, |view, window, cx| view.start(window, cx));
+        mark_ready(&view, cx);
+        assert!(apply_probe(&view, cx, false));
+        // Turn running when Engram answers: recovery is due but deferred.
+        view.update(cx, |view, _| view.transcript.running = true);
+        assert!(
+            apply_probe(&view, cx, true),
+            "deferred by the turn: keep watching"
+        );
+        cx.run_until_parked();
+        assert_eq!(starts.get(), 1, "no restart mid-turn");
+        view.read_with(cx, |view, _| {
+            assert!(
+                !view.backend.restart_pending,
+                "manual pending must not be armed"
+            );
+            assert!(
+                view.backend.engram_restart_pending,
+                "automatic recovery stays pending"
+            );
+        });
+        // A background job starts during the turn; the turn then settles.
+        view.update(cx, |view, _| {
+            view.transcript.running = false;
+            view.activity.jobs.push(gentle_core::gentle_state::Job {
+                id: "job-1".into(),
+                kind: "bash".into(),
+                label: "build".into(),
+                status: "running".into(),
+                exit_code: None,
+                output_path: None,
+            });
+        });
+        view.update_in(cx, |view, window, cx| {
+            view.handle_batch([pi_rpc::Incoming::Stderr("settled".into())], window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            starts.get(),
+            1,
+            "job started mid-turn must block the deferred restart"
+        );
+        // The job settles: the next batch executes the pending restart.
+        view.update(cx, |view, _| view.activity.jobs.clear());
+        view.update_in(cx, |view, window, cx| {
+            view.handle_batch([pi_rpc::Incoming::Stderr("job done".into())], window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(starts.get(), 2, "pending recovery restarts once jobs clear");
     }
 
     /// Only a registry Gentle Shell rebuilt keeps the tab running; anything

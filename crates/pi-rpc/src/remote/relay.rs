@@ -348,18 +348,18 @@ pub const UNDO_CLOSE_SECS: u64 = 300;
 
 /// The variables a local tab's agent may be given (`launch.env`), as the
 /// app sets them per tab: its Agent UI mode, where design pages open, the
-/// canvas it works on, the app's instance record, and the Engram endpoint
-/// the desktop probes (pinning the agent to it over the server's inherited
-/// environment; an empty `ENGRAM_URL` clears one the server inherited).
+/// canvas it works on, and the app's instance record. No Engram variables
+/// ride a launch: the agent keeps its launcher's/server's own endpoint
+/// resolution (an explicit port disables memory on a bundled launcher),
+/// and the desktop watcher follows the endpoint the server reports for
+/// the session ([`SessionInfo::engram_url`]) instead of pinning it.
 /// Any other is refused: never `NODE_OPTIONS`, `LD_PRELOAD` or the like.
 /// The app's tests check they match its own names.
-pub const LAUNCH_ENV: [&str; 6] = [
+pub const LAUNCH_ENV: [&str; 4] = [
     "GENTLE_UI_MODE",
     "GENTLE_DESIGN_OPEN_BROWSER",
     "GENTLE_CANVAS_FILE",
     "GENTLE_SHELL_GPUI_INSTANCE",
-    "ENGRAM_URL",
-    "ENGRAM_PORT",
 ];
 
 /// The generative UI's event prompt (`gentle_core::genui::EVENT_COMMAND`,
@@ -424,11 +424,9 @@ impl Launch {
                     if !LAUNCH_ENV.contains(&key.as_str()) {
                         return Err(format!("{key} is not a variable an agent may be given"));
                     }
-                    // Only `ENGRAM_URL` may be empty: it clears a URL the
-                    // server inherited (an empty URL counts as none).
                     let value = value
                         .as_str()
-                        .filter(|v| v.len() <= PATH_LIMIT && (!v.is_empty() || key == "ENGRAM_URL"))
+                        .filter(|v| v.len() <= PATH_LIMIT && !v.is_empty())
                         .ok_or(format!(
                             "a launch's value must be text of up to {PATH_LIMIT} bytes"
                         ))?;
@@ -2647,6 +2645,12 @@ pub struct SessionInfo {
     /// Its conversation file on the server's machine: what a tab on that
     /// machine shows at once while the agent wakes.
     pub session_file: Option<String>,
+    /// The Engram endpoint this session's agent uses, as its server
+    /// resolves it from the environment the agent inherits: the URL it
+    /// reports so a watching desktop probes the agent's true endpoint
+    /// (`None` from a server from before this field — the desktop then
+    /// falls back to its own environment's endpoint).
+    pub engram_url: Option<String>,
 }
 
 impl SessionInfo {
@@ -2663,6 +2667,7 @@ impl SessionInfo {
             closed: false,
             hibernated: false,
             session_file: None,
+            engram_url: None,
         }
     }
 
@@ -2691,6 +2696,9 @@ impl SessionInfo {
         }
         if let Some(file) = &self.session_file {
             entry["sessionFile"] = json!(file);
+        }
+        if let Some(url) = &self.engram_url {
+            entry["engramUrl"] = json!(url);
         }
         entry
     }
@@ -2722,6 +2730,7 @@ pub fn parse_sessions(message: &Value) -> Vec<SessionInfo> {
                 closed: entry["closed"] == true,
                 hibernated: entry["hibernated"] == true,
                 session_file: text(entry, "sessionFile"),
+                engram_url: text(entry, "engramUrl"),
             })
         })
         .collect()
@@ -4269,21 +4278,22 @@ mod tests {
         assert!(bad(json!({"env": [["GENTLE_UI_MODE"]]})).contains("[name, value]"));
         assert!(bad(json!({"extensions": [""]})).contains("extension"));
         assert!(bad(json!({"path": "/x"})).contains("list"));
-        // The Engram endpoint pin: a URL (or an empty one, clearing a
-        // server-inherited URL) and a port pass; an empty port does not.
-        let pinned = Launch::parse(&json!({
-            "env": [["ENGRAM_PORT", "7437"], ["ENGRAM_URL", ""]]
-        }))
-        .expect("pin refused");
+        // No Engram variables ride a launch: the agent keeps its
+        // launcher's/server's own endpoint resolution (an explicit port
+        // disables memory on a bundled launcher), and the watcher
+        // follows the server-reported endpoint instead of a pin.
         assert_eq!(
-            pinned.env,
-            vec![
-                ("ENGRAM_PORT".to_string(), "7437".to_string()),
-                ("ENGRAM_URL".to_string(), String::new()),
-            ]
+            bad(json!({"env": [["ENGRAM_URL", "http://127.0.0.1:7438"]]})),
+            "ENGRAM_URL is not a variable an agent may be given"
         );
-        assert!(Launch::parse(&json!({"env": [["ENGRAM_URL", "http://127.0.0.1:7438"]]})).is_ok());
-        assert!(Launch::parse(&json!({"env": [["ENGRAM_PORT", ""]]})).is_err());
+        assert_eq!(
+            bad(json!({"env": [["ENGRAM_PORT", "7437"]]})),
+            "ENGRAM_PORT is not a variable an agent may be given"
+        );
+        assert_eq!(
+            bad(json!({"env": [["ENGRAM_URL", ""]]})),
+            "ENGRAM_URL is not a variable an agent may be given"
+        );
         assert!(Launch::parse(&json!({"env": [["GENTLE_UI_MODE", ""]]})).is_err());
         // Nothing but the server's own choice.
         assert!(
@@ -4449,6 +4459,23 @@ mod tests {
     }
 
     #[test]
+    fn a_session_reports_its_engram_endpoint_and_an_older_list_reports_none() {
+        let list = [SessionInfo {
+            engram_url: Some("http://127.0.0.1:7438".into()),
+            ..SessionInfo::named("s", "web")
+        }];
+        let sent = sessions(&list);
+        assert_eq!(sent["sessions"][0]["engramUrl"], "http://127.0.0.1:7438");
+        assert_eq!(parse_sessions(&sent), list);
+        assert_eq!(
+            sessions(&[SessionInfo::named("c", "t")])["sessions"][0].get("engramUrl"),
+            None
+        );
+        let old = json!({"type": "sessions", "sessions": [{"id": "c", "title": "t"}]});
+        assert_eq!(parse_sessions(&old)[0].engram_url, None);
+    }
+
+    #[test]
     fn session_entries_round_trip_and_unknown_fields_are_dropped() {
         let list = [
             SessionInfo::named("a", "web"),
@@ -4463,6 +4490,7 @@ mod tests {
                 closed: true,
                 hibernated: false,
                 session_file: None,
+                engram_url: None,
             },
         ];
         assert_eq!(parse_sessions(&sessions(&list)), list);

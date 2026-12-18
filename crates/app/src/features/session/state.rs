@@ -140,6 +140,12 @@ pub(super) struct Backend {
     /// tools up without a manual `/reload` (issue #1245). Reset by every start.
     pub(super) engram_probed: bool,
     pub(super) engram_down_at_start: bool,
+    /// Automatic Engram recovery asked for a restart but a running turn,
+    /// an open dialog or a running job delayed it: it stays pending (the
+    /// watcher keeps watching) and its safety conditions are rechecked
+    /// when the deferred restart executes, unlike the manual
+    /// `restart_pending`. Reset by every start.
+    pub(super) engram_restart_pending: bool,
     /// This start asked the server to open/restart the backend (vs.
     /// following one already running): only then may the Engram watcher
     /// reload it unbidden. A follower tab never restarts a shared Pi.
@@ -195,6 +201,7 @@ impl Backend {
             restart_pending: false,
             engram_probed: false,
             engram_down_at_start: false,
+            engram_restart_pending: false,
             engram_owned: false,
             startup: Default::default(),
             preload: Preload::Off,
