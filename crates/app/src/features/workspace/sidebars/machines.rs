@@ -1404,6 +1404,140 @@ pub(super) mod launcher_tests {
         });
     }
 
+    /// Splitting a remote tab's agent (`ctrl-a v`) starts a new session on
+    /// that same machine in the folder its session works in, and the new
+    /// pane follows that session there: never a pane of this computer's.
+    /// When the machine can't be asked, nothing opens and it says why.
+    #[gpui_kit::test]
+    fn splitting_a_remote_tabs_agent_starts_a_session_on_its_machine(cx: &mut TestAppContext) {
+        use super::super::super::SplitAxis;
+        use pi_rpc::remote::relay::SessionInfo;
+        use remote::{OpenSession, SessionRef};
+        use serde_json::json;
+
+        cx.executor().allow_parking();
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-remote-split-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let (workspace, mut cx) =
+            drawn_workspace(cx, Space::new("app".into(), scratch.0.clone()), 1280., 1.);
+        let mut app = SessionInfo::named("s1", "app");
+        app.cwd = Some("/home/me/app".into());
+        let studio = SavedMachine {
+            name: "studio".into(),
+            host: "127.0.0.1".into(),
+            port: 1,
+            fingerprint: "SHA256:studio".into(),
+        };
+        let hello = json!({"type":"hello", "version":1, "exec":true});
+        let (follower, _unrouted) = relay_pair();
+        cx.update(|_, cx| {
+            remote::load(
+                Some(scratch.0.join("settings.json")),
+                Some(scratch.0.join("remote")),
+                false,
+                cx,
+            );
+            remote::serve_machine(studio.clone(), follower, &hello, vec![app], cx);
+        });
+        // A connection whose answers the app reads.
+        let (routed, peer) = relay_pair();
+        cx.update(|_, cx| remote::reconnect(&studio.fingerprint, Some(routed), &hello, cx));
+        assert_eq!(next_record(&mut cx, &peer), json!({"type":"list"}));
+        let at = SessionRef {
+            machine: studio.fingerprint.clone(),
+            machine_name: studio.name.clone(),
+            session: "s1".into(),
+            title: "app".into(),
+        };
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.on_open_remote_session(&OpenSession(at), window, cx)
+            })
+        });
+        let attach = next_record(&mut cx, &peer);
+        assert_eq!(
+            (attach["type"].as_str(), attach["session"].as_str()),
+            (Some("attach"), Some("s1")),
+            "the tab follows its session on that machine"
+        );
+        let agent = cx.update(|_, cx| workspace.read(cx).focused_pane().unwrap());
+        let split = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    ws.split(SplitAxis::Horizontal, None, false, window, cx)
+                })
+            });
+        };
+
+        split(&mut cx);
+        let ask = next_record(&mut cx, &peer);
+        assert_eq!(ask["type"], "open");
+        assert_eq!(ask["cwd"], "/home/me/app");
+        cx.update(|_, cx| {
+            let ws = workspace.read(cx);
+            assert_eq!(
+                ws.panes.len(),
+                1,
+                "nothing opens before the machine answers"
+            );
+            assert_eq!(ws.focused_pane(), Some(agent));
+        });
+
+        peer.send(&json!({"type":"opened", "id": ask["id"], "session":"s2"}))
+            .unwrap();
+        redraw_until(&mut cx, |cx| {
+            workspace.read_with(cx, |ws, _| ws.panes.len() == 2)
+        });
+        let (leaves, at, pane) = cx.update(|_, cx| {
+            let ws = workspace.read(cx);
+            let pane = ws.focused_pane().unwrap();
+            let at = ws.panes[&pane]
+                .session
+                .as_ref()
+                .unwrap()
+                .read(cx)
+                .remote_session()
+                .cloned();
+            (ws.tab().unwrap().leaves(), at, pane)
+        });
+        assert_eq!(leaves, vec![agent, pane], "beside the pane it split");
+        assert_eq!(
+            at,
+            Some(SessionRef {
+                machine: studio.fingerprint.clone(),
+                machine_name: studio.name.clone(),
+                session: "s2".into(),
+                title: "s2".into(),
+            }),
+            "the new pane follows the session its machine started"
+        );
+        let attach = next_record(&mut cx, &peer);
+        assert_eq!(
+            (attach["type"].as_str(), attach["session"].as_str()),
+            (Some("attach"), Some("s2")),
+            "shown, the new pane attaches to that session"
+        );
+
+        // The machine gone: nothing opens here, and it says why.
+        cx.update(|_, cx| remote::reconnect(&studio.fingerprint, None, &hello, cx));
+        let (panes, notices) = cx.update(|window, cx| {
+            (
+                workspace.read(cx).panes.len(),
+                window.notifications(cx).len(),
+            )
+        });
+        split(&mut cx);
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert_eq!(workspace.read(cx).panes.len(), panes);
+            assert_eq!(window.notifications(cx).len(), notices + 1);
+        });
+    }
+
     #[gpui_kit::test]
     fn relay_terminal_lists_on_attachment_and_closes_without_attaching(cx: &mut TestAppContext) {
         use remote::TestTerminalConnections;
