@@ -9,7 +9,7 @@ use crate::shared::button::ActionButton;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read as _, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
@@ -1865,8 +1865,44 @@ impl Notice {
     }
 }
 
+/// `O_NONBLOCK`, the kernel ABI value libc carries: Linux/Android
+/// `0o4000`, the BSDs and macOS `0x0004`. This crate has no direct
+/// `libc` dependency to name it through.
+#[cfg(unix)]
+const O_NONBLOCK: u32 = if cfg!(any(target_os = "linux", target_os = "android")) {
+    0o4000
+} else {
+    0x0004
+};
+
+/// Open `path` once and hand back the handle only if the object
+/// actually opened is a regular file. Judging by pathname first and
+/// opening again leaves a window in which the target can be swapped
+/// (a regular file replaced by a FIFO, whose open/read would block
+/// forever); on Unix the open itself is non-blocking so even it
+/// cannot wait, and the handle's own metadata decides. Off Unix a
+/// plain open is used and the handle check still rejects whatever a
+/// swap put there, short of an open that itself waits.
+fn open_regular_file(path: &Path) -> io::Result<fs::File> {
+    let mut open = OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, O_NONBLOCK);
+    let file = open.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("not a regular file: {}", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
 /// The file as text with its size, or the reason it cannot be previewed;
-/// `asked` reads it past its soft size limit.
+/// `asked` reads it past its soft size limit. The bytes come from the
+/// one vetted handle ([`open_regular_file`]): a swap after this
+/// function starts can name a new object at the pathname, but the
+/// read still comes from the regular file that was opened.
 fn read_text(path: &Path, asked: bool) -> Result<(String, u64), Notice> {
     let unreadable = |e: std::io::Error| {
         Notice::new(
@@ -1875,16 +1911,21 @@ fn read_text(path: &Path, asked: bool) -> Result<(String, u64), Notice> {
             Detail::Text(e.to_string()),
         )
     };
-    let meta = std::fs::metadata(path).map_err(unreadable)?;
-    if meta.is_dir() {
+    // The folder notice is decided before opening, as before; the
+    // handle check below is what the read itself relies on.
+    if std::fs::metadata(path).map_err(unreadable)?.is_dir() {
         return Err(Notice::new(
             IconName::FolderOpen,
             "files.viewer.notice.folder",
             Detail::Text(path.display().to_string()),
         ));
     }
+    let mut file = open_regular_file(path).map_err(unreadable)?;
+    let meta = file.metadata().map_err(unreadable)?;
     fits(meta.len(), preview::FILE, asked)?;
-    text_of(std::fs::read(path).map_err(unreadable)?)
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(unreadable)?;
+    text_of(bytes)
 }
 
 /// A file of `len` bytes loads within `limits` (past the soft one only
@@ -2551,8 +2592,9 @@ mod tests {
 
     use super::{
         EmbeddedImages, Outside, Rope, atomic_write, data_image, has_scheme, is_markdown,
-        local_target, looks_binary, offline_image, outside_write, parse_patch, percent_decode,
-        read_text, rope_lines, save_rope, scroll_share, status_key, untracked_patch,
+        local_target, looks_binary, offline_image, open_regular_file, outside_write, parse_patch,
+        percent_decode, read_text, rope_lines, save_rope, scroll_share, status_key,
+        untracked_patch,
     };
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -2661,6 +2703,56 @@ Binary files a/logo.png and b/logo.png differ
             .unwrap();
         let notice = read_text(&huge, true).unwrap_err();
         assert!(!notice.load_anyway, "{notice:?}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The viewer judges the object it opened, not the pathname before
+    /// it: a regular file opens and reads back, a directory (or a
+    /// link to one) is refused.
+    #[test]
+    fn open_regular_file_accepts_only_regular_files() {
+        use std::io::Read as _;
+
+        let dir = temp_dir("open-regular");
+        let file = dir.join("note.md");
+        fs::write(&file, "hello").unwrap();
+        let mut opened = open_regular_file(&file).expect("a regular file opens");
+        let mut text = String::new();
+        opened.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "hello");
+        assert!(
+            open_regular_file(&dir).is_err(),
+            "a directory is not a regular file"
+        );
+        #[cfg(unix)]
+        {
+            let sub = dir.join("sub");
+            fs::create_dir_all(&sub).unwrap();
+            std::os::unix::fs::symlink(&file, dir.join("link.md")).unwrap();
+            std::os::unix::fs::symlink(&sub, dir.join("linkdir.md")).unwrap();
+            assert!(open_regular_file(&dir.join("link.md")).is_ok());
+            assert!(open_regular_file(&dir.join("linkdir.md")).is_err());
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A FIFO present at open time is refused instead of blocking the
+    /// read: the open is non-blocking and the handle's own type
+    /// decides. Source-only on a Windows host; runs on Unix.
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_file_refuses_a_fifo_without_blocking() {
+        let dir = temp_dir("open-fifo");
+        let pipe = dir.join("pipe.md");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(
+            matches!(made, Ok(s) if s.success()),
+            "mkfifo worked: {made:?}"
+        );
+        assert!(
+            open_regular_file(&pipe).is_err(),
+            "a FIFO is not a regular file and must not be read"
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 

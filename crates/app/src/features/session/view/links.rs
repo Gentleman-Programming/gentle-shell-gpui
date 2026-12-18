@@ -66,16 +66,39 @@ pub(super) fn on_link_click(
                     })
                     .ok()
                     .flatten();
-                match cwd
-                    .and_then(|cwd| local_link_path(&url, &cwd))
-                    .and_then(probe_link)
-                {
-                    Some(found) => open_path(&found, true, &view, cx),
-                    // A `file:` link never falls back to the URL opener: on
-                    // a remote tab it would open this computer's file, and
-                    // for a missing local target it would open nothing
-                    // useful there either. Only non-file schemes do.
-                    None if has_scheme(&url) && !is_file_scheme(&url) => cx.open_url(&url),
+                // A `file:` link never falls back to the URL opener: on
+                // a remote tab it would open this computer's file, and
+                // for a missing local target it would open nothing
+                // useful there either. Only non-file schemes do.
+                let fallback = has_scheme(&url) && !is_file_scheme(&url);
+                match cwd.and_then(|cwd| local_link_path(&url, &cwd)) {
+                    // A network (UNC) place is probed off the click
+                    // thread: `metadata`/`canonicalize` on a slow or
+                    // unreachable share surfacing synchronously here
+                    // would hold up the whole desktop until the SMB
+                    // timeout, before anything could open or refuse.
+                    Some(path) if is_network_path(&path) => {
+                        let view = view.clone();
+                        let url = url.clone();
+                        cx.spawn(async move |cx| {
+                            let found = cx
+                                .background_executor()
+                                .spawn(async move { probe_link(path) })
+                                .await;
+                            cx.update(|cx| match found {
+                                Some(found) => open_path(&found, true, &view, cx),
+                                None if fallback => cx.open_url(&url),
+                                None => {}
+                            });
+                        })
+                        .detach();
+                    }
+                    Some(path) => match probe_link(path) {
+                        Some(found) => open_path(&found, true, &view, cx),
+                        None if fallback => cx.open_url(&url),
+                        None => {}
+                    },
+                    None if fallback => cx.open_url(&url),
                     None => {}
                 }
             }
@@ -219,6 +242,31 @@ fn local_link_path(url: &str, cwd: &Path) -> Option<PathBuf> {
     (!path.is_empty()).then(|| cwd.join(path))
 }
 
+/// A UNC/network place (`\\server\share\…`, and its `\\?\UNC\…`
+/// device spelling), by spelling alone: asking the disk about one
+/// can wait out a network timeout, so the click handler keeps such
+/// probes off its own thread. A local device path (`\\?\C:\…`) is
+/// the local disk and stays synchronous, as off Windows every path
+/// here is local. No filesystem touch: the answer is lexical.
+fn is_network_path(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return !rest.is_empty();
+        }
+        if text.starts_with(r"\\?\") {
+            return false;
+        }
+        text.starts_with(r"\\") || text.starts_with("//")
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 /// Ask the disk about a clicked local link, as the probe of a path span
 /// does: opening a symlink opens its target, so both names have to pass
 /// [`safe_to_open`], and a file with an execute bit never goes to the
@@ -322,7 +370,7 @@ fn percent_decode(text: &str) -> String {
 mod tests {
     // Explicit imports: `super::*` would pull gpui_kit's glob `test` macro
     // in front of the builtin `#[test]`.
-    use super::{is_file_scheme, local_link_path};
+    use super::{is_file_scheme, is_network_path, local_link_path};
     use std::path::{Path, PathBuf};
 
     #[test]
@@ -391,6 +439,31 @@ mod tests {
                 local_link_path("file:///C:/docs/a.md", cwd),
                 Some(PathBuf::from("/C:/docs/a.md"))
             );
+        }
+    }
+
+    /// Only a UNC/network spelling is a network path: probing one
+    /// synchronously on the click thread can wait out an SMB timeout
+    /// on an unreachable share, so the click handler routes those
+    /// off-thread by this lexical check alone, before any syscall.
+    #[test]
+    fn only_network_spellings_are_network_paths() {
+        let at = |p: &str| is_network_path(Path::new(p));
+        #[cfg(windows)]
+        {
+            assert!(at(r"\\server\share\a.md"));
+            assert!(at("//server/share/a.md"));
+            assert!(at(r"\\?\UNC\server\share\a.md"));
+            assert!(!at(r"C:\docs\a.md"));
+            assert!(!at(r"\\?\C:\docs\a.md"));
+            assert!(!at(r"\docs\a.md"));
+            assert!(!at("docs/a.md"));
+        }
+        #[cfg(not(windows))]
+        {
+            // `//server/…` is a local path off Windows, never a share.
+            assert!(!at("//server/share/a.md"));
+            assert!(!at(r"\\server\share\a.md"));
         }
     }
 
