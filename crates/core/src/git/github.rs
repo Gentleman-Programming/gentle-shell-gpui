@@ -284,6 +284,40 @@ pub struct WorkflowRun {
     pub updated_at: String,
 }
 
+/// Which workflow runs the CI section shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunFilter {
+    /// Not yet completed: queued, in progress, waiting, pending or requested.
+    Run,
+    Success,
+    Failed,
+}
+
+impl RunFilter {
+    pub const ALL: [Self; 3] = [Self::Run, Self::Success, Self::Failed];
+
+    pub fn matches(&self, run: &WorkflowRun) -> bool {
+        let completed = run.status.trim().eq_ignore_ascii_case("completed");
+        let conclusion = run.conclusion.trim();
+        match self {
+            Self::Run => !completed,
+            Self::Success => completed && conclusion.eq_ignore_ascii_case("success"),
+            Self::Failed => {
+                completed
+                    && matches!(
+                        conclusion.to_ascii_lowercase().as_str(),
+                        "failure"
+                            | "timed_out"
+                            | "cancelled"
+                            | "action_required"
+                            | "startup_failure"
+                            | "stale"
+                    )
+            }
+        }
+    }
+}
+
 /// Parse `gh run list --json workflowName,displayTitle,headBranch,status,conclusion,updatedAt`.
 pub fn parse_runs(json: &str) -> Result<Vec<WorkflowRun>, String> {
     objects(json, "run")?
@@ -362,7 +396,7 @@ fn author(object: &Map<String, Value>) -> String {
 mod tests {
     use super::{
         ChecksSummary, Comment, Issue, IssueDetail, PullRequest, PullRequestDetail, RepoSlug,
-        WorkflowRun, parse_issue_detail, parse_issues, parse_pull_request_detail,
+        RunFilter, WorkflowRun, parse_issue_detail, parse_issues, parse_pull_request_detail,
         parse_pull_requests, parse_runs, repo_from_remote,
     };
 
@@ -683,6 +717,58 @@ mod tests {
                 },
             ])
         );
+    }
+
+    #[test]
+    fn run_filter_classifies_running_successful_and_failed_runs() {
+        let run = |status: &str, conclusion: &str| WorkflowRun {
+            workflow: "CI".to_string(),
+            title: "Build".to_string(),
+            branch: "main".to_string(),
+            status: status.to_string(),
+            conclusion: conclusion.to_string(),
+            updated_at: String::new(),
+        };
+        assert_eq!(
+            RunFilter::ALL,
+            [RunFilter::Run, RunFilter::Success, RunFilter::Failed]
+        );
+        for status in [
+            "queued",
+            "in_progress",
+            "waiting",
+            "pending",
+            "requested",
+            "",
+            "mystery",
+        ] {
+            let candidate = run(status, "");
+            assert!(RunFilter::Run.matches(&candidate), "{status}");
+            assert!(!RunFilter::Success.matches(&candidate), "{status}");
+            assert!(!RunFilter::Failed.matches(&candidate), "{status}");
+        }
+        let successful = run("completed", "success");
+        assert!(!RunFilter::Run.matches(&successful));
+        assert!(RunFilter::Success.matches(&successful));
+        assert!(!RunFilter::Failed.matches(&successful));
+        for conclusion in [
+            "failure",
+            "timed_out",
+            "cancelled",
+            "action_required",
+            "startup_failure",
+            "stale",
+        ] {
+            let failed = run("completed", conclusion);
+            assert!(RunFilter::Failed.matches(&failed), "{conclusion}");
+            assert!(!RunFilter::Run.matches(&failed), "{conclusion}");
+            assert!(!RunFilter::Success.matches(&failed), "{conclusion}");
+        }
+        for conclusion in ["", "SomethingElse"] {
+            let unknown = run("completed", conclusion);
+            assert!(!RunFilter::Success.matches(&unknown), "{conclusion}");
+            assert!(!RunFilter::Failed.matches(&unknown), "{conclusion}");
+        }
     }
 
     #[test]
