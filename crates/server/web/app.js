@@ -1147,6 +1147,8 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     surfaces: new Map(), // id -> {snap, owner}: the latest of each surface, drawn at its first call
     todo: null, // the agent's plan, its latest `todo` call
     state: null, // what the snapshot said of the agent: model, thinking level
+    earlier: null, // what the host left out of a trimmed snapshot: {messages}
+    anchor: null, // the item to bring to the top once drawn, by its index
   };
 
   function push(item) {
@@ -1207,7 +1209,9 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     return verb ? { lead: verb, code: subject } : { lead: toolTitle(name), code: subject };
   }
 
-  // Its place in the history names it, the same in every snapshot.
+  // Its place in the transcript names it, the same in every snapshot of the
+  // same messages; the whole conversation taking over finds the opened ones
+  // by their order (`listen`).
   function customItem(m) {
     return { kind: 'custom', id: `custom-${c.items.length}`, customType: m.customType || '', details: m.details || null, text: textOf(m.content) };
   }
@@ -1232,20 +1236,26 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     c.questions.set(req.id, q || { req, busy: false, error: '', done: false });
   }
 
-  function loadSnapshot(snap) {
+  // `anchorAt`: the index of a message whose item the view brings to the top.
+  function loadSnapshot(snap, anchorAt) {
     c.items = [];
     c.tools.clear();
     c.streamIx = null;
     c.reset = true;
     c.dirty.clear();
     c.surfaces = new Map();
-    c.todo = null;
+    // The plan the host carried from the messages it left out, if any; a
+    // `todo` call among the messages below takes its place.
+    c.todo = todoTasks({ name: 'todo', details: { gentleTodo: snap?.gentleTodo } });
+    c.earlier = snap?.earlier || null;
+    c.anchor = null;
     const messages = Array.isArray(snap?.messages) ? snap.messages : [];
     // A call with no result yet is still running while the agent streams.
     const streaming = Boolean(snap?.state?.isStreaming);
     const results = new Map();
     for (const m of messages) if (m?.role === 'toolResult') results.set(m.toolCallId, m);
-    for (const m of messages) {
+    for (const [i, m] of messages.entries()) {
+      if (i === anchorAt) c.anchor = c.items.length;
       switch (m?.role) {
         case 'user': {
           const text = userText(m);
@@ -1270,7 +1280,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
           break;
         }
         case 'bashExecution':
-          // Its place in the history names it, the same in every snapshot.
+          // Named by its place in the transcript, as an extension's message.
           push({ kind: 'shell', id: `shell-${c.items.length}`, command: m.command || '', output: m.output || '', exitCode: m.exitCode ?? null, status: m.exitCode ? 'failed' : 'done' });
           break;
         case 'custom':
@@ -1620,10 +1630,19 @@ export function conversation(machineId, sessionId) {
 
   function flush() {
     frame = 0;
+    let anchor = null;
     if (c.reset) {
       c.stick = true;
       tx.replaceChildren();
+      // A trimmed conversation: the way to the rest, above it.
+      if (c.earlier) {
+        const more = h('button', { class: 'btn sec', type: 'button', onclick: showEarlier }, ui('earlier'));
+        more.disabled = Boolean(whole);
+        tx.append(more);
+      }
       for (const item of c.items) tx.append((item.el = renderItem(item, expanded, rctx)));
+      anchor = c.items[c.anchor]?.el;
+      c.anchor = null;
       if (c.loaded && !c.items.length && !c.ended) tx.append(h('p', { class: 'line first' }, 'No messages yet. Write the first one below.'));
       c.reset = false;
     } else {
@@ -1640,6 +1659,12 @@ export function conversation(machineId, sessionId) {
     }
     c.dirty.clear();
     groupTools();
+    // The whole conversation in place of the shorter one: the reader stays
+    // where that began, the earlier messages above.
+    if (anchor) {
+      tx.scrollTop += anchor.getBoundingClientRect().top - tx.getBoundingClientRect().top;
+      c.stick = false;
+    }
     drawChrome();
   }
 
@@ -2299,26 +2324,81 @@ export function conversation(machineId, sessionId) {
 
   // -- live stream
 
-  const live = stream(
-    `api/session?machine=${encodeURIComponent(machineId)}&session=${encodeURIComponent(sessionId)}`,
-    {
+  const sessionUrl = `api/session?machine=${encodeURIComponent(machineId)}&session=${encodeURIComponent(sessionId)}`;
+  // The whole conversation asked for (Show earlier messages): a stream of its
+  // own while the one shown keeps the screen live, until its snapshot, taken
+  // after what that one showed, takes its place.
+  let whole = null;
+  function showEarlier(e) {
+    if (whole) return;
+    e.currentTarget.disabled = true;
+    whole = listen(sessionUrl);
+  }
+
+  // A long conversation opens on its latest turns.
+  let live = listen(`${sessionUrl}&latest=1`);
+  function listen(url) {
+    const self = stream(url, {
       snapshot(snap) {
-        loadSnapshot(snap);
+        // The first message of the shorter conversation, in the whole one.
+        let anchorAt;
+        if (self === whole) {
+          anchorAt = c.earlier?.messages;
+          live.close();
+          live = self;
+          whole = null;
+          // Its snapshot came: this stream is up, whatever the one it
+          // replaces last said.
+          c.linked = true;
+          c.refusals = 0;
+          showBanner();
+        }
+        if (self !== live) return;
+        // The extension messages and shell commands the reader opened are named
+        // by their place, which the whole conversation changes: it starts
+        // earlier, and shell commands, never built live, can sit between the
+        // rows. Each keeps its order among the rows of its kind from where the
+        // shorter conversation began: its shell commands all came from its
+        // snapshot, and its extension messages, from the snapshot or live, come
+        // in the same order.
+        const opened = [];
+        if (anchorAt != null) {
+          for (const key of expanded) {
+            const item = /^(custom|shell)-\d+$/.test(key) && c.items.find((it) => it.id === key);
+            if (item) opened.push({ key, kind: item.kind, k: c.items.filter((it) => it.kind === item.kind).indexOf(item) });
+          }
+        }
+        loadSnapshot(snap, anchorAt);
+        for (const { key } of opened) expanded.delete(key);
+        for (const { kind, k } of opened) {
+          const item = c.items.slice(c.anchor ?? c.items.length).filter((it) => it.kind === kind)[k];
+          if (item) expanded.add(item.id);
+        }
         schedule();
         refreshAll();
       },
       record(r) {
-        if (!c.loaded) return;
+        if (self !== live || !c.loaded) return;
         applyRecord(r);
         schedule();
         if (r?.type === 'agent_settled' || r?.type === 'compaction_end') refreshAll();
         else if (r?.type === 'tool_execution_end' && /^(subagent|job|bash)/.test(c.tools.get(r.toolCallId)?.name || '')) refreshDesktop();
       },
       resolved(data) {
+        if (self !== live) return;
         c.questions.delete(data?.id);
         drawChrome();
       },
       ended(data) {
+        if (self === whole) {
+          // Not loaded: it may be asked again; the shown stream says why if
+          // the session is over.
+          whole.close();
+          whole = null;
+          const more = tx.querySelector(':scope > .btn');
+          if (more) more.disabled = false;
+        }
+        if (self !== live) return;
         c.ended = data?.reason || true;
         c.working = false;
         live.close();
@@ -2335,12 +2415,14 @@ export function conversation(machineId, sessionId) {
       },
     },
     (up, refusals) => {
+      if (self !== live) return;
       c.linked = up;
       c.refusals = refusals;
       showBanner();
       checkGone();
-    },
-  );
+    });
+    return self;
+  }
 
   // The host keeps refusing this session's stream and its machine, connected,
   // doesn't list it: say so instead of loading forever.
@@ -2349,6 +2431,7 @@ export function conversation(machineId, sessionId) {
     const { machine, session } = meta();
     if (session || (machine && machine.status !== 'connected')) return;
     live.close();
+    whole?.close();
     c.linked = true;
     showBanner();
     if (c.loaded) {
@@ -2376,10 +2459,14 @@ export function conversation(machineId, sessionId) {
       drawChrome();
       checkGone();
     },
-    revive: () => live.revive(),
+    revive: () => {
+      live.revive();
+      whole?.revive();
+    },
     streamDown: () => !c.linked,
     leave() {
       live.close();
+      whole?.close();
       stopTick();
       stopPoll();
       sheetOpen?.();
