@@ -2771,7 +2771,17 @@ pub fn label_session(fingerprint: &str, session: &str, label: Option<&str>, cx: 
         return false;
     };
     match connection.send(&pi_rpc::remote::relay::label(session, label)) {
-        Ok(()) => true,
+        Ok(()) => {
+            // Listed with it now, not once the server lists it back: the
+            // tab doesn't show the label it had in between.
+            let label = label.map(str::to_string);
+            if let Some(info) = machine.sessions.iter_mut().find(|info| info.id == session) {
+                info.label = label;
+            } else if let Some(closed) = machine.closed.iter_mut().find(|c| c.id == session) {
+                closed.label = Some(label);
+            }
+            true
+        }
         Err(err) => {
             eprintln!("gentle-shell-gpui: could not name session {session}: {err:#}");
             false

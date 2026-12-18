@@ -1142,10 +1142,8 @@ impl SessionView {
         // Image fetches sent before it may have been lost on the way.
         self.image_cache.retry_pending();
         // Its server is reachable again: it learns the label a person gave
-        // the tab meanwhile.
-        if self.label_unsent {
-            self.label_unsent = !self.send_label(cx);
-        }
+        // the tab meanwhile, or the tab the one another client gave it.
+        self.reconcile_label(false, cx);
         let all = snapshot["messages"].as_array();
         let omitted = snapshot["omittedMessages"].as_u64().unwrap_or_default();
         let messages = all.filter(|messages| !messages.is_empty() || omitted > 0);

@@ -2378,6 +2378,68 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Named after its folder, a tab of this machine's server whose label
+    /// the server already has follows the rename and the clear another
+    /// client makes; the tab's own rename shows at once and is sent.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_served_tab_follows_the_label_another_client_gives_or_clears(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use pi_rpc::remote::relay::{self, SessionInfo};
+
+        let dir = temp_dir("second-client");
+        cx.executor().allow_parking();
+        let (view, cx) = tab_on(&dir.join("gentle-shell"), cx);
+        cx.update(|_, cx| {
+            crate::features::remote::load(None, None, false, cx);
+            cx.set_global(crate::features::workspace::agent_names::Choice(
+                gentle_core::workspaces::AgentNames::Folder,
+            ));
+        });
+        let listed = |label: Option<&str>| SessionInfo {
+            label: label.map(str::to_string),
+            ..SessionInfo::named("served", "served")
+        };
+        let (server, heard) = play_this_machine(vec![listed(Some("reviewer"))], cx);
+        view.update(cx, |view, cx| {
+            view.served = Some("served".into());
+            view.set_label(Some("reviewer".into()), cx);
+        });
+        let name = |cx: &mut gpui::VisualTestContext| view.read_with(cx, |view, cx| view.name(cx));
+        assert_eq!(name(cx), "reviewer");
+
+        server
+            .send(&relay::sessions(&[listed(Some("debugger"))]))
+            .unwrap();
+        within(|| {
+            cx.run_until_parked();
+            name(cx) == "debugger"
+        });
+        assert_eq!(name(cx), "debugger");
+        server.send(&relay::sessions(&[listed(None)])).unwrap();
+        let folder = gentle_core::workspaces::folder_name(&dir);
+        within(|| {
+            cx.run_until_parked();
+            name(cx) == folder
+        });
+        assert_eq!(name(cx), folder);
+
+        // Its own rename wins before the server lists it back.
+        view.update(cx, |view, cx| view.name_by_person("mine".into(), cx));
+        assert_eq!(name(cx), "mine");
+        let mut sent = Vec::new();
+        within(|| {
+            sent.extend(heard.try_iter().filter(|sent| sent["type"] == "label"));
+            !sent.is_empty()
+        });
+        assert_eq!(
+            sent,
+            [serde_json::json!({"type": "label", "session": "served", "label": "mine"})]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A tab opened on a session of this machine's server shows the
     /// conversation file the server listed for it at once, before its
     /// (sleeping) agent answers the attach.

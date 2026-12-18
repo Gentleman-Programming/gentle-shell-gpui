@@ -849,8 +849,8 @@ impl SessionView {
         if let Some(at) = &self.remote {
             // Named after its folder, it follows what its machine lists.
             return match names {
-                gentle_core::workspaces::AgentNames::Folder => match &self.label {
-                    Some(label) => label.clone(),
+                gentle_core::workspaces::AgentNames::Folder => match self.shown_label(cx) {
+                    Some(label) => label,
                     // Taken away while its machine couldn't be told: not
                     // the label it still lists.
                     None if self.label_unsent => self.folder_name(cx),
@@ -861,15 +861,25 @@ impl SessionView {
             };
         }
         names.title(
-            self.label.as_deref(),
+            self.shown_label(cx).as_deref(),
             self.named_title(),
             &gentle_core::workspaces::folder_name(&self.cwd),
         )
     }
 
-    /// The name a person gave the tab, kept with the workspace.
-    pub fn label(&self) -> Option<&str> {
+    /// The name a person gave the tab, as the tab last had it.
+    #[cfg(test)]
+    pub(crate) fn label(&self) -> Option<&str> {
         self.label.as_deref()
+    }
+
+    /// The tab's label as it shows and is kept with the workspace: its own
+    /// while a change waits to be sent, else the one its server lists now
+    /// (another client may have renamed it, or taken it away).
+    pub fn shown_label(&self, cx: &App) -> Option<String> {
+        let label = self.label.as_deref();
+        gentle_core::workspaces::sync_label(label, self.label_unsent, &self.server_label(cx), false)
+            .shown(label)
     }
 
     /// The name a restored tab had been given.
