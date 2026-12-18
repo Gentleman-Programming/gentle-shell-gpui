@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use rquickjs::{Context, Function, Object, Runtime, TypedArray};
 
-const KIT: &str = include_str!("kit.js");
+/// The drawing kit; extensions' canvases draw with it too.
+pub(crate) const KIT: &str = include_str!("kit.js");
 
 /// Numbers per drawing command in a frame (`op` and up to 9 arguments).
 pub const STRIDE: usize = 10;
@@ -27,7 +28,7 @@ const MEMORY_LIMIT: usize = 64 << 20;
 /// redraw, this many about 5. The built-in scenes draw under 10,000.
 pub const MAX_SHAPES: usize = 12_000;
 /// The most path points a frame keeps; a path past them isn't drawn.
-const MAX_POINTS: usize = 1 << 17;
+pub(crate) const MAX_POINTS: usize = 1 << 17;
 /// The longest a frame shows. A scene that costs more than its share of the
 /// CPU draws less often instead, down to this: even a frame at the
 /// `FRAME_BUDGET` then takes at most an eighth of a core.
@@ -60,7 +61,7 @@ pub struct Frame {
     pub patches: Vec<super::effects::Patch>,
     pub size: (f32, f32),
     pub follows: bool,
-    rosefall: bool,
+    pub(crate) rosefall: bool,
     pub at: Instant,
 }
 
@@ -599,23 +600,29 @@ impl Engine {
             let read = |name: &str, len: usize| -> Result<Vec<f64>, String> {
                 let get: Function = api.get(name).map_err(|e| e.to_string())?;
                 let buffer: TypedArray<f64> = get.call(()).map_err(|e| js_error(&ctx, e))?;
-                let bytes = buffer.arraybuffer().map_err(|e| e.to_string())?;
-                // SAFETY: no JS runs while `bytes` is borrowed, so nothing can
-                // detach or resize the buffer under it; it's copied right away.
-                let bytes = unsafe { bytes.as_bytes() }.ok_or("the frame buffer is gone")?;
-                let used = (len * 8).min(bytes.len());
-                Ok(bytes[..used]
-                    .as_chunks::<8>()
-                    .0
-                    .iter()
-                    .map(|b| f64::from_ne_bytes(*b))
-                    .collect())
+                copy_f64s(&buffer, len)
             };
             let pairs: Function = api.get("pointCount").map_err(|e| e.to_string())?;
             let pairs = pairs.call::<_, f64>(()).map_err(|e| js_error(&ctx, e))? as usize;
             Ok((read("out", count * STRIDE)?, read("points", pairs * 2)?))
         })
     }
+}
+
+/// The first `len` numbers of `buffer`'s storage (all of it when shorter),
+/// copied out of the JS heap.
+pub(crate) fn copy_f64s(buffer: &TypedArray<'_, f64>, len: usize) -> Result<Vec<f64>, String> {
+    let bytes = buffer.arraybuffer().map_err(|e| e.to_string())?;
+    // SAFETY: no JS runs while `bytes` is borrowed, so nothing can
+    // detach or resize the buffer under it; it's copied right away.
+    let bytes = unsafe { bytes.as_bytes() }.ok_or("the frame buffer is gone")?;
+    let used = (len * 8).min(bytes.len());
+    Ok(bytes[..used]
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|b| f64::from_ne_bytes(*b))
+        .collect())
 }
 
 fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Result<(), String> {
