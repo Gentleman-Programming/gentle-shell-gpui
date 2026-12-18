@@ -37,13 +37,36 @@ const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 /// `get_state` after it fail, and `slow-state` makes it answer two seconds
 /// later from a subshell (so the stand-in reads commands meanwhile), noting
 /// that read in `slow-state-read`, both to test a conversation file that
-/// can't be read in time. Each start appends
-/// its pid and its arguments to `agents.pids` and `agents.args` in the
-/// server's state folder.
+/// can't be read in time. In `--print` mode it returns a title that depends
+/// on whether it runs inside the project, unless a marker beside the launcher
+/// makes it fail or return an unparseable reply. RPC starts append their pids
+/// and arguments to `agents.pids` and `agents.args` in the server's state folder.
 const STAND_IN: &str = r#"#!/bin/sh
 message=${GENTLE_UI_MODE:-hello}
 prev=
 for arg; do
+  if [ "$arg" = --print ]; then
+    case "$*" in *'Fix the titles'*) echo 'Prompt in arguments'; exit 0 ;; esac
+    input=$(cat)
+    case "$input" in *'Fix the titles
+more'*) ;; *) echo 'Missing prompt'; exit 0 ;; esac
+    if [ -f "${0%/*}/title-exit" ]; then
+      printf '%s\n' 'Probe stdout sentinel'
+      printf '%s\n' 'Probe stderr sentinel' >&2
+      exit 3
+    fi
+    if [ -f "${0%/*}/title-reply" ]; then
+      printf '%s\n' 'UnparseableProbeSentinel01234567890123456789012345678901234567890123456789'
+      exit 0
+    fi
+    project=$(cd -P "${0%/*}/project" && pwd -P) || exit 1
+    cwd=$(pwd -P) || exit 1
+    case "$cwd" in
+      "$project"|"$project"/*) printf '%s\n' 'Probe inside project' ;;
+      *) printf '%s\n' 'Session title fixes' ;;
+    esac
+    exit 0
+  fi
   [ "$prev" = --append-system-prompt ] && message="$message prompt=$arg"
   [ "$prev" = --session ] && message="resumed $arg"
   prev=$arg
@@ -8509,9 +8532,9 @@ fn the_host_follows_its_machines_over_ssh_and_keeps_the_last_known_when_one_goes
     assert_eq!(calls(), before, "the hub reached the machine again");
 }
 
-/// A session is listed by what it is about, not its folder: its first
-/// prompt's first line until the agent names it, then that name, which a
-/// later prompt never replaces.
+/// A session is listed by its first prompt, then by a title probed outside
+/// the project, then by the agent's explicit name, which a later prompt
+/// never replaces.
 #[test]
 fn a_listed_session_takes_its_first_prompt_then_its_name() {
     let scratch = Scratch::new("title");
@@ -8535,6 +8558,19 @@ fn a_listed_session_takes_its_first_prompt_then_its_name() {
         while next(&client, "sessions")["sessions"][0]["title"] != expected {}
     };
     titled("say", "Fix the titles");
+    // Check the first new title so a probe run inside the project fails
+    // immediately, rather than waiting for a title it cannot produce.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let remaining = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .expect("no title probe result came");
+        let message = plain::first_message(&client, remaining).expect("no title probe result came");
+        if message["type"] == "sessions" && message["sessions"][0]["title"] != "Fix the titles" {
+            assert_eq!(message["sessions"][0]["title"], "Session title fixes");
+            break;
+        }
+    }
     titled("name", "Auth fixes");
     client
         .send(&relay::request(&session, "say2", json!({"type": "say"})))
@@ -8547,6 +8583,60 @@ fn a_listed_session_takes_its_first_prompt_then_its_name() {
         next(&later, "sessions")["sessions"][0]["title"],
         "Auth fixes"
     );
+}
+
+#[test]
+fn a_failed_title_probe_logs_only_the_reason_and_keeps_the_prompt_title() {
+    for (name, marker, reason) in [
+        ("tex", "title-exit", "non-zero exit"),
+        ("trp", "title-reply", "unparseable reply"),
+    ] {
+        let scratch = Scratch::new(name);
+        std::fs::write(scratch.0.join(marker), "").unwrap();
+        let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+        let client = scratch.client();
+        client
+            .send(&relay::open("o1", project.to_str().unwrap()))
+            .unwrap();
+        let opened = next(&client, "opened");
+        let session = opened["session"].as_str().unwrap();
+        client.send(&relay::attach(session)).unwrap();
+        next(&client, "snapshot");
+        client
+            .send(&relay::request(session, "say", json!({"type": "say"})))
+            .unwrap();
+
+        let expected = format!("session {session}: title probe failed: {reason}");
+        let log_path = scratch.0.join("state/server.log");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let log = std::fs::read_to_string(&log_path).unwrap();
+            if log.lines().any(|line| line == expected) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "missing {expected:?}: {log}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        let later = scratch.client();
+        later.send(&json!({"type": "list"})).unwrap();
+        let listed = next(&later, "sessions");
+        assert_eq!(listed["sessions"][0]["id"], session);
+        assert_eq!(listed["sessions"][0]["title"], "Fix the titles");
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        for private in [
+            "Fix the titles",
+            "Write a title for a chat",
+            "Probe stdout sentinel",
+            "Probe stderr sentinel",
+            "UnparseableProbeSentinel",
+        ] {
+            assert!(!log.contains(private), "{reason} leaked {private:?}: {log}");
+        }
+    }
 }
 
 fn bot_delete_request(bot: &Value) -> Value {
