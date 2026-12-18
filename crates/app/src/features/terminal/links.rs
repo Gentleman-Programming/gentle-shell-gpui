@@ -28,9 +28,9 @@ const MAX_SEEN: usize = 1024;
 /// candidates stay bounded by its rows, not by their squares.
 const MAX_JOINED_ROWS: usize = 4;
 
-/// What the disk said of a candidate: where it points, and whether it is
-/// a folder.
-type Found = (PathBuf, Option<u32>, bool);
+/// What the disk said of a candidate: where it points, whether it is
+/// a folder, and whether the system's opener may have it ([`opens`]).
+type Found = (PathBuf, Option<u32>, bool, bool);
 
 /// The disk's answer about a candidate, and when a miss was asked: a hit
 /// never expires, so it has no time.
@@ -229,6 +229,10 @@ pub(super) struct LinkSpan {
     pub(super) path: PathBuf,
     pub(super) line: Option<u32>,
     pub(super) dir: bool,
+    /// S16 (PR #1310, round 3): whether the system's opener may have it,
+    /// as the disk said it when the link was read: the menu is built from
+    /// it, and a choice is checked again when made.
+    pub(super) system: bool,
     /// A run per row, `(row, first column, cells)`: across a soft wrap too.
     pub(super) parts: Vec<(usize, usize, usize)>,
 }
@@ -267,16 +271,29 @@ impl LinkSpan {
 /// system's apps only show ([`safe_to_open`]). Asked on a click, never in
 /// a frame.
 pub(super) fn system_opens(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
+    std::fs::metadata(path).is_ok_and(|meta| opens(&meta, path))
+}
+
+/// S16 (PR #1310): whether the system's default app may open `path`, of
+/// which `meta` was read: not an executable file, and a name and a target
+/// (a link opens what it points to) the system's apps only show
+/// ([`safe_to_open`]).
+fn opens(meta: &std::fs::Metadata, path: &Path) -> bool {
     let dir = meta.is_dir();
-    // Asked on a click, when the file may no longer be what it was read to
-    // be: only a regular file or a folder goes on.
     (dir || meta.is_file())
-        && !executable(&meta)
+        && !executable(meta)
         && safe_to_open(path, dir)
         && std::fs::canonicalize(path).is_ok_and(|target| safe_to_open(&target, dir))
+}
+
+/// S7 (PR #1310, round 3): whether a path is on another machine: a UNC
+/// root (`\\host\share\x`, `//host/share/x`), as written. A scan asks the
+/// disk of no such path: reaching a network host, which may ask for an
+/// authentication, takes a click.
+fn on_network(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    bytes.first().is_some_and(|b| matches!(b, b'\\' | b'/'))
+        && bytes.get(1).is_some_and(|b| matches!(b, b'\\' | b'/'))
 }
 
 /// S7 (PR #1310, round 2): whether `path` is a regular file or a folder
@@ -1073,13 +1090,17 @@ fn hash_fragment(path: &str) -> Option<(usize, u32)> {
 /// S10: what the disk says of `path`, read as is: where it points, its
 /// line, and whether it is a folder.
 fn on_disk(path: PathBuf, line: Option<u32>) -> Option<Found> {
+    // S7 (PR #1310, round 3): a path on another machine is not read.
+    if on_network(&path) {
+        return None;
+    }
     let meta = std::fs::metadata(&path).ok()?;
     // S17 (PR #1310): a folder or a regular file is a link; anything else
     // (a named pipe, a socket, a device) is none, as reading it can wait.
     if !meta.is_dir() && !meta.is_file() {
         return None;
     }
-    Some((path, line, meta.is_dir()))
+    Some((path.clone(), line, meta.is_dir(), opens(&meta, &path)))
 }
 
 /// S8: a word that ends in a file name (Orca's `FILENAME_PATTERN`).
@@ -1276,7 +1297,7 @@ pub(super) fn spans(
                     break;
                 }
             }
-            let Some((path, number, dir)) = found else {
+            let Some((path, number, dir, system)) = found else {
                 continue;
             };
             let mut cells = line.cells[from..to + usize::from(colon)].to_vec();
@@ -1287,6 +1308,7 @@ pub(super) fn spans(
                 path,
                 line: number,
                 dir,
+                system,
                 parts: runs(&cells),
             });
         }
@@ -1369,13 +1391,13 @@ fn link(
     // S10: a `#L12` fragment at the reading's end names its line: the path
     // without it is probed, and the fragment's cells are the link's.
     let hashed = hash_fragment(&candidate).and_then(|(at, line)| {
-        ask(&candidate[..at]).map(|found| (Some((found.0, Some(line), found.2)), to))
+        ask(&candidate[..at]).map(|found| (Some((found.0, Some(line), found.2, found.3)), to))
     });
     let (found, to) = match hashed.or_else(|| {
         stripped.as_ref().and_then(|(path, suffix)| {
             ask(path).map(|found| {
                 (
-                    Some((found.0, Some(suffix.line), found.2)),
+                    Some((found.0, Some(suffix.line), found.2, found.3)),
                     to - suffix.cut + suffix.len,
                 )
             })
@@ -1384,7 +1406,7 @@ fn link(
         Some(found) => found,
         None => (ask(&candidate), to),
     };
-    let Some((path, number, dir)) = found else {
+    let Some((path, number, dir, system)) = found else {
         return;
     };
     // S9: a line a tool prints before the path (httpd, gfortran, Octave).
@@ -1393,6 +1415,7 @@ fn link(
         path,
         line: number,
         dir,
+        system,
         parts: runs(&line.cells[from..to]),
     });
 }
@@ -1927,6 +1950,41 @@ mod tests {
         assert_eq!(shown("x·f.rs|g.rs > h.rs"), ["f.rs", "g.rs", "h.rs"]);
     }
 
+    /// PR #1310, round 3: a path on another machine is never asked of the
+    /// disk by a scan, be it a raw UNC root (`\\host\share\a.rs`,
+    /// `//host/share/a.rs`) or one a decoded `file:` URI names: a link's
+    /// automatic lookup is no consent to reach a network host, which may
+    /// answer with an authentication request. Only a click may read it.
+    #[test]
+    fn a_network_path_is_not_asked_of_the_disk() {
+        let home = folder("network", &["a.rs"]);
+        let slashes = home.to_string_lossy().replace('\\', "/");
+        // A UNC root that names a file the disk has: without the rule the
+        // scan would read it and make it a link.
+        let doubles = format!("/{slashes}/a.rs");
+        let encoded = |text: &str| {
+            text.bytes()
+                .map(|b| match b {
+                    b'\\' => "%5C".to_string(),
+                    b'/' => "%2F".to_string(),
+                    _ => (b as char).to_string(),
+                })
+                .collect::<String>()
+        };
+        let mut texts = vec![
+            r"\\host\share\a.rs".to_string(),
+            doubles.clone(),
+            format!("file:{}", encoded(&doubles)),
+        ];
+        if cfg!(windows) {
+            texts.push(format!(r"\\{}\a.rs", slashes.trim_start_matches('/')));
+        }
+        for text in &texts {
+            assert!(linked(text, &home).is_empty(), "{text:?} is no link");
+        }
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
     /// S11: a bare name is a candidate only with a dot, 2 to 100 characters.
     #[test]
     fn a_bare_name_needs_a_dot() {
@@ -2403,6 +2461,7 @@ mod tests {
             path: PathBuf::from(path),
             line,
             dir,
+            system: true,
             parts: Vec::new(),
         };
         assert_eq!(
@@ -3589,7 +3648,18 @@ mod tests {
         assert_eq!(
             answers.answers,
             [
-                ("a.txt".to_string(), Some((dir.join("a.txt"), None, false))),
+                (
+                    "a.txt".to_string(),
+                    Some((
+                        dir.join("a.txt"),
+                        None,
+                        false,
+                        opens(
+                            &std::fs::metadata(dir.join("a.txt")).unwrap(),
+                            &dir.join("a.txt")
+                        ),
+                    )),
+                ),
                 ("b.txt".to_string(), None),
                 ("c.txt".to_string(), None)
             ]
@@ -3617,7 +3687,15 @@ mod tests {
             stale.answers,
             [(
                 "b.txt".to_string(),
-                Some((other.join("b.txt"), None, false))
+                Some((
+                    other.join("b.txt"),
+                    None,
+                    false,
+                    opens(
+                        &std::fs::metadata(other.join("b.txt")).unwrap(),
+                        &other.join("b.txt")
+                    )
+                ))
             )]
         );
         links.store(stale, std::slice::from_ref(&other), start);

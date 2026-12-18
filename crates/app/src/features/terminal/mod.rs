@@ -1861,19 +1861,19 @@ impl TerminalView {
             return;
         };
         // What the entries open, as the link was when its menu opened.
-        let (path, line, dir) = (span.path, span.line, span.dir);
-        let system = System::here();
+        let (path, line, dir, system) = (span.path, span.line, span.dir, span.system);
+        let system_name = System::here();
         let menu = cx.new(|cx| {
             let entries = choices(dir)
                 .iter()
                 .copied()
-                .zip(labels(dir, system, cx))
+                .zip(labels(dir, system_name, cx))
                 // S16 (PR #1310): no entry hands the path to the system's
-                // opener unless it may have it.
-                .filter(|(choice, _)| *choice != Choice::System || links::system_opens(&path))
-                // S7 (PR #1310, round 2): no entry shows in the viewer
-                // what is no regular file.
-                .filter(|(choice, _)| *choice != Choice::Viewer || links::regular_or_dir(&path))
+                // opener unless the disk said it may have it. PR #1310,
+                // round 3: the menu asks the disk for nothing: the answer
+                // the scan's batch read builds it, and a choice made is
+                // checked again then (`choose_link`).
+                .filter(|(choice, _)| *choice != Choice::System || system)
                 .map(|(choice, label)| (choice, SharedString::from(label)))
                 .collect();
             Menu::new(entries, cx)
@@ -1917,6 +1917,13 @@ impl TerminalView {
             // S7 (PR #1310, round 2): what is no regular file opens nothing.
             Choice::Viewer => {}
             Choice::System if links::system_opens(path) => cx.open_with_system(path),
+            // PR #1310, round 3: the menu is built from what the scan read,
+            // which may be stale: an opener's entry the opener may no longer
+            // have opens the file in the viewer, as a click does.
+            Choice::System if links::regular_or_dir(path) => cx.emit(TerminalEvent::OpenPath {
+                path: path.to_path_buf(),
+                line,
+            }),
             // S16 (PR #1310): what the opener may not have opens nothing:
             // its menu had no entry for it.
             Choice::System => {}
@@ -8237,9 +8244,9 @@ bind '"\C-v": "handed\n"'
         assert_eq!(cx.opened_path(), None, "the system's opener got nothing");
         assert_eq!(selection(&view, &cx), (None, false));
         assert!(reports(&rx).is_empty());
-        // A page that is a link to a script the opener would run: the menu
-        // has no entry for the opener, so Up twice from nothing is back at
-        // "Open file".
+        // A page that is a link to a script the opener would run: the scan
+        // read it as one the opener may not have, so its menu has no entry
+        // for the opener, and Up twice from nothing is back at "Open file".
         std::fs::remove_file(&page).unwrap();
         std::fs::write(dir.join("tool.sh"), b"#!/bin/sh\n").unwrap();
         std::os::unix::fs::symlink("tool.sh", &page).unwrap();
@@ -8264,10 +8271,51 @@ bind '"\C-v": "handed\n"'
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// PR #1310, round 3: the menu is built from what the scan read, so an
+    /// entry may be stale: the opener's entry for a page that became an
+    /// executable since the read, chosen, opens the page in the viewer, as
+    /// a click does, and the system's opener gets nothing.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_stale_opener_entry_opens_the_page_in_the_viewer(cx: &mut gpui::TestAppContext) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = linked_folder();
+        let (view, mut cx, rx, events) = linked_pane(cx, &dir);
+        let page = dir.join("page.html");
+        let at = on("page.html", &cx, &view);
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.run_until_parked();
+        assert!(link_menu_focused(&view, &mut cx), "the page has its menu");
+        // Read as a page the opener shows; an executable since.
+        std::fs::set_permissions(&page, std::fs::Permissions::from_mode(0o755)).unwrap();
+        events.borrow_mut().clear();
+        cx.simulate_mouse_move(point(px(-200.), px(-200.)), None, Modifiers::none());
+        cx.run_until_parked();
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.run_until_parked();
+        assert!(link_menu_focused(&view, &mut cx), "the page's menu is open");
+        // Up twice from nothing is the opener's entry, of a file's three.
+        cx.simulate_keystrokes("up up enter");
+        cx.run_until_parked();
+        assert_eq!(
+            *events.borrow(),
+            [super::TerminalEvent::OpenPath {
+                path: page.clone(),
+                line: None
+            }],
+            "the opener's entry, refused then, opens the page in the viewer"
+        );
+        assert_eq!(cx.opened_path(), None, "the system's opener got nothing");
+        assert!(reports(&rx).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// S7 (PR #1310, round 2): a page whose link outlived a change of the
     /// file it names (a cached hit; a socket stands where the page was)
     /// opens nothing: neither the system's opener nor the viewer, by a
-    /// click, and whose menu keeps no entry that opens it.
+    /// click; a choice in its menu, built from what the scan read, opens
+    /// nothing either.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[gpui::test]
     fn a_page_that_is_no_regular_file_opens_nothing(cx: &mut gpui::TestAppContext) {
@@ -8290,26 +8338,23 @@ bind '"\C-v": "handed\n"'
         assert_eq!(cx.opened_path(), None, "the system's opener got nothing");
         assert_eq!(selection(&view, &cx), (None, false));
         assert!(reports(&rx).is_empty(), "the click was not the program's");
-        // A menu drawn since the change has no entry that opens it: the
-        // reveal entry alone, so shorter than a folder's menu of two.
+        // PR #1310, round 3: the menu is built from what the scan read, and
+        // keeps its entries; the choice made is checked then: the viewer
+        // opens nothing, and the menu closes.
         events.borrow_mut().clear();
-        let off = point(px(-200.), px(-200.));
-        cx.simulate_mouse_move(on("notes/", &cx, &view), None, Modifiers::none());
-        cx.run_until_parked();
-        let folder_menu = cx.debug_bounds("terminal-link-menu").unwrap();
-        cx.simulate_mouse_move(off, None, Modifiers::none());
+        cx.simulate_mouse_move(point(px(-200.), px(-200.)), None, Modifiers::none());
         cx.run_until_parked();
         cx.simulate_mouse_move(at, None, Modifiers::none());
         cx.run_until_parked();
         assert!(link_menu_focused(&view, &mut cx), "the page's menu is open");
-        let page_menu = cx.debug_bounds("terminal-link-menu").unwrap();
-        assert!(
-            page_menu.size.height < folder_menu.size.height,
-            "the page's menu offers fewer entries than a folder's two"
-        );
+        cx.simulate_keystrokes("down enter");
+        cx.run_until_parked();
         assert!(events.borrow().is_empty(), "nothing was opened");
         assert_eq!(cx.opened_path(), None, "the system's opener got nothing");
-        assert!(view.read_with(&cx, |view, _| view.link_menu.is_some()));
+        assert!(
+            view.read_with(&cx, |view, _| view.link_menu.is_none()),
+            "the menu closed on its choice"
+        );
         assert!(reports(&rx).is_empty());
         drop(socket);
         std::fs::remove_dir_all(&dir).unwrap();
