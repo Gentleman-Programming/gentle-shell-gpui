@@ -7938,6 +7938,115 @@ fn phone_access_behind_the_owners_proxy_is_set_kept_changed_and_told_by_phone_ur
     );
 }
 
+/// `start` keeps the phone access options it is given in `web.json` and
+/// starts the server without the proxy ones, as `install` writes the service:
+/// started again as the service would (no proxy option), the server keeps a
+/// change made since through the `web` message.
+#[test]
+fn start_keeps_the_proxy_options_in_web_json_so_a_restart_keeps_later_changes() {
+    use pi_rpc::remote::proxy::WebProxy;
+    let scratch = Scratch::new("webkeep");
+    let port = free_port();
+    let start = |extra: &[String]| {
+        let started = scratch.command("start").args(extra).output().unwrap();
+        assert!(started.status.success(), "{started:?}");
+    };
+    start(&[
+        format!("--web={port}"),
+        "--web-identity-header=X-Auth-Email".into(),
+        "--web-owner=me@example.com".into(),
+        "--web-host=phone.example.com".into(),
+    ]);
+    let given = WebProxy {
+        identity_header: Some("X-Auth-Email".into()),
+        owner: Some("me@example.com".into()),
+        host: Some("phone.example.com".into()),
+        ..WebProxy::default()
+    };
+    let file = scratch.0.join("state/web.json");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(
+        saved,
+        json!({"enabled": true, "port": port, "bind": null, "trustedProxies": [],
+            "identityHeader": "X-Auth-Email", "owner": "me@example.com",
+            "host": "phone.example.com"})
+    );
+    // The server's own command line: `run`, without the proxy options.
+    let client = scratch.client();
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    client
+        .send(&exec(
+            "args",
+            &project,
+            &["sh", "-c", "ps -o args= -p $PPID"],
+            json!({}),
+        ))
+        .unwrap();
+    let answer = exec_answer(&client);
+    let args = answer["stdout"].as_str().unwrap_or_default().trim();
+    assert!(args.ends_with(&format!(" run --web={port}")), "{answer}");
+
+    // Changed from this machine, then started again as the service would.
+    let other = WebProxy {
+        owner: Some("you@example.com".into()),
+        ..given
+    };
+    client.send(&relay::web_proxy(&other)).unwrap();
+    assert_eq!(web_of(&client).proxy, other);
+    assert!(scratch.command("stop").output().unwrap().status.success());
+    drop(client);
+    start(&[format!("--web={port}")]);
+    let client = scratch.client();
+    client.send(&relay::web(None)).unwrap();
+    assert_eq!(web_of(&client).proxy, other);
+}
+
+/// A phone access change that can't be saved, while it serves, changes
+/// nothing: it serves on as it was, local clients hear why, and asked for
+/// what it serves, it says it serves again.
+#[test]
+fn a_web_change_that_cant_be_saved_leaves_phone_access_serving_as_it_was() {
+    use pi_rpc::remote::proxy::WebProxy;
+    let scratch = Scratch::new("webunsaved");
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .arg("--web-local")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let serving = web_of(&client);
+    assert_eq!((serving.error.as_deref(), serving.prefix.len()), (None, 64));
+    // A folder where the file goes: writing it fails.
+    let file = scratch.0.join("state/web.json");
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let other = WebProxy {
+        host: Some("phone.example.com".into()),
+        ..WebProxy::default()
+    };
+    client.send(&relay::web_proxy(&other)).unwrap();
+    let refused = web_of(&client);
+    let error = refused.error.clone().unwrap_or_default();
+    assert!(
+        error.starts_with("could not save the phone access settings: "),
+        "{error}"
+    );
+    assert_eq!(
+        relay::WebStatus {
+            error: None,
+            ..refused
+        },
+        serving
+    );
+    assert_eq!(http((port, &serving.prefix), "GET", "/", None, None).0, 200);
+    client.send(&relay::web(Some(true))).unwrap();
+    assert_eq!(web_of(&client), serving);
+}
+
 /// A stand-in `ssh` in `scratch`'s `bin` that notes each call in
 /// `bin/ssh.log` and fails, with the login shell the server reads its
 /// search PATH from: the `bin` folder.

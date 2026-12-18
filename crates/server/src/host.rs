@@ -76,7 +76,8 @@ pub struct Options {
     pub web_local: bool,
     /// Phone access behind the owner's own proxy (`--web-bind`,
     /// `--web-trusted-proxy`, `--web-identity-header`, `--web-owner`,
-    /// `--web-host`); given, it replaces the saved settings.
+    /// `--web-host`); given, it replaces the saved settings. `install` and
+    /// `start` save it in `web.json` instead of passing it on.
     pub proxy: Option<WebProxy>,
 }
 
@@ -1811,7 +1812,9 @@ impl Server {
     /// as it is set, while this machine is the host. Its hub runs only while
     /// it serves; failing to (its port taken), it is tried again every
     /// [`WEB_RETRY`]. A new port or proxy settings serve it again, with the
-    /// same prefix. Every local client is told how it stands.
+    /// same prefix. A change is applied only once saved: one that can't be
+    /// leaves everything as it was, says why (`error`), and is tried again
+    /// when asked again. Every local client is told how it stands.
     fn apply_web(
         self: &Arc<Self>,
         enabled: Option<bool>,
@@ -1820,21 +1823,26 @@ impl Server {
     ) {
         let stopped = {
             let mut web = self.web.lock().unwrap();
-            let before = (web.switch, web.proxy.clone());
+            let mut switch = web.switch;
             if let Some(enabled) = enabled {
-                web.switch.enabled = enabled;
+                switch.enabled = enabled;
             }
             if let Some(port) = port {
-                web.switch.port = port;
+                switch.port = port;
             }
-            if let Some(proxy) = proxy {
+            let proxy = proxy.unwrap_or_else(|| web.proxy.clone());
+            if (switch, &proxy) != (web.switch, &web.proxy) {
+                let file = self.paths.dir.join("web.json");
+                if let Err(error) = web::write_settings(&file, switch, &proxy) {
+                    let why = format!("could not save the phone access settings: {error:#}");
+                    eprintln!("{why}");
+                    web.error = Some(why);
+                    drop(web);
+                    self.tell_local(&self.hosting_message());
+                    return;
+                }
+                web.switch = switch;
                 web.proxy = proxy;
-            }
-            if (web.switch, web.proxy.clone()) != before
-                && let Err(error) =
-                    web::write_settings(&self.paths.dir.join("web.json"), web.switch, &web.proxy)
-            {
-                eprintln!("could not save the phone access switch: {error:#}");
             }
             let (port, local, proxy) = (web.switch.port, web.local, web.proxy.clone());
             let host = self.role.lock().unwrap().list().host;
@@ -1849,6 +1857,8 @@ impl Server {
                 .is_some_and(|running| running.port == port && running.proxy == proxy)
             {
                 self.apply_role(true);
+                // It serves: a change that couldn't be saved is over.
+                web.error = None;
                 None
             } else {
                 let mut stale = web.running.take();
@@ -5299,6 +5309,57 @@ mod tests {
             assert!(web.running.is_none(), "{via:?}");
         }
         assert_eq!(std::fs::read(&web_file).ok(), before);
+    }
+
+    /// A phone access change that can't be saved is not applied: the
+    /// previous settings stay, local clients are told why (`web.error`), and
+    /// the same change asked again is saved and applied.
+    #[test]
+    fn a_web_change_that_cant_be_saved_is_not_applied_and_is_tried_again() {
+        #[cfg(unix)]
+        let server = test_server("web-unsaved", None);
+        #[cfg(not(unix))]
+        let server = test_server("web-unsaved");
+        let file = server.paths.dir.join("web.json");
+        // A folder where the file goes: writing it fails.
+        std::fs::create_dir_all(&file).unwrap();
+        let before = wire::WebStatus::parse(&server.hosting_message()).unwrap();
+        let proxy = WebProxy {
+            host: Some("phone.example.com".into()),
+            ..WebProxy::default()
+        };
+        server.apply_web(Some(true), Some(8080), Some(proxy.clone()));
+        let refused = wire::WebStatus::parse(&server.hosting_message()).unwrap();
+        let error = refused.error.clone().unwrap_or_default();
+        assert!(
+            error.starts_with("could not save the phone access settings: "),
+            "{error}"
+        );
+        assert_eq!(
+            refused,
+            wire::WebStatus {
+                error: Some(error),
+                ..before
+            }
+        );
+        assert!(server.web.lock().unwrap().running.is_none());
+
+        std::fs::remove_dir(&file).unwrap();
+        server.apply_web(Some(true), Some(8080), Some(proxy.clone()));
+        let on = tailnet::Switch {
+            enabled: true,
+            port: 8080,
+        };
+        assert_eq!(
+            web::read_settings(&file, web::DEFAULT_PORT),
+            (on, proxy.clone())
+        );
+        let web = wire::WebStatus::parse(&server.hosting_message()).unwrap();
+        assert_eq!(
+            (web.on, web.port, web.proxy, web.error.as_deref()),
+            (true, 8080, proxy, Some(NOT_HOST))
+        );
+        std::fs::remove_dir_all(&server.paths.dir).unwrap();
     }
 
     /// Reading this machine's Engram is for whoever may run a program here:
