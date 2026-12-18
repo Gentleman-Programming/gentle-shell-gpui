@@ -145,7 +145,7 @@ mod windows_tests {
     #[test]
     fn an_instant_past_what_filetime_holds_has_no_offset() {
         assert_eq!(utc_offset_secs(i64::MAX), None);
-        assert_eq!(utc_offset_secs(-EPOCH_LIMIT), None);
+        assert_eq!(utc_offset_secs(-EPOCH_LIMIT - 1), None);
     }
 
     /// 1601-01-01, where `FILETIME` counts from, in Unix seconds.
