@@ -717,8 +717,7 @@ impl SessionView {
         } else {
             match &self.activity.agents {
                 Some(activity) => (
-                    (activity.summary.running + activity.summary.waiting + activity.summary.queued)
-                        as usize,
+                    activity.active(),
                     activity
                         .tasks
                         .iter()

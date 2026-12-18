@@ -112,6 +112,18 @@ pub fn is_active_status(status: &str) -> bool {
     matches!(status, "running" | "queued" | "waiting")
 }
 
+impl Activity {
+    /// How many helpers are still at work, read from each task's status:
+    /// Shell's document may carry no top-level `summary` counters, and the
+    /// retained history ([`retain_finished`]) never matches them.
+    pub fn active(&self) -> usize {
+        self.tasks
+            .iter()
+            .filter(|task| task.summary.is_active())
+            .count()
+    }
+}
+
 impl TaskSummary {
     pub fn is_active(&self) -> bool {
         is_active_status(&self.status)
@@ -402,6 +414,24 @@ mod tests {
         assert_eq!(merged.tasks[0].summary.ended_at, Some(1732000005000));
         // A cleared widget keeps history too.
         assert_eq!(retain_finished(Some(merged), None).tasks.len(), 1);
+    }
+
+    #[test]
+    fn active_helpers_are_counted_from_their_statuses() {
+        // Shell's document carries no top-level counters (#1397).
+        let activity = parse(&[r#"{"schema":"gentle-agents.activity/v1","tasks":[
+            {"summary":{"id":"a","status":"running"}},
+            {"summary":{"id":"b","status":"queued"}},
+            {"summary":{"id":"c","status":"waiting"}},
+            {"summary":{"id":"d","status":"completed"}},
+            {"summary":{"id":"e","status":"failed"}}
+        ]}"#
+        .to_string()])
+        .unwrap();
+        assert_eq!(activity.active(), 3);
+        // Retained history counts as finished, whatever the counters say.
+        let merged = retain_finished(parse(&[PAYLOAD.to_string()]), None);
+        assert_eq!(merged.active(), 0);
     }
 
     #[test]
