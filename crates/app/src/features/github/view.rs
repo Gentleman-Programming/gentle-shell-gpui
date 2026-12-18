@@ -1,14 +1,17 @@
 //! The right-dock GitHub panel: one calm scroll with issues, pull requests
-//! and CI runs, plus loading, empty, per-repository error and retry states.
+//! and CI runs, plus open/closed filtering, item details and the loading,
+//! empty, per-repository error and retry states.
 
-use gentle_core::git::github::{Issue, PullRequest, WorkflowRun};
+use gentle_core::git::github::{
+    Comment, Issue, IssueDetail, PullRequest, PullRequestDetail, WorkflowRun,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{GithubEvent, GithubView};
+use super::{DetailBody, DetailState, Filter, GithubEvent, GithubView, Item};
 use crate::shared::button::ActionButton;
 use crate::shared::language;
 use crate::shared::ui::{self, ScrollArea as _};
@@ -21,12 +24,47 @@ enum StatusTone {
     Quiet,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ItemState {
+    Open,
+    Closed,
+    Merged,
+    Other,
+}
+
 fn tone_color(tone: StatusTone) -> Hsla {
     match tone {
         StatusTone::Good => ui::success(),
         StatusTone::Bad => ui::danger(),
         StatusTone::Waiting => ui::info(),
         StatusTone::Quiet => ui::muted(),
+    }
+}
+
+fn item_state(state: &str) -> ItemState {
+    match state.trim().to_ascii_lowercase().as_str() {
+        "open" => ItemState::Open,
+        "closed" => ItemState::Closed,
+        "merged" => ItemState::Merged,
+        _ => ItemState::Other,
+    }
+}
+
+fn state_color(state: &str) -> Hsla {
+    match item_state(state) {
+        ItemState::Open => ui::success(),
+        ItemState::Closed => ui::muted(),
+        ItemState::Merged => ui::purple(),
+        ItemState::Other => ui::info(),
+    }
+}
+
+fn state_label(cx: &App, state: &str) -> String {
+    match item_state(state) {
+        ItemState::Open => language::text(cx, "github.state.open"),
+        ItemState::Closed => language::text(cx, "github.state.closed"),
+        ItemState::Merged => language::text(cx, "github.state.merged"),
+        ItemState::Other => state.trim().to_string(),
     }
 }
 
@@ -88,6 +126,16 @@ fn author_text(author: &str) -> String {
     }
 }
 
+fn branch_text(head: &str, base: &str) -> String {
+    let (head, base) = (head.trim(), base.trim());
+    match (head.is_empty(), base.is_empty()) {
+        (false, false) => format!("{head} → {base}"),
+        (false, true) => head.to_string(),
+        (true, false) => base.to_string(),
+        (true, true) => String::new(),
+    }
+}
+
 fn check_text(cx: &App, key: &'static str, count: u32) -> String {
     language::text(cx, key).replace("{}", &count.to_string())
 }
@@ -102,17 +150,38 @@ fn truncated_text(id: impl Into<ElementId>, text: String) -> Stateful<Div> {
         .tooltip(move |window, cx| ui::tooltip(tip.clone()).build(window, cx))
 }
 
+fn state_chip(cx: &App, state: &str) -> Div {
+    ui::chip(state_label(cx, state), state_color(state)).flex_none()
+}
+
+fn check_chips(cx: &App, checks: &gentle_core::git::github::ChecksSummary) -> Vec<Div> {
+    vec![
+        ui::chip(
+            check_text(cx, "github.checks.passing", checks.passing),
+            ui::success(),
+        ),
+        ui::chip(
+            check_text(cx, "github.checks.failing", checks.failing),
+            ui::danger(),
+        ),
+        ui::chip(
+            check_text(cx, "github.checks.pending", checks.pending),
+            ui::warning(),
+        ),
+    ]
+}
+
 impl GithubView {
     fn render_sections(&self, cx: &mut Context<Self>) -> AnyElement {
         let issues = self
             .issues
             .iter()
-            .map(issue_row)
+            .map(|issue| self.issue_row(issue, cx))
             .collect::<Vec<AnyElement>>();
         let pull_requests = self
             .pull_requests
             .iter()
-            .map(|pull| pull_request_row(pull, cx))
+            .map(|pull| self.pull_request_row(pull, cx))
             .collect::<Vec<AnyElement>>();
         let runs = self
             .runs
@@ -120,6 +189,16 @@ impl GithubView {
             .enumerate()
             .map(|(index, run)| run_row(index, run))
             .collect::<Vec<AnyElement>>();
+        let (issues_empty, pulls_empty) = match self.filter {
+            Filter::Open => (
+                language::text(cx, "github.empty.issues"),
+                language::text(cx, "github.empty.pull_requests"),
+            ),
+            Filter::Closed => (
+                language::text(cx, "github.empty.closed_issues"),
+                language::text(cx, "github.empty.closed_pull_requests"),
+            ),
+        };
         v_flex()
             .id("github-body")
             .debug_selector(|| "github-body".into())
@@ -127,15 +206,16 @@ impl GithubView {
             .min_h_0()
             .scroll_y()
             .p_2()
+            .pt_0()
             .gap_4()
             .child(section(
                 language::text(cx, "github.section.issues"),
-                language::text(cx, "github.empty.issues"),
+                issues_empty,
                 issues,
             ))
             .child(section(
                 language::text(cx, "github.section.pull_requests"),
-                language::text(cx, "github.empty.pull_requests"),
+                pulls_empty,
                 pull_requests,
             ))
             .child(section(
@@ -143,6 +223,374 @@ impl GithubView {
                 language::text(cx, "github.empty.runs"),
                 runs,
             ))
+            .into_any_element()
+    }
+
+    fn render_filter(&self, cx: &mut Context<Self>) -> Div {
+        let labels = Filter::ALL.map(|filter| match filter {
+            Filter::Open => language::text(cx, "github.filter.open"),
+            Filter::Closed => language::text(cx, "github.filter.closed"),
+        });
+        h_flex()
+            .flex_none()
+            .min_w_0()
+            .px_2()
+            .pt_2()
+            .pb_2()
+            .gap_2()
+            .items_center()
+            .child(
+                ui::segmented(
+                    "github-filter",
+                    language::text(cx, "github.filter.label"),
+                    &labels,
+                    Some(self.filter.index()),
+                    cx.listener(|this, index: &usize, _, cx| {
+                        this.set_filter(Filter::from_index(*index), cx)
+                    }),
+                )
+                .debug_selector(|| "github-filter".into()),
+            )
+            .when(self.loading && self.detail.is_none(), |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .child(Spinner::new().xsmall().color(ui::muted())),
+                )
+            })
+    }
+
+    fn render_list(&self, cx: &mut Context<Self>) -> AnyElement {
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .child(self.render_filter(cx))
+            .child(self.render_sections(cx))
+            .into_any_element()
+    }
+
+    fn issue_row(&self, issue: &Issue, cx: &mut Context<Self>) -> AnyElement {
+        let author = author_text(&issue.author);
+        let updated = short_updated_at(&issue.updated_at);
+        let state = state_label(cx, &issue.state);
+        let state_color = state_color(&issue.state);
+        let has_state = !issue.state.trim().is_empty();
+        let selected = self.selected == Some(Item::Issue(issue.number));
+        let number = issue.number;
+        v_flex()
+            .id(("github-issue", number))
+            .min_w_0()
+            .px_2()
+            .py_1p5()
+            .gap_1()
+            .rounded_lg()
+            .bg(ui::surface())
+            .when(selected, |d| d.bg(ui::raised()))
+            .when(!selected, |d| d.hover(|d| d.bg(ui::surface_hover())))
+            .cursor_pointer()
+            .role(Role::ListBoxOption)
+            .aria_label(issue.title.clone())
+            .aria_selected(selected)
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                this.focus.focus(window, cx);
+                this.selected = Some(Item::Issue(number));
+                if event.click_count() > 1 {
+                    this.open_detail(Item::Issue(number), cx);
+                }
+                cx.notify();
+            }))
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .gap_1p5()
+                    .items_baseline()
+                    .child(number_chip(issue.number))
+                    .child(
+                        truncated_text(("github-issue-title", issue.number), issue.title.clone())
+                            .flex_1()
+                            .text_sm()
+                            .text_color(ui::fg()),
+                    )
+                    .when(has_state, |d| {
+                        d.child(ui::chip(state.clone(), state_color).flex_none())
+                    }),
+            )
+            .when(!issue.labels.is_empty(), |d| {
+                d.child(
+                    h_flex()
+                        .flex_wrap()
+                        .min_w_0()
+                        .gap_1()
+                        .children(issue.labels.iter().map(|label| {
+                            div()
+                                .min_w_0()
+                                .max_w_full()
+                                .overflow_hidden()
+                                .child(ui::chip(clip(label, 24), ui::info()))
+                        })),
+                )
+            })
+            .when(!author.is_empty() || !updated.is_empty(), |d| {
+                d.child(
+                    h_flex()
+                        .min_w_0()
+                        .gap_2()
+                        .text_xs()
+                        .when(!author.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(ui::muted())
+                                    .child(author),
+                            )
+                        })
+                        .when(!updated.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .font_family(ui::mono())
+                                    .text_size(ui::code_rems(11.))
+                                    .text_color(ui::faint())
+                                    .child(updated),
+                            )
+                        }),
+                )
+            })
+            .test_support()
+            .into_any_element()
+    }
+
+    fn pull_request_row(&self, pull: &PullRequest, cx: &mut Context<Self>) -> AnyElement {
+        let author = author_text(&pull.author);
+        let review = pull.review_decision.trim().to_string();
+        let updated = short_updated_at(&pull.updated_at);
+        let checks = pull.checks.passing + pull.checks.failing + pull.checks.pending;
+        let state = state_label(cx, &pull.state);
+        let state_color = state_color(&pull.state);
+        let has_state = !pull.state.trim().is_empty();
+        let selected = self.selected == Some(Item::PullRequest(pull.number));
+        let number = pull.number;
+        v_flex()
+            .id(("github-pull", number))
+            .min_w_0()
+            .px_2()
+            .py_1p5()
+            .gap_1()
+            .rounded_lg()
+            .bg(ui::surface())
+            .when(selected, |d| d.bg(ui::raised()))
+            .when(!selected, |d| d.hover(|d| d.bg(ui::surface_hover())))
+            .cursor_pointer()
+            .role(Role::ListBoxOption)
+            .aria_label(pull.title.clone())
+            .aria_selected(selected)
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                this.focus.focus(window, cx);
+                this.selected = Some(Item::PullRequest(number));
+                if event.click_count() > 1 {
+                    this.open_detail(Item::PullRequest(number), cx);
+                }
+                cx.notify();
+            }))
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .gap_1p5()
+                    .items_baseline()
+                    .child(number_chip(pull.number))
+                    .child(
+                        truncated_text(("github-pr-title", pull.number), pull.title.clone())
+                            .flex_1()
+                            .text_sm()
+                            .text_color(ui::fg()),
+                    )
+                    .when(has_state, |d| {
+                        d.child(ui::chip(state.clone(), state_color).flex_none())
+                    })
+                    .when(pull.draft, |d| {
+                        d.child(
+                            ui::chip(language::text(cx, "github.pr.draft"), ui::warning())
+                                .flex_none(),
+                        )
+                    }),
+            )
+            .when(!pull.branch.is_empty(), |d| {
+                d.child(
+                    h_flex()
+                        .min_w_0()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            Icon::new(IconName::GitBranch)
+                                .xsmall()
+                                .text_color(ui::faint()),
+                        )
+                        .child(
+                            truncated_text(("github-pr-branch", pull.number), pull.branch.clone())
+                                .flex_1()
+                                .font_family(ui::mono())
+                                .text_size(ui::code_rems(11.))
+                                .text_color(ui::muted()),
+                        ),
+                )
+            })
+            .when(
+                !author.is_empty() || !review.is_empty() || !updated.is_empty(),
+                |d| {
+                    d.child(
+                        h_flex()
+                            .flex_wrap()
+                            .min_w_0()
+                            .items_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .when(!author.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(ui::muted())
+                                        .child(author),
+                                )
+                            })
+                            .when(!review.is_empty(), |d| {
+                                d.child(ui::chip(review.clone(), ui::info()).flex_none())
+                            })
+                            .when(!updated.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .font_family(ui::mono())
+                                        .text_size(ui::code_rems(11.))
+                                        .text_color(ui::faint())
+                                        .child(updated),
+                                )
+                            }),
+                    )
+                },
+            )
+            .when(checks > 0, |d| {
+                d.child(
+                    h_flex()
+                        .flex_wrap()
+                        .min_w_0()
+                        .gap_1()
+                        .children(check_chips(cx, &pull.checks)),
+                )
+            })
+            .test_support()
+            .into_any_element()
+    }
+
+    fn render_detail(&self, state: &DetailState, cx: &mut Context<Self>) -> AnyElement {
+        let item = state.item();
+        let back = language::text(cx, "github.detail.back");
+        let top = h_flex()
+            .flex_none()
+            .min_w_0()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .pt_2()
+            .pb_2()
+            .child(
+                ActionButton::new("github-detail-back")
+                    .debug_selector(|| "github-detail-back".into())
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::new(IconName::ArrowLeft))
+                    .aria_label(back.clone())
+                    .tooltip(back)
+                    .on_click(cx.listener(|this, _, _, cx| this.close_detail(cx))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(ui::mono())
+                    .text_size(ui::code_rems(11.))
+                    .text_color(ui::muted())
+                    .child(format!("#{}", item.number())),
+            );
+        let content: AnyElement = match state {
+            DetailState::Loading { .. } => v_flex()
+                .flex_1()
+                .min_h_0()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(Spinner::new().small().color(ui::muted()))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(ui::muted())
+                        .child(language::text(cx, "github.detail.loading")),
+                )
+                .into_any_element(),
+            DetailState::Failed { item, error } => {
+                let item = *item;
+                v_flex()
+                    .debug_selector(|| "github-detail-error".into())
+                    .flex_1()
+                    .min_h_0()
+                    .items_center()
+                    .justify_center()
+                    .p_4()
+                    .gap_2()
+                    .child(
+                        Icon::new(IconName::CircleAlert)
+                            .small()
+                            .text_color(ui::danger()),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_center()
+                            .text_color(ui::danger())
+                            .child(error.clone()),
+                    )
+                    .child(
+                        ActionButton::new("github-detail-retry")
+                            .debug_selector(|| "github-detail-retry".into())
+                            .small()
+                            .ghost()
+                            .icon(Icon::new(IconName::RefreshCw))
+                            .label(language::text(cx, "github.retry"))
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.open_detail(item, cx)),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            DetailState::Ready { body, .. } => {
+                let content: AnyElement = match body.as_ref() {
+                    DetailBody::Issue(detail) => issue_detail_body(detail, cx),
+                    DetailBody::PullRequest(detail) => pull_request_detail_body(detail, cx),
+                };
+                v_flex()
+                    .id("github-detail-body")
+                    .debug_selector(|| "github-detail-body".into())
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .scroll_y()
+                    .p_2()
+                    .pt_0()
+                    .gap_3()
+                    .child(content)
+                    .into_any_element()
+            }
+        };
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .min_w_0()
+            .child(top)
+            .child(content)
             .into_any_element()
     }
 }
@@ -177,180 +625,255 @@ fn number_chip(number: u64) -> Div {
         .child(format!("#{number}"))
 }
 
-fn issue_row(issue: &Issue) -> AnyElement {
-    let author = author_text(&issue.author);
-    let updated = short_updated_at(&issue.updated_at);
+fn detail_meta(cx: &App, state: &str, author: &str, created: &str, updated: &str) -> Div {
+    let author = author_text(author);
+    let created = short_updated_at(created);
+    let updated = short_updated_at(updated);
+    let mut times = Vec::new();
+    if !created.is_empty() {
+        times.push(format!(
+            "{} {created}",
+            language::text(cx, "github.detail.created")
+        ));
+    }
+    if !updated.is_empty() {
+        times.push(format!(
+            "{} {updated}",
+            language::text(cx, "github.detail.updated")
+        ));
+    }
+    let times = times.join(" · ");
+    h_flex()
+        .flex_wrap()
+        .min_w_0()
+        .items_center()
+        .gap_1p5()
+        .text_xs()
+        .when(!state.trim().is_empty(), |d| d.child(state_chip(cx, state)))
+        .when(!author.is_empty(), |d| {
+            d.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(ui::muted())
+                    .child(author),
+            )
+        })
+        .when(!times.is_empty(), |d| {
+            d.child(
+                div()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .font_family(ui::mono())
+                    .text_size(ui::code_rems(11.))
+                    .text_color(ui::faint())
+                    .child(times),
+            )
+        })
+}
+
+fn detail_title(title: &str) -> Div {
+    div()
+        .min_w_0()
+        .whitespace_normal()
+        .text_base()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(ui::fg())
+        .child(title.to_string())
+}
+
+fn detail_labels(cx: &App, labels: &[String]) -> Div {
     v_flex()
         .min_w_0()
-        .px_2()
-        .py_1p5()
         .gap_1()
-        .rounded_lg()
-        .bg(ui::surface())
+        .child(ui::section_label(language::text(
+            cx,
+            "github.detail.labels",
+        )))
         .child(
             h_flex()
+                .flex_wrap()
                 .min_w_0()
-                .gap_1p5()
-                .items_baseline()
-                .child(number_chip(issue.number))
-                .child(
-                    truncated_text(("github-issue-title", issue.number), issue.title.clone())
-                        .flex_1()
-                        .text_sm()
-                        .text_color(ui::fg()),
-                ),
+                .gap_1()
+                .children(labels.iter().map(|label| {
+                    div()
+                        .min_w_0()
+                        .max_w_full()
+                        .overflow_hidden()
+                        .child(ui::chip(clip(label, 32), ui::info()))
+                })),
         )
-        .when(!issue.labels.is_empty(), |d| {
+}
+
+fn detail_body(cx: &App, body: &str) -> Div {
+    let empty = body.trim().is_empty();
+    v_flex()
+        .min_w_0()
+        .gap_1()
+        .child(ui::section_label(language::text(cx, "github.detail.body")))
+        .child(
+            div()
+                .min_w_0()
+                .whitespace_normal()
+                .text_sm()
+                .text_color(if empty { ui::muted() } else { ui::fg() })
+                .child(if empty {
+                    language::text(cx, "github.detail.empty_body")
+                } else {
+                    body.to_string()
+                }),
+        )
+}
+
+fn detail_comments(cx: &App, comments: &[Comment]) -> Div {
+    v_flex()
+        .min_w_0()
+        .gap_2()
+        .child(ui::section_label(language::text(
+            cx,
+            "github.detail.comments",
+        )))
+        .when(comments.is_empty(), |d| {
             d.child(
-                h_flex()
-                    .flex_wrap()
-                    .min_w_0()
-                    .gap_1()
-                    .children(issue.labels.iter().map(|label| {
+                div()
+                    .text_sm()
+                    .text_color(ui::muted())
+                    .child(language::text(cx, "github.detail.empty_comments")),
+            )
+        })
+        .children(comments.iter().map(|comment| {
+            let author = author_text(&comment.author);
+            v_flex()
+                .min_w_0()
+                .px_2()
+                .py_1p5()
+                .gap_1()
+                .rounded_lg()
+                .bg(ui::surface())
+                .when(!author.is_empty(), |d| {
+                    d.child(
                         div()
                             .min_w_0()
-                            .max_w_full()
-                            .overflow_hidden()
-                            .child(ui::chip(clip(label, 24), ui::info()))
-                    })),
-            )
+                            .truncate()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ui::muted())
+                            .child(author),
+                    )
+                })
+                .child(
+                    div()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_sm()
+                        .text_color(ui::fg())
+                        .child(comment.body.clone()),
+                )
+        }))
+}
+
+fn issue_detail_body(detail: &IssueDetail, cx: &App) -> AnyElement {
+    v_flex()
+        .min_w_0()
+        .gap_3()
+        .child(detail_title(&detail.title))
+        .child(detail_meta(
+            cx,
+            &detail.state,
+            &detail.author,
+            &detail.created_at,
+            &detail.updated_at,
+        ))
+        .when(!detail.labels.is_empty(), |d| {
+            d.child(detail_labels(cx, &detail.labels))
         })
-        .when(!author.is_empty() || !updated.is_empty(), |d| {
-            d.child(
-                h_flex()
-                    .min_w_0()
-                    .gap_2()
-                    .text_xs()
-                    .when(!author.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(ui::muted())
-                                .child(author),
-                        )
-                    })
-                    .when(!updated.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .flex_none()
-                                .font_family(ui::mono())
-                                .text_size(ui::code_rems(11.))
-                                .text_color(ui::faint())
-                                .child(updated),
-                        )
-                    }),
-            )
-        })
+        .child(detail_body(cx, &detail.body))
+        .child(detail_comments(cx, &detail.comments))
         .into_any_element()
 }
 
-fn pull_request_row(pull: &PullRequest, cx: &App) -> AnyElement {
-    let author = author_text(&pull.author);
-    let review = pull.review_decision.trim().to_string();
-    let updated = short_updated_at(&pull.updated_at);
-    let checks = pull.checks.passing + pull.checks.failing + pull.checks.pending;
+fn pull_request_detail_body(detail: &PullRequestDetail, cx: &App) -> AnyElement {
+    let branches = branch_text(&detail.head_branch, &detail.base_branch);
+    let review = detail.review_decision.trim().to_string();
+    let checks = detail.checks.passing + detail.checks.failing + detail.checks.pending;
     v_flex()
         .min_w_0()
-        .px_2()
-        .py_1p5()
-        .gap_1()
-        .rounded_lg()
-        .bg(ui::surface())
-        .child(
-            h_flex()
-                .min_w_0()
-                .gap_1p5()
-                .items_baseline()
-                .child(number_chip(pull.number))
-                .child(
-                    truncated_text(("github-pr-title", pull.number), pull.title.clone())
-                        .flex_1()
-                        .text_sm()
-                        .text_color(ui::fg()),
-                )
-                .when(pull.draft, |d| {
-                    d.child(
-                        ui::chip(language::text(cx, "github.pr.draft"), ui::warning()).flex_none(),
-                    )
-                }),
-        )
-        .when(!pull.branch.is_empty(), |d| {
+        .gap_3()
+        .child(detail_title(&detail.title))
+        .child(detail_meta(
+            cx,
+            &detail.state,
+            &detail.author,
+            &detail.created_at,
+            &detail.updated_at,
+        ))
+        .when(!branches.is_empty(), |d| {
             d.child(
-                h_flex()
+                v_flex()
                     .min_w_0()
-                    .items_center()
                     .gap_1()
+                    .child(ui::section_label(language::text(
+                        cx,
+                        "github.detail.branches",
+                    )))
                     .child(
-                        Icon::new(IconName::GitBranch)
-                            .xsmall()
-                            .text_color(ui::faint()),
-                    )
-                    .child(
-                        truncated_text(("github-pr-branch", pull.number), pull.branch.clone())
-                            .flex_1()
-                            .font_family(ui::mono())
-                            .text_size(ui::code_rems(11.))
-                            .text_color(ui::muted()),
+                        h_flex()
+                            .min_w_0()
+                            .items_start()
+                            .gap_1()
+                            .child(
+                                Icon::new(IconName::GitBranch)
+                                    .xsmall()
+                                    .text_color(ui::faint()),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .font_family(ui::mono())
+                                    .text_size(ui::code_rems(11.))
+                                    .text_color(ui::fg())
+                                    .child(branches),
+                            ),
                     ),
             )
         })
-        .when(
-            !author.is_empty() || !review.is_empty() || !updated.is_empty(),
-            |d| {
-                d.child(
-                    h_flex()
-                        .flex_wrap()
-                        .min_w_0()
-                        .items_center()
-                        .gap_1p5()
-                        .text_xs()
-                        .when(!author.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_color(ui::muted())
-                                    .child(author),
-                            )
-                        })
-                        .when(!review.is_empty(), |d| {
-                            d.child(ui::chip(review.clone(), ui::info()).flex_none())
-                        })
-                        .when(!updated.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .flex_none()
-                                    .font_family(ui::mono())
-                                    .text_size(ui::code_rems(11.))
-                                    .text_color(ui::faint())
-                                    .child(updated),
-                            )
-                        }),
-                )
-            },
-        )
-        .when(checks > 0, |d| {
+        .when(!review.is_empty(), |d| {
             d.child(
-                h_flex()
-                    .flex_wrap()
+                v_flex()
                     .min_w_0()
                     .gap_1()
-                    .child(ui::chip(
-                        check_text(cx, "github.checks.passing", pull.checks.passing),
-                        ui::success(),
-                    ))
-                    .child(ui::chip(
-                        check_text(cx, "github.checks.failing", pull.checks.failing),
-                        ui::danger(),
-                    ))
-                    .child(ui::chip(
-                        check_text(cx, "github.checks.pending", pull.checks.pending),
-                        ui::warning(),
-                    )),
+                    .child(ui::section_label(language::text(
+                        cx,
+                        "github.detail.review",
+                    )))
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .child(ui::chip(review.clone(), ui::info())),
+                    ),
             )
         })
+        .when(checks > 0, |d| {
+            d.child(
+                v_flex()
+                    .min_w_0()
+                    .gap_1()
+                    .child(ui::section_label(language::text(
+                        cx,
+                        "github.detail.checks",
+                    )))
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .min_w_0()
+                            .gap_1()
+                            .children(check_chips(cx, &detail.checks)),
+                    ),
+            )
+        })
+        .child(detail_body(cx, &detail.body))
+        .child(detail_comments(cx, &detail.comments))
         .into_any_element()
 }
 
@@ -446,7 +969,9 @@ impl Render for GithubView {
             .as_ref()
             .map(ToString::to_string)
             .unwrap_or_default();
-        let body: AnyElement = if let Some(error) = self.error.clone() {
+        let body: AnyElement = if let Some(detail) = self.detail.as_ref() {
+            self.render_detail(detail, cx)
+        } else if let Some(error) = self.error.clone() {
             v_flex()
                 .debug_selector(|| "github-error".into())
                 .flex_1()
@@ -498,12 +1023,16 @@ impl Render for GithubView {
                 )
                 .into_any_element()
         } else {
-            self.render_sections(cx)
+            self.render_list(cx)
         };
         v_flex()
+            .track_focus(&self.focus)
             .debug_selector(|| "github-dock".into())
             .size_full()
             .min_h_0()
+            .on_key_down(
+                cx.listener(|this, event: &KeyDownEvent, _window, cx| this.on_key(event, cx)),
+            )
             .child(
                 ui::screen_header()
                     .child(Icon::new(IconName::Github).small().text_color(ui::muted()))
@@ -554,7 +1083,10 @@ impl Render for GithubView {
 mod tests {
     use gentle_core::git::github::WorkflowRun;
 
-    use super::{StatusTone, author_text, clip, short_updated_at, status_label, status_tone};
+    use super::{
+        ItemState, StatusTone, author_text, branch_text, clip, item_state, short_updated_at,
+        status_label, status_tone,
+    };
 
     #[test]
     fn github_row_text_stays_short_and_readable() {
@@ -565,6 +1097,23 @@ mod tests {
         assert_eq!(clip("abc", 0), "");
         assert_eq!(author_text("ana"), "@ana");
         assert_eq!(author_text("  "), "");
+    }
+
+    #[test]
+    fn github_item_state_reads_open_closed_merged_and_unknown() {
+        assert_eq!(item_state("OPEN"), ItemState::Open);
+        assert_eq!(item_state("closed"), ItemState::Closed);
+        assert_eq!(item_state(" Merged "), ItemState::Merged);
+        assert_eq!(item_state(""), ItemState::Other);
+        assert_eq!(item_state("something"), ItemState::Other);
+    }
+
+    #[test]
+    fn github_detail_branch_text_joins_head_and_base() {
+        assert_eq!(branch_text("feat/x", "main"), "feat/x → main");
+        assert_eq!(branch_text("feat/x", ""), "feat/x");
+        assert_eq!(branch_text("", "main"), "main");
+        assert_eq!(branch_text(" ", " "), "");
     }
 
     #[test]

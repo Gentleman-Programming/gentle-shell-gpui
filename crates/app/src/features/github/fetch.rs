@@ -1,11 +1,15 @@
-//! Reads one repository's GitHub issues, pull requests and workflow runs with
-//! the `gh` CLI: the app reuses the person's existing `gh` login and stores no
-//! token. Everything here runs off the UI thread and only reads.
+//! Reads one repository's GitHub issues, pull requests, their details and
+//! workflow runs with the `gh` CLI: the app reuses the person's existing `gh`
+//! login and stores no token. Everything here runs off the UI thread and only
+//! reads.
 
 use std::process::Stdio;
 
-use gentle_core::git::github::{self, Issue, PullRequest, RepoSlug, WorkflowRun};
+use gentle_core::git::github::{
+    self, Issue, IssueDetail, PullRequest, PullRequestDetail, RepoSlug, WorkflowRun,
+};
 
+use super::Filter;
 use crate::features::git::{self as git_panel, Folder};
 
 /// The localized text an error is made of. Reads run on the background
@@ -21,7 +25,8 @@ pub struct Snapshot {
     pub repo: RepoSlug,
     pub issues: Vec<Issue>,
     pub pull_requests: Vec<PullRequest>,
-    pub runs: Vec<WorkflowRun>,
+    /// `None` when the filter changed and the runs kept their listing.
+    pub runs: Option<Vec<WorkflowRun>>,
 }
 
 /// The GitHub repository `folder`'s git remotes point at, preferring
@@ -50,11 +55,18 @@ pub fn repository(folder: &Folder) -> Option<RepoSlug> {
     None
 }
 
-/// The repository's open issues, open pull requests and recent workflow
-/// runs, or the localized reason they couldn't be read.
-pub fn load(folder: &Folder, words: &Words) -> Result<Snapshot, String> {
+/// The repository's issues and pull requests for `filter`, and its recent
+/// workflow runs when `with_runs`, or the localized reason they couldn't be
+/// read.
+pub fn load(
+    folder: &Folder,
+    filter: Filter,
+    with_runs: bool,
+    words: &Words,
+) -> Result<Snapshot, String> {
     let repo = repository(folder).ok_or_else(|| words.not_github.clone())?;
     let slug = repo.to_string();
+    let state = filter.argument();
     let issues_json = run_gh(
         &[
             "issue",
@@ -62,11 +74,11 @@ pub fn load(folder: &Folder, words: &Words) -> Result<Snapshot, String> {
             "-R",
             &slug,
             "--state",
-            "open",
+            state,
             "--limit",
             "50",
             "--json",
-            "number,title,author,labels,updatedAt",
+            "number,title,state,author,labels,updatedAt",
         ],
         words,
     )?;
@@ -78,36 +90,85 @@ pub fn load(folder: &Folder, words: &Words) -> Result<Snapshot, String> {
             "-R",
             &slug,
             "--state",
-            "open",
+            state,
             "--limit",
             "50",
             "--json",
-            "number,title,headRefName,author,isDraft,reviewDecision,statusCheckRollup,updatedAt",
+            "number,title,state,headRefName,author,isDraft,reviewDecision,statusCheckRollup,updatedAt",
         ],
         words,
     )?;
     let pull_requests =
         github::parse_pull_requests(&pull_requests_json).map_err(|_| words.fetch_failed.clone())?;
-    let runs_json = run_gh(
-        &[
-            "run",
-            "list",
-            "-R",
-            &slug,
-            "--limit",
-            "30",
-            "--json",
-            "workflowName,displayTitle,headBranch,status,conclusion,updatedAt",
-        ],
-        words,
-    )?;
-    let runs = github::parse_runs(&runs_json).map_err(|_| words.fetch_failed.clone())?;
+    let runs = if with_runs {
+        let runs_json = run_gh(
+            &[
+                "run",
+                "list",
+                "-R",
+                &slug,
+                "--limit",
+                "30",
+                "--json",
+                "workflowName,displayTitle,headBranch,status,conclusion,updatedAt",
+            ],
+            words,
+        )?;
+        Some(github::parse_runs(&runs_json).map_err(|_| words.fetch_failed.clone())?)
+    } else {
+        None
+    };
     Ok(Snapshot {
         repo,
         issues,
         pull_requests,
         runs,
     })
+}
+
+/// One issue's full detail, with its body, labels and comments.
+pub fn issue_detail(folder: &Folder, number: u64, words: &Words) -> Result<IssueDetail, String> {
+    let repo = repository(folder).ok_or_else(|| words.not_github.clone())?;
+    let slug = repo.to_string();
+    let number = number.to_string();
+    let json = run_gh(
+        &[
+            "issue",
+            "view",
+            &number,
+            "-R",
+            &slug,
+            "--json",
+            "title,body,state,author,labels,createdAt,updatedAt,comments",
+        ],
+        words,
+    )?;
+    github::parse_issue_detail(&json).map_err(|_| words.fetch_failed.clone())
+}
+
+/// One pull request's full detail, with its body, branches, review, checks
+/// and comments.
+pub fn pull_request_detail(
+    folder: &Folder,
+    number: u64,
+    words: &Words,
+) -> Result<PullRequestDetail, String> {
+    let repo = repository(folder).ok_or_else(|| words.not_github.clone())?;
+    let slug = repo.to_string();
+    let number = number.to_string();
+    let json = run_gh(
+        &[
+            "pr",
+            "view",
+            &number,
+            "-R",
+            &slug,
+            "--json",
+            "title,body,state,author,headRefName,baseRefName,reviewDecision,statusCheckRollup,createdAt,updatedAt,comments",
+        ],
+        words,
+    )?;
+    github::parse_pull_request_detail(&json).map_err(|_| words.fetch_failed.clone())
 }
 
 /// Runs `gh` with `args` read-only. Never prints or stores its stderr, which

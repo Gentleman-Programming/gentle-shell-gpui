@@ -442,6 +442,11 @@ impl Workspace {
             self.ensure_sidebar_agents(window, cx);
         } else if self.sidebar_github_active {
             self.ensure_sidebar_github(window, cx);
+            if let Some((view, _)) = &self.sidebar_github
+                && self.sidebar_visible
+            {
+                view.update(cx, |view, cx| view.focus_panel(window, cx));
+            }
         } else if let Some(tree) = self.sidebar.clone() {
             tree.update(cx, |tree, cx| {
                 tree.select_sidebar_tool(tool == LayoutTool::Git, window, cx);
