@@ -716,6 +716,28 @@ mod tests {
     }
 
     #[gpui::test]
+    fn check_again_reprobes_so_the_rows_follow_the_current_backend(cx: &mut TestAppContext) {
+        let (view, installs, _announced, cx) = open(
+            cx,
+            vec![Status::Failed("not found".into())],
+            vec![Status::Ok("found".into())],
+        );
+        // Settings calls this when "Where agents run" changes: the embedded
+        // checklist must look again instead of keeping the previous
+        // backend's answer while installs already target the new backend.
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| view.check_again(cx));
+        });
+        settle(cx);
+        assert_eq!(status(&view, cx), Status::Ok("found".into()));
+        assert_eq!(
+            installs.load(Ordering::SeqCst),
+            0,
+            "looking again never installs"
+        );
+    }
+
+    #[gpui::test]
     fn an_install_completion_overlapping_a_recovering_retry_announces_once(
         cx: &mut TestAppContext,
     ) {
