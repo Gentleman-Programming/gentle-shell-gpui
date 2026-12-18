@@ -1,0 +1,659 @@
+//! The runtime driven as the host will drive it: plain threads, real
+//! QuickJS, real files in temporary folders.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use gentle_core::extensions::budget::{DRAW, HANDLER};
+use gentle_core::extensions::{Budget, DisableReason, Fatal, Manifest, Placement};
+use serde_json::{Map, Value, json};
+
+use super::*;
+use crate::shared::backdrop::STRIDE;
+
+const MS: Duration = Duration::from_millis(1);
+const PROBE: &str = r#"{ "api": 0, "id": "probe", "name": "Probe", "version": "1.0.0" }"#;
+
+/// A temporary folder, removed with everything in it when dropped.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "gs-extension-{name}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Running {
+    ext: Extension,
+    /// Closed once the extension's thread has ended.
+    wake: async_channel::Receiver<()>,
+    seen: Vec<Output>,
+}
+
+fn start_full(
+    manifest: &str,
+    code: &str,
+    dir: &Path,
+    settings: Map<String, Value>,
+    app_start: Instant,
+) -> Running {
+    let (wake_tx, wake) = async_channel::bounded(1);
+    let ext = Extension::start(Start {
+        manifest: Manifest::parse(manifest).unwrap(),
+        code: code.to_string(),
+        state_dir: dir.to_path_buf(),
+        settings,
+        language: "en".to_string(),
+        app_start,
+        wake: wake_tx,
+    });
+    Running {
+        ext,
+        wake,
+        seen: Vec::new(),
+    }
+}
+
+fn start(code: &str, dir: &Path) -> Running {
+    start_full(PROBE, code, dir, Map::new(), Instant::now())
+}
+
+impl Running {
+    /// Takes outputs until `done` holds for all seen so far.
+    fn until(&mut self, what: &str, timeout: Duration, mut done: impl FnMut(&[Output]) -> bool) {
+        let started = Instant::now();
+        loop {
+            self.seen.extend(self.ext.take(64));
+            if done(&self.seen) {
+                return;
+            }
+            assert!(
+                started.elapsed() < timeout,
+                "{what}: timed out; outputs {:?}, log {:?}",
+                self.seen,
+                self.ext.logs()
+            );
+            std::thread::sleep(2 * MS);
+        }
+    }
+
+    fn disabled(&mut self, timeout: Duration) -> DisableReason {
+        self.until("disabled", timeout, |seen| {
+            seen.iter().any(|o| matches!(o, Output::Disabled(_)))
+        });
+        match self.seen.last() {
+            Some(Output::Disabled(reason)) => reason.clone(),
+            other => panic!("Disabled must be the last output, got {other:?}"),
+        }
+    }
+
+    fn logged(&mut self, line: &str, timeout: Duration) {
+        let started = Instant::now();
+        while !self.ext.logs().iter().any(|l| l.contains(line)) {
+            assert!(
+                started.elapsed() < timeout,
+                "no log line with {line:?}: {:?}",
+                self.ext.logs()
+            );
+            self.seen.extend(self.ext.take(64));
+            std::thread::sleep(2 * MS);
+        }
+    }
+
+    fn ended_within(&self, timeout: Duration) -> Duration {
+        let started = Instant::now();
+        while !self.wake.is_closed() {
+            assert!(started.elapsed() < timeout, "the thread is still running");
+            std::thread::sleep(MS);
+        }
+        started.elapsed()
+    }
+}
+
+fn overrun(reason: &DisableReason) -> Budget {
+    match reason {
+        DisableReason::Overrun {
+            budget,
+            limit,
+            measured,
+        } => {
+            assert_eq!(*limit, budget.limit());
+            assert!(measured > limit, "{measured:?} past {limit:?}");
+            *budget
+        }
+        other => panic!("not an overrun: {other:?}"),
+    }
+}
+
+#[test]
+fn a_runaway_timer_is_disabled_after_three_overruns_and_take_never_waits() {
+    let dir = Scratch::new("runaway");
+    let mut run = start("gentle.every(10, () => { while (true) {} });", dir.path());
+    let started = Instant::now();
+    let mut slowest = Duration::ZERO;
+    while !run.seen.iter().any(|o| matches!(o, Output::Disabled(_))) {
+        assert!(started.elapsed() < 5 * 1000 * MS, "{:?}", run.ext.logs());
+        let before = Instant::now();
+        let taken = run.ext.take(16);
+        slowest = slowest.max(before.elapsed());
+        run.seen.extend(taken);
+        std::thread::sleep(MS);
+    }
+    let latency = started.elapsed();
+    let reason = run.disabled(Duration::ZERO);
+    assert_eq!(overrun(&reason), Budget::Handler);
+    assert!(matches!(reason, DisableReason::Overrun { limit, .. } if limit == HANDLER));
+    eprintln!("runaway timer: disabled after {latency:?}; slowest take {slowest:?}");
+    assert!(latency < 2000 * MS, "disabled after {latency:?}");
+    assert!(slowest < 5 * MS, "take took {slowest:?}");
+    let strikes = run
+        .ext
+        .logs()
+        .iter()
+        .filter(|l| l.contains("a timer was stopped after"))
+        .count();
+    assert_eq!(strikes, 3, "{:?}", run.ext.logs());
+    run.ended_within(1000 * MS);
+}
+
+#[test]
+fn a_runaway_draw_is_disabled_on_the_draw_budget() {
+    let dir = Scratch::new("runaway-draw");
+    let mut run = start(
+        "gentle.canvas.draw(() => { while (true) {} }); gentle.overlay.play(60000);",
+        dir.path(),
+    );
+    run.ext.send(Input::Canvas {
+        width: 200.,
+        height: 100.,
+        moving: true,
+    });
+    let started = Instant::now();
+    let reason = run.disabled(5000 * MS);
+    eprintln!("runaway draw: disabled after {:?}", started.elapsed());
+    assert_eq!(overrun(&reason), Budget::Draw);
+    assert!(matches!(reason, DisableReason::Overrun { limit, .. } if limit == DRAW));
+    assert!(run.ext.frame().is_none());
+}
+
+#[test]
+fn a_heavy_but_healthy_handler_survives_a_saturated_machine() {
+    let dir = Scratch::new("healthy");
+    // Calibrated unloaded: the loop's count that takes ~10 ms here, then
+    // run that same count every 50 ms while every core is busy.
+    let code = "
+        let n = 0; const s = gentle.uptime();
+        while (gentle.uptime() - s < 10) n++;
+        gentle.log('calibrated');
+        gentle.every(50, () => {
+            for (let i = 0; i < n; i++) gentle.uptime();
+            gentle.log('ran');
+        });";
+    let mut run = start(code, dir.path());
+    run.logged("calibrated", 2000 * MS);
+    let stop = Arc::new(AtomicBool::new(false));
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let busy: Vec<_> = (0..(2 * cores).max(4))
+        .map(|_| {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut x = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    x = std::hint::black_box(x.wrapping_add(1));
+                }
+            })
+        })
+        .collect();
+    let started = Instant::now();
+    while started.elapsed() < 3000 * MS {
+        run.seen.extend(run.ext.take(64));
+        std::thread::sleep(10 * MS);
+    }
+    stop.store(true, Ordering::Relaxed);
+    for thread in busy {
+        thread.join().unwrap();
+    }
+    let logs = run.ext.logs();
+    let ran = logs.iter().filter(|l| *l == "ran").count();
+    eprintln!(
+        "healthy under {} busy threads: ran {ran} times",
+        (2 * cores).max(4)
+    );
+    assert!(!run.seen.iter().any(|o| matches!(o, Output::Disabled(_))));
+    assert!(
+        !logs.iter().any(|l| l.contains("stopped after")),
+        "{logs:?}"
+    );
+    assert!(ran >= 10, "ran {ran} times");
+}
+
+#[test]
+fn a_syntax_error_disables_with_the_load_error() {
+    let dir = Scratch::new("syntax");
+    let mut run = start("gentle.every(10, () => {", dir.path());
+    match run.disabled(2000 * MS) {
+        DisableReason::Fatal(Fatal::LoadError(message)) => {
+            assert!(message.contains("SyntaxError"), "{message}")
+        }
+        other => panic!("{other:?}"),
+    }
+    run.ended_within(1000 * MS);
+}
+
+#[test]
+fn allocating_past_the_heap_disables_with_out_of_memory() {
+    let dir = Scratch::new("oom");
+    let mut run = start(
+        "gentle.after(10, () => { const a = new Array(1e9).fill(1); gentle.log(a.length); });",
+        dir.path(),
+    );
+    assert_eq!(
+        run.disabled(5000 * MS),
+        DisableReason::Fatal(Fatal::OutOfMemory)
+    );
+    run.ended_within(1000 * MS);
+}
+
+#[test]
+fn imports_fail() {
+    let dir = Scratch::new("import");
+    let mut run = start("import x from 'y';", dir.path());
+    assert!(matches!(
+        run.disabled(2000 * MS),
+        DisableReason::Fatal(Fatal::LoadError(_))
+    ));
+
+    let mut run = start(
+        "import('x').then(() => gentle.log('imported'), e => gentle.log('import failed: ' + e));",
+        dir.path(),
+    );
+    run.logged("import failed", 2000 * MS);
+    assert!(!run.ext.logs().iter().any(|l| l == "imported"));
+}
+
+#[test]
+fn tampering_and_malformed_operations_only_reach_the_log() {
+    let dir = Scratch::new("tamper");
+    let code = r#"
+        const attempt = fn => { try { fn(); } catch (e) {} };
+        attempt(() => { gentle = { notify() {} }; });
+        attempt(() => { globalThis.gentle = { notify() {} }; });
+        attempt(() => Object.defineProperty(globalThis, 'gentle', { value: {} }));
+        attempt(() => { gentle.notify = () => {}; });
+        attempt(() => { gentle.storage.set = () => {}; });
+        attempt(() => { gentle.notify.extra = 1; });
+        globalThis.__host = { take: () => '[{"op":"notify"}]' };
+        globalThis.__api = { frame: () => 1e9 };
+        gentle.log('frozen', Object.isFrozen(gentle), Object.isFrozen(gentle.notify),
+            Object.isFrozen(gentle.storage), typeof post, gentle.notify.extra);
+        gentle.notify(42);
+        gentle.notify({ id: '../escape', title: 'x' });
+        gentle.notify({ id: 'ok', title: 'x', actions: [1, 2, 3, 4] });
+        gentle.notify({ id: 'ok' });
+        gentle.closeNotice(5);
+        gentle.closeNotice('Bad Id');
+        gentle.overlay.play('soon');
+        try { gentle.storage.set(1, 2); } catch (e) { gentle.log('set threw ' + e.name); }
+        try { gentle.every('x', () => {}); } catch (e) { gentle.log('every threw ' + e.name); }
+        gentle.log('done');
+    "#;
+    let mut run = start(code, dir.path());
+    run.logged("done", 2000 * MS);
+    std::thread::sleep(50 * MS);
+    run.seen.extend(run.ext.take(256));
+    let logs = run.ext.logs();
+    assert!(
+        run.seen.iter().all(|o| matches!(o, Output::Log(_))),
+        "{:?}",
+        run.seen
+    );
+    for line in [
+        "frozen true true true undefined undefined",
+        "notify: notice: must be an object",
+        "notify: id: must be 1-64",
+        "notify: actions: at most 3",
+        "notify: title: missing",
+        "closeNotice: the id must be a notice id",
+        "overlay.play: ms must be a number",
+        "set threw TypeError",
+        "every threw TypeError",
+    ] {
+        assert!(
+            logs.iter().filter(|l| l.contains(line)).count() >= 1,
+            "{line}: {logs:?}"
+        );
+    }
+    assert_eq!(logs.iter().filter(|l| l.contains("closeNotice")).count(), 2);
+}
+
+#[test]
+fn notice_spam_stays_bounded_and_take_returns_what_it_asks() {
+    let dir = Scratch::new("spam");
+    let mut run = start(
+        "for (let i = 0; i < 10000; i++) gentle.notify({ id: 'n' + i, title: 'spam' });",
+        dir.path(),
+    );
+    let started = Instant::now();
+    while run.ext.outputs.len() < OUTPUT_QUEUE {
+        assert!(started.elapsed() < 3000 * MS);
+        std::thread::sleep(MS);
+    }
+    std::thread::sleep(50 * MS);
+    assert_eq!(run.ext.outputs.len(), OUTPUT_QUEUE);
+    let taken = run.ext.take(16);
+    assert_eq!(taken.len(), 16);
+    assert!(
+        matches!(&taken[0], Output::Notice { id, notice } if id == "n0" && notice.placement == Placement::Corner)
+    );
+    run.logged("dropped 9744 notices", 2000 * MS);
+}
+
+#[test]
+fn storage_past_1_mib_throws_and_leaves_the_file_as_it_was() {
+    let dir = Scratch::new("storage-limit");
+    // 17 values of 60 KiB: just under 1 MiB, so one more can't fit.
+    let stored: Map<String, Value> = (0..17)
+        .map(|i| (format!("k{i}"), json!("v".repeat(60 * 1024))))
+        .collect();
+    let file = dir.path().join(storage::FILE);
+    std::fs::write(&file, serde_json::to_vec(&stored).unwrap()).unwrap();
+    let before = std::fs::read(&file).unwrap();
+    let code = "
+        try { gentle.storage.set('more', 'x'.repeat(60 * 1024)); gentle.log('stored'); }
+        catch (e) { gentle.log('threw ' + e.name + ': ' + e.message); }
+        gentle.log('kept ' + gentle.storage.get('k0').length + ' ' + gentle.storage.get('more'));";
+    let mut run = start(code, dir.path());
+    run.logged("kept 61440 undefined", 2000 * MS);
+    assert!(
+        run.ext
+            .logs()
+            .contains(&"threw RangeError: storage would be larger than 1 MiB".to_string())
+    );
+    run.ext.stop();
+    run.ended_within(1000 * MS);
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+}
+
+#[test]
+fn storage_is_saved_atomically_and_a_corrupt_file_is_set_aside() {
+    let dir = Scratch::new("storage-save");
+    let file = dir.path().join(storage::FILE);
+    std::fs::write(&file, "{not json").unwrap();
+    let code = "
+        gentle.log('a=' + JSON.stringify(gentle.storage.get('a')));
+        gentle.storage.set('a', { n: 1 });
+        gentle.storage.set('b', 2);
+        gentle.storage.remove('b');";
+    let mut run = start(code, dir.path());
+    run.logged("a=undefined", 2000 * MS);
+    assert!(
+        run.ext
+            .logs()
+            .iter()
+            .any(|l| l.contains("is not valid JSON")
+                && l.contains("kept aside as storage.json.corrupt")),
+        "{:?}",
+        run.ext.logs()
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(storage::CORRUPT)).unwrap(),
+        "{not json"
+    );
+    // Saved while running, within the once-a-second pace.
+    let started = Instant::now();
+    while std::fs::read_to_string(&file).ok().as_deref() != Some(r#"{"a":{"n":1}}"#) {
+        assert!(started.elapsed() < 2500 * MS, "not saved");
+        std::thread::sleep(10 * MS);
+    }
+    run.ext.stop();
+    run.ended_within(1000 * MS);
+    let mut names: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    // No temporary file left behind.
+    assert_eq!(names, [storage::FILE, storage::CORRUPT]);
+
+    let mut again = start(
+        "gentle.log('a=' + JSON.stringify(gentle.storage.get('a')));",
+        dir.path(),
+    );
+    again.logged(r#"a={"n":1}"#, 2000 * MS);
+}
+
+#[test]
+fn promise_jobs_run_and_an_endless_chain_is_billed_and_disabled() {
+    let dir = Scratch::new("promises");
+    let mut run = start("Promise.resolve().then(() => gentle.log('x'));", dir.path());
+    run.logged("x", 2000 * MS);
+
+    let mut run = start(
+        "gentle.every(10, () => { const loop = () => Promise.resolve().then(loop); loop(); });",
+        dir.path(),
+    );
+    assert_eq!(overrun(&run.disabled(5000 * MS)), Budget::Handler);
+}
+
+#[test]
+fn stop_ends_a_runaway_call_within_200_ms() {
+    let dir = Scratch::new("stop");
+    let mut run = start("while (true) {}", dir.path());
+    std::thread::sleep(50 * MS);
+    run.ext.stop();
+    let took = run.ended_within(200 * MS);
+    eprintln!("stop during while(true): thread ended after {took:?}");
+    run.seen.extend(run.ext.take(64));
+    assert!(!run.seen.iter().any(|o| matches!(o, Output::Disabled(_))));
+}
+
+#[test]
+fn more_than_half_a_core_is_throttled() {
+    let dir = Scratch::new("throttle");
+    // 8 ms of CPU every 10 ms: 80 % of a core, 200 runs per 2 s unthrottled.
+    // Past 2.5 s of CPU in 5 s the host holds it near half a core.
+    let code = "
+        let runs = 0, from = -1, done = false;
+        gentle.every(10, () => {
+            const s = gentle.uptime();
+            while (gentle.uptime() - s < 8) {}
+            runs++;
+            const now = gentle.uptime();
+            if (from < 0 && now >= 4000) from = runs;
+            if (!done && from >= 0 && now >= 6000) { done = true; gentle.log('runs ' + (runs - from)); }
+        });";
+    let mut run = start(code, dir.path());
+    run.logged("runs ", 9000 * MS);
+    let line = run
+        .ext
+        .logs()
+        .into_iter()
+        .find(|l| l.starts_with("runs "))
+        .unwrap();
+    let runs: u32 = line[5..].parse().unwrap();
+    eprintln!("throttled: {runs} runs between 4 s and 6 s (200 unthrottled)");
+    assert!(runs < 160, "{runs} runs");
+    assert!(!run.seen.iter().any(|o| matches!(o, Output::Disabled(_))));
+}
+
+#[test]
+fn a_canvas_held_still_draws_one_still_frame() {
+    let dir = Scratch::new("still");
+    let code = "
+        gentle.canvas.draw((g, t) => { g.rect(0, 0, 10, 10, '#fff'); gentle.log('drew ' + g.moving); });
+        gentle.overlay.play(60000);";
+    let mut run = start(code, dir.path());
+    run.until("overlay", 2000 * MS, |seen| {
+        seen.contains(&Output::Overlay { ms: 60_000 })
+    });
+    run.ext.send(Input::Canvas {
+        width: 100.,
+        height: 80.,
+        moving: true,
+    });
+    let started = Instant::now();
+    while run.ext.logs().iter().filter(|l| *l == "drew true").count() < 3 {
+        assert!(started.elapsed() < 2000 * MS, "{:?}", run.ext.logs());
+        std::thread::sleep(2 * MS);
+    }
+    run.ext.send(Input::Canvas {
+        width: 100.,
+        height: 80.,
+        moving: false,
+    });
+    run.logged("drew false", 2000 * MS);
+    std::thread::sleep(300 * MS);
+    let logs = run.ext.logs();
+    let still = logs.iter().position(|l| l == "drew false").unwrap();
+    assert_eq!(
+        logs[still..]
+            .iter()
+            .filter(|l| l.starts_with("drew"))
+            .count(),
+        1,
+        "{logs:?}"
+    );
+    let frame = run.ext.frame().unwrap();
+    assert_eq!(frame.size, (100., 80.));
+    assert_eq!(frame.commands.len(), STRIDE);
+
+    // A new size draws it again, still.
+    run.ext.send(Input::Canvas {
+        width: 120.,
+        height: 80.,
+        moving: false,
+    });
+    std::thread::sleep(300 * MS);
+    let logs = run.ext.logs();
+    assert_eq!(
+        logs[still..].iter().filter(|l| *l == "drew false").count(),
+        2,
+        "{logs:?}"
+    );
+    assert_eq!(run.ext.frame().unwrap().size, (120., 80.));
+}
+
+#[test]
+fn a_frame_with_numbers_that_are_not_finite_is_rejected() {
+    let dir = Scratch::new("bad-frame");
+    let code = "
+        gentle.canvas.draw(g => g.rect(NaN, 0, 10, 10, '#fff'));
+        gentle.overlay.play(60000);";
+    let mut run = start(code, dir.path());
+    run.ext.send(Input::Canvas {
+        width: 100.,
+        height: 80.,
+        moving: false,
+    });
+    run.logged(
+        "frame rejected: a frame's numbers must be finite",
+        2000 * MS,
+    );
+    assert!(run.ext.frame().is_none());
+}
+
+#[test]
+fn events_past_the_queue_are_dropped_and_state_keeps_its_latest() {
+    let dir = Scratch::new("inputs");
+    // Busy loading for 200 ms: nothing is read meanwhile.
+    let code = "
+        let commands = 0;
+        gentle.on('command', () => { commands++; });
+        gentle.on('settings', e => gentle.log('settings ' + JSON.stringify(e.values)));
+        gentle.after(300, () => gentle.log('commands ' + commands));
+        const s = gentle.uptime(); while (gentle.uptime() - s < 200) {}";
+    let mut run = start(code, dir.path());
+    for i in 0..100 {
+        run.ext.send(Input::Command {
+            id: format!("c{i}"),
+        });
+    }
+    for n in [1, 2, 3] {
+        run.ext.send(Input::Settings(
+            [("n".to_string(), json!(n))].into_iter().collect(),
+        ));
+    }
+    let dropped = run
+        .ext
+        .logs()
+        .iter()
+        .filter(|l| l.starts_with("dropped Command"))
+        .count();
+    assert_eq!(dropped, 100 - INPUT_QUEUE);
+    run.logged(&format!("commands {INPUT_QUEUE}"), 2000 * MS);
+    // Undeclared keys resolve away; one event, for the latest.
+    let settings: Vec<String> = run
+        .ext
+        .logs()
+        .into_iter()
+        .filter(|l| l.starts_with("settings"))
+        .collect();
+    assert_eq!(settings, ["settings {}"]);
+}
+
+#[test]
+fn events_settings_language_and_uptime_reach_the_extension() {
+    let dir = Scratch::new("events");
+    let manifest = r#"{ "api": 0, "id": "probe", "name": "Probe", "version": "1.0.0",
+        "settings": [{ "id": "every", "type": "choice", "title": "Every", "choices": [20, 30], "default": 20 }] }"#;
+    let code = "
+        gentle.log('start ' + JSON.stringify(gentle.settings) + ' ' + gentle.language + ' ' + (gentle.uptime() >= 5000));
+        gentle.on('command', e => gentle.notify({ id: 'hello', title: 'Hi ' + e.id, actions: [{ id: 'ok', label: 'OK' }] }));
+        gentle.on('action', e => { gentle.log('action ' + e.notice + ' ' + e.action); gentle.closeNotice(e.notice); });
+        gentle.on('dismissed', e => gentle.log('dismissed ' + e.notice));
+        gentle.on('settings', e => gentle.log('settings ' + JSON.stringify(e.values) + ' ' + Object.isFrozen(gentle.settings)));
+        gentle.on('language', e => gentle.log('language ' + e.language + ' ' + gentle.language));";
+    let stored: Map<String, Value> = [("every".to_string(), json!(999))].into_iter().collect();
+    let mut run = start_full(
+        manifest,
+        code,
+        dir.path(),
+        stored,
+        Instant::now() - 5000 * MS,
+    );
+    run.logged(r#"start {"every":20} en true"#, 2000 * MS);
+    run.ext.send(Input::Command { id: "show".into() });
+    run.ext.send(Input::Action {
+        notice: "hello".into(),
+        action: "ok".into(),
+    });
+    run.ext.send(Input::Dismissed {
+        notice: "hello".into(),
+    });
+    let changed: Map<String, Value> = [("every".to_string(), json!(30))].into_iter().collect();
+    run.ext.send(Input::Settings(changed));
+    run.ext.send(Input::Language("es".into()));
+    for line in [
+        "action hello ok",
+        "dismissed hello",
+        r#"settings {"every":30} true"#,
+        "language es es",
+    ] {
+        run.logged(line, 2000 * MS);
+    }
+    run.until("notice", 2000 * MS, |seen| {
+        seen.iter().any(|o| matches!(o, Output::Notice { id, notice } if id == "hello" && notice.title == "Hi show"))
+            && seen.contains(&Output::CloseNotice { id: "hello".into() })
+    });
+}

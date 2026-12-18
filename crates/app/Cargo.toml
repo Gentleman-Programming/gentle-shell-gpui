@@ -94,7 +94,9 @@ gstreamer-app = "0.24"
 gstreamer-video = "0.24"
 
 # A bounded git read checks how its leader ended before reaping it
-# (`waitid` with `WNOWAIT`, `features/git/bounded.rs`).
+# (`waitid` with `WNOWAIT`, `features/git/bounded.rs`), and user extensions
+# (`features/extensions/clock.rs`) read the extension thread's CPU time,
+# `clock_gettime(CLOCK_THREAD_CPUTIME_ID)`.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
