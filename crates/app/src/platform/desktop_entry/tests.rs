@@ -495,6 +495,58 @@ fn remove_deletes_new_and_managed_legacy_entries_leaving_foreign_files() {
     assert_eq!(fs::read(&foreign).unwrap(), b"unrelated");
 }
 
+#[cfg(any(unix, windows))]
+fn symlink_file(original: &Path, link: &Path) -> bool {
+    // Windows needs Developer Mode or privilege to create a symlink; where
+    // that is unavailable the caller skips the case instead of failing.
+    #[cfg(unix)]
+    let result = std::os::unix::fs::symlink(original, link);
+    #[cfg(windows)]
+    let result = std::os::windows::fs::symlink_file(original, link);
+    match result {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => false,
+        Err(e) => panic!("{e}"),
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn legacy_symlink_blocks_install_but_not_remove_and_is_never_followed() {
+    let root = DataHome::new();
+    let exe = root.exe("Gentle Shell");
+    change(&root.0, Some(&exe), true).unwrap();
+    let entry = root.0.join(APP_ID_ENTRY_PATH);
+    let icon = root.0.join(ICON);
+    assert!(entry.is_file() && icon.is_file());
+    // The symlink target holds a managed render: following the link would
+    // classify the legacy path as owned and retire it, so survival of both
+    // the link and its target proves the link was never followed.
+    let target = root.0.join("elsewhere.desktop");
+    let managed = launcher(TEMPLATE, &exe).unwrap();
+    fs::write(&target, &managed).unwrap();
+    let legacy_path = root.0.join(LEGACY_ENTRY_PATH);
+    if !symlink_file(&target, &legacy_path) {
+        return;
+    }
+    // Install keeps its conflict refusal over the symlink.
+    assert!(change(&root.0, Some(&exe), true).is_err());
+    assert_eq!(fs::read_to_string(&entry).unwrap(), managed);
+    assert!(icon.is_file());
+    // Remove is not vetoed: the managed entry and icon go, the symlink and
+    // its target stay untouched.
+    change(&root.0, None, false).unwrap();
+    assert!(!entry.exists() && !icon.exists());
+    assert!(
+        fs::symlink_metadata(&legacy_path)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read_link(&legacy_path).unwrap(), target);
+    assert_eq!(fs::read_to_string(&target).unwrap(), managed);
+}
+
 #[test]
 fn backup_cleanup_failure_after_commit_reports_applied_with_warning() {
     let root = DataHome::new();

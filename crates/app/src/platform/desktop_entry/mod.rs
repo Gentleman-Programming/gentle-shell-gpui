@@ -89,6 +89,25 @@ fn existing(path: &Path) -> io::Result<Option<Vec<u8>>> {
     }
 }
 
+/// Read a path as `existing` does, except that on Remove a symlink is
+/// classified as non-owned instead of conflicting: it is never read or
+/// followed (`existing` inspects it with `symlink_metadata`, never
+/// `read`), and mapping it to `None` is safe because both an absent and a
+/// non-owned legacy entry mean no legacy update is prepared, so the link
+/// is left untouched. Install keeps `existing`'s conflict refusal.
+fn existing_legacy(path: &Path, install: bool) -> io::Result<Option<Vec<u8>>> {
+    match existing(path) {
+        Ok(previous) => Ok(previous),
+        Err(_)
+            if !install
+                && fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 #[derive(Debug)]
 enum Change {
     Applied,
@@ -151,7 +170,7 @@ fn change_report_with_assets(
     let icon_path = data.join(ICON);
     let icon = marked_icon(bundle);
     let previous_entry = existing(&entry_path)?;
-    let previous_legacy = existing(&legacy_path)?;
+    let previous_legacy = existing_legacy(&legacy_path, install)?;
     let previous_icon = existing(&icon_path)?;
 
     let mut outcome = Change::Applied;
@@ -182,6 +201,10 @@ fn change_report_with_assets(
     // On Remove it is simply left in place — a file we do not own must not
     // veto removal of the independently owned current entry and icon
     // (e.g. an unmarked legacy rendered for a since-retired executable).
+    // A legacy symlink is the same non-owned case, except `existing`
+    // cannot even read it as a candidate: `existing_legacy` classifies it
+    // non-owned on Remove without following it, while Install still
+    // refuses over it.
     let owned_legacy = match previous_legacy.as_deref() {
         None => false,
         Some(bytes) if managed_entry(template, bytes) => true,
