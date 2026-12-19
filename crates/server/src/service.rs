@@ -21,6 +21,7 @@ use crate::bridge;
 use crate::host::Options;
 use crate::local;
 use crate::paths::{self, Paths};
+use crate::web;
 
 /// The systemd user unit (Linux).
 const UNIT: &str = "gentle-shell-server.service";
@@ -46,11 +47,20 @@ const SSH_SESSION_ENV: [&str; 4] = [
 ];
 
 /// Start a server with `options` in the background unless one answers at
-/// the endpoint (whatever its options). `true` when this started one; it
-/// listens once this returns.
+/// the endpoint (whatever its options; phone access options given are then
+/// not applied, and it says so). `true` when this started one; it listens
+/// once this returns. The server keeps the phone access options in
+/// `web.json` itself, once it owns the state: of two started at once, only
+/// the one that serves keeps its own.
 pub fn start(paths: &Paths, options: &Options) -> Result<bool> {
     paths.create()?;
     if local::connect(paths).is_ok() {
+        if options.web.is_some() || options.proxy.is_some() {
+            eprintln!(
+                "a server is already running here; its phone access settings were not \
+                 changed: change them in Desktop, or stop it and start again"
+            );
+        }
         return Ok(false);
     }
     let log = std::fs::OpenOptions::new()
@@ -84,6 +94,80 @@ pub fn start(paths: &Paths, options: &Options) -> Result<bool> {
         std::thread::sleep(Duration::from_millis(50));
     }
     bridge::wait_for(paths, Duration::ZERO).map(|_| true)
+}
+
+/// Keep the phone access switch (`--web`, switched on at its port) and the
+/// proxy settings `options` give (checked when they were parsed) in
+/// `web.json`, either kept as saved when not given; the options for the
+/// service `install` sets up, without them. The server reads `web.json` at
+/// every start, so a service restarted later keeps a change made since from
+/// Gentle Shell Desktop instead of going back to the options it was
+/// installed with. Saved proxy settings that can't be used are not replaced
+/// by the default ones: that fails, saying why, before `stop` runs. Once
+/// `stop` returns, what `options` give is saved again over what `web.json`
+/// says then: the switch only with `--web`, the proxy settings only when
+/// given; what they leave out stays as the stopped server last saved it.
+/// When it needs something from `web.json` then and can't read it, it is
+/// gone, or its proxy settings can't be used, it fails saying the server was
+/// stopped, and leaves the file as it is.
+fn save_web_options(
+    paths: &Paths,
+    options: &Options,
+    stop: impl FnOnce() -> Result<()>,
+) -> Result<Options> {
+    let mut service = options.clone();
+    let (port, given) = (service.web.take(), service.proxy.take());
+    if port.is_none() && given.is_none() {
+        stop()?;
+        return Ok(service);
+    }
+    let file = paths.dir.join("web.json");
+    let on = port.map(|port| crate::tailnet::Switch {
+        enabled: true,
+        port,
+    });
+    let (switch, saved) = web::read_settings(&file, web::DEFAULT_PORT);
+    let switch = on.unwrap_or(switch);
+    let proxy = match &given {
+        Some(proxy) => proxy.clone(),
+        None => saved.map_err(|why| anyhow!(why))?,
+    };
+    web::write_settings(&file, switch, &proxy).with_context(|| {
+        format!(
+            "could not save the phone access settings in {}",
+            file.display()
+        )
+    })?;
+    stop()?;
+    // The stopped server could write `web.json` until it was gone (a change
+    // from Desktop): what was given wins over it, the rest stays. What it
+    // leaves out is not made up when `web.json` can't be read then, nor when
+    // it is gone: the save above wrote it, so something removed it.
+    let (switch, proxy) = match (on, given) {
+        (Some(switch), Some(proxy)) => (switch, proxy),
+        (on, given) => {
+            let (switch, mut saved) = web::read_settings(&file, web::DEFAULT_PORT);
+            if matches!(file.try_exists(), Ok(false)) {
+                saved = Err("it is gone".into());
+            }
+            let proxy = saved.map_err(|why| {
+                anyhow!(
+                    "stopped any server running here, but could not read the phone access \
+                     settings saved in {}: {why}",
+                    file.display()
+                )
+            })?;
+            (on.unwrap_or(switch), given.unwrap_or(proxy))
+        }
+    };
+    web::write_settings(&file, switch, &proxy).with_context(|| {
+        format!(
+            "stopped any server running here, but could not save the phone access \
+             settings in {}",
+            file.display()
+        )
+    })?;
+    Ok(service)
 }
 
 /// Start `command` so that it outlives what started it: an SSH session or a
@@ -202,8 +286,10 @@ pub fn status(paths: &Paths) -> Result<()> {
 }
 
 /// `phone-url`: how the phone reaches this machine (the `tailscale serve`
-/// command with the secret prefix, then the address to open on it), or why
-/// it can't. It fails when no server answers, and never starts one.
+/// command with the secret prefix, then the address to open on it; with a
+/// public host or a socket set, where the proxy forwards to, `unix:<path>` on
+/// a socket, and `https://<host>/<prefix>/`), or why it can't. It fails when
+/// no server answers, and never starts one.
 pub fn phone_url(paths: &Paths) -> Result<()> {
     let connection = connect(paths).map_err(|error| {
         anyhow!(
@@ -218,27 +304,98 @@ pub fn phone_url(paths: &Paths) -> Result<()> {
              Desktop under Configuration > Remote access > Tailnet > Phone access"
         );
     }
-    if let Some(error) = web.error {
+    if let Some(error) = &web.error {
         bail!("phone access is not serving: {error}");
     }
-    // `tailscale serve --bg` serves HTTPS on this machine's MagicDNS name.
-    let open = crate::tailnet::Tailscale::find()
-        .and_then(|tailscale| tailscale.status())
-        .ok()
-        .and_then(|status| status.name)
-        .map_or_else(
-            || "this machine's tailnet address (https://<machine>.<tailnet>.ts.net/)".to_string(),
-            |name| format!("https://{name}/"),
-        );
-    println!(
-        "Run this once on this machine:\n  tailscale serve --bg http://127.0.0.1:{}/{}",
-        web.port, web.prefix
-    );
-    println!(
-        "Then open {open} on your phone, on the same tailnet, signed in to Tailscale as this \
-         machine's owner."
+    print!(
+        "{}",
+        phone_text(&web, || {
+            crate::tailnet::Tailscale::find()
+                .and_then(|tailscale| tailscale.status())
+                .ok()
+                .and_then(|status| status.name)
+        })
     );
     Ok(())
+}
+
+/// What `phone-url` prints for phone access serving as `web` says; `name`
+/// is this machine's MagicDNS name, asked only for `tailscale serve`.
+fn phone_text(web: &relay::WebStatus, name: impl FnOnce() -> Option<String>) -> String {
+    let mut text = String::new();
+    // Where it listens: the bind address, else loopback (`127.0.0.1`); an
+    // IPv6 address in brackets.
+    let behind = std::net::SocketAddr::from((
+        web.proxy
+            .bind
+            .unwrap_or(std::net::Ipv4Addr::LOCALHOST.into()),
+        web.port,
+    ));
+    // Behind the owner's own proxy, which serves it under its public host;
+    // on a socket, there is no TCP port to forward to.
+    if web.proxy.host.is_some() || web.proxy.socket.is_some() {
+        let host = web.proxy.host.as_deref().unwrap_or("<your proxy's host>");
+        let target = match &web.proxy.socket {
+            Some(socket) => format!("unix:{} (path /{}/)", socket.display(), web.prefix),
+            None => format!("http://{behind}/{}/", web.prefix),
+        };
+        text.push_str(&format!(
+            "Forward https://{host}/{prefix}/ on your reverse proxy to {target}\n",
+            prefix = web.prefix
+        ));
+        if web.proxy.host.is_none() {
+            text.push_str(
+                "Your proxy must send a Host this server answers to: set --web-host to its \
+                 public name, or have it send Host: localhost.\n",
+            );
+        }
+        if web.proxy.identity_header.is_some() {
+            text.push_str(&format!(
+                "Then open https://{host}/{prefix}/ on your phone, signed in through your proxy \
+                 as the owner.\n",
+                prefix = web.prefix
+            ));
+        } else {
+            text.push_str(&format!(
+                "Then open https://{host}/{prefix}/ on your phone. With no identity header it \
+                 answers to this machine's owner in Tailscale, or, with --web-local, to anyone \
+                 your proxy forwards from this machine: then only the secret prefix and your \
+                 network protect it.\n",
+                prefix = web.prefix
+            ));
+        }
+        return text;
+    }
+    // `tailscale serve` sends `Tailscale-User-Login` and no other identity
+    // header: through it, another one would leave every request refused.
+    if let Some(header) = web.proxy.identity_header.as_deref()
+        && !header.eq_ignore_ascii_case("Tailscale-User-Login")
+    {
+        text.push_str(&format!(
+            "Tailscale Serve doesn't send the {header} header, so every request through it \
+             would get 403.\nSet --web-host and forward through your reverse proxy to \
+             http://{behind}/{prefix}/.\nTo use Tailscale instead, clear the proxy settings in \
+             Desktop, or replace them, for example: gentle-shell-server install --web \
+             --web-bind=127.0.0.1 (proxy options given replace the saved ones; leaving them out \
+             of a later command doesn't clear them).\n",
+            prefix = web.prefix
+        ));
+        return text;
+    }
+    // `tailscale serve --bg` serves HTTPS on this machine's MagicDNS name.
+    let open = name().map_or_else(
+        || "this machine's tailnet address (https://<machine>.<tailnet>.ts.net/)".to_string(),
+        |name| format!("https://{name}/"),
+    );
+    text.push_str(&format!(
+        "Run this once on this machine:\n  tailscale serve --bg http://{behind}/{}\n",
+        web.prefix
+    ));
+    text.push_str(&format!(
+        "Then open {open} on your phone, on the same tailnet, signed in to Tailscale as this \
+         machine's owner.\n"
+    ));
+    text
 }
 
 /// How the server says phone access stands.
@@ -329,13 +486,18 @@ pub fn join(socket: local::LocalStream) -> Result<Connection> {
 
 /// Start the server with `options` with the machine or the session, and
 /// now; return once it listens. One started by hand is stopped first: it
-/// would keep the endpoint.
+/// would keep the endpoint. Phone access settings that can't be saved fail
+/// before that, stopping and setting up nothing; once it stopped, they are
+/// saved again over anything it wrote meanwhile.
 pub fn install(paths: &Paths, options: &Options) -> Result<()> {
     let exe = dunce_exe()?;
-    if local::connect(paths).is_ok() {
-        stop(paths)?;
-    }
     paths.create()?;
+    let options = &save_web_options(paths, options, || {
+        if local::connect(paths).is_ok() {
+            stop(paths)?;
+        }
+        Ok(())
+    })?;
     if cfg!(target_os = "linux") {
         install_systemd(paths, &exe, options)?;
     } else if cfg!(target_os = "macos") {
@@ -751,6 +913,377 @@ mod tests {
         assert!(text.contains("<string>--tailnet=47471</string>"));
         assert!(text.contains("<string>/Users/me/Library/A &amp; B/server.log</string>"));
         assert!(text.contains("<key>SuccessfulExit</key>"));
+    }
+
+    /// `install` keeps the phone access switch and proxy options in
+    /// `web.json`, which the server reads at every start, and leaves them off
+    /// the service's command line: a restart keeps a change made since from
+    /// Gentle Shell Desktop.
+    #[test]
+    fn install_keeps_the_proxy_options_in_web_json_and_off_the_service_command() {
+        let dir = std::env::temp_dir().join(format!("gss-svc-web-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::in_dir(&dir);
+        paths.create().unwrap();
+        let given = Options::parse(
+            &[
+                "--web=8080",
+                "--web-local",
+                "--web-bind=192.168.1.10",
+                "--web-trusted-proxy=192.168.1.0/24",
+                "--web-identity-header=X-Auth-Email",
+                "--web-owner=me@example.com",
+                "--web-host=phone.example.com",
+            ]
+            .map(String::from),
+        )
+        .unwrap();
+        let service = save_web_options(&paths, &given, || Ok(())).unwrap();
+        assert_eq!(
+            crate::web::read_settings(&dir.join("web.json"), crate::web::DEFAULT_PORT),
+            (
+                crate::tailnet::Switch {
+                    enabled: true,
+                    port: 8080
+                },
+                Ok(given.proxy.clone().unwrap())
+            )
+        );
+        assert_eq!(service.args(), ["--web-local"]);
+        let exe = Path::new("/home/me/.local/bin/gentle-shell-server");
+        let unit = unit_text(exe, &service.args(), &paths.log, None);
+        assert!(unit.contains("\" run --web-local\n"), "{unit}");
+        let plist = plist_text(
+            &[exe.display().to_string(), "run".into()]
+                .into_iter()
+                .chain(service.args())
+                .collect::<Vec<_>>(),
+            &paths.log,
+        );
+        assert!(plist.contains("<string>--web-local</string>\n"), "{plist}");
+        let line = run_line(exe, &service.args());
+        assert!(line.ends_with("\" start --web-local"), "{line}");
+        for text in [&unit, &plist, &line] {
+            assert!(!text.contains("--web="), "{text}");
+            assert!(!text.contains("--web-bind"), "{text}");
+            assert!(!text.contains("--web-owner"), "{text}");
+        }
+        // Without phone access options the saved settings stay.
+        let plain = save_web_options(
+            &paths,
+            &Options::parse(&["--web-local".into()]).unwrap(),
+            || Ok(()),
+        );
+        assert_eq!(plain.unwrap().args(), ["--web-local"]);
+        let read = || crate::web::read_settings(&dir.join("web.json"), crate::web::DEFAULT_PORT);
+        assert_eq!(read().1, Ok(given.proxy.clone().unwrap()));
+        // `--web` alone: the switch is saved with the proxy settings kept.
+        let web = save_web_options(
+            &paths,
+            &Options::parse(&["--web=9090".into()]).unwrap(),
+            || Ok(()),
+        );
+        assert_eq!(web.unwrap().args(), Vec::<String>::new());
+        let on = crate::tailnet::Switch {
+            enabled: true,
+            port: 9090,
+        };
+        assert_eq!(read(), (on, Ok(given.proxy.unwrap())));
+        // Saved proxy settings that can't be used are not replaced by the
+        // default ones: it says why, and leaves them.
+        let invalid = r#"{"enabled":false,"port":8080,"owner":"me@example.com"}"#;
+        std::fs::write(dir.join("web.json"), invalid).unwrap();
+        let refused = save_web_options(&paths, &Options::parse(&["--web".into()]).unwrap(), || {
+            Ok(())
+        });
+        let why = refused.unwrap_err().to_string();
+        assert!(
+            why.starts_with("phone access: the saved proxy settings are invalid: "),
+            "{why}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("web.json")).unwrap(),
+            invalid
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The server `install` stops can write `web.json` until it is gone (a
+    /// switch-only change from Gentle Shell Desktop writes its own proxy
+    /// settings back): `install` saves its settings again once it stopped,
+    /// and says so when that fails.
+    #[test]
+    fn install_saves_its_phone_access_settings_again_after_stopping_the_server() {
+        let dir = std::env::temp_dir().join(format!("gss-svc-restop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::in_dir(&dir);
+        paths.create().unwrap();
+        let file = dir.join("web.json");
+        let given = Options::parse(
+            &[
+                "--web=8080",
+                "--web-identity-header=X-Auth-Email",
+                "--web-owner=me@example.com",
+            ]
+            .map(String::from),
+        )
+        .unwrap();
+        let old_server_writes = || {
+            let off = crate::tailnet::Switch {
+                enabled: false,
+                port: 9090,
+            };
+            crate::web::write_settings(&file, off, &Default::default())
+        };
+        save_web_options(&paths, &given, old_server_writes).unwrap();
+        let on = crate::tailnet::Switch {
+            enabled: true,
+            port: 8080,
+        };
+        assert_eq!(
+            crate::web::read_settings(&file, crate::web::DEFAULT_PORT),
+            (on, Ok(given.proxy.clone().unwrap()))
+        );
+        // Only proxy options given: the switch the old server wrote while it
+        // stopped (Phone access switched off from Desktop) stays.
+        let proxy_only = Options::parse(
+            &[
+                "--web-identity-header=X-Auth-Email",
+                "--web-owner=me@example.com",
+            ]
+            .map(String::from),
+        )
+        .unwrap();
+        save_web_options(&paths, &proxy_only, old_server_writes).unwrap();
+        let off = crate::tailnet::Switch {
+            enabled: false,
+            port: 9090,
+        };
+        assert_eq!(
+            crate::web::read_settings(&file, crate::web::DEFAULT_PORT),
+            (off, Ok(given.proxy.clone().unwrap()))
+        );
+        // `web.json` can't be read once the server stopped: what install
+        // wasn't given isn't made up, it says so and leaves the file.
+        let corrupt = r#"{"enabled":true,"port":9090,"owner":"me@example.com"}"#;
+        for (written, options) in [("{not json", &proxy_only), (corrupt, &proxy_only)]
+            .into_iter()
+            .chain([("{not json", &Options::parse(&["--web".into()]).unwrap())])
+        {
+            crate::web::write_settings(&file, off, &Default::default()).unwrap();
+            let failed = save_web_options(&paths, options, || Ok(std::fs::write(&file, written)?))
+                .unwrap_err();
+            let why = format!("{failed:#}");
+            assert!(
+                why.starts_with(
+                    "stopped any server running here, but could not read the phone access \
+                     settings saved in "
+                ),
+                "{why}"
+            );
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), written);
+        }
+        // `web.json` removed while the server stopped (install's first save
+        // wrote it): what install wasn't given isn't made up from defaults.
+        for options in [&proxy_only, &Options::parse(&["--web".into()]).unwrap()] {
+            crate::web::write_settings(&file, off, &Default::default()).unwrap();
+            let failed =
+                save_web_options(&paths, options, || Ok(std::fs::remove_file(&file)?)).unwrap_err();
+            let why = format!("{failed:#}");
+            assert!(
+                why.starts_with(
+                    "stopped any server running here, but could not read the phone access \
+                     settings saved in "
+                ) && why.ends_with(": it is gone"),
+                "{why}"
+            );
+            assert!(!file.exists());
+        }
+        // Given both the switch and the proxy settings, nothing is read.
+        for stop in [
+            &(|| Ok(std::fs::write(&file, "{not json")?)) as &dyn Fn() -> Result<()>,
+            &|| Ok(std::fs::remove_file(&file)?),
+        ] {
+            save_web_options(&paths, &given, stop).unwrap();
+            assert_eq!(
+                crate::web::read_settings(&file, crate::web::DEFAULT_PORT),
+                (on, Ok(given.proxy.clone().unwrap()))
+            );
+        }
+        // `web.json` can't be written once the server stopped.
+        let unwritable = || {
+            std::fs::remove_file(&file)?;
+            std::fs::create_dir_all(file.join("taken"))?;
+            Ok(())
+        };
+        let failed = save_web_options(&paths, &given, unwritable).unwrap_err();
+        let why = format!("{failed:#}");
+        assert!(
+            why.starts_with("stopped any server running here, but could not save"),
+            "{why}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The socket is a proxy option too: in web.json, off the command line.
+    #[test]
+    #[cfg(unix)]
+    fn install_keeps_the_socket_in_web_json_and_off_the_service_command() {
+        let dir = std::env::temp_dir().join(format!("gss-svc-sock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::in_dir(&dir);
+        paths.create().unwrap();
+        let given = Options::parse(
+            &[
+                "--web",
+                "--web-socket=/run/gentle/phone.sock",
+                "--web-identity-header=X-Auth-Email",
+                "--web-owner=me@example.com",
+            ]
+            .map(String::from),
+        )
+        .unwrap();
+        let service = save_web_options(&paths, &given, || Ok(())).unwrap();
+        assert_eq!(service.args(), Vec::<String>::new());
+        assert_eq!(
+            crate::web::read_settings(&dir.join("web.json"), crate::web::DEFAULT_PORT),
+            (
+                crate::tailnet::Switch {
+                    enabled: true,
+                    port: crate::web::DEFAULT_PORT
+                },
+                Ok(given.proxy.unwrap())
+            )
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn serving(port: u16, bind: Option<&str>, host: Option<&str>) -> relay::WebStatus {
+        relay::WebStatus {
+            on: true,
+            port,
+            error: None,
+            prefix: "abc".into(),
+            proxy: pi_rpc::remote::proxy::WebProxy {
+                bind: bind.map(|bind| bind.parse().unwrap()),
+                host: host.map(String::from),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// Every address `phone-url` forwards to is the one phone access
+    /// listens on: loopback without a bind, the bind otherwise, an IPv6 one
+    /// in brackets.
+    #[test]
+    fn phone_url_forwards_to_the_address_phone_access_listens_on() {
+        let name = || Some("box.tail1.ts.net".to_string());
+        let serve = |target: &str| {
+            format!(
+                "Run this once on this machine:\n  tailscale serve --bg {target}\n\
+                 Then open https://box.tail1.ts.net/ on your phone, on the same tailnet, \
+                 signed in to Tailscale as this machine's owner.\n"
+            )
+        };
+        assert_eq!(
+            phone_text(&serving(47472, None, None), name),
+            serve("http://127.0.0.1:47472/abc")
+        );
+        assert_eq!(
+            phone_text(&serving(8080, Some("192.168.1.10"), None), name),
+            serve("http://192.168.1.10:8080/abc")
+        );
+        assert_eq!(
+            phone_text(&serving(47472, Some("::1"), None), name),
+            serve("http://[::1]:47472/abc")
+        );
+        // Behind a proxy with a public host; Tailscale is not asked.
+        let unasked = || -> Option<String> { panic!("Tailscale was asked") };
+        assert_eq!(
+            phone_text(
+                &serving(47472, Some("::1"), Some("phone.example.com")),
+                unasked
+            )
+            .lines()
+            .next(),
+            Some(
+                "Forward https://phone.example.com/abc/ on your reverse proxy to \
+                 http://[::1]:47472/abc/"
+            )
+        );
+        assert_eq!(
+            phone_text(&serving(47472, None, Some("phone.example.com")), unasked)
+                .lines()
+                .next(),
+            Some(
+                "Forward https://phone.example.com/abc/ on your reverse proxy to \
+                 http://127.0.0.1:47472/abc/"
+            )
+        );
+        // On a socket: no TCP port to forward to; without a public host,
+        // which `Host` the proxy must send.
+        let mut socket = serving(47472, None, None);
+        socket.proxy.socket = Some("/run/gentle/phone.sock".into());
+        socket.proxy.identity_header = Some("X-Auth-Email".into());
+        socket.proxy.owner = Some("me@example.com".into());
+        assert_eq!(
+            phone_text(&socket, unasked),
+            "Forward https://<your proxy's host>/abc/ on your reverse proxy to \
+             unix:/run/gentle/phone.sock (path /abc/)\n\
+             Your proxy must send a Host this server answers to: set --web-host to its \
+             public name, or have it send Host: localhost.\n\
+             Then open https://<your proxy's host>/abc/ on your phone, signed in through \
+             your proxy as the owner.\n"
+        );
+        socket.proxy.host = Some("phone.example.com".into());
+        assert_eq!(
+            phone_text(&socket, unasked),
+            "Forward https://phone.example.com/abc/ on your reverse proxy to \
+             unix:/run/gentle/phone.sock (path /abc/)\n\
+             Then open https://phone.example.com/abc/ on your phone, signed in through \
+             your proxy as the owner.\n"
+        );
+    }
+
+    /// `tailscale serve` sends only `Tailscale-User-Login`: with another
+    /// identity header and no public host, `phone-url` doesn't give its
+    /// command, which would only lead to 403s, but says what to do instead.
+    #[test]
+    fn phone_url_gives_the_serve_command_only_when_serve_sends_the_identity_header() {
+        let with_header = |header: Option<&str>| relay::WebStatus {
+            proxy: pi_rpc::remote::proxy::WebProxy {
+                identity_header: header.map(String::from),
+                owner: header.map(|_| "me@example.com".to_string()),
+                ..Default::default()
+            },
+            ..serving(47472, None, None)
+        };
+        let unasked = || -> Option<String> { panic!("Tailscale was asked") };
+        assert_eq!(
+            phone_text(
+                &with_header(Some("Cf-Access-Authenticated-User-Email")),
+                unasked
+            ),
+            "Tailscale Serve doesn't send the Cf-Access-Authenticated-User-Email header, so \
+             every request through it would get 403.\n\
+             Set --web-host and forward through your reverse proxy to \
+             http://127.0.0.1:47472/abc/.\n\
+             To use Tailscale instead, clear the proxy settings in Desktop, or replace them, \
+             for example: gentle-shell-server install --web --web-bind=127.0.0.1 (proxy options \
+             given replace the saved ones; leaving them out of a later command doesn't clear \
+             them).\n"
+        );
+        let name = || Some("box.tail1.ts.net".to_string());
+        let serve = "Run this once on this machine:\n  \
+             tailscale serve --bg http://127.0.0.1:47472/abc\n\
+             Then open https://box.tail1.ts.net/ on your phone, on the same tailnet, \
+             signed in to Tailscale as this machine's owner.\n";
+        // The tagged-host recipe: Serve sends that header.
+        assert_eq!(
+            phone_text(&with_header(Some("tailscale-user-login")), name),
+            serve
+        );
+        assert_eq!(phone_text(&with_header(None), name), serve);
     }
 
     #[test]

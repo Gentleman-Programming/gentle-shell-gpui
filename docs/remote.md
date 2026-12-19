@@ -238,7 +238,7 @@ Make host sends the chosen machine's server this computer's list (`name`, `host`
 
 ## Phone access
 
-The host serves a web client for the phone: every machine of its list with its sessions by state, a session's conversation with its composer, Stop and its questions, and a new session in a folder picked there. The phone reaches it through `tailscale serve`, which puts HTTPS in front on the owner's tailnet; nothing new listens on the network.
+The host serves a web client for the phone: every machine of its list with its sessions by state, a session's conversation with its composer, Stop and its questions, and a new session in a folder picked there. The phone reaches it through `tailscale serve`, which puts HTTPS in front on the owner's tailnet; nothing new listens on the network. Where Tailscale can't be used, [your own reverse proxy](#behind-your-own-proxy) does that job instead.
 
 ```mermaid
 flowchart LR
@@ -249,11 +249,11 @@ flowchart LR
   Hub -->|ssh / tailnet relay| Others["other machines' servers"]
 ```
 
-- **What runs where.** On the host, while Phone access is on (off, it connects to nothing, so a server stopped on purpose stays stopped), `gentle-shell-server` keeps one connection to each machine of its list (`hub.rs`): its own sessions through its local endpoint, the others the way the app reaches them (`ssh://`, `tailscale://`), each tried again with a growing wait up to a minute; a paired machine is skipped. A machine out of reach keeps the sessions it last listed and when it was last seen, none of them shown as working. The host lists itself by its Tailscale machine name (the first label of `tailscale status`'s `Self.DNSName`), or, without Tailscale or MagicDNS, by `hostname` without its domain; read once, when the phone first asks. The phone's client lives in `crates/server/web/` (`index.html`, `app.js`, `app.css`, `manifest.webmanifest`, `sw.js`, `icon.svg`), embedded into the binary at build time and served with its API on `127.0.0.1` (and `::1`), port 47472 by default (`web.rs`). Viewing a session attaches to it as one more client, on a connection of its own; leaving detaches. It never starts a second agent.
-- **Turning it on.** On the host, Configuration → Remote access → Tailnet → **Phone access**, or `gentle-shell-server run --web[=PORT]` (also `start` and `install`). The switch is kept in `<server state>/web.json`, so a restart keeps it; it serves only while the machine is the host. On another machine the page shows no switch but says why: only the host serves the phone, and Windows can serve only as the first host on this PC with no other server configured. A ready status means the local listener is ready, not that a phone can reach it. The page shows the command to run on that machine, `tailscale serve --bg http://127.0.0.1:<port>/<prefix>`, with **Copy command**. Keep the command and its secret path private. It maps the phone's `https://<machine>.<tailnet>.ts.net/` to the local listener; without Serve the page isn't on the tailnet, and a request without the path gets 404.
+- **What runs where.** On the host, while Phone access is on (off, it connects to nothing, so a server stopped on purpose stays stopped), `gentle-shell-server` keeps one connection to each machine of its list (`hub.rs`): its own sessions through its local endpoint, the others the way the app reaches them (`ssh://`, `tailscale://`), each tried again with a growing wait up to a minute; a paired machine is skipped. A machine out of reach keeps the sessions it last listed and when it was last seen, none of them shown as working. The host lists itself by its Tailscale machine name (the first label of `tailscale status`'s `Self.DNSName`), or, without Tailscale or MagicDNS, by `hostname` without its domain; read once, when the phone first asks. The phone's client lives in `crates/server/web/` (`index.html`, `app.js`, `app.css`, `manifest.webmanifest`, `sw.js`, `icon.svg`), embedded into the binary at build time and served with its API on `127.0.0.1` (and `::1`), port 47472 by default (`web.rs`); with `--web-bind`, on that one address instead ([Behind your own proxy](#behind-your-own-proxy)). Viewing a session attaches to it as one more client, on a connection of its own; leaving detaches. It never starts a second agent.
+- **Turning it on.** On the host, Configuration → Remote access → Tailnet → **Phone access**, or `gentle-shell-server run --web[=PORT]` (also `start` and `install`). The switch is kept in `<server state>/web.json`, so a restart keeps it; it serves only while the machine is the host. On another machine the page shows no switch but says why: only the host serves the phone, and Windows can serve only as the first host on this PC with no other server configured. A ready status means the local listener is ready, not that a phone can reach it. The page shows the command to run on that machine, `tailscale serve --bg http://127.0.0.1:<port>/<prefix>`, with **Copy command**; with `--web-bind`, the command names that address instead of `127.0.0.1` (an IPv6 one in brackets: `http://[::1]:<port>/<prefix>`). Keep the command and its secret path private. It maps the phone's `https://<machine>.<tailnet>.ts.net/` to the local listener; without Serve the page isn't on the tailnet, and a request without the path gets 404. With an identity header set ([Behind your own proxy](#behind-your-own-proxy)), the page shows the address the proxy must forward to instead of that command.
 - **Finding the phone link.** After setting up Serve, select **Check Serve and show QR code**. Desktop reads Tailscale's local status and Serve configuration; it never configures Serve. It selects the current node's `Self.DNSName`, even when old node entries remain, and verifies a private HTTPS root proxy to the current listener. On success it shows the URL as a QR and under **Copy link**, without the internal prefix. This is the last local configuration check, not proof of reachability or phone authorization: test from the phone. Check again if Serve changes; Desktop hides the previous QR and link while checking.
 - **When the check fails.** The page distinguishes a missing route for the current node, Tailscale not connected, a failed status check, and an ambiguous or unsafe configuration. Review the applicable Tailscale connection or Serve configuration, then manually select **Check Serve and show QR code** again. **Copy command** remains available for manual setup; the check makes no changes.
-- **On a host without the app.** `gentle-shell-server phone-url` prints the same, or fails saying why (no server runs here, phone access is off, or phone access is not serving: the reason). It never starts a server.
+- **On a host without the app.** `gentle-shell-server phone-url` prints the same, or fails saying why (no server runs here, phone access is off, or phone access is not serving: the reason). With a public host set (`--web-host`), it prints `https://<host>/<prefix>/` instead. With an identity header other than `Tailscale-User-Login`, no public host and no socket, it doesn't print the `tailscale serve` command, since Serve doesn't send that header and every request through it would get 403: it says to set `--web-host` and forward through your reverse proxy, or, to use Tailscale instead, to clear the proxy settings in the app or replace them, for example with `gentle-shell-server install --web --web-bind=127.0.0.1` (proxy options given on the command line replace the saved ones; leaving them out of a later command doesn't clear them). The address it gives `tailscale serve` or your proxy is the bind address (`127.0.0.1` without one, an IPv6 one in brackets); on a socket it gives your proxy `unix:<path>` and no `tailscale serve` command. It never starts a server.
   ```text
   Run this once on this machine:
     tailscale serve --bg http://127.0.0.1:<port>/<prefix>
@@ -261,8 +261,9 @@ flowchart LR
   ```
   `gentle-shell-server status` adds one line while phone access is on, `` phone access: serving; `gentle-shell-server phone-url` says how to reach it `` or `phone access: not serving (<reason>)`, and never prints the prefix, so its output can go in a bug report.
 - **Not the tailnet address.** The server's tailnet listener (`tailscale://<machine>.<tailnet>.ts.net:47471`, the Tailnet card's address and QR) speaks the protocol Gentle Shell's own clients use, not HTTP: a phone's browser opening it gets nothing. The phone uses the `https://` address `tailscale serve` puts the page on.
-- **Who can reach it.** Only connections from the host itself, naming it as `127.0.0.1`, `localhost`, `::1` or the host's own MagicDNS name (as `tailscale status` says it; another `*.ts.net` name gets 403). `tailscale serve` adds `Tailscale-User-Login`, which must be the host's owner in Tailscale (`tailscale status`, read again every 5 minutes); anyone else gets 403. A request without that header gets 403 too, unless the server runs with `--web-local`, for testing on the host itself. Any process on the host, another account's included, can connect to loopback and forge those headers, so everything is served only under a secret path prefix (32 random bytes in hex, owner-only in `<server state>/web-prefix`, made on first start) that only the owner and `tailscale serve` know; any other path gets 404. To rotate it, delete that file, switch Phone access off and on, and run the new command.
-- **Pages of other sites.** Behind `tailscale serve` the prefix isn't in the phone's URL, and the browser on the owner's tailnet is the owner, so the server itself refuses what a page elsewhere could make that browser send: a `POST` must be `Content-Type: application/json` (415 otherwise; a form or a plain `fetch` from another site can't send that without CORS, and there are no CORS headers), and a request other than `GET` with `Sec-Fetch-Site: cross-site`, or with an `Origin` other than its own (`http://` or `https://` and the request's `Host`), gets 403 (a `GET` from a link elsewhere opens the app; another site can't read what it answers).
+- **Who can reach it.** By default, only connections from the host itself, naming it as `127.0.0.1`, `localhost`, `::1` or the host's own MagicDNS name (as `tailscale status` says it; another `*.ts.net` name gets 403). `tailscale serve` adds `Tailscale-User-Login`, which must be the host's owner in Tailscale (`tailscale status`, read again every 5 minutes); anyone else gets 403. A request without that header gets 403 too, unless the server runs with `--web-local` and the peer is on loopback (`--web-local` is for testing on the host itself; from any other peer, a request without the header still gets 403). With `--web-socket`, a connection on the socket counts as a trusted proxy, never as the host itself; a socket always has an identity header, so a request without it is refused there, `--web-local` or not. Any process on the host, another account's included, can connect to loopback and forge those headers, so everything is served only under a secret path prefix (32 random bytes in hex, owner-only in `<server state>/web-prefix`, made on first start) that only the owner and `tailscale serve` know; any other path gets 404. To rotate it, delete that file, switch Phone access off and on, and run the new command.
+  [Behind your own proxy](#behind-your-own-proxy) three things change, and only then. With `--web-trusted-proxy`, the peers listed there are served as well as the host itself; any other peer gets 403 (`phone access answers only on this machine or through a trusted proxy`). With `--web-identity-header`, that header must carry the owner's login (`--web-owner`, compared ignoring upper and lower case) and `Tailscale-User-Login` is ignored: Tailscale is never asked who the owner is. Another login gets 403, and so does a request without the header (`phone access answers through your proxy, to its owner`), from every peer, loopback included: `--web-local` lets a request without a header in only while no identity header is set. With `--web-host`, that name is let in as `Host`, like the MagicDNS one. The secret path prefix is still required.
+- **Pages of other sites.** Behind `tailscale serve` the prefix isn't in the phone's URL, and the browser on the owner's tailnet is the owner (behind your own proxy, the browser signed in at the proxy is), so the server itself refuses what a page elsewhere could make that browser send: a `POST` must be `Content-Type: application/json` (415 otherwise; a form or a plain `fetch` from another site can't send that without CORS, and there are no CORS headers), and a request other than `GET` with `Sec-Fetch-Site: cross-site`, or with an `Origin` other than its own (`http://` or `https://` and the request's `Host`), gets 403 (a `GET` from a link elsewhere opens the app; another site can't read what it answers).
 - **Limits.** Up to 64 connections at once, event streams included (one more is closed at once); a request's head and body must arrive within 10 seconds in all, however slowly they trickle (408 otherwise); the head is let in (prefix, `Host`, owner, origin) before its body is read; up to 64 headers (431 past them), a head up to 16 KiB and a body up to 1 MiB (a message to the agent, which may carry images, up to 24 MiB within 2 minutes, two such at once; a third gets 503), only with a `Content-Length` (`Transfer-Encoding` gets 411). A phone viewing a session that falls 256 records behind has its stream closed, and its page reconnects for a fresh snapshot.
 - **What the phone shows.** A session reads as it does on the computer: markdown with tables, nested and task lists, quotes and code (a mermaid flowchart drawn as a diagram), and the agent's generative UI (`gentle_ui`): diagrams and state machines laid out in layers, sequence diagrams, data models, timelines, tables, charts, checklists, boards, forms, change reviews, and html pages in a sandboxed iframe with an opaque origin: it can't reach the host's API, and its CSP blocks fetching anything, though its scripts could still navigate the frame itself away. A checklist tick, a card move, a form submission or a set of review decisions goes back to the agent as a `/gentle-ui:event` message. To accept changes in a review, select the hunks and tap **Send decisions**. Sending does not apply the changes; the next review update shows which hunks the agent has applied. Above the composer, the agent's plan (its latest `todo`); under it, the model and effort (`get_state`, `set_model`, `set_thinking_level`), the context used (`get_session_stats`, with Compact), and what the session's Gentle Shell extension reports: profiles, subagents, background processes and uncommitted changes with their diffs. Images can be attached or pasted; the phone shrinks them to at most 1600 px a side before sending them with the message. The images of a message and of a tool's result (a screenshot the agent read, one attached on the computer) show as thumbnails under it, even while the tool call is folded; a tap opens one full size. Only PNG, JPEG, WebP and GIF are drawn. **Stats** shows each machine's subscription usage (`get_subscription_usage`, with Refresh) and the project's last 7 days (`get_usage_stats`).
 - **Notifications.** On the phone, Settings → Notifications → **Notify this phone** subscribes it to Web Push with the host's own VAPID key (P-256, made on first use, owner-only in `<server state>/web-push-key.json`; subscriptions in `<server state>/web-push.json`, at most 16, one the push service says is gone dropped). While Phone access serves, the host watches its machines (`push.rs`) and, when a session starts waiting for you, stops with an error or finishes working, pushes each subscribed phone its title and state alone, `Needs you · mac`: nothing of the conversation goes through the push service (Google's for Chrome, Apple's for Safari), and each message is encrypted for its phone (RFC 8291, `aes128gcm`). A yes/no question comes with **Approve** and **Deny**, answered from the notification (`POST /api/approve`) without opening the app; tapping it opens the session. A phone already showing that session isn't notified. **Send a test** checks the whole way. The phone must be on the tailnet to approve or open, not to be notified.
@@ -271,6 +272,150 @@ flowchart LR
 - **Desktop requests.** `POST /api/desktop` (`{machine, session, method, params}`) asks a session's extension one Desktop request (`hub.rs` sends it as the relay's `desktop` message and waits for the widget that answers it), only among those offered to the phone: the usage and subscription reads and refresh, `list_subagents`, `cancel_subagent`, `list_jobs`, `get_job_output`, `cancel_job`, `get_changes`, `get_change_diff`, `get_status`, `get_config` of the profiles alone, and `apply_profile` to the session only (`mode: "session"`). Anything else gets 403: settings, telemetry, sessions and credentials stay with the computer.
 - **If it can't listen.** With its port taken, Phone access says why on the page and its hub stays off (no machine is connected); it tries again every 30 seconds while it is switched on and the machine is the host, and serves once the port is free.
 - **Shared machines.** Use a host that only you log in to. The prefix also lives in `tailscale serve`'s configuration, and on Linux `tailscaled` lets every local account read its status and that configuration (`tailscale serve status --json`) unless it is set up to restrict them; another account on the host can then read the prefix and reach Phone access as `tailscale serve` does. The server can't prevent that.
+
+### Behind your own proxy
+
+Use this when `tailscale serve` isn't an option: a corporate VPN that conflicts with Tailscale, say. Phone access then sits behind an HTTPS reverse proxy you run, with an identity layer in front (Cloudflare Access, an OIDC proxy) that signs you in and tells the server who you are. It is off by default: with none of the options below, nothing changes.
+
+```mermaid
+flowchart LR
+  Phone -->|HTTPS| Access["Cloudflare Access"]
+  Access --> Proxy["your reverse proxy, on the host"]
+  Proxy -->|HTTP over loopback + identity header| Web["host server, 127.0.0.1:47472"]
+  Web --> Hub
+```
+
+The options, for `gentle-shell-server run` (also `start` and `install`):
+
+| Option | What it does |
+| --- | --- |
+| `--web-bind=ADDRESS` | Listen on this one address (and the port) instead of loopback. |
+| `--web-socket=PATH` | Listen on a Unix socket at this path instead of any TCP port: for a proxy in a container. |
+| `--web-trusted-proxy=IP\|CIDR` | A peer served besides the host itself: your proxy. Repeat it for more. |
+| `--web-identity-header=NAME` | The header your proxy sets with who is behind it, instead of `Tailscale-User-Login`. |
+| `--web-owner=LOGIN` | The login that header must carry. |
+| `--web-host=NAME` | The name your proxy serves it as, let in as `Host`, without scheme or port. |
+
+The same six are in Configuration → Remote access → Phone access, under **Behind your own proxy** (bind address, Unix socket (not on Windows), trusted proxies separated by commas, identity header, owner, public host, **Save**). The app checks them before sending, and the server saves them in `<server state>/web.json`. That file is where they live: `install` writes the `--web` switch and port and the six options it is given there (before it stops a server running here, and again once that server stopped: then what it was given, the switch with `--web` and the proxy settings when any of the six is given, replaces what that server last saved, and what it wasn't given stays as that server left it; a stopping server saves no more changes, so none lands after `stop` returns; if that second write fails, `install` says the server was stopped and the settings couldn't be saved; if it needs what it wasn't given from `web.json` then and can't read it, finds it gone, or the proxy settings there can't be used, it says the server was stopped and the saved settings couldn't be read, and leaves the file as it is), and leaves all of them out of the service's command line (`--web-local` and the tailnet options stay on it), so the service reads `web.json` each time it starts and a change made later in the app (other proxy settings, Phone access switched off, another port) survives a restart. A service installed by an earlier `gentle-shell-server` still has `--web` and any of the six options on its command line, and they replace what `web.json` says each time it starts: reinstall it once (`gentle-shell-server install …`). `start` passes them to the server it starts, which writes them to `web.json` once it owns the server's state, so of two `start`s at the same time only the one whose server runs keeps its settings; when a server already answers, `start` changes nothing and, when any of them was given (`--web-local` alone isn't), says so on stderr: `a server is already running here; its phone access settings were not changed: change them in Desktop, or stop it and start again`. `run --web[=PORT]` without them switches Phone access on only once `web.json` is written; when it can't be, or the saved proxy settings can't be used, the switch stays as saved and stderr says why. `run` with any of the six options replaces what is saved once `web.json` is written; when it can't be, Phone access doesn't serve, the page and stderr say `could not save the phone access settings: <why>`, the file is left as it was, and saving the same settings again in the app tries again. If `web.json` can't be written when the app saves, nothing changes: the previous settings stay, the page shows the error, and saving again tries again. A `web.json` with no proxy settings (or none at all) means the default. Saved proxy settings that can't be read or don't pass the rules below are not swapped for the default: Phone access doesn't serve, `--web-local` included, and the page and stderr say `phone access: the saved proxy settings are invalid: <why>; save them again or remove web.json`. Until then only new proxy settings are taken (switching it or changing its port waits, and the file is left as it is); saving valid ones in the app, or giving the options to `run`, `start` or `install`, clears the error and serves (`install --web` without them fails with that message instead, before it stops a running server or sets anything up). Changing them while Phone access serves restarts its listener with the new settings; the secret path prefix stays. When an identity header is set, the page shows the address your proxy must forward to, `http://<bind address>:<port>/<prefix>/` (an IPv6 address in brackets), or `unix:<path>` on a socket, instead of the `tailscale serve` command.
+
+The rules:
+
+- No wildcard: `0.0.0.0` and `::` are refused (`the bind address can't be a wildcard (0.0.0.0 or ::); name one address`). Name the one address your proxy reaches.
+- A bind address other than loopback needs at least one trusted proxy.
+- Trusted proxies need an identity header and an owner, and the header and the owner go together: either one alone is refused.
+- A loopback bind (or none) needs no trusted proxy.
+- A socket and a bind address can't go together (`a socket and a bind address can't go together; choose one`).
+- The socket path must be absolute (`the socket path must be absolute`) and have only letters, digits and `/ . _ -` (`the socket path has only letters, digits and / . _ -`), wherever it comes from: the command line, `web.json` or the app.
+- A socket needs an identity header and an owner (`a socket needs an identity header and an owner`).
+- Not on Windows (`a socket is not available on Windows`).
+
+With a socket, the server opens no TCP port at all. It creates the socket file owner-only (0600) from the start: it binds it in a private 0700 folder inside the socket's folder and renames it into place, so it is never open to others. Anything that connects on it counts as a trusted proxy, never as the host itself. A socket always has an identity header, so a request without it is refused through it, `--web-local` or not. The identity header, owner, `Host`, prefix and the other checks apply unchanged. The socket's folder must exist and belong to the server's user. A leftover socket file is replaced only when nothing listens on it; if a program answers there (or the server isn't allowed to connect to it, which counts the same), or the path is not a socket, Phone access doesn't start and says why (`<path>: another program is listening there`, `<path>: exists and is not a socket`). When Phone access stops, it removes the file only if it is still its own socket. `gentle-shell-server phone-url` prints the target as `unix:<path>`; without `--web-host` it adds `Your proxy must send a Host this server answers to: set --web-host to its public name, or have it send Host: localhost.` Set `--web-host`, as the recipe below does.
+
+**Recipe: Cloudflare Access and a reverse proxy.** Say your proxy (a Caddy) runs on the host itself and forwards to the server over loopback, and the phone uses `phone.example.com`. The hop from the proxy to the server is plain HTTP, so keep it on the host (another box needs an encrypted link, below).
+
+1. In Cloudflare Zero Trust, add a Self-hosted application on `phone.example.com`, with a policy that lets in only your e-mail. Cloudflare adds `Cf-Access-Authenticated-User-Email`, the signed-in e-mail, to what it forwards.
+2. On the host, with no bind address (loopback, which needs no trusted proxy):
+   ```sh
+   gentle-shell-server install --web \
+     --web-identity-header=Cf-Access-Authenticated-User-Email \
+     --web-owner=me@example.com --web-host=phone.example.com
+   ```
+3. In the proxy, forward the public address to the server under the secret prefix (the page and `gentle-shell-server phone-url` show it). In Caddy:
+   ```caddyfile
+   phone.example.com {
+     handle /<prefix>/* {
+       reverse_proxy 127.0.0.1:47472
+     }
+   }
+   ```
+   That is, `https://phone.example.com/<prefix>/` goes to `http://127.0.0.1:47472/<prefix>/`. Cloudflare Access sets `Cf-Access-Authenticated-User-Email` on the requests it lets through, overwriting what the client sent, and Caddy passes it on.
+4. Make sure what reaches the proxy came through your Cloudflare zone, not just through Cloudflare. Either:
+   - **A `cloudflared` tunnel (preferred).** Run `cloudflared` on the host, with a tunnel whose public hostname `phone.example.com` goes to Caddy on the host's loopback (`http://127.0.0.1:80`). This site block replaces step 3's: give it as `http://phone.example.com` with `bind 127.0.0.1` and the same `handle /<prefix>/*`, so it listens only there, and open no port to the internet: the tunnel connects out, and from outside only it reaches the proxy; on the host itself, every local account can.
+     ```caddyfile
+     http://phone.example.com {
+       bind 127.0.0.1
+       handle /<prefix>/* {
+         reverse_proxy 127.0.0.1:47472
+       }
+     }
+     ```
+   - **Authenticated Origin Pulls with your own certificate for the zone.** Cloudflare then presents that client certificate when it connects to your proxy, and the proxy refuses any connection without a certificate signed by the CA it trusts: the CA of the certificate you uploaded for the zone. Cloudflare's own origin-pull CA proves only that the request came through Cloudflare, not through your zone: upload your own per-zone certificate and trust its CA. In Caddy, inside step 3's site block:
+     ```caddyfile
+     tls {
+       client_auth {
+         mode require_and_verify
+         trust_pool file /path/ca.pem
+       }
+     }
+     ```
+     In nginx: `ssl_verify_client on;` with that CA in `ssl_client_certificate /path/ca.pem;`.
+
+   A firewall that admits only Cloudflare's IP ranges is **not** enough. Those addresses are shared by every Cloudflare customer: someone with another zone can point it at your proxy's address and send requests through Cloudflare with `Host: phone.example.com` and their own `Cf-Access-Authenticated-User-Email: me@example.com`, and the firewall lets them in.
+5. `gentle-shell-server phone-url` prints `https://phone.example.com/<prefix>/`. Open it on the phone, sign in at Cloudflare, add it to the home screen and switch **Notify this phone** on.
+
+**The proxy on another box.** The hop from the proxy to the server carries the secret prefix, the identity header and every request and answer in plain HTTP. Put the proxy on another box only when that hop goes over an encrypted link you control, never across a network others can read (a shared LAN, Wi-Fi):
+
+- **WireGuard.** Say the host is `10.8.0.10` and the proxy's box `10.8.0.2` on a WireGuard link between them. Bind to the host's WireGuard address and trust only the proxy's:
+  ```sh
+  gentle-shell-server install --web --web-bind=10.8.0.10 \
+    --web-trusted-proxy=10.8.0.2 \
+    --web-identity-header=Cf-Access-Authenticated-User-Email \
+    --web-owner=me@example.com --web-host=phone.example.com
+  ```
+  and in step 3, `reverse_proxy 10.8.0.10:47472`.
+- **An SSH tunnel.** On the proxy's box, `ssh -N -L 127.0.0.1:47472:127.0.0.1:47472 <host>` carries that box's loopback port to the host's. Install as in step 2 (the server sees the tunnel as a loopback peer) and keep step 3's `reverse_proxy 127.0.0.1:47472`. The tunnel's end listens on the proxy box's loopback, so every local account there can reach it too.
+
+**Recipe: a host tagged in Tailscale.** A tagged machine has no owner in Tailscale, so the default refuses everyone (`this machine is tagged in Tailscale, so it has no owner to let in`). `tailscale serve` can still be the proxy: name its header and your login, on the default loopback bind.
+
+```sh
+gentle-shell-server install --web --web-identity-header=Tailscale-User-Login \
+  --web-owner=<your login> --web-host=<host>.<tailnet>.ts.net
+```
+
+With an identity header set, the page shows the address to forward to, `http://127.0.0.1:<port>/<prefix>/`, instead of the Serve command. Put `tailscale serve` in front of that address yourself, on the host:
+
+```sh
+tailscale serve --bg http://127.0.0.1:<port>/<prefix>
+```
+
+Serve maps its root onto `/<prefix>`, so on the phone open `https://<host>.<tailnet>.ts.net/`, without the prefix. The `https://<host>.<tailnet>.ts.net/<prefix>/` address that the page and `gentle-shell-server phone-url` show is for a proxy that keeps the path as it is; through this Serve command it would reach the server as `/<prefix>/<prefix>/` and get 404.
+
+Tailscale is then not asked who owns the machine: the login `tailscale serve` sends must be yours.
+
+**Recipe: a proxy in a container.** Caddy in Docker on the host itself, with an identity layer in front (here an OIDC proxy that sets `X-Auth-Request-Email`), reaching the server through a Unix socket instead of a network address.
+
+1. On the host, with the socket's folder (`/run/gentle`) already there and yours:
+   ```sh
+   gentle-shell-server install --web --web-socket=/run/gentle/phone.sock \
+     --web-identity-header=X-Auth-Request-Email \
+     --web-owner=me@example.com --web-host=phone.example.com
+   ```
+2. Mount that folder into the container, e.g. `docker run -v /run/gentle:/run/gentle … caddy`. The container's user must be able to open a 0600 file: run it as the server's user (the same uid) or as root.
+3. In the Caddyfile, forward the secret prefix to the socket:
+   ```caddyfile
+   phone.example.com {
+     handle /<prefix>/* {
+       reverse_proxy unix//run/gentle/phone.sock
+     }
+   }
+   ```
+4. `gentle-shell-server phone-url` prints `https://phone.example.com/<prefix>/` and the forward target as `unix:/run/gentle/phone.sock`. Open it on the phone and sign in at your identity layer. Caddy keeps the public `Host`, which `--web-host` lets in; without `--web-host`, `phone-url` tells you to set it or have the proxy send `Host: localhost`.
+
+No trusted proxy address is needed, and unlike a loopback port, the socket keeps other local accounts out: only what can open the 0600 file (the server's account, or root) reaches the server.
+
+Web Push works as before, with any publicly trusted certificate on the proxy (Cloudflare's, or Let's Encrypt). Behind a proxy the prefix is in the phone's URL, so keep that address to yourself.
+
+**Read this before you rely on it.**
+
+- The server believes the identity header: whoever can send it as the owner is the owner. So the proxy must remove the header from what clients send and set it itself from the identity layer's answer; a proxy that passes a client's own value through hands Phone access to anyone who can reach it.
+- The hop from the proxy to the server is plain HTTP: the prefix, the identity header and every request cross it readable. Keep it off any network others can read: put the proxy on the host and forward over loopback, or carry the hop over an encrypted link you control (WireGuard, an SSH tunnel). A Unix socket on the host ([a proxy in a container](#behind-your-own-proxy), `--web-socket`) keeps the hop off the network altogether.
+- A proxy that listens on loopback (on the host, Caddy behind `cloudflared`, an SSH tunnel's end) can be reached by every account on that machine: any process there, another account's included, can connect to it and forge the identity header. Use a machine that only you log in to. The server's own socket doesn't have this exposure, being owner-only (0600); a proxy in front of it that listens on loopback still does.
+- The proxy must be the only way in. Keep `--web-trusted-proxy` as narrow as you can (the proxy's own address, not its whole network), and let nothing else on that network reach the bind address: any machine inside a trusted range that connects directly can claim to be the owner.
+- A proxy in Docker reaches the server from its container's address, not loopback. Trust only that container's address (give it a fixed one), not the whole Docker network: any other container on it could claim to be the owner. Or use a socket instead ([a proxy in a container](#behind-your-own-proxy), `--web-socket`): no address to trust, only who can open the file.
+- The proxy must keep the public `Host` (`phone.example.com`). Caddy does by default; nginx needs `proxy_set_header Host $host;`. Otherwise pages load but every `POST` gets 403 (`phone access answers only its own pages`), or, forwarding to an address other than loopback, every request does.
+- With Cloudflare, authenticate Cloudflare's connection to the proxy (a `cloudflared` tunnel, or Authenticated Origin Pulls with your own certificate for the zone; step 4 of the recipe). An allow-list of Cloudflare's IP ranges doesn't do it: those addresses are shared by every Cloudflare customer, so a request from another zone reaches the proxy with the right `Host` and a forged identity header.
+- The server does not verify Cloudflare's `Cf-Access-Jwt-Assertion` token: it trusts the header alone. Checking that signed token (#917) would be the stronger check, and is future work.
+- The secret path prefix still guards the paths, and the request limits and cross-site checks apply unchanged.
 
 ## Sessions
 
@@ -555,8 +700,8 @@ End of input (once the commands sent have their responses), and on Unix Ctrl+C o
 
 | Question | Answer |
 | --- | --- |
-| What listens on the network? | Over SSH, only sshd. With `--tailnet`, the server on its Tailscale addresses only. Phone access listens on loopback only; `tailscale serve` puts it on the tailnet. With Remote access on, the server's pairing host, on the address and port set in that machine's app (it keeps listening after the app quits). |
-| Who can connect? | Phone access: the host's owner in Tailscale, through `tailscale serve` (its `Tailscale-User-Login`). SSH: whoever sshd admits. Tailscale: the machine's owner (by `tailscale whois`); with `--tailnet-allow-identified` anyone Tailscale identifies, who can read the machine list but not change it or the host. Pairing host: devices that paired with a one-time code, confirmed by the owner on that machine, and whose key it still lists; they can't change pairing, choose how an agent starts, or stop the server. |
+| What listens on the network? | Over SSH, only sshd. With `--tailnet`, the server on its Tailscale addresses only. Phone access listens on loopback only; `tailscale serve` puts it on the tailnet. If you set `--web-bind`, it listens on that one address, and only your trusted proxies (and this machine) are served there. With Remote access on, the server's pairing host, on the address and port set in that machine's app (it keeps listening after the app quits). |
+| Who can connect? | Phone access: the host's owner in Tailscale, through `tailscale serve` (its `Tailscale-User-Login`); or, behind your own proxy, the owner your identity header names, coming from a trusted proxy. The server trusts that header, so the proxy must set it and be the only way in. SSH: whoever sshd admits. Tailscale: the machine's owner (by `tailscale whois`); with `--tailnet-allow-identified` anyone Tailscale identifies, who can read the machine list but not change it or the host. Pairing host: devices that paired with a one-time code, confirmed by the owner on that machine, and whose key it still lists; they can't change pairing, choose how an agent starts, or stop the server. |
 | Locally, on the server's machine? | Unix: a socket in a 0700 folder. Windows: `127.0.0.1` plus a 256-bit token in the account's `%LOCALAPPDATA%`, compared in constant time. |
 | What can a client do? | What the person could do at that machine's own app: run prompts, answer questions, open and close sessions, list folders. The machine's owner (local, SSH, a paired device, the owner over the tailnet) may also run a program there directly (`exec`), read its Engram (`engram`, read-only), list and read its files (`fs_list`, `fs_read`, read-only), sign in to model providers there with its own helper (`login_open`, `login_input`, `login_close`) and, on Linux and macOS, open a terminal there. Nothing an account there couldn't. |
 | Encryption | SSH, WireGuard (Tailscale), or TLS with a pinned key (pairing host). |
