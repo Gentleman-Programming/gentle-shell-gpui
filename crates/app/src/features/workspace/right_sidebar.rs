@@ -114,6 +114,18 @@ impl Workspace {
                 }
             });
         self.sidebar_github = Some((view, subscription));
+        self.sync_github_sessions(cx);
+    }
+
+    /// Keep the docked GitHub panel listening to this workspace's sessions,
+    /// attaching new ones and dropping those that closed.
+    fn sync_github_sessions(&self, cx: &mut Context<Self>) {
+        let Some((view, _)) = &self.sidebar_github else {
+            return;
+        };
+        let view = view.clone();
+        let sessions = self.sessions();
+        view.update(cx, |view, cx| view.follow_sessions(sessions, cx));
     }
 
     /// The session folder whose GitHub repository the panel reads.
@@ -317,6 +329,7 @@ impl Workspace {
             let folder = self.github_folder(cx);
             github.update(cx, |github, cx| github.read_for(folder, cx));
         }
+        self.sync_github_sessions(cx);
         let Some((shown, history)) = self.sidebar_history.clone() else {
             return;
         };
@@ -1415,5 +1428,140 @@ mod memory_follow_tests {
         cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.switch_workspace(1, window, cx)));
         cx.run_until_parked();
         assert_eq!(shown(&workspace, &mut cx), empty, "back to the empty one");
+    }
+}
+
+#[cfg(test)]
+mod github_panel_tests {
+    use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+
+    use super::super::{Space, render::tests::drawn_workspace};
+    use crate::features::workspaces::LayoutTool;
+
+    #[gpui_kit::test]
+    fn github_panel_stays_alive_without_reloading_across_dock_switches(cx: &mut TestAppContext) {
+        let scratch = crate::TestDir::new();
+        let root = scratch.0.join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        let (workspace, mut cx) = drawn_workspace(cx, Space::new("app".into(), root), 1280., 1.);
+        cx.update(|window, cx| {
+            crate::features::files::init(cx);
+            crate::app::integration::attach_sidebar(&workspace, window, cx);
+            workspace.update(cx, |ws, cx| {
+                ws.select_right_tool(LayoutTool::Github, window, cx);
+            });
+        });
+        let (panel, loads) = cx.update(|_, cx| {
+            let panel = workspace
+                .read(cx)
+                .sidebar_github
+                .as_ref()
+                .unwrap()
+                .0
+                .clone();
+            panel.update(cx, |view, _| view.pause_fetch());
+            let loads = panel.read(cx).loads();
+            (panel, loads)
+        });
+        assert_eq!(loads, 1, "the first creation loads once");
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.select_right_tool(LayoutTool::Files, window, cx);
+                ws.select_right_tool(LayoutTool::Github, window, cx);
+                let tree = ws.sidebar.clone().unwrap();
+                ws.set_sidebar(tree, window, cx);
+            });
+        });
+        let (again, again_loads) = cx.update(|_, cx| {
+            let again = workspace
+                .read(cx)
+                .sidebar_github
+                .as_ref()
+                .unwrap()
+                .0
+                .clone();
+            let loads = again.read(cx).loads();
+            (again, loads)
+        });
+        assert_eq!(again.entity_id(), panel.entity_id());
+        assert_eq!(again_loads, loads, "returning to the tool does not reload");
+    }
+
+    fn refresh_requests(
+        panel: &Entity<crate::features::github::GithubView>,
+        cx: &VisualTestContext,
+    ) -> usize {
+        panel.read_with(cx, |view, _| view.refresh_requests())
+    }
+
+    #[gpui_kit::test]
+    fn workspace_session_commands_refresh_only_the_existing_github_panel(cx: &mut TestAppContext) {
+        let scratch = crate::TestDir::new();
+        let root = scratch.0.join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        let (workspace, mut cx) =
+            drawn_workspace(cx, Space::new("app".into(), root.clone()), 1280., 1.);
+        cx.update(|window, cx| {
+            window.activate_window();
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+            crate::features::files::init(cx);
+            crate::app::integration::attach_sidebar(&workspace, window, cx);
+            workspace.update(cx, |ws, cx| {
+                ws.open_agent_tab(root.clone(), window, cx);
+            });
+        });
+        cx.run_until_parked();
+        let session = cx.update(|_, cx| workspace.read(cx).sessions().pop().unwrap());
+        // No panel yet: a matching command must not create one.
+        cx.update(|_, cx| {
+            session.update(cx, |session, cx| {
+                session.tool_started_for_test("git push", cx)
+            });
+        });
+        assert!(workspace.read_with(&cx, |ws, _| ws.sidebar_github.is_none()));
+        let panel = cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.select_right_tool(LayoutTool::Github, window, cx);
+            });
+            let panel = workspace
+                .read(cx)
+                .sidebar_github
+                .as_ref()
+                .unwrap()
+                .0
+                .clone();
+            panel.update(cx, |view, _| view.pause_fetch());
+            panel
+        });
+        cx.run_until_parked();
+        assert_eq!(refresh_requests(&panel, &cx), 0);
+        cx.update(|_, cx| {
+            session.update(cx, |session, cx| {
+                session.tool_started_for_test("git commit -m 'nothing'", cx)
+            });
+        });
+        assert_eq!(
+            refresh_requests(&panel, &cx),
+            0,
+            "an unrelated command does not refresh"
+        );
+        cx.update(|_, cx| {
+            session.update(cx, |session, cx| {
+                session.tool_started_for_test("git push origin main", cx)
+            });
+        });
+        assert_eq!(
+            refresh_requests(&panel, &cx),
+            1,
+            "a matching command refreshes the existing panel"
+        );
+        cx.update(|_, cx| {
+            session.update(cx, |session, cx| {
+                session.tool_started_for_test("gh pr create --fill", cx)
+            });
+        });
+        assert_eq!(refresh_requests(&panel, &cx), 2);
     }
 }

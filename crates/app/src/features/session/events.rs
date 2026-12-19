@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use super::state::desktop;
 use super::state::{BackendStatus, Dialog, TurnActivity};
-use super::{SessionEvent, SessionView, view};
+use super::{GithubCommand, SessionEvent, SessionView, view};
 use crate::features::browser::CanvasNotice;
 use crate::features::genui::{DiagramEvent, Surface, TemplatesEvent, TemplatesView};
 use crate::features::git;
@@ -71,6 +71,17 @@ impl SessionView {
         }
         self.sync_view(cx);
         self.sync_chrome(cx);
+    }
+
+    fn note_github_command(&self, command: &str, cx: &mut Context<Self>) {
+        if gentle_core::git::github::command_refreshes_github(command) {
+            cx.emit(GithubCommand(command.to_string()));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tool_started_for_test(&mut self, command: &str, cx: &mut Context<Self>) {
+        self.note_github_command(command, cx);
     }
 
     fn handle(&mut self, incoming: Incoming, window: &mut Window, cx: &mut Context<Self>) {
@@ -194,6 +205,14 @@ impl SessionView {
             }
             Some("tool_execution_start") => {
                 self.activity.tool_started(event);
+                if let Some(command) = event["args"]["command"].as_str()
+                    && matches!(
+                        event["toolName"].as_str(),
+                        Some("bash" | "bash_background" | "monitor")
+                    )
+                {
+                    self.note_github_command(command, cx);
+                }
                 // An agent booting or driving a device from its shell shows up
                 // in the window's instance tray. Launching from the card
                 // itself does not pass through here.

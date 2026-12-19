@@ -385,6 +385,14 @@ pub struct SessionView {
 
 impl EventEmitter<SessionEvent> for SessionView {}
 
+/// A shell command the session started that may change GitHub state
+/// (`git push` or a `gh` subcommand), so a workspace's GitHub panel can
+/// refresh without the agent asking it to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GithubCommand(pub String);
+
+impl EventEmitter<GithubCommand> for SessionView {}
+
 /// Where a skill comes from, as the `/` menu and the palette word it:
 /// the package spec or folder with its scope, the package a launch option
 /// loaded it from, or an unknown source.

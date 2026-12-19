@@ -13,6 +13,7 @@ use gentle_core::git::github::{
 use gpui_kit::*;
 
 use crate::features::git::Folder;
+use crate::features::session::{GithubCommand, SessionView};
 use crate::shared::language;
 
 pub enum GithubEvent {
@@ -107,6 +108,13 @@ pub struct GithubView {
     error: Option<String>,
     load_seq: u64,
     detail_seq: u64,
+    session_listeners: Vec<(EntityId, Subscription)>,
+    #[cfg(test)]
+    loads: usize,
+    #[cfg(test)]
+    refresh_requests: usize,
+    #[cfg(test)]
+    paused: bool,
     _load: Task<()>,
     _detail: Task<()>,
 }
@@ -135,6 +143,13 @@ impl GithubView {
             error: None,
             load_seq: 0,
             detail_seq: 0,
+            session_listeners: Vec::new(),
+            #[cfg(test)]
+            loads: 0,
+            #[cfg(test)]
+            refresh_requests: 0,
+            #[cfg(test)]
+            paused: false,
             _load: Task::ready(()),
             _detail: Task::ready(()),
         };
@@ -165,6 +180,63 @@ impl GithubView {
         self.runs.clear();
         self.error = None;
         self.reload(cx);
+    }
+
+    /// Reload the lists for the current open/closed and CI filters after an
+    /// agent command touched GitHub. An open detail closes to the list so it
+    /// is never left stale.
+    pub fn request_refresh(&mut self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        {
+            self.refresh_requests += 1;
+        }
+        if self.detail.is_some() {
+            self.detail = None;
+            self.detail_seq = self.detail_seq.wrapping_add(1);
+            self._detail = Task::ready(());
+        }
+        self.reload(cx);
+    }
+
+    /// Follow the workspace's sessions: when one starts a `git push` or a
+    /// `gh` subcommand, refresh this panel. Subscriptions are kept across
+    /// dock switches and folder changes.
+    pub(crate) fn follow_sessions(
+        &mut self,
+        sessions: Vec<Entity<SessionView>>,
+        cx: &mut Context<Self>,
+    ) {
+        let ids: Vec<EntityId> = sessions.iter().map(Entity::entity_id).collect();
+        self.session_listeners.retain(|(id, _)| ids.contains(id));
+        for session in sessions {
+            let id = session.entity_id();
+            if self.session_listeners.iter().any(|(seen, _)| *seen == id) {
+                continue;
+            }
+            let subscription = cx.subscribe(&session, |this, _, _: &GithubCommand, cx| {
+                this.request_refresh(cx);
+            });
+            self.session_listeners.push((id, subscription));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn loads(&self) -> usize {
+        self.loads
+    }
+
+    #[cfg(test)]
+    pub(crate) fn refresh_requests(&self) -> usize {
+        self.refresh_requests
+    }
+
+    /// Test hook: drop in-flight work and make later loads count only.
+    #[cfg(test)]
+    pub(crate) fn pause_fetch(&mut self) {
+        self.paused = true;
+        self.loading = false;
+        self._load = Task::ready(());
+        self._detail = Task::ready(());
     }
 
     fn words(cx: &App) -> fetch::Words {
@@ -227,6 +299,15 @@ impl GithubView {
         let seq = self.load_seq;
         self.loading = true;
         self.error = None;
+        #[cfg(test)]
+        {
+            self.loads += 1;
+            if self.paused {
+                self.loading = false;
+                cx.notify();
+                return;
+            }
+        }
         self._load = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
