@@ -464,7 +464,10 @@ type Bound = (Tailscale, tailnet::Policy, Vec<TcpListener>, Option<String>);
 /// there (`tailscale://<name>:<port>`).
 fn listen_on_tailnet(port: u16, allow_identified: bool) -> Result<Bound> {
     let tailscale = Tailscale::find()?;
-    let status = tailscale.status()?;
+    // The policy below is keyed on the numeric owner id, so startup
+    // never waits on the `whois` login lookup (the phone-access path
+    // resolves the login itself, within its shared budget).
+    let status = tailscale.status_with_login_lookup(false)?;
     let policy = tailnet::Policy::new(&status, allow_identified)?;
     let mut listeners = Vec::new();
     for ip in &status.addresses {
