@@ -685,7 +685,7 @@ impl HistoryView {
                                             .on_click(move |_, window, cx| {
                                                 let b = b.clone();
                                                 let _ = weak.update(cx, |this, cx| {
-                                                    this.confirm_delete_branch(b, window, cx)
+                                                    this.confirm_delete_branch(b, None, window, cx)
                                                 });
                                             }),
                                     );
@@ -1492,7 +1492,7 @@ impl HistoryView {
                     !busy && !in_worktree,
                     Rc::new(move |this, _, cx| this.switch(b.clone(), cx)),
                 ));
-                let b = branch.clone();
+                let (b, h) = (branch.clone(), hash.clone());
                 menu = menu.item(row(
                     format!(
                         "{} {branch}…",
@@ -1501,7 +1501,7 @@ impl HistoryView {
                     IconName::Trash,
                     !busy && !in_worktree,
                     Rc::new(move |this, window, cx| {
-                        this.confirm_delete_branch(b.clone(), window, cx)
+                        this.confirm_delete_branch(b.clone(), Some(h.clone()), window, cx)
                     }),
                 ));
             }

@@ -155,6 +155,7 @@ impl HistoryView {
         expected: gentle_core::git::ops::BranchRefIdentity,
         force: bool,
         require_merged_head: bool,
+        reprompt_on_change: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -198,7 +199,9 @@ impl HistoryView {
                     Err(git::ops::DeleteBranchError::Changed) => {
                         if still_here {
                             this.reload(cx);
-                            this.confirm_delete_branch(branch, window, cx);
+                            if reprompt_on_change {
+                                this.confirm_delete_branch(branch, None, window, cx);
+                            }
                         } else {
                             cx.notify();
                         }
@@ -220,6 +223,7 @@ impl HistoryView {
     pub(super) fn confirm_delete_branch(
         &mut self,
         branch: String,
+        expected_commit: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -251,9 +255,17 @@ impl HistoryView {
                         return;
                     }
                 };
+                if expected_commit
+                    .as_deref()
+                    .is_some_and(|commit| check.identity.tip != commit)
+                {
+                    this.reload(cx);
+                    return;
+                }
                 cx.notify();
                 let prompt = check.prompt(&branch, &|key| language::text(cx, key));
                 let require_merged_head = check.requires_merged_head();
+                let reprompt_on_change = expected_commit.is_none();
                 let expected = check.identity;
                 let this = cx.entity().downgrade();
                 window.open_alert_dialog(cx, move |alert, _, _| {
@@ -279,6 +291,7 @@ impl HistoryView {
                                     expected,
                                     prompt.force,
                                     require_merged_head,
+                                    reprompt_on_change,
                                     window,
                                     cx,
                                 )
