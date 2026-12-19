@@ -1629,7 +1629,7 @@ impl RenderOnce for TrayTrigger {
             .justify_center()
             .rounded_full()
             .cursor_pointer()
-            .text_color(ui::fg())
+            .text_color(ui::accent())
             .hover(|s| s.bg(ui::surface_hover()))
             .when(self.open, |d| d.bg(ui::surface_hover()))
             .when(!self.open, |d| {
