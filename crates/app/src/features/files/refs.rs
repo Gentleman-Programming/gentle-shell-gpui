@@ -630,13 +630,14 @@ impl RefsView {
                 };
                 cx.notify();
                 let prompt = check.prompt(&branch, &target, &|key| language::text(cx, key));
-                let expected_tip = check.tip;
+                let require_merged_head = check.requires_merged_head();
+                let expected = check.identity;
                 let this = cx.entity().downgrade();
                 window.open_alert_dialog(cx, move |alert, _, _| {
-                    let (this, branch, expected_tip, checked_toplevel) = (
+                    let (this, branch, expected, checked_toplevel) = (
                         this.clone(),
                         branch.clone(),
-                        expected_tip.clone(),
+                        expected.clone(),
                         checked_toplevel.clone(),
                     );
                     alert
@@ -646,17 +647,15 @@ impl RefsView {
                         .ok_variant(ButtonVariant::Danger)
                         .show_cancel(true)
                         .on_ok(move |_, window, cx| {
-                            let (branch, expected_tip, checked_toplevel) = (
-                                branch.clone(),
-                                expected_tip.clone(),
-                                checked_toplevel.clone(),
-                            );
+                            let (branch, expected, checked_toplevel) =
+                                (branch.clone(), expected.clone(), checked_toplevel.clone());
                             let _ = this.update(cx, |this, cx| {
                                 this.delete_branch_in(
                                     checked_toplevel,
                                     branch,
-                                    expected_tip,
+                                    expected,
                                     prompt.force,
+                                    require_merged_head,
                                     window,
                                     cx,
                                 )
@@ -669,12 +668,14 @@ impl RefsView {
         .detach();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn delete_branch_in(
         &mut self,
         toplevel: Folder,
         branch: String,
-        expected_tip: String,
+        expected: gentle_core::git::ops::BranchRefIdentity,
         force: bool,
+        require_merged_head: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -690,8 +691,13 @@ impl RefsView {
             let (result, repo) = cx
                 .background_executor()
                 .spawn(async move {
-                    let result =
-                        git::ops::delete_branch(&toplevel, &delete_branch, &expected_tip, force);
+                    let result = git::ops::delete_branch(
+                        &toplevel,
+                        &delete_branch,
+                        &expected,
+                        force,
+                        require_merged_head,
+                    );
                     let repo = git::refs_snapshot(&toplevel).map(|refs| Repo { toplevel, refs });
                     (result, repo)
                 })

@@ -147,18 +147,21 @@ impl HistoryView {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn delete_branch(
         &mut self,
+        checked_top: git::Folder,
         branch: String,
-        expected_tip: String,
+        expected: gentle_core::git::ops::BranchRefIdentity,
         force: bool,
+        require_merged_head: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.busy.is_some() {
+        if self.busy.is_some() || self.toplevel != checked_top {
             return;
         }
-        let top = self.toplevel.clone();
+        let ran = checked_top.clone();
         let done = format!(
             "{} {branch}",
             language::text(cx, "history.op.deleted_branch_prefix")
@@ -171,23 +174,42 @@ impl HistoryView {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    git::ops::delete_branch(&top, &delete_branch, &expected_tip, force)
+                    git::ops::delete_branch(
+                        &checked_top,
+                        &delete_branch,
+                        &expected,
+                        force,
+                        require_merged_head,
+                    )
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.busy = None;
+                let still_here = this.toplevel == ran;
                 match result {
                     Ok(()) => {
-                        this.outcome = Some(Outcome::Done(done));
-                        this.reload(cx);
+                        if still_here {
+                            this.outcome = Some(Outcome::Done(done));
+                            this.reload(cx);
+                        } else {
+                            cx.notify();
+                        }
                     }
                     Err(git::ops::DeleteBranchError::Changed) => {
-                        this.reload(cx);
-                        this.confirm_delete_branch(branch, window, cx);
+                        if still_here {
+                            this.reload(cx);
+                            this.confirm_delete_branch(branch, window, cx);
+                        } else {
+                            cx.notify();
+                        }
                     }
                     Err(git::ops::DeleteBranchError::Failed(error)) => {
-                        this.outcome = Some(Outcome::Failed(error));
-                        this.reload(cx);
+                        if still_here {
+                            this.outcome = Some(Outcome::Failed(error));
+                            this.reload(cx);
+                        } else {
+                            cx.notify();
+                        }
                     }
                 }
             });
@@ -205,6 +227,7 @@ impl HistoryView {
             return;
         }
         let top = self.toplevel.clone();
+        let checked_top = top.clone();
         let target = self
             .read()
             .and_then(|h| h.current.clone())
@@ -220,6 +243,10 @@ impl HistoryView {
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.busy = None;
+                if this.toplevel != checked_top {
+                    cx.notify();
+                    return;
+                }
                 let check = match check {
                     Ok(check) => check,
                     Err(error) => {
@@ -230,11 +257,16 @@ impl HistoryView {
                 };
                 cx.notify();
                 let prompt = check.prompt(&branch, &target, &|key| language::text(cx, key));
-                let expected_tip = check.tip;
+                let require_merged_head = check.requires_merged_head();
+                let expected = check.identity;
                 let this = cx.entity().downgrade();
                 window.open_alert_dialog(cx, move |alert, _, _| {
-                    let (this, branch, expected_tip) =
-                        (this.clone(), branch.clone(), expected_tip.clone());
+                    let (this, branch, expected, checked_top) = (
+                        this.clone(),
+                        branch.clone(),
+                        expected.clone(),
+                        checked_top.clone(),
+                    );
                     alert
                         .title(prompt.title.clone())
                         .description(prompt.description.clone())
@@ -242,9 +274,18 @@ impl HistoryView {
                         .ok_variant(ButtonVariant::Danger)
                         .show_cancel(true)
                         .on_ok(move |_, window, cx| {
-                            let (branch, expected_tip) = (branch.clone(), expected_tip.clone());
+                            let (branch, expected, checked_top) =
+                                (branch.clone(), expected.clone(), checked_top.clone());
                             let _ = this.update(cx, |this, cx| {
-                                this.delete_branch(branch, expected_tip, prompt.force, window, cx)
+                                this.delete_branch(
+                                    checked_top,
+                                    branch,
+                                    expected,
+                                    prompt.force,
+                                    require_merged_head,
+                                    window,
+                                    cx,
+                                )
                             });
                             true
                         })

@@ -140,7 +140,7 @@ pub fn checkout_remote(toplevel: &Folder, remote_branch: &str) -> Result<(), Str
 /// Every worktree of `toplevel`'s repository as `git worktree list` names
 /// them (the main one first), with folders as this app reads them
 /// ([`printed_path`]).
-pub(super) fn worktrees(toplevel: &Folder) -> Option<Vec<Worktree>> {
+fn worktrees(toplevel: &Folder) -> Option<Vec<Worktree>> {
     let raw = git(toplevel, &["worktree", "list", "--porcelain"])?;
     Some(
         parse_worktrees(&raw)

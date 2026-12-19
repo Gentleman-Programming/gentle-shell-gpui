@@ -462,7 +462,14 @@ mod tests {
             gentle_core::git::ops::BranchMergeState::Commits(1)
         );
         assert!(check.force());
-        super::super::ops::delete_branch(dir, &branch, &check.tip, check.force()).unwrap();
+        super::super::ops::delete_branch(
+            dir,
+            &branch,
+            &check.identity,
+            check.force(),
+            check.requires_merged_head(),
+        )
+        .unwrap();
 
         let after = history(dir, &Scope::Head, 10).unwrap();
         assert!(!after.branches.iter().any(|b| b == "dup"));
