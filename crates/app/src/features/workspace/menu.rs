@@ -5,6 +5,7 @@
 use super::tab_panel::{MultiTabMenu, TabMenu, keyed_menu_item};
 use super::*;
 use crate::shared::language;
+use gentle_core::workspaces::WorkspaceOrder;
 
 /// A context menu built and positioned by the workspace. Kept here instead
 /// of gpui-kit's `ContextMenu` so the workspace knows when any menu is open.
@@ -42,10 +43,13 @@ pub(super) struct WorkspaceRename {
 }
 
 impl Workspace {
-    /// Whether any workspace-owned popup (context menu or badge picker) is
-    /// open. Tooltips on workspaces and tabs are gated on this being false.
+    /// Whether any workspace-owned popup (context menu, badge picker, or
+    /// a machine row's launcher popover) is open. Tooltips on
+    /// workspaces and tabs are gated on this being false.
     pub(super) fn popups_open(&self) -> bool {
-        self.open_menu.is_some() || self.badge_picker.is_some()
+        self.open_menu.is_some()
+            || self.badge_picker.is_some()
+            || !self.machine_launchers_open.is_empty()
     }
 
     pub(super) fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -58,6 +62,9 @@ impl Workspace {
                 }
             }
             crate::features::browser::popover_open(menu.key, false, window, cx);
+            // With every popup gone, a leave one's occlusion swallowed is
+            // settled against where the pointer really is.
+            self.workspace_order_popups_closed(window, cx);
             cx.notify();
         }
     }
@@ -387,11 +394,36 @@ impl Workspace {
         }
     }
 
+    /// The chip's workspace rows: the workspaces it lists (the eight used
+    /// last, the current one always — `chip_workspaces`) in the order
+    /// the sidebar draws them, which the numbered shortcuts walk too, so
+    /// the chip's second entry is the workspace workspace 2 opens. Every
+    /// workspace is drawn, so each one's place in that order is known.
+    fn chip_workspaces_in_sidebar_order(&self, cx: &App) -> Vec<(usize, String)> {
+        let last_active: Vec<u64> = self.spaces.iter().map(|s| s.last_active).collect();
+        let drawn = self.drawn_sidebar_order(cx);
+        let mut place = vec![0; self.spaces.len()];
+        for (at, &index) in drawn.iter().enumerate() {
+            place[index] = at;
+        }
+        let mut names: Vec<_> = gentle_core::workspaces::chip_workspaces(
+            &last_active,
+            self.current,
+            gentle_core::workspaces::CHIP_WORKSPACES,
+        )
+        .into_iter()
+        .map(|index| (index, self.spaces[index].name.clone()))
+        .collect();
+        names.sort_by_key(|(index, _)| place[*index]);
+        names
+    }
+
     /// Primary workspace menu stays available in either placement. It lists
     /// the workspaces used most recently (the shown one always), in the
-    /// window's order; Search workspaces… reaches the rest. Then the machines
-    /// this computer reaches, each with its sessions and, when connected, a
-    /// new one: what the sidebar's Machines holds, for horizontal tabs. One
+    /// order the sidebar draws them; Search workspaces… reaches the rest. Then the machines
+    /// this computer reaches, each with its sessions in the order they are
+    /// drawn, and, when connected, a new one: what the sidebar's Machines
+    /// holds, for horizontal tabs. One
     /// item is checked: the selection the shortcuts act on.
     pub(super) fn open_workspace_selector(
         &mut self,
@@ -403,15 +435,7 @@ impl Workspace {
         let layout = self.tab_layout;
         let current = self.current;
         let compact = self.sidebar_compact;
-        let last_active: Vec<u64> = self.spaces.iter().map(|s| s.last_active).collect();
-        let names: Vec<_> = gentle_core::workspaces::chip_workspaces(
-            &last_active,
-            current,
-            gentle_core::workspaces::CHIP_WORKSPACES,
-        )
-        .into_iter()
-        .map(|index| (index, self.spaces[index].name.clone()))
-        .collect();
+        let names = self.chip_workspaces_in_sidebar_order(cx);
         let selected = self.selected_machine.clone();
         let shown = self.focused_pane().and_then(|pane| {
             let at = self
@@ -431,10 +455,13 @@ impl Workspace {
                     // This machine's sessions are the workspaces' tabs.
                     .filter(|m| gentle_core::remote_machines::in_machines(&m.saved))
                     .map(|m| {
-                        let sessions: Vec<_> = m
-                            .sessions
-                            .iter()
-                            .map(|info| {
+                        // The chip lists a machine's sessions in the order
+                        // the sidebar draws them ([`workspace_order`]).
+                        let sessions: Vec<_> = self
+                            .machine_session_order(m, cx)
+                            .into_iter()
+                            .map(|at| {
+                                let info = &m.sessions[at];
                                 let at = crate::features::remote::SessionRef {
                                     machine: m.saved.fingerprint.clone(),
                                     machine_name: m.saved.name.clone(),
@@ -868,6 +895,36 @@ impl Workspace {
         cx.notify();
     }
 
+    /// A drop while the order setting is sorted (Last activity / Recently
+    /// opened) lands in an order the sidebar isn't showing, so the drop
+    /// logic's move would name the wrong workspace: two workspaces
+    /// adjacent in the plain list read the same whether either was the
+    /// one dragged. First settle: the order the sidebar is showing — the
+    /// drawn order the freeze holds through the drag, each project
+    /// group's members together — becomes the saved order, and the
+    /// setting switches back to Manual with it
+    /// ([`Self::apply_workspace_order`] does both). Called only once
+    /// the drop is known to change something: the settle turns a
+    /// sorted order into the Manual one, so a drop that moves nothing
+    /// must reject before it. The drop logic that
+    /// follows then runs unchanged on the arrangement on screen, exactly
+    /// as under Manual. Returns each old index's new one, so the drop's
+    /// own indexes keep naming the workspaces they named; under Manual
+    /// the saved list already is the drawn one, so nothing moves and the
+    /// map is the identity.
+    fn settle_drawn_order_for_drop(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<usize> {
+        if workspace_order::choice(cx) == WorkspaceOrder::Manual {
+            return (0..self.spaces.len()).collect();
+        }
+        let shown = self.drawn_sidebar_order(cx);
+        self.apply_workspace_order(&shown, window, cx);
+        gentle_core::workspaces::workspace_index_remap(&shown)
+    }
+
     /// A workspace dropped on another's row takes that row's place and its
     /// project group (or none): it lands where it was dropped, inside or
     /// outside a group.
@@ -878,12 +935,20 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if from == to || from >= self.spaces.len() {
+        // A row dropped on itself — or a name no live workspace carries —
+        // moves nothing, and the rejection comes before the settle: a
+        // drop that changes nothing must leave a sorted order sorted,
+        // where the settle would save the drawn order and switch the
+        // setting to Manual for nothing.
+        if from == to || self.spaces.get(from).is_none() || self.spaces.get(to).is_none() {
             return;
         }
-        let Some(group) = self.spaces.get(to).map(|space| space.project_group.clone()) else {
-            return;
-        };
+        // A drop while the order is sorted first settles the order the
+        // sidebar is showing as the manual one, so the move below lands
+        // where the drop chose, on the arrangement on screen.
+        let group = self.spaces[to].project_group.clone();
+        let settled = self.settle_drawn_order_for_drop(window, cx);
+        let (from, to) = (settled[from], settled[to]);
         let drawn = self.workspace_sidebar_order();
         let (Some(from_at), Some(to_at)) = (
             drawn.iter().position(|&index| index == from),
@@ -911,13 +976,30 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The heading ungroups; a workspace with no group to leave — or a
+        // name no live workspace carries — is rejected before the
+        // settle, so a drop that changes nothing leaves a sorted order
+        // sorted instead of the settle saving the drawn order and
+        // switching the setting to Manual for nothing.
+        if self
+            .spaces
+            .get(from)
+            .is_none_or(|space| space.project_group.is_none())
+        {
+            return;
+        }
+        // A drop while the order is sorted first settles the order the
+        // sidebar is showing as the manual one, so the move below lands
+        // where the drop chose, on the arrangement on screen.
+        let settled = self.settle_drawn_order_for_drop(window, cx);
+        let Some(&from) = settled.get(from) else {
+            return;
+        };
         let drawn = self.workspace_sidebar_order();
         let Some(from_at) = drawn.iter().position(|&index| index == from) else {
             return;
         };
-        if self.spaces[from].project_group.take().is_none() {
-            return;
-        }
+        self.spaces[from].project_group = None;
         // Even the first row needs its membership change saved.
         let order = gentle_core::workspaces::reorder_drawn(&drawn, from_at, 0);
         self.apply_workspace_order(&order, window, cx);
@@ -933,25 +1015,43 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(space) = self.spaces.get(from) else {
+        // A member already ending its own group as drawn stays put: a
+        // no-op, rejected before the settle — which would save the drawn
+        // order and switch a sorted setting to Manual for a drop that
+        // changed nothing. The drawn order the check reads is the very
+        // order the settle would save, so the member it names is the same
+        // one the settled indexes would.
+        let already_member = self
+            .spaces
+            .get(from)
+            .is_some_and(|space| space.project_group.as_deref() == Some(name));
+        if already_member {
+            let drawn = self.drawn_sidebar_order(cx);
+            let last = drawn
+                .iter()
+                .rposition(|&index| self.spaces[index].project_group.as_deref() == Some(name));
+            if last == drawn.iter().position(|&index| index == from) {
+                return;
+            }
+        }
+        // A drop while the order is sorted first settles the order the
+        // sidebar is showing as the manual one, so the move below lands
+        // where the drop chose, on the arrangement on screen.
+        let settled = self.settle_drawn_order_for_drop(window, cx);
+        let Some(&from) = settled.get(from) else {
             return;
         };
-        let already_member = space.project_group.as_deref() == Some(name);
         let drawn = self.workspace_sidebar_order();
         let last = drawn
             .iter()
             .rposition(|&index| self.spaces[index].project_group.as_deref() == Some(name));
         let from_at = drawn.iter().position(|&index| index == from);
         if already_member {
-            // A member dropped on its own header reorders to the end; the last
-            // member is already there, so it stays put (a no-op keeps it from
-            // moving past the group boundary).
+            // A member dropped on its own header reorders to the end; the
+            // last member never reaches here — it stayed put above.
             let (Some(last), Some(from_at)) = (last, from_at) else {
                 return;
             };
-            if from_at == last {
-                return;
-            }
             let order = gentle_core::workspaces::reorder_drawn(&drawn, from_at, last);
             self.apply_workspace_order(&order, window, cx);
             return;
@@ -1102,7 +1202,7 @@ mod tests {
     use crate::features::workspaces::{BadgeColor, ProjectGroupStyle};
     // `super::*` brings gpui's `test` too.
     use core::prelude::v1::test;
-    use gpui_kit::TestAppContext;
+    use gpui_kit::{TestAppContext, VisualTestContext};
 
     #[::gpui::test]
     fn group_plus_reopens_an_existing_member_and_reveals_only_its_group(cx: &mut TestAppContext) {
@@ -1458,5 +1558,316 @@ mod tests {
             })
         });
         ws.read_with(&cx, |ws, _| assert!(ws.group_rename.is_none()));
+    }
+
+    /// Workspaces for the sorted drag tests, in saved order, each with its
+    /// `last_active` stamp (Last activity draws the latest first) and its
+    /// project group.
+    fn stamped(ws: &mut Workspace, spec: &[(&str, u64, Option<&str>)]) {
+        ws.spaces = spec
+            .iter()
+            .map(|&(name, stamp, group)| {
+                let mut space = Space::new(name.into(), std::env::temp_dir());
+                space.last_active = stamp;
+                space.project_group = group.map(str::to_string);
+                space
+            })
+            .collect();
+    }
+
+    /// The chip's menu lists its workspaces in the order the sidebar draws
+    /// them, which the numbered shortcuts walk: with a project group
+    /// whose members aren't adjacent in the sorted order, the chip's
+    /// second entry is the workspace workspace 2 opens, not the plain
+    /// drawn order's second one.
+    #[::gpui::test]
+    fn the_chip_menu_lists_the_sidebar_order_with_groups(cx: &mut TestAppContext) {
+        use crate::features::workspace::workspace_order;
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        if crate::features::workspace::isolate_test_homes(
+            "features::workspace::menu::tests::the_chip_menu_lists_the_sidebar_order_with_groups",
+        ) {
+            return;
+        }
+        let (ws, mut cx) = workspace_window(cx);
+        cx.update(|_, cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        ws.update(&mut cx, |ws, _| {
+            stamped(
+                ws,
+                &[("A", 3, Some("g")), ("B", 2, None), ("C", 1, Some("g"))],
+            )
+        });
+        ws.read_with(&cx, |ws, cx| {
+            // Last activity draws A, B, C; the sidebar puts g{A, C} together
+            // at A's place: A, C, B.
+            assert_eq!(ws.drawn_workspace_order(cx), vec![0, 1, 2], "A, B, C");
+            assert_eq!(ws.drawn_sidebar_order(cx), vec![0, 2, 1], "A, C, B");
+            assert_eq!(
+                ws.chip_workspaces_in_sidebar_order(cx),
+                vec![(0, "A".into()), (2, "C".into()), (1, "B".into())],
+                "the chip lists A, C, B like the sidebar"
+            );
+        });
+    }
+
+    /// A drop under a sorted order first makes the order the sidebar is
+    /// showing the saved Manual one, then the ordinary Manual move runs
+    /// on it: the workspace the drag carried lands where it was dropped,
+    /// relative to what was on screen, and nothing else moves. Without
+    /// groups: saved A, B, C with Last activity drawing B, C, A; dragging
+    /// B onto A must land C, A, B — A and B are adjacent in the saved
+    /// list, so the plain-list move reads the same for "B onto A" and
+    /// "A onto B", and a drop that guesses the dragged workspace from it
+    /// moves A instead.
+    #[::gpui::test]
+    fn a_sorted_row_drop_moves_the_dragged_workspace(cx: &mut TestAppContext) {
+        use crate::features::workspace::workspace_order;
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        if crate::features::workspace::isolate_test_homes(
+            "features::workspace::menu::tests::a_sorted_row_drop_moves_the_dragged_workspace",
+        ) {
+            return;
+        }
+        let (ws, mut cx) = workspace_window(cx);
+        cx.update(|_, cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        ws.update(&mut cx, |ws, _| {
+            stamped(ws, &[("A", 1, None), ("B", 3, None), ("C", 2, None)])
+        });
+        ws.read_with(&cx, |ws, cx| {
+            assert_eq!(ws.drawn_sidebar_order(cx), vec![1, 2, 0], "B, C, A");
+        });
+        // Drag B (saved index 1) onto A (saved index 0), as the sidebar's
+        // drop handler hands the indices over.
+        cx.update(|window, cx| ws.update(cx, |ws, cx| ws.drop_workspace_on_row(1, 0, window, cx)));
+        ws.read_with(&cx, |ws, cx| {
+            assert_eq!(
+                saved(ws),
+                [entry("C", None), entry("A", None), entry("B", None)]
+            );
+            assert_eq!(workspace_order::choice(cx), WorkspaceOrder::Manual);
+        });
+    }
+
+    /// The same with project groups: saved A(g), B, C(g), D; Last activity
+    /// draws B, D, g{C, A}. Dragging C onto B leaves the group for B's
+    /// loose row, above it: C, B, D, g{A}. C and B are adjacent in the
+    /// plain list, so a drop that guesses the dragged workspace from the
+    /// plain-list move moves B instead and leaves C in the group.
+    #[::gpui::test]
+    fn a_sorted_row_drop_with_groups_moves_the_dragged_member(cx: &mut TestAppContext) {
+        use crate::features::workspace::workspace_order;
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        if crate::features::workspace::isolate_test_homes(
+            "features::workspace::menu::tests::a_sorted_row_drop_with_groups_moves_the_dragged_member",
+        ) {
+            return;
+        }
+        let (ws, mut cx) = workspace_window(cx);
+        cx.update(|_, cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        ws.update(&mut cx, |ws, _| {
+            stamped(
+                ws,
+                &[
+                    ("A", 1, Some("g")),
+                    ("B", 4, None),
+                    ("C", 2, Some("g")),
+                    ("D", 3, None),
+                ],
+            )
+        });
+        ws.read_with(&cx, |ws, cx| {
+            assert_eq!(
+                ws.drawn_sidebar_order(cx),
+                vec![1, 3, 2, 0],
+                "B, D, g{{C, A}}"
+            );
+        });
+        // Drag C (saved index 2) onto B (saved index 1).
+        cx.update(|window, cx| ws.update(cx, |ws, cx| ws.drop_workspace_on_row(2, 1, window, cx)));
+        ws.read_with(&cx, |ws, cx| {
+            assert_eq!(
+                saved(ws),
+                [
+                    entry("C", None),
+                    entry("B", None),
+                    entry("D", None),
+                    entry("A", Some("g"))
+                ]
+            );
+            assert_eq!(workspace_order::choice(cx), WorkspaceOrder::Manual);
+        });
+    }
+
+    /// Dropping on the Workspaces heading under a sorted order: saved
+    /// A(g), B, C(g), D with Last activity drawing D, B, g{C, A}; dragging
+    /// A onto the heading leaves its group and lands first: A, D, B,
+    /// g{C} — not the saved order back, which a drop reading only the
+    /// plain list's move would keep.
+    #[::gpui::test]
+    fn a_sorted_section_drop_ungroups_the_dragged_workspace(cx: &mut TestAppContext) {
+        use crate::features::workspace::workspace_order;
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        if crate::features::workspace::isolate_test_homes(
+            "features::workspace::menu::tests::a_sorted_section_drop_ungroups_the_dragged_workspace",
+        ) {
+            return;
+        }
+        let (ws, mut cx) = workspace_window(cx);
+        cx.update(|_, cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        ws.update(&mut cx, |ws, _| {
+            stamped(
+                ws,
+                &[
+                    ("A", 1, Some("g")),
+                    ("B", 3, None),
+                    ("C", 2, Some("g")),
+                    ("D", 4, None),
+                ],
+            )
+        });
+        ws.read_with(&cx, |ws, cx| {
+            assert_eq!(
+                ws.drawn_sidebar_order(cx),
+                vec![3, 1, 2, 0],
+                "D, B, g{{C, A}}"
+            );
+        });
+        // Drag A (saved index 0) onto the Workspaces heading.
+        cx.update(|window, cx| ws.update(cx, |ws, cx| ws.drop_workspace_on_section(0, window, cx)));
+        ws.read_with(&cx, |ws, cx| {
+            assert_eq!(
+                saved(ws),
+                [
+                    entry("A", None),
+                    entry("D", None),
+                    entry("B", None),
+                    entry("C", Some("g"))
+                ]
+            );
+            assert_eq!(workspace_order::choice(cx), WorkspaceOrder::Manual);
+        });
+    }
+
+    /// Dropping on a group's header under a sorted order: saved A, B(g),
+    /// C, D(g) with Last activity drawing C, g{D, B}, A; dragging C onto
+    /// the header joins it as the group's last drawn member — g{D, B, C},
+    /// A — keeping the members' on-screen order, where a drop reading
+    /// only the plain list's move keeps their saved one instead.
+    #[::gpui::test]
+    fn a_sorted_group_drop_joins_as_the_last_drawn_member(cx: &mut TestAppContext) {
+        use crate::features::workspace::workspace_order;
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        if crate::features::workspace::isolate_test_homes(
+            "features::workspace::menu::tests::a_sorted_group_drop_joins_as_the_last_drawn_member",
+        ) {
+            return;
+        }
+        let (ws, mut cx) = workspace_window(cx);
+        cx.update(|_, cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        ws.update(&mut cx, |ws, _| {
+            stamped(
+                ws,
+                &[
+                    ("A", 2, None),
+                    ("B", 1, Some("g")),
+                    ("C", 4, None),
+                    ("D", 3, Some("g")),
+                ],
+            )
+        });
+        ws.read_with(&cx, |ws, cx| {
+            assert_eq!(
+                ws.drawn_sidebar_order(cx),
+                vec![2, 3, 1, 0],
+                "C, g{{D, B}}, A"
+            );
+        });
+        // Drag C (saved index 2) onto g's header.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| ws.drop_workspace_on_group(2, "g", window, cx))
+        });
+        ws.read_with(&cx, |ws, cx| {
+            assert_eq!(
+                saved(ws),
+                [
+                    entry("D", Some("g")),
+                    entry("B", Some("g")),
+                    entry("C", Some("g")),
+                    entry("A", None)
+                ]
+            );
+            assert_eq!(workspace_order::choice(cx), WorkspaceOrder::Manual);
+        });
+    }
+
+    /// A drop that changes nothing must leave a sorted order sorted: the
+    /// settle that makes the drawn order the saved Manual one runs only
+    /// once the drop is known to move something. A row dropped on itself,
+    /// an ungrouped workspace dropped on the Workspaces heading and a
+    /// group's last drawn member dropped on its own header each change
+    /// nothing, so the setting, the saved order and the memberships stay
+    /// exactly as they were — where a settle first would have saved the
+    /// drawn order and silently switched the setting to Manual.
+    #[::gpui::test]
+    fn no_op_drops_keep_a_sorted_order_sorted(cx: &mut TestAppContext) {
+        use crate::features::workspace::workspace_order;
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        if crate::features::workspace::isolate_test_homes(
+            "features::workspace::menu::tests::no_op_drops_keep_a_sorted_order_sorted",
+        ) {
+            return;
+        }
+        let (ws, mut cx) = workspace_window(cx);
+        cx.update(|_, cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity)));
+        // Saved A, B, C(g), D(g) with Last activity drawing B, g{D, C}, A.
+        ws.update(&mut cx, |ws, _| {
+            stamped(
+                ws,
+                &[
+                    ("A", 1, None),
+                    ("B", 4, None),
+                    ("C", 2, Some("g")),
+                    ("D", 3, Some("g")),
+                ],
+            )
+        });
+        ws.read_with(&cx, |ws, cx| {
+            assert_eq!(
+                ws.drawn_sidebar_order(cx),
+                vec![1, 3, 2, 0],
+                "B, g{{D, C}}, A"
+            );
+        });
+        let unchanged = |cx: &VisualTestContext| {
+            ws.read_with(cx, |ws, cx| {
+                assert_eq!(
+                    saved(ws),
+                    [
+                        entry("A", None),
+                        entry("B", None),
+                        entry("C", Some("g")),
+                        entry("D", Some("g"))
+                    ]
+                );
+                assert_eq!(workspace_order::choice(cx), WorkspaceOrder::Activity);
+            });
+        };
+        // A row dropped on itself moves nowhere.
+        cx.update(|window, cx| ws.update(cx, |ws, cx| ws.drop_workspace_on_row(1, 1, window, cx)));
+        unchanged(&cx);
+        // B has no group to leave: the Workspaces heading rejects it.
+        cx.update(|window, cx| ws.update(cx, |ws, cx| ws.drop_workspace_on_section(1, window, cx)));
+        unchanged(&cx);
+        // C already ends g as drawn: its own header keeps it there.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| ws.drop_workspace_on_group(2, "g", window, cx))
+        });
+        unchanged(&cx);
     }
 }

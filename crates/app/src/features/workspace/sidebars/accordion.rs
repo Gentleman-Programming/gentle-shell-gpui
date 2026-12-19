@@ -17,7 +17,10 @@ use crate::shared::language;
 use gpui_kit::component::scroll::ScrollableElement as _;
 
 impl Workspace {
-    pub(in super::super) fn render_accordion_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(in super::super) fn render_accordion_sidebar(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let searching = self.searching(cx);
         let mut list = v_flex()
             .id("accordion-list")
@@ -37,13 +40,16 @@ impl Workspace {
         for space in &mut spaces {
             space.tabs = self.accordion_tab_count(space.index, cx);
         }
-        let sections = self.sidebar_project_sections();
+        let sections = self.sidebar_project_sections(cx);
         for section in &sections {
             let members = self.section_members(section, searching);
             let rows = members
                 .iter()
                 .filter_map(|&index| {
-                    let space = &spaces[index];
+                    // `spaces` is drawn order ([`Self::sidebar_spaces`]),
+                    // not indexed by workspace: find the drawn entry for
+                    // `index`.
+                    let space = spaces.iter().find(|entry| entry.index == index)?;
                     let tabs = self.accordion_tabs(index, cx);
                     let named = space.name.to_lowercase().contains(&query);
                     let sessions: Vec<&Detached> = detached
@@ -128,6 +134,16 @@ impl Workspace {
                 0.,
             ));
         }
+        // No Machines section drew, so no machine row's + did either:
+        // any open launcher is stale — its trigger stopped rendering
+        // without a close to announce — so the set is retained against
+        // nothing this frame, releasing the freeze it holds
+        // ([`Self::machine_launchers_prune`]). The canvas watches from
+        // the non-scrolling wrapper: a child of the scrolling list
+        // counts into its content even absolute, scrolling it by its
+        // own padding the moment it draws. With nothing open it does
+        // not draw at all: nothing to retain, no per-frame work.
+        let no_machines = machines.is_none();
         list = list.children(elsewhere).children(bots).children(machines);
         v_flex()
             .size_full()
@@ -141,6 +157,10 @@ impl Workspace {
                     .flex()
                     .flex_col()
                     .child(list)
+                    .when(
+                        no_machines && !self.machine_launchers_open.is_empty(),
+                        |d| d.child(self.machine_launchers_prune(Vec::new(), cx)),
+                    )
                     .vertical_scrollbar(&self.tab_list.scroll),
             )
             .child(self.new_tab_tiles(("sidebar-add-agent", "sidebar-add-terminal"), cx))

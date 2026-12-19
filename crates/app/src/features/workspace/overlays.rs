@@ -57,13 +57,14 @@ impl Workspace {
             .active_session()
             .map(|t| t.read(cx).commands())
             .unwrap_or_default();
-        let workspaces = self.workspace_rows();
+        let workspaces = self.workspace_rows(cx);
         let input = PaletteInput {
             tabs: self.palette_tabs(cx),
             commands,
             workspaces,
             recent: self.recent_folders_without_workspace(),
             root: self.root(),
+            create_root: self.active_cwd(cx),
             category,
             tab_layout: self.tab_layout,
             browser_card,
@@ -76,6 +77,10 @@ impl Workspace {
                 PaletteEvent::Close => this.close_overlay(window, cx),
                 PaletteEvent::Run(PaletteAction::RenameWorkspace { index, name }) => {
                     // Renaming happens in place; the switcher stays open.
+                    // The workspace makes the name unique when another one
+                    // has it (`beta` → `alpha` commits `alpha 2`), and
+                    // `rename_workspace` tells the open switcher the
+                    // committed name — as it does for every other rename.
                     this.rename_workspace(*index, name.clone(), cx);
                 }
                 PaletteEvent::Run(action) => {
@@ -87,20 +92,36 @@ impl Workspace {
         self.show_overlay(Overlay::Palette(view), subscription, window, cx);
     }
 
-    /// Every workspace as the switcher lists it, in the order the sidebar
-    /// draws them, with what its agents do.
-    pub(super) fn workspace_rows(&self) -> Vec<WorkspaceRow> {
-        self.workspace_sidebar_order()
+    /// Every workspace as the switcher lists it, with what its agents do,
+    /// in the order they are drawn ([`workspace_order`]).
+    pub(super) fn workspace_rows(&self, cx: &App) -> Vec<WorkspaceRow> {
+        self.drawn_sidebar_order(cx)
             .into_iter()
-            .map(|index| (index, &self.spaces[index]))
-            .map(|(index, space)| WorkspaceRow {
-                index,
-                name: space.name.clone(),
-                tabs: space.tabs.len(),
-                current: index == self.current,
-                activity: self.space_activity(space),
+            .map(|index| {
+                let space = &self.spaces[index];
+                WorkspaceRow {
+                    id: space.id,
+                    index,
+                    name: space.name.clone(),
+                    tabs: space.tabs.len(),
+                    current: index == self.current,
+                    activity: self.space_activity(space),
+                }
             })
             .collect()
+    }
+
+    /// An open switcher re-lists the workspaces as they are now: whatever
+    /// changed them behind the switcher — a workspace created or deleted
+    /// (the CLI's `gsd workspace create` / `remove --force`, a last tab
+    /// closing its workspace) or an agent's activity — merges by each
+    /// workspace's id, so the rows keep their places and the highlight
+    /// its workspace.
+    pub(super) fn refresh_open_switcher(&mut self, cx: &mut Context<Self>) {
+        if let Some((Overlay::Palette(view), _)) = &self.overlay {
+            let (view, rows) = (view.clone(), self.workspace_rows(cx));
+            view.update(cx, |view, cx| view.set_workspaces(rows, cx));
+        }
     }
 
     /// Lists keymap file problems (one line each) among the notifications and
@@ -336,8 +357,7 @@ impl Workspace {
             PaletteAction::DeleteWorkspace(index) => {
                 self.confirm_delete_workspace(index, window, cx)
             }
-            PaletteAction::CreateWorkspace { name } => {
-                let root = self.active_cwd(cx);
+            PaletteAction::CreateWorkspace { name, root } => {
                 self.create_workspace(Some(name), root, window, cx);
             }
             PaletteAction::OpenFolder(folder) => self.show_folder(folder, window, cx),

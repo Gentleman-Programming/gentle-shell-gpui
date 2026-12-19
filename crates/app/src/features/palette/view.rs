@@ -69,11 +69,12 @@ impl PaletteView {
         let pending = row.pending;
         let selected = i == self.selected && !pending;
         let action = row.action.clone();
-        let renaming = self
-            .renaming
-            .as_ref()
-            .filter(|(index, _)| Some(*index) == row.workspace)
-            .map(|(_, state)| state.clone());
+        let renaming = self.renaming.as_ref().and_then(|(id, state)| {
+            row.workspace
+                .and_then(|index| self.workspaces.iter().find(|w| w.index == index))
+                .filter(|w| w.id == *id)
+                .map(|_| state.clone())
+        });
         let activity = row
             .workspace
             .and_then(|index| self.workspaces.iter().find(|w| w.index == index))
@@ -305,7 +306,13 @@ fn activity_badge(activity: Activity, cx: &App) -> Option<Div> {
 }
 
 impl Render for PaletteView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A change behind the switcher cancelled an inline rename and the
+        // field that held the keyboard, with no Window at hand to take it
+        // back: the next render — this one — gives it to the search field.
+        if self.refocus_pending {
+            self.refocus(window, cx);
+        }
         let empty = self.rows.is_empty();
         let mut list = v_flex()
             .id("palette-list")

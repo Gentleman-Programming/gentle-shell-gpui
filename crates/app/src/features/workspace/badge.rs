@@ -372,7 +372,13 @@ pub(super) fn workspace_avatar(mark: &Mark) -> Div {
 }
 
 impl Workspace {
-    /// Open the badge picker for workspace `index` at `position`.
+    /// Open the badge picker for `target` at `position`. The
+    /// picker is opened before the menu closes, so the two popups hand
+    /// over without a moment of no occluder: a leave the menu's
+    /// occlusion reported stays held through the handover (the picker
+    /// occludes the panel just the same) instead of being settled —
+    /// wrongly — with the pointer inside the panel, where no hover ever
+    /// reports it again.
     pub(super) fn open_badge_picker(
         &mut self,
         target: BadgeTarget,
@@ -380,15 +386,18 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.close_menu(window, cx);
         self.badge_picker = Some((target, position));
         crate::features::browser::popover_open("workspace-badge", true, window, cx);
+        self.close_menu(window, cx);
         cx.notify();
     }
 
     pub(super) fn close_badge_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.badge_picker.take().is_some() {
             crate::features::browser::popover_open("workspace-badge", false, window, cx);
+            // With every popup gone, a leave one's occlusion swallowed is
+            // settled against where the pointer really is.
+            self.workspace_order_popups_closed(window, cx);
             cx.notify();
         }
     }
