@@ -1442,11 +1442,17 @@ impl SessionView {
                 // The Esc that stops the turn resolves a folded question too, as
                 // Esc resolved the question before it could stop the turn: the
                 // turn's stop ends the question in Pi without a per-question
-                // completion coming back.
-                if self.dialog_minimized() {
-                    self.answer_dialog(UiAnswer::Cancelled, window, cx);
-                }
-                self.stop_and_send_queued(cx);
+                // completion coming back. Only a turn's question, and only once
+                // the abort is answered: an earlier answer would let the waiting
+                // extension go on inside a turn that still runs, and stopping
+                // a `!command` alone ends no question.
+                let folded = self
+                    .extension
+                    .dialogs
+                    .front()
+                    .filter(|_| self.dialog_minimized() && self.busy())
+                    .map(|dialog| dialog.id.clone());
+                self.stop_then(true, folded, cx);
             }
             Outcome::Hint => {
                 self.live.close_hints += 1;

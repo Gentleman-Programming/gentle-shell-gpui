@@ -1463,16 +1463,24 @@ impl SessionView {
     /// come out of the queue and wait in the composer, unsent, ahead of the
     /// draft, as Pi's own Esc puts them back.
     pub(super) fn stop(&mut self, cx: &mut Context<Self>) {
-        self.stop_then(false, cx);
+        self.stop_then(false, None, cx);
     }
 
     /// [`Self::stop`], but the queued messages go as a new prompt once the
     /// turn has stopped: Esc twice, to interrupt the agent with them.
     pub(super) fn stop_and_send_queued(&mut self, cx: &mut Context<Self>) {
-        self.stop_then(true, cx);
+        self.stop_then(true, None, cx);
     }
 
-    fn stop_then(&mut self, send_queued: bool, cx: &mut Context<Self>) {
+    /// Stop, sending the queued messages after it when `send_queued`; a
+    /// `cancel` dialog still waiting is cancelled once the turn's abort is
+    /// answered, never before it.
+    pub(super) fn stop_then(
+        &mut self,
+        send_queued: bool,
+        cancel: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         if self.transcript.shells_running() {
             self.request(json!({"type": "abort_bash"}), cx, |this, result, _| {
                 this.report(result);
@@ -1491,6 +1499,11 @@ impl SessionView {
                     let queued = result.map(|data| queued_text(&data)).unwrap_or_default();
                     this.request(json!({"type": "abort"}), cx, move |this, result, cx| {
                         let stopped = this.report(result).is_some();
+                        if stopped && let Some(id) = cancel {
+                            this.in_window(cx, move |this, window, cx| {
+                                this.cancel_dialog(&id, window, cx);
+                            });
+                        }
                         if queued.is_empty() {
                             return;
                         }

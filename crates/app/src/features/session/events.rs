@@ -733,6 +733,14 @@ impl SessionView {
         self.answer_dialog_at(0, answer, window, cx);
     }
 
+    /// Cancel the dialog `id` if it still waits; one already answered or
+    /// gone is left alone.
+    pub(super) fn cancel_dialog(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self.extension.dialogs.iter().position(|d| d.id == id) {
+            self.answer_dialog_at(index, UiAnswer::Cancelled, window, cx);
+        }
+    }
+
     fn answer_dialog_at(
         &mut self,
         index: usize,

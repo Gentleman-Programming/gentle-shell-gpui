@@ -9201,8 +9201,10 @@ fn escape_still_cancels_a_question_left_open(cx: &mut TestAppContext) {
 }
 
 /// A folded question still waits after the first Esc that arms the stop; the
-/// second Esc, which stops the running turn, resolves it: Pi ends the
-/// question with the turn and sends no completion of its own for it.
+/// second Esc, which stops the running turn, resolves it once the turn's
+/// abort is answered: Pi ends the question with the turn and sends no
+/// completion of its own for it, and an answer sent before the abort would
+/// let the waiting extension go on inside a turn that still runs.
 #[gpui::test]
 fn the_escape_that_stops_the_turn_resolves_a_minimized_question(cx: &mut TestAppContext) {
     let (view, cx) = tab_with_question_keys(cx);
@@ -9240,16 +9242,27 @@ fn the_escape_that_stops_the_turn_resolves_a_minimized_question(cx: &mut TestApp
         "the second Esc stops the turn"
     );
     assert!(
-        !view.read_with(cx, |view, _| view.needs_you()),
-        "and resolves the folded question"
+        view.read_with(cx, |view, _| view.needs_you()),
+        "the folded question waits for the turn's abort to be answered"
     );
-    assert!(!drawn(cx, "dialog-strip"));
-    assert!(!drawn(cx, "extension-dialog"));
 
     #[cfg(unix)]
     {
         backend.settle(&view, cx, |read| read.iter().any(|kind| kind == "abort"));
         backend.settle(&view, cx, |_| true);
+        assert!(
+            !view.read_with(cx, |view, _| view.needs_you()),
+            "the answered abort resolves the folded question"
+        );
+        assert!(!drawn(cx, "dialog-strip"));
+        assert!(!drawn(cx, "extension-dialog"));
+        let read = backend.read();
+        let abort = read.iter().position(|kind| kind == "abort");
+        let cancel = read.iter().position(|kind| kind == "extension_ui_response");
+        assert!(
+            abort.is_some() && cancel.is_some() && abort < cancel,
+            "the question is cancelled after the abort, never before: {read:?}"
+        );
         let commands = read_commands(&backend);
         backend.stop(&view, cx);
         let prompt = commands.iter().find(|c| c["type"] == "prompt");
@@ -9259,6 +9272,29 @@ fn the_escape_that_stops_the_turn_resolves_a_minimized_question(cx: &mut TestApp
             "the queued message is still sent: {commands:?}"
         );
     }
+}
+
+/// The double Esc that stops only a `!command` (no turn runs) leaves a
+/// folded question waiting: it belongs to no turn the stop ends.
+#[gpui::test]
+fn the_escape_that_stops_only_a_shell_leaves_a_minimized_question(cx: &mut TestAppContext) {
+    let (view, cx) = tab_with_question_keys(cx);
+    view.update(cx, |view, cx| {
+        view.transcript.start_shell("!build".into());
+        view.sync_view(cx);
+    });
+    show_select(&view, cx, "Pick one".into(), &["First", "Second"]);
+    cx.simulate_keystrokes("ctrl-shift-m");
+    assert!(drawn(cx, "dialog-strip"));
+    assert!(view.read_with(cx, |view, _| view.stoppable() && !view.busy()));
+
+    press_escape(cx);
+    press_escape(cx);
+    assert!(
+        view.read_with(cx, |view, _| view.needs_you()),
+        "the question still waits"
+    );
+    assert!(drawn(cx, "dialog-strip"));
 }
 
 /// Minimize sits in the card's top-right corner, not beside the middle of
