@@ -745,6 +745,8 @@
   "settings.agents.background.applied_unchanged": "Gentle Shell lo aplicó; lo que decide aquí no cambió.",
   "settings.agents.background.applied_by_shell": "Gentle Shell lo aplicó; su reporte está en 🔔. Los helpers que se lancen de ahora en más lo usan.",
   "settings.agents.background.not_changed": "Sin cambios:",
+  "settings.agents.background.confirm_heading": "Confirma el cambio",
+  "settings.agents.background.confirm_below": "Confirma abajo",
   "settings.agents.background.cancel": "Cancelar",
   "settings.agents.background.turn_on": "Activar",
   "settings.agents.background.turn_off": "Desactivar",
