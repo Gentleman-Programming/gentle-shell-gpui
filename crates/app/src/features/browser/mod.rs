@@ -514,10 +514,6 @@ pub const CONTEXT: &str = "BrowserCard";
 actions!(browser, [RestoreCard]);
 
 pub enum BrowserEvent {
-    /// A web address typed in a blank card's field or over a page's header
-    /// address; the workspace resolves duplicates (a card already showing
-    /// it is shown instead).
-    OpenAddress(String),
     /// The card's − button: send it to the instance tray.
     Hide,
     /// The card's X button: close it, page and all (as the tray's X).
@@ -766,7 +762,7 @@ impl BrowserPanel {
                 return;
             }
             if let Some(url) = address_url(&input.read(cx).value()) {
-                cx.emit(BrowserEvent::OpenAddress(url));
+                this.navigate(url, None, cx);
             } else if let Some(field) = &mut this.address_field {
                 field.invalid = true;
                 cx.notify();
@@ -833,11 +829,6 @@ impl BrowserPanel {
         self.responsive_floating = false;
         self.responsive_suspended = false;
         cx.notify();
-    }
-
-    /// Whether its pane is zoomed over the others.
-    pub(crate) fn pane_zoomed(&self) -> bool {
-        self.pane_zoomed
     }
 
     pub(crate) fn set_pane_zoomed(&mut self, zoomed: bool, cx: &mut Context<Self>) {
@@ -1000,7 +991,7 @@ impl BrowserPanel {
                         if url == this.url {
                             this.reload(cx);
                         } else {
-                            cx.emit(BrowserEvent::OpenAddress(url));
+                            this.navigate(url, None, cx);
                         }
                     }
                     None => {

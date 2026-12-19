@@ -114,7 +114,8 @@ impl Workspace {
     // ── Opening ─────────────────────────────────────────────────────────────
 
     /// The card already showing `url` ([`same_page`]), whoever opened it:
-    /// one page never gets two cards.
+    /// what agents and notices open never gets a second card. An address
+    /// the user types loads in its own card, even if another shows it (#1401).
     fn stage_for(&self, url: &str, cx: &App) -> Option<(u64, Entity<BrowserPanel>)> {
         self.stages
             .iter()
@@ -279,29 +280,6 @@ impl Workspace {
                 window,
                 move |this, panel: &Entity<BrowserPanel>, event: &BrowserEvent, window, cx| {
                     match event {
-                        BrowserEvent::OpenAddress(url) => match this.stage_for(url, cx) {
-                            // Another card shows it: a blank card gives way,
-                            // a page keeps its own.
-                            Some((existing, _)) if existing != id => {
-                                if panel.read(cx).url().is_empty() {
-                                    this.remove_stage(id, window, cx);
-                                } else {
-                                    // A maximized or zoomed card would keep
-                                    // hiding the one it asked for.
-                                    panel.update(cx, |panel, cx| panel.restore(cx));
-                                    if panel.read(cx).pane_zoomed()
-                                        && let Some(pane) = panel.read(cx).pane()
-                                    {
-                                        this.focus_pane(pane, window, cx);
-                                        this.toggle_pane_zoom(window, cx);
-                                    }
-                                }
-                                this.set_stage_shown(existing, true, window, cx);
-                            }
-                            _ => {
-                                panel.update(cx, |panel, cx| panel.navigate(url.clone(), None, cx))
-                            }
-                        },
                         BrowserEvent::ZoomPane => {
                             if let Some(pane) = panel.read(cx).pane() {
                                 this.focus_pane(pane, window, cx);
@@ -1925,10 +1903,10 @@ mod tests {
         });
     }
 
-    /// The header's address of a page already open in another card shows
-    /// that card: this one keeps its own page, and no page gets two cards.
+    /// The header's address of a page already open in another card loads
+    /// in this card (#1401): the user asked for a second page on that URL.
     #[gpui::test]
-    fn header_address_of_an_open_page_shows_its_card(cx: &mut TestAppContext) {
+    fn header_address_of_an_open_page_loads_in_this_card(cx: &mut TestAppContext) {
         let (ws, mut cx) = workspace_window(cx);
         ws.update_in(&mut cx, |w, window, cx| {
             w.open_web("https://example.com/docs".into(), None, false, window, cx);
@@ -1942,34 +1920,16 @@ mod tests {
         ws.read_with(&cx, |w, cx| {
             assert_eq!(w.stages.len(), 2);
             assert_eq!(w.stages[0].panel.read(cx).url(), "https://example.com/docs");
-            assert!(w.stages[0].shown);
-            assert_eq!(w.stages[1].panel.read(cx).url(), CANVAS);
+            assert!(!w.stages[0].shown);
+            assert_eq!(w.stages[1].panel.read(cx).url(), "https://example.com/docs");
             assert!(w.stages[1].shown);
         });
     }
 
+    /// A blank card loads an address another card already shows (#1401);
+    /// the other cards keep what they had.
     #[gpui::test]
-    fn a_maximized_card_gives_way_to_the_page_it_asked_for(cx: &mut TestAppContext) {
-        let (ws, mut cx) = workspace_window(cx);
-        ws.update_in(&mut cx, |w, window, cx| {
-            w.open_web("https://example.com/docs".into(), None, false, window, cx);
-            w.open_web(CANVAS.into(), None, true, window, cx);
-            let source = w.stages[1].panel.clone();
-            source.update(cx, |panel, cx| panel.maximize(window, cx));
-        });
-        click(&mut cx, "browser-address");
-        cx.simulate_input("example.com/docs");
-        cx.simulate_keystrokes("enter");
-        cx.run_until_parked();
-        ws.read_with(&cx, |w, cx| {
-            assert!(w.stages[0].shown);
-            assert!(!w.stages[1].panel.read(cx).is_maximized());
-            assert_eq!(w.stages[1].panel.read(cx).url(), CANVAS);
-        });
-    }
-
-    #[gpui::test]
-    fn matching_address_shows_existing_page_and_closes_only_its_blank(cx: &mut TestAppContext) {
+    fn a_blank_card_loads_an_address_already_open(cx: &mut TestAppContext) {
         let (ws, mut cx) = workspace_window(cx);
         ws.update_in(&mut cx, |w, window, cx| {
             w.open_web(CANVAS.into(), None, false, window, cx)
@@ -1979,11 +1939,17 @@ mod tests {
         assert_eq!(ws.read_with(&cx, |w, _| w.stages.len()), 3);
         cx.simulate_input(CANVAS.trim_end_matches('/'));
         cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
         ws.read_with(&cx, |w, cx| {
-            assert_eq!(w.stages.len(), 2);
-            assert!(w.stages[0].shown);
+            assert_eq!(w.stages.len(), 3);
+            assert!(!w.stages[0].shown);
             assert_eq!(w.stages[0].panel.read(cx).url(), CANVAS);
             assert_eq!(w.stages[1].panel.read(cx).url(), "");
+            assert!(w.stages[2].shown);
+            assert_eq!(
+                w.stages[2].panel.read(cx).url(),
+                CANVAS.trim_end_matches('/')
+            );
         });
     }
 
@@ -3382,6 +3348,22 @@ mod tests {
             assert!(panel.is_driven());
             assert_eq!(panel.name(), Some("gentle-design"));
             assert!(workspace.opened_outside.is_empty());
+        });
+    }
+
+    /// `gentle-browser open --name` finds its page again by name: a second
+    /// open with that name reuses the card instead of adding one.
+    #[gpui::test]
+    fn a_named_open_reuses_its_card(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, window, cx| {
+            for _ in 0..2 {
+                let (reply, _answer) = std::sync::mpsc::channel();
+                let op = serde_json::json!({"op": "open", "url": CANVAS, "name": "docs"});
+                workspace.update(cx, |w, cx| w.browser_request(op, reply, window, cx));
+            }
+            let workspace = workspace.read(cx);
+            assert_eq!(workspace.stages.len(), 1);
+            assert_eq!(workspace.stages[0].panel.read(cx).name(), Some("docs"));
         });
     }
 

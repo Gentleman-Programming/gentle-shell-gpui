@@ -596,7 +596,7 @@ The in-app browser is not only for Gentle Design. `gentle-open <url>` is a shim 
 
 <br>
 
-A loopback dev-server URL printed by a shell tool (`http://localhost:5173`, `127.0.0.1`, `[::1]`) goes to the tray too. `/web <url>` from the composer shows the card at once. **Each different URL gets its own card**; the same URL reuses it. Web and device cards tile side by side (the hybrid web + mobile case), and the design canvas keeps its own card too. Public URLs need the explicit tool.
+A loopback dev-server URL printed by a shell tool (`http://localhost:5173`, `127.0.0.1`, `[::1]`) goes to the tray too. `/web <url>` from the composer shows the card at once. **Each different URL gets its own card**; the same URL reuses it. An address you type in a card's own address field loads in that card, even if another card shows it. Web and device cards tile side by side (the hybrid web + mobile case), and the design canvas keeps its own card too. Public URLs need the explicit tool.
 
 To reorder pages in the browser dock, drag the grip at the left of a card’s header onto another card’s header. The page moves to that spot without reloading. The Pages tray stays in creation order.
 
