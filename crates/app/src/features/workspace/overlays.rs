@@ -1921,6 +1921,7 @@ mod tests {
                 host: "127.0.0.1".into(),
                 port: 1,
                 fingerprint: "SHA256:studio".into(),
+                default_folder: None,
             };
             let (follower, _follower_peer) = relay_pair();
             let at = SessionRef {

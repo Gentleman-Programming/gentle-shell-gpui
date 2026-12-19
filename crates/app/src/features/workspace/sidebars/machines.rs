@@ -581,6 +581,7 @@ impl Workspace {
             )
             .when(can_start, |d| {
                 let fingerprint = saved.fingerprint.clone();
+                let default_folder = saved.default_folder.clone();
                 let weak = cx.entity().downgrade();
                 d.child(
                     div()
@@ -610,6 +611,7 @@ impl Workspace {
                                     let (agent, terminal) = (weak.clone(), weak.clone());
                                     let (agent_machine, shell_machine) =
                                         (fingerprint.clone(), fingerprint.clone());
+                                    let agent_folder = default_folder.clone();
                                     menu.min_w(rems(260. / 16.).to_pixels(window.rem_size()))
                                         .item(
                                             item(
@@ -646,11 +648,25 @@ impl Workspace {
                                             item(
                                                 IconName::Bot,
                                                 "workspace.pane_kind.agent",
-                                                "workspace.machines.agent_folder",
+                                                if agent_folder.is_some() {
+                                                    "workspace.machines.agent_folder_default"
+                                                } else {
+                                                    "workspace.machines.agent_folder"
+                                                },
                                             )
                                             .on_click(
                                                 move |_, window, cx| {
                                                     let _ = agent.update(cx, |this, cx| {
+                                                        // A default folder set for this machine:
+                                                        // start there without asking for one.
+                                                        if let Some(folder) = &agent_folder {
+                                                            let _ = remote::open_session(
+                                                                &agent_machine,
+                                                                folder,
+                                                                cx,
+                                                            );
+                                                            return;
+                                                        }
                                                         this.open_remote_explorer(
                                                             agent_machine.clone(),
                                                             None,
@@ -1291,6 +1307,7 @@ pub(super) mod launcher_tests {
             host: "127.0.0.1".into(),
             port: 1,
             fingerprint: format!("SHA256:{name}"),
+            default_folder: None,
         };
         let (studio, old) = (paired("studio"), paired("old"));
         let mut app = SessionInfo::named("s1", "app");
@@ -1673,6 +1690,7 @@ pub(super) mod launcher_tests {
             host: "127.0.0.1".into(),
             port: 1,
             fingerprint: "SHA256:studio".into(),
+            default_folder: None,
         };
         let hello = serde_json::json!({"type":"hello", "version":1, "terminalSessions":true});
         let (follower, follower_peer) = relay_pair();
@@ -1840,6 +1858,7 @@ pub(super) mod launcher_tests {
                 host: "127.0.0.1".into(),
                 port: 1,
                 fingerprint: format!("SHA256:studio-{engram}"),
+                default_folder: None,
             };
             let hello = serde_json::json!({"type":"hello", "version":1,
                 "terminalSessions":true, "exec":true, "engram":engram, "files":true});
@@ -1930,6 +1949,7 @@ pub(super) mod launcher_tests {
             host: "127.0.0.1".into(),
             port: 1,
             fingerprint: "SHA256:studio-cd".into(),
+            default_folder: None,
         };
         let hello = json!({"type":"hello", "version":1,
             "terminalSessions":true, "exec":true, "engram":true, "files":true});
@@ -2074,6 +2094,7 @@ pub(super) mod launcher_tests {
             host: "127.0.0.1".into(),
             port: 1,
             fingerprint: "SHA256:studio-backoff".into(),
+            default_folder: None,
         };
         let hello = json!({"type":"hello", "version":1, "terminalSessions":true, "exec":true});
         let (follower, _peer) = relay_pair();
@@ -2192,6 +2213,7 @@ pub(super) mod launcher_tests {
             host: "127.0.0.1".into(),
             port: 1,
             fingerprint: "SHA256:box".into(),
+            default_folder: None,
         };
         let (box_follower, _box_peer) = relay_pair();
         let (desktop, _shell) = relay_pair();
@@ -2282,6 +2304,7 @@ pub(super) mod launcher_tests {
             host: "127.0.0.1".into(),
             port: 1,
             fingerprint: "SHA256:old".into(),
+            default_folder: None,
         };
         let (old_follower, _old_peer) = relay_pair();
         cx.update(|_, cx| {
@@ -2361,6 +2384,7 @@ pub(super) mod launcher_tests {
             host: "127.0.0.1".into(),
             port: 1,
             fingerprint: "SHA256:old".into(),
+            default_folder: None,
         };
         let (old_follower, _old_peer) = relay_pair();
         cx.update(|_, cx| {
@@ -2563,6 +2587,7 @@ pub(super) mod launcher_tests {
             host: "127.0.0.1".into(),
             port: 1,
             fingerprint: "ssh://me@studio".into(),
+            default_folder: None,
         };
         let (desktop, _relay) = relay_pair();
         cx.update(|window, cx| {
@@ -3342,6 +3367,7 @@ mod tests {
             host: "127.0.0.1".into(),
             port: 1,
             fingerprint: "SHA256:mac".into(),
+            default_folder: None,
         };
         let at = SessionRef {
             machine: saved.fingerprint.clone(),

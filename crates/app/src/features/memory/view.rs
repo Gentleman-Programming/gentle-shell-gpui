@@ -1150,6 +1150,7 @@ mod tests {
                     host: "127.0.0.1".into(),
                     port: 1,
                     fingerprint: "SHA256:far".into(),
+                    default_folder: None,
                 },
                 ours,
                 &serde_json::json!({"type": "hello", "version": 1, "engram": true}),
