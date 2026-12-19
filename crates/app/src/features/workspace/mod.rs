@@ -669,9 +669,9 @@ pub struct Workspace {
     /// open opens a tab, one open only once.
     canvas_outside: gentle_core::web_browsers::OutsideCanvas,
     /// The docked browser column's divider is being dragged: where the
-    /// pointer went down (x), the column's width then, and the room it
-    /// shares with the conversation.
-    browser_dock_drag: Option<(f32, f32, f32)>,
+    /// pointer went down (x), the column's width then, the room it shares
+    /// with the conversation, and the saved width then.
+    browser_dock_drag: Option<(f32, f32, f32, f32)>,
     /// The conversation's width as last laid out, and the docked browser
     /// column's as last drawn: together, the room the column may take from.
     browser_dock_room: Rc<stages::BrowserDockRoom>,
