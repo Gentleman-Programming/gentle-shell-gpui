@@ -860,11 +860,17 @@ impl SessionView {
                 gentle_core::workspaces::AgentNames::Conversation => at.title.clone(),
             };
         }
-        names.title(
-            self.shown_label(cx).as_deref(),
-            self.named_title(),
-            &gentle_core::workspaces::folder_name(&self.cwd),
-        )
+        // Named after its conversation, it says its folder as it always did
+        // (`~` for the home folder) until the conversation has a name.
+        let folder = match names {
+            gentle_core::workspaces::AgentNames::Folder => {
+                gentle_core::workspaces::folder_name(&self.cwd)
+            }
+            gentle_core::workspaces::AgentNames::Conversation => {
+                crate::shared::ui::split_path(&self.cwd).1
+            }
+        };
+        names.title(self.shown_label(cx).as_deref(), self.named_title(), &folder)
     }
 
     /// The name a person gave the tab, as the tab last had it.

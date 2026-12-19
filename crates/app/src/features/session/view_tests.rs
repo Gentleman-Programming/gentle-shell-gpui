@@ -9012,3 +9012,11 @@ fn named_after_its_folder_a_tab_in_the_home_folder_says_its_name(cx: &mut TestAp
     view.update(cx, |view, cx| view.name_by_person(name.clone(), cx));
     assert!(view.read_with(cx, |view, _| view.label().is_none()));
 }
+
+/// Named after its conversation (the default), a tab started in the home
+/// folder still says `~` until its conversation has a name, as before.
+#[gpui::test]
+fn named_after_its_conversation_a_tab_in_the_home_folder_still_says_tilde(cx: &mut TestAppContext) {
+    let (view, cx) = tab_in(cx, dirs::home_dir().expect("a home folder"));
+    assert_eq!(view.read_with(cx, |view, cx| view.title(cx)), "~");
+}
