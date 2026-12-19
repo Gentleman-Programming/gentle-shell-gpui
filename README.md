@@ -345,10 +345,11 @@ Needs Gentle Shell, Node.js and Rust 1.100 or newer ([requirements](docs/install
 ```bash
 git clone https://github.com/Gentleman-Programming/gentle-shell-gpui.git
 cd gentle-shell-gpui
-cargo run --release -- .
+cargo build --release
+cargo run --release -p gentle-shell-gpui -- .
 ```
 
-`.` opens the current folder as a workspace; `--prompt "first message"` starts a new agent tab with that message.
+The build makes the app and `gentle-shell-server`, which local agent tabs need beside it. `.` opens the current folder as a workspace; `--prompt "first message"` starts a new agent tab with that message.
 `--version` (`-V`) prints the app's version and `--help` (`-h`) lists the options; both exit without opening a window. An option the app doesn't know is reported and ignored, never opened as the folder.
 
 **[Install guide →](docs/install.md)** — requirements, options, updating, and packages.

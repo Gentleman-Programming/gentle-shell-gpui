@@ -45,8 +45,9 @@ Profiles (`Cargo.toml`):
 ## Build and run
 
 ```bash
-cargo run                         # dev
-cargo run --release -- .          # optimized, opens the current folder
+cargo build                                       # the app and gentle-shell-server (local agent tabs need it beside the app)
+cargo run -p gentle-shell-gpui                    # dev
+cargo run --release -p gentle-shell-gpui -- .     # optimized, opens the current folder (build the server with --release too)
 cargo build --profile dist -p gentle-shell-gpui   # as in a release
 ```
 
