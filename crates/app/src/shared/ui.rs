@@ -100,6 +100,12 @@ impl Palette {
     /// would fall short of WCAG AA on its backings at [`INK_COVERAGE`] over
     /// a black and a white backdrop.
     pub fn new(t: &Theme, glass: Glass) -> Self {
+        Self::resolve_v1(t, glass)
+    }
+
+    // The v1 derivation is part of the theme contract. Keep it stable when
+    // adding a future palette version; do not silently change old themes.
+    fn resolve_v1(t: &Theme, glass: Glass) -> Self {
         use gentle_core::contrast::{AA_TEXT, AA_UI, Rgb, WORST_BACKDROPS, readable};
 
         let clear = glass.transparency.clamp(0., 1.);
@@ -116,26 +122,34 @@ impl Palette {
         // is true black (blur or a tint would light pixels that should be
         // off); cards and menus sit just above black so they read as layers.
         let black = |other: u32| if t.oled { 0x000000 } else { other };
-        let window_c = black(mix(t.bg, t.fg, 0.03));
-        let panel_c = black(tinted(0.045));
-        let surface_c = if t.oled {
-            mix(t.bg, t.raised, 0.5)
-        } else {
-            tinted(0.09)
-        };
-        let hover_c = if t.oled { t.raised } else { tinted(0.15) };
-        let raised_c = t.raised;
-        let well_c = black(if t.light {
-            mix(t.bg, t.fg, 0.035)
-        } else {
-            tinted(0.02)
+        let window_c = black(t.surfaces.window.unwrap_or_else(|| mix(t.bg, t.fg, 0.03)));
+        let panel_c = black(t.surfaces.panel.unwrap_or_else(|| tinted(0.045)));
+        let surface_c = t.surfaces.card.unwrap_or_else(|| {
+            if t.oled {
+                mix(t.bg, t.raised, 0.5)
+            } else {
+                tinted(0.09)
+            }
         });
-        let popover_c = if t.oled {
-            mix(t.bg, t.raised, 0.4)
-        } else {
-            tinted(0.065)
-        };
-        let screen_c = black(tinted(0.055));
+        let hover_c = t.surfaces.hover.unwrap_or_else(|| {
+            if t.oled { t.raised } else { tinted(0.15) }
+        });
+        let raised_c = t.raised;
+        let well_c = black(t.surfaces.well.unwrap_or_else(|| {
+            if t.light {
+                mix(t.bg, t.fg, 0.035)
+            } else {
+                tinted(0.02)
+            }
+        }));
+        let popover_c = t.surfaces.popover.unwrap_or_else(|| {
+            if t.oled {
+                mix(t.bg, t.raised, 0.4)
+            } else {
+                tinted(0.065)
+            }
+        });
+        let screen_c = black(t.surfaces.screen.unwrap_or_else(|| tinted(0.055)));
 
         // Text colors, made to read on every backing text sits on. Glass
         // backings are taken at `INK_COVERAGE` over the worst backdrops, so
@@ -2612,6 +2626,30 @@ mod tests {
             blur: 0.,
             opacity: 0.,
         }
+    }
+
+    #[test]
+    fn native_surface_overrides_use_the_existing_glass_and_contrast_path() {
+        let theme = themes::parse_pi_theme(
+            r##"{"name":"Native","schemaVersion":1,"extends":"default-dark",
+                "solid":true,"tokens":{"surface.panel":"#123456"}}"##,
+            themes::Source::App,
+            None,
+        )
+        .unwrap();
+        let palette = Palette::new(&theme, clear_at(1.));
+        assert_eq!(palette.panel, Hsla::from(rgb(0x123456)));
+        assert_eq!(palette.surface.a, 1.);
+        assert_eq!(palette.panel.a, 1.);
+        let fallback = themes::parse_pi_theme(
+            r#"{"name":"Native","schemaVersion":1,"extends":"default-dark","solid":true}"#,
+            themes::Source::App,
+            None,
+        )
+        .unwrap();
+        let fallback = Palette::new(&fallback, clear_at(1.));
+        assert_eq!(palette.surface, fallback.surface);
+        assert_ne!(palette.panel, fallback.panel);
     }
 
     #[test]

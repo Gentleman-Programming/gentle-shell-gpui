@@ -113,6 +113,65 @@ the `background` and `solid` keys.
 
 Built-in scenes: BUILTIN_SCENES.
 
+## Versioned native themes
+
+Existing Pi, app and shared theme files continue to load without changes.
+Desktop-only keys belong in the app's themes folder, never Pi's.
+
+A native theme can opt into the stable semantic contract:
+
+```json
+{
+  "name": "Gentle Sakura",
+  "schemaVersion": 1,
+  "paletteVersion": 1,
+  "sceneApiVersion": 1,
+  "extends": "default-dark",
+  "tokens": {
+    "surface.base": "#181825",
+    "surface.panel": "#242437",
+    "text.primary": "#cdd6f4",
+    "accent.primary": "#f5c2e7"
+  },
+  "background": {
+    "scene": "sakura.js",
+    "speed": 1,
+    "veil": 0.5
+  }
+}
+```
+
+- `schemaVersion`: file format; required when using `tokens` or `extends`.
+- `paletteVersion`: derivation of missing colors, glass and contrast.
+- `sceneApiVersion`: JavaScript drawing contract. Missing versions mean v1.
+- `extends`: optional `default-dark` or `default-light` base colors; no
+  arbitrary files or network inheritance.
+- Known token values are six-digit hexadecimal RGB colors. Explicit tokens
+  override the corresponding legacy roles; missing ones use the v1 palette.
+  Unknown token names and fields are ignored and left in the source file.
+- Unsupported schema or palette versions are not activated. An unsupported
+  positive scene API version skips the JavaScript scene but keeps colors and
+  any static backdrop. Editing an active file into invalid JSON keeps its
+  last successfully loaded theme until a valid edit or actual removal.
+- Surface overrides still obey glass, opacity and accessibility processing.
+  New components should use shared semantic roles, not require new keys.
+
+| Token | Meaning |
+| --- | --- |
+| `surface.base` | Base color used to derive the default surfaces |
+| `surface.window`, `surface.panel`, `surface.card` | Window, panel, card colors |
+| `surface.hover`, `surface.raised`, `surface.well` | Hover, raised items, code/terminal wells |
+| `surface.popover`, `surface.screen` | Floating menus, overlay screens |
+| `text.primary`, `text.secondary`, `text.faint`, `text.heading` | Text roles |
+| `accent.primary`, `accent.active` | Accent and active border |
+| `border.strong`, `selection.background` | Border and selection |
+| `status.info`, `status.success`, `status.warning`, `status.danger` | Status colors |
+
+Changes to v1 behavior require explicit compatibility review: preserve
+unversioned fixtures, palette snapshots and built-in scene tests. Prefer
+additive optional tokens; if a future renderer needs a breaking change,
+introduce another version and keep the old implementation available.
+
 ## Scenes
 
 A scene is JavaScript, run sandboxed: no files, network, timers, DOM or

@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, RwLock};
 
+use gentle_core::theme_contract::{SurfaceOverrides, normalize_app_theme};
 use gentle_core::{fonts, interface_size};
 use gpui_kit::{App, Global, SharedString};
 use serde_json::Value;
@@ -62,6 +63,7 @@ pub struct Theme {
     pub solid: bool,
     pub bg: u32,
     pub fg: u32,
+    pub surfaces: SurfaceOverrides,
     pub muted: u32,
     pub faint: u32,
     pub accent: u32,
@@ -150,7 +152,12 @@ fn parse_hex(text: &str) -> Option<u32> {
 /// `accent` at the top) and carry a backdrop; `file` is where the theme was
 /// read from, whose folder holds the backdrop's files.
 pub fn parse_pi_theme(text: &str, source: Source, file: Option<&Path>) -> Option<Theme> {
-    let value: Value = serde_json::from_str(text).ok()?;
+    let mut value: Value = serde_json::from_str(text).ok()?;
+    let surfaces = if source == Source::App {
+        normalize_app_theme(&mut value).ok()?
+    } else {
+        SurfaceOverrides::default()
+    };
     let name = value.get("name")?.as_str()?.trim();
     if name.is_empty() {
         return None;
@@ -251,6 +258,7 @@ pub fn parse_pi_theme(text: &str, source: Source, file: Option<&Path>) -> Option
         solid: value.get("solid").and_then(Value::as_bool).unwrap_or(false),
         bg,
         fg,
+        surfaces,
         muted,
         faint,
         accent,
@@ -457,6 +465,7 @@ fn from_scheme(s: &Scheme) -> Theme {
         solid: false,
         bg: s.bg,
         fg: s.fg,
+        surfaces: SurfaceOverrides::default(),
         muted: mix(s.fg, s.bg, 0.35),
         faint: mix(s.fg, s.bg, 0.55),
         accent: s.accent,
@@ -495,6 +504,7 @@ fn oled_black() -> Theme {
         solid: false,
         bg: 0x000000,
         fg: 0xdcd4d9,
+        surfaces: SurfaceOverrides::default(),
         muted: 0x958590,
         faint: 0x62555d,
         accent: 0xf095c8,
@@ -1223,9 +1233,21 @@ fn watch_user_themes(agent: PathBuf, cx: &mut App) {
     .detach();
 }
 
+/// A partial editor write or unsupported schema must not discard the last
+/// valid active theme. Actual removal still follows normal catalog fallback.
+fn keep_last_valid(user: &mut Vec<Theme>, before: &Theme) {
+    if matches!(before.source, Source::App | Source::Pi)
+        && let Some(path) = before.file.as_ref()
+        && path.exists()
+        && !user.iter().any(|theme| theme.file.as_ref() == Some(path))
+    {
+        user.insert(0, before.clone());
+    }
+}
+
 /// Swap the user's themes in, keeping the active one by name (re-applying
 /// it when its file changed, or falling back to the default when it's gone).
-fn replace_user_themes(user: Vec<Theme>, cx: &mut App) {
+fn replace_user_themes(mut user: Vec<Theme>, cx: &mut App) {
     let themes = cx.global::<Themes>();
     let before = themes.active_theme().clone();
     let (glass, interface_size) = (themes.glass, themes.interface_size);
@@ -1236,6 +1258,7 @@ fn replace_user_themes(user: Vec<Theme>, cx: &mut App) {
         .filter(|t| t.source == Source::Gentle)
         .cloned()
         .collect();
+    keep_last_valid(&mut user, &before);
     let catalog = load_catalog(gentle, user);
     let active = catalog
         .iter()
@@ -1464,6 +1487,59 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn versioned_native_theme_resolves_tokens_and_inherits_missing_roles() {
+        let text = r##"{
+            "name":"Native", "schemaVersion":1, "paletteVersion":1,
+            "extends":"default-light",
+            "tokens":{"surface.base":"#f0f0f0","surface.panel":"#eeeeee",
+                "accent.primary":"#123456"}
+        }"##;
+        let theme = parse_pi_theme(text, Source::App, None).unwrap();
+        assert!(theme.light);
+        assert_eq!(theme.bg, 0xf0f0f0);
+        assert_eq!(theme.fg, 0x1f2328);
+        assert_eq!(theme.accent, 0x123456);
+        assert_eq!(theme.surfaces.panel, Some(0xeeeeee));
+        assert_eq!(theme.surfaces.card, None);
+    }
+
+    #[test]
+    fn legacy_examples_resolve_identically_with_explicit_v1() {
+        for text in EXAMPLES {
+            let before = parse_pi_theme(text, Source::App, None).unwrap();
+            let mut value: Value = serde_json::from_str(text).unwrap();
+            value["schemaVersion"] = 1.into();
+            value["paletteVersion"] = 1.into();
+            value["sceneApiVersion"] = 1.into();
+            let after = parse_pi_theme(&value.to_string(), Source::App, None).unwrap();
+            assert_eq!(before, after, "{}", before.name);
+        }
+    }
+
+    #[test]
+    fn invalid_reload_keeps_the_active_theme_until_valid_or_removed() {
+        let dir = scratch("last-valid");
+        let path = dir.join("native.json");
+        std::fs::write(&path, r#"{"name":"Native","schemaVersion":1}"#).unwrap();
+        let before = read_theme_dir(&dir, Source::App).pop().unwrap();
+        std::fs::write(&path, r#"{"name":"Native","paletteVersion":99}"#).unwrap();
+        let mut invalid = read_theme_dir(&dir, Source::App);
+        assert!(invalid.is_empty());
+        keep_last_valid(&mut invalid, &before);
+        assert_eq!(invalid, vec![before.clone()]);
+        std::fs::write(&path, r##"{"name":"Native","bg":"#123456"}"##).unwrap();
+        let mut valid = read_theme_dir(&dir, Source::App);
+        keep_last_valid(&mut valid, &before);
+        assert_eq!(valid.len(), 1);
+        assert_eq!(valid[0].bg, 0x123456);
+        std::fs::remove_file(&path).unwrap();
+        let mut removed = read_theme_dir(&dir, Source::App);
+        keep_last_valid(&mut removed, &before);
+        assert!(removed.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
