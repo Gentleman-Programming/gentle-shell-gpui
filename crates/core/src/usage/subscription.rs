@@ -7,6 +7,10 @@ use serde_json::{Map, Value};
 use super::finite;
 use super::time::{DAY, HOUR, MINUTE, WEEK, clock, local_day, parse_iso_ms};
 
+/// How far before its notice a bare reset clock may fall and still be the
+/// same reset (the agent's clock and the app's may disagree a little).
+const RESET_SKEW_MS: i64 = 5 * MINUTE * 1000;
+
 pub const CODEX_PROVIDER: &str = "openai-codex";
 pub const OPENAI_PROVIDER: &str = "openai";
 pub const ANTHROPIC_PROVIDER: &str = "anthropic";
@@ -97,6 +101,144 @@ pub fn limit_tone(percent: f64) -> LimitTone {
     } else {
         LimitTone::Calm
     }
+}
+
+/// Whether a window has already reset: its reset time is known and not in
+/// the future. Its used percent belongs to the window that ended, so the
+/// chips read it as available, never in the warning or danger tone.
+pub fn window_is_expired(reset_at: Option<i64>, now: i64) -> bool {
+    reset_at.is_some_and(|at| at <= now)
+}
+
+/// The length in seconds of a legacy limit notice's window key
+/// (pi-claude-bridge's `five_hour`, `seven_day`, …). Only keys that name
+/// exactly one plain window: a scoped key such as `seven_day_opus` has no
+/// length here, so nothing is inferred about it.
+pub fn legacy_window_seconds(key: &str) -> Option<i64> {
+    match key {
+        "one_hour" => Some(HOUR),
+        "five_hour" => Some(5 * HOUR),
+        "one_day" => Some(DAY),
+        "seven_day" => Some(WEEK),
+        _ => None,
+    }
+}
+
+/// A clock time at the start of `text`, as seconds into the day: `2:40 PM`,
+/// `2:40:00 p.m.` (any whitespace before the meridiem, Node's narrow
+/// no-break space included) or a 24-hour `14:40`. Any other word after the
+/// time (a zone name, say) makes it unreadable.
+fn parse_clock(text: &str) -> Option<i64> {
+    let end = text
+        .find(|c: char| !(c.is_ascii_digit() || c == ':'))
+        .unwrap_or(text.len());
+    let (time, tail) = text.split_at(end);
+    let fields: Vec<&str> = time.split(':').collect();
+    // One or two digits; minutes and seconds are checked for two below.
+    fn number(field: &str) -> Option<i64> {
+        if field.is_empty() || field.len() > 2 {
+            return None;
+        }
+        field.parse().ok()
+    }
+    let (hour, minute, second) = match fields.as_slice() {
+        [h, m] if m.len() == 2 => (number(h)?, number(m)?, 0),
+        [h, m, s] if m.len() == 2 && s.len() == 2 => (number(h)?, number(m)?, number(s)?),
+        _ => return None,
+    };
+    if minute > 59 || second > 59 {
+        return None;
+    }
+    let tail = tail.trim_start();
+    let (word, rest) = tail.split_at(
+        tail.find(|c: char| !(c.is_alphabetic() || c == '.'))
+            .unwrap_or(tail.len()),
+    );
+    // Nothing readable may follow the meridiem: `2:40 PM EST` names a zone.
+    if rest.chars().any(char::is_alphanumeric) {
+        return None;
+    }
+    let word = word.replace('.', "").to_lowercase();
+    let hour = match word.as_str() {
+        "" if hour <= 23 => hour,
+        "am" if (1..=12).contains(&hour) => hour % 12,
+        "pm" if (1..=12).contains(&hour) => hour % 12 + 12,
+        _ => return None,
+    };
+    Some((hour * 60 + minute) * 60 + second)
+}
+
+/// When a legacy limit notice says its window resets (`… — resets at
+/// <time>`), in Unix milliseconds. An ISO-8601 instant is read as is. A bare
+/// clock time (`2:40 PM`, `2:40:00 PM`, `14:40`) is read in the reader's
+/// local clock (`offset_secs` from UTC) as its next occurrence after
+/// `received_at` (a few minutes earlier still counts as that reset), and
+/// only for a window of a day or less ([`legacy_window_seconds`]), where a
+/// time without a date cannot name another day. Anything else: `None`, and
+/// the notice keeps no reset time.
+pub fn notice_reset_at(
+    message: &str,
+    window_key: &str,
+    received_at: i64,
+    offset_secs: i64,
+) -> Option<i64> {
+    const MARK: &str = "resets at ";
+    let text = message[message.find(MARK)? + MARK.len()..].trim_start();
+    if let Some(at) = text.split_whitespace().next().and_then(parse_iso_ms) {
+        return Some(at);
+    }
+    let seconds = parse_clock(text)?;
+    if !legacy_window_seconds(window_key).is_some_and(|length| length <= DAY) {
+        return None;
+    }
+    // From the day of the earliest instant that still counts, so a reset a
+    // minute before a midnight receipt is yesterday's.
+    let earliest = received_at - RESET_SKEW_MS;
+    let midnight = (local_day(earliest, offset_secs) * DAY - offset_secs) * 1000;
+    let mut reset = midnight + seconds * 1000;
+    while reset < earliest {
+        reset += DAY * 1000;
+    }
+    Some(reset)
+}
+
+/// Whether `window` is a window of `seconds`: its declared length, or its
+/// label (`5h`, `week`/`7d`).
+fn window_has_length(window: &UsageWindow, seconds: i64) -> bool {
+    window.window_seconds == seconds as f64
+        || (!window.label.is_empty()
+            && (window.label == window_label(seconds) || (seconds == WEEK && window.label == "7d")))
+}
+
+/// Whether a newer structured snapshot says a legacy limit notice's window
+/// is over. The notices come from pi-claude-bridge, so only Claude's
+/// snapshot counts, and only one fetched after the notice (`received_at`).
+/// Every window of the notice's length (at least one) must have reset or sit
+/// below the warning threshold; a key without a known length
+/// ([`legacy_window_seconds`]) never matches.
+pub fn legacy_notice_cleared(
+    window_key: &str,
+    received_at: i64,
+    usage: &ProviderUsage,
+    now: i64,
+) -> bool {
+    let Some(length) = legacy_window_seconds(window_key) else {
+        return false;
+    };
+    if provider_alias(&usage.provider) != Some("claude") || usage.fetched_at <= received_at {
+        return false;
+    }
+    let mut matching = usage
+        .limits
+        .iter()
+        .flat_map(|limit| &limit.windows)
+        .filter(|window| window_has_length(window, length))
+        .peekable();
+    matching.peek().is_some()
+        && matching.all(|window| {
+            window_is_expired(window.reset_at, now)
+                || limit_tone(window.used_percent) == LimitTone::Calm
+        })
 }
 
 /// The canonical provider id behind a model's provider name: Codex reports
@@ -597,8 +739,9 @@ pub fn account_id_from_token(token: &str) -> Option<String> {
 mod tests {
     use super::{
         LimitTone, ProviderUsage, UsageLimit, UsageWindow, group_usage_limits,
-        humanize_provider_id, limit_tone, parse_codex_usage, parse_nan_quota, provider_alias,
-        reset_clock_label, same_subscription, scope_usage, usage_scope, window_display_label,
+        humanize_provider_id, legacy_notice_cleared, legacy_window_seconds, limit_tone,
+        notice_reset_at, parse_codex_usage, parse_nan_quota, provider_alias, reset_clock_label,
+        same_subscription, scope_usage, usage_scope, window_display_label, window_is_expired,
         windows_by_length, windows_most_used,
     };
     use crate::usage::time::{DAY, HOUR, MINUTE, WEEK, days_from_civil, parse_iso_ms};
@@ -635,6 +778,184 @@ mod tests {
         assert_eq!(limit_tone(94.9), LimitTone::Warning);
         assert_eq!(limit_tone(95.0), LimitTone::Danger);
         assert_eq!(limit_tone(100.0), LimitTone::Danger);
+    }
+
+    #[test]
+    fn a_window_expires_at_its_reset_time() {
+        assert!(
+            !window_is_expired(None, NOW),
+            "an unknown reset never expires"
+        );
+        assert!(!window_is_expired(Some(NOW + 1), NOW));
+        assert!(
+            window_is_expired(Some(NOW), NOW),
+            "the reset instant itself"
+        );
+        assert!(window_is_expired(Some(NOW - 1), NOW));
+    }
+
+    #[test]
+    fn legacy_window_keys_name_their_length() {
+        assert_eq!(legacy_window_seconds("five_hour"), Some(5 * HOUR));
+        assert_eq!(legacy_window_seconds("seven_day"), Some(WEEK));
+        assert_eq!(legacy_window_seconds("one_hour"), Some(HOUR));
+        assert_eq!(legacy_window_seconds("one_day"), Some(DAY));
+        assert_eq!(legacy_window_seconds("seven_day_opus"), None);
+        assert_eq!(legacy_window_seconds(""), None);
+    }
+
+    #[test]
+    fn a_notice_reset_clock_reads_as_its_next_occurrence() {
+        // Received on 2025-11-06 at 10:30 UTC.
+        let day = days_from_civil(2025, 11, 6);
+        let midnight = day * DAY * 1000;
+        let received = midnight + (10 * HOUR + 30 * MINUTE) * 1000;
+        let at = |hour: i64, minute: i64| midnight + (hour * HOUR + minute * MINUTE) * 1000;
+        let warning = |time: &str| {
+            format!("Claude rate limit warning: 92% used (five_hour) \u{2014} resets at {time}")
+        };
+        let read = |message: &str| notice_reset_at(message, "five_hour", received, 0);
+        assert_eq!(read(&warning("2:40 PM")), Some(at(14, 40)));
+        assert_eq!(read(&warning("2:40:00 PM")), Some(at(14, 40)));
+        assert_eq!(read(&warning("2:40:30 pm")), Some(at(14, 40) + 30_000));
+        // Node writes a narrow no-break space before the meridiem.
+        assert_eq!(read(&warning("2:40:00\u{202f}PM")), Some(at(14, 40)));
+        assert_eq!(read(&warning("2:40 p.m.")), Some(at(14, 40)));
+        assert_eq!(read(&warning("14:40")), Some(at(14, 40)));
+        assert_eq!(
+            read(&warning("12:15 AM")),
+            Some(at(24, 15)),
+            "after midnight"
+        );
+        assert_eq!(read(&warning("12:15 PM")), Some(at(12, 15)));
+        // Earlier in the day than the notice: tomorrow.
+        assert_eq!(read(&warning("9:00 AM")), Some(at(24 + 9, 0)));
+        // A few minutes earlier is the same reset, already passed.
+        assert_eq!(read(&warning("10:28 AM")), Some(at(10, 28)));
+        // The rejection notice carries the same clock.
+        assert_eq!(
+            read(concat!(
+                "Claude subscription rate limit reached (five_hour) ",
+                "\u{2014} resets at 2:40:00 PM"
+            )),
+            Some(at(14, 40))
+        );
+        // The reader's offset: 2:40 PM at UTC-5 is 19:40 UTC.
+        assert_eq!(
+            notice_reset_at(&warning("2:40 PM"), "five_hour", received, -5 * HOUR),
+            Some(at(19, 40))
+        );
+        // An ISO instant is read as is, for any window.
+        assert_eq!(
+            notice_reset_at(
+                concat!(
+                    "Claude rate limit warning: 81% used (seven_day) ",
+                    "\u{2014} resets at 2025-11-09T06:00:00Z"
+                ),
+                "seven_day",
+                received,
+                0
+            ),
+            parse_iso_ms("2025-11-09T06:00:00Z")
+        );
+        // A bare clock cannot name a weekly window's day, nor an unknown one's.
+        assert_eq!(
+            notice_reset_at(&warning("2:40 PM"), "seven_day", received, 0),
+            None
+        );
+        assert_eq!(
+            notice_reset_at(&warning("2:40 PM"), "seven_day_opus", received, 0),
+            None
+        );
+        // No reset, or one that cannot be read: nothing.
+        assert_eq!(
+            read("Claude rate limit warning: 92% used (five_hour)"),
+            None
+        );
+        assert_eq!(read(&warning("unknown")), None);
+        assert_eq!(read(&warning("14:40 UTC")), None, "a zone is not guessed");
+        assert_eq!(
+            read(&warning("2:40 PM EST")),
+            None,
+            "nor one after the meridiem"
+        );
+        assert_eq!(read(&warning("2:40:00\u{202f}PM EST")), None);
+        assert_eq!(read(&warning("2:40 p.m. (UTC)")), None);
+        assert_eq!(read(&warning("2:40 PM.")), Some(at(14, 40)));
+        assert_eq!(read(&warning("2:40 am")), Some(at(24 + 2, 40)));
+        assert_eq!(read(&warning("13:00 PM")), None);
+        assert_eq!(read(&warning("24:00")), None);
+        assert_eq!(read(&warning("2:4 PM")), None);
+    }
+
+    #[test]
+    fn a_reset_clock_just_before_midnight_is_yesterdays_reset() {
+        // Received on 2025-11-06 at 00:01 UTC: "23:59" is two minutes ago.
+        let midnight = days_from_civil(2025, 11, 6) * DAY * 1000;
+        let received = midnight + MINUTE * 1000;
+        let warning = |time: &str| {
+            format!("Claude rate limit warning: 92% used (five_hour) \u{2014} resets at {time}")
+        };
+        assert_eq!(
+            notice_reset_at(&warning("11:59 PM"), "five_hour", received, 0),
+            Some(midnight - MINUTE * 1000)
+        );
+        // Beyond the allowance it is tonight's reset.
+        assert_eq!(
+            notice_reset_at(&warning("11:50 PM"), "five_hour", received, 0),
+            Some(midnight + (DAY - 10 * MINUTE) * 1000)
+        );
+        // Same across a local midnight: 00:01 at UTC+2 is 22:01 UTC.
+        let local_received = received - 2 * HOUR * 1000;
+        assert_eq!(
+            notice_reset_at(&warning("23:59"), "five_hour", local_received, 2 * HOUR),
+            Some(midnight - (2 * HOUR + MINUTE) * 1000)
+        );
+    }
+
+    #[test]
+    fn a_newer_calm_claude_window_clears_its_legacy_notice() {
+        let claude = |fetched_at: i64, windows: Vec<UsageWindow>| ProviderUsage {
+            fetched_at,
+            ..usage("claude", windows)
+        };
+        let five_hour = |percent: f64, reset_at: Option<i64>| UsageWindow {
+            reset_at,
+            ..window_len("5h", percent, 5.0 * HOUR as f64)
+        };
+        let received = NOW - 60_000;
+        // Newer and calm: cleared.
+        let calm = claude(NOW, vec![five_hour(20.0, None)]);
+        assert!(legacy_notice_cleared("five_hour", received, &calm, NOW));
+        // Still high: kept.
+        let high = claude(NOW, vec![five_hour(92.0, None)]);
+        assert!(!legacy_notice_cleared("five_hour", received, &high, NOW));
+        // High but already reset: cleared.
+        let reset = claude(NOW, vec![five_hour(100.0, Some(NOW - 1))]);
+        assert!(legacy_notice_cleared("five_hour", received, &reset, NOW));
+        // Older than the notice: the notice is the newer word.
+        let older = claude(received - 1, vec![five_hour(20.0, None)]);
+        assert!(!legacy_notice_cleared("five_hour", received, &older, NOW));
+        // Another window, or another provider, says nothing about it.
+        assert!(!legacy_notice_cleared("seven_day", received, &calm, NOW));
+        let codex = ProviderUsage {
+            fetched_at: NOW,
+            ..usage("codex", vec![five_hour(20.0, None)])
+        };
+        assert!(!legacy_notice_cleared("five_hour", received, &codex, NOW));
+        // A scoped key has no length to match.
+        assert!(!legacy_notice_cleared(
+            "seven_day_opus",
+            received,
+            &calm,
+            NOW
+        ));
+        // A week matches by label as well as by length.
+        let week = claude(NOW, vec![window("7d", 10.0)]);
+        assert!(legacy_notice_cleared("seven_day", received, &week, NOW));
+        // Every window of that length must be calm.
+        let mixed = claude(NOW, vec![five_hour(20.0, None), five_hour(97.0, None)]);
+        assert!(!legacy_notice_cleared("five_hour", received, &mixed, NOW));
     }
 
     #[test]

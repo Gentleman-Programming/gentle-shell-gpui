@@ -245,15 +245,16 @@ impl SessionView {
                 LimitTone::Calm => None,
             }
         };
+        // Limit notices whose window is over are gone (`live_rate_limits`).
+        let rate_limits = self.shown_rate_limits(cx);
         let folded: Vec<String> = statuses
             .iter()
             .map(|(_, s)| s.clone())
             .chain(
-                self.extension
-                    .rate_limits
-                    .values()
-                    .filter(|l| collapse || limit_color(l.percent).is_none())
-                    .map(|l| l.text.clone()),
+                rate_limits
+                    .iter()
+                    .filter(|(_, l)| collapse || limit_color(l.percent).is_none())
+                    .map(|(_, l)| l.text.clone()),
             )
             .collect();
         let right = h_flex()
@@ -336,8 +337,7 @@ impl SessionView {
             // Background jobs right after the helpers: how many run.
             .children(jobs_chip)
             .children(
-                self.extension
-                    .rate_limits
+                rate_limits
                     .iter()
                     .filter(|_| !collapse)
                     .filter_map(|(window, limit)| {

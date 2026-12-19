@@ -381,6 +381,12 @@ pub struct SessionView {
     /// it had nothing to show: the chip is hidden without data, so it can't
     /// wait for its card to open (at most once per `PLAN_SEED_EVERY`).
     plan_seed_asked: std::cell::Cell<Option<std::time::Instant>>,
+    /// The latest reset time the plan-limits chip asked for fresh usage
+    /// after: one ask per window that has reset.
+    plan_reasked: std::cell::Cell<Option<i64>>,
+    /// The next window reset the limit chips wait for, and the timer that
+    /// redraws them then (`sync_plan_limits`); dropping it cancels it.
+    plan_reset_timer: Option<(i64, Task<()>)>,
 }
 
 impl EventEmitter<SessionEvent> for SessionView {}
@@ -651,6 +657,8 @@ impl SessionView {
             window_handle: window.window_handle(),
             local_offset: std::cell::OnceCell::new(),
             plan_seed_asked: std::cell::Cell::new(None),
+            plan_reasked: std::cell::Cell::new(None),
+            plan_reset_timer: None,
         };
         if start_now {
             this.ensure_started(window, cx);

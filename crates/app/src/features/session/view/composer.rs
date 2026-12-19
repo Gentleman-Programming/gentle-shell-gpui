@@ -674,7 +674,7 @@ impl SessionView {
         let collapse = width < f32::from(rems(TINY / 16.).to_pixels(rem_size));
         // When the legacy limit chips are on the activity line, the plan
         // chip has nothing to add: one number, never the same percent twice.
-        let legacy_chips_shown = !collapse && !self.extension.rate_limits.is_empty();
+        let legacy_chips_shown = !collapse && !self.shown_rate_limits(cx).is_empty();
         let attach = Button::new("attach")
             .ghost()
             .xsmall()
