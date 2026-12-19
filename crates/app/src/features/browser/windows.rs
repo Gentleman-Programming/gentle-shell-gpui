@@ -23,8 +23,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow, GetWindowThreadProcessId,
-    RegisterClassW, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SetWindowPos, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_POPUP,
+    RegisterClassW, SW_HIDE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WNDCLASSW, WS_CLIPCHILDREN,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::w;
 
@@ -81,6 +82,21 @@ unsafe extern "system" fn popup_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // A popup that owned the foreground gets this when another program takes
+    // it; the host window is already inactive and receives nothing, so hide
+    // here instead of waiting for a frame that may never come (#1435).
+    if message == WM_ACTIVATE && (wparam.0 & 0xffff) as u32 == WA_INACTIVE {
+        let next = HWND(lparam.0 as *mut c_void);
+        let mut pid = 0u32;
+        if !next.0.is_null() {
+            unsafe { GetWindowThreadProcessId(next, Some(&mut pid)) };
+        }
+        if pid != unsafe { GetCurrentProcessId() } {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+    }
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
