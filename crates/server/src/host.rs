@@ -171,7 +171,8 @@ pub(crate) const FILE_DEADLINE: Duration = Duration::from_secs(5);
 
 /// How long a bot's new agent has to start and say which conversation file
 /// it writes: a cold start loads every Pi package and can take far longer
-/// than [`FILE_DEADLINE`] (#987). One that exits fails at once.
+/// than [`FILE_DEADLINE`] (#987). One whose output ends (it exits and
+/// nothing it started keeps its stdout open) fails at once.
 pub(crate) const BOT_START_DEADLINE: Duration = Duration::from_secs(60);
 
 const DEFAULT_IDLE_TIMEOUT: u64 = 30 * 60;
