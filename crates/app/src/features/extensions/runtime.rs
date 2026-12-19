@@ -513,26 +513,15 @@ impl<'a> Worker<'a> {
     }
 
     /// Runs what is due, in order, while the CPU share allows: new settings
-    /// and language, queued events, leftover promise jobs, due timers, the
-    /// next frame. Settings or a language that can't run yet stay in their
-    /// latest-value slot.
+    /// and language (looked at again before each queued event), queued
+    /// events, leftover promise jobs, due timers, the next frame.
     fn step(&mut self, now: Duration) {
-        let settings = self
-            .may_call()
-            .then(|| lock(&self.outbox.shared.latest).settings.take())
-            .flatten();
-        if let Some(values) = settings {
-            let values = resolve(&self.decls, &Value::Object(values));
-            self.call(Call::Event("settings"), |engine| engine.settings(&values));
-        }
-        let language = self
-            .may_call()
-            .then(|| lock(&self.outbox.shared.latest).language.take())
-            .flatten();
-        if let Some(code) = language {
-            self.call(Call::Event("language"), |engine| engine.language(&code));
-        }
         while self.may_call() {
+            // State that arrived during the last event comes before the next.
+            self.apply_state();
+            if !self.may_call() {
+                break;
+            }
             let Ok(event) = self.events.try_recv() else {
                 break;
             };
@@ -571,6 +560,26 @@ impl<'a> Worker<'a> {
         }
         if self.may_call() && self.frame_due(now) {
             self.draw(now);
+        }
+    }
+
+    /// New settings, then a new language, each while the extension may be
+    /// called; what can't run yet stays in its latest-value slot.
+    fn apply_state(&mut self) {
+        let settings = self
+            .may_call()
+            .then(|| lock(&self.outbox.shared.latest).settings.take())
+            .flatten();
+        if let Some(values) = settings {
+            let values = resolve(&self.decls, &Value::Object(values));
+            self.call(Call::Event("settings"), |engine| engine.settings(&values));
+        }
+        let language = self
+            .may_call()
+            .then(|| lock(&self.outbox.shared.latest).language.take())
+            .flatten();
+        if let Some(code) = language {
+            self.call(Call::Event("language"), |engine| engine.language(&code));
         }
     }
 

@@ -47,7 +47,7 @@ An extension is code written by someone else that runs inside the app's process.
 
 | What | Limit |
 | --- | --- |
-| Storage | 1 MiB serialized per extension, 64 KiB per value, keys of 1–128 chars, nesting ≤ 32. Saved at most once per second, atomically (temporary file and rename), and on disable and exit. A file that isn't valid storage is kept aside as `storage.json.corrupt` and the extension starts empty, with a log line; one that can't be read stays in place and nothing is saved over it. Removing an extension in Configuration deletes its package and its data. |
+| Storage | 1 MiB serialized per extension, 64 KiB per value, keys of 1–128 chars, nesting ≤ 32. Saved at most once per second, atomically (temporary file and rename), and on disable and exit. A file that isn't valid storage is kept aside as `storage.json.corrupt` and the extension starts empty, with a log line; one that can't be read, or a bad one that can't be set aside, stays in place and nothing is saved over it until the extension starts again. Removing an extension in Configuration deletes its package and its data. |
 | Logs | The last 200 lines, ≤ 500 chars each, shown in the extension's details. |
 | Commands, settings | ≤ 32 each per extension. Commands appear in the palette as "*Extension name*: *title*". |
 | Notices | Title ≤ 120 chars, body ≤ 1,000, action labels ≤ 40 (longer text is cut with `…`); ≤ 3 actions; ≤ 8 waiting per extension. |

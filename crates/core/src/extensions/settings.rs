@@ -60,6 +60,9 @@ impl SettingKind {
                 Value::Bool(_) => Ok(value.clone()),
                 _ => Err("must be true or false".to_string()),
             },
+            SettingKind::Choice { .. } if value.as_number().is_some_and(|n| !exact_in_js(n)) => {
+                Err(NOT_EXACT.to_string())
+            }
             SettingKind::Choice { choices, .. } => choices
                 .iter()
                 .find(|c| same(c, value))
@@ -565,9 +568,13 @@ mod tests {
             resolve(&d, &json!({ "n": past, "c": past }))["n"],
             json!(9_007_199_254_740_992u64)
         );
+        // A stored integer with no f64 never matches the whole float choice
+        // it would round to: it falls back to the default.
+        let f = vec![decl(json!({ "id": "f", "type": "choice", "title": "F", "choices": [9_007_199_254_740_992.0, 1], "default": 1 })).unwrap()];
+        assert_eq!(resolve(&f, &json!({ "f": past }))["f"], json!(1));
         assert_eq!(
-            validate_set(&d, "c", &json!(past)),
-            Err("c: must be one of 9007199254740992, 1.5".to_string())
+            validate_set(&f, "f", &json!(past)),
+            Err(format!("f: {exact}"))
         );
         // A fraction still compares by value: 30.0 is the choice 30.
         assert_eq!(validate_set(&decls(), "every", &json!(30.0)), Ok(json!(30)));

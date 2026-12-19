@@ -859,3 +859,36 @@ fn an_uncaught_null_is_out_of_memory() {
         DisableReason::Fatal(Fatal::OutOfMemory)
     );
 }
+
+/// Settings that arrive while a command runs reach the extension before the
+/// command queued behind it.
+#[test]
+fn settings_that_arrive_during_an_event_apply_before_the_next_one() {
+    let dir = Scratch::new("settings-between");
+    let manifest = r#"{ "api": 0, "id": "probe", "name": "Probe", "version": "1.0.0",
+        "settings": [{ "id": "n", "type": "number", "title": "N", "default": 0 }] }"#;
+    let code = "
+        gentle.on('command', e => {
+            if (e.id === 'a') { const s = gentle.uptime(); while (gentle.uptime() - s < 40) {} }
+            gentle.log(e.id + ' n=' + gentle.settings.n);
+        });
+        gentle.on('settings', e => gentle.log('settings n=' + e.values.n));
+        gentle.log('ready');";
+    let mut run = start_full(manifest, code, dir.path(), Map::new(), Instant::now());
+    run.logged("ready", 2000 * MS);
+    // Within `a`'s 40 ms (its budget is 50 ms).
+    run.ext.send(Input::Command { id: "a".into() });
+    std::thread::sleep(15 * MS);
+    run.ext.send(Input::Command { id: "b".into() });
+    run.ext.send(Input::Settings(
+        [("n".to_string(), json!(3))].into_iter().collect(),
+    ));
+    run.logged("b n=", 2000 * MS);
+    let lines: Vec<String> = run
+        .ext
+        .logs()
+        .into_iter()
+        .filter(|l| l.starts_with("settings") || l.starts_with("b "))
+        .collect();
+    assert_eq!(lines, ["settings n=3", "b n=3"]);
+}

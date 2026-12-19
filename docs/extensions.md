@@ -194,7 +194,7 @@ One private JSON object per extension, kept in memory on its thread; `get` never
 
 - **Saving:** at most once a second, atomically (temporary file, then rename), and when the extension is disabled and when the app quits. A change made less than a second before a crash can be lost.
 - **Where:** `<app data>/user-extension-data/<id>/storage.json`, written only by the app. Don't edit it while the app runs.
-- **Unreadable file:** one that isn't valid JSON or breaks these limits is kept aside as `storage.json.corrupt`; the extension starts with empty storage and a line in its log. One the app can't read at all (a permission, a disk error) stays where it is: the extension starts empty, with a line in its log, and its storage isn't saved over that file.
+- **Unreadable file:** one that isn't valid JSON or breaks these limits is kept aside as `storage.json.corrupt`; the extension starts with empty storage and a line in its log. One the app can't read at all (a permission, a disk error) stays where it is: the extension starts empty, with a line in its log, and its storage isn't saved over that file. The same holds for a bad file the app can't set aside (the log says so): nothing is saved while the extension runs, even if the problem goes away; restart it to try again.
 - **Removing** the extension in Configuration deletes its package and its storage.
 
 ## Notices
