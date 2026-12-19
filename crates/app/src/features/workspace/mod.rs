@@ -1152,7 +1152,6 @@ impl Workspace {
         self.sidebar_cwd = None;
         self.sidebar_memory = None;
         self.sidebar_history = None;
-        self.sidebar_github = None;
         if self.sidebar_memory_active {
             self.ensure_sidebar_memory(window, cx);
         } else if self.sidebar_history_active {

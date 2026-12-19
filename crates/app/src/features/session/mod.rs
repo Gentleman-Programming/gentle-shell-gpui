@@ -293,6 +293,9 @@ pub struct SessionView {
     extension: state::ExtensionUi,
     dialog_input: Entity<TextareaState>,
     activity: state::TurnActivity,
+    /// Shell tool commands in flight, by tool call id, so a GitHub refresh is
+    /// emitted when the command finishes rather than when it starts.
+    shell_commands: HashMap<String, String>,
     agents_panel: AgentsPanel,
     agents_dock: agents::AgentsDockState,
     /// This session's live permission mode (Gentle Shell's `gentle:mode`
@@ -384,6 +387,14 @@ pub struct SessionView {
 }
 
 impl EventEmitter<SessionEvent> for SessionView {}
+
+/// A shell command the session started that may change GitHub state
+/// (`git push` or a `gh` subcommand), so a workspace's GitHub panel can
+/// refresh without the agent asking it to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GithubCommand(pub String);
+
+impl EventEmitter<GithubCommand> for SessionView {}
 
 /// Where a skill comes from, as the `/` menu and the palette word it:
 /// the package spec or folder with its scope, the package a launch option
@@ -602,6 +613,7 @@ impl SessionView {
             extension: state::ExtensionUi::default(),
             dialog_input,
             activity: state::TurnActivity::default(),
+            shell_commands: HashMap::new(),
             agents_panel: AgentsPanel::default(),
             agents_dock: agents::AgentsDockState::default(),
             mode: None,

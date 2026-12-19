@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use super::state::desktop;
 use super::state::{BackendStatus, Dialog, TurnActivity};
-use super::{SessionEvent, SessionView, view};
+use super::{GithubCommand, SessionEvent, SessionView, view};
 use crate::features::browser::CanvasNotice;
 use crate::features::genui::{DiagramEvent, Surface, TemplatesEvent, TemplatesView};
 use crate::features::git;
@@ -73,6 +73,62 @@ impl SessionView {
         self.sync_chrome(cx);
     }
 
+    fn note_github_command(&self, command: &str, cx: &mut Context<Self>) {
+        if gentle_core::git::github::command_refreshes_github(command) {
+            cx.emit(GithubCommand(command.to_string()));
+        }
+    }
+
+    fn remember_shell_command(&mut self, event: &Value) {
+        if !matches!(
+            event["toolName"].as_str(),
+            Some("bash" | "bash_background" | "monitor")
+        ) {
+            return;
+        }
+        let Some(call_id) = event["toolCallId"].as_str().filter(|id| !id.is_empty()) else {
+            return;
+        };
+        let Some(command) = event["args"]["command"].as_str() else {
+            return;
+        };
+        self.shell_commands
+            .insert(call_id.to_string(), command.to_string());
+    }
+
+    /// A shell command finished: refresh the GitHub panel if it was a
+    /// `git push` or `gh` subcommand, whether it succeeded or failed (a
+    /// failed command changes nothing, so the extra reload is harmless).
+    fn finish_shell_command(&mut self, event: &Value, cx: &mut Context<Self>) {
+        let Some(call_id) = event["toolCallId"].as_str().filter(|id| !id.is_empty()) else {
+            return;
+        };
+        let Some(command) = self.shell_commands.remove(call_id) else {
+            return;
+        };
+        self.note_github_command(&command, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tool_started_for_test(&mut self, call_id: &str, command: &str) {
+        let event = serde_json::json!({
+            "toolName": "bash",
+            "toolCallId": call_id,
+            "args": {"command": command},
+        });
+        self.remember_shell_command(&event);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tool_finished_for_test(&mut self, call_id: &str, cx: &mut Context<Self>) {
+        let event = serde_json::json!({
+            "toolName": "bash",
+            "toolCallId": call_id,
+            "result": {},
+        });
+        self.finish_shell_command(&event, cx);
+    }
+
     fn handle(&mut self, incoming: Incoming, window: &mut Window, cx: &mut Context<Self>) {
         match incoming {
             Incoming::Event(event) => self.handle_event(&event, window, cx),
@@ -88,6 +144,7 @@ impl SessionView {
                 self.usage.compacting = false;
                 self.transcript.interrupt();
                 self.extension.dialogs.clear();
+                self.shell_commands.clear();
                 // Nothing the dead backend said or numbered applies any more.
                 self.desktop.reset();
                 self.permission.reset(self.desktop.session());
@@ -194,6 +251,7 @@ impl SessionView {
             }
             Some("tool_execution_start") => {
                 self.activity.tool_started(event);
+                self.remember_shell_command(event);
                 // An agent booting or driving a device from its shell shows up
                 // in the window's instance tray. Launching from the card
                 // itself does not pass through here.
@@ -221,6 +279,7 @@ impl SessionView {
                     self.apply_todo(tasks, cx);
                 }
                 self.activity.tool_ended(event);
+                self.finish_shell_command(event, cx);
                 if event["toolName"] == "gentle_design"
                     && let Some(canvas) =
                         tool_design_canvas(details, self.desktop.design_events_ready())
