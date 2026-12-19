@@ -7,7 +7,7 @@
 
 use std::ffi::c_void;
 use std::num::NonZeroIsize;
-use std::sync::Once;
+use std::sync::{Mutex, Once};
 
 use gentle_core::browser::Profile;
 use gpui_kit::{Bounds, Pixels, Window};
@@ -76,6 +76,13 @@ impl HasWindowHandle for Parent {
     }
 }
 
+/// Every live browser popup, so one losing the foreground to another program
+/// hides its siblings too: only the popup that held activation gets
+/// `WM_ACTIVATE`, and the others wait for a frame that may never come (#1435).
+static POPUPS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+fn popup_handle(popup: isize) -> HWND {
+    HWND(popup as *mut c_void)
+}
 unsafe extern "system" fn popup_proc(
     hwnd: HWND,
     message: u32,
@@ -92,8 +99,14 @@ unsafe extern "system" fn popup_proc(
             unsafe { GetWindowThreadProcessId(next, Some(&mut pid)) };
         }
         if pid != unsafe { GetCurrentProcessId() } {
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_HIDE);
+            let popups: Vec<isize> = POPUPS
+                .lock()
+                .map(|popups| popups.clone())
+                .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
+            for popup in popups {
+                unsafe {
+                    let _ = ShowWindow(popup_handle(popup), SW_HIDE);
+                }
             }
         }
     }
@@ -197,13 +210,18 @@ impl NativeView {
         }
         .build_as_child(&Parent(popup));
         match webview {
-            Ok(webview) => Ok(Self {
-                webview: Some(webview),
-                _context: context,
-                popup,
-                owner,
-                placed: None,
-            }),
+            Ok(webview) => {
+                if let Ok(mut popups) = POPUPS.lock() {
+                    popups.push(popup.0 as isize);
+                }
+                Ok(Self {
+                    webview: Some(webview),
+                    _context: context,
+                    popup,
+                    owner,
+                    placed: None,
+                })
+            }
             Err(error) => {
                 unsafe {
                     let _ = DestroyWindow(popup);
@@ -356,6 +374,9 @@ impl NativeView {
 impl Drop for NativeView {
     fn drop(&mut self) {
         self.webview = None;
+        if let Ok(mut popups) = POPUPS.lock() {
+            popups.retain(|popup| *popup != self.popup.0 as isize);
+        }
         unsafe {
             let _ = DestroyWindow(self.popup);
         }
