@@ -124,7 +124,7 @@ fn remote_status(choice: &Backend) -> Option<TowerStatus> {
 const REMOTE_BUILD: &str = r#"set -e; d="$(mktemp -d)"; trap 'rm -rf "$d"' EXIT; tar -xzf "$1" -C "$d"; rm -f "$1"; cd "$d"/*/web/tower; npx -y pnpm@10 install --frozen-lockfile; npx -y pnpm@10 build; test -f dist/index.html; w="$2/web/tower"; mkdir -p "$w"; rm -rf "$w/.dist-$$"; cp -R dist "$w/.dist-$$"; rm -rf "$w/dist"; mv "$w/.dist-$$" "$w/dist""#;
 
 fn remote_install(choice: &Backend, log: &Log, words: &Words) -> Result<(), String> {
-    let label = choice.label();
+    let label = backend::name(choice);
     let found =
         remote_status(choice).ok_or_else(|| format!("{} {label}.", words.tower_no_package_in))?;
     if found.built {
