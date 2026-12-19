@@ -32,7 +32,9 @@ use crate::shared::ui;
 pub use model::{Backdrop, SHARE_EXTENSION};
 use model::{Fit, VideoSource};
 pub use scene::AppState;
-use scene::{Pace, STRIDE, Scene, Setup};
+// What an extension's canvas (features/extensions) draws with and produces.
+pub(crate) use scene::{Frame, KIT, MAX_POINTS, MAX_SHAPES, STRIDE, copy_f64s};
+use scene::{Pace, Scene, Setup};
 
 /// The scenes the app ships, adapted from claude-desktop-themes (MIT, see
 /// `themes/scenes/LICENSE`) plus the app's own.

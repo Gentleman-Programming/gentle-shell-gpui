@@ -1,0 +1,29 @@
+{
+  "api": 0,
+  "id": "water",
+  "name": { "en": "Water reminder (example)", "es": "Recordatorio de agua (ejemplo)" },
+  "version": "0.1.0",
+  "description": {
+    "en": "An example extension. Separate from the built-in water reminder: with both on, both remind you.",
+    "es": "Una extensión de ejemplo. Es independiente del recordatorio de agua integrado: con los dos activos, ambos te avisan."
+  },
+  "commands": [
+    { "id": "show", "title": { "en": "Show the reminder now", "es": "Mostrar el recordatorio ahora" } }
+  ],
+  "settings": [
+    {
+      "id": "enabled",
+      "type": "toggle",
+      "title": { "en": "Remind me", "es": "Recordármelo" },
+      "default": true
+    },
+    {
+      "id": "every-minutes",
+      "type": "choice",
+      "title": { "en": "Every", "es": "Cada" },
+      "choices": [20, 30, 60, 120],
+      "labels": ["20 min", "30 min", { "en": "1 hour", "es": "1 hora" }, { "en": "2 hours", "es": "2 horas" }],
+      "default": 60
+    }
+  ]
+}
