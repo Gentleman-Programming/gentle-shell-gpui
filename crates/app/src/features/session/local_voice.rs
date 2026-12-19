@@ -114,7 +114,9 @@ impl SessionView {
     /// The press on a remote tab before this computer's dictation is up:
     /// start the helper once, and run the press when its status arrives.
     pub(super) fn local_voice_press(&mut self, cx: &mut Context<Self>) {
-        let home = dirs::home_dir().unwrap_or_else(|| self.cwd.clone());
+        // Not a project: nothing it writes beside itself lands in one, or
+        // in the home folder.
+        let folder = std::env::temp_dir();
         let Some(local) = &mut self.local_voice else {
             return;
         };
@@ -132,8 +134,12 @@ impl SessionView {
                 .background_executor()
                 .spawn(async move {
                     // No session: this process only serves the mic.
-                    let mut spec = pi_rpc::resolve_backend(&home)?;
+                    let mut spec = pi_rpc::resolve_backend(&folder)?;
                     spec.args.push("--no-session".into());
+                    // Only the mic: setting Gentle Shell up is the app's and
+                    // its tabs' job, and would outlast the probe's deadline.
+                    spec.env
+                        .push(("GENTLE_SHELL_NO_AUTO_SETUP".into(), "1".into()));
                     PiProcess::spawn(&spec)
                 })
                 .await;
