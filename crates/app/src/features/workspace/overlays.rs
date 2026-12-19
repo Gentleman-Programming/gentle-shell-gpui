@@ -24,6 +24,8 @@ impl Workspace {
         match &overlay {
             // Their query took the keyboard as they were built.
             Overlay::Palette(_) | Overlay::Explorer(_) => {}
+            // Its search did too, when the window is wide enough to draw it.
+            Overlay::Settings(view) if view.read(cx).search_focus(cx).is_focused(window) => {}
             Overlay::Review(view) => view.focus_handle(cx).focus(window, cx),
             Overlay::Welcome(view) => view.read(cx).focus_handle().clone().focus(window, cx),
             // No focusable root of their own: the workspace's, which the
@@ -1599,7 +1601,7 @@ mod tests {
     use gpui_kit::{
         AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
         KeyBinding, ParentElement as _, Render, Styled as _, TestAppContext, VisualTestContext,
-        Window, WindowOptions, div, px,
+        Window, WindowOptions, div, px, size,
     };
 
     use gentle_core::commands::Screen;
@@ -1805,6 +1807,195 @@ mod tests {
                 "Esc closed the screen"
             );
         });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Configuration takes the keyboard as it opens: its search field holds
+    /// it (not the workspace behind the screen), so typing searches, Tab
+    /// stays in the field instead of walking the tree behind the modal, Esc
+    /// still closes the screen and closing gives the keyboard back to the
+    /// pane.
+    #[gpui::test]
+    fn configuration_search_takes_the_keyboard(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir().join(format!("gs-settings-focus-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let space = Space::new("A".into(), root.clone());
+        let slot: Rc<RefCell<Option<Entity<Workspace>>>> = Rc::default();
+        let found = slot.clone();
+        with_workspace(cx, vec![space], 0, move |_, _, cx| {
+            *found.borrow_mut() = Some(cx.entity())
+        });
+        let workspace = slot.borrow_mut().take().unwrap();
+        cx.update(|cx| {
+            cx.set_global(crate::features::settings::InertSettingsProbes);
+            crate::shared::themes::init(cx);
+            crate::shared::backdrop::init(cx);
+            crate::features::browser::init(cx);
+            crate::features::app_update::init(cx);
+            crate::features::hydration::init(cx);
+            cx.bind_keys([KeyBinding::new(
+                "escape",
+                CloseOverlay,
+                Some("GentleWorkspace"),
+            )]);
+        });
+        let (window, _) = cx
+            .update(|cx| {
+                let workspace = workspace.clone();
+                gpui_kit::open_window(WindowOptions::default(), cx, move |_, _| workspace)
+            })
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window, cx);
+        let pane = cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.open_workspace_tab(0, PaneKind::Terminal, window, cx);
+                ws.panes[&ws.focused_pane().unwrap()].item.focus.clone()
+            })
+        });
+        draw(&mut cx);
+        cx.update(|window, _| assert!(pane.is_focused(window)));
+
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.open_settings(window, cx)));
+        draw(&mut cx);
+        let search = cx.update(|_, cx| {
+            let Some((Overlay::Settings(view), _)) = &workspace.read(cx).overlay else {
+                panic!("Configuration must open from the workspace");
+            };
+            view.read(cx).search_focus(cx)
+        });
+        cx.update(|window, cx| {
+            assert!(search.is_focused(window), "the search took the keyboard");
+            assert!(
+                !workspace.read(cx).focus.is_focused(window) && !pane.is_focused(window),
+                "nothing behind the screen holds the keyboard"
+            );
+        });
+
+        cx.simulate_keystrokes("tab");
+        draw(&mut cx);
+        cx.update(|window, _| {
+            assert!(search.is_focused(window), "Tab stayed in the screen");
+        });
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(
+                workspace.read(cx).overlay.is_none(),
+                "Esc closed the screen"
+            );
+            assert!(pane.is_focused(window), "closing gave it back to the pane");
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A workspace drawn in a window `width` wide, with a terminal pane that
+    /// holds the keyboard, Esc bound to CloseOverlay and the workspace's own
+    /// lost-focus listener, as the app registers it in `Workspace::new`.
+    fn configuration_window(
+        cx: &mut TestAppContext,
+        name: &str,
+        width: f32,
+    ) -> (
+        Entity<Workspace>,
+        VisualTestContext,
+        FocusHandle,
+        std::path::PathBuf,
+    ) {
+        let root = std::env::temp_dir().join(format!("gs-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let space = Space::new("A".into(), root.clone());
+        let slot: Rc<RefCell<Option<Entity<Workspace>>>> = Rc::default();
+        let found = slot.clone();
+        with_workspace(cx, vec![space], 0, move |_, _, cx| {
+            *found.borrow_mut() = Some(cx.entity())
+        });
+        let workspace = slot.borrow_mut().take().unwrap();
+        cx.update(|cx| {
+            cx.set_global(crate::features::settings::InertSettingsProbes);
+            crate::shared::themes::init(cx);
+            crate::shared::backdrop::init(cx);
+            crate::features::browser::init(cx);
+            crate::features::app_update::init(cx);
+            crate::features::hydration::init(cx);
+            cx.bind_keys([KeyBinding::new(
+                "escape",
+                CloseOverlay,
+                Some("GentleWorkspace"),
+            )]);
+        });
+        let (window, _) = cx
+            .update(|cx| {
+                let workspace = workspace.clone();
+                gpui_kit::open_window(WindowOptions::default(), cx, move |_, _| workspace)
+            })
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window, cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let watching = Workspace::watch_lost_focus(window, cx);
+                ws._lifecycle.push(watching);
+            })
+        });
+        let pane = cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.open_workspace_tab(0, PaneKind::Terminal, window, cx);
+                ws.panes[&ws.focused_pane().unwrap()].item.focus.clone()
+            })
+        });
+        cx.simulate_resize(size(px(width), px(900.)));
+        draw(&mut cx);
+        cx.update(|window, _| assert!(pane.is_focused(window)));
+        (workspace, cx, pane, root)
+    }
+
+    /// Esc closes Configuration and hands the keyboard back to the pane.
+    fn esc_closes_configuration(
+        workspace: &Entity<Workspace>,
+        pane: &FocusHandle,
+        cx: &mut VisualTestContext,
+    ) {
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(
+                workspace.read(cx).overlay.is_none(),
+                "Esc closed the screen"
+            );
+            assert!(pane.is_focused(window), "closing gave it back to the pane");
+        });
+    }
+
+    /// In a window too narrow for the category rail the search isn't drawn
+    /// until the category picker opens; the keyboard stays where Esc reaches
+    /// CloseOverlay, so the screen still closes with it.
+    #[gpui::test]
+    fn configuration_closes_with_esc_in_a_narrow_window(cx: &mut TestAppContext) {
+        let (workspace, mut cx, pane, root) = configuration_window(cx, "settings-narrow", 600.);
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.open_settings(window, cx)));
+        draw(&mut cx);
+        draw(&mut cx);
+        esc_closes_configuration(&workspace, &pane, &mut cx);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The window shrinks under Configuration and its search, which held the
+    /// keyboard, is no longer drawn: Esc still closes the screen.
+    #[gpui::test]
+    fn configuration_closes_with_esc_after_the_window_shrinks(cx: &mut TestAppContext) {
+        let (workspace, mut cx, pane, root) = configuration_window(cx, "settings-shrinks", 1280.);
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.open_settings(window, cx)));
+        draw(&mut cx);
+        cx.update(|window, cx| {
+            let Some((Overlay::Settings(view), _)) = &workspace.read(cx).overlay else {
+                panic!("Configuration must open from the workspace");
+            };
+            assert!(view.read(cx).search_focus(cx).is_focused(window));
+        });
+        cx.simulate_resize(size(px(600.), px(900.)));
+        draw(&mut cx);
+        draw(&mut cx);
+        esc_closes_configuration(&workspace, &pane, &mut cx);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
