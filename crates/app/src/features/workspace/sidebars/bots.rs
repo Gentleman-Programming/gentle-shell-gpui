@@ -1184,9 +1184,16 @@ impl Workspace {
                 NewBotEvent::Close => {
                     let target = sheet.read(cx).target().to_owned();
                     this.bots.new_bot = None;
-                    this.bots
-                        .focus_handle(&Row::Header(target).focus_key(), cx)
-                        .focus(window, cx);
+                    // Its header takes the keyboard back only while it is
+                    // drawn; compacted or horizontal, the active pane does
+                    // (#1002).
+                    if this.bots_list_drawn(window, cx) {
+                        this.bots
+                            .focus_handle(&Row::Header(target).focus_key(), cx)
+                            .focus(window, cx);
+                    } else {
+                        this.focus_active(window, cx);
+                    }
                     cx.notify();
                 }
             },
@@ -1266,22 +1273,95 @@ impl Workspace {
         let place = Self::machine_place(machine, cx);
         let sheet = cx.new(|cx| BotSheet::new(key.0.clone(), key.1.clone(), place, cx));
         sheet.read(cx).first_focus().focus(window, cx);
-        let row = Row::Bot(key.clone()).focus_key();
         let bot = key.clone();
         let subscription = cx.subscribe_in(
             &sheet,
             window,
             move |this, _, event: &BotSheetEvent, window, cx| match event {
                 BotSheetEvent::Close => {
-                    this.bots.sheet = None;
-                    this.bots.focus_handle(&row, cx).focus(window, cx);
-                    cx.notify();
+                    this.close_settings_sheet(window, cx);
                 }
                 BotSheetEvent::Delete => this.confirm_delete_bot(&bot, window, cx),
             },
         );
         self.bots.sheet = Some((sheet, subscription));
         cx.notify();
+    }
+
+    /// The settings sheet goes as its Close does: it, with the daily work's
+    /// editor it filled, and the bot's row takes the keyboard back. A row
+    /// that is no longer drawn (its bot deleted, the tab search hiding it,
+    /// or the navigator not listing it) can't hold it, so the active pane
+    /// does (#1002).
+    fn close_settings_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(key) = self.bots.sheet.as_ref().map(|(sheet, _)| {
+            let (target, bot) = sheet.read(cx).key();
+            (target.to_owned(), bot.to_owned())
+        }) else {
+            return false;
+        };
+        self.bots.sheet = None;
+        if self.bot_row_drawn(&key, window, cx) {
+            self.bots
+                .focus_handle(&Row::Bot(key).focus_key(), cx)
+                .focus(window, cx);
+        } else {
+            self.focus_active(window, cx);
+        }
+        cx.notify();
+        true
+    }
+
+    /// Whether the navigator draws its rows in `window`: the vertical tab
+    /// panel is drawn (vertical placement with width in the layout, as
+    /// `render` gates it) and it shows its list, not the compact rail (#1002).
+    fn bots_list_drawn(&self, window: &Window, cx: &App) -> bool {
+        if !self.navigation_visible() {
+            return false;
+        }
+        let scale = f32::from(window.rem_size()) / 16.;
+        let width = f32::from(window.viewport_size().width) / scale;
+        let layout = self
+            .responsive_plan(width, scale, std::time::Instant::now(), cx)
+            .layout;
+        layout.tabs.0 > 0. && !layout.compact
+    }
+
+    /// Whether bot `key`'s row is drawn: the navigator lists it, its server
+    /// still lists it, and the tab search, if any, finds it or its machine,
+    /// as `bots_sidebar` and the machines list filter them (#1002).
+    fn bot_row_drawn(&self, key: &BotKey, window: &Window, cx: &App) -> bool {
+        if !self.bots_list_drawn(window, cx) {
+            return false;
+        }
+        let Some(machine) = bots::machine(&key.0, cx) else {
+            return false;
+        };
+        let Some(bot) = (machine.bots.listed.iter().flatten()).find(|bot| bot.id == key.1) else {
+            return false;
+        };
+        let query = self.tab_search.read(cx).value().trim().to_lowercase();
+        query.is_empty()
+            || bot.spec.name.to_lowercase().contains(&query)
+            || (key.0 != THIS_MACHINE && machine.saved.name.to_lowercase().contains(&query))
+    }
+
+    /// Esc, from anywhere in the workspace: the bots sheets close as their own
+    /// Close and Cancel do, and `true` says one did. The settings sheet goes
+    /// first: it is the one drawn under a row.
+    pub(in super::super) fn close_bot_sheets(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.close_settings_sheet(window, cx) {
+            return true;
+        }
+        let Some(sheet) = self.bots.new_bot.as_ref().map(|(sheet, _)| sheet.clone()) else {
+            return false;
+        };
+        sheet.update(cx, |sheet, cx| sheet.close(cx));
+        true
     }
 
     /// The machine as the owner reads it: "This machine" or its name.
@@ -1327,17 +1407,20 @@ impl Workspace {
 
     /// What deleting a bot leaves behind in the sidebar: its sheet and its
     /// field go once its server no longer lists it, and a refusal is shown.
+    /// A sheet whose bot is gone goes the way its Close takes it, rather than
+    /// staying open under a row that is no longer drawn (#1002).
     fn settle_bot_deletions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let gone = |target: &str, bot: &str, cx: &App| {
             bots::machine(target, cx)
                 .and_then(|m| m.bots.listed.as_ref())
                 .is_some_and(|bots| bots.iter().all(|listed| listed.id != bot))
         };
-        if (self.bots.sheet.as_ref()).is_some_and(|(sheet, _)| {
+        let unlisted = (self.bots.sheet.as_ref()).is_some_and(|(sheet, _)| {
             let (target, bot) = sheet.read(cx).key();
             gone(target, bot, cx)
-        }) {
-            self.bots.sheet = None;
+        });
+        if unlisted {
+            self.close_settings_sheet(window, cx);
         }
         if (self.bots.composer.as_ref()).is_some_and(|c| gone(&c.key.0, &c.key.1, cx)) {
             self.bots.composer = None;
@@ -1381,7 +1464,7 @@ mod tests {
     use crate::features::remote::{self, AssignmentHistory, SavedMachine};
     use gentle_core::remote_machines::SshAddress;
     use gpui_kit::component::WindowExt as _;
-    use gpui_kit::{Entity, Modifiers, TestAppContext, VisualTestContext, px};
+    use gpui_kit::{Entity, Modifiers, TestAppContext, VisualTestContext, point, px, rems};
     use pi_rpc::remote::relay::{
         self as wire, Activity, AssignmentState, BotAssignment, BotDefinition, BotSpec, SessionInfo,
     };
@@ -2027,6 +2110,346 @@ mod tests {
         redraw_until(&mut cx, |cx| !drawn(cx, "bot-sheet"));
     }
 
+    /// #1002: the longer Spanish labels ("Cerrar", "Eliminar bot…",
+    /// "Desactivar", "Guardar") push the action row past the island's right
+    /// edge, and the island clips what it holds: "Guardar" was cut there. The
+    /// essential actions never shrink into a clip; the row moves them to a
+    /// line of their own first.
+    #[gpui_kit::test]
+    fn the_sheets_actions_stay_inside_it_with_the_long_labels(cx: &mut TestAppContext) {
+        // The sheet draws Spanish's longer labels from here on.
+        cx.update(|cx| {
+            crate::shared::language::use_for_test("es", cx);
+            assert_eq!(crate::shared::language::code(cx), "es");
+        });
+        let (_, mut cx) = window(cx, std::env::temp_dir(), 720., 1.);
+        let relay = attach(
+            &mut cx,
+            &studio(),
+            &json!({"botDefinitions": true, "botActivations": true, "botDelete": true}),
+        );
+        listed(&mut cx, &relay, STUDIO, &[bot(BOT, "Notes", "/srv")]);
+        open_sheet_with_daily_work(&mut cx, &relay, BOT);
+        let sheet = cx.debug_bounds("bot-sheet").unwrap();
+        for action in [
+            "bot-sheet-close",
+            "bot-sheet-delete",
+            "bot-daily-turn-off",
+            "bot-daily-save",
+        ] {
+            let bounds = cx
+                .debug_bounds(sel(action.into()))
+                .unwrap_or_else(|| panic!("{action} is drawn"));
+            assert!(
+                bounds.left() >= sheet.left() && bounds.right() <= sheet.right(),
+                "{action} {bounds:?} runs out of the sheet {sheet:?}"
+            );
+        }
+        // The group keeps the row's end: on its own line, still right-aligned.
+        let save = cx.debug_bounds("bot-daily-save").unwrap();
+        assert!(
+            save.right() <= sheet.right() && save.right() > sheet.right() - px(16.),
+            "Save {save:?} does not end the row inside {sheet:?}"
+        );
+    }
+
+    /// What `the_sheets_actions_stay_inside_it_with_the_long_labels` keeps:
+    /// the row's order and right-aligned actions, at the island's inner edge.
+    #[gpui_kit::test]
+    fn the_sheets_actions_keep_their_place_at_the_rows_end(cx: &mut TestAppContext) {
+        let (_, mut cx) = window(cx, std::env::temp_dir(), 1280., 1.);
+        let relay = attach(
+            &mut cx,
+            &studio(),
+            &json!({"botDefinitions": true, "botActivations": true, "botDelete": true}),
+        );
+        listed(&mut cx, &relay, STUDIO, &[bot(BOT, "Notes", "/srv")]);
+        open_sheet_with_daily_work(&mut cx, &relay, BOT);
+        let sheet = cx.debug_bounds("bot-sheet").unwrap();
+        let close = cx.debug_bounds("bot-sheet-close").unwrap();
+        let delete = cx.debug_bounds("bot-sheet-delete").unwrap();
+        let off = cx.debug_bounds("bot-daily-turn-off").unwrap();
+        let save = cx.debug_bounds("bot-daily-save").unwrap();
+        assert!(
+            delete.center().x > close.center().x,
+            "Delete {delete:?} left Close {close:?}"
+        );
+        assert!(
+            off.center().x < save.center().x,
+            "Turn off {off:?} left Save's place {save:?}"
+        );
+        assert!(
+            save.right() <= sheet.right() && save.right() > sheet.right() - px(16.),
+            "Save {save:?} does not end the row inside {sheet:?}"
+        );
+    }
+
+    /// #1002 (S1, S5): with the Spanish labels ("Cerrar", "Eliminar bot…",
+    /// "Desactivar", "Guardar") at 720 px there is too little room for the
+    /// sheet's own actions beside Close and Delete. The group is never squeezed
+    /// in there: it stays inside the sheet, beside the left group or on a line
+    /// of its own below it, and its buttons keep their order.
+    #[gpui_kit::test]
+    fn the_action_group_never_gets_squeezed_beside_close_and_delete(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::shared::language::use_for_test("es", cx);
+            assert_eq!(crate::shared::language::code(cx), "es");
+        });
+        let (_, mut cx) = window(cx, std::env::temp_dir(), 720., 1.);
+        let relay = attach(
+            &mut cx,
+            &studio(),
+            &json!({"botDefinitions": true, "botActivations": true, "botDelete": true}),
+        );
+        listed(&mut cx, &relay, STUDIO, &[bot(BOT, "Notes", "/srv")]);
+        open_sheet_with_daily_work(&mut cx, &relay, BOT);
+        let sheet = cx.debug_bounds("bot-sheet").unwrap();
+        let close = cx.debug_bounds("bot-sheet-close").unwrap();
+        let delete = cx.debug_bounds("bot-sheet-delete").unwrap();
+        let off = cx.debug_bounds("bot-daily-turn-off").unwrap();
+        let save = cx.debug_bounds("bot-daily-save").unwrap();
+        // An action is never squeezed out of the island, which clips.
+        for (action, bounds) in [
+            ("bot-sheet-close", close),
+            ("bot-sheet-delete", delete),
+            ("bot-daily-turn-off", off),
+            ("bot-daily-save", save),
+        ] {
+            assert!(
+                bounds.left() >= sheet.left()
+                    && bounds.right() <= sheet.right()
+                    && bounds.top() >= sheet.top()
+                    && bounds.bottom() <= sheet.bottom(),
+                "{action} {bounds:?} runs out of the sheet {sheet:?}"
+            );
+        }
+        // The group is either beside the left group or on a line of its own
+        // below it, never over it: no room beside them means another line, not
+        // a squeeze (`docs/design-system.md#header-and-row-priorities`).
+        for (action, bounds) in [("bot-daily-turn-off", off), ("bot-daily-save", save)] {
+            assert!(
+                bounds.left() >= delete.right() || bounds.top() >= close.bottom(),
+                "{action} {bounds:?} is neither beside Close {close:?} and Delete {delete:?} \
+                 nor below them"
+            );
+        }
+        assert!(
+            save.left() >= off.right(),
+            "Turn off {off:?} overlaps Save's place {save:?}"
+        );
+    }
+
+    /// #1002: a click outside the sheet used to close it, so its owner could
+    /// not look at another window or the bot's folder while editing. Esc still
+    /// closes it, wherever the keyboard is:
+    /// `escape_closes_the_bot_sheet_from_anywhere` proves that.
+    #[gpui_kit::test]
+    fn a_click_outside_the_bot_sheet_leaves_it_open(cx: &mut TestAppContext) {
+        let (_, mut cx) = window(cx, std::env::temp_dir(), 720., 1.);
+        let relay = attach(&mut cx, &studio(), &json!({"botDefinitions": true}));
+        listed(&mut cx, &relay, STUDIO, &[bot(BOT, "Notes", "/srv")]);
+        open_sheet(&mut cx, STUDIO, BOT);
+        assert!(drawn(&mut cx, "bot-sheet-folder"), "its settings show");
+        // Far from the sheet: the empty conversation area beside it.
+        let sheet = cx.debug_bounds("bot-sheet").unwrap();
+        let away = point(px(720. - 24.), px(600. - 24.));
+        assert!(!sheet.contains(&away), "{away:?} is inside {sheet:?}");
+        cx.simulate_click(away, Modifiers::none());
+        redraw_until(&mut cx, |cx| drawn(cx, "bot-sheet"));
+        assert!(drawn(&mut cx, "bot-sheet-folder"), "it stays open");
+    }
+
+    /// #1002 (S2, S4): Esc closes both sheets wherever the keyboard is, not
+    /// only inside them: its route is the workspace's Esc ladder
+    /// (`on_close_overlay` → `close_bot_sheets`), which a sheet's own key
+    /// handler never sees from elsewhere.
+    #[gpui_kit::test]
+    fn escape_closes_the_bot_sheet_from_anywhere(cx: &mut TestAppContext) {
+        // The app's own Esc binding (`bind_defaults` in app/mod.rs), which the
+        // test window doesn't install: it is what carries Esc from a focused
+        // row to the workspace's CloseOverlay.
+        cx.update(|cx| {
+            cx.bind_keys([gpui_kit::KeyBinding::new(
+                "escape",
+                crate::features::workspace::CloseOverlay,
+                Some("GentleWorkspace"),
+            )]);
+        });
+        let hello = json!({"botDefinitions": true});
+        let (workspace, mut cx) = window(cx, std::env::temp_dir(), 720., 1.);
+        let local = attach(&mut cx, &SavedMachine::this_machine(), &hello);
+        let relay = attach(&mut cx, &studio(), &hello);
+        listed(
+            &mut cx,
+            &local,
+            LOCAL,
+            &[bot(OTHER, "Other", "/srv"), bot(BOT, "Notes", "/srv")],
+        );
+        listed(&mut cx, &relay, STUDIO, &[bot(BOT, "Notes", "/srv")]);
+        // This machine's first row, above the sheet: clicking it takes the
+        // keyboard out of the sheet, as clicking another row does.
+        let away = format!("bot-{LOCAL}-{OTHER}");
+        let away_key = format!("bot:{LOCAL}:{OTHER}");
+
+        open_sheet(&mut cx, STUDIO, BOT);
+        let sheet = workspace
+            .read_with(&cx, |ws, cx| {
+                ws.bots
+                    .sheet
+                    .as_ref()
+                    .map(|(sheet, _)| sheet.read(cx).first_focus())
+            })
+            .expect("the settings sheet is open");
+        assert!(
+            cx.update(|window, _| sheet.is_focused(window)),
+            "the sheet took the keyboard"
+        );
+        click_outside_sheet(&mut cx, &workspace, &away, &away_key);
+        redraw_until(&mut cx, |cx| drawn(cx, "bot-sheet"));
+        assert!(
+            !cx.update(|window, _| sheet.is_focused(window)),
+            "the keyboard stayed inside the sheet"
+        );
+        cx.simulate_keystrokes("escape");
+        redraw_until(&mut cx, |cx| !drawn(cx, "bot-sheet"));
+
+        // The create-bot sheet, from the group's ＋.
+        click(&mut cx, &format!("bots-new-{STUDIO}"));
+        redraw_until(&mut cx, |cx| drawn(cx, "new-bot-sheet"));
+        click_outside_sheet(&mut cx, &workspace, &away, &away_key);
+        redraw_until(&mut cx, |cx| drawn(cx, "new-bot-sheet"));
+        assert!(
+            drawn(&mut cx, "new-bot-create"),
+            "it is still the create sheet"
+        );
+        cx.simulate_keystrokes("escape");
+        redraw_until(&mut cx, |cx| !drawn(cx, "new-bot-sheet"));
+    }
+
+    /// #1002: with horizontal tabs the vertical navigator is not drawn, so
+    /// a bot's row can't take the keyboard back when its settings sheet
+    /// closes: the active pane takes it.
+    #[gpui_kit::test]
+    fn a_closed_sheet_with_horizontal_tabs_hands_the_keyboard_to_the_active_pane(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, mut cx) = window(cx, std::env::temp_dir(), 1280., 1.);
+        let relay = attach(&mut cx, &studio(), &json!({"botDefinitions": true}));
+        listed(&mut cx, &relay, STUDIO, &[bot(BOT, "Notes", "/srv")]);
+        open_sheet(&mut cx, STUDIO, BOT);
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Horizontal, cx));
+        });
+        redraw_until(&mut cx, |cx| {
+            !drawn(cx, &format!("bot-{STUDIO}-{BOT}")) && !drawn(cx, "bot-sheet")
+        });
+        let closed =
+            cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.close_bot_sheets(window, cx)));
+        assert!(closed, "the settings sheet closed");
+        redraw_until(&mut cx, |cx| {
+            cx.update(|_, cx| workspace.read(cx).bots.sheet.is_none())
+        });
+        let row = workspace.read_with(&*cx, |ws, cx| {
+            ws.bots.focus_handle(&format!("bot:{STUDIO}:{BOT}"), cx)
+        });
+        cx.update(|window, cx| {
+            assert!(
+                !row.is_focused(window),
+                "the keyboard is not left on an undrawn bot row"
+            );
+            assert!(
+                workspace.read(cx).focus.is_focused(window),
+                "the active pane has the keyboard"
+            );
+        });
+    }
+
+    /// #1002: a compacted navigator draws no bot header, so the new-bot
+    /// sheet's Close can't hand the keyboard back to it: the active pane
+    /// takes it.
+    #[gpui_kit::test]
+    fn a_closed_new_bot_sheet_in_the_compact_navigator_hands_the_keyboard_to_the_active_pane(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, mut cx) = window(cx, std::env::temp_dir(), 1280., 1.);
+        let relay = attach(&mut cx, &studio(), &json!({"botDefinitions": true}));
+        listed(&mut cx, &relay, STUDIO, &[bot(BOT, "Notes", "/srv")]);
+        click(&mut cx, &format!("bots-new-{STUDIO}"));
+        redraw_until(&mut cx, |cx| drawn(cx, "new-bot-sheet"));
+        cx.update(|_, cx| workspace.update(cx, |ws, cx| ws.set_sidebar_compact(true, cx)));
+        redraw_until(&mut cx, |cx| {
+            !drawn(cx, &format!("bots-group-{STUDIO}")) && !drawn(cx, "new-bot-sheet")
+        });
+        let closed =
+            cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.close_bot_sheets(window, cx)));
+        assert!(closed, "the new-bot sheet closed");
+        redraw_until(&mut cx, |cx| {
+            cx.update(|_, cx| workspace.read(cx).bots.new_bot.is_none())
+        });
+        let header = workspace.read_with(&*cx, |ws, cx| {
+            ws.bots.focus_handle(&format!("group:{STUDIO}"), cx)
+        });
+        cx.update(|window, cx| {
+            assert!(
+                !header.is_focused(window),
+                "the keyboard is not left on an undrawn bot header"
+            );
+            assert!(
+                workspace.read(cx).focus.is_focused(window),
+                "the active pane has the keyboard"
+            );
+        });
+    }
+
+    /// #1002 (S3): with its server's clock known, the schedule's time field
+    /// draws, and the room it leaves its own text holds the widest value it
+    /// takes, "23:59". At 72 px, its last digit fell outside.
+    #[gpui_kit::test]
+    fn the_schedule_time_field_shows_the_whole_time(cx: &mut TestAppContext) {
+        let (_, mut cx) = window(cx, std::env::temp_dir(), 1280., 1.);
+        let relay = attach(
+            &mut cx,
+            &studio(),
+            &json!({"botDefinitions": true, "botActivations": true}),
+        );
+        listed(&mut cx, &relay, STUDIO, &[bot(BOT, "Notes", "/srv")]);
+        daily_at(&mut cx, &relay, BOT, "23:59", 1);
+        open_sheet(&mut cx, STUDIO, BOT);
+        daily_at(&mut cx, &relay, BOT, "23:59", 1);
+        redraw_until(&mut cx, |cx| drawn(cx, "bot-daily-time"));
+        assert!(
+            drawn(&mut cx, "bot-daily-when"),
+            "the rule's own time reads in words too"
+        );
+        let field = cx.debug_bounds("bot-daily-time").unwrap();
+        // The room the field's text has, taken from the field as drawn rather
+        // than from the width it is given: `ui::field` pads it 0.75rem a side
+        // and draws a 1 px border, and the kit's Small input inside pads a
+        // fixed 8 px a side and, with `appearance(false)`, draws no border of
+        // its own. Only the field's padding follows the interface's size, so
+        // the rem is the window's.
+        let room = cx.update(|window, _| {
+            let side = f32::from(rems(12. / 16.).to_pixels(window.rem_size())) + 1.;
+            f32::from(field.size.width) - 2. * (side + 8.)
+        });
+        // "23:59", the widest time the field holds, at the input's own 0.875rem
+        // in the interface's font, shaped as gpui shapes the kit's text.
+        let widest = cx.update(|window, _| {
+            let size = rems(14. / 16.).to_pixels(window.rem_size());
+            let run = window.text_style().to_run(5);
+            f32::from(
+                window
+                    .text_system()
+                    .shape_line("23:59".into(), size, &[run], None)
+                    .width,
+            )
+        });
+        assert!(
+            widest <= room,
+            "\"23:59\" is {widest} px wide and the field leaves it {room} px"
+        );
+    }
+
     #[gpui_kit::test]
     fn scheduled_work_takes_a_time_and_weekdays_on_the_machine_clock(cx: &mut TestAppContext) {
         let (_, mut cx) = window(cx, std::env::temp_dir(), 1280., 1.);
@@ -2267,6 +2690,52 @@ mod tests {
         }
     }
 
+    /// Answer `bot`'s scheduled work as on, `times` times: its listing reads
+    /// it, and opening its sheet reads it again.
+    fn daily_on(cx: &mut VisualTestContext, relay: &Connection, bot: &str, times: usize) {
+        for _ in 0..times {
+            let read = next_of(cx, relay, "bot_activation_daily_get");
+            assert_eq!(read["botId"], bot);
+            relay
+                .send(&json!({"type": "bot_activation_daily", "id": read["id"],
+                    "botId": bot, "daily": {"workKey": "daily", "text": "Check the inbox."}}))
+                .unwrap();
+        }
+    }
+
+    /// Answer `bot`'s scheduled work as on at `time` every day, on a machine
+    /// whose clock the server reports, once for each of `times` reads.
+    fn daily_at(
+        cx: &mut VisualTestContext,
+        relay: &Connection,
+        bot: &str,
+        time: &str,
+        times: usize,
+    ) {
+        for _ in 0..times {
+            let read = next_of(cx, relay, "bot_activation_daily_get");
+            assert_eq!(read["botId"], bot);
+            relay
+                .send(&json!({"type": "bot_activation_daily", "id": read["id"],
+                    "botId": bot,
+                    "daily": {"workKey": "daily", "text": "Check the inbox.",
+                        "time": time},
+                    "clock": {"time": "13:00", "utcOffsetMinutes": -300}}))
+                .unwrap();
+        }
+    }
+
+    /// Open `bot`'s sheet with its scheduled work on, so Save and Turn off
+    /// both show.
+    fn open_sheet_with_daily_work(cx: &mut VisualTestContext, relay: &Connection, bot: &str) {
+        daily_on(cx, relay, bot, 1);
+        open_sheet(cx, STUDIO, bot);
+        daily_on(cx, relay, bot, 1);
+        redraw_until(cx, |cx| {
+            drawn(cx, "bot-daily-save") && drawn(cx, "bot-daily-turn-off")
+        });
+    }
+
     /// Bot `bot`'s settings sheet of `target`, opened from its row's gear.
     fn open_sheet(cx: &mut VisualTestContext, target: &str, bot: &str) {
         let at = cx
@@ -2276,6 +2745,30 @@ mod tests {
         cx.simulate_mouse_move(at, None, Modifiers::none());
         click(cx, &format!("bot-settings-{target}-{bot}"));
         redraw_until(cx, |cx| drawn(cx, "bot-sheet"));
+    }
+
+    /// Click row `selector` of another machine, outside the sheets, and check
+    /// the keyboard is on that row: a sheet's own Esc only sees keys while the
+    /// keyboard is inside it, so this is what makes the workspace's route the
+    /// one under test.
+    fn click_outside_sheet(
+        cx: &mut VisualTestContext,
+        workspace: &Entity<Workspace>,
+        selector: &str,
+        row: &str,
+    ) {
+        let at = cx.debug_bounds(sel(selector.into())).unwrap().center();
+        for sheet in ["bot-sheet", "new-bot-sheet"] {
+            if let Some(bounds) = cx.debug_bounds(sheet) {
+                assert!(!bounds.contains(&at), "{at:?} is inside {sheet} {bounds:?}");
+            }
+        }
+        click(cx, selector);
+        let focus = workspace.read_with(&*cx, |ws, cx| ws.bots.focus_handle(row, cx));
+        assert!(
+            cx.update(|window, _| focus.is_focused(window)),
+            "{selector} did not take the keyboard"
+        );
     }
 
     fn asking(cx: &mut VisualTestContext) -> bool {
@@ -2291,7 +2784,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn a_bot_is_deleted_only_after_the_owner_confirms_and_its_row_goes(cx: &mut TestAppContext) {
-        let (_, mut cx) = window(cx, std::env::temp_dir(), 1280., 1.);
+        let (workspace, mut cx) = window(cx, std::env::temp_dir(), 1280., 1.);
         let relay = attach(
             &mut cx,
             &studio(),
@@ -2338,6 +2831,13 @@ mod tests {
                 && drawn(cx, &format!("bot-{STUDIO}-{OTHER}"))
                 && !drawn(cx, "bot-sheet")
         });
+        let gone = workspace.read_with(&*cx, |ws, cx| {
+            ws.bots.focus_handle(&format!("bot:{STUDIO}:{BOT}"), cx)
+        });
+        assert!(
+            !cx.update(|window, _| gone.is_focused(window)),
+            "the keyboard is not left on the deleted bot's row"
+        );
     }
 
     #[gpui_kit::test]
