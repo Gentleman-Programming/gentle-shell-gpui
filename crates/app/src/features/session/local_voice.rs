@@ -157,10 +157,25 @@ impl SessionView {
             }
             let listed = {
                 let (this, mut cx) = (this.clone(), cx.clone());
+                // Bounded like the probe it leads to: a helper that never
+                // answers can't dictate. This task belongs to this attempt
+                // (a reset drops it), so its timer never ends a newer one.
+                let deadline = cx
+                    .background_executor()
+                    .timer(desktop_timeout(DesktopMethod::Capabilities));
                 async move {
-                    let result = commands.await.map(|response| response.data);
-                    let registered = discovers_desktop(&result);
-                    let _ = this.update(&mut cx, |this, cx| this.local_voice_ready(registered, cx));
+                    let answered = smol::future::or(async { Some(commands.await) }, async {
+                        deadline.await;
+                        None
+                    })
+                    .await;
+                    let _ = this.update(&mut cx, |this, cx| match answered {
+                        Some(result) => {
+                            let result = result.map(|response| response.data);
+                            this.local_voice_ready(discovers_desktop(&result), cx)
+                        }
+                        None => this.local_voice_lost(cx),
+                    });
                 }
             };
             let incoming = async move {
@@ -281,7 +296,7 @@ impl SessionView {
     }
 
     /// A helper request's timer fired: its slice drops it if still pending.
-    fn local_voice_expire(
+    pub(super) fn local_voice_expire(
         &mut self,
         generation: u64,
         method: DesktopMethod,
@@ -294,16 +309,17 @@ impl SessionView {
             let applied = local.desktop.voice_expire(generation);
             self.apply_voice(applied, cx);
         } else {
+            let probing = local.desktop.step() != Step::Idle;
             let sends = local.desktop.expire(generation);
             self.send_voice(sends, cx);
-            self.local_voice_probe_dropped(cx);
+            self.local_voice_probe_dropped(probing, cx);
         }
         self.sync_voice(cx);
         self.local_voice_settle(cx);
     }
 
     /// The helper answered a request's outer prompt.
-    fn local_voice_outer(
+    pub(super) fn local_voice_outer(
         &mut self,
         generation: u64,
         method: DesktopMethod,
@@ -317,20 +333,24 @@ impl SessionView {
             let applied = local.desktop.voice_outer(generation, handled);
             self.apply_voice(applied, cx);
         } else {
+            let probing = local.desktop.step() != Step::Idle;
             let applied = local.desktop.outer(generation, handled);
             self.send_voice(applied.sends, cx);
-            self.local_voice_probe_dropped(cx);
+            self.local_voice_probe_dropped(probing, cx);
         }
         self.sync_voice(cx);
         self.local_voice_settle(cx);
     }
 
     /// A dropped probe leaves the channel idle: this computer can't dictate.
-    fn local_voice_probe_dropped(&mut self, cx: &mut Context<Self>) {
-        if self
-            .local_voice
-            .as_ref()
-            .is_some_and(|local| local.started && local.desktop.step() == Step::Idle)
+    /// `probing` is whether the channel was probing before the timer or
+    /// answer, so one from a lost helper never ends a newer attempt.
+    fn local_voice_probe_dropped(&mut self, probing: bool, cx: &mut Context<Self>) {
+        if probing
+            && self
+                .local_voice
+                .as_ref()
+                .is_some_and(|local| local.started && local.desktop.step() == Step::Idle)
         {
             self.local_voice_lost(cx);
         }
