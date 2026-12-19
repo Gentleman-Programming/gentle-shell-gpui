@@ -50,6 +50,7 @@ mod snapshot;
 mod telemetry;
 mod theme;
 mod todo_style;
+mod tool_display;
 mod tower;
 mod upgrade;
 mod view;

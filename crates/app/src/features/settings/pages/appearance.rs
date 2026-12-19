@@ -46,6 +46,7 @@ pub(super) fn render(
             .child(view.layout_section(cx))
             .child(view.input_style_section(cx))
             .child(view.todo_style_section(cx))
+            .child(view.tool_display_section(cx))
             .child(view.language_section(cx)),
     })
 }

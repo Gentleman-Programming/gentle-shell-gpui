@@ -76,6 +76,7 @@ pub mod terminal_drop;
 pub mod text;
 pub mod theme_decorations;
 pub mod todo_view;
+pub mod tool_display;
 pub mod tools;
 pub mod tower;
 pub mod transcript;

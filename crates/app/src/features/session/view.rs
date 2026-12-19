@@ -287,8 +287,13 @@ impl SessionView {
     /// the list's measurements. Only items from the first changed one on
     /// are revisited.
     pub(super) fn sync_view(&mut self, cx: &mut Context<Self>) {
-        // Thinking shown or hidden since: every row derives again.
-        if self.list.set_thinking(super::thinking_view::shown(cx)) {
+        // Thinking shown or hidden since, or tool calls hidden or revealed:
+        // every row derives again.
+        let tools_changed = self
+            .list
+            .set_tools_hidden(super::tool_display::hidden(cx) && !self.tools_revealed)
+            | self.list.set_tools_revealed(self.tools_revealed);
+        if self.list.set_thinking(super::thinking_view::shown(cx)) || tools_changed {
             self.transcript.touch_all();
         }
         let thinking = self.list.thinking();
@@ -1020,11 +1025,22 @@ impl SessionView {
     }
 
     fn toggle(&mut self, key: usize, cx: &mut Context<Self>) {
+        let ix = key >> 16;
+        // While every call is revealed, a click on a step or its output
+        // must not flip a fold the person cannot see: the state returns
+        // when the reveal-all toggle goes off.
+        if self.list.tools_revealed()
+            && self
+                .transcript
+                .items
+                .get(ix)
+                .is_some_and(|item| gentle_core::transcript::step_open_by_default(item).is_some())
+        {
+            return;
+        }
         if !self.expanded.remove(&key) {
             self.expanded.insert(key);
         }
-        // Fold keys carry their item index.
-        let ix = key >> 16;
         // A whole-step fold changes the row's estimate too.
         if key & 3 == STEP
             && let Some(item) = self.transcript.items.get(ix)
@@ -1038,6 +1054,9 @@ impl SessionView {
 
     /// Fold or unfold the run of finished steps that starts at `start`.
     fn toggle_group(&mut self, start: usize, cx: &mut Context<Self>) {
+        if self.list.tools_revealed() {
+            return;
+        }
         let key = group_key(start);
         if !self.expanded.remove(&key) {
             self.expanded.insert(key);
@@ -1065,20 +1084,26 @@ impl SessionView {
         let mut ix = range.start;
         while ix < range.end {
             let Some(run) = steps::step_run(items, ix, self.list.thinking()) else {
-                if self.list.set_group(ix, None) {
+                let group = (items.get(ix).is_some_and(|item| self.step_hidden(item)))
+                    .then_some(GroupRow::Hidden);
+                if self.list.set_group(ix, group) {
                     mark(ix..ix + 1);
                 }
                 ix += 1;
                 continue;
             };
-            let open = self.expanded.contains(&group_key(run.start));
+            let open = self.list.tools_revealed() || self.expanded.contains(&group_key(run.start));
             let mut touched = false;
             for member in run.clone() {
-                let group = match (member == run.start, open) {
-                    (true, false) => Some(GroupRow::Summary),
-                    (true, true) => Some(GroupRow::Open),
-                    (false, false) => Some(GroupRow::Hidden),
-                    (false, true) => None,
+                let group = if self.list.tools_hidden() {
+                    Some(GroupRow::Hidden)
+                } else {
+                    match (member == run.start, open) {
+                        (true, false) => Some(GroupRow::Summary),
+                        (true, true) => Some(GroupRow::Open),
+                        (false, false) => Some(GroupRow::Hidden),
+                        (false, true) => None,
+                    }
                 };
                 touched |= self.list.set_group(member, group);
             }
@@ -1092,9 +1117,26 @@ impl SessionView {
 
     /// Whether step `ix` shows its quiet one-line row (`Item::Shell` never
     /// does). A failed tool starts open, every other step starts folded;
-    /// a click flips whichever it was (the key inverts the default).
+    /// a click flips whichever it was (the key inverts the default). While
+    /// the reveal-all toggle is on, every step shows open.
     fn step_collapsed(&self, ix: usize, item: &Item) -> bool {
+        if self.list.tools_revealed() {
+            return false;
+        }
         gentle_core::transcript::step_folded(item, self.expanded.contains(&fold_key(ix, 0, STEP)))
+    }
+
+    /// Whether a tool call draws nothing: finished calls hide while
+    /// `toolDisplay` is hidden and the reveal-all toggle is off. Running
+    /// calls keep their quiet row, and `Shell`, extension messages and the
+    /// generative-UI tool are never hidden.
+    fn step_hidden(&self, item: &Item) -> bool {
+        self.list.tools_hidden()
+            && matches!(
+                item,
+                Item::Tool { name, status, .. }
+                    if name != gentle_core::genui::TOOL && *status != ToolStatus::Running
+            )
     }
 
     // ── Empty and error states ─────────────────────────────────────────────
@@ -1921,8 +1963,11 @@ impl SessionView {
         let out_key = fold_key(ix, 0, OUTPUT);
         let open = self.expanded.contains(&out_key);
         let has_output = spec.has_output;
-        let show_output =
-            has_output && (spec.always_output || open || spec.status != ToolStatus::Done);
+        let show_output = has_output
+            && (spec.always_output
+                || open
+                || self.list.tools_revealed()
+                || spec.status != ToolStatus::Done);
         let foldable = has_output && !spec.always_output;
         // A subagent run's card would only say "Running": its line opens
         // the Agents panel on that agent instead. A failed run keeps its
@@ -2347,6 +2392,7 @@ impl SessionView {
         });
         let more = lines.saturating_sub(OUTPUT_LINES);
         v_flex()
+            .debug_selector(move || format!("tool-output-{}", key >> 16))
             .w_full()
             .pt_1p5()
             .pb_1()
@@ -3038,6 +3084,7 @@ impl Render for SessionView {
             .on_action(cx.listener(Self::abort))
             .on_action(cx.listener(Self::on_stop))
             .on_action(cx.listener(Self::toggle_agents))
+            .on_action(cx.listener(Self::toggle_tools))
             .on_action(cx.listener(Self::on_toggle_voice))
             .capture_action(cx.listener(Self::copy_selection))
             .capture_key_down(cx.listener(Self::on_dialog_key))

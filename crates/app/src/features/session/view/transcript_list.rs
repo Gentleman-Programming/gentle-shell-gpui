@@ -166,6 +166,12 @@ pub(in crate::features::session) struct TranscriptList {
     /// Whether thinking shows ([`super::super::thinking_view`]): the
     /// weights, runs and rows above were derived with it.
     thinking: bool,
+    /// Finished tool calls draw nothing (`toolDisplay` hidden and the
+    /// reveal-all toggle off): the weights, runs and rows above were
+    /// derived with it.
+    tools_hidden: bool,
+    /// This tab's reveal-all toggle: every collapsible step shows open.
+    tools_revealed: bool,
 }
 
 /// Header, tail and footer rows, in the same "lines" as item weights.
@@ -249,12 +255,34 @@ impl TranscriptList {
             rail_stale: true,
             rem_size: None,
             thinking: true,
+            tools_hidden: false,
+            tools_revealed: false,
         }
     }
 
     /// Whether thinking shows in the rows.
     pub(super) fn thinking(&self) -> bool {
         self.thinking
+    }
+
+    /// Whether finished tool calls draw nothing.
+    pub(in crate::features::session) fn tools_hidden(&self) -> bool {
+        self.tools_hidden
+    }
+
+    /// Whether the reveal-all toggle shows every tool call open.
+    pub(in crate::features::session) fn tools_revealed(&self) -> bool {
+        self.tools_revealed
+    }
+
+    /// Hide or show finished tool calls; whether that changed.
+    pub(super) fn set_tools_hidden(&mut self, hidden: bool) -> bool {
+        std::mem::replace(&mut self.tools_hidden, hidden) != hidden
+    }
+
+    /// Reveal or re-hide every tool call; whether that changed.
+    pub(super) fn set_tools_revealed(&mut self, revealed: bool) -> bool {
+        std::mem::replace(&mut self.tools_revealed, revealed) != revealed
     }
 
     /// Show or hide thinking; whether that changed (every item must then be
