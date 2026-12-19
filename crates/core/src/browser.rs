@@ -626,12 +626,363 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
     }
 }
 
+/// An editing shortcut a page takes while it has the keyboard (#1199). On
+/// macOS the page is a view inside the app's window, so without this the
+/// app's own ⌘C / ⌘V (the composer's) would answer them instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageEdit {
+    Copy,
+    Cut,
+    Paste,
+    SelectAll,
+    Undo,
+    Redo,
+}
+
+/// The editing shortcut `key` makes with these modifiers, if it is one:
+/// ⌘ with C, X, V, A or Z, and ⇧⌘Z, with nothing else held.
+pub fn page_edit(
+    key: &str,
+    command: bool,
+    shift: bool,
+    control: bool,
+    alt: bool,
+) -> Option<PageEdit> {
+    if !command || control || alt {
+        return None;
+    }
+    match (key.to_ascii_lowercase().as_str(), shift) {
+        ("c", false) => Some(PageEdit::Copy),
+        ("x", false) => Some(PageEdit::Cut),
+        ("v", false) => Some(PageEdit::Paste),
+        ("a", false) => Some(PageEdit::SelectAll),
+        ("z", false) => Some(PageEdit::Undo),
+        ("z", true) => Some(PageEdit::Redo),
+        _ => None,
+    }
+}
+
+/// What a page's key monitor does with a key-down (macOS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageEditStep {
+    /// Not the page's editing chord: the key goes on as usual.
+    Pass,
+    /// An editing chord for the page with the keyboard: the page sees it
+    /// first (its `keydown`), and the app never does.
+    Deliver(PageEdit),
+    /// The page didn't use the chord it was handed: perform its edit.
+    Perform(PageEdit),
+    /// The chord came back unused after the page lost the keyboard: drop it.
+    Discard,
+}
+
+/// The editing chords handed to a page that it hasn't answered yet, oldest
+/// first (`E` is the key event). WebKit answers a page's key events in the
+/// order they came, so a chord that comes back unused answers every older
+/// one too: those the page used, which never come back.
+#[derive(Debug)]
+pub struct PendingEdits<E> {
+    kept: std::collections::VecDeque<(E, PageEdit)>,
+    /// The newest key the page got is a kept chord, so what WebKit passes
+    /// up from the page comes from that chord (or an older key).
+    open: bool,
+}
+
+/// Chords kept at most: past this many unanswered (a page that uses them
+/// all), the oldest goes.
+const PENDING_EDITS: usize = 32;
+
+impl<E> Default for PendingEdits<E> {
+    fn default() -> Self {
+        Self {
+            kept: Default::default(),
+            open: false,
+        }
+    }
+}
+
+impl<E> PendingEdits<E> {
+    /// The step for a key-down: `is_this` tells whether a kept event is this
+    /// one (handed back), `later` whether this one was pressed after a kept
+    /// one, `keep` gives this one to keep, `chord` is the editing shortcut
+    /// it is (`page_edit`), and `ready` whether the page has the keyboard
+    /// now. A kept chord is let go when it comes back, and the older ones
+    /// with it.
+    pub fn key(
+        &mut self,
+        is_this: impl Fn(&E) -> bool,
+        later: impl Fn(&E) -> bool,
+        keep: impl FnOnce() -> E,
+        chord: Option<PageEdit>,
+        ready: bool,
+    ) -> PageEditStep {
+        if let Some(at) = self.kept.iter().position(|(event, _)| is_this(event)) {
+            // WebKit hands a key back after everything it passed up for it.
+            self.open &= at + 1 < self.kept.len();
+            if let Some((_, edit)) = self.kept.drain(..=at).next_back() {
+                return if ready {
+                    PageEditStep::Perform(edit)
+                } else {
+                    PageEditStep::Discard
+                };
+            }
+        }
+        match chord {
+            Some(edit) if ready => {
+                if self.kept.len() == PENDING_EDITS {
+                    self.kept.pop_front();
+                }
+                self.kept.push_back((keep(), edit));
+                self.open = true;
+                PageEditStep::Deliver(edit)
+            }
+            _ => {
+                // WebKit gets to this key only once it has answered the
+                // chords before it, which a page that used them never hands
+                // back.
+                if self.kept.back().is_some_and(|(newest, _)| later(newest)) {
+                    self.open = false;
+                }
+                PageEditStep::Pass
+            }
+        }
+    }
+
+    /// WebKit passes a command up from the page (`doCommandBySelector:`):
+    /// whether it goes past the app's view, which keeps every command.
+    /// WebKit hands a key back only if its commands reach the end of the
+    /// responder chain; a chord's (`noop:`) come up when the page didn't
+    /// stop it. So they go past while the newest key the page got is a
+    /// chord it hasn't answered; other keys' stay with the app's view.
+    pub fn command(&self) -> bool {
+        self.open
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn args(line: &str) -> Vec<String> {
         line.split(' ').map(str::to_string).collect()
+    }
+
+    #[test]
+    fn a_page_with_the_keyboard_takes_its_editing_shortcuts() {
+        let command = |key: &str, shift: bool| page_edit(key, true, shift, false, false);
+        assert_eq!(command("c", false), Some(PageEdit::Copy));
+        assert_eq!(command("x", false), Some(PageEdit::Cut));
+        assert_eq!(command("v", false), Some(PageEdit::Paste));
+        assert_eq!(command("a", false), Some(PageEdit::SelectAll));
+        assert_eq!(command("z", false), Some(PageEdit::Undo));
+        assert_eq!(command("z", true), Some(PageEdit::Redo));
+        // AppKit reports ⇧⌘Z's key as a capital.
+        assert_eq!(command("Z", true), Some(PageEdit::Redo));
+    }
+
+    /// A key-down `event` (keys pressed later have larger numbers; the same
+    /// number again is WebKit handing that key back).
+    fn press(
+        pending: &mut PendingEdits<u32>,
+        event: u32,
+        chord: Option<PageEdit>,
+        ready: bool,
+    ) -> PageEditStep {
+        pending.key(|e| *e == event, |e| event > *e, || event, chord, ready)
+    }
+
+    /// A chord goes to the page first; WebKit handing that same chord back
+    /// (the page didn't use it) performs the edit, once.
+    #[test]
+    fn a_chord_the_page_hands_back_is_performed_once() {
+        let mut pending = PendingEdits::default();
+        let step = press(&mut pending, 1, Some(PageEdit::Paste), true);
+        assert_eq!(step, PageEditStep::Deliver(PageEdit::Paste));
+        // Handed back: its edit is performed, whatever the key reads now.
+        assert_eq!(
+            press(&mut pending, 1, None, true),
+            PageEditStep::Perform(PageEdit::Paste)
+        );
+        // Only once: a second hand-back is a key like any other.
+        assert_eq!(press(&mut pending, 1, None, true), PageEditStep::Pass);
+    }
+
+    /// WebKit hands a chord back only if the commands it makes (`noop:`, on
+    /// keydown and on keypress) reach the end of the responder chain, which
+    /// the app's view would keep from them: while the newest key the page
+    /// got is a chord it hasn't answered, every command goes past that view.
+    #[test]
+    fn a_waiting_chord_lets_its_commands_past_the_app() {
+        let mut pending = PendingEdits::default();
+        assert!(
+            !pending.command(),
+            "no chord waiting: the app's view has it"
+        );
+        press(&mut pending, 1, Some(PageEdit::Paste), true);
+        assert!(pending.command());
+        assert!(pending.command(), "keydown's and keypress's");
+        assert_eq!(
+            press(&mut pending, 1, None, true),
+            PageEditStep::Perform(PageEdit::Paste)
+        );
+        assert!(!pending.command(), "answered");
+    }
+
+    /// A key pressed after a chord the page used (it never comes back)
+    /// gets its commands kept by the app's view, as before: WebKit has
+    /// answered the chord by the time it gets to that key.
+    #[test]
+    fn a_later_key_closes_a_chord_the_page_used() {
+        let mut pending = PendingEdits::default();
+        press(&mut pending, 1, Some(PageEdit::Undo), true);
+        assert_eq!(press(&mut pending, 2, None, true), PageEditStep::Pass);
+        assert!(!pending.command());
+        // Nor without the keyboard (a key in the composer).
+        press(&mut pending, 3, Some(PageEdit::Undo), true);
+        press(&mut pending, 4, Some(PageEdit::Paste), false);
+        assert!(!pending.command());
+    }
+
+    /// An older key WebKit hands back (one the page got before the chord)
+    /// leaves the chord's commands going past the app's view.
+    #[test]
+    fn an_older_key_handed_back_keeps_the_chord_open() {
+        let mut pending = PendingEdits::default();
+        press(&mut pending, 2, Some(PageEdit::Copy), true);
+        assert_eq!(press(&mut pending, 1, None, true), PageEditStep::Pass);
+        assert!(pending.command());
+    }
+
+    /// With chords on their way (a held ⌘Z), the commands keep going past
+    /// the app's view until the newest is answered.
+    #[test]
+    fn chords_on_their_way_keep_it_open_until_the_newest_is_answered() {
+        let mut pending = PendingEdits::default();
+        press(&mut pending, 1, Some(PageEdit::Undo), true);
+        press(&mut pending, 2, Some(PageEdit::Undo), true);
+        press(&mut pending, 1, None, true);
+        assert!(pending.command(), "the second is on its way");
+        press(&mut pending, 2, None, true);
+        assert!(!pending.command());
+    }
+
+    /// A chord handed back while newer ones are on their way (a held ⌘Z on
+    /// a busy page) is still performed, and so are the newer ones after it.
+    #[test]
+    fn chords_handed_back_in_order_are_each_performed() {
+        let mut pending = PendingEdits::default();
+        press(&mut pending, 1, Some(PageEdit::Undo), true);
+        press(&mut pending, 2, Some(PageEdit::Undo), true);
+        assert_eq!(
+            press(&mut pending, 1, Some(PageEdit::Undo), true),
+            PageEditStep::Perform(PageEdit::Undo),
+            "not delivered again"
+        );
+        assert_eq!(
+            press(&mut pending, 2, Some(PageEdit::Undo), true),
+            PageEditStep::Perform(PageEdit::Undo)
+        );
+    }
+
+    /// A newer chord coming back answers the older ones too: the page used
+    /// those, so they never come back and are let go.
+    #[test]
+    fn a_chord_handed_back_lets_go_of_older_ones() {
+        let mut pending = PendingEdits::default();
+        press(&mut pending, 1, Some(PageEdit::Copy), true);
+        press(&mut pending, 2, Some(PageEdit::Paste), true);
+        assert_eq!(
+            press(&mut pending, 2, None, true),
+            PageEditStep::Perform(PageEdit::Paste)
+        );
+        assert_eq!(
+            press(&mut pending, 1, None, true),
+            PageEditStep::Pass,
+            "the older chord is no longer pending"
+        );
+    }
+
+    /// A chord no one kept is a new one: it goes to the page.
+    #[test]
+    fn an_unknown_chord_is_delivered_fresh() {
+        let mut pending = PendingEdits::default();
+        press(&mut pending, 1, Some(PageEdit::Copy), true);
+        assert_eq!(
+            press(&mut pending, 2, Some(PageEdit::SelectAll), true),
+            PageEditStep::Deliver(PageEdit::SelectAll)
+        );
+        assert_eq!(
+            press(&mut pending, 1, None, true),
+            PageEditStep::Perform(PageEdit::Copy),
+            "the earlier one is still pending"
+        );
+    }
+
+    /// Past the cap (a page that uses every chord), the oldest kept chord
+    /// goes; the rest stay.
+    #[test]
+    fn the_oldest_chord_goes_past_the_cap() {
+        let mut pending = PendingEdits::default();
+        for event in 0..=PENDING_EDITS as u32 {
+            press(&mut pending, event, Some(PageEdit::Paste), true);
+        }
+        assert_eq!(
+            press(&mut pending, 0, None, true),
+            PageEditStep::Pass,
+            "the oldest was let go"
+        );
+        assert_eq!(
+            press(&mut pending, 1, None, true),
+            PageEditStep::Perform(PageEdit::Paste)
+        );
+    }
+
+    /// Handed back once the page lost the keyboard, a chord is dropped (it
+    /// must not reach the app either) and stops being pending.
+    #[test]
+    fn a_chord_handed_back_without_the_keyboard_is_dropped() {
+        let mut pending = PendingEdits::default();
+        press(&mut pending, 1, Some(PageEdit::Cut), true);
+        assert_eq!(
+            press(&mut pending, 1, Some(PageEdit::Cut), false),
+            PageEditStep::Discard
+        );
+        assert!(!pending.command());
+        assert_eq!(
+            press(&mut pending, 1, Some(PageEdit::Cut), true),
+            PageEditStep::Deliver(PageEdit::Cut),
+            "no longer pending: a fresh chord again"
+        );
+    }
+
+    /// Without the keyboard, or for any other key, nothing is kept and the
+    /// key goes on as usual.
+    #[test]
+    fn other_keys_pass_and_keep_nothing() {
+        let mut pending = PendingEdits::default();
+        assert_eq!(
+            press(&mut pending, 1, Some(PageEdit::Paste), false),
+            PageEditStep::Pass
+        );
+        assert_eq!(press(&mut pending, 2, None, true), PageEditStep::Pass);
+        assert_eq!(
+            press(&mut pending, 1, None, true),
+            PageEditStep::Pass,
+            "nothing was kept"
+        );
+        assert!(!pending.command());
+    }
+
+    #[test]
+    fn other_chords_stay_with_the_app() {
+        // Without ⌘, with another modifier, or another key.
+        assert_eq!(page_edit("v", false, false, false, false), None);
+        assert_eq!(page_edit("v", true, false, true, false), None);
+        assert_eq!(page_edit("v", true, false, false, true), None);
+        assert_eq!(page_edit("v", true, true, false, false), None);
+        assert_eq!(page_edit("l", true, false, false, false), None);
+        assert_eq!(page_edit("t", true, false, false, false), None);
+        assert_eq!(page_edit("", true, false, false, false), None);
     }
 
     /// A parked page is only ended between operations: the slowest answer

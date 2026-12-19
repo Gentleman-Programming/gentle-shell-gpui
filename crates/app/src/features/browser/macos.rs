@@ -41,6 +41,7 @@ pub(super) fn host(window: &Window) -> Result<Host, String> {
 
 pub(super) struct NativeView {
     _leader: Option<LeaderMonitor>,
+    _edits: Option<EditMonitor>,
     /// Shared with what waits for WebKit to be done with a page in full
     /// screen: its drop, and showing it where it was asked meanwhile.
     webview: std::rc::Rc<wry::WebView>,
@@ -88,6 +89,7 @@ impl NativeView {
         round_corners(&webview);
         Ok(Self {
             _leader: None,
+            _edits: EditMonitor::install(&webview, host.0),
             webview: std::rc::Rc::new(webview),
             wanted: Default::default(),
             host: host.0,
@@ -316,6 +318,214 @@ impl LeaderMonitor {
             NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &block)
         }
         .map(Self)
+    }
+}
+
+/// The page's editing shortcuts (⌘C, ⌘V…; `PageEdit`) while it has the
+/// keyboard. GPUI's view answers ⌘ keys before the page does, by its own
+/// focus, which a click in the page leaves on the composer (#1199); and the
+/// app has no Edit menu to perform them.
+///
+/// So the page is handed the chord itself (`keyDown:`), which its `keydown`
+/// handlers see, and the app never does. WebKit hands a key event the page
+/// didn't use back through `[NSApp sendEvent:]` (WebViewImpl's
+/// `doneWithKeyEvent`), the same event, which comes past this monitor again:
+/// that marks the page didn't use it, so its edit is performed then. A page
+/// that calls `preventDefault` gets nothing more. The edit only ever follows
+/// the user's own chord: a page can't ask for one. WebKit answers key events
+/// in order, and a chord it is handing back must not be handed to the page
+/// again (WebKit would pass it up the responder chain, to GPUI), so every
+/// unanswered chord is kept (`PendingEdits`), not just the last one.
+///
+/// WebKit tells a key the page didn't use by the command it makes (`noop:`
+/// for a chord) reaching the end of the responder chain; GPUI's view, next
+/// after the page, keeps every command, so the chord's goes past it
+/// (`EditRelay`).
+struct EditMonitor {
+    monitor: objc2::rc::Retained<objc2::runtime::AnyObject>,
+    relay: objc2::rc::Retained<EditRelay>,
+    view: objc2::rc::Retained<wry::WryWebView>,
+}
+
+impl EditMonitor {
+    fn install(webview: &wry::WebView, host: NonNull<std::ffi::c_void>) -> Option<Self> {
+        use gentle_core::browser::{PageEdit, PageEditStep, page_edit};
+        use objc2::Message as _;
+        use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags as Flags};
+        use wry::WebViewExtMacOS as _;
+        let mtm = objc2::MainThreadMarker::new()?;
+        let view = webview.webview();
+        let pending: Kept = Default::default();
+        let relay = EditRelay::new(mtm, pending.clone(), host);
+        let (page, link) = (view.clone(), relay.clone());
+        let block = block2::RcBlock::new(move |ptr: NonNull<NSEvent>| {
+            // SAFETY: AppKit lends the event for this synchronous callback.
+            let event = unsafe { ptr.as_ref() };
+            let flags = event.modifierFlags();
+            let ready = view.window().is_some_and(|window| {
+                event
+                    .window(mtm)
+                    .as_deref()
+                    .is_some_and(|w| std::ptr::eq(w, &*window))
+                    && !view.isHiddenOrHasHiddenAncestor()
+                    && page_is_responder(&view, &window)
+                    && !composing(&window)
+            });
+            let chord = event.charactersIgnoringModifiers().and_then(|chars| {
+                page_edit(
+                    &chars.to_string(),
+                    flags.contains(Flags::Command),
+                    flags.contains(Flags::Shift),
+                    flags.contains(Flags::Control),
+                    flags.contains(Flags::Option),
+                )
+            });
+            // The borrow ends here: handing the page the key may bring
+            // events back into this monitor.
+            let step = pending.borrow_mut().key(
+                |kept| std::ptr::eq(&**kept, event),
+                |kept| event.timestamp() > kept.timestamp(),
+                || event.retain(),
+                chord,
+                ready,
+            );
+            match step {
+                PageEditStep::Pass => return ptr.as_ptr(),
+                PageEditStep::Deliver(_) => {
+                    link.follow(&view);
+                    view.keyDown(event);
+                }
+                PageEditStep::Perform(edit) => {
+                    let action = match edit {
+                        PageEdit::Copy => objc2::sel!(copy:),
+                        PageEdit::Cut => objc2::sel!(cut:),
+                        PageEdit::Paste => objc2::sel!(paste:),
+                        PageEdit::SelectAll => objc2::sel!(selectAll:),
+                        PageEdit::Undo => objc2::sel!(undo:),
+                        PageEdit::Redo => objc2::sel!(redo:),
+                    };
+                    // From the page up its responder chain: the page answers
+                    // copy, cut, paste and select all; its window, undo and
+                    // redo (WebKit keeps its undo steps there).
+                    // SAFETY: on the main thread; `action` takes a sender.
+                    unsafe { view.tryToPerform_with(action, None) };
+                }
+                PageEditStep::Discard => {}
+            }
+            // The app never gets the chord: GPUI would paste in the composer.
+            std::ptr::null_mut()
+        });
+        let monitor = unsafe {
+            NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &block)
+        }?;
+        Some(Self {
+            monitor,
+            relay,
+            view: page,
+        })
+    }
+}
+
+/// The chords handed to a page, kept (so their address isn't reused) until
+/// WebKit answers them; shared by its monitor and relay.
+type Kept = std::rc::Rc<
+    std::cell::RefCell<
+        gentle_core::browser::PendingEdits<objc2::rc::Retained<objc2_app_kit::NSEvent>>,
+    >,
+>;
+
+struct EditRelayIvars {
+    pending: Kept,
+    /// GPUI's view.
+    host: NonNull<std::ffi::c_void>,
+}
+
+objc2::define_class!(
+    /// The page's next responder once it has been handed a chord: what the
+    /// page passes up goes on to GPUI's view, except a waiting chord's
+    /// commands, which go past it (`PendingEdits::command`).
+    #[unsafe(super(objc2_app_kit::NSResponder))]
+    #[thread_kind = objc2::MainThreadOnly]
+    #[ivars = EditRelayIvars]
+    struct EditRelay;
+
+    impl EditRelay {
+        #[unsafe(method(doCommandBySelector:))]
+        fn do_command_by_selector(&self, command: objc2::runtime::Sel) {
+            use objc2_app_kit::NSStandardKeyBindingResponding as _;
+            use objc2::DefinedClass as _;
+            // SAFETY: AppKit keeps the chain's responders alive while it
+            // sends along it.
+            let Some(next) = (unsafe { self.nextResponder() }) else {
+                return;
+            };
+            let is_host = std::ptr::eq(
+                objc2::rc::Retained::as_ptr(&next).cast(),
+                self.ivars().host.as_ptr(),
+            );
+            let to = if is_host && self.ivars().pending.borrow().command() {
+                // SAFETY: as above.
+                unsafe { next.nextResponder() }
+            } else {
+                Some(next)
+            };
+            if let Some(to) = to {
+                // SAFETY: `command` is the one AppKit is sending.
+                unsafe { to.doCommandBySelector(command) };
+            }
+        }
+    }
+);
+
+impl EditRelay {
+    fn new(
+        mtm: objc2::MainThreadMarker,
+        pending: Kept,
+        host: NonNull<std::ffi::c_void>,
+    ) -> objc2::rc::Retained<Self> {
+        use objc2::MainThreadOnly as _;
+        let this = Self::alloc(mtm).set_ivars(EditRelayIvars { pending, host });
+        // SAFETY: NSResponder's plain initializer.
+        unsafe { objc2::msg_send![super(this), init] }
+    }
+
+    /// Be `page`'s next responder, ahead of the one it has (AppKit gives
+    /// a view its superview again when it moves).
+    fn follow(&self, page: &objc2_app_kit::NSView) {
+        // SAFETY: the monitor keeps the relay alive, and takes it out of the
+        // chain when it goes; the page's next responder outlives it there.
+        unsafe {
+            let next = page.nextResponder();
+            if next
+                .as_deref()
+                .is_some_and(|next| std::ptr::eq(next, &**self))
+            {
+                return;
+            }
+            self.setNextResponder(next.as_deref());
+            page.setNextResponder(Some(self));
+        }
+    }
+
+    /// Leave `page`'s responder chain, if it is in it.
+    fn leave(&self, page: &objc2_app_kit::NSView) {
+        // SAFETY: on the main thread; the relay's next responder is the
+        // page's own.
+        unsafe {
+            if page
+                .nextResponder()
+                .is_some_and(|next| std::ptr::eq(&*next, &**self))
+            {
+                page.setNextResponder(self.nextResponder().as_deref());
+            }
+        }
+    }
+}
+
+impl Drop for EditMonitor {
+    fn drop(&mut self) {
+        unsafe { objc2_app_kit::NSEvent::removeMonitor(&self.monitor) };
+        self.relay.leave(&self.view);
     }
 }
 
