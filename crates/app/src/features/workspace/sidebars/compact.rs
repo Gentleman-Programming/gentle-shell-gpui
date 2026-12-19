@@ -99,6 +99,7 @@ impl Workspace {
             let folded = (!open).then_some(&space.activity);
             let row = h_flex()
                 .id(("compact-workspace", index))
+                .debug_selector(move || format!("compact-workspace-{index}"))
                 .role(Role::Button)
                 .aria_label(space.name.clone())
                 .aria_expanded(open)
