@@ -24,7 +24,10 @@ pub fn app() -> Option<PathBuf> {
     app_from(std::env::var_os(OVERRIDE), start_dir, system_data_dir)
 }
 
-/// [`app_in`], a relative override joined to `started()`.
+/// [`app_in`], a relative override joined to `started()`: `None` when
+/// there is no start folder (the process started in one since removed) or
+/// the result is still relative (a drive-relative `C:dir` on Windows), never
+/// a relative folder that later moves with the current one.
 fn app_from(
     over: Option<OsString>,
     started: impl FnOnce() -> Option<PathBuf>,
@@ -34,7 +37,7 @@ fn app_from(
     if app.is_absolute() {
         return Some(app);
     }
-    Some(started().map_or(app.clone(), |dir| dir.join(&app)))
+    Some(started()?.join(&app)).filter(|dir| dir.is_absolute())
 }
 
 /// The folder this process was in the first time it looked for the app's
@@ -148,6 +151,34 @@ mod tests {
         );
         // The process's start folder is read once.
         assert_eq!(start_dir(), start_dir());
+    }
+
+    /// CodeRabbit r2: with no start folder (the process started in one
+    /// that was removed) a relative override has no folder at all, never
+    /// the relative path; an absolute one still doesn't need it.
+    #[test]
+    fn a_relative_override_without_a_start_folder_is_no_folder() {
+        let system = || -> Option<PathBuf> { panic!("not looked up") };
+        assert_eq!(app_from(Some("isolated".into()), || None, system), None);
+        let absolute = std::env::temp_dir().join("iso");
+        assert_eq!(
+            app_from(Some(absolute.clone().into_os_string()), || None, system),
+            Some(absolute)
+        );
+    }
+
+    /// A drive-relative override (`C:iso`) stays relative when joined to the
+    /// start folder: it is no folder either, never a relative path.
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_relative_override_is_no_folder() {
+        let system = || -> Option<PathBuf> { panic!("not looked up") };
+        let started = || Some(PathBuf::from(r"D:\launch"));
+        assert_eq!(app_from(Some("C:iso".into()), started, system), None);
+        assert_eq!(
+            app_from(Some(r"\iso".into()), started, system),
+            Some(PathBuf::from(r"D:\iso"))
+        );
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]

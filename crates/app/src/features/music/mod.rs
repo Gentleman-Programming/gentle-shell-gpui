@@ -259,24 +259,9 @@ fn stream_launcher_counting(
     Ok(path)
 }
 
-/// Run one ctl request against the resolved player. `Ok(None)` means nothing
-/// is playing (or the player is gone), which callers take as cleanly stopped.
-fn run_request(
-    action: &str,
-    value: Option<&str>,
-    shell: Option<&Path>,
-    timeout: Duration,
-) -> Result<Option<MusicState>, String> {
-    run_request_in(
-        setup::player_backend().as_ref(),
-        action,
-        value,
-        shell,
-        timeout,
-    )
-}
-
-/// [`run_request`] against the player in `backend` (`None`: this computer).
+/// Run one ctl request against the player in `backend` (`None`: this
+/// computer). `Ok(None)` means nothing is playing (or the player is gone),
+/// which callers take as cleanly stopped.
 fn run_request_in(
     backend: Option<&gentle_core::backend::Backend>,
     action: &str,
@@ -291,6 +276,32 @@ fn run_request_in(
         Ok(state) => Ok(state),
         Err(client::Error::NoPlayer) => Ok(None),
         Err(client::Error::Failed(error)) => Err(error),
+    }
+}
+
+/// Which player this app started (its backend, `None` inside: this
+/// computer), so quitting stops that one, whichever backend is chosen then.
+#[derive(Debug, Default, PartialEq)]
+struct Owned(Option<Option<gentle_core::backend::Backend>>);
+
+impl Owned {
+    /// The player in `at` is ours from now on.
+    fn claim(&mut self, at: Option<gentle_core::backend::Backend>) {
+        self.0 = Some(at);
+    }
+
+    /// A status from `at` found no player there: ours is gone when it was
+    /// that one (and nothing is still starting it). A status from another
+    /// backend says nothing about ours.
+    fn none_in(&mut self, at: &Option<gentle_core::backend::Backend>, busy: bool) {
+        if !busy && self.0.as_ref() == Some(at) {
+            self.0 = None;
+        }
+    }
+
+    /// The backend of the player to stop on quit.
+    fn stop_in(&self) -> Option<Option<&gentle_core::backend::Backend>> {
+        self.0.as_ref().map(Option::as_ref)
     }
 }
 
@@ -324,8 +335,8 @@ pub struct Music {
     /// When the user last moved the volume: answers to polls started before
     /// it carry the old value, so the slider ignores the player for a moment.
     volume_touched: Option<Instant>,
-    /// This app started the player, so quitting the app stops it.
-    started_here: bool,
+    /// The player this app started, so quitting the app stops it.
+    started_here: Owned,
     _poll: Task<()>,
     _job: Task<()>,
     _status: Task<()>,
@@ -380,7 +391,7 @@ impl Music {
             volume_in_flight: false,
             volume_pending: None,
             volume_touched: None,
-            started_here: false,
+            started_here: Owned::default(),
             _poll: Task::ready(()),
             _job: Task::ready(()),
             _status: Task::ready(()),
@@ -402,12 +413,16 @@ impl Music {
                 cx.background_executor().timer(wait).await;
                 crate::shared::diagnostics::tick();
                 let Some(action) = poll else { continue };
+                let at = setup::player_backend();
+                let asked = at.clone();
                 let result = cx
                     .background_executor()
-                    .spawn(async move { run_request(action, None, None, CONTROL_TIMEOUT) })
+                    .spawn(async move {
+                        run_request_in(asked.as_ref(), action, None, None, CONTROL_TIMEOUT)
+                    })
                     .await;
                 if this
-                    .update_in(cx, |this, window, cx| this.apply(result, window, cx))
+                    .update_in(cx, |this, window, cx| this.apply(result, &at, window, cx))
                     .is_err()
                 {
                     return;
@@ -497,9 +512,11 @@ impl Music {
         (wait, Some("status"))
     }
 
+    /// `result` of a request to the player in `at`.
     fn apply(
         &mut self,
         result: Result<Option<MusicState>, String>,
+        at: &Option<gentle_core::backend::Backend>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -526,9 +543,8 @@ impl Music {
                 self.state = None;
                 // The player this app started is gone (nothing is still
                 // starting it): one that shows up later isn't ours to stop.
-                if self.job.is_none() {
-                    self.started_here = false;
-                }
+                let busy = self.job.is_some();
+                self.started_here.none_in(at, busy);
             }
             Err(error) => {
                 let note = Some((error, false));
@@ -555,14 +571,22 @@ impl Music {
         timeout: Duration,
         cx: &mut Context<Self>,
     ) {
+        let at = setup::player_backend();
+        let asked = at.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(
-                    async move { run_request(action, value.as_deref(), shell.as_deref(), timeout) },
-                )
+                .spawn(async move {
+                    run_request_in(
+                        asked.as_ref(),
+                        action,
+                        value.as_deref(),
+                        shell.as_deref(),
+                        timeout,
+                    )
+                })
                 .await;
-            let _ = this.update_in(cx, |this, window, cx| this.apply(result, window, cx));
+            let _ = this.update_in(cx, |this, window, cx| this.apply(result, &at, window, cx));
         })
         .detach();
     }
@@ -583,11 +607,21 @@ impl Music {
             return;
         };
         self.volume_in_flight = true;
+        let at = setup::player_backend();
+        let asked = at.clone();
         cx.spawn(async move |this, cx| {
             let value = percent.to_string();
             let result = cx
                 .background_executor()
-                .spawn(async move { run_request("volume", Some(&value), None, CONTROL_TIMEOUT) })
+                .spawn(async move {
+                    run_request_in(
+                        asked.as_ref(),
+                        "volume",
+                        Some(&value),
+                        None,
+                        CONTROL_TIMEOUT,
+                    )
+                })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.volume_in_flight = false;
@@ -596,7 +630,7 @@ impl Music {
                     // A newer value is waiting: this answer is already stale.
                     this.flush_volume(cx);
                 } else {
-                    this.apply(result, window, cx);
+                    this.apply(result, &at, window, cx);
                 }
             });
         })
@@ -619,8 +653,8 @@ impl Music {
     /// saw it play. A player started elsewhere (`/gentle:music` in a
     /// terminal) keeps playing. Blocking, but one bounded request.
     pub fn shutdown(&self) {
-        if self.started_here {
-            let _ = run_request("stop", None, None, CONTROL_TIMEOUT);
+        if let Some(at) = self.started_here.stop_in() {
+            let _ = run_request_in(at, "stop", None, None, CONTROL_TIMEOUT);
         }
     }
 
@@ -708,6 +742,7 @@ impl Music {
             return;
         }
         let claim = self.state.is_none();
+        let owner = backend.clone();
         self.job = Some(job);
         self.note = None;
         cx.notify();
@@ -732,7 +767,7 @@ impl Music {
                     if this
                         .update(cx, |this, _| {
                             if claim {
-                                this.started_here = true;
+                                this.started_here.claim(owner);
                             }
                         })
                         .is_err()
@@ -781,6 +816,37 @@ impl Music {
                 cx.notify();
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod owned_tests {
+    use super::Owned;
+    use gentle_core::backend::Backend;
+
+    /// CodeRabbit r2: the player started in one backend stays ours while
+    /// another backend (chosen meanwhile) has none; quitting stops it there.
+    #[test]
+    fn the_player_started_stays_tied_to_its_backend() {
+        let wsl = Some(Backend::Wsl {
+            distro: "dev".into(),
+        });
+        let mut owned = Owned::default();
+        assert_eq!(owned.stop_in(), None);
+        owned.claim(None);
+        owned.none_in(&wsl, false);
+        assert_eq!(
+            owned.stop_in(),
+            Some(None),
+            "another backend's empty status"
+        );
+        owned.none_in(&None, true);
+        assert_eq!(owned.stop_in(), Some(None), "still being started");
+        owned.none_in(&None, false);
+        assert_eq!(owned.stop_in(), None, "its own backend has none: gone");
+        owned.claim(wsl.clone());
+        owned.none_in(&None, false);
+        assert_eq!(owned.stop_in(), Some(wsl.as_ref()));
     }
 }
 
@@ -943,11 +1009,25 @@ mod tests {
             .into_iter()
             .chain(["/dev/shm", "/run/lock"].map(PathBuf::from));
         candidates.into_iter().find(|dir| {
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt as _;
             let probe = dir.join(format!("music-noexec-probe-{}", std::process::id()));
-            if std::fs::write(&probe, "#!/bin/sh\nexit 0\n").is_err() {
-                return false;
+            // Made here, never through a link or a file someone left there
+            // (a shared folder): a candidate where that fails is skipped.
+            let written = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o700)
+                .open(&probe)
+                .and_then(|mut file| file.write_all(b"#!/bin/sh\nexit 0\n"));
+            match written {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return false,
+                Err(_) => {
+                    let _ = std::fs::remove_file(&probe);
+                    return false;
+                }
             }
-            let _ = std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o700));
             let denied = std::process::Command::new(&probe)
                 .status()
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied);

@@ -986,6 +986,21 @@ def test_install(parser):
     check(inno.install() is not None, "a locked node.exe stops the install before [Files]")
     check(fake.exists(app + r"\shell\payload.json"), "and its folder keeps payload.json")
 
+    # CodeRabbit r2: a launcher that can't be deleted (locked, like Node)
+    # stops the removal before anything else goes. Node, the launcher and
+    # the marker would still make a payload the app starts
+    # (crates/pi-rpc/src/embedded.rs), with the rest of it gone.
+    fake, inno = fresh(parser)
+    fake.payload("shell", locked=[r"node\node.exe", r"node_modules\gentle-pi\bin\gentle-shell.mjs"])
+    check(inno.install() is not None, "a locked launcher stops the install before [Files]")
+    for kept in (r"payload.json", r"node_modules\gentle-pi\package.json", r"engram\engram.exe"):
+        check(fake.exists(app + r"\shell" + "\\" + kept),
+              f"a locked launcher: {kept} is left, the payload whole")
+    fake.lookup(app + r"\shell\node\node.exe").locked = False
+    fake.lookup(app + r"\shell\node_modules\gentle-pi\bin\gentle-shell.mjs").locked = False
+    check(Installer(parser, fake).install() is None, "the next install, the files free, goes on")
+    check(not fake.exists(app + r"\shell"), "and removes the payload")
+
     # A folder named shell that is not a payload (the user's, in a folder
     # they share): never deleted, never merged into.
     fake, inno = fresh(parser)

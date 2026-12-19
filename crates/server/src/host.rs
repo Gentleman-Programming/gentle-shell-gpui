@@ -1363,7 +1363,9 @@ impl Server {
                         .into_owned(),
                     None => file,
                 })
-                .filter(|file| entry.bot_id.is_some() || Path::new(file).is_file());
+                .filter(|file| {
+                    entry.bot_id.is_some() || resumable(Path::new(file), pi_rpc::migrated_session)
+                });
             let started = if entry.bot_id.is_some() && resume.is_none() {
                 Err(
                     "the bot conversation file is unavailable; assignment input was not replayed"
@@ -4722,9 +4724,36 @@ fn is_question(record: &Value) -> bool {
             .is_ok_and(|request| request.method.is_dialog())
 }
 
+/// Whether an ordinary session's saved conversation `file` can be resumed:
+/// it is there, or (removed since the migration) its copy in the embedded
+/// Gentle Shell's home is, which `mapped` ([`pi_rpc::migrated_session`])
+/// finds and the start resumes. Mapped only when `file` is gone, so a
+/// restore never waits for the migration otherwise.
+fn resumable(file: &Path, mapped: impl FnOnce(&Path) -> PathBuf) -> bool {
+    file.is_file() || mapped(file).is_file()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CodeRabbit r2: an ordinary session whose conversation was removed
+    /// after the migration still resumes from its copy; one with neither
+    /// starts afresh as before, and a file that is there is never mapped.
+    #[test]
+    fn a_removed_conversation_with_a_migrated_copy_still_resumes() {
+        let dir = std::env::temp_dir().join(format!("host-resumable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("old.jsonl");
+        let copy = dir.join("copy.jsonl");
+        std::fs::write(&copy, "{}\n").unwrap();
+        assert!(resumable(&old, |_| copy.clone()));
+        assert!(!resumable(&old, Path::to_path_buf));
+        std::fs::write(&old, "{}\n").unwrap();
+        assert!(resumable(&old, |_| panic!("not mapped")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// S11: the old payloads' cleanup runs beside startup, on its own
     /// thread; here a stand-in removes a folder in a scratch directory,

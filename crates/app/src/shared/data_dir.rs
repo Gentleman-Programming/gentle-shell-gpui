@@ -42,10 +42,18 @@ mod tests {
     const CHILD: &str = "GENTLE_SHELL_GPUI_DATA_DIR_TEST_CHILD";
 
     /// What the app's folder was before `pi_rpc` found it: the override,
-    /// else `dirs::data_dir()`'s `gentle-shell-gpui`.
+    /// else `dirs::data_dir()`'s `gentle-shell-gpui`. A relative override
+    /// (`profile`) is now anchored where the process started (CR 868), which
+    /// in a test run is still the current folder.
     fn previous() -> Option<PathBuf> {
         match std::env::var_os(pi_rpc::data_dir::OVERRIDE) {
-            Some(dir) if !dir.is_empty() => Some(PathBuf::from(dir)),
+            Some(dir) if !dir.is_empty() => {
+                let dir = PathBuf::from(dir);
+                match dir.is_absolute() {
+                    true => Some(dir),
+                    false => Some(std::env::current_dir().ok()?.join(dir)),
+                }
+            }
             _ => dirs::data_dir().map(|dir| dir.join("gentle-shell-gpui")),
         }
     }

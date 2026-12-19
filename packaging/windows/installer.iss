@@ -460,18 +460,25 @@ end;
 // payload.json (a link or junction inside is removed, never followed); and
 // payload.json and the folder last, only once nothing else is left, so a
 // folder a running program kept still carries its marker and the next run
-// recognizes it. Returns whether Dir is gone.
+// recognizes it. A launcher that can't be deleted (in use) stops it there,
+// with the payload whole: with Node and the marker it would still start,
+// the rest of it gone. Returns whether Dir is gone.
 function RemovePayload(Dir: string): Boolean;
 var
   FindRec: TFindRec;
   Names: TArrayOfString;
   Attrs: TArrayOfString;
-  Name, Path: string;
+  Name, Path, Launcher: string;
   I, N: Integer;
 begin
+  Launcher := Dir + '\node_modules\gentle-pi\bin\gentle-shell.mjs';
   if IsRealDir(Dir + '\node_modules') and IsRealDir(Dir + '\node_modules\gentle-pi') and
     IsRealDir(Dir + '\node_modules\gentle-pi\bin') then
-    DeleteFile(Dir + '\node_modules\gentle-pi\bin\gentle-shell.mjs');
+    if not DeleteFile(Launcher) and FileExists(Launcher) then
+    begin
+      Result := False;
+      Exit;
+    end;
   N := 0;
   if FindFirst(Dir + '\*', FindRec) then
   try

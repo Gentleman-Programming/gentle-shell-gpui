@@ -386,9 +386,7 @@ fn set_up(from: &HomeLayout) -> Option<bool> {
 fn redone(marker: &Value) -> bool {
     pending(marker)
         || (marker.get("setUp").is_none()
-            && marker["agent"]
-                .as_str()
-                .is_some_and(|agent| Path::new(agent).is_dir()))
+            && marker_path(marker, "agent").is_some_and(|agent| agent.is_dir()))
 }
 
 /// The homes whose migration a caller in this process gave up waiting for.
@@ -501,6 +499,42 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 /// A path as text for the marker (JSON can't hold a non-UTF-8 one).
 fn text_of(path: &Path) -> String {
     path.to_string_lossy().into_owned()
+}
+
+/// `value` with each of `paths` (key, path) as text under its key and, when
+/// the text can't spell it (not UTF-8), its native spelling under
+/// `native.<key>` too ([`native_hex`]), which [`marker_path`] prefers.
+fn with_paths(mut value: Value, paths: &[(&str, &Path)]) -> Value {
+    let mut native = serde_json::Map::new();
+    for (key, path) in paths {
+        value[*key] = json!(text_of(path));
+        if let Some(hex) = native_hex(path) {
+            native.insert((*key).to_string(), json!(hex));
+        }
+    }
+    if !native.is_empty() {
+        value["native"] = Value::Object(native);
+    }
+    value
+}
+
+/// The path [`with_paths`] kept under `key` of `value`: its native spelling
+/// when there, else its text (all a marker written before kept).
+fn marker_path(value: &Value, key: &str) -> Option<PathBuf> {
+    (value["native"][key].as_str().and_then(from_native_hex))
+        .or_else(|| value[key].as_str().map(PathBuf::from))
+}
+
+/// Whether `path` is `prefix` or lies in it, each name compared as a volume
+/// that ignores case would (folded): two names that differ only in case
+/// may be one file in the new home.
+fn starts_with_any_case(path: &Path, prefix: &Path) -> bool {
+    let fold = |path: &Path| -> Vec<String> {
+        (path.components())
+            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+            .collect()
+    };
+    fold(path).starts_with(&fold(prefix))
 }
 
 /// An entry that could not be copied, as the marker keeps it.
@@ -627,8 +661,9 @@ impl Run {
             return false;
         };
         let current = config.join(rest);
-        let waits = (self.failed.iter())
-            .any(|f| f.tree == CONFIG_TREE && f.retried() && current.starts_with(&f.path));
+        let waits = (self.failed.iter()).any(|f| {
+            f.tree == CONFIG_TREE && f.retried() && starts_with_any_case(&current, &f.path)
+        });
         if waits {
             self.fail(
                 source,
@@ -668,7 +703,7 @@ impl Run {
     /// that tree, no older config folder to take it from, an unknown tree)
     /// stays in the marker as it was, no longer retried.
     fn retry(mut self, to: &HomeLayout, marker: &Value) -> io::Result<Migration> {
-        let path = |key: &str| PathBuf::from(marker[key].as_str().unwrap_or_default());
+        let path = |key: &str| marker_path(marker, key).unwrap_or_default();
         let from = HomeLayout {
             agent: path("agent"),
             config: path("config"),
@@ -678,10 +713,7 @@ impl Run {
         let legacy = from.agent.parent().map(|parent| parent.join("gentle-ai"));
         self.skipped_before = marker["skipped"].as_array().cloned().unwrap_or_default();
         self.private = (marker["private"].as_array().into_iter().flatten())
-            .filter_map(|dir| {
-                let path = |key: &str| dir[key].as_str().map(PathBuf::from);
-                Some((path("path")?, path("source")?))
-            })
+            .filter_map(|dir| Some((marker_path(dir, "path")?, marker_path(dir, "source")?)))
             .collect();
         // Once read, what that home was then; else (unknown, or a marker
         // from before it was recorded) read now, while it is there.
@@ -752,6 +784,27 @@ impl Run {
         let Ok(rest) = source.strip_prefix(root) else {
             return false;
         };
+        // The tree's root (it couldn't be reached): copied as the first
+        // pass copies it, its entries into the new home's folder, also
+        // through a link to it.
+        if rest.as_os_str().is_empty() {
+            self.copy_tree(root, to, skip);
+            return true;
+        }
+        // Only read inside the old home: a folder on the way to `source`
+        // that became a link (or a file) since is never gone through.
+        if let Some(parent) = source.parent()
+            && let Some(link) = not_a_folder_on_the_way(root, parent)
+        {
+            self.skip(
+                source,
+                format!(
+                    "the old home has a link or a file at {} on the way to it",
+                    link.display()
+                ),
+            );
+            return true;
+        }
         if self.deferred(source) {
             return true;
         }
@@ -887,7 +940,12 @@ impl Run {
         // later start that retries that entry.
         let failures = self.failed.len();
         let created = match to.symlink_metadata() {
-            Ok(_) => None,
+            // Flushed again: a run that stopped before its marker (a flush
+            // that failed) may have left it unflushed.
+            Ok(_) => {
+                self.dirs.insert(to.to_path_buf());
+                None
+            }
             Err(_) => match self.create_dir(to) {
                 Ok(()) => from.metadata().ok().map(|meta| meta.permissions()),
                 Err(error) => return self.fail(from, error),
@@ -1173,7 +1231,7 @@ impl Run {
             false
         });
         let private: Vec<Value> = (self.private.iter())
-            .map(|(dir, source)| json!({"path": text_of(dir), "source": text_of(source)}))
+            .map(|(dir, source)| with_paths(json!({}), &[("path", dir), ("source", source)]))
             .collect();
         let failed: Vec<Value> = self
             .given_up
@@ -1191,15 +1249,19 @@ impl Run {
                     .map(|(path, why)| json!({"path": text_of(path), "why": why})),
             )
             .collect();
-        let marker = json!({
-            "agent": text_of(&from.agent),
-            "config": text_of(&from.config),
-            "launcherConfig": text_of(&from.launcher_config),
-            "failed": failed,
-            "skipped": skipped,
-            "setUp": self.set_up,
-            "private": private,
-        });
+        let marker = with_paths(
+            json!({
+                "failed": failed,
+                "skipped": skipped,
+                "setUp": self.set_up,
+                "private": private,
+            }),
+            &[
+                ("agent", &from.agent),
+                ("config", &from.config),
+                ("launcherConfig", &from.launcher_config),
+            ],
+        );
         write_atomically(&self.home.join(MARKER), marker.to_string().as_bytes())?;
         // The marker is in place; flushing its folder is best effort.
         let _ = sync_dir(&self.home);
@@ -1248,9 +1310,13 @@ fn relinked(root: &Path, source: &Path, target: PathBuf) -> PathBuf {
         }
         Component::RootDir | Component::Prefix(_) => false,
     });
+    // Anchored where the process is: a relative home's base would name a
+    // place from the new link's own folder instead.
     match inside {
         true => target,
-        false => base.join(target),
+        false => std::path::absolute(base)
+            .unwrap_or_else(|_| base.to_path_buf())
+            .join(target),
     }
 }
 
@@ -1561,7 +1627,7 @@ pub fn migrated_session_from(from: &HomeLayout, to: &HomeLayout, path: &Path) ->
 /// (whether or not that home existed).
 pub fn migrated_from(to: &HomeLayout) -> Option<PathBuf> {
     let marker = read_json(&to.launcher_config.parent()?.join(MARKER))?;
-    Some(PathBuf::from(marker.get("agent")?.as_str()?))
+    marker_path(&marker, "agent")
 }
 
 /// Whether the home `to` was filled from one set up then (its settings
@@ -1668,6 +1734,16 @@ pub fn migrated_session_in(to: &HomeLayout, path: &Path) -> PathBuf {
             if let Ok(rest) = candidate.strip_prefix(base) {
                 let copy = new.join(rest);
                 if copy.is_file() {
+                    // Never appended to through a link the user put there
+                    // (the copy, or a folder on its way below the agent
+                    // folder, which may itself be one).
+                    let linked = !copy.symlink_metadata().is_ok_and(|meta| meta.is_file())
+                        || copy
+                            .parent()
+                            .is_some_and(|dir| not_a_folder_on_the_way(&to.agent, dir).is_some());
+                    if linked {
+                        return copy;
+                    }
                     // A copy that can't be brought up to date isn't resumed
                     // short of turns: this resume opens the old file, and
                     // the next one tries again.
@@ -1934,6 +2010,21 @@ mod tests {
         );
         let inside = PathBuf::from("../prompts/base.md");
         assert_eq!(relinked(root, &source, inside.clone()), inside);
+    }
+
+    /// CodeRabbit r2: with a relative home (`GENTLE_SHELL_HOME=old/agent`) a
+    /// link leaving the copy names its place from the folder the process is
+    /// in, never relative to the new home's folder.
+    #[test]
+    fn a_link_leaving_a_relative_home_names_an_absolute_place() {
+        let root = Path::new("old").join("agent");
+        let source = root.join("skills").join("mine");
+        let away = PathBuf::from("../../../shared/alias/../skill");
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            relinked(&root, &source, away.clone()),
+            cwd.join(&root).join("skills").join(&away)
+        );
     }
 
     /// A file or link another writer (the other process, without a lock)
