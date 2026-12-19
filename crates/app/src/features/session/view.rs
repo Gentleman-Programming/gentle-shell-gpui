@@ -2800,11 +2800,15 @@ impl Render for SessionView {
             ))
             .child(
                 canvas(
-                    move |bounds, _, cx| {
+                    move |bounds, window, _| {
                         let w = f32::from(bounds.size.width);
                         if (w - width.get()).abs() > 1. {
                             width.set(w);
-                            cx.notify(view);
+                            // A notify while the frame is drawn marks the
+                            // view without asking for another frame: this
+                            // frame was laid out for the old width, so ask
+                            // for the next one, drawn for the new (#1383).
+                            window.on_next_frame(move |_, cx| cx.notify(view));
                         }
                     },
                     |_, _, _, _| {},
