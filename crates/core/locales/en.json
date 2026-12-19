@@ -2505,6 +2505,8 @@
   "palette.desktop_entry.already_removed": "Desktop entry already removed",
   "palette.desktop_entry.unmarked_kept": "Existing unmarked desktop entry left unchanged",
   "palette.desktop_entry.refresh_failed": "{}, but updating the desktop database failed: {}",
+  "palette.desktop_entry.cleanup_failed": "{}, but removing the previous launcher files failed: {}",
+  "palette.desktop_entry.refresh_and_cleanup_failed": "{}, but updating the desktop database failed: {}; also, removing the previous launcher files failed: {}",
   "palette.commands.docs": "Architecture docs",
   "palette.commands.docs_why": "ADRs, C4, data, states and flows, written and kept current by the agent",
   "palette.commands.files": "Files",

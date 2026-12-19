@@ -637,15 +637,37 @@ impl Workspace {
                 let note = match result {
                     Ok(outcome) => {
                         let text = crate::shared::language::text(cx, outcome.key);
-                        match outcome.refresh_error {
-                            None => Notification::success(text),
-                            Some(error) => Notification::warning(
+                        // A cleanup warning is not a refresh failure: each
+                        // diagnostic renders under its own localized text,
+                        // and both stay visible when both operations fail.
+                        match (outcome.refresh_error, outcome.warning) {
+                            (None, None) => Notification::success(text),
+                            (Some(error), None) => Notification::warning(
                                 crate::shared::language::text(
                                     cx,
                                     "palette.desktop_entry.refresh_failed",
                                 )
                                 .replacen("{}", &text, 1)
                                 .replacen("{}", &error, 1),
+                            )
+                            .autohide(false),
+                            (None, Some(warning)) => Notification::warning(
+                                crate::shared::language::text(
+                                    cx,
+                                    "palette.desktop_entry.cleanup_failed",
+                                )
+                                .replacen("{}", &text, 1)
+                                .replacen("{}", &warning, 1),
+                            )
+                            .autohide(false),
+                            (Some(error), Some(warning)) => Notification::warning(
+                                crate::shared::language::text(
+                                    cx,
+                                    "palette.desktop_entry.refresh_and_cleanup_failed",
+                                )
+                                .replacen("{}", &text, 1)
+                                .replacen("{}", &error, 1)
+                                .replacen("{}", &warning, 1),
                             )
                             .autohide(false),
                         }
