@@ -29,6 +29,7 @@ pub mod double_interrupt;
 pub mod engram;
 pub mod engram_port;
 pub mod explorer;
+pub mod extensions;
 pub mod fonts;
 pub mod fuzzy;
 pub mod gentle_state;
