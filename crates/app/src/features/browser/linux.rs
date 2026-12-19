@@ -76,6 +76,11 @@ pub(super) fn page_focused() -> bool {
         inside
     })
 }
+/// A child view never outlives its window here, so nothing is in front of
+/// another program on its own.
+pub(super) fn app_is_in_front() -> bool {
+    true
+}
 
 /// `window` is one of `hosts` or under one, at most [`FOCUS_DEPTH`] deep.
 /// `None` (0) and `PointerRoot` (1) are no window.
@@ -268,6 +273,8 @@ impl NativeView {
         let _ = self.webview.clear_all_browsing_data();
     }
 
+    /// Nothing to forget: a child view follows its window here.
+    pub(super) fn invalidate(&mut self) {}
     /// Hide the view now; the next `place` shows it again.
     pub(super) fn conceal(&mut self) {
         let _ = self.webview.set_visible(false);

@@ -79,6 +79,10 @@ pub struct WebSurface {
     /// Re-places the view when the window moves (Windows hosts it in a popup
     /// positioned in screen coordinates).
     _window_moves: Option<Subscription>,
+    /// Hides the view while another program is in front, and re-places it when
+    /// the app comes back: on Windows the popup keeps the rect it had while no
+    /// frame drew the card (issue #1435).
+    _activation: Option<Subscription>,
     /// Where new-window requests (`target="_blank"`) go; see
     /// [`Self::follow_popups`].
     popups: Option<super::Popups>,
@@ -119,6 +123,7 @@ impl WebSurface {
             _pump: None,
             _parking: None,
             _window_moves: None,
+            _activation: None,
             popups: None,
             escapes: None,
             #[cfg(target_os = "macos")]
@@ -476,6 +481,20 @@ impl Render for WebSurface {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self._window_moves.is_none() {
             self._window_moves = Some(cx.observe_window_bounds(window, |_, _, cx| cx.notify()));
+        }
+        if self._activation.is_none() {
+            self._activation = Some(cx.observe_window_activation(window, |surface, window, cx| {
+                if window.is_window_active() {
+                    if let Some(view) = &mut surface.view {
+                        view.invalidate();
+                    }
+                    cx.notify();
+                } else if !native::app_is_in_front()
+                    && let Some(view) = &mut surface.view
+                {
+                    view.conceal();
+                }
+            }));
         }
         let this = cx.entity();
         let note = self.failed.clone();
