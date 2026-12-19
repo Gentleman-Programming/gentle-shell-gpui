@@ -147,17 +147,52 @@ impl HistoryView {
         );
     }
 
-    pub(super) fn delete_branch(&mut self, branch: String, force: bool, cx: &mut Context<Self>) {
+    pub(super) fn delete_branch(
+        &mut self,
+        branch: String,
+        expected_tip: String,
+        force: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy.is_some() {
+            return;
+        }
+        let top = self.toplevel.clone();
         let done = format!(
             "{} {branch}",
             language::text(cx, "history.op.deleted_branch_prefix")
         );
-        self.run_op(
-            "history.op.deleting_branch",
-            done,
-            move |top| git::ops::delete_branch(top, &branch, force),
-            cx,
-        );
+        self.busy = Some("history.op.deleting_branch");
+        self.outcome = None;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let delete_branch = branch.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    git::ops::delete_branch(&top, &delete_branch, &expected_tip, force)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.busy = None;
+                match result {
+                    Ok(()) => {
+                        this.outcome = Some(Outcome::Done(done));
+                        this.reload(cx);
+                    }
+                    Err(git::ops::DeleteBranchError::Changed) => {
+                        this.reload(cx);
+                        this.confirm_delete_branch(branch, window, cx);
+                    }
+                    Err(git::ops::DeleteBranchError::Failed(error)) => {
+                        this.outcome = Some(Outcome::Failed(error));
+                        this.reload(cx);
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn confirm_delete_branch(
@@ -185,21 +220,31 @@ impl HistoryView {
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.busy = None;
+                let check = match check {
+                    Ok(check) => check,
+                    Err(error) => {
+                        this.outcome = Some(Outcome::Failed(error));
+                        cx.notify();
+                        return;
+                    }
+                };
                 cx.notify();
                 let prompt = check.prompt(&branch, &target, &|key| language::text(cx, key));
+                let expected_tip = check.tip;
                 let this = cx.entity().downgrade();
                 window.open_alert_dialog(cx, move |alert, _, _| {
-                    let (this, branch) = (this.clone(), branch.clone());
+                    let (this, branch, expected_tip) =
+                        (this.clone(), branch.clone(), expected_tip.clone());
                     alert
                         .title(prompt.title.clone())
                         .description(prompt.description.clone())
                         .ok_text(prompt.ok.clone())
                         .ok_variant(ButtonVariant::Danger)
                         .show_cancel(true)
-                        .on_ok(move |_, _, cx| {
-                            let branch = branch.clone();
+                        .on_ok(move |_, window, cx| {
+                            let (branch, expected_tip) = (branch.clone(), expected_tip.clone());
                             let _ = this.update(cx, |this, cx| {
-                                this.delete_branch(branch, prompt.force, cx)
+                                this.delete_branch(branch, expected_tip, prompt.force, window, cx)
                             });
                             true
                         })

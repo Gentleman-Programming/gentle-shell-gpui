@@ -622,6 +622,7 @@ impl HistoryView {
                 .filter(|b| Some(*b) != current.as_ref())
                 .cloned()
                 .collect();
+            let occupied = history.worktree_branches.clone();
             ActionButton::new("git-more")
                 .ghost()
                 .xsmall()
@@ -664,6 +665,7 @@ impl HistoryView {
                         let max_h = rems(380. / 16.).to_pixels(window.rem_size());
                         let delete_label = language::text(cx, "history.menu.delete_branch");
                         let delete_branches = others.clone();
+                        let occupied_branches = occupied.clone();
                         let delete_weak = weak.clone();
                         menu = menu.separator().submenu_with_icon(
                             Some(Icon::new(IconName::Trash)),
@@ -674,10 +676,12 @@ impl HistoryView {
                                 let mut sub = sub.max_h(max_h).scrollable(true);
                                 for branch in &delete_branches {
                                     let (weak, b) = (delete_weak.clone(), branch.clone());
+                                    let in_worktree =
+                                        occupied_branches.iter().any(|used| used == branch);
                                     sub = sub.item(
                                         PopupMenuItem::new(branch.clone())
                                             .icon(Icon::new(IconName::GitBranch))
-                                            .disabled(busy)
+                                            .disabled(busy || in_worktree)
                                             .on_click(move |_, window, cx| {
                                                 let b = b.clone();
                                                 let _ = weak.update(cx, |this, cx| {
@@ -1421,6 +1425,9 @@ impl HistoryView {
         let busy = self.busy.is_some();
         let history = self.read();
         let current = history.and_then(|h| h.current.clone());
+        let occupied = history
+            .map(|h| h.worktree_branches.clone())
+            .unwrap_or_default();
         let has_remote = history.is_some_and(|h| !h.remotes.is_empty());
         let commits = self.commits.clone();
         move |menu, _, cx| {
@@ -1474,6 +1481,7 @@ impl HistoryView {
             ));
             menu = menu.separator();
             for branch in &branches {
+                let in_worktree = occupied.iter().any(|used| used == branch);
                 let b = branch.clone();
                 menu = menu.item(row(
                     format!(
@@ -1481,7 +1489,7 @@ impl HistoryView {
                         language::text(cx, "history.menu.switch_prefix")
                     ),
                     IconName::GitBranch,
-                    !busy,
+                    !busy && !in_worktree,
                     Rc::new(move |this, _, cx| this.switch(b.clone(), cx)),
                 ));
                 let b = branch.clone();
@@ -1491,7 +1499,7 @@ impl HistoryView {
                         language::text(cx, "history.menu.delete_branch_prefix")
                     ),
                     IconName::Trash,
-                    !busy,
+                    !busy && !in_worktree,
                     Rc::new(move |this, window, cx| {
                         this.confirm_delete_branch(b.clone(), window, cx)
                     }),

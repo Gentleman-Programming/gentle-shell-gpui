@@ -419,6 +419,9 @@ impl RefsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.busy {
+            return;
+        }
         if new {
             self.filter
                 .update(cx, |state, cx| state.set_value("", window, cx));
@@ -575,6 +578,13 @@ impl RefsView {
         .detach();
     }
 
+    fn is_showing(&self, toplevel: &Folder) -> bool {
+        self.worktree.as_ref().is_none_or(|shown| shown == toplevel)
+            && self
+                .snapshot()
+                .is_some_and(|repo| repo.toplevel == *toplevel)
+    }
+
     fn head_target(&self) -> String {
         self.snapshot()
             .and_then(|repo| repo.refs.head.branch.clone())
@@ -593,6 +603,7 @@ impl RefsView {
         let Some(toplevel) = self.snapshot().map(|repo| repo.toplevel.clone()) else {
             return;
         };
+        let checked_toplevel = toplevel.clone();
         let target = self.head_target();
         self.busy = true;
         self.error = None;
@@ -605,28 +616,111 @@ impl RefsView {
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.busy = false;
+                if !this.is_showing(&checked_toplevel) {
+                    cx.notify();
+                    return;
+                }
+                let check = match check {
+                    Ok(check) => check,
+                    Err(error) => {
+                        this.error = Some(error);
+                        cx.notify();
+                        return;
+                    }
+                };
                 cx.notify();
                 let prompt = check.prompt(&branch, &target, &|key| language::text(cx, key));
+                let expected_tip = check.tip;
                 let this = cx.entity().downgrade();
                 window.open_alert_dialog(cx, move |alert, _, _| {
-                    let (this, branch) = (this.clone(), branch.clone());
+                    let (this, branch, expected_tip, checked_toplevel) = (
+                        this.clone(),
+                        branch.clone(),
+                        expected_tip.clone(),
+                        checked_toplevel.clone(),
+                    );
                     alert
                         .title(prompt.title.clone())
                         .description(prompt.description.clone())
                         .ok_text(prompt.ok.clone())
                         .ok_variant(ButtonVariant::Danger)
                         .show_cancel(true)
-                        .on_ok(move |_, _, cx| {
-                            let branch = branch.clone();
+                        .on_ok(move |_, window, cx| {
+                            let (branch, expected_tip, checked_toplevel) = (
+                                branch.clone(),
+                                expected_tip.clone(),
+                                checked_toplevel.clone(),
+                            );
                             let _ = this.update(cx, |this, cx| {
-                                this.git_op(
-                                    move |top| git::ops::delete_branch(top, &branch, prompt.force),
+                                this.delete_branch_in(
+                                    checked_toplevel,
+                                    branch,
+                                    expected_tip,
+                                    prompt.force,
+                                    window,
                                     cx,
                                 )
                             });
                             true
                         })
                 });
+            });
+        })
+        .detach();
+    }
+
+    fn delete_branch_in(
+        &mut self,
+        toplevel: Folder,
+        branch: String,
+        expected_tip: String,
+        force: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy || !self.is_showing(&toplevel) {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+        let ran = toplevel.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let delete_branch = branch.clone();
+            let (result, repo) = cx
+                .background_executor()
+                .spawn(async move {
+                    let result =
+                        git::ops::delete_branch(&toplevel, &delete_branch, &expected_tip, force);
+                    let repo = git::refs_snapshot(&toplevel).map(|refs| Repo { toplevel, refs });
+                    (result, repo)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                let still_here = this.is_showing(&ran);
+                match result {
+                    Ok(()) => {
+                        if still_here {
+                            this.apply(repo, cx);
+                        }
+                        cx.emit(super::GitRan(ran));
+                    }
+                    Err(git::ops::DeleteBranchError::Changed) => {
+                        if still_here {
+                            this.apply(repo, cx);
+                            this.confirm_delete_branch(branch, window, cx);
+                            return;
+                        }
+                    }
+                    Err(git::ops::DeleteBranchError::Failed(error)) => {
+                        if still_here {
+                            this.error = Some(error);
+                            this.apply(repo, cx);
+                        }
+                    }
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -1075,6 +1169,7 @@ impl RefsView {
         );
         let new_worktree = language::text(cx, "files.refs.new_worktree");
         let from_head = language::text(cx, "files.refs.from_head");
+        let busy = self.busy;
         h_flex()
             .id("refs-new-worktree")
             .role(Role::Button)
@@ -1085,7 +1180,7 @@ impl RefsView {
             .pr_1p5()
             .gap_2()
             .rounded_md()
-            .hover(|s| s.bg(ui::surface_hover()))
+            .when(busy, |d| d.opacity(0.45))
             .text_size(rems(13. / 16.))
             .text_color(ui::fg())
             .child(Icon::new(IconName::Plus).xsmall().text_color(ui::accent()))
@@ -1106,10 +1201,13 @@ impl RefsView {
                     .child(from_head),
             )
             .tooltip(move |window, cx| ui::tooltip(tip.clone()).build(window, cx))
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.new_worktree(branch.clone(), true, window, cx)
-            }))
+            .when(!busy, |d| {
+                d.hover(|s| s.bg(ui::surface_hover()))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.new_worktree(branch.clone(), true, window, cx)
+                    }))
+            })
             .test_support()
             .into_any_element()
     }

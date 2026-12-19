@@ -57,19 +57,26 @@ impl ResetMode {
     }
 }
 
-/// Whether deleting a local branch needs `-D`: commits not yet in `HEAD`,
-/// and whether `git branch -d` would still refuse because of unpushed
-/// commits against its upstream.
+/// How a local branch's commits compare to `HEAD` before deletion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BranchDeleteCheck {
-    /// Commits reachable from the branch that are not in `HEAD`; `None` when
-    /// `HEAD` has no commits yet or the branch cannot be read.
-    pub unmerged: Option<u64>,
-    /// True when the branch tracks an upstream missing some of its commits.
-    pub unpushed_to_upstream: bool,
+pub enum BranchMergeState {
+    /// `HEAD` points to a commit and the branch has this many commits not in `HEAD`.
+    Commits(u64),
+    /// `HEAD` has no commits yet (unborn); deletion requires force.
+    UnbornHead,
 }
 
-/// Title, body, confirm button label and `-D` flag for the delete-branch
+/// What git says about a local branch before deletion: its exact commit tip
+/// and how it compares to `HEAD`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchDeleteCheck {
+    /// Full commit OID `refs/heads/<branch>` resolved to when checked.
+    pub tip: String,
+    /// How the branch compares to `HEAD`.
+    pub merge_state: BranchMergeState,
+}
+
+/// Title, body, confirm button label and force flag for the delete-branch
 /// confirmation dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BranchDeletePrompt {
@@ -80,23 +87,22 @@ pub struct BranchDeletePrompt {
 }
 
 impl BranchDeleteCheck {
-    /// Whether `git branch -D` is needed so deletion does not get blocked by
-    /// unmerged commits, an unborn `HEAD`, or an unpushed upstream.
-    pub fn force(self) -> bool {
-        self.unmerged.is_none_or(|n| n > 0) || self.unpushed_to_upstream
+    /// Whether forced deletion is needed (unmerged commits or an unborn `HEAD`).
+    pub fn force(&self) -> bool {
+        !matches!(self.merge_state, BranchMergeState::Commits(0))
     }
 
     /// Build the localized confirmation dialog copy and force flag for deleting
     /// `branch` against `target` (`HEAD` or its checked-out branch).
     pub fn prompt(
-        self,
+        &self,
         branch: &str,
         target: &str,
         text: &dyn Fn(&'static str) -> String,
     ) -> BranchDeletePrompt {
         let force = self.force();
-        let (title, description, ok) = match self.unmerged {
-            Some(0) => (
+        let (title, description, ok) = match self.merge_state {
+            BranchMergeState::Commits(0) => (
                 format!(
                     "{} \u{201c}{branch}\u{201d}?",
                     text("history.confirm.delete_branch_title_prefix")
@@ -108,7 +114,7 @@ impl BranchDeleteCheck {
                 ),
                 text("history.confirm.delete_branch_ok"),
             ),
-            Some(n) => (
+            BranchMergeState::Commits(n) => (
                 format!(
                     "{} \u{201c}{branch}\u{201d}?",
                     text("history.confirm.delete_branch_unmerged_title_prefix")
@@ -125,7 +131,7 @@ impl BranchDeleteCheck {
                 ),
                 text("history.confirm.delete_branch_force_ok"),
             ),
-            None => (
+            BranchMergeState::UnbornHead => (
                 format!(
                     "{} \u{201c}{branch}\u{201d}?",
                     text("history.confirm.delete_branch_title_prefix")
@@ -340,31 +346,25 @@ mod tests {
 
     #[test]
     fn branch_delete_check_force_rules() {
+        let tip = "0123456789abcdef0123456789abcdef01234567".to_string();
         assert!(
             !BranchDeleteCheck {
-                unmerged: Some(0),
-                unpushed_to_upstream: false,
+                tip: tip.clone(),
+                merge_state: BranchMergeState::Commits(0),
             }
             .force()
         );
         assert!(
             BranchDeleteCheck {
-                unmerged: Some(0),
-                unpushed_to_upstream: true,
+                tip: tip.clone(),
+                merge_state: BranchMergeState::Commits(2),
             }
             .force()
         );
         assert!(
             BranchDeleteCheck {
-                unmerged: Some(2),
-                unpushed_to_upstream: false,
-            }
-            .force()
-        );
-        assert!(
-            BranchDeleteCheck {
-                unmerged: None,
-                unpushed_to_upstream: false,
+                tip,
+                merge_state: BranchMergeState::UnbornHead,
             }
             .force()
         );
@@ -373,11 +373,12 @@ mod tests {
     #[test]
     fn branch_delete_prompt_uses_real_catalogs_across_all_cases() {
         let catalog = crate::locale::Catalog::builtin();
+        let tip = "0123456789abcdef0123456789abcdef01234567".to_string();
         let cases = [
             (
                 BranchDeleteCheck {
-                    unmerged: Some(0),
-                    unpushed_to_upstream: false,
+                    tip: tip.clone(),
+                    merge_state: BranchMergeState::Commits(0),
                 },
                 false,
                 "Delete",
@@ -385,17 +386,8 @@ mod tests {
             ),
             (
                 BranchDeleteCheck {
-                    unmerged: Some(0),
-                    unpushed_to_upstream: true,
-                },
-                true,
-                "Delete",
-                "Eliminar",
-            ),
-            (
-                BranchDeleteCheck {
-                    unmerged: Some(1),
-                    unpushed_to_upstream: false,
+                    tip: tip.clone(),
+                    merge_state: BranchMergeState::Commits(1),
                 },
                 true,
                 "Force delete",
@@ -403,8 +395,8 @@ mod tests {
             ),
             (
                 BranchDeleteCheck {
-                    unmerged: Some(3),
-                    unpushed_to_upstream: false,
+                    tip: tip.clone(),
+                    merge_state: BranchMergeState::Commits(3),
                 },
                 true,
                 "Force delete",
@@ -412,8 +404,8 @@ mod tests {
             ),
             (
                 BranchDeleteCheck {
-                    unmerged: None,
-                    unpushed_to_upstream: false,
+                    tip,
+                    merge_state: BranchMergeState::UnbornHead,
                 },
                 true,
                 "Force delete",

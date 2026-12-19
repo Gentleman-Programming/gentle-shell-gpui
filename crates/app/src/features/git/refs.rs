@@ -140,7 +140,7 @@ pub fn checkout_remote(toplevel: &Folder, remote_branch: &str) -> Result<(), Str
 /// Every worktree of `toplevel`'s repository as `git worktree list` names
 /// them (the main one first), with folders as this app reads them
 /// ([`printed_path`]).
-fn worktrees(toplevel: &Folder) -> Option<Vec<Worktree>> {
+pub(super) fn worktrees(toplevel: &Folder) -> Option<Vec<Worktree>> {
     let raw = git(toplevel, &["worktree", "list", "--porcelain"])?;
     Some(
         parse_worktrees(&raw)
@@ -151,6 +151,19 @@ fn worktrees(toplevel: &Folder) -> Option<Vec<Worktree>> {
             })
             .collect(),
     )
+}
+
+/// Local branch names currently checked out in linked worktrees other than
+/// `toplevel`.
+pub(super) fn other_worktree_branches(toplevel: &Folder) -> Vec<String> {
+    worktrees(toplevel)
+        .map(|all| {
+            other_worktrees(all, toplevel, &common_dir(toplevel))
+                .into_iter()
+                .filter_map(|tree| tree.branch)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// The worktree of `toplevel`'s repository a tab working in `cwd` is in,

@@ -34,6 +34,8 @@ pub struct History {
     pub current: Option<String>,
     /// Local branches, most recently committed first.
     pub branches: std::sync::Arc<[String]>,
+    /// Local branches currently checked out in linked worktrees other than this one.
+    pub worktree_branches: std::sync::Arc<[String]>,
     /// The work tree has changes not yet committed. Read when HEAD is shown.
     pub dirty: bool,
     /// HEAD's upstream (`origin/main`) and how far HEAD is `(ahead, behind)` it.
@@ -70,20 +72,20 @@ pub fn history_mode(
     limit: usize,
     first_parent: bool,
 ) -> Option<History> {
-    let current = git(toplevel, &["symbolic-ref", "--short", "-q", "HEAD"])
-        .map(|s| s.trim().to_string())
+    let current = git(toplevel, &["symbolic-ref", "-q", "HEAD"])
+        .and_then(|s| s.trim().strip_prefix("refs/heads/").map(str::to_string))
         .filter(|s| !s.is_empty());
     let branches: Vec<String> = git(
         toplevel,
         &[
             "for-each-ref",
             "--sort=-committerdate",
-            "--format=%(refname:short)",
+            "--format=%(refname)",
             "refs/heads",
         ],
     )?
     .lines()
-    .map(str::to_string)
+    .filter_map(|line| line.strip_prefix("refs/heads/").map(str::to_string))
     .collect();
     // A branch deleted since it was picked falls back to HEAD; HEAD's own
     // branch is HEAD.
@@ -92,9 +94,13 @@ pub fn history_mode(
         Scope::Branch(name) if !branches.contains(name) => Scope::Head,
         other => other.clone(),
     };
+    let branch_ref;
     let revs: Vec<&str> = match &scope {
         Scope::Head => vec!["HEAD"],
-        Scope::Branch(name) => vec![name.as_str()],
+        Scope::Branch(name) => {
+            branch_ref = format!("refs/heads/{name}");
+            vec![branch_ref.as_str()]
+        }
         Scope::All => vec!["--all"],
     };
     let limit = format!("-n{limit}");
@@ -157,12 +163,14 @@ pub fn history_mode(
         .or(remotes.first())
         .and_then(|remote| git(toplevel, &["remote", "get-url", remote]))
         .and_then(|url| github_repo(&url));
+    let worktree_branches = super::refs::other_worktree_branches(toplevel);
     Some(History {
         commits,
         total,
         scope,
         current,
         branches: branches.into(),
+        worktree_branches: worktree_branches.into(),
         dirty,
         upstream,
         remotes,
@@ -184,9 +192,13 @@ pub fn earlier(
     n: usize,
     first_parent: bool,
 ) -> Option<Vec<Commit>> {
+    let branch_ref;
     let rev = match scope {
         Scope::Head => "HEAD",
-        Scope::Branch(name) => name.as_str(),
+        Scope::Branch(name) => {
+            branch_ref = format!("refs/heads/{name}");
+            branch_ref.as_str()
+        }
         Scope::All => return None,
     };
     let now = git(
@@ -403,5 +415,66 @@ mod tests {
         assert_eq!(history.current.as_deref(), Some("main"));
         assert_eq!((history.commits.len(), history.total), (1, 1));
         assert!(unchanged, "history rewrote .git/index");
+    }
+
+    #[test]
+    fn history_keeps_canonical_local_branch_names_when_a_tag_shares_the_name() {
+        let Some(repo) = branched_repo("ambiguous-branch-tag") else {
+            return;
+        };
+        let dir = &repo.0;
+        let sh = |args: &[&str]| {
+            let out = pi_rpc::command("git")
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}");
+        };
+
+        // Tag `dup` on `main`, then create a branch `dup` with a newer commit
+        // so `%(refname:short)` and `symbolic-ref --short` would emit `heads/dup`.
+        sh(&["tag", "dup"]);
+        sh(&["checkout", "-q", "-b", "dup"]);
+        std::fs::write(dir.join("dup.txt"), "branch commit\n").unwrap();
+        sh(&["add", "dup.txt"]);
+        sh(&["commit", "-q", "-m", "dup branch tip"]);
+
+        let on_dup = history(dir, &Scope::Head, 10).unwrap();
+        assert_eq!(on_dup.current.as_deref(), Some("dup"));
+        assert!(on_dup.branches.iter().any(|b| b == "dup"));
+        assert!(!on_dup.branches.iter().any(|b| b == "heads/dup"));
+
+        sh(&["checkout", "-q", "main"]);
+        let on_main = history(dir, &Scope::Head, 10).unwrap();
+        let branch = on_main
+            .branches
+            .iter()
+            .find(|b| b.as_str() == "dup")
+            .cloned()
+            .expect("canonical local branch name");
+        let scoped = history(dir, &Scope::Branch(branch.clone()), 10).unwrap();
+        assert_eq!(scoped.commits[0].subject, "dup branch tip");
+
+        let check = super::super::ops::branch_delete_check(dir, &branch).unwrap();
+        assert_eq!(
+            check.merge_state,
+            gentle_core::git::ops::BranchMergeState::Commits(1)
+        );
+        assert!(check.force());
+        super::super::ops::delete_branch(dir, &branch, &check.tip, check.force()).unwrap();
+
+        let after = history(dir, &Scope::Head, 10).unwrap();
+        assert!(!after.branches.iter().any(|b| b == "dup"));
+        // The tag with the same name stays intact.
+        assert!(git(dir, &["rev-parse", "--verify", "-q", "refs/tags/dup"]).is_some());
+
+        // Branches checked out in another linked worktree are reported in
+        // `worktree_branches` so History can disable deletion on them.
+        let wt_path = super::super::add_worktree(dir, "wt-occupied", true).unwrap();
+        let _cleanup_wt = TempRepo(Folder::here(wt_path));
+        let with_wt = history(dir, &Scope::Head, 10).unwrap();
+        assert!(with_wt.worktree_branches.iter().any(|b| b == "wt-occupied"));
+        assert!(!with_wt.worktree_branches.iter().any(|b| b == "main"));
     }
 }
