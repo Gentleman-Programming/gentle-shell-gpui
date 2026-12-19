@@ -178,12 +178,23 @@ impl Focusable for HistoryView {
 impl HistoryView {
     /// `cwd` is any folder inside the repository.
     pub fn new(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::with_mode(Folder::here(cwd), false, window, cx)
+        Self::with_mode(Folder::here(cwd), false, Scope::Head, window, cx)
     }
 
-    /// Docked in the sidebar; `cwd` may be on another machine.
-    pub fn new_docked(cwd: Folder, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::with_mode(cwd, true, window, cx)
+    /// Docked in the sidebar, opening at `scope`: the workspace's
+    /// remembered Git history scope (#1246), instead of HEAD's.
+    pub(crate) fn new_docked_scoped(
+        cwd: Folder,
+        scope: Scope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::with_mode(cwd, true, scope, window, cx)
+    }
+
+    /// The scope this pane currently shows.
+    pub(crate) fn scope(&self) -> &Scope {
+        &self.scope
     }
 
     /// Show `reason` instead of the history, or it again with `None`.
@@ -201,7 +212,13 @@ impl HistoryView {
         }
     }
 
-    fn with_mode(cwd: Folder, docked: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn with_mode(
+        cwd: Folder,
+        docked: bool,
+        scope: Scope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let filter = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(language::text(cx, "history.filter.placeholder"))
@@ -224,7 +241,7 @@ impl HistoryView {
         ];
         let mut this = Self {
             toplevel: cwd.clone(),
-            scope: Scope::Head,
+            scope,
             mode: GraphMode::Full,
             docked,
             integrated_git: false,
@@ -728,7 +745,14 @@ mod tests {
         let repository = there.clone();
         let opening = cx.update(|cx| {
             gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
-                gpui_kit::AppContext::new(cx, |cx| HistoryView::new_docked(there, window, cx))
+                gpui_kit::AppContext::new(cx, |cx| {
+                    HistoryView::new_docked_scoped(
+                        there,
+                        crate::features::git::Scope::Head,
+                        window,
+                        cx,
+                    )
+                })
             })
         });
         let (window, view) = cx.foreground_executor().block_test(opening).unwrap();

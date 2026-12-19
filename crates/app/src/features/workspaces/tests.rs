@@ -2,8 +2,8 @@ use std::path::PathBuf;
 
 use super::store::{load_from, save_to};
 use super::{
-    Badge, BadgeColor, BadgeIcon, ProjectGroupStyle, SavedPane, SavedState, SavedTab,
-    SavedWorkspace, TabLayout, TabStamps, VERSION,
+    Badge, BadgeColor, BadgeIcon, ProjectGroupStyle, SavedHistoryScope, SavedPane, SavedState,
+    SavedTab, SavedWorkspace, TabLayout, TabStamps, VERSION,
 };
 use crate::shared::pane::{PaneKind, PaneTree, SplitAxis};
 
@@ -50,6 +50,7 @@ fn sample() -> SavedState {
                 badge: Badge::default(),
                 sidebar_expanded: true,
                 project_group: None,
+                history_scope: None,
             },
             SavedWorkspace {
                 name: "project".into(),
@@ -74,6 +75,7 @@ fn sample() -> SavedState {
                 last_active: 20,
                 sidebar_expanded: false,
                 project_group: None,
+                history_scope: Some(SavedHistoryScope::Branch("side".into())),
                 badge: Badge {
                     icon: Some(BadgeIcon::Rocket),
                     color: Some(BadgeColor::Teal),
@@ -179,6 +181,17 @@ fn json_round_trip() {
     assert!(minimal.sidebar);
     assert!(minimal.workspaces[0].sidebar_expanded);
     assert!(minimal.workspaces[0].project_group.is_none());
+    assert!(minimal.workspaces[0].history_scope.is_none());
+    assert_eq!(
+        back.workspaces[1].history_scope,
+        Some(SavedHistoryScope::Branch("side".into()))
+    );
+    let all: Option<SavedHistoryScope> = Some(SavedHistoryScope::All);
+    assert_eq!(
+        serde_json::from_value::<Option<SavedHistoryScope>>(serde_json::to_value(&all).unwrap())
+            .unwrap(),
+        all
+    );
     assert!(minimal.collapsed_project_groups.is_empty());
     assert!(!json.contains("project_group"));
     assert_eq!(minimal.tab_layout, TabLayout::Horizontal);

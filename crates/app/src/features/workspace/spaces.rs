@@ -155,6 +155,9 @@ impl Workspace {
         // A rename left by switching keeps its name, like a blur.
         self.finish_workspace_rename(true, window, cx);
         let changed = index != self.current;
+        // The departing workspace keeps the scope its docked history
+        // shows (#1246): switching back recreates that history.
+        self.capture_history_scope(cx);
         self.current = index;
         if !self.spaces[index].tabs.is_empty() {
             let active = self.spaces[index].active;
@@ -267,12 +270,19 @@ impl Workspace {
     /// [`WorkspaceEvent::RootChanged`] and new tabs open there. Open tabs
     /// keep their own folders.
     pub(super) fn set_root(&mut self, root: PathBuf, cx: &mut Context<Self>) {
-        let Some(space) = self.space_mut() else {
+        let Some(space) = self.space() else {
             return;
         };
         if space.root == root || !root.is_dir() {
             return;
         }
+        // Capture while the old root still identifies the docked
+        // history's owner (#1246); the remount capture on `RootChanged`
+        // then writes to that same Space again, as a no-op.
+        self.capture_history_scope(cx);
+        let Some(space) = self.space_mut() else {
+            return;
+        };
         space.root = root.clone();
         cx.emit(WorkspaceEvent::RootChanged(root));
         self.schedule_save(cx);

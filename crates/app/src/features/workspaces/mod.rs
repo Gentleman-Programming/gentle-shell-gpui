@@ -77,6 +77,24 @@ pub struct SavedWorkspace {
     pub sidebar_expanded: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_group: Option<String>,
+    /// The Git history scope shown in this workspace last (#1246):
+    /// `None` is HEAD's, the default a workspace starts with. A scope a
+    /// newer build saved reads as unset, like a badge (see `known_or_none`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known_or_none"
+    )]
+    pub history_scope: Option<SavedHistoryScope>,
+}
+
+/// A Git history scope as saved with its workspace (#1246). HEAD needs no
+/// entry: it is what every workspace starts with.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "name", rename_all = "snake_case")]
+pub enum SavedHistoryScope {
+    All,
+    Branch(String),
 }
 
 /// How a workspace's badge looks: an icon in place of its initials, and a
