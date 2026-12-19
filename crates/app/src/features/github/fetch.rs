@@ -3,6 +3,8 @@
 //! login and stores no token. Everything here runs off the UI thread and only
 //! reads.
 
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use gentle_core::git::github::{
@@ -194,15 +196,135 @@ pub fn run_detail(folder: &Folder, id: u64, words: &Words) -> Result<RunDetail, 
     github::parse_run_detail(&json).map_err(|_| words.fetch_failed.clone())
 }
 
+/// Resolve the `gh` executable from the override, the current PATH and the
+/// usual install locations (a Finder-launched app inherits a minimal PATH).
+fn resolve_gh() -> Option<PathBuf> {
+    let override_path = std::env::var_os("GENTLE_GH");
+    let path_env = std::env::var_os("PATH");
+    let home = dirs::home_dir();
+    resolve_gh_with(
+        override_path.as_deref(),
+        path_env.as_deref(),
+        home.as_deref(),
+        &|path| path.is_file(),
+    )
+}
+
+fn resolve_gh_with(
+    override_path: Option<&OsStr>,
+    path_env: Option<&OsStr>,
+    home: Option<&Path>,
+    exists: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    if let Some(value) = override_path.filter(|path| !path.is_empty())
+        && let Some(found) = find_program(value, path_env, exists)
+    {
+        return Some(found);
+    }
+    if let Some(found) = find_program(OsStr::new("gh"), path_env, exists) {
+        return Some(found);
+    }
+    fallback_candidates(home)
+        .into_iter()
+        .find(|candidate| exists(candidate))
+}
+
+fn find_program(
+    program: &OsStr,
+    path_env: Option<&OsStr>,
+    exists: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let program = Path::new(program);
+    if program.is_absolute() || program.components().count() > 1 {
+        return exists(program).then(|| program.to_path_buf());
+    }
+    for dir in path_env.into_iter().flat_map(std::env::split_paths) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        for name in executable_names(program.as_os_str()) {
+            let candidate = dir.join(name);
+            if exists(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn executable_names(program: &OsStr) -> Vec<OsString> {
+    #[cfg(not(windows))]
+    {
+        vec![program.to_os_string()]
+    }
+    #[cfg(windows)]
+    {
+        let name = program.to_string_lossy();
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".exe") || lower.ends_with(".cmd") || lower.ends_with(".bat") {
+            vec![program.to_os_string()]
+        } else {
+            vec![
+                OsString::from(format!("{name}.exe")),
+                OsString::from(format!("{name}.cmd")),
+                program.to_os_string(),
+            ]
+        }
+    }
+}
+
+fn fallback_candidates(home: Option<&Path>) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    #[cfg(not(windows))]
+    {
+        candidates.push(PathBuf::from("/opt/homebrew/bin/gh"));
+        candidates.push(PathBuf::from("/usr/local/bin/gh"));
+        candidates.push(PathBuf::from("/usr/bin/gh"));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(dir) = std::env::var_os("ProgramFiles") {
+            candidates.push(PathBuf::from(dir).join("GitHub CLI").join("gh.exe"));
+        }
+        if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
+            candidates.push(
+                PathBuf::from(dir)
+                    .join("GitHubCLI")
+                    .join("bin")
+                    .join("gh.exe"),
+            );
+        }
+    }
+    if let Some(home) = home {
+        #[cfg(windows)]
+        let name = "gh.exe";
+        #[cfg(not(windows))]
+        let name = "gh";
+        candidates.push(home.join(".local").join("bin").join(name));
+        candidates.push(home.join(".cargo").join("bin").join(name));
+    }
+    candidates
+}
+
+fn path_with_program_dir(program: &Path, base: &OsStr) -> OsString {
+    let Some(dir) = program.parent().filter(|dir| !dir.as_os_str().is_empty()) else {
+        return base.to_os_string();
+    };
+    std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(base)))
+        .unwrap_or_else(|_| base.to_os_string())
+}
+
 /// Runs `gh` with `args` read-only. Never prints or stores its stderr, which
 /// could carry an account name or token hint; only the localized cause is
 /// returned.
 fn run_gh(args: &[&str], words: &Words) -> Result<String, String> {
-    let output = match pi_rpc::command("gh")
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-    {
+    let program = resolve_gh().ok_or_else(|| words.gh_missing.clone())?;
+    let mut command = pi_rpc::command(&program);
+    command.args(args).stdin(Stdio::null()).env(
+        "PATH",
+        path_with_program_dir(&program, &pi_rpc::child_path()),
+    );
+    let output = match command.output() {
         Ok(output) => output,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(words.gh_missing.clone());
@@ -250,6 +372,102 @@ mod tests {
             gh_not_logged_in: "login".into(),
             fetch_failed: "failed".into(),
         }
+    }
+
+    #[test]
+    fn gh_resolution_prefers_gentle_gh_then_path_then_fallback_locations() {
+        let root = crate::TestDir::new();
+        let name = if cfg!(windows) { "gh.exe" } else { "gh" };
+        let custom = root.0.join("custom").join(name);
+        let path_dir = root.0.join("bin");
+        let path_gh = path_dir.join(name);
+        let home = root.0.join("home");
+        let local = home.join(".local").join("bin").join(name);
+        let cargo = home.join(".cargo").join("bin").join(name);
+        let probes = [
+            custom.clone(),
+            path_gh.clone(),
+            local.clone(),
+            cargo.clone(),
+        ];
+        let path_env = std::env::join_paths([&path_dir]).unwrap();
+        let exists = |path: &Path| probes.iter().any(|probe| probe == path);
+
+        assert_eq!(
+            resolve_gh_with(
+                Some(custom.as_os_str()),
+                Some(path_env.as_os_str()),
+                Some(&home),
+                &exists
+            ),
+            Some(custom.clone())
+        );
+        assert_eq!(
+            resolve_gh_with(None, Some(path_env.as_os_str()), Some(&home), &exists),
+            Some(path_gh.clone())
+        );
+        assert_eq!(
+            resolve_gh_with(
+                Some(root.0.join("missing").as_os_str()),
+                Some(path_env.as_os_str()),
+                Some(&home),
+                &exists
+            ),
+            Some(path_gh)
+        );
+        assert_eq!(
+            resolve_gh_with(None, None, Some(&home), &exists),
+            Some(local)
+        );
+        let cargo_only = |path: &Path| path == cargo;
+        assert_eq!(
+            resolve_gh_with(None, None, Some(&home), &cargo_only),
+            Some(cargo)
+        );
+        let none = |_: &Path| false;
+        assert_eq!(
+            resolve_gh_with(
+                Some(Path::new("missing").as_os_str()),
+                Some(path_env.as_os_str()),
+                Some(&home),
+                &none
+            ),
+            None
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn gh_resolution_uses_the_usual_unix_install_locations_in_order() {
+        let home = Path::new("/home/tester");
+        let candidates = [
+            PathBuf::from("/opt/homebrew/bin/gh"),
+            PathBuf::from("/usr/local/bin/gh"),
+            PathBuf::from("/usr/bin/gh"),
+            home.join(".local/bin/gh"),
+            home.join(".cargo/bin/gh"),
+        ];
+        for start in 0..candidates.len() {
+            let present = candidates[start..].to_vec();
+            let exists = |path: &Path| present.iter().any(|probe| probe == path);
+            assert_eq!(
+                resolve_gh_with(None, None, Some(home), &exists),
+                Some(candidates[start].clone())
+            );
+        }
+    }
+
+    #[test]
+    fn gh_child_path_includes_the_resolved_directory() {
+        let root = crate::TestDir::new();
+        let bin = root.0.join("gh-bin");
+        let other = root.0.join("other-bin");
+        let program = bin.join(if cfg!(windows) { "gh.exe" } else { "gh" });
+        let base = std::env::join_paths([&other]).unwrap();
+        let path = path_with_program_dir(&program, &base);
+        let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        assert_eq!(dirs.first(), Some(&bin));
+        assert!(dirs.contains(&other));
     }
 
     #[test]
