@@ -22,7 +22,7 @@ use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _, 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use pi_rpc::remote::proxy::WebProxy;
-use pi_rpc::remote::relay::{NotifyChannel, NtfySetting};
+use pi_rpc::remote::relay::{NotifyChannel, NtfySetting, WebStatus};
 
 use super::SettingsView;
 use super::layout::{control, field, section, section_described, setting, stacked};
@@ -339,6 +339,25 @@ fn phone_target(cx: &App) -> Option<String> {
     }
     let web = state.web().filter(|web| web.on && web.error.is_none())?;
     Some(remote::web_serve_target(web))
+}
+
+/// The status under the Phone access switch: why the last change didn't
+/// take — `web`'s error, on or off, so a save the server couldn't write is
+/// told even while Phone access is off — or, while it is on and has no
+/// error, that it serves.
+fn web_status(web: &WebStatus, cx: &App) -> Option<Div> {
+    match &web.error {
+        Some(error) => Some(error_notice(
+            language::text(cx, "settings.remote.web.not_serving").replace("{}", error),
+        )),
+        None => web.on.then(|| {
+            status_line(
+                IconName::CircleCheck,
+                ui::success(),
+                language::text(cx, "settings.remote.web.serving"),
+            )
+        }),
+    }
 }
 
 pub(super) struct RemoteUi {
@@ -1074,19 +1093,7 @@ impl SettingsView {
         }
         let web = state.web().cloned();
         let on = web.as_ref().map(|web| web.on);
-        let status = match &web {
-            Some(web) if web.on => Some(match &web.error {
-                Some(error) => error_notice(
-                    language::text(cx, "settings.remote.web.not_serving").replace("{}", error),
-                ),
-                None => status_line(
-                    IconName::CircleCheck,
-                    ui::success(),
-                    language::text(cx, "settings.remote.web.serving"),
-                ),
-            }),
-            _ => None,
-        };
+        let status = web.as_ref().and_then(|web| web_status(web, cx));
         let switch = cx.listener(|this, index: &usize, _, cx| {
             this.remote.phone_checks.invalidate_unless(None);
             this.remote.phone_task = None;
@@ -2250,3 +2257,5 @@ fn status_line(icon: IconName, color: Hsla, text: String) -> Div {
 mod notice_alignment_tests;
 #[cfg(test)]
 mod phone_access_tests;
+#[cfg(test)]
+mod web_status_tests;
