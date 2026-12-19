@@ -178,6 +178,12 @@ pub struct Words {
     engram_not_installed: String,
     engram_brew_updating: String,
     engram_updated_but_no_run: String,
+    engram_managed_by_shell: String,
+    engram_brew_missing: String,
+    engram_restarting: String,
+    engram_server_serves: String,
+    engram_server_no_answer: String,
+    engram_server_unmanaged: String,
     // The provider sign-in.
     provider_signed_in: String,
     provider_key_set: String,
@@ -413,6 +419,12 @@ impl Words {
             engram_not_installed: text("setup.engram.not_installed"),
             engram_brew_updating: text("setup.engram.brew_updating"),
             engram_updated_but_no_run: text("setup.engram.updated_but_no_run"),
+            engram_managed_by_shell: text("setup.engram.managed_by_shell"),
+            engram_brew_missing: text("setup.engram.brew_missing"),
+            engram_restarting: text("setup.engram.restarting"),
+            engram_server_serves: text("setup.engram.server_serves"),
+            engram_server_no_answer: text("setup.engram.server_no_answer"),
+            engram_server_unmanaged: text("setup.engram.server_unmanaged"),
             provider_signed_in: text("setup.provider.signed_in"),
             provider_key_set: text("setup.provider.key_set"),
             provider_claude_sign_in: text("setup.provider.claude_sign_in"),
@@ -813,8 +825,8 @@ pub fn engram_latest() -> Result<String, String> {
     fetch::engram_latest()
 }
 
-/// Blocking: update Engram the way it was installed (Homebrew, or the
-/// release binary in the app's toolchain); the version it runs afterwards.
+/// Blocking: update Engram where it is installed (Homebrew, or replacing
+/// each existing Engram binary in place); the version it runs afterwards.
 pub fn upgrade_engram(
     log: &(dyn Fn(String) + Send + Sync),
     words: &Words,
