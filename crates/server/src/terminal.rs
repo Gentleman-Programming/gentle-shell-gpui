@@ -217,6 +217,7 @@ impl Terminal {
             .arg("-i")
             .current_dir(&cwd)
             .env("TERM", "xterm-256color")
+            .env("TERM_PROGRAM", "GentleShell")
             .stdin(Stdio::from(slave.try_clone()?))
             .stdout(Stdio::from(slave.try_clone()?))
             .stderr(Stdio::from(slave));

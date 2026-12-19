@@ -127,6 +127,15 @@ impl RelayTerminal {
         Ok(())
     }
 
+    /// End the shell and close the connection in order: the
+    /// `terminal_close` goes out first (a dropped connection discards what
+    /// it hasn't written). Fails when the connection is already gone.
+    pub(crate) fn end_and_finish(self) -> Result<()> {
+        let ended = self.end();
+        self.connection.finish();
+        ended
+    }
+
     pub(crate) fn record(&self, message: &Value) -> Result<Option<TerminalRecord>> {
         let for_terminal = message["terminal"].as_str() == Some(&self.id);
         let id = message["id"].as_str().and_then(|id| {

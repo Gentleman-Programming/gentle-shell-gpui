@@ -40,7 +40,7 @@ use rio_vt::ansi::CursorShape;
 use rio_vt::ansi::graphics::{KITTY_PLACEHOLDER, OverlayViewport};
 use rio_vt::config::colors::{AnsiColor, NamedColor};
 use rio_vt::corcovado::channel::Sender as MachineSender;
-use rio_vt::crosswords::grid::Scroll;
+use rio_vt::crosswords::grid::{Dimensions as _, Scroll};
 use rio_vt::crosswords::pos::{Column, Line, Pos, Side};
 use rio_vt::crosswords::square::{Square, Wide};
 use rio_vt::crosswords::style::StyleFlags;
@@ -72,6 +72,9 @@ const LINE_HEIGHT: f32 = 1.3;
 const PADDING: f32 = 10.;
 
 pub(crate) const INITIAL_GRID: (u16, u16) = (24, 80);
+/// Why a terminal takes no input, completing "its terminal …": no PTY (its
+/// shell didn't start) or no live connection to its machine.
+const NOT_CONNECTED: &str = "isn't connected";
 
 /// The terminal's font size: its own chosen size at the interface zoom,
 /// independent of the interface font size (which sets the rem).
@@ -465,6 +468,49 @@ fn spawn_pty(
     let sender = machine.channel();
     machine.spawn();
     Ok((sender, shell_idle, shell))
+}
+
+/// The text of `term`'s last `rows` rows, scrollback included, one line
+/// per row: read row by row, as the engine joins the rows of a line it
+/// wrapped.
+fn last_rows(term: &Crosswords<Listener>, rows: usize) -> String {
+    let rows = i32::try_from(rows).unwrap_or(i32::MAX);
+    let (top, bottom) = (term.topmost_line(), term.bottommost_line());
+    let start = (bottom.0 + 1).saturating_sub(rows).max(top.0);
+    (start..=bottom.0)
+        .map(|row| {
+            let row = Line(row);
+            term.bounds_to_string(Pos::new(row, Column(0)), Pos::new(row, term.last_column()))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The text of `term`'s last `rows` rows, scrollback included, with the rows
+/// of a line it wrapped joined back (`gentle-pane wait` looks for text
+/// there).
+fn last_text(term: &Crosswords<Listener>, rows: usize) -> String {
+    let rows = i32::try_from(rows).unwrap_or(i32::MAX);
+    let (top, bottom) = (term.topmost_line(), term.bottommost_line());
+    let start = Line((bottom.0 + 1).saturating_sub(rows).max(top.0));
+    term.bounds_to_string(
+        Pos::new(start, Column(0)),
+        Pos::new(bottom, term.last_column()),
+    )
+}
+
+/// The last `lines` lines of `text`, blank lines at its end left out,
+/// each ending in `\n`; empty when it is all blank.
+fn last_lines(text: &str, lines: usize) -> String {
+    let all: Vec<&str> = text.split('\n').collect();
+    let shown = all
+        .iter()
+        .rposition(|line| !line.trim().is_empty())
+        .map_or(0, |last| last + 1);
+    all[shown.saturating_sub(lines)..shown]
+        .iter()
+        .map(|line| format!("{line}\n"))
+        .collect()
 }
 
 /// The two characters a Windows command line treats specially.
@@ -1036,18 +1082,30 @@ impl TerminalView {
     }
 
     fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
+        let _ = self.try_write(bytes);
+    }
+
+    /// Send `bytes` to the shell; why not, completing "its terminal …":
+    /// it has no PTY or no live connection to its machine, or the send
+    /// failed. Nothing to send goes.
+    fn try_write(&self, bytes: impl Into<Cow<'static, [u8]>>) -> Result<(), String> {
         let bytes = bytes.into();
         if bytes.is_empty() {
-            return;
+            return Ok(());
         }
         if let Some(pty) = &self.pty {
-            let _ = pty.send(Msg::Input(bytes));
+            pty.send(Msg::Input(bytes))
+                .map_err(|error| format!("couldn't take the input: {error}"))
         } else if let Some(connection) = self
             .relay
             .as_ref()
             .and_then(|relay| relay.connection.as_ref())
         {
-            let _ = connection.input(&bytes);
+            connection
+                .input(&bytes)
+                .map_err(|error| format!("couldn't take the input: {error:#}"))
+        } else {
+            Err(NOT_CONNECTED.into())
         }
     }
 
@@ -1077,23 +1135,109 @@ impl TerminalView {
                     break;
                 }
             }
-            let _ = this.update(cx, |this, cx| this.input(text.into_bytes(), cx));
+            let typed = this.update(cx, |this, cx| this.try_input(text.into_bytes(), cx));
+            if let Ok(Err(why)) = typed {
+                eprintln!("gentle-shell-gpui: nothing was typed: its terminal {why}");
+            }
         })
         .detach();
     }
 
-    /// User input: jump back to the live screen, drop the selection, send.
-    fn input(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
-        if self.exited {
-            return;
+    /// Type `line` at the shell's prompt and press Enter, once the shell is
+    /// ready as [`Self::type_when_ready`] waits for it: a command an agent
+    /// asked to run in the terminal it opened. Why not, completing "its
+    /// terminal …", when it can't take input now; a send failing once the
+    /// shell is ready is only logged, as its agent heard already.
+    pub fn run_when_ready(&self, line: &str, cx: &mut Context<Self>) -> Result<(), String> {
+        self.can_input()?;
+        self.type_when_ready(format!("{line}\r"), cx);
+        Ok(())
+    }
+
+    /// The last `lines` lines of the screen and its scrollback as plain
+    /// text, blank lines at the end left out, each ending in `\n`
+    /// (`gentle-pane read`). A line the terminal wrapped counts as the
+    /// rows it takes.
+    pub(crate) fn last_lines(&self, lines: usize) -> String {
+        let term = self.term.lock();
+        // The screen's blank rows below the prompt are left out after.
+        let text = last_rows(&term, lines.saturating_add(term.screen_lines()));
+        last_lines(&text, lines)
+    }
+
+    /// Whether `text` shows in the last `lines` rows of the screen and its
+    /// scrollback (`gentle-pane wait`), a line the terminal wrapped read
+    /// whole.
+    pub(crate) fn shows(&self, text: &str, lines: usize) -> bool {
+        let term = self.term.lock();
+        last_text(&term, lines.saturating_add(term.screen_lines())).contains(text)
+    }
+
+    /// The shell that reads what is typed into it (`gentle-pane run`, a
+    /// split's command): POSIX, or this computer's cmd or PowerShell on
+    /// Windows.
+    pub(crate) fn typed_shell(&self) -> pi_rpc::remote::pane::TypedShell {
+        use pi_rpc::remote::pane::TypedShell;
+        match self.shell_kind {
+            ShellKind::Posix => TypedShell::Posix,
+            ShellKind::Cmd => TypedShell::Cmd,
+            ShellKind::PowerShell => TypedShell::PowerShell,
         }
+    }
+
+    /// Whether its shell ended: [`Self::input`] then sends nothing.
+    #[cfg(test)]
+    pub(crate) fn has_exited(&self) -> bool {
+        self.exited
+    }
+
+    /// Why it can't take input, completing "its terminal …": the shell
+    /// ended, or it has no PTY or no live connection to its machine (a
+    /// shell that didn't start; one whose connection ended, until it
+    /// reattaches).
+    fn can_input(&self) -> Result<(), String> {
+        let connected = self
+            .relay
+            .as_ref()
+            .is_some_and(|relay| relay.connection.is_some());
+        if self.exited {
+            Err("has exited".into())
+        } else if self.pty.is_none() && !connected {
+            Err(NOT_CONNECTED.into())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// User input (or an agent's: `gentle-pane run`, `keys`, through
+    /// [`Self::try_input`]): jump back to the live screen, drop the
+    /// selection, send.
+    pub(crate) fn input(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        if !self.exited {
+            let _ = self.send_input(bytes, cx);
+        }
+    }
+
+    /// [`Self::input`] for an agent: why it didn't go, completing "its
+    /// terminal …" ([`Self::can_input`], or the send failed).
+    pub(crate) fn try_input(
+        &mut self,
+        bytes: Vec<u8>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.can_input()?;
+        self.send_input(bytes, cx)
+    }
+
+    fn send_input(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) -> Result<(), String> {
         {
             let mut term = self.term.lock();
             term.scroll_display(Scroll::Bottom);
             term.selection = None;
         }
-        self.write(bytes);
+        let sent = self.try_write(bytes);
         cx.notify();
+        sent
     }
 
     fn on_term_event(&mut self, event: RioEvent, cx: &mut Context<Self>) {
@@ -4255,6 +4399,49 @@ mod tests {
                 Err(_) => break,
             }
         }
+    }
+
+    /// `gentle-pane read`: the last lines asked, scrollback included, blank
+    /// rows below the prompt left out.
+    #[test]
+    fn the_last_lines_are_read_from_the_scrollback_and_screen() {
+        use rio_vt::crosswords::grid::Dimensions as _;
+        use rio_vt::crosswords::pos::{Column, Pos};
+
+        let all = |term: &Crosswords<Listener>| {
+            term.bounds_to_string(
+                Pos::new(term.topmost_line(), Column(0)),
+                Pos::new(term.bottommost_line(), term.last_column()),
+            )
+        };
+        // Five rows on a screen of four: the first went to the scrollback.
+        let text = all(&term_with(b"one\r\ntwo\r\nthree\r\nfour\r\nfive $ "));
+        assert_eq!(super::last_lines(&text, 2), "four\nfive $\n");
+        assert_eq!(
+            super::last_lines(&text, 50),
+            "one\ntwo\nthree\nfour\nfive $\n"
+        );
+        let text = all(&term_with(b"$ \r\n"));
+        assert_eq!(super::last_lines(&text, 5), "$\n");
+        assert_eq!(super::last_lines("\n  \n", 5), "");
+    }
+
+    /// A line the terminal wrapped counts as the rows it takes: 25
+    /// characters on 20 columns are two rows, and the last one holds 5.
+    #[test]
+    fn a_wrapped_line_is_read_as_the_rows_it_takes() {
+        let term = term_with(b"abcdefghijklmnopqrstuvwxy");
+        let text = super::last_rows(&term, 50);
+        assert_eq!(super::last_lines(&text, 1), "uvwxy\n");
+        assert_eq!(super::last_lines(&text, 2), "abcdefghijklmnopqrst\nuvwxy\n");
+    }
+
+    /// `gentle-pane wait`: text the terminal wrapped is still found whole,
+    /// as a long URL in a narrow pane.
+    #[test]
+    fn wrapped_text_is_found_whole_when_waited_for() {
+        let term = term_with(b"abcdefghijklmnopqrstuvwxy");
+        assert!(super::last_text(&term, 50).contains("rstuvw"));
     }
 
     #[test]
