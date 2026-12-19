@@ -186,6 +186,40 @@ pub fn short_date(day: i64, text: &dyn Fn(&'static str) -> String) -> String {
     }
 }
 
+/// The local time of day of `ms` on the interface language's clock
+/// (`date.clock`): `9:27 AM` on a 12-hour clock, `21:05` on a 24-hour one.
+pub fn time_of_day(ms: i64, offset_secs: i64, text: &dyn Fn(&'static str) -> String) -> String {
+    let seconds = (ms.div_euclid(1000) + offset_secs).rem_euclid(DAY);
+    let (hour, minute) = (seconds / HOUR, seconds % HOUR / MINUTE);
+    if text("date.clock") == "24-hour" {
+        return format!("{hour}:{minute:02}");
+    }
+    let meridiem = text(if hour >= 12 { "date.pm" } else { "date.am" });
+    let hour = match hour % 12 {
+        0 => 12,
+        h => h,
+    };
+    format!("{hour}:{minute:02} {meridiem}")
+}
+
+/// The name of local `day` seen from `today`: "Today", "Yesterday", the
+/// date ("Mar 2"), or the date with its year when it is another year's.
+pub fn day_heading(day: i64, today: i64, text: &dyn Fn(&'static str) -> String) -> String {
+    if day == today {
+        return text("date.today");
+    }
+    if day == today - 1 {
+        return text("date.yesterday");
+    }
+    let date = short_date(day, text);
+    let (year, _, _) = civil_from_days(day);
+    if year == civil_from_days(today).0 {
+        date
+    } else {
+        format!("{date}{}{year}", text("date.full.before_year"))
+    }
+}
+
 /// "Mar 2026".
 pub fn month_label(day: i64, text: &dyn Fn(&'static str) -> String) -> String {
     let (year, month, _) = civil_from_days(day);
@@ -195,7 +229,8 @@ pub fn month_label(day: i64, text: &dyn Fn(&'static str) -> String) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        civil_from_days, days_from_civil, format_iso_ms, month_label, parse_iso_ms, short_date,
+        DAY, civil_from_days, day_heading, days_from_civil, format_iso_ms, month_label,
+        parse_iso_ms, short_date, time_of_day,
     };
     use crate::usage::subscription::{format_reset, window_label};
 
@@ -226,6 +261,39 @@ mod tests {
         assert_eq!(short_date(day, &read("es")), "4 mar");
         assert_eq!(month_label(day, &read("en")), "Mar 2026");
         assert_eq!(month_label(day, &read("es")), "mar 2026");
+    }
+
+    #[test]
+    fn a_time_reads_on_its_language_clock() {
+        let at = |h: i64, m: i64| (h * 3_600 + m * 60) * 1000;
+        assert_eq!(time_of_day(at(9, 27), 0, &read("en")), "9:27 AM");
+        assert_eq!(time_of_day(at(21, 5), 0, &read("en")), "9:05 PM");
+        assert_eq!(time_of_day(at(0, 5), 0, &read("en")), "12:05 AM");
+        assert_eq!(time_of_day(at(12, 0), 0, &read("en")), "12:00 PM");
+        assert_eq!(time_of_day(at(9, 27), 0, &read("es")), "9:27");
+        assert_eq!(time_of_day(at(21, 5), 0, &read("es")), "21:05");
+        assert_eq!(time_of_day(at(0, 5), 0, &read("es")), "0:05");
+        // The local offset moves the hour, across midnight too.
+        assert_eq!(time_of_day(at(23, 30), 3 * 3_600, &read("es")), "2:30");
+        assert_eq!(time_of_day(at(1, 0), -3 * 3_600, &read("en")), "10:00 PM");
+    }
+
+    #[test]
+    fn a_day_is_named_from_today() {
+        let today = days_from_civil(2026, 3, 4);
+        assert_eq!(day_heading(today, today, &read("en")), "Today");
+        assert_eq!(day_heading(today, today, &read("es")), "Hoy");
+        assert_eq!(day_heading(today - 1, today, &read("en")), "Yesterday");
+        assert_eq!(day_heading(today - 1, today, &read("es")), "Ayer");
+        assert_eq!(day_heading(today - 2, today, &read("en")), "Mar 2");
+        assert_eq!(day_heading(today - 2, today, &read("es")), "2 mar");
+        // Another year says which one.
+        let last_year = days_from_civil(2025, 12, 31);
+        assert_eq!(day_heading(last_year, today, &read("en")), "Dec 31, 2025");
+        assert_eq!(day_heading(last_year, today, &read("es")), "31 dic 2025");
+        // A day after today (a clock set back) is a date, not "Tomorrow".
+        assert_eq!(day_heading(today + 1, today, &read("en")), "Mar 5");
+        assert_eq!(DAY, 86_400);
     }
 
     #[test]

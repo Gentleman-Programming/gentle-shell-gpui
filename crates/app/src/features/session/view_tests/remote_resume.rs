@@ -1668,7 +1668,7 @@ fn cross_giant(cx: &mut TestAppContext, giant_last: bool) {
                 .items
                 .iter()
                 .map(|item| match item {
-                    Item::User { text, images } => {
+                    Item::User { text, images, .. } => {
                         if text == "é" {
                             assert_eq!(images.len(), 2);
                             assert_eq!(images[0].reference.as_deref(), Some("image-a"));
