@@ -156,9 +156,14 @@ fn worktrees(toplevel: &Folder) -> Option<Vec<Worktree>> {
 /// Local branch names currently checked out in linked worktrees other than
 /// `toplevel`.
 pub(super) fn other_worktree_branches(toplevel: &Folder) -> Vec<String> {
+    // Resolve through git so symlinked (`/var` -> `/private/var` on macOS) and
+    // 8.3 short paths (Windows) match the paths `git worktree list` prints.
+    let here = git(toplevel, &["rev-parse", "--show-toplevel"])
+        .map(|raw| printed_path(toplevel, raw.trim()))
+        .unwrap_or_else(|| toplevel.clone());
     worktrees(toplevel)
         .map(|all| {
-            other_worktrees(all, toplevel, &common_dir(toplevel))
+            other_worktrees(all, &here, &common_dir(toplevel))
                 .into_iter()
                 .filter_map(|tree| tree.branch)
                 .collect()

@@ -83,7 +83,9 @@ pub enum DeleteBranchError {
     Failed(String),
 }
 
-/// Read a local branch's current `(symref, oid)` without dereferencing.
+/// Read a local branch's current `(symref, oid)` without dereferencing,
+/// matching `full_ref` exactly (`for-each-ref` otherwise prefix-matches
+/// `<full_ref>/*`).
 fn read_branch_identity(
     toplevel: &Folder,
     full_ref: &str,
@@ -92,26 +94,33 @@ fn read_branch_identity(
         toplevel,
         &[
             "for-each-ref",
-            "--format=%(symref)%00%(objectname)",
+            "--format=%(refname)%00%(symref)%00%(objectname)",
             "--",
             full_ref,
         ],
     )?;
-    let Some(line) = raw.lines().next() else {
-        return Ok(None);
-    };
-    let Some((symref_raw, oid_raw)) = line.split_once('\0') else {
-        return Ok(None);
-    };
-    let symref = (!symref_raw.is_empty()).then(|| symref_raw.to_string());
-    let tip = oid_raw.trim().to_string();
-    Ok(Some(BranchRefIdentity { tip, symref }))
+    for line in raw.lines() {
+        let Some((refname, rest)) = line.split_once('\0') else {
+            continue;
+        };
+        if refname != full_ref {
+            continue;
+        }
+        let Some((symref_raw, oid_raw)) = rest.split_once('\0') else {
+            return Ok(None);
+        };
+        let symref = (!symref_raw.is_empty()).then(|| symref_raw.to_string());
+        let tip = oid_raw.trim().to_string();
+        return Ok(Some(BranchRefIdentity { tip, symref }));
+    }
+    Ok(None)
 }
 
 /// Inspect local `branch` before deletion: capture its ref identity (`tip` and
-/// optional symbolic target), count commits outside `HEAD` (distinguishing an
-/// unborn `HEAD` from a failed git read), and check whether `git branch -d`
-/// would still refuse because of unpushed commits against its upstream.
+/// optional symbolic target), the live `HEAD` target it is compared against,
+/// commits outside `HEAD` (distinguishing an unborn `HEAD` from a failed git
+/// read), and whether `git branch -d` would still refuse because of unpushed
+/// commits against an existing upstream tracking ref.
 pub fn branch_delete_check(toplevel: &Folder, branch: &str) -> Result<BranchDeleteCheck, String> {
     let full_ref = format!("refs/heads/{branch}");
     let identity = match read_branch_identity(toplevel, &full_ref)? {
@@ -128,9 +137,20 @@ pub fn branch_delete_check(toplevel: &Folder, branch: &str) -> Result<BranchDele
         }
     };
 
+    let head_sym = run(toplevel, &["symbolic-ref", "-q", "HEAD"])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let target = head_sym
+        .as_deref()
+        .and_then(|s| s.strip_prefix("refs/heads/"))
+        .unwrap_or("HEAD")
+        .to_string();
+
     let merge_state = match run(toplevel, &["rev-parse", "--verify", "HEAD"]) {
-        Ok(_) => {
-            let head_range = format!("HEAD..{}", identity.tip);
+        Ok(head_oid) => {
+            let head_oid = head_oid.trim();
+            let head_range = format!("{head_oid}..{}", identity.tip);
             let raw = run(toplevel, &["rev-list", "--count", &head_range, "--"])?;
             let count = raw
                 .trim()
@@ -139,14 +159,10 @@ pub fn branch_delete_check(toplevel: &Folder, branch: &str) -> Result<BranchDele
             BranchMergeState::Commits(count)
         }
         Err(head_err) => {
-            let unborn = run(toplevel, &["symbolic-ref", "-q", "HEAD"])
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .is_some_and(|sym| {
-                    passive_git(toplevel, &["show-ref", "--verify", "--quiet", &sym])
-                        .is_some_and(|(code, _)| code == 1)
-                });
+            let unborn = head_sym.as_deref().is_some_and(|sym| {
+                passive_git(toplevel, &["show-ref", "--verify", "--quiet", sym])
+                    .is_some_and(|(code, _)| code == 1)
+            });
             if unborn {
                 BranchMergeState::UnbornHead
             } else {
@@ -158,32 +174,54 @@ pub fn branch_delete_check(toplevel: &Folder, branch: &str) -> Result<BranchDele
     let unpushed_to_upstream = if identity.symref.is_some() {
         false
     } else {
-        let up = run(
+        let up_raw = run(
             toplevel,
-            &["for-each-ref", "--format=%(upstream)", "--", &full_ref],
+            &[
+                "for-each-ref",
+                "--format=%(refname)%00%(upstream)",
+                "--",
+                &full_ref,
+            ],
         )?;
-        let up = up.trim();
-        if up.is_empty() {
-            false
-        } else {
-            let raw = run(
-                toplevel,
-                &[
-                    "rev-list",
-                    "--count",
-                    &format!("{up}..{}", identity.tip),
-                    "--",
-                ],
-            )?;
-            raw.trim()
-                .parse::<u64>()
-                .map_err(|_| raw.trim().to_string())?
-                > 0
+        let up = up_raw
+            .lines()
+            .find_map(|line| {
+                let (refname, upstream) = line.split_once('\0')?;
+                (refname == full_ref).then_some(upstream.trim())
+            })
+            .filter(|s| !s.is_empty());
+        match up {
+            None => false,
+            Some(up) => {
+                // After an upstream branch is deleted and pruned, `%(upstream)`
+                // can still name the configured ref even though it no longer
+                // exists locally; `git branch -d` then falls back to HEAD.
+                let gone = passive_git(toplevel, &["show-ref", "--verify", "--quiet", up])
+                    .is_some_and(|(code, _)| code == 1);
+                if gone {
+                    false
+                } else {
+                    let raw = run(
+                        toplevel,
+                        &[
+                            "rev-list",
+                            "--count",
+                            &format!("{up}..{}", identity.tip),
+                            "--",
+                        ],
+                    )?;
+                    raw.trim()
+                        .parse::<u64>()
+                        .map_err(|_| raw.trim().to_string())?
+                        > 0
+                }
+            }
         }
     };
 
     Ok(BranchDeleteCheck {
         identity,
+        target,
         merge_state,
         unpushed_to_upstream,
     })
@@ -450,6 +488,7 @@ mod tests {
                     tip: merged_tip,
                     symref: None,
                 },
+                target: "main".into(),
                 merge_state: BranchMergeState::Commits(0),
                 unpushed_to_upstream: false,
             }
@@ -504,6 +543,7 @@ mod tests {
                     tip: tracked_tip,
                     symref: None,
                 },
+                target: "main".into(),
                 merge_state: BranchMergeState::Commits(0),
                 unpushed_to_upstream: true,
             }
@@ -529,6 +569,7 @@ mod tests {
                     tip: moved_tip,
                     symref: None,
                 },
+                target: "main".into(),
                 merge_state: BranchMergeState::Commits(1),
                 unpushed_to_upstream: true,
             }
@@ -574,6 +615,7 @@ mod tests {
                     tip: unmerged_tip,
                     symref: None,
                 },
+                target: "main".into(),
                 merge_state: BranchMergeState::Commits(1),
                 unpushed_to_upstream: false,
             }
@@ -641,8 +683,42 @@ mod tests {
             Err(DeleteBranchError::Failed(_))
         ));
 
-        // 6. Missing branch fails `branch_delete_check` instead of escalating to force.
+        // 6. Missing branch fails `branch_delete_check` instead of escalating to force,
+        //    even when a descendant branch shares its prefix (`topic/sub`).
         assert!(branch_delete_check(&dir, "does-not-exist").is_err());
+        create_branch(&dir, "topic/sub", &base, false).unwrap();
+        assert!(branch_delete_check(&dir, "topic").is_err());
+        let sub_check = branch_delete_check(&dir, "topic/sub").unwrap();
+        delete_branch(
+            &dir,
+            "topic/sub",
+            &sub_check.identity,
+            sub_check.force(),
+            sub_check.requires_merged_head(),
+        )
+        .unwrap();
+
+        // 6b. Merged branch whose upstream tracking ref was deleted and pruned:
+        //     preflight falls back to HEAD instead of failing on the gone upstream.
+        create_branch(&dir, "pruned", &base, true).unwrap();
+        commit(&dir, "p.txt", "p\n", "pruned branch commit");
+        run(&dir, &["push", "-u", "-q", "origin", "pruned"]).unwrap();
+        switch(&dir, "main").unwrap();
+        run(&dir, &["merge", "--no-edit", "--no-ff", "pruned"]).unwrap();
+        run(&dir, &["push", "-q", "origin", "--delete", "pruned"]).unwrap();
+        run(&dir, &["fetch", "-q", "--prune", "origin"]).unwrap();
+        let pruned_check = branch_delete_check(&dir, "pruned").unwrap();
+        assert_eq!(pruned_check.merge_state, BranchMergeState::Commits(0));
+        assert!(!pruned_check.unpushed_to_upstream);
+        assert!(!pruned_check.force());
+        delete_branch(
+            &dir,
+            "pruned",
+            &pruned_check.identity,
+            pruned_check.force(),
+            pruned_check.requires_merged_head(),
+        )
+        .unwrap();
 
         // 7. Branch checked out in another worktree cannot be deleted even with force.
         create_branch(&dir, "in-wt", &base, false).unwrap();

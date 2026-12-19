@@ -585,12 +585,6 @@ impl RefsView {
                 .is_some_and(|repo| repo.toplevel == *toplevel)
     }
 
-    fn head_target(&self) -> String {
-        self.snapshot()
-            .and_then(|repo| repo.refs.head.branch.clone())
-            .unwrap_or_else(|| "HEAD".into())
-    }
-
     fn confirm_delete_branch(
         &mut self,
         branch: String,
@@ -604,7 +598,6 @@ impl RefsView {
             return;
         };
         let checked_toplevel = toplevel.clone();
-        let target = self.head_target();
         self.busy = true;
         self.error = None;
         cx.notify();
@@ -629,7 +622,7 @@ impl RefsView {
                     }
                 };
                 cx.notify();
-                let prompt = check.prompt(&branch, &target, &|key| language::text(cx, key));
+                let prompt = check.prompt(&branch, &|key| language::text(cx, key));
                 let require_merged_head = check.requires_merged_head();
                 let expected = check.identity;
                 let this = cx.entity().downgrade();

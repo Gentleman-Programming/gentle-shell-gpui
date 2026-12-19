@@ -78,11 +78,14 @@ pub struct BranchRefIdentity {
 }
 
 /// What git says about a local branch before deletion: its checked identity,
-/// how it compares to `HEAD`, and whether `git branch -d` would still refuse
-/// because of unpushed commits against its configured upstream.
+/// the `HEAD` target it was compared against, how it compares to `HEAD`, and
+/// whether `git branch -d` would still refuse because of unpushed commits
+/// against its configured upstream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BranchDeleteCheck {
     pub identity: BranchRefIdentity,
+    /// Current branch name at `HEAD` when checked, or `"HEAD"` if detached.
+    pub target: String,
     /// How the branch compares to `HEAD`.
     pub merge_state: BranchMergeState,
     /// True when the branch tracks an upstream missing some of its commits.
@@ -114,13 +117,13 @@ impl BranchDeleteCheck {
     }
 
     /// Build the localized confirmation dialog copy and force flag for deleting
-    /// `branch` against `target` (`HEAD` or its checked-out branch).
+    /// `branch` against the checked `HEAD` target (`self.target`).
     pub fn prompt(
         &self,
         branch: &str,
-        target: &str,
         text: &dyn Fn(&'static str) -> String,
     ) -> BranchDeletePrompt {
+        let target = self.target.as_str();
         let force = self.force();
         let (title, description, ok) = match self.merge_state {
             BranchMergeState::Commits(0) => (
@@ -373,6 +376,7 @@ mod tests {
         };
         let merged = BranchDeleteCheck {
             identity: id.clone(),
+            target: "main".into(),
             merge_state: BranchMergeState::Commits(0),
             unpushed_to_upstream: false,
         };
@@ -381,6 +385,7 @@ mod tests {
 
         let tracked_unpushed = BranchDeleteCheck {
             identity: id.clone(),
+            target: "main".into(),
             merge_state: BranchMergeState::Commits(0),
             unpushed_to_upstream: true,
         };
@@ -389,6 +394,7 @@ mod tests {
 
         let unmerged = BranchDeleteCheck {
             identity: id.clone(),
+            target: "main".into(),
             merge_state: BranchMergeState::Commits(2),
             unpushed_to_upstream: false,
         };
@@ -397,6 +403,7 @@ mod tests {
 
         let unborn = BranchDeleteCheck {
             identity: id,
+            target: "main".into(),
             merge_state: BranchMergeState::UnbornHead,
             unpushed_to_upstream: false,
         };
@@ -415,6 +422,7 @@ mod tests {
             (
                 BranchDeleteCheck {
                     identity: id.clone(),
+                    target: "main".into(),
                     merge_state: BranchMergeState::Commits(0),
                     unpushed_to_upstream: false,
                 },
@@ -425,6 +433,7 @@ mod tests {
             (
                 BranchDeleteCheck {
                     identity: id.clone(),
+                    target: "main".into(),
                     merge_state: BranchMergeState::Commits(0),
                     unpushed_to_upstream: true,
                 },
@@ -435,6 +444,7 @@ mod tests {
             (
                 BranchDeleteCheck {
                     identity: id.clone(),
+                    target: "main".into(),
                     merge_state: BranchMergeState::Commits(1),
                     unpushed_to_upstream: false,
                 },
@@ -445,6 +455,7 @@ mod tests {
             (
                 BranchDeleteCheck {
                     identity: id.clone(),
+                    target: "main".into(),
                     merge_state: BranchMergeState::Commits(3),
                     unpushed_to_upstream: false,
                 },
@@ -455,6 +466,7 @@ mod tests {
             (
                 BranchDeleteCheck {
                     identity: id,
+                    target: "main".into(),
                     merge_state: BranchMergeState::UnbornHead,
                     unpushed_to_upstream: false,
                 },
@@ -465,14 +477,14 @@ mod tests {
         ];
 
         for (check, expected_force, en_ok, es_ok) in cases {
-            let en = check.prompt("feat/x", "main", &|k| catalog.text("en", k).to_string());
+            let en = check.prompt("feat/x", &|k| catalog.text("en", k).to_string());
             assert_eq!(en.force, expected_force);
             assert_eq!(en.ok, en_ok);
             assert!(en.title.contains("feat/x"));
             assert!(!en.title.contains("history.confirm."));
             assert!(!en.description.contains("history.confirm."));
 
-            let es = check.prompt("feat/x", "main", &|k| catalog.text("es", k).to_string());
+            let es = check.prompt("feat/x", &|k| catalog.text("es", k).to_string());
             assert_eq!(es.force, expected_force);
             assert_eq!(es.ok, es_ok);
             assert!(es.title.contains("feat/x"));

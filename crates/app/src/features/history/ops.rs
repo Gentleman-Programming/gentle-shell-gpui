@@ -228,10 +228,6 @@ impl HistoryView {
         }
         let top = self.toplevel.clone();
         let checked_top = top.clone();
-        let target = self
-            .read()
-            .and_then(|h| h.current.clone())
-            .unwrap_or_else(|| "HEAD".into());
         self.busy = Some("history.op.checking_branch");
         self.outcome = None;
         cx.notify();
@@ -256,7 +252,7 @@ impl HistoryView {
                     }
                 };
                 cx.notify();
-                let prompt = check.prompt(&branch, &target, &|key| language::text(cx, key));
+                let prompt = check.prompt(&branch, &|key| language::text(cx, key));
                 let require_merged_head = check.requires_merged_head();
                 let expected = check.identity;
                 let this = cx.entity().downgrade();
