@@ -1537,8 +1537,23 @@ export function conversation(machineId, sessionId) {
     h('main', {}, tx, ended, asks, todoBar, h('div', { class: 'stopwrap' }, stopError), queued, form),
   );
   tx.append(h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), 'Loading the conversation…'));
+  // Where the reader left the transcript: at its end (c.stick) or `gap` px
+  // above it, measured while it was `height` px tall.
+  let gap = 0;
+  let height = 0;
+  let resizedAt = -Infinity; // when the transcript's box last changed size
+  let touchedAt = -Infinity; // when the reader last put a finger, wheel or key on it, or lifted it
+  let dragging = false; // a finger or pointer is on it right now
+  const fromEnd = () => tx.scrollHeight - tx.scrollTop - tx.clientHeight;
   const follow = () => {
     if (c.stick) tx.scrollTop = tx.scrollHeight;
+    else if (tx.clientHeight === height) gap = fromEnd(); // new lines below the reader
+  };
+  // Back where the reader was after the box changed size: at the end, or as
+  // far above it as before.
+  const hold = () => {
+    height = tx.clientHeight;
+    tx.scrollTop = c.stick ? tx.scrollHeight : tx.scrollHeight - tx.clientHeight - gap;
   };
   function reveal(first, last = first) {
     const viewport = tx.getBoundingClientRect();
@@ -1548,14 +1563,61 @@ export function conversation(machineId, sessionId) {
       ? top - viewport.top : Math.max(0, bottom - viewport.bottom);
     if (!delta) return;
     tx.scrollTop += delta;
-    c.stick = tx.scrollHeight - tx.scrollTop - tx.clientHeight < 80;
+    gap = fromEnd();
+    c.stick = gap < 80;
   }
-  tx.addEventListener('scroll', () => {
-    c.stick = tx.scrollHeight - tx.scrollTop - tx.clientHeight < 80;
+  // A scroll the reader made moves the stick; one the resize made does not:
+  // while the keyboard slides, iOS clamps and resets the transcript's scroll
+  // (to its very start, #1338), and reading that as the reader scrolling up
+  // would stop it following its end. Such a scroll puts the transcript back.
+  // A drag that began before the resize is still the reader's, and so is the
+  // momentum after the finger lifts (touchedAt moves to the lift). A finger's
+  // drag lasts from touchstart to touchend: the browser cancels its pointer
+  // (pointercancel) as soon as the native pan takes over, with the finger still
+  // down, so pointer events only track a mouse or a pen.
+  // A mouse can leave the transcript before release. Listen in capture phase
+  // rather than capturing the pointer, which would retarget clicks on links.
+  let dragPointer = null;
+  const release = (e) => {
+    if (dragPointer === null || e.pointerId !== dragPointer) return;
+    dragPointer = null;
+    dragging = false;
+    touchedAt = Date.now();
+  };
+  document.addEventListener('pointerup', release, true);
+  document.addEventListener('pointercancel', release, true);
+  for (const name of ['touchstart', 'wheel', 'pointerdown', 'keydown', 'touchend', 'touchcancel']) {
+    const down = name === 'touchstart' || name === 'pointerdown';
+    const up = name.endsWith('end') || name.endsWith('up') || name.endsWith('cancel');
+    const pointer = name.startsWith('pointer');
+    tx.addEventListener(name, (e) => {
+      touchedAt = Date.now();
+      if (pointer && e?.pointerType === 'touch') return;
+      if (down) {
+        dragging = true;
+        dragPointer = pointer ? e.pointerId : null;
+      } else if (up) dragging = false;
+    }, { passive: true });
+  }
+  // Wait for a completed tap, not touchstart: a pan or long press is not
+  // a request to dismiss the keyboard. Leave controls and selections alone.
+  tx.addEventListener('click', (e) => {
+    if (document.activeElement !== input || e.defaultPrevented) return;
+    if (e.target.closest('a, button, input, textarea, select, label, summary, [role="button"], [contenteditable], [tabindex]')) return;
+    if (document.getSelection()?.isCollapsed === false) return;
+    input.blur();
   });
-  // A question card, the keyboard or a new line resizing the transcript.
+  tx.addEventListener('scroll', () => {
+    const settling = Date.now() - resizedAt < 500 && !dragging && touchedAt < resizedAt;
+    if (tx.clientHeight !== height || settling) return hold();
+    height = tx.clientHeight;
+    gap = fromEnd();
+    c.stick = gap < 80;
+  });
+  // A question card, the keyboard or the composer growing resizes the transcript.
   const resized = new ResizeObserver(() => {
-    follow();
+    resizedAt = Date.now();
+    hold();
     edge();
   });
   resized.observe(tx);
@@ -2384,6 +2446,8 @@ export function conversation(machineId, sessionId) {
       stopPoll();
       sheetOpen?.();
       resized.disconnect();
+      document.removeEventListener('pointerup', release, true);
+      document.removeEventListener('pointercancel', release, true);
       cancelAnimationFrame(frame);
       document.title = 'Gentle Shell';
     },
@@ -3835,9 +3899,112 @@ async function pushTest() {
   return 'The push service took it: it should arrive in a few seconds.';
 }
 
+// iOS ignores interactive-widget=resizes-content. Fit the page, including its
+// sheets, to the visible area without mistaking pinch zoom for a keyboard.
+//
+// Elsewhere the keyboard is a visual viewport much shorter than the tallest
+// one seen at this width. A Home Screen app on iOS shrinks the whole layout
+// with the keyboard (innerHeight too), so iOS compares with the page's height
+// while nothing editable has focus, kept per width (one per orientation).
+// After a rotation WebKit can report the keyboard as just its accessory bar
+// (852 -> 784 on an iPhone 15 Pro while the keyboard covers ~396 px) until
+// the app is relaunched. An iPhone Home Screen app then reuses the visible
+// height it really measured at this width, remembered across launches. A
+// hardware keyboard's bar after a rotation looks the same and is fitted too.
+const KEYBOARD_KEY = 'gentle-shell.keyboard';
+export function fitKeyboard(win = globalThis.window) {
+  const vv = win?.visualViewport;
+  if (!vv) return;
+  const doc = win.document;
+  const root = doc.documentElement;
+  // WebKit exposes standalone as a boolean in both Safari and Home Screen apps.
+  const ios = typeof win.navigator?.standalone === 'boolean';
+  const home = ios && win.navigator.standalone;
+  const phone = home && /iPhone/.test(win.navigator.userAgent ?? '');
+  if (home) root.classList.toggle('ios-home', true);
+  let width = win.innerWidth;
+  let tallest = 0;
+  let rotated = false;
+  const full = new Map(); // width -> the page's height with nothing editable focused
+  let saved = {}; // width -> { full, height } of a keyboard really measured
+  if (phone) {
+    try {
+      saved = JSON.parse(win.localStorage?.getItem(KEYBOARD_KEY) ?? '{}') ?? {};
+    } catch {
+      saved = {};
+    }
+  }
+  const remember = (entry) => {
+    if (saved[width]?.full === entry.full && saved[width]?.height === entry.height) return;
+    saved = { ...saved, [width]: entry };
+    try {
+      win.localStorage?.setItem(KEYBOARD_KEY, JSON.stringify(saved));
+    } catch {
+      // Storage refused (private mode): remembered for this launch only.
+    }
+  };
+  const fit = () => {
+    if (vv.scale && Math.abs(vv.scale - 1) > 0.01) return;
+    if (win.innerWidth !== width) {
+      width = win.innerWidth;
+      tallest = 0;
+    }
+    const field = doc.activeElement;
+    const editing = field?.isContentEditable || (!field?.readOnly &&
+      (field?.tagName === 'TEXTAREA' || (field?.tagName === 'INPUT' &&
+        !/^(button|checkbox|radio|range|file|submit|reset|color|date|time)$/.test(field.type))));
+    let height = 0;
+    if (!ios) {
+      tallest = Math.max(tallest, vv.height);
+      // During zoom-out a stale, oversized viewport can arrive at scale 1.
+      if (win.innerHeight) tallest = Math.min(tallest, win.innerHeight);
+      if (tallest - vv.height > 150) height = vv.height;
+    } else if (!editing) {
+      // innerHeight, which pinch zoom never changes.
+      if (win.innerHeight) full.set(width, win.innerHeight);
+    } else {
+      // Rotated with the keyboard open, or hidden by an iPad's keyboard key
+      // with the field still focused, the page may never have been seen
+      // unfocused at this width: its own height is the floor (an iPad's page
+      // keeps it with the keyboard up).
+      const page = Math.max(full.get(width) ?? 0, win.innerHeight || 0);
+      const drop = page - vv.height;
+      const entry = saved[width];
+      if (drop > 150) {
+        height = vv.height;
+        // Once rotated, WebKit's numbers can be off by a bar until relaunch:
+        // only learn from before, and never fit taller than that.
+        if (phone && !rotated) remember({ full: page, height });
+        else if (phone && entry?.full === page) height = Math.min(height, entry.height);
+      } else if (phone && rotated && drop >= 44 && entry?.full === page &&
+                 entry.height < vv.height && Math.abs(vv.height - win.innerHeight) < 1) {
+        height = entry.height;
+      }
+    }
+    root.classList.toggle('keyboard', height > 0);
+    if (height) root.style.setProperty('--vvh', `${height}px`);
+    else root.style.removeProperty('--vvh');
+    // The page itself never scrolls: only the lists inside it do. iOS still
+    // scrolls it to show a focused field, sometimes after the keyboard settled.
+    if (win.scrollY || vv.offsetTop) win.scrollTo(0, 0);
+  };
+  vv.addEventListener('resize', fit);
+  vv.addEventListener('scroll', fit);
+  if (ios) {
+    for (const name of ['focusin', 'focusout', 'visibilitychange']) doc.addEventListener(name, fit);
+    for (const name of ['pageshow', 'resize', 'scroll']) win.addEventListener(name, fit);
+    win.addEventListener('orientationchange', () => {
+      rotated = true;
+      fit();
+    });
+  }
+  fit();
+}
+
 // ---------------------------------------------------------------------------
 
 function boot() {
+  fitKeyboard();
   events = openEvents();
   for (const name of ['online', 'focus']) window.addEventListener(name, reviveAll);
   document.addEventListener('visibilitychange', () => {
