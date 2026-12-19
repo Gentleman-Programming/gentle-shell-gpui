@@ -1045,14 +1045,29 @@ mod tests {
         use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
         use std::os::unix::ffi::OsStrExt as _;
 
-        let dir = std::env::temp_dir().join(format!("gss-unix-backlog-{}", std::process::id()));
+        // SAFETY: `libc::sockaddr_un` is a C POD struct where all-zero is valid.
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        // The socket path must fit `sun_path`, so a long `TMPDIR` falls back
+        // to `/tmp` instead of handing `bind` a truncated path.
+        let name = format!("gss-unix-backlog-{}", std::process::id());
+        let fits = |dir: &Path| Paths::in_dir(dir).endpoint.as_os_str().len() < addr.sun_path.len();
+        let mut dir = std::env::temp_dir().join(&name);
+        if !fits(&dir) {
+            dir = Path::new("/tmp").join(&name);
+        }
         let _ = std::fs::remove_dir_all(&dir);
         let paths = Paths::in_dir(&dir);
         paths.create().unwrap();
 
         // Bind a Unix listener with backlog=1 and never call accept().
         let bytes = paths.endpoint.as_os_str().as_bytes();
-        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        assert!(
+            bytes.len() < addr.sun_path.len(),
+            "socket path {} ({} bytes) does not fit sun_path ({} bytes)",
+            paths.endpoint.display(),
+            bytes.len(),
+            addr.sun_path.len()
+        );
         addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
         for (dst, &src) in addr.sun_path.iter_mut().zip(bytes.iter()) {
             *dst = src as libc::c_char;
