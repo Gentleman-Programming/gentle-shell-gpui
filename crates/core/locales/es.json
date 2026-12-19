@@ -3364,6 +3364,8 @@
   "setup.error.read": "No se pudo leer",
   "setup.error.install": "No se pudo instalar",
   "setup.error.unpack": "No se pudo descomprimir",
+  "setup.error.unpack_developer_mode": "Si vuelve a pasar, activa el Modo de desarrollador en Configuración de Windows (Sistema → Para programadores) y vuelve a intentarlo.",
+  "setup.error.unpack_link_skipped": "Se omitió un enlace que apunta fuera del archivo o a nada:",
   "setup.error.start": "No se pudo iniciar",
   "setup.error.didnt_finish": "no terminó:",
   "setup.error.failed_exit": "falló (código de salida",
