@@ -93,6 +93,18 @@ impl DetailState {
     }
 }
 
+const CACHE_LIMIT: usize = 8;
+
+#[derive(Clone)]
+struct CachedProject {
+    folder: Folder,
+    filter: Filter,
+    repo: RepoSlug,
+    issues: Vec<Issue>,
+    pull_requests: Vec<PullRequest>,
+    runs: Vec<WorkflowRun>,
+}
+
 pub struct GithubView {
     folder: Folder,
     focus: FocusHandle,
@@ -109,12 +121,15 @@ pub struct GithubView {
     load_seq: u64,
     detail_seq: u64,
     session_listeners: Vec<(EntityId, Subscription)>,
+    cache: Vec<CachedProject>,
     #[cfg(test)]
     loads: usize,
     #[cfg(test)]
     refresh_requests: usize,
     #[cfg(test)]
     paused: bool,
+    #[cfg(test)]
+    queued_loads: std::collections::VecDeque<fetch::Snapshot>,
     _load: Task<()>,
     _detail: Task<()>,
 }
@@ -144,12 +159,15 @@ impl GithubView {
             load_seq: 0,
             detail_seq: 0,
             session_listeners: Vec::new(),
+            cache: Vec::new(),
             #[cfg(test)]
             loads: 0,
             #[cfg(test)]
             refresh_requests: 0,
             #[cfg(test)]
             paused: false,
+            #[cfg(test)]
+            queued_loads: std::collections::VecDeque::new(),
             _load: Task::ready(()),
             _detail: Task::ready(()),
         };
@@ -163,22 +181,35 @@ impl GithubView {
         cx.notify();
     }
 
-    /// Read for `folder` from now on, starting again when it changed.
+    /// Read for `folder` from now on, restoring that project/filter's cached
+    /// snapshot when one exists so switching back calls no `gh`.
     pub fn read_for(&mut self, folder: Folder, cx: &mut Context<Self>) {
         if self.folder == folder {
             return;
         }
         self.folder = folder;
-        self.repo = None;
         self.run_filter = RunFilter::Run;
         self.selected = None;
         self.detail = None;
         self.detail_seq = self.detail_seq.wrapping_add(1);
         self._detail = Task::ready(());
+        self.error = None;
+        let key = self.folder.clone();
+        if let Some(cached) = self.cached(&key, self.filter) {
+            self.load_seq = self.load_seq.wrapping_add(1);
+            self._load = Task::ready(());
+            self.loading = false;
+            self.repo = Some(cached.repo);
+            self.issues = cached.issues;
+            self.pull_requests = cached.pull_requests;
+            self.runs = cached.runs;
+            cx.notify();
+            return;
+        }
+        self.repo = None;
         self.issues.clear();
         self.pull_requests.clear();
         self.runs.clear();
-        self.error = None;
         self.reload(cx);
     }
 
@@ -228,6 +259,47 @@ impl GithubView {
     #[cfg(test)]
     pub(crate) fn refresh_requests(&self) -> usize {
         self.refresh_requests
+    }
+
+    #[cfg(test)]
+    pub(crate) fn issue_numbers(&self) -> Vec<u64> {
+        self.issues.iter().map(|issue| issue.number).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pull_request_numbers(&self) -> Vec<u64> {
+        self.pull_requests.iter().map(|pull| pull.number).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_ids(&self) -> Vec<u64> {
+        self.runs.iter().map(|run| run.id).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_loading(&self) -> bool {
+        self.loading
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_len(&self) -> usize {
+        self.cache.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queue_load_for_test(
+        &mut self,
+        repo: RepoSlug,
+        issues: Vec<Issue>,
+        pull_requests: Vec<PullRequest>,
+        runs: Vec<WorkflowRun>,
+    ) {
+        self.queued_loads.push_back(fetch::Snapshot {
+            repo,
+            issues,
+            pull_requests,
+            runs: Some(runs),
+        });
     }
 
     /// Test hook: drop in-flight work and make later loads count only.
@@ -280,9 +352,23 @@ impl GithubView {
         self.detail = None;
         self.detail_seq = self.detail_seq.wrapping_add(1);
         self._detail = Task::ready(());
+        self.error = None;
+        let key = self.folder.clone();
+        if let Some(cached) = self.cached(&key, filter) {
+            self.load_seq = self.load_seq.wrapping_add(1);
+            self._load = Task::ready(());
+            self.loading = false;
+            self.repo = Some(cached.repo);
+            self.issues = cached.issues;
+            self.pull_requests = cached.pull_requests;
+            if self.runs.is_empty() {
+                self.runs = cached.runs;
+            }
+            cx.notify();
+            return;
+        }
         self.issues.clear();
         self.pull_requests.clear();
-        self.error = None;
         self.load(false, cx);
     }
 
@@ -291,8 +377,49 @@ impl GithubView {
         self.load(true, cx);
     }
 
+    fn cached(&mut self, folder: &Folder, filter: Filter) -> Option<CachedProject> {
+        let index = self
+            .cache
+            .iter()
+            .position(|entry| entry.folder == *folder && entry.filter == filter)?;
+        let entry = self.cache.remove(index);
+        let restored = entry.clone();
+        self.cache.push(entry);
+        Some(restored)
+    }
+
+    fn store_cache(
+        &mut self,
+        folder: Folder,
+        filter: Filter,
+        repo: RepoSlug,
+        issues: Vec<Issue>,
+        pull_requests: Vec<PullRequest>,
+        runs: Vec<WorkflowRun>,
+    ) {
+        if let Some(index) = self
+            .cache
+            .iter()
+            .position(|entry| entry.folder == folder && entry.filter == filter)
+        {
+            self.cache.remove(index);
+        }
+        self.cache.push(CachedProject {
+            folder,
+            filter,
+            repo,
+            issues,
+            pull_requests,
+            runs,
+        });
+        while self.cache.len() > CACHE_LIMIT {
+            self.cache.remove(0);
+        }
+    }
+
     fn load(&mut self, with_runs: bool, cx: &mut Context<Self>) {
         let folder = self.folder.clone();
+        let cache_folder = folder.clone();
         let filter = self.filter;
         let words = Self::words(cx);
         self.load_seq = self.load_seq.wrapping_add(1);
@@ -303,8 +430,15 @@ impl GithubView {
         {
             self.loads += 1;
             if self.paused {
-                self.loading = false;
-                cx.notify();
+                match self.queued_loads.pop_front() {
+                    Some(snapshot) => {
+                        self.apply_load(Ok(snapshot), with_runs, cache_folder.clone(), filter, cx);
+                    }
+                    None => {
+                        self.loading = false;
+                        cx.notify();
+                    }
+                }
                 return;
             }
         }
@@ -317,37 +451,60 @@ impl GithubView {
                 if this.load_seq != seq {
                     return;
                 }
-                this.loading = false;
-                match result {
-                    Ok(snapshot) => {
-                        this.repo = Some(snapshot.repo);
-                        this.issues = snapshot.issues;
-                        this.pull_requests = snapshot.pull_requests;
-                        if let Some(runs) = snapshot.runs {
-                            this.runs = runs;
-                        }
-                        if this
-                            .selected
-                            .is_some_and(|selected| !this.selection_exists(selected))
-                        {
-                            this.selected = None;
-                        }
-                        this.error = None;
-                    }
-                    Err(error) => {
-                        this.repo = None;
-                        this.issues.clear();
-                        this.pull_requests.clear();
-                        if with_runs {
-                            this.runs.clear();
-                        }
-                        this.selected = None;
-                        this.error = Some(error);
-                    }
-                }
-                cx.notify();
+                this.apply_load(result, with_runs, cache_folder, filter, cx);
             });
         });
+        cx.notify();
+    }
+
+    fn apply_load(
+        &mut self,
+        result: Result<fetch::Snapshot, String>,
+        with_runs: bool,
+        folder: Folder,
+        filter: Filter,
+        cx: &mut Context<Self>,
+    ) {
+        self.loading = false;
+        match result {
+            Ok(snapshot) => {
+                let fetch::Snapshot {
+                    repo,
+                    issues,
+                    pull_requests,
+                    runs,
+                } = snapshot;
+                let cached_runs = if with_runs {
+                    if let Some(runs) = runs {
+                        self.runs = runs;
+                    }
+                    self.runs.clone()
+                } else {
+                    self.runs.clone()
+                };
+                self.repo = Some(repo.clone());
+                self.issues = issues.clone();
+                self.pull_requests = pull_requests.clone();
+                if self
+                    .selected
+                    .is_some_and(|selected| !self.selection_exists(selected))
+                {
+                    self.selected = None;
+                }
+                self.error = None;
+                self.store_cache(folder, filter, repo, issues, pull_requests, cached_runs);
+            }
+            Err(error) => {
+                self.repo = None;
+                self.issues.clear();
+                self.pull_requests.clear();
+                if with_runs {
+                    self.runs.clear();
+                }
+                self.selected = None;
+                self.error = Some(error);
+            }
+        }
         cx.notify();
     }
 
