@@ -4442,6 +4442,154 @@ fn confirmed_skill_rows_weigh_independent_of_body(cx: &mut TestAppContext) {
     });
 }
 
+/// A skill file in a folder of the test's own (`dir`, removed by the test),
+/// and Pi's expansion of `/skill:docs` from it, as a prompt carries it.
+fn skill_fixture(tag: &str) -> (std::path::PathBuf, String) {
+    skill_fixture_with(tag, "# Docs\n\nLoaded body.", "\n")
+}
+
+/// [`skill_fixture`] with `body`, the file's lines ending in `eol`.
+fn skill_fixture_with(tag: &str, body: &str, eol: &str) -> (std::path::PathBuf, String) {
+    let dir = std::env::temp_dir().join(format!("gs-skill-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let folder = dir.join("docs");
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("SKILL.md");
+    std::fs::write(
+        &file,
+        format!("---\nname: docs\ndescription: Docs.\n---\n\n{body}\n").replace('\n', eol),
+    )
+    .unwrap();
+    let envelope = format!(
+        "<skill name=\"docs\" location=\"{}\">\nReferences are relative to {}.\n\n{body}\n</skill>",
+        file.display(),
+        folder.display()
+    );
+    (dir, envelope)
+}
+
+/// #1399: a skill expansion read back from history, with no command to
+/// confirm it, is the skill row when it holds the skill file it names: its
+/// args show, the body waits behind the fold, Copy yields the command. A
+/// lookalike whose body is not that file stays ordinary text.
+#[gpui::test]
+fn a_skill_expansion_from_history_is_its_skill_row(cx: &mut TestAppContext) {
+    let (view, cx) = rooted_tab(cx);
+    let (dir, envelope) = skill_fixture("history");
+    let genuine = format!("{envelope}\n\nlook");
+    let lookalike = genuine.replace("Loaded body.", "Typed body.");
+    view.update(cx, |view, cx| {
+        view.apply_messages(&[
+            serde_json::json!({"role": "user", "content": genuine}),
+            serde_json::json!({"role": "user", "content": lookalike}),
+        ]);
+        view.sync_view(cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(!drawn(cx, "skill-body-0"));
+    click(cx, "fold:docs");
+    assert!(drawn(cx, "skill-body-0"), "the skill row expands the body");
+    assert!(!drawn(cx, "skill-body-1"), "the lookalike has no skill row");
+    let copied = |cx: &mut VisualTestContext, text: &'static str, copy: &'static str| {
+        let bounds = cx.debug_bounds(text).expect("the message text");
+        cx.simulate_mouse_move(bounds.center(), None, Modifiers::none());
+        cx.run_until_parked();
+        click(cx, copy);
+        cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+    };
+    assert_eq!(
+        copied(cx, "user-text-0", "copy-message-0"),
+        Some("/skill:docs look".into())
+    );
+    assert_eq!(
+        copied(cx, "user-text-1", "copy-message-1"),
+        Some(lookalike.clone())
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// #1399: a large skill file with CRLF line ends, larger on disk than the
+/// LF body its expansion holds, is still read: its expansion from history
+/// copies as the command.
+#[gpui::test]
+fn a_large_crlf_skill_from_history_is_its_skill_row(cx: &mut TestAppContext) {
+    let (view, cx) = rooted_tab(cx);
+    let body = vec!["x"; 70_000].join("\n");
+    let (dir, envelope) = skill_fixture_with("crlf", &body, "\r\n");
+    view.update(cx, |view, cx| {
+        view.apply_messages(&[serde_json::json!({
+            "role": "user",
+            "content": format!("{envelope}\n\nlook"),
+        })]);
+        view.sync_view(cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let bounds = cx.debug_bounds("user-text-0").expect("the typed args");
+    cx.simulate_mouse_move(bounds.center(), None, Modifiers::none());
+    cx.run_until_parked();
+    click(cx, "copy-message-0");
+    assert_eq!(
+        cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+        Some("/skill:docs look".into())
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// #1399: the echo of a skill command sent idle copies as it was typed, even
+/// when its skill file is there to rebuild the command from.
+#[gpui::test]
+fn a_live_skill_echo_copies_as_typed(cx: &mut TestAppContext) {
+    let (view, cx) = rooted_tab(cx);
+    let (dir, envelope) = skill_fixture("live");
+    view.update(cx, |view, cx| {
+        view.live
+            .expect_reply("/skill:docs   look ", Vec::new(), 0, true);
+        push_user(view, &format!("{envelope}\n\nlook"));
+        view.sync_view(cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let bounds = cx.debug_bounds("user-text-0").expect("the typed args");
+    cx.simulate_mouse_move(bounds.center(), None, Modifiers::none());
+    cx.run_until_parked();
+    click(cx, "copy-message-0");
+    assert_eq!(
+        cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+        Some("/skill:docs   look".into())
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// #1399: a skill prompt queued while a turn ran (its echo cannot be
+/// confirmed) renders and copies as the skill row too.
+#[gpui::test]
+fn a_queued_skill_prompt_is_its_skill_row(cx: &mut TestAppContext) {
+    let (view, cx) = rooted_tab(cx);
+    let (dir, envelope) = skill_fixture("queued");
+    view.update(cx, |view, cx| {
+        view.live
+            .expect_reply("/skill:docs look", Vec::new(), 0, false);
+        push_user(view, &format!("{envelope}\n\nlook"));
+        view.sync_view(cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(!drawn(cx, "skill-body-0"));
+    click(cx, "fold:docs");
+    assert!(drawn(cx, "skill-body-0"));
+    let bounds = cx.debug_bounds("user-text-0").expect("the typed args");
+    cx.simulate_mouse_move(bounds.center(), None, Modifiers::none());
+    cx.run_until_parked();
+    click(cx, "copy-message-0");
+    assert_eq!(
+        cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+        Some("/skill:docs look".into())
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// S2: a resumed wrapper is ordinary text in history.
 #[gpui::test]
 fn history_recall_keeps_resumed_skill_text(cx: &mut TestAppContext) {

@@ -351,6 +351,91 @@ pub fn parse_skill_block<'a>(message: &'a str, original: &str) -> Option<SkillBl
     })
 }
 
+/// The `/skill:name args` command a skill expansion with no command to
+/// confirm it came from (a message read back from history, or queued while a
+/// turn ran): only when the whole message is the expansion Pi makes of the
+/// skill file its `location` names, as `read` loads it (`None` when it
+/// cannot), under the name Pi gives that skill. A message that only looks
+/// like one has no command.
+pub fn skill_command(message: &str, read: impl FnOnce(&Path) -> Option<String>) -> Option<String> {
+    static HEADER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"\A<skill name="([^"\n]+)" location="([^"\n]+)">\n"#)
+            .expect("valid skill header")
+    });
+    let caps = HEADER.captures(message)?;
+    let (header, name, location) = (caps.get(0)?.as_str(), &caps[1], &caps[2]);
+    let folder = Path::new(location).parent()?;
+    let base = folder.to_str()?;
+    let (own, body) = skill_file(&read(Path::new(location))?);
+    // Pi's `loadSkillFromFile`: the front matter's name, or the folder's.
+    if name != own.as_deref().or_else(|| folder.file_name()?.to_str())? {
+        return None;
+    }
+    // As Pi's `_expandSkillCommand` builds it.
+    let envelope = format!("{header}References are relative to {base}.\n\n{body}\n</skill>");
+    let rest = message.strip_prefix(envelope.as_str())?;
+    let command = if rest.is_empty() {
+        format!("/skill:{name}")
+    } else {
+        // Pi trims the args and joins them with a blank line; a transcript
+        // read back through Pi can carry a single line feed.
+        let args = rest
+            .strip_prefix("\n\n")
+            .or_else(|| rest.strip_prefix('\n'))?;
+        if args.is_empty() || args != args.trim() {
+            return None;
+        }
+        // Only an `Attached files:` block: it keeps its blank line, so the
+        // command typed is `/skill:name` alone ([`split_files`]).
+        if typed(args).is_empty() {
+            format!("/skill:{name}\n\n{args}")
+        } else {
+            format!("/skill:{name} {args}")
+        }
+    };
+    parse_skill_block(message, &command)
+        .is_some()
+        .then_some(command)
+}
+
+/// A skill file as Pi reads it (`parseFrontmatter`): the front matter's
+/// non-empty `name`, if any, and the content as Pi embeds it: line ends
+/// normalized, the BOM and the front matter off, trimmed
+/// (`stripFrontmatter(content).trim()`).
+fn skill_file(content: &str) -> (Option<String>, String) {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+    let Some(end) = normalized
+        .strip_prefix("---")
+        .and_then(|_| normalized[3..].find("\n---").map(|at| at + 3))
+    else {
+        return (None, normalized.trim().to_string());
+    };
+    // Empty front matter (`---\n---`) has no name, but still ends there.
+    let name = normalized
+        .get(4..end)
+        .unwrap_or_default()
+        .lines()
+        .find_map(|line| line.strip_prefix("name:"))
+        .map(|value| {
+            // As YAML reads it: a quoted name ends at its quote, a plain one
+            // at a `#` that starts a comment (at its start or after a space).
+            let value = value.trim();
+            match value.strip_prefix(['"', '\'']) {
+                Some(quoted) => quoted
+                    .split_once(&value[..1])
+                    .map_or(value, |(name, _)| name),
+                None => value
+                    .match_indices('#')
+                    .find(|&(at, _)| at == 0 || value[..at].ends_with([' ', '\t']))
+                    .map_or(value, |(at, _)| value[..at].trim_end()),
+            }
+            .to_string()
+        })
+        .filter(|name| !name.is_empty());
+    (name, normalized[end + 4..].trim().to_string())
+}
+
 /// Sent text without the `Attached files:` block.
 pub fn typed(message: &str) -> &str {
     split_files(message).0
@@ -921,6 +1006,151 @@ mod tests {
                 "{message:?}"
             );
         }
+    }
+
+    /// A skill file as Pi loads it: front matter, then the body.
+    const SKILL_FILE: &str = "---\nname: docs\ndescription: Docs.\n---\n\n# Docs\n\nLoaded body.\n";
+
+    /// Pi's expansion of `/skill:docs` from [`SKILL_FILE`] at `/s/docs/SKILL.md`.
+    const EXPANDED: &str = "<skill name=\"docs\" location=\"/s/docs/SKILL.md\">\nReferences are relative to /s/docs.\n\n# Docs\n\nLoaded body.\n</skill>";
+
+    fn command(message: &str, file: Option<&str>) -> Option<String> {
+        skill_command(message, |path| {
+            assert_eq!(path, Path::new("/s/docs/SKILL.md"));
+            file.map(str::to_string)
+        })
+    }
+
+    /// #1399: an expansion with no command to confirm it is recognized only
+    /// when it holds the skill file it names, as Pi embeds it; the command
+    /// is rebuilt from the name and the args after it.
+    #[test]
+    fn an_expansion_of_its_own_skill_file_has_its_command() {
+        assert_eq!(
+            command(EXPANDED, Some(SKILL_FILE)).as_deref(),
+            Some("/skill:docs")
+        );
+        for separator in ["\n\n", "\n"] {
+            assert_eq!(
+                command(&format!("{EXPANDED}{separator}look"), Some(SKILL_FILE)).as_deref(),
+                Some("/skill:docs look")
+            );
+        }
+        let files = format!("{EXPANDED}\n\nlook\n\nAttached files:\n- a.pdf");
+        let rebuilt = command(&files, Some(SKILL_FILE)).unwrap();
+        assert_eq!(rebuilt, "/skill:docs look\n\nAttached files:\n- a.pdf");
+        assert!(parse_skill_block(&files, &rebuilt).is_some());
+        // Only the files after it: the block keeps its blank line, so the
+        // typed command is `/skill:docs` alone.
+        let only_files = format!("{EXPANDED}\n\nAttached files:\n- a.pdf");
+        let rebuilt = command(&only_files, Some(SKILL_FILE)).unwrap();
+        assert_eq!(rebuilt, "/skill:docs\n\nAttached files:\n- a.pdf");
+        assert_eq!(typed(&rebuilt), "/skill:docs");
+        assert!(parse_skill_block(&only_files, &rebuilt).is_some());
+        // Pi normalizes line ends and the BOM, and trims the body.
+        let crlf = format!("\u{feff}{}  \n", SKILL_FILE.replace('\n', "\r\n"));
+        assert_eq!(
+            command(EXPANDED, Some(&crlf)).as_deref(),
+            Some("/skill:docs")
+        );
+        // No front matter: the whole file is the body.
+        let plain = EXPANDED.replace("# Docs\n\nLoaded body.", "Plain");
+        assert_eq!(
+            command(&plain, Some("\nPlain\n")).as_deref(),
+            Some("/skill:docs")
+        );
+    }
+
+    /// #1399: the expansion names the skill as Pi does: the front matter's
+    /// `name`, or else the folder the file is in. Any other name is a
+    /// lookalike, even with the file's body.
+    #[test]
+    fn an_expansion_names_its_skill_as_pi_does() {
+        let other = EXPANDED.replace("name=\"docs\"", "name=\"other\"");
+        assert_eq!(command(&other, Some(SKILL_FILE)), None);
+        // The front matter's name, not the folder's.
+        let guide = SKILL_FILE.replace("name: docs", "name: guide");
+        let named = EXPANDED.replace("name=\"docs\"", "name=\"guide\"");
+        assert_eq!(
+            command(&named, Some(&guide)).as_deref(),
+            Some("/skill:guide")
+        );
+        assert_eq!(command(EXPANDED, Some(&guide)), None);
+        let quoted = SKILL_FILE.replace("name: docs", "name: \"guide\"");
+        assert_eq!(
+            command(&named, Some(&quoted)).as_deref(),
+            Some("/skill:guide")
+        );
+        // A YAML comment after the name is not part of it; a `#` inside it is.
+        for line in [
+            "name: guide # c",
+            "name: guide\t# c",
+            "name: \"guide\" # c",
+            "name: 'guide' # c",
+        ] {
+            let commented = SKILL_FILE.replace("name: docs", line);
+            assert_eq!(
+                command(&named, Some(&commented)).as_deref(),
+                Some("/skill:guide"),
+                "{line:?}"
+            );
+        }
+        let hash = SKILL_FILE.replace("name: docs", "name: guide#x");
+        let hashed = EXPANDED.replace("name=\"docs\"", "name=\"guide#x\"");
+        assert_eq!(
+            command(&hashed, Some(&hash)).as_deref(),
+            Some("/skill:guide#x")
+        );
+        // A name that is only a comment is none: the folder's.
+        let comment = SKILL_FILE.replace("name: docs", "name: # c");
+        assert_eq!(
+            command(EXPANDED, Some(&comment)).as_deref(),
+            Some("/skill:docs")
+        );
+        // No name in the front matter: the folder's.
+        let unnamed = SKILL_FILE.replace("name: docs\n", "");
+        assert_eq!(
+            command(EXPANDED, Some(&unnamed)).as_deref(),
+            Some("/skill:docs")
+        );
+        assert_eq!(command(&other, Some(&unnamed)), None);
+        // Empty front matter: the folder's name, and the body after it.
+        let plain = EXPANDED.replace("# Docs\n\nLoaded body.", "Plain");
+        assert_eq!(
+            command(&plain, Some("---\n---\nPlain\n")).as_deref(),
+            Some("/skill:docs")
+        );
+    }
+
+    /// #1399: a lookalike stays ordinary text: its body is not the file, the
+    /// file is gone, or the message is more than one whole expansion.
+    #[test]
+    fn a_lookalike_expansion_has_no_command() {
+        assert_eq!(command(EXPANDED, None), None);
+        assert_eq!(
+            command(EXPANDED, Some("---\nname: docs\n---\nOther.\n")),
+            None
+        );
+        let typed = EXPANDED.replace("Loaded body.", "Typed body.");
+        assert_eq!(command(&typed, Some(SKILL_FILE)), None);
+        let elsewhere = EXPANDED.replace("relative to /s/docs", "relative to /t");
+        assert_eq!(command(&elsewhere, Some(SKILL_FILE)), None);
+        for message in [
+            format!("before\n{EXPANDED}"),
+            format!("{EXPANDED}look"),
+            format!("{EXPANDED}\n\n\nlook"),
+            format!("{EXPANDED}\n\n"),
+            format!("{EXPANDED}\n\nlook "),
+        ] {
+            assert_eq!(command(&message, Some(SKILL_FILE)), None, "{message:?}");
+        }
+        // Nothing that is not a skill block is read.
+        assert_eq!(
+            skill_command("use <skill name=\"a\" location=\"b\">\nx\n</skill>", |_| {
+                panic!("read")
+            }),
+            None
+        );
     }
 
     /// S2: without live confirmation a wrapper is ordinary text.

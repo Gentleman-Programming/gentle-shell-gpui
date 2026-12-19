@@ -23,8 +23,9 @@ pub(in crate::features::session) struct Live {
     /// Spans in `tools` and `thinking` still running (their labels show tenths).
     pub(super) open_spans: usize,
     pub(in crate::features::session) pending: Option<Pending>,
-    /// Live skill invocations the app confirmed against the command it sent,
-    /// by transcript index. Only these collapse; see [`ConfirmedSkill`].
+    /// Skill invocations the app confirmed, by transcript index: a live echo
+    /// against the command it sent, or an expansion against the skill file
+    /// it names. Only these collapse; see [`ConfirmedSkill`].
     pub(in crate::features::session) skills: HashMap<usize, ConfirmedSkill>,
     /// Keyboard highlight of the front dialog, by dialog id.
     pub(super) dialog_cursor: Option<(String, usize)>,
@@ -142,15 +143,17 @@ impl Span {
     }
 }
 
-/// A user message confirmed as the live echo of a skill command the app sent.
-/// It is keyed by transcript index but only ever used for an item whose text
+/// A user message confirmed as the live echo of a skill command the app sent,
+/// or as Pi's expansion of the skill file it names (from history, or queued
+/// while a turn ran). It is keyed by transcript index but only ever used for an item whose text
 /// is still `echo` (see [`Live::confirmed`]), so a different message at that
 /// index never renders or copies as the skill row.
 pub(in crate::features::session) struct ConfirmedSkill {
     /// The user item's text when it was confirmed.
     pub(in crate::features::session) echo: String,
-    /// The pending text as sent (`/skill:name args`, with any `Attached files:`
-    /// block): the one source for weighing, re-confirming and copying.
+    /// The pending text as sent, or the command rebuilt from the expansion
+    /// (`/skill:name args`, with any `Attached files:` block): the one source
+    /// for weighing, re-confirming and copying.
     pub(in crate::features::session) original: String,
     /// The echo as its bubble shows it, with the skill row.
     pub(in crate::features::session) bubble: BubbleText,
