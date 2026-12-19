@@ -20,9 +20,11 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SWP_HIDEWINDOW, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos, WNDCLASSW, WS_CLIPCHILDREN,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow, GetWindowThreadProcessId,
+    RegisterClassW, SW_HIDE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WNDCLASSW, WS_CLIPCHILDREN,
     WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::w;
@@ -34,6 +36,21 @@ pub(super) fn pump() {}
 
 pub(super) fn page_focused() -> bool {
     false
+}
+/// True while a window of this app is in front: the app's own window or the
+/// page's popup. Another program in front means the popup must not stay
+/// painted over it (issue #1435: the page kept covering File Explorer).
+pub(super) fn app_is_in_front() -> bool {
+    // SAFETY: both calls only read the window and process ids.
+    unsafe {
+        let front = GetForegroundWindow();
+        if front.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(front, Some(&mut pid));
+        pid == GetCurrentProcessId()
+    }
 }
 
 pub(super) struct NativeView {
@@ -65,6 +82,21 @@ unsafe extern "system" fn popup_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // A popup that owned the foreground gets this when another program takes
+    // it; the host window is already inactive and receives nothing, so hide
+    // here instead of waiting for a frame that may never come (#1435).
+    if message == WM_ACTIVATE && (wparam.0 & 0xffff) as u32 == WA_INACTIVE {
+        let next = HWND(lparam.0 as *mut c_void);
+        let mut pid = 0u32;
+        if !next.0.is_null() {
+            unsafe { GetWindowThreadProcessId(next, Some(&mut pid)) };
+        }
+        if pid != unsafe { GetCurrentProcessId() } {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+    }
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
@@ -298,6 +330,12 @@ impl NativeView {
         }
     }
 
+    /// Have the next `place` put the popup at the card's current bounds even
+    /// when those bounds match the last ones used: the app's window may have
+    /// moved or changed size without a frame that re-placed it.
+    pub(super) fn invalidate(&mut self) {
+        self.placed = None;
+    }
     /// Hide the popup now; the next `place` shows it again.
     pub(super) fn conceal(&mut self) {
         unsafe {

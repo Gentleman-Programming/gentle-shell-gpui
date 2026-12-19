@@ -2258,6 +2258,36 @@ mod tests {
     }
 
     #[gpui::test]
+    fn browser_occlusion_keeps_page_hidden_while_background(cx: &mut TestAppContext) {
+        let (mut cx, panel, placements) = idle_page(cx);
+        let surface = panel.read_with(&cx, |p, _| p.surface().clone());
+        surface.update(&mut cx, |s, cx| s.set_foreground_hidden(true, cx));
+        cx.run_until_parked();
+        assert!(
+            !placements.get().1,
+            "a program in front needs an invisible placement"
+        );
+        let placed = placements.get().0;
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(100));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert!(
+            placements.get().0 > placed,
+            "a frame drawn while backgrounded re-places the page"
+        );
+        assert!(
+            !placements.get().1,
+            "the page stays hidden while the app is in the background"
+        );
+        surface.update(&mut cx, |s, cx| s.set_foreground_hidden(false, cx));
+        cx.run_until_parked();
+        assert!(
+            placements.get().1,
+            "coming back to the app shows the page again"
+        );
+    }
+    #[gpui::test]
     fn browser_directional_focus(cx: &mut TestAppContext) {
         use super::super::view::tests::{isolated, workspace_window};
         use super::super::{FocusPaneDown, FocusPaneLeft, FocusPaneRight, FocusPaneUp, SplitAxis};
