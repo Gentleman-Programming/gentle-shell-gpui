@@ -48,6 +48,7 @@ pub mod local;
 mod pairing;
 pub mod phone_serve;
 pub mod plain;
+pub mod proxy;
 pub mod relay;
 mod session;
 pub mod ssh;
