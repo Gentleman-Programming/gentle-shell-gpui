@@ -1516,8 +1516,11 @@ mod github_panel_tests {
         let session = cx.update(|_, cx| workspace.read(cx).sessions().pop().unwrap());
         // No panel yet: a matching command must not create one.
         cx.update(|_, cx| {
+            session.update(cx, |session, _| {
+                session.tool_started_for_test("no-panel", "git push")
+            });
             session.update(cx, |session, cx| {
-                session.tool_started_for_test("git push", cx)
+                session.tool_finished_for_test("no-panel", cx)
             });
         });
         assert!(workspace.read_with(&cx, |ws, _| ws.sidebar_github.is_none()));
@@ -1538,29 +1541,47 @@ mod github_panel_tests {
         cx.run_until_parked();
         assert_eq!(refresh_requests(&panel, &cx), 0);
         cx.update(|_, cx| {
-            session.update(cx, |session, cx| {
-                session.tool_started_for_test("git commit -m 'nothing'", cx)
+            session.update(cx, |session, _| {
+                session.tool_started_for_test("c1", "git push origin main")
             });
         });
         assert_eq!(
             refresh_requests(&panel, &cx),
             0,
-            "an unrelated command does not refresh"
+            "starting a matching command does not refresh yet"
         );
         cx.update(|_, cx| {
-            session.update(cx, |session, cx| {
-                session.tool_started_for_test("git push origin main", cx)
-            });
+            session.update(cx, |session, cx| session.tool_finished_for_test("c1", cx));
         });
         assert_eq!(
             refresh_requests(&panel, &cx),
             1,
-            "a matching command refreshes the existing panel"
+            "finishing a matching command refreshes once"
         );
         cx.update(|_, cx| {
-            session.update(cx, |session, cx| {
-                session.tool_started_for_test("gh pr create --fill", cx)
+            session.update(cx, |session, cx| session.tool_finished_for_test("c1", cx));
+        });
+        assert_eq!(
+            refresh_requests(&panel, &cx),
+            1,
+            "a repeated completion does not refresh again"
+        );
+        cx.update(|_, cx| {
+            session.update(cx, |session, _| {
+                session.tool_started_for_test("c2", "git commit -m 'nothing'")
             });
+            session.update(cx, |session, cx| session.tool_finished_for_test("c2", cx));
+        });
+        assert_eq!(
+            refresh_requests(&panel, &cx),
+            1,
+            "an unrelated command does not refresh"
+        );
+        cx.update(|_, cx| {
+            session.update(cx, |session, _| {
+                session.tool_started_for_test("c3", "gh pr create --fill")
+            });
+            session.update(cx, |session, cx| session.tool_finished_for_test("c3", cx));
         });
         assert_eq!(refresh_requests(&panel, &cx), 2);
     }

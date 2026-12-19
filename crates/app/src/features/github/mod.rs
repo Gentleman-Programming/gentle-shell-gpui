@@ -198,7 +198,7 @@ impl GithubView {
         self.reload(cx);
     }
 
-    /// Follow the workspace's sessions: when one starts a `git push` or a
+    /// Follow the workspace's sessions: when one finishes a `git push` or a
     /// `gh` subcommand, refresh this panel. Subscriptions are kept across
     /// dock switches and folder changes.
     pub(crate) fn follow_sessions(

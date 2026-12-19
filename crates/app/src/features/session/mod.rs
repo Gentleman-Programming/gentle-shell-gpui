@@ -293,6 +293,9 @@ pub struct SessionView {
     extension: state::ExtensionUi,
     dialog_input: Entity<TextareaState>,
     activity: state::TurnActivity,
+    /// Shell tool commands in flight, by tool call id, so a GitHub refresh is
+    /// emitted when the command finishes rather than when it starts.
+    shell_commands: HashMap<String, String>,
     agents_panel: AgentsPanel,
     agents_dock: agents::AgentsDockState,
     /// This session's live permission mode (Gentle Shell's `gentle:mode`
@@ -610,6 +613,7 @@ impl SessionView {
             extension: state::ExtensionUi::default(),
             dialog_input,
             activity: state::TurnActivity::default(),
+            shell_commands: HashMap::new(),
             agents_panel: AgentsPanel::default(),
             agents_dock: agents::AgentsDockState::default(),
             mode: None,
