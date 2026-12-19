@@ -284,12 +284,60 @@ pub fn state_text(state: &str) -> Option<(&'static str, &str)> {
         .map(|_| ("session.activity.memory_state.results", count))
 }
 
+/// Which folder of a self-contained Gentle Shell's `runtime` holds the Engram
+/// it keeps for itself (`<prefix>/runtime/engram-<version>`), off the PATH:
+/// from `(folder name, has its binary)` pairs, the newest stable
+/// `engram-X.Y.Z` whose binary is there, compared as numbers. Other folders
+/// (`engram-dev`, `node-*`) are ignored. The caller lists the folder.
+pub fn newest_runtime_engram<'a>(
+    entries: impl IntoIterator<Item = (&'a str, bool)>,
+) -> Option<&'a str> {
+    let mut best: Option<(&'a str, [&'a str; 3])> = None;
+    for (name, has_binary) in entries {
+        let Some(parts) = name
+            .strip_prefix("engram-")
+            .and_then(crate::version::stable_parts)
+        else {
+            continue;
+        };
+        if has_binary && best.is_none_or(|(_, b)| crate::version::is_newer(parts, b)) {
+            best = Some((name, parts));
+        }
+    }
+    best.map(|(name, _)| name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        ContentSection, MemoryTarget, ProjectSummary, SectionKind, parse_observations,
-        parse_projects, parse_sections, recent_page, state_text, status_target,
+        ContentSection, MemoryTarget, ProjectSummary, SectionKind, newest_runtime_engram,
+        parse_observations, parse_projects, parse_sections, recent_page, state_text, status_target,
     };
+
+    /// A self-contained Gentle Shell keeps Engram in `runtime/engram-<v>`
+    /// beside its own Node, off the PATH (issue #1058): the newest stable
+    /// version with a binary wins, compared as numbers.
+    #[test]
+    fn newest_runtime_engram_is_the_newest_stable_one_with_its_binary() {
+        let entries = [
+            ("engram-3.7.2", true),
+            ("node-24.21.0", true),
+            ("engram-3.10.0", true),
+            ("engram-dev", true),
+            ("engram-4.0.0", false),
+            ("engram-3.8", true),
+        ];
+        assert_eq!(newest_runtime_engram(entries), Some("engram-3.10.0"));
+        assert_eq!(
+            newest_runtime_engram([("engram-3.10.0", false), ("engram-3.7.2", true)]),
+            Some("engram-3.7.2")
+        );
+        assert_eq!(
+            newest_runtime_engram([("engram-dev", true), ("node-24.21.0", true)]),
+            None
+        );
+        assert_eq!(newest_runtime_engram([]), None);
+    }
 
     /// `/projects` lists each project with its memory count, most memories
     /// first (ties by name); a project without a name is left out, one
