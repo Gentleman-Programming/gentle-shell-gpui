@@ -1238,7 +1238,7 @@ impl SessionView {
     /// the file shown for it.
     pub(super) fn messages_answered(&mut self, result: Result<Value>) {
         let shown = std::mem::replace(&mut self.backend.preload, Preload::Off);
-        let snapshot_due = self.served.is_some() && self.remote_shown.is_none();
+        let snapshot_due = self.attach_snapshot_due();
         let Some(data) = self.report(result) else {
             if snapshot_due && matches!(shown, Preload::Shown(_)) {
                 self.backend.preload = shown;

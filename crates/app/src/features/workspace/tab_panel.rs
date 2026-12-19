@@ -10,6 +10,19 @@ fn platform_select_modifier(event: &ClickEvent, cx: &App) -> bool {
     event.modifiers().secondary(cx)
 }
 
+/// The navigator presentation a frame draws: the expanded sidebar —
+/// the grouped sections while Group by: Status — the compact rail, or
+/// no vertical panel at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NavigatorPresentation {
+    /// The expanded vertical sidebar.
+    Expanded,
+    /// The compact rail.
+    Rail,
+    /// No vertical navigator on screen.
+    None,
+}
+
 impl Workspace {
     /// The main navigator stays on the left; this button only switches
     /// between the expanded panel and the narrow icon rail. Tabs stay visible.
@@ -22,6 +35,12 @@ impl Workspace {
             return;
         }
         self.cancel_workspace_rename_state(cx);
+        // The expanded panel and the rail walk different orders — the
+        // grouped sections' own and the flat drawn one — so a keyboard
+        // run ([`Workspace::workspace_cycle`]) ends with the switch, as
+        // a fold does: a step would otherwise keep walking the order
+        // the switch took off the screen.
+        self.workspace_cycle = None;
         self.sidebar_compact = compact;
         self.tabs_sidebar_motion.revision += 1;
         self.layout_profiles.current_mut().workspace_visible = !compact;
@@ -33,6 +52,38 @@ impl Workspace {
     /// rail), only in vertical placement.
     pub(super) fn tabs_sidebar_visible(&self) -> bool {
         self.navigation_visible()
+    }
+
+    /// The navigator presentation the next frame draws, from live state —
+    /// not the one the last paint recorded (`TabList::rail_shown`): a
+    /// preset, a compact switch or a window resize changes what draws
+    /// before any frame paints it, and the keyboard shortcuts follow
+    /// what is on screen then ([`Workspace::grouped_keyboard_spaces`]).
+    /// Horizontal tabs draw no panel at all; the width can force the
+    /// compact rail on its own, exactly as
+    /// [`Workspace::render_tab_sidebar`] decides it (the responsive
+    /// layout's effective compact: the setting or the width).
+    pub(super) fn navigator_presentation(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> NavigatorPresentation {
+        if !self.navigation_visible() {
+            return NavigatorPresentation::None;
+        }
+        let scale = f32::from(window.rem_size()) / 16.;
+        let width = f32::from(window.viewport_size().width) / scale;
+        let layout = self
+            .responsive_plan(width, scale, std::time::Instant::now(), cx)
+            .layout;
+        if layout.tabs.0 <= 0. {
+            return NavigatorPresentation::None;
+        }
+        if layout.compact {
+            NavigatorPresentation::Rail
+        } else {
+            NavigatorPresentation::Expanded
+        }
     }
 
     /// Live state for the Configuration screen, which observes the workspace
@@ -68,6 +119,12 @@ impl Workspace {
             return;
         }
         self.cancel_workspace_rename_state(cx);
+        // While grouped, the horizontal strip and the vertical sidebar
+        // walk different orders — the flat drawn one and the sections'
+        // own — so a keyboard run ([`Workspace::workspace_cycle`])
+        // ends with the switch, as a fold does: a step would otherwise
+        // keep walking the order the switch took off the screen.
+        self.workspace_cycle = None;
         let was_open = self.navigation_visible();
         // The existing command to switch to vertical tabs opens the full
         // navigator. Configuration can explicitly request compact tabs.
@@ -1427,6 +1484,18 @@ pub(super) mod tests {
                         next_id: 100,
                         tab_stamps: HashMap::new(),
                         last_stamp: 0,
+                        workspace_order_view: Default::default(),
+                        workspace_order_drawn: Vec::new(),
+                        machine_order_views: HashMap::new(),
+                        grouped_view: Default::default(),
+                        group_sections_drawn: Vec::new(),
+                        group_search_hidden: Vec::new(),
+                        machine_order_drawn: HashMap::new(),
+                        workspace_order_leave_pending: false,
+                        workspace_order_pointer_left_window: false,
+                        workspace_order_hover_swallowed: false,
+                        tab_panel_bounds: None,
+                        workspace_cycle: None,
                         overlay: None,
                         floating_terminal: None,
                         web_shown: Default::default(),
@@ -1455,6 +1524,7 @@ pub(super) mod tests {
                         badge_picker: None,
                         bots: Default::default(),
                         open_menu: None,
+                        machine_launchers_open: Default::default(),
                         workspace_rename: None,
                         tab_selection: None,
                         tab_search: cx.new(|cx| InputState::new(window, cx)),

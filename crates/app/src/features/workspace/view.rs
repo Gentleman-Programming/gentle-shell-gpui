@@ -2,10 +2,13 @@
 
 use super::badge::{Mark, workspace_avatar};
 use super::menu::WorkspaceMenuSource;
+use super::sidebars::Detached;
 use super::tab_panel::TabMenu;
 use super::*;
 use crate::shared::button::ActionButton;
 use crate::shared::language;
+use gentle_core::remote_machines::Placement;
+use gentle_core::workspace_groups::GroupStatus;
 use gpui_kit::component::Selectable as _;
 
 impl Workspace {
@@ -54,29 +57,68 @@ impl Workspace {
         }
     }
 
-    /// What the agents of `space` do. A tab not built yet has no
-    /// panes, so it counts as idle.
-    pub(super) fn space_activity(&self, space: &Space) -> Activity {
+    /// What the agents of workspace `index` do: its tabs' panes and the
+    /// sessions left running in the background that still list under
+    /// it (`detached`, looked up once by the caller). A pane without a
+    /// session of its own — a canvas — carries its floating agent's
+    /// state in no cached flag, so the agent itself is read: what it
+    /// does counts, asleep like any other session staying idle. A tab
+    /// not built yet has no panes, so it counts as idle.
+    pub(super) fn space_activity(&self, index: usize, detached: &[Detached], cx: &App) -> Activity {
         let mut activity = Activity::default();
-        for id in space.tabs.iter().flat_map(|tab| tab.leaves()) {
-            match self.panes.get(&id) {
-                Some(pane) if pane.needs_you => activity.needs_you += 1,
-                Some(pane) if pane.running => activity.working += 1,
-                _ => {}
+        if let Some(space) = self.spaces.get(index) {
+            for id in space.tabs.iter().flat_map(|tab| tab.leaves()) {
+                match self.panes.get(&id) {
+                    Some(pane) if pane.needs_you => activity.needs_you += 1,
+                    Some(pane) if pane.running => activity.working += 1,
+                    // A canvas pane holds no session of its own, so the
+                    // flags above never carry its floating agent: read
+                    // the agent, asleep staying idle.
+                    Some(pane) if pane.session.is_none() => {
+                        if let Some(agent) = self.pane_agent(id, cx) {
+                            let agent = agent.read(cx);
+                            if !agent.listed_asleep(cx) {
+                                if agent.needs_you() {
+                                    activity.needs_you += 1;
+                                } else if agent.is_running() {
+                                    activity.working += 1;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // A session left running in the background — its tab closed,
+        // its detached row still listing under the workspace — is still
+        // the workspace's agent: what it does counts, wherever it draws.
+        for session in detached
+            .iter()
+            .filter(|session| session.placement == Placement::Workspace(index))
+        {
+            match GroupStatus::of_session(session.status.as_ref().map(|status| status.tone)) {
+                GroupStatus::NeedsYou => activity.needs_you += 1,
+                GroupStatus::Working => activity.working += 1,
+                GroupStatus::Idle => {}
             }
         }
         activity
     }
 
     /// What the agents of the other workspaces do, for the workspace chip.
-    fn elsewhere_activity(&self) -> Activity {
+    fn elsewhere_activity(&self, cx: &App) -> Activity {
+        let detached = self.detached_sessions(cx);
         let mut total = Activity::default();
-        for (index, space) in self.spaces.iter().enumerate() {
-            if index != self.current {
-                let activity = self.space_activity(space);
-                total.working += activity.working;
-                total.needs_you += activity.needs_you;
-            }
+        for (index, _) in self
+            .spaces
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != self.current)
+        {
+            let activity = self.space_activity(index, &detached, cx);
+            total.working += activity.working;
+            total.needs_you += activity.needs_you;
         }
         total
     }
@@ -96,7 +138,7 @@ impl Workspace {
             |space| space.name.clone(),
         );
         // Agents in the other workspaces: a dot here, details in the switcher.
-        let elsewhere = self.elsewhere_activity();
+        let elsewhere = self.elsewhere_activity(cx);
         let (tip, dot) = if elsewhere.needs_you > 0 {
             (
                 language::text(cx, "workspace.chip.needs_you"),
@@ -1341,6 +1383,18 @@ pub(super) mod tests {
                     next_id: 0,
                     tab_stamps: HashMap::new(),
                     last_stamp: 0,
+                    workspace_order_view: Default::default(),
+                    workspace_order_drawn: Vec::new(),
+                    machine_order_views: HashMap::new(),
+                    grouped_view: Default::default(),
+                    group_sections_drawn: Vec::new(),
+                    group_search_hidden: Vec::new(),
+                    machine_order_drawn: HashMap::new(),
+                    workspace_order_leave_pending: false,
+                    workspace_order_pointer_left_window: false,
+                    workspace_order_hover_swallowed: false,
+                    tab_panel_bounds: None,
+                    workspace_cycle: None,
                     overlay: None,
                     floating_terminal: None,
                     web_shown: Default::default(),
@@ -1368,6 +1422,7 @@ pub(super) mod tests {
                     badge_picker: None,
                     bots: Default::default(),
                     open_menu: None,
+                    machine_launchers_open: Default::default(),
                     workspace_rename: None,
                     tab_selection: None,
                     tab_search: cx.new(|cx| InputState::new(window, cx)),
@@ -2528,6 +2583,18 @@ exec /bin/cat >/dev/null
                         next_id: 1,
                         tab_stamps: HashMap::new(),
                         last_stamp: 0,
+                        workspace_order_view: Default::default(),
+                        workspace_order_drawn: Vec::new(),
+                        machine_order_views: HashMap::new(),
+                        grouped_view: Default::default(),
+                        group_sections_drawn: Vec::new(),
+                        group_search_hidden: Vec::new(),
+                        machine_order_drawn: HashMap::new(),
+                        workspace_order_leave_pending: false,
+                        workspace_order_pointer_left_window: false,
+                        workspace_order_hover_swallowed: false,
+                        tab_panel_bounds: None,
+                        workspace_cycle: None,
                         overlay: None,
                         floating_terminal: None,
                         web_shown: Default::default(),
@@ -2551,6 +2618,7 @@ exec /bin/cat >/dev/null
                         badge_picker: None,
                         bots: Default::default(),
                         open_menu: None,
+                        machine_launchers_open: Default::default(),
                         workspace_rename: None,
                         tab_selection: None,
                         tab_search: cx.new(|cx| InputState::new(window, cx)),

@@ -39,7 +39,7 @@ use crate::features::usage::{UsageEvent, UsageView};
 use crate::features::welcome::{WelcomeEvent, WelcomeView};
 use crate::features::workspaces::{
     self, Badge, LayoutPreset, LayoutProfiles, LayoutTool, SavedPane, SavedState, SavedTab,
-    SavedWorkspace, TabLayout, ToolPlacement,
+    SavedWorkspace, TabLayout, ToolPlacement, WorkspaceId,
 };
 use crate::shared::language;
 use crate::shared::pane::{
@@ -75,9 +75,12 @@ mod spaces;
 mod stages;
 pub(crate) mod tab_order;
 mod tab_panel;
+use tab_panel::NavigatorPresentation;
 mod tabs;
 mod view;
 mod which_key;
+pub(crate) mod workspace_group;
+pub(crate) mod workspace_order;
 #[cfg(test)]
 pub(crate) use view::tests::isolated as isolate_test_homes;
 #[cfg(all(test, unix))]
@@ -435,18 +438,12 @@ impl Tab {
     }
 }
 
-/// A per-space identity that survives reordering and renaming while the app
-/// runs; tabs, panes and menus that look a workspace up later compare it.
-static NEXT_SPACE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-fn next_space_id() -> u64 {
-    NEXT_SPACE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
-
 /// One named workspace.
 struct Space {
-    /// Stable while the app runs, across reorder and rename; not saved.
-    id: u64,
+    /// The workspace's stable identity ([`WorkspaceId`]): never changed by
+    /// a rename, never shared, so the freeze and the switcher's rows key a
+    /// workspace by it rather than by its name.
+    id: WorkspaceId,
     name: String,
     root: PathBuf,
     last_active: u64,
@@ -459,13 +456,15 @@ struct Space {
     badge: Badge,
     /// Whether this workspace's sessions are visible in the sidebar.
     sidebar_expanded: bool,
+    /// When the workspace was created (ms), for the workspace order.
+    opened: u64,
     project_group: Option<String>,
 }
 
 impl Space {
     fn new(name: String, root: PathBuf) -> Self {
         Self {
-            id: next_space_id(),
+            id: workspaces::fresh_workspace_id(),
             name,
             root,
             last_active: workspaces::now(),
@@ -474,6 +473,7 @@ impl Space {
             previous: None,
             badge: Badge::default(),
             sidebar_expanded: true,
+            opened: workspaces::now_ms(),
             project_group: None,
         }
     }
@@ -537,10 +537,15 @@ struct TabDrag {
 }
 
 /// Dragged by a workspace row in the vertical sidebar: dropped on another
-/// workspace row it reorders the workspaces.
+/// workspace row it reorders the workspaces. It carries the workspace's
+/// id, not its index: workspaces can change while the drag runs (one
+/// removed through the CLI behind it, without a repaint since), and the
+/// index the drag began with can belong to another workspace by the
+/// drop — the drop resolves both its own id and the target row's
+/// against the live list and cancels when either is gone.
 #[derive(Clone)]
 struct WorkspaceDrag {
-    index: usize,
+    id: WorkspaceId,
     name: SharedString,
 }
 
@@ -640,6 +645,21 @@ pub struct Workspace {
     /// A right-click context menu owned by the workspace so its open state
     /// can suppress tooltips and hide native web views under it.
     open_menu: Option<OpenMenu>,
+    /// The machine rows' new-session launcher popovers that are open, by
+    /// their machine's fingerprint: owned by their buttons, not the
+    /// workspace — but each occludes the sidebar just the same, so the
+    /// freeze check counts any of them
+    /// ([`Workspace::workspace_order_hover`]) and tooltips wait while
+    /// one is open. One entry per launcher, never one shared flag:
+    /// opening B's + while A's popover is open closes A's only after
+    /// B's announced itself open, so the closing write must not land on
+    /// the opening one's. A launcher whose trigger stopped drawing —
+    /// its machine disconnected, its row left the list — can no longer
+    /// announce its own close (the popover's state lives with its
+    /// trigger and a collected state just drops), so the set is
+    /// retained against the launchers the sidebar draws each frame
+    /// ([`Workspace::retain_machine_launchers`]).
+    machine_launchers_open: std::collections::HashSet<String>,
     /// Inline rename of a workspace, with the place it started (chip, header
     /// or sidebar row) so the text field draws there.
     workspace_rename: Option<WorkspaceRename>,
@@ -736,6 +756,124 @@ pub struct Workspace {
     tab_stamps: HashMap<usize, workspaces::TabStamps>,
     /// The latest stamp given, so the next is always later.
     last_stamp: u64,
+    /// The order the workspaces are drawn in, frozen by each workspace's
+    /// saved id while the pointer is over the sidebar
+    /// ([`workspace_order`]).
+    workspace_order_view: gentle_core::workspaces::FrozenOrder<WorkspaceId>,
+    /// The order each other machine's sessions are drawn in, frozen by
+    /// session id the same way, by machine fingerprint
+    /// ([`workspace_order`]).
+    machine_order_views: HashMap<String, workspace_order::MachineOrderView>,
+    /// The grouped sections the sidebar draws while Group by is Status,
+    /// frozen by workspace id the same way ([`workspace_group`]).
+    grouped_view: gentle_core::workspace_groups::FrozenSections,
+    /// The sections the sidebar last painted, as each workspace's id
+    /// beside the section it painted in — noted only as the sidebar
+    /// renders the grouped sections
+    /// ([`workspace_group::Workspace::note_group_sections_drawn`]),
+    /// never on a read outside that render, and dropped by every frame
+    /// that draws none (the compact rail, horizontal tabs, a hidden
+    /// navigator, Group by: None) — so the grouped freeze on entry holds
+    /// what is on screen, not the fresh sections a status change after
+    /// the last paint has already moved ([`workspace_group`]); a leave
+    /// and a re-entry between frames freezes the painted sections, and
+    /// the leave's own repaint records the fresh ones. Empty until the
+    /// first paint: entry then freezes the fresh sections, which is
+    /// what would draw.
+    group_sections_drawn: Vec<gentle_core::workspace_groups::FrozenSpace>,
+    /// The workspaces the sidebar's search hid at the last paint, as
+    /// their ids — recorded as the sidebar renders the grouped sections
+    /// ([`workspace_group::Workspace::note_group_sections_drawn`] notes
+    /// their rows with it), cleared when no search runs and by every
+    /// frame that draws none. A hidden row's noted status is not one
+    /// the sidebar showed while the search ran, so the grouped freeze's
+    /// entry replaces it with the live one
+    /// ([`workspace_group::Workspace::grouped_painted`]) — only the
+    /// hidden rows', never a drawn row's painted place.
+    group_search_hidden: Vec<WorkspaceId>,
+    /// The order each other machine's session rows last painted, as
+    /// their session ids, by machine fingerprint — noted only as the
+    /// sidebar renders their machine rows
+    /// ([`workspace_order::Workspace::note_machine_order_drawn`]),
+    /// never on a read outside that render (the chip's machine lists)
+    /// — and dropped by every frame that draws no machine rows (the
+    /// compact rail, horizontal tabs, a hidden navigator), by every
+    /// machine whose session rows that frame drew none of — one the
+    /// sidebar no longer lists, one a search hides, one whose sessions
+    /// a search leaves unmatched — and by every order setting
+    /// change — so the freeze on entry holds what is on screen, not a
+    /// fresh order a session list that arrived after the last paint
+    /// has already moved ([`workspace_order`]); a leave and a re-entry
+    /// between frames freezes the painted order. Only a sorted order
+    /// notes it, and Manual's paints are never a freeze's seed either:
+    /// a machine's first paint under the pointer then seeds the freeze
+    /// from the fresh order, which is what would draw.
+    machine_order_drawn: HashMap<String, Vec<String>>,
+    /// The order the sidebar last painted, as each workspace's id — noted
+    /// as the workspace renders it, never on a hover or drag transition
+    /// before its paint — so the freeze on entry holds what is on
+    /// screen, not a fresh order a change after the last paint has
+    /// already moved ([`workspace_order`]); a leave and a re-entry
+    /// between frames freezes the painted order, and the leave's own
+    /// repaint records the fresh one. Empty until the first paint: entry
+    /// then freezes the fresh order, which is what would draw — and from
+    /// a setting change until the paint after it, which drops the seed
+    /// the previous setting painted ([
+    /// `Workspace::workspace_order_changed`]), so an entry before that
+    /// paint freezes the new setting's order.
+    workspace_order_drawn: Vec<WorkspaceId>,
+    /// A leave a sidebar popup's occlusion reported and the hover handler
+    /// held back instead of ending the freeze ([
+    /// `Workspace::workspace_order_hover`]); settled when the last popup
+    /// closes ([`Workspace::workspace_order_popups_closed`]) or the
+    /// panel stops being drawn.
+    workspace_order_leave_pending: bool,
+    /// The pointer left the window while the panel still drew under it:
+    /// gpui keeps the last in-window position after the exit and
+    /// re-hit-tests it at every paint, so the panel would report itself
+    /// hovered — and a held leave settle as inside — while the pointer
+    /// is really in another window. Cleared by the next mouse move
+    /// within the window
+    /// ([`Workspace::workspace_order_pointer_moved`]).
+    workspace_order_pointer_left_window: bool,
+    /// A repaint reported the panel hovered while the pointer was really
+    /// outside the window and the report was ignored
+    /// ([`Workspace::workspace_order_hover`]): gpui's own hover state
+    /// flipped with it, so the pointer's return may never report an
+    /// entry. A mouse move over the panel engages the freeze itself, as
+    /// that swallowed entry would have.
+    workspace_order_hover_swallowed: bool,
+    /// Where the vertical tab panel last drew, so a popup's close can
+    /// settle a held leave against where the pointer really is (fresh
+    /// from the panel's canvas each frame it draws; stale and unused
+    /// the moment it stops, which releases the freeze anyway).
+    tab_panel_bounds: Option<Bounds<Pixels>>,
+    /// The order a run of Next / Previous workspace is walking, with
+    /// the drawn section each of its rows sits in — captured when the
+    /// run began, every step keeping that capture — and
+    /// the sidebar query and the navigator presentation it began
+    /// under: a visit updates the stamps the sorted orders read, so
+    /// each step would otherwise re-sort the list under itself
+    /// ([`Workspace::step_workspace`]). The sections are captured
+    /// because an unchanged row set does not promise an unchanged
+    /// grouped order: a row's agents changing state moves it between
+    /// sections, and with it the order the sections draw. Any other
+    /// switch, a change in the workspace list, in the order setting
+    /// or in any tab's activity (a message sent or a reply finishing
+    /// anywhere) ends the run — and so does a change in the sidebar
+    /// query or in the navigator presentation, decided at the step
+    /// from the live query and the live presentation
+    /// ([`Workspace::step_workspace`]), or at the paint of a
+    /// different presentation — a run born under a panel ends at the
+    /// panel-less frame too
+    /// ([`Workspace::workspace_order_panel_gone`]). `None` outside a
+    /// run.
+    workspace_cycle: Option<(
+        Vec<usize>,
+        workspace_group::CapturedSections,
+        String,
+        NavigatorPresentation,
+    )>,
 }
 
 impl EventEmitter<WorkspaceEvent> for Workspace {}
@@ -773,7 +911,7 @@ impl Workspace {
             .map(|w| {
                 restored.push((w.tabs, w.active_tab));
                 Space {
-                    id: next_space_id(),
+                    id: w.id,
                     name: w.name,
                     root: w.root,
                     last_active: w.last_active,
@@ -782,6 +920,7 @@ impl Workspace {
                     previous: None,
                     badge: w.badge,
                     sidebar_expanded: w.sidebar_expanded,
+                    opened: w.opened,
                     project_group: w.project_group,
                 }
             })
@@ -818,6 +957,20 @@ impl Workspace {
             cx.observe_global::<crate::features::hydration::Hydration>(|_, cx| cx.notify()),
             // The tab order chosen in Configuration redraws the tab lists.
             cx.observe_global::<tab_order::Choice>(|_, cx| cx.notify()),
+            // The workspace order chosen in Configuration (or a drag that
+            // went back to Manual) redraws the workspace lists, at once even
+            // under the pointer.
+            cx.observe_global::<workspace_order::Choice>(|this, cx| {
+                this.workspace_order_changed(cx)
+            }),
+            // The group-by choice redraws the sidebar the same way: the
+            // sections take the workspaces the statuses give, and the
+            // always-notify of `workspace_order_changed` covers it — a
+            // keyboard cycle's captured order describes the setting it
+            // began under, so the change ends the run.
+            cx.observe_global::<workspace_group::Choice>(|this, cx| {
+                this.workspace_order_changed(cx);
+            }),
             // A language chosen later is read again where the tab bar kept what
             // it last read (a title, a brief, the tab search's prompt): the
             // title poll would get to the titles a second later, and the
@@ -881,6 +1034,18 @@ impl Workspace {
             next_id: 0,
             tab_stamps: HashMap::new(),
             last_stamp: 0,
+            workspace_order_view: Default::default(),
+            workspace_order_drawn: Vec::new(),
+            machine_order_views: HashMap::new(),
+            grouped_view: Default::default(),
+            group_sections_drawn: Vec::new(),
+            group_search_hidden: Vec::new(),
+            machine_order_drawn: HashMap::new(),
+            workspace_order_leave_pending: false,
+            workspace_order_pointer_left_window: false,
+            workspace_order_hover_swallowed: false,
+            tab_panel_bounds: None,
+            workspace_cycle: None,
             overlay: None,
             floating_terminal: None,
             web_shown: Default::default(),
@@ -908,6 +1073,7 @@ impl Workspace {
             badge_picker: None,
             bots: Default::default(),
             open_menu: None,
+            machine_launchers_open: Default::default(),
             workspace_rename: None,
             tab_selection: None,
             tab_search,

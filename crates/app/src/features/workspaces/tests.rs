@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 
-use super::store::{load_from, save_to};
+use super::store::{backfill_ids, backfill_ids_in, backfill_ids_with, load_from, save_to};
 use super::{
-    Badge, BadgeColor, BadgeIcon, ProjectGroupStyle, SavedPane, SavedState, SavedTab,
-    SavedWorkspace, TabLayout, TabStamps, VERSION,
+    Badge, BadgeColor, BadgeIcon, ID_CEILING, ProjectGroupStyle, SavedPane, SavedState, SavedTab,
+    SavedWorkspace, TabLayout, TabStamps, VERSION, fresh_workspace_id, fresh_workspace_id_in,
 };
 use crate::shared::pane::{PaneKind, PaneTree, SplitAxis};
 
@@ -37,6 +37,7 @@ fn sample() -> SavedState {
         current: 1,
         workspaces: vec![
             SavedWorkspace {
+                id: 1,
                 name: "Default".into(),
                 root: PathBuf::from("/tmp"),
                 tabs: vec![SavedTab {
@@ -49,9 +50,11 @@ fn sample() -> SavedState {
                 last_active: 10,
                 badge: Badge::default(),
                 sidebar_expanded: true,
+                opened: 0,
                 project_group: None,
             },
             SavedWorkspace {
+                id: 2,
                 name: "project".into(),
                 root: PathBuf::from("/tmp/project"),
                 tabs: vec![SavedTab {
@@ -78,6 +81,7 @@ fn sample() -> SavedState {
                     icon: Some(BadgeIcon::Rocket),
                     color: Some(BadgeColor::Teal),
                 },
+                opened: 20,
             },
         ],
         sidebar: false,
@@ -173,6 +177,8 @@ fn json_round_trip() {
     assert!(!json.contains("\"path\":null"));
     let minimal: SavedState =
         serde_json::from_str(r#"{"workspaces":[{"name":"x","root":"/x"}]}"#).unwrap();
+    // A file from before ids existed loads, with none.
+    assert_eq!(minimal.workspaces[0].id, 0);
     assert_eq!(minimal.workspaces[0].tabs.len(), 0);
     assert_eq!(minimal.current, 0);
     // A file from before the sidebar was saved keeps it showing.
@@ -218,6 +224,261 @@ fn json_round_trip() {
     assert_eq!(old.tabs_sidebar_width, 260.);
     assert_eq!(old.files_sidebar_width, 260.);
     assert_eq!(SavedState::default().sidebar, minimal.sidebar);
+}
+
+/// Each workspace's id round-trips through the file, and a file from
+/// before ids existed — every workspace without one — gets them
+/// backfilled on load: each distinct, never 0, and kept from then on.
+#[test]
+fn workspace_ids_round_trip_and_backfill() {
+    let state = sample();
+    let json = serde_json::to_value(&state).unwrap();
+    assert_eq!(json["workspaces"][0]["id"], 1);
+    let back: SavedState = serde_json::from_value(json).unwrap();
+    assert_eq!(back, state, "the ids round-trip");
+    // A file saved before ids existed: none anywhere, duplicates included.
+    let mut legacy = serde_json::to_value(&state).unwrap();
+    for workspace in legacy["workspaces"].as_array_mut().unwrap() {
+        workspace.as_object_mut().unwrap().remove("id");
+    }
+    let mut loaded: SavedState = serde_json::from_value(legacy).unwrap();
+    assert!(loaded.workspaces.iter().all(|w| w.id == 0));
+    backfill_ids(&mut loaded);
+    let ids: Vec<_> = loaded.workspaces.iter().map(|w| w.id).collect();
+    assert!(ids.iter().all(|id| *id != 0), "each workspace gets one");
+    let distinct: std::collections::HashSet<_> = ids.iter().collect();
+    assert_eq!(distinct.len(), ids.len(), "no two workspaces share an id");
+    // A second load changes nothing: saved ids stay as they were.
+    let before = ids.clone();
+    backfill_ids(&mut loaded);
+    assert_eq!(
+        loaded.workspaces.iter().map(|w| w.id).collect::<Vec<_>>(),
+        before
+    );
+    // Two made one after the other never collide, a coarse clock included.
+    assert_ne!(fresh_workspace_id(), fresh_workspace_id());
+    // A hand-edited file that repeats another workspace's id (a
+    // copy-pasted entry): the first keeps it, the duplicate gets a
+    // fresh one, and none stays shared.
+    let mut hand_edited: SavedState = serde_json::from_value(serde_json::json!({
+        "workspaces": [
+            {"id": 7, "name": "A", "root": "/a"},
+            {"id": 7, "name": "A", "root": "/b"},
+            {"id": 0, "name": "B", "root": "/c"}
+        ]
+    }))
+    .unwrap();
+    backfill_ids(&mut hand_edited);
+    let ids: Vec<_> = hand_edited.workspaces.iter().map(|w| w.id).collect();
+    assert_eq!(ids[0], 7, "the first of the duplicates keeps its id");
+    assert!(ids.iter().all(|id| *id != 0), "the id-less one gets one");
+    let distinct: std::collections::HashSet<_> = ids.iter().collect();
+    assert_eq!(distinct.len(), ids.len(), "no two workspaces share an id");
+}
+
+/// A fresh id the generator hands out may collide with one the file
+/// already holds (or with 0): the backfill reserves every existing
+/// nonzero id before making any and keeps generating until it lands on
+/// one nobody has. The generator is injected here, so the collision is
+/// forced and deterministic instead of waiting for the clock.
+#[test]
+fn backfilled_ids_outgrow_collisions_with_the_file() {
+    let mut state: SavedState = serde_json::from_value(serde_json::json!({
+        "workspaces": [
+            {"id": 7, "name": "A", "root": "/a"},
+            {"id": 7, "name": "A", "root": "/b"},
+            {"id": 0, "name": "B", "root": "/c"}
+        ]
+    }))
+    .unwrap();
+    let mut calls = 0;
+    backfill_ids_with(&mut state, move || {
+        calls += 1;
+        match calls {
+            1..=4 => 7, // the file's own id, again and again
+            5 => 0,     // never a valid id either
+            _ => 100 + calls,
+        }
+    });
+    let ids: Vec<_> = state.workspaces.iter().map(|w| w.id).collect();
+    assert_eq!(ids[0], 7, "the first of the duplicates keeps hers");
+    assert!(ids.iter().all(|id| *id != 0));
+    let distinct: std::collections::HashSet<_> = ids.iter().collect();
+    assert_eq!(distinct.len(), ids.len(), "no two workspaces share an id");
+    assert!(
+        ids[1..].iter().all(|id| *id > 7),
+        "the replacements outgrew the collisions"
+    );
+}
+
+/// An id past the ceiling (`u64::MAX` in a hand-edited file) is read
+/// like a missing one: re-issued on load and never reserved. Before, the
+/// backfill kept and reserved it, and every id after saturated to it,
+/// so every workspace created after the load shared one id; the
+/// re-issued id and two fresh ones are three distinct ids now.
+#[test]
+fn an_id_past_the_ceiling_is_reissued_not_reserved() {
+    let mut state: SavedState = serde_json::from_value(serde_json::json!({
+        "workspaces": [{"id": u64::MAX, "name": "A", "root": "/a"}]
+    }))
+    .unwrap();
+    backfill_ids(&mut state);
+    let mut ids: Vec<_> = state.workspaces.iter().map(|w| w.id).collect();
+    assert!(
+        ids.iter().all(|id| *id != u64::MAX),
+        "the hand-edited id is re-issued"
+    );
+    // Two workspaces created after the load.
+    ids.push(fresh_workspace_id());
+    ids.push(fresh_workspace_id());
+    let distinct: std::collections::HashSet<_> = ids.iter().collect();
+    assert_eq!(distinct.len(), ids.len(), "no two workspaces share an id");
+}
+
+/// The clock stepping back never makes the allocator reuse an id (a
+/// counter added to wall-clock nanoseconds: 1000 + 0 and 999 + 1 are
+/// both 1000), and never lands a fresh one on an id the loaded file
+/// holds. Every id is past the last one the counter issued, and the
+/// loader lifts that last one past every id it reads. The counter and
+/// the clock are the test's own, so none of this depends on the ids
+/// other tests issue or the order they run in.
+#[test]
+fn fresh_ids_survive_a_clock_rolling_back() {
+    use std::cell::Cell;
+    use std::sync::atomic::AtomicU64;
+
+    // Past the rollback below, so nothing underflows; far below the
+    // ceiling, where a real clock sits.
+    let base = 3_000_000_000u64;
+    let counter = AtomicU64::new(0);
+    let clock = Cell::new(base);
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        ids.push(fresh_workspace_id_in(&counter, || clock.get()));
+    }
+    clock.set(base - 1); // the clock steps back over every id above
+    for _ in 0..3 {
+        ids.push(fresh_workspace_id_in(&counter, || clock.get()));
+    }
+    for pair in ids.windows(2) {
+        assert!(pair[0] < pair[1], "ids keep increasing: {ids:?}");
+    }
+    let distinct: std::collections::HashSet<_> = ids.iter().collect();
+    assert_eq!(distinct.len(), ids.len(), "no id is reused");
+
+    // A loaded file's id, ahead of everything issued, and a clock that
+    // then rolls back over it: the loader keeps the next fresh id past
+    // it, so a new workspace never takes a loaded one's place.
+    let loaded = base + 5_000_000_000;
+    let mut state: SavedState = serde_json::from_value(serde_json::json!({
+        "workspaces": [{"id": loaded, "name": "A", "root": "/a"}]
+    }))
+    .unwrap();
+    backfill_ids_in(&mut state, &counter, || clock.get()); // the loader reads the saved ids
+    clock.set(base - 2_000_000_000);
+    let after = fresh_workspace_id_in(&counter, || clock.get());
+    assert!(after > loaded, "a fresh id never lands on a loaded one");
+    assert!(ids.last().unwrap() < &after, "ids keep increasing");
+}
+
+/// A system clock set past the year 2262 (2300, say) reads at or
+/// above the ceiling, where no id is real: every id the allocator
+/// handed the backfill would be one the loader rejects, and the
+/// backfill would never finish starting up. The allocator clamps the
+/// reading back into the real range, so a legacy file still loads:
+/// every id comes out real, distinct, and past the ones already made.
+#[test]
+fn a_clock_past_the_ceiling_still_backfills_legacy_ids() {
+    use std::sync::atomic::AtomicU64;
+
+    let mut state: SavedState = serde_json::from_value(serde_json::json!({
+        "workspaces": [
+            {"name": "A", "root": "/a"},
+            {"name": "B", "root": "/b"},
+            {"name": "C", "root": "/c"}
+        ]
+    }))
+    .unwrap();
+    let counter = AtomicU64::new(0);
+    backfill_ids_in(&mut state, &counter, || u64::MAX - 1);
+    let mut ids: Vec<_> = state.workspaces.iter().map(|w| w.id).collect();
+    assert!(
+        ids.iter().all(|id| *id != 0 && *id < ID_CEILING),
+        "every backfilled id is real: {ids:?}"
+    );
+    let distinct: std::collections::HashSet<_> = ids.iter().collect();
+    assert_eq!(distinct.len(), ids.len(), "no two workspaces share an id");
+    // The counter ends inside the real range too, so the next id —
+    // a workspace created under the same stuck clock — is real as well.
+    ids.push(fresh_workspace_id_in(&counter, || u64::MAX - 1));
+    assert!(
+        *ids.last().unwrap() < ID_CEILING,
+        "a fresh id is real too: {ids:?}"
+    );
+    let distinct: std::collections::HashSet<_> = ids.iter().collect();
+    assert_eq!(distinct.len(), ids.len(), "no id is re-issued: {ids:?}");
+}
+
+/// A hand-edited id at the ceiling (the top of the real range) used to
+/// pin the counter there, and the exhaustion wrap then reset it to the
+/// clock's id — re-issuing the id the backfill had just handed the
+/// legacy workspace. An id at or above the ceiling is never reserved,
+/// and there is no wrap: ids this process loaded or issued are never
+/// re-issued, so the backfill, the ceiling id's replacement and a
+/// workspace created after are all distinct.
+#[test]
+fn backfill_a_ceiling_id_and_creation_stay_distinct() {
+    use std::cell::Cell;
+    use std::sync::atomic::AtomicU64;
+
+    let clock = Cell::new(1_000u64);
+    let counter = AtomicU64::new(0);
+    let mut state: SavedState = serde_json::from_value(serde_json::json!({
+        "workspaces": [
+            {"name": "legacy", "root": "/a"},
+            {"id": ID_CEILING, "name": "B", "root": "/b"}
+        ]
+    }))
+    .unwrap();
+    backfill_ids_in(&mut state, &counter, || clock.get());
+    let mut ids: Vec<_> = state.workspaces.iter().map(|w| w.id).collect();
+    assert!(
+        ids.iter().all(|id| *id != 0 && *id < ID_CEILING),
+        "the ceiling id is re-issued as a real one: {ids:?}"
+    );
+    ids.push(fresh_workspace_id_in(&counter, || clock.get()));
+    let distinct: std::collections::HashSet<_> = ids.iter().collect();
+    assert_eq!(distinct.len(), ids.len(), "no id is re-issued: {ids:?}");
+}
+
+/// The ceiling id and a clock-valued id in one file: the ceiling id
+/// used to pin the counter and the wrap reset it to the clock, so a
+/// workspace created after the clock-valued one was deleted took its
+/// id back — and two workspaces shared an identity. Now neither comes
+/// back: the new workspace's id equals neither the ceiling id nor the
+/// deleted one's.
+#[test]
+fn a_ceiling_id_and_a_clock_valued_id_are_never_reissued() {
+    use std::cell::Cell;
+    use std::sync::atomic::AtomicU64;
+
+    let clock = Cell::new(1_000u64);
+    let counter = AtomicU64::new(0);
+    let mut state: SavedState = serde_json::from_value(serde_json::json!({
+        "workspaces": [
+            {"id": ID_CEILING, "name": "A", "root": "/a"},
+            {"id": 1_000, "name": "B", "root": "/b"}
+        ]
+    }))
+    .unwrap();
+    backfill_ids_in(&mut state, &counter, || clock.get());
+    state.workspaces.remove(1); // the clock-valued id's workspace goes
+    let created = fresh_workspace_id_in(&counter, || clock.get());
+    assert_ne!(created, ID_CEILING, "the ceiling id is never re-issued");
+    assert_ne!(
+        created, 1_000,
+        "the deleted workspace's id is never re-issued"
+    );
 }
 
 #[test]
@@ -439,4 +700,162 @@ fn tab_stamps_round_trip_and_are_optional() {
     let back: SavedState = serde_json::from_value(json).unwrap();
     assert_eq!(back.workspaces, state.workspaces);
     assert!(back.workspaces[1].tabs[0].stamps.is_unset());
+}
+
+/// An explicit `null` in `id` or `opened` (a hand-edited file) reads
+/// like a missing key: serde's `default` covers only absence, so
+/// before it failed the whole file — copied aside as unreadable, the
+/// app starting empty. The null id goes through the backfill, the
+/// null opened comes back unset, and valid numbers stay.
+#[test]
+fn null_ids_and_opened_stamps_read_like_missing_ones() {
+    // A failed earlier run could leave this dir behind (with the copied
+    // aside `workspaces.json.unreadable`), so the name is unique per run
+    // and the dir goes even when an assert fails.
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "gentle-ws-null-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _scratch = Scratch(dir.clone());
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("workspaces.json");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        &path,
+        serde_json::json!({
+            "workspaces": [
+                {"id": null, "name": "A", "root": "/a", "opened": 7},
+                {"id": 5, "name": "B", "root": "/b", "opened": null}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut state = load_from(&path).expect("loads despite the null fields");
+    assert!(!dir.join("workspaces.json.unreadable").exists());
+    assert_eq!(state.workspaces[0].opened, 7, "a valid opened stays");
+    assert_eq!(
+        state.workspaces[1].opened, 0,
+        "a null opened comes back unset"
+    );
+    assert_eq!(state.workspaces[0].id, 0, "a null id reads as missing");
+    backfill_ids(&mut state);
+    assert_eq!(state.workspaces[1].id, 5, "a valid id stays");
+    assert_ne!(state.workspaces[0].id, 0, "the null id is backfilled");
+    assert_ne!(state.workspaces[0].id, 5, "the backfilled id is unique");
+}
+
+/// A malformed `id` or `opened` (a string, a negative number, a
+/// float — a hand-edited file, or one a tool rewrote large ids as
+/// floats in) reads like a missing key, as it did before the fields
+/// existed as unknown ones: once this build knew them, a value that
+/// wasn't a number failed the whole file — copied aside as unreadable,
+/// the app starting empty. Every workspace loads: the malformed ids go
+/// through the backfill, the malformed opened stamps come back unset,
+/// and valid numbers stay.
+#[test]
+fn malformed_ids_and_opened_stamps_read_like_missing_ones() {
+    // A failed earlier run could leave this dir behind (with the copied
+    // aside `workspaces.json.unreadable`), so the name is unique per run
+    // and the dir goes even when an assert fails.
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "gentle-ws-malformed-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _scratch = Scratch(dir.clone());
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("workspaces.json");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        &path,
+        serde_json::json!({
+            "workspaces": [
+                {"id": "project-a", "name": "A", "root": "/a", "opened": 7},
+                {"id": 5, "name": "B", "root": "/b", "opened": -1},
+                {"id": 1.76e18, "name": "C", "root": "/c", "opened": 1.5},
+                {"id": {}, "name": "D", "root": "/d"}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut state = load_from(&path).expect("loads despite the malformed fields");
+    assert!(!dir.join("workspaces.json.unreadable").exists());
+    assert_eq!(state.workspaces.len(), 4, "every workspace loads");
+    assert_eq!(state.workspaces[0].opened, 7, "a valid opened stays");
+    assert_eq!(
+        state.workspaces[1].opened, 0,
+        "a negative opened reads as unset"
+    );
+    assert_eq!(
+        state.workspaces[2].opened, 0,
+        "a float opened reads as unset"
+    );
+    assert_eq!(
+        state.workspaces[3].opened, 0,
+        "a missing opened reads as unset"
+    );
+    assert_eq!(state.workspaces[1].id, 5, "a valid id stays");
+    for (at, workspace) in state.workspaces.iter().enumerate() {
+        if at != 1 {
+            assert_eq!(workspace.id, 0, "a malformed id reads as missing");
+        }
+    }
+    backfill_ids(&mut state);
+    let ids: Vec<u64> = state
+        .workspaces
+        .iter()
+        .map(|workspace| workspace.id)
+        .collect();
+    assert!(
+        ids.iter().all(|&id| id != 0),
+        "every malformed id is backfilled"
+    );
+    let mut unique = ids.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(ids.len(), unique.len(), "the backfilled ids are distinct");
+}
+
+/// A file saved before a workspace's creation stamp existed loads without
+/// it, an `opened` stamp round-trips, and zero stays unwritten (an older
+/// binary writes the file as it read it).
+#[test]
+fn a_workspace_creation_stamp_is_optional_and_round_trips() {
+    let json = serde_json::json!({
+        "version": VERSION,
+        "current": 0,
+        "workspaces": [
+            {"name": "A", "root": "/tmp"},
+            {"name": "B", "root": "/tmp/b", "opened": 1234}
+        ]
+    });
+    let state: SavedState = serde_json::from_value(json).unwrap();
+    assert_eq!(state.workspaces[0].opened, 0, "the older file loads");
+    assert_eq!(state.workspaces[1].opened, 1234);
+    let json = serde_json::to_value(&state).unwrap();
+    assert!(json["workspaces"][0].get("opened").is_none());
+    assert_eq!(json["workspaces"][1]["opened"], 1234);
+    let back: SavedState = serde_json::from_value(json).unwrap();
+    assert_eq!(back.workspaces, state.workspaces);
 }
