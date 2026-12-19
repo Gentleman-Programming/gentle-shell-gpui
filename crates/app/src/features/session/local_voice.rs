@@ -25,6 +25,11 @@ use super::rpc::{desktop_timeout, discovers_desktop};
 use super::state::desktop::{self, Desktop, Send as DesktopSend, Step};
 use crate::shared::language;
 
+/// How long the helper may take to start and list its commands. Gentle
+/// Shell loads every extension first: a Windows computer measured 11 to
+/// 22 s, so the probe's own 10 s would end a start that was going to work.
+const START_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// This computer's dictation for one remote tab.
 pub(super) struct LocalVoice {
     /// Its own channel: only the probe and the voice slice are used.
@@ -137,7 +142,7 @@ impl SessionView {
                     let mut spec = pi_rpc::resolve_backend(&folder)?;
                     spec.args.push("--no-session".into());
                     // Only the mic: setting Gentle Shell up is the app's and
-                    // its tabs' job, and would outlast the probe's deadline.
+                    // its tabs' job, and would outlast the start's deadline.
                     spec.env
                         .push(("GENTLE_SHELL_NO_AUTO_SETUP".into(), "1".into()));
                     PiProcess::spawn(&spec)
@@ -163,12 +168,10 @@ impl SessionView {
             }
             let listed = {
                 let (this, mut cx) = (this.clone(), cx.clone());
-                // Bounded like the probe it leads to: a helper that never
-                // answers can't dictate. This task belongs to this attempt
-                // (a reset drops it), so its timer never ends a newer one.
-                let deadline = cx
-                    .background_executor()
-                    .timer(desktop_timeout(DesktopMethod::Capabilities));
+                // Bounded: a helper that never answers can't dictate. This
+                // task belongs to this attempt (a reset drops it), so its
+                // timer never ends a newer one.
+                let deadline = cx.background_executor().timer(START_DEADLINE);
                 async move {
                     let answered = smol::future::or(async { Some(commands.await) }, async {
                         deadline.await;
