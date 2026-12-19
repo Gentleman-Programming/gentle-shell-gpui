@@ -82,19 +82,32 @@ pub fn connect(distro: &str) -> Result<(Connection, Value)> {
     let written = Arc::new(Mutex::new(Vec::new()));
     let stderr = child.stderr.take().map(|mut stderr| {
         let written = written.clone();
-        std::thread::spawn(move || {
-            let mut chunk = [0u8; 1024];
-            while let Ok(read) = stderr.read(&mut chunk) {
-                if read == 0 {
-                    break;
+        std::thread::Builder::new()
+            .name("wsl-stderr".into())
+            .spawn(move || {
+                let mut chunk = [0u8; 1024];
+                while let Ok(read) = stderr.read(&mut chunk) {
+                    if read == 0 {
+                        break;
+                    }
+                    let mut written = written.lock().unwrap();
+                    if written.len() < STDERR_LIMIT {
+                        written.extend_from_slice(&chunk[..read]);
+                    }
                 }
-                let mut written = written.lock().unwrap();
-                if written.len() < STDERR_LIMIT {
-                    written.extend_from_slice(&chunk[..read]);
-                }
-            }
-        })
+            })
     });
+    // Without its reader, wsl.exe is stopped here: nothing else owns it yet.
+    let stderr = match stderr.transpose() {
+        Ok(stderr) => stderr,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(anyhow!(Unreachable(format!(
+                "could not read wsl.exe's errors for {distro}: {error}"
+            ))));
+        }
+    };
     let connection = Connection::plain(Stream::Child(child), label(distro))?;
     let reply = connection
         .send(&hello())
