@@ -30,7 +30,7 @@ use gentle_core::activity::{
     helper_progress, is_active_status,
 };
 use gentle_core::gentle_state::{Job, JobOutcome, JobTally};
-use gentle_core::header_layout::label_width;
+use gentle_core::header_layout::stat_width;
 use gentle_core::transcript::format_tokens;
 
 /// How often the job output on screen is read again while the job runs.
@@ -1764,14 +1764,17 @@ impl SessionView {
                     .child(value),
             )
         };
-        // A card never squeezes its label: it keeps the width its label needs
-        // on one line (English labels fit the narrowest pane, so it changes
-        // nothing there) and moves to the next line of its row instead.
+        // A card never squeezes its label or its value: it keeps the width
+        // the wider of the two needs on one line, borders included (capped at
+        // the narrowest row, so a long model id still truncates inside the
+        // pane), and moves to the next line of its row instead.
         let stat = |label: String, value: String| {
             let label = label.to_uppercase();
             ui::card()
                 .flex_1()
-                .min_w(rems(label_width(&label, 24.) / 16.))
+                .min_w(rems(
+                    stat_width(&label, &value, 26., ui::code_scale()) / 16.,
+                ))
                 .px_3()
                 .py_2()
                 .gap_0p5()
