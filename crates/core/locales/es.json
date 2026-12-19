@@ -1172,6 +1172,7 @@
   "session.voice.error.no_speech": "No se escuchó voz en la grabación.",
   "session.voice.error.decode_failed": "No se pudo transcribir el audio.",
   "session.voice.error.install_failed": "No se pudo instalar el modelo de voz.",
+  "session.voice.error.local_unavailable": "El dictado graba en este equipo, y su Gentle Shell no puede dictar. Instala o actualiza Gentle Shell en este equipo para usar el micrófono.",
   "session.activity.active.one": "activo",
   "session.activity.active.other": "activos",
   "session.activity.answer_in_terminal.prefix": "Responde en la terminal de Gentle Shell:",

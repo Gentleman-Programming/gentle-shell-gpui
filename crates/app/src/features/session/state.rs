@@ -735,6 +735,11 @@ pub(in crate::features::session) mod desktop {
         review: review::Review,
         /// The composer's voice dictation (`voice_*` and `voice_update`).
         voice: voice::Voice,
+        /// The tab dictates on another channel (a remote tab records on this
+        /// computer): this peer's voice domain is never adopted, so nothing
+        /// voice is asked of it and its `voice_update` moves no mic. Its
+        /// records are still sequenced. A property of the tab: kept on reset.
+        voice_elsewhere: bool,
     }
 
     impl Default for Desktop {
@@ -766,7 +771,13 @@ pub(in crate::features::session) mod desktop {
                 output: output::Output::default(),
                 review: review::Review::default(),
                 voice: voice::Voice::default(),
+                voice_elsewhere: false,
             }
+        }
+
+        /// The tab dictates on another channel: this one serves no voice.
+        pub(in crate::features::session) fn voice_elsewhere(&mut self) {
+            self.voice_elsewhere = true;
         }
 
         /// The backend was replaced or exited: nothing the old one said or
@@ -871,7 +882,9 @@ pub(in crate::features::session) mod desktop {
                             self.sections.set_capabilities(&capabilities);
                             self.output.set_capabilities(capabilities.clone());
                             self.review.set_capabilities(capabilities.clone());
-                            self.voice.set_capabilities(capabilities.clone());
+                            if !self.voice_elsewhere {
+                                self.voice.set_capabilities(capabilities.clone());
+                            }
                             self.design.set_capabilities(capabilities);
                             Applied {
                                 sends: self.issue(DesktopMethod::GetSnapshot, Step::Snapshot),
@@ -1000,7 +1013,8 @@ pub(in crate::features::session) mod desktop {
             self.covered
         }
 
-        #[cfg(test)]
+        /// Where the channel is; a remote tab's dictation helper reads it to
+        /// tell a Gentle Shell that can't dictate.
         pub(in crate::features::session) fn step(&self) -> Step {
             self.step
         }

@@ -1172,6 +1172,7 @@
   "session.voice.error.no_speech": "No speech was heard in the recording.",
   "session.voice.error.decode_failed": "The audio could not be transcribed.",
   "session.voice.error.install_failed": "The voice model could not be installed.",
+  "session.voice.error.local_unavailable": "Dictation records on this computer, and its Gentle Shell can't dictate. Install or update Gentle Shell on this computer to use the mic.",
   "session.activity.active.one": "active",
   "session.activity.active.other": "active",
   "session.activity.answer_in_terminal.prefix": "Answer in Gentle Shell's terminal:",

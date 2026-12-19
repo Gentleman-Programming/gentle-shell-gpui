@@ -371,6 +371,7 @@ sequenceDiagram
 - The device's payload must be a JSON object of at most 64 KiB with a `requestId` of 1 to 64 bytes; the tag goes before it.
 - A `/gentle:desktop` prompt is refused inside `request`, in any spelling: Desktop requests go as `desktop`. A `/gentle-ui:event` prompt is tagged per attachment, so its outcome reaches only the client that sent it.
 - A host from before `desktop` answers "unknown message type"; the tab then says that machine's `gentle-shell-server` needs updating, and Profiles stays unavailable there.
+- Dictation is the exception: the mic is this computer's. A remote tab's `voice_*` requests go to a voice-only `gentle-shell --mode rpc --no-session` started on this computer at the first mic press (`session/local_voice.rs`), which records, installs the model and transcribes here; only the transcript goes into the remote session's composer. The other machine's channel is never asked to record, and its `voice_update` events move nothing in this tab. When this computer's Gentle Shell can't dictate, the press says so and nothing is recorded anywhere.
 
 ### Profiles on a remote tab
 

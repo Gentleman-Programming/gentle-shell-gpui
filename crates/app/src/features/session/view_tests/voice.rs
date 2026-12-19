@@ -6,9 +6,10 @@
 //! permission dialog, and the pump's request is taken by hand.
 
 use super::{
-    SessionView, composer_text, drawn, press_enter, response, rooted_tab, type_text, widget,
+    SessionView, composer_text, drawn, press_enter, response, rooted_tab, type_text, warnings,
+    widget,
 };
-use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 use pi_rpc::desktop_rpc::{DesktopMethod, PROMPT_COMMAND, SCHEMA, WIDGET_KEY};
 use serde_json::{Value, json};
 
@@ -514,4 +515,194 @@ fn a_user_edit_inside_the_region_detaches_without_clobbering(cx: &mut TestAppCon
     let text = composer_text(&view, cx);
     assert!(text.contains('X'), "{text}");
     assert!(text.contains("nuevo"), "{text}");
+}
+
+/// The channel answers a probe gets: capabilities with the voice domain,
+/// then an empty snapshot.
+fn voice_capabilities() -> Value {
+    json!({
+        "schema": SCHEMA, "command": PROMPT_COMMAND, "widget": WIDGET_KEY,
+        "methods": ["capabilities", "get_snapshot", "voice_status",
+                    "voice_install", "voice_start", "voice_stop", "voice_cancel"],
+        "events": ["voice_update"],
+    })
+}
+
+/// A tab following a session on another machine whose channel offers the
+/// voice domain with the model installed there: the machine that must not
+/// record. No process is started for it or for this computer's dictation.
+fn remote_voice_tab(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTestContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+        cx.set_global(super::super::InertTestBackend(std::rc::Rc::default()));
+    });
+    let mut built = None;
+    let (_root, cx) = cx.add_window_view(|window, cx| {
+        let tab = cx.new(|cx| {
+            let at = crate::features::remote::SessionRef {
+                machine: "ssh://me@studio".into(),
+                machine_name: "studio".into(),
+                session: "7".into(),
+                title: "agent".into(),
+            };
+            let mut view = SessionView::new_remote(std::env::temp_dir(), at, window, cx);
+            view.backend.started = true;
+            view
+        });
+        built = Some(tab.clone());
+        gpui_kit::base::Root::new(tab, window, cx)
+    });
+    let view = built.expect("the tab was built");
+    view.update(cx, |view, _| {
+        let desktop = &mut view.desktop;
+        let probe = desktop.ready(true).sends.remove(0);
+        let snapshot = desktop
+            .ui(&response(probe.request.request_id(), voice_capabilities()))
+            .sends
+            .remove(0);
+        desktop.ui(&response(
+            snapshot.request.request_id(),
+            json!({"schema": SCHEMA, "sequence": 1, "state": {}}),
+        ));
+    });
+    (view, cx)
+}
+
+/// What the tab sent to this computer's Gentle Shell since the last look,
+/// as (id, wire method).
+fn sent_here(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> Vec<(String, String)> {
+    view.update(cx, |view, _| {
+        let local = view
+            .local_voice
+            .as_mut()
+            .expect("a remote tab dictates here");
+        std::mem::take(&mut local.sent)
+            .into_iter()
+            .map(|send| {
+                (
+                    send.request.request_id().to_string(),
+                    send.request.method().as_str().to_string(),
+                )
+            })
+            .collect()
+    })
+}
+
+/// One record from this computer's Gentle Shell.
+fn from_here(view: &Entity<SessionView>, cx: &mut VisualTestContext, request: pi_rpc::UiRequest) {
+    view.update(cx, |view, cx| {
+        view.local_voice_incoming(pi_rpc::Incoming::Ui(request), cx);
+    });
+    cx.run_until_parked();
+}
+
+/// Bring up this computer's dictation after the first mic press: Pi lists
+/// the Desktop command, the probe lands, and the status read is answered.
+fn dictate_here(view: &Entity<SessionView>, cx: &mut VisualTestContext, installed: bool) {
+    view.update(cx, |view, cx| view.local_voice_ready(true, cx));
+    let probe = sent_here(view, cx);
+    assert_eq!(probe.len(), 1);
+    assert_eq!(probe[0].1, "capabilities");
+    from_here(view, cx, response(&probe[0].0, voice_capabilities()));
+    let snapshot = sent_here(view, cx);
+    assert_eq!(snapshot[0].1, "get_snapshot");
+    from_here(
+        view,
+        cx,
+        response(
+            &snapshot[0].0,
+            json!({"schema": SCHEMA, "sequence": 1, "state": {}}),
+        ),
+    );
+    let seed = sent_here(view, cx);
+    assert_eq!(seed[0].1, "voice_status");
+    from_here(
+        view,
+        cx,
+        response(&seed[0].0, status(installed, false, false)),
+    );
+}
+
+#[gpui::test]
+fn a_remote_tab_records_and_installs_on_this_computer(cx: &mut TestAppContext) {
+    // The other machine offers voice: the mic press asks this computer.
+    let (view, cx) = remote_voice_tab(cx);
+    assert!(drawn(cx, "voice-button"), "the mic is offered");
+    view.update(cx, |view, cx| view.toggle_voice(cx));
+    cx.run_until_parked();
+    view.update(cx, |view, _| {
+        assert!(
+            view.desktop.session().pending().is_none(),
+            "nothing went there"
+        );
+        assert!(view.desktop.voice_pump().sends.iter().all(|send| {
+            !matches!(
+                send.request.method(),
+                DesktopMethod::VoiceInstall | DesktopMethod::VoiceStart
+            )
+        }));
+    });
+    // Without the model here, the press opens the app's confirmation, and
+    // the download is asked of this computer.
+    dictate_here(&view, cx, false);
+    assert!(drawn(cx, "voice-install-confirm"));
+    view.update(cx, |view, cx| view.confirm_voice_install(cx));
+    let install = sent_here(&view, cx);
+    assert_eq!(install.len(), 1);
+    assert_eq!(install[0].1, "voice_install");
+    view.update(cx, |view, _| {
+        assert!(view.desktop.session().pending().is_none())
+    });
+}
+
+#[gpui::test]
+fn a_remote_tab_inserts_what_this_computer_heard(cx: &mut TestAppContext) {
+    let (view, cx) = remote_voice_tab(cx);
+    view.update(cx, |view, cx| view.toggle_voice(cx));
+    // With the model here, the press that started it opens this mic.
+    dictate_here(&view, cx, true);
+    let start = sent_here(&view, cx);
+    assert_eq!(start.len(), 1);
+    assert_eq!(start[0].1, "voice_start");
+    from_here(&view, cx, response(&start[0].0, json!({"ok": true})));
+    from_here(&view, cx, event(2, status(true, true, false)));
+
+    view.update(cx, |view, cx| view.toggle_voice(cx));
+    let stop = sent_here(&view, cx);
+    assert_eq!(stop[0].1, "voice_stop");
+    from_here(&view, cx, response(&stop[0].0, json!({"ok": true})));
+    let mut idle = status(true, false, false);
+    idle["transcript"] = json!({"text": "hola mundo", "truncated": false});
+    from_here(&view, cx, event(3, idle));
+    assert_eq!(composer_text(&view, cx), "hola mundo");
+
+    // A transcript the other machine broadcasts is not this tab's.
+    let mut theirs = status(true, false, false);
+    theirs["transcript"] = json!({"text": "de allá", "truncated": false});
+    view.update(cx, |view, cx| {
+        view.handle_desktop_ui(&event(2, theirs), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), "hola mundo");
+    view.update(cx, |view, _| {
+        assert!(view.desktop.session().pending().is_none())
+    });
+}
+
+#[gpui::test]
+fn a_remote_tab_never_records_there_without_dictation_here(cx: &mut TestAppContext) {
+    let (view, cx) = remote_voice_tab(cx);
+    let before = warnings(cx);
+    view.update(cx, |view, cx| view.toggle_voice(cx));
+    // This computer's Gentle Shell lists no Desktop command.
+    view.update(cx, |view, cx| view.local_voice_ready(false, cx));
+    cx.run_until_parked();
+    assert_eq!(warnings(cx), before + 1, "the press says why");
+    assert!(sent_here(&view, cx).is_empty());
+    view.update(cx, |view, _| {
+        assert!(view.desktop.session().pending().is_none());
+        assert!(!view.desktop.voice().confirming());
+    });
+    assert!(!drawn(cx, "voice-install-confirm"));
 }
