@@ -1559,6 +1559,25 @@ test('after Show earlier messages the reader stays where the shorter conversatio
   assert.equal(tx.scrollTop, 800);
 });
 
+test('a reader who scrolled while the whole conversation loaded stays where they were', async (t) => {
+  const { root, stream, sources } = conversationOf(t, { id: 's2', state: 'idle', title: 'Long', cwd: '/work/x' });
+  stream.fire('snapshot', trimmed);
+  await settle();
+  await earlierButton(root).click();
+  const tx = classed(root, 'tx')[0];
+  tx.bounds = { top: 100, bottom: 600 };
+  // Scrolled down meanwhile: the message that began the shorter conversation now 150 px into the view.
+  tx.scrollTop = 300;
+  const shown = classed(tx, 'prompt').find((el) => /latest ask/.test(el.textContent));
+  t.mock.method(Object.getPrototypeOf(tx), 'getBoundingClientRect', function () {
+    if (this === shown) return { top: 250, bottom: 290 };
+    return this.bounds ?? (hasClass(this, 'prompt') && /latest ask/.test(this.textContent) ? { top: 900, bottom: 940 } : { top: 0, bottom: 0 });
+  });
+  wholeStream(sources)[0].fire('snapshot', { messages: [...older, ...latest], state: { isStreaming: false }, questions: [] });
+  await settle();
+  assert.equal(tx.scrollTop, 950, 'that message still 150 px into the view');
+});
+
 // An extension's message and a shell command fold to one line the reader opens.
 const note = (text) => ({ role: 'custom', customType: '', content: text });
 const ran = (command) => ({ role: 'bashExecution', command, output: 'ok', exitCode: 0 });

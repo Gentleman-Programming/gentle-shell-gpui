@@ -1610,7 +1610,15 @@ export function conversation(machineId, sessionId) {
   function flush() {
     frame = 0;
     let anchor = null;
+    let offset = 0;
     if (c.reset) {
+      // The whole conversation taking over from a shorter one the reader
+      // scrolled: how far into the view that one began, past the Show earlier
+      // messages button.
+      if (c.anchor != null && tx.scrollTop > 0) {
+        const began = tx.children[1];
+        if (began) offset = began.getBoundingClientRect().top - tx.getBoundingClientRect().top;
+      }
       c.stick = true;
       tx.replaceChildren();
       // A trimmed conversation: the way to the rest, above it.
@@ -1639,9 +1647,10 @@ export function conversation(machineId, sessionId) {
     c.dirty.clear();
     groupTools();
     // The whole conversation in place of the shorter one: the reader stays
-    // where that began, the earlier messages above.
+    // where they were, where that began at the top if they had not scrolled,
+    // the earlier messages above.
     if (anchor) {
-      tx.scrollTop += anchor.getBoundingClientRect().top - tx.getBoundingClientRect().top;
+      tx.scrollTop += anchor.getBoundingClientRect().top - tx.getBoundingClientRect().top - offset;
       c.stick = false;
     }
     drawChrome();
