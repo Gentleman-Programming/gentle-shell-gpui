@@ -488,6 +488,14 @@ test('typing on a touch screen with no keyboard seen, on its side or upright aft
   h.viewport.height = 440;
   h.run(150);
   assert.deepEqual(marks(), { keyboard: false, blind: false });
+  // Pinch-zoomed on its side, the field left: gone too.
+  const zoomed = harness({ screen: IPHONE, pointer: 'coarse' });
+  typingOnItsSide(zoomed);
+  assert.equal(zoomed.root.classList.contains('blind'), true);
+  zoomed.viewport.scale = 2;
+  zoomed.blur();
+  zoomed.run(150);
+  assert.equal(zoomed.root.classList.contains('blind'), false);
   // Upright afterwards, keyboard up: 440 x 888 of 956, no keyboard seen.
   upright(h);
   assert.deepEqual(marks(), { keyboard: false, blind: false });

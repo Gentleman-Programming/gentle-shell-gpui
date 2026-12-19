@@ -3903,7 +3903,12 @@ function fitViewport() {
     if (!typing()) full = Math.max(full, height);
     const tallest = Math.max(full || side, height);
     const box = appBox(viewport, { height, full: tallest }, follow);
-    if (!box) return;
+    // Pinch-zoomed, the box is left alone; the field left, the composer still
+    // comes back from the top.
+    if (!box) {
+      if (!typing()) root.classList.toggle('blind', false);
+      return;
+    }
     // With the keyboard up, the bottom of the screen is the keyboard's: no
     // room kept for the home indicator. Only a touch screen has one: a
     // computer's window made shorter is no keyboard.
