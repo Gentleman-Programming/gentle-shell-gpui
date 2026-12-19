@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gentle_core::extensions::budget::{DRAW, HANDLER};
-use gentle_core::extensions::{Budget, DisableReason, Fatal, Manifest, Placement};
+use gentle_core::extensions::{Budget, DisableReason, Fatal, LogRing, Manifest, Placement};
 use serde_json::{Map, Value, json};
 
 use super::*;
@@ -577,13 +577,15 @@ fn a_frame_with_numbers_that_are_not_finite_is_rejected() {
 fn events_past_the_queue_are_dropped_and_state_keeps_its_latest() {
     let dir = Scratch::new("inputs");
     // Busy loading for 200 ms: nothing is read meanwhile.
+    let manifest = r#"{ "api": 0, "id": "probe", "name": "Probe", "version": "1.0.0",
+        "settings": [{ "id": "n", "type": "number", "title": "N", "default": 0 }] }"#;
     let code = "
         let commands = 0;
         gentle.on('command', () => { commands++; });
         gentle.on('settings', e => gentle.log('settings ' + JSON.stringify(e.values)));
         gentle.after(300, () => gentle.log('commands ' + commands));
         const s = gentle.uptime(); while (gentle.uptime() - s < 200) {}";
-    let mut run = start(code, dir.path());
+    let mut run = start_full(manifest, code, dir.path(), Map::new(), Instant::now());
     for i in 0..100 {
         run.ext.send(Input::Command {
             id: format!("c{i}"),
@@ -602,14 +604,14 @@ fn events_past_the_queue_are_dropped_and_state_keeps_its_latest() {
         .count();
     assert_eq!(dropped, 100 - INPUT_QUEUE);
     run.logged(&format!("commands {INPUT_QUEUE}"), 2000 * MS);
-    // Undeclared keys resolve away; one event, for the latest.
+    // One event, for the latest.
     let settings: Vec<String> = run
         .ext
         .logs()
         .into_iter()
         .filter(|l| l.starts_with("settings"))
         .collect();
-    assert_eq!(settings, ["settings {}"]);
+    assert_eq!(settings, [r#"settings {"n":3}"#]);
 }
 
 #[test]
@@ -656,4 +658,204 @@ fn events_settings_language_and_uptime_reach_the_extension() {
         seen.iter().any(|o| matches!(o, Output::Notice { id, notice } if id == "hello" && notice.title == "Hi show"))
             && seen.contains(&Output::CloseNotice { id: "hello".into() })
     });
+}
+
+/// Fills the output queue at load (255 lines and a play), then a timer's
+/// line waits for room: the thread sits in the output wait.
+const WAITING_FOR_ROOM: &str = "
+    gentle.canvas.draw(g => g.rect(0, 0, 10, 10, '#fff'));
+    gentle.overlay.play(60000);
+    for (let i = 0; i < 255; i++) gentle.log('fill ' + i);
+    gentle.after(10, () => gentle.log('waiting'));";
+
+impl Running {
+    /// Until the thread waits for room for its `waiting` line, taking nothing.
+    fn waiting_for_room(&self) {
+        let started = Instant::now();
+        while !self.ext.logs().iter().any(|l| l == "waiting") {
+            assert!(started.elapsed() < 2000 * MS, "{:?}", self.ext.logs());
+            std::thread::sleep(2 * MS);
+        }
+        std::thread::sleep(50 * MS);
+        assert_eq!(self.ext.outputs.len(), OUTPUT_QUEUE);
+    }
+}
+
+#[test]
+fn stop_ends_the_thread_while_it_waits_for_room() {
+    let dir = Scratch::new("stop-waiting");
+    let run = start(WAITING_FOR_ROOM, dir.path());
+    run.waiting_for_room();
+    run.ext.stop();
+    run.ended_within(1000 * MS);
+}
+
+#[test]
+fn a_canvas_sent_while_it_waits_for_room_is_drawn() {
+    let dir = Scratch::new("canvas-waiting");
+    let run = start(WAITING_FOR_ROOM, dir.path());
+    run.waiting_for_room();
+    run.ext.send(Input::Canvas {
+        width: 100.,
+        height: 80.,
+        moving: false,
+    });
+    std::thread::sleep(50 * MS);
+    let _ = run.ext.take(OUTPUT_QUEUE);
+    let started = Instant::now();
+    while run.ext.frame().is_none() {
+        assert!(started.elapsed() < 1000 * MS, "{:?}", run.ext.logs());
+        std::thread::sleep(2 * MS);
+    }
+}
+
+#[test]
+fn nothing_runs_after_a_settings_call_disables_the_extension() {
+    let dir = Scratch::new("settings-disables");
+    // Busy loading for 200 ms, so the settings and the language wait together.
+    let code = "
+        gentle.on('settings', () => { new Array(1e9).fill(1); });
+        gentle.on('language', () => gentle.log('language ran'));
+        const s = gentle.uptime(); while (gentle.uptime() - s < 200) {}";
+    let mut run = start(code, dir.path());
+    run.ext.send(Input::Settings(Map::new()));
+    run.ext.send(Input::Language("es".into()));
+    assert_eq!(
+        run.disabled(5000 * MS),
+        DisableReason::Fatal(Fatal::OutOfMemory)
+    );
+    run.ended_within(1000 * MS);
+    run.seen.extend(run.ext.take(OUTPUT_QUEUE));
+    assert!(
+        matches!(run.seen.last(), Some(Output::Disabled(_))),
+        "{:?}",
+        run.seen
+    );
+    assert!(
+        !run.ext.logs().iter().any(|l| l == "language ran"),
+        "{:?}",
+        run.ext.logs()
+    );
+}
+
+#[test]
+fn a_repeating_timer_already_waiting_is_not_queued_again() {
+    let dir = Scratch::new("coalesce");
+    let shared = Arc::new(Shared {
+        stop: Arc::new(AtomicBool::new(false)),
+        frame: std::sync::Mutex::new(None),
+        logs: std::sync::Mutex::new(LogRing::default()),
+        latest: std::sync::Mutex::new(Latest::default()),
+    });
+    let (tx, rx) = async_channel::bounded(OUTPUT_QUEUE);
+    let (wake, _woken) = async_channel::bounded(1);
+    let outbox = Outbox {
+        tx,
+        rx,
+        wake: wake.clone(),
+        shared: shared.clone(),
+    };
+    let (_events, events) = async_channel::bounded(INPUT_QUEUE);
+    let start = Start {
+        manifest: Manifest::parse(PROBE).unwrap(),
+        code: "const ids = [1, 2, 3].map(k => gentle.every(10, () => gentle.log('t' + k)));
+               gentle.log('ids ' + ids.join(' '));"
+            .to_string(),
+        state_dir: dir.path().to_path_buf(),
+        settings: Map::new(),
+        language: "en".to_string(),
+        app_start: Instant::now(),
+        wake,
+    };
+    let mut worker = Worker::new(start, &outbox, events).unwrap();
+    let ids: Vec<u64> = lock(&shared.logs)
+        .lines()
+        .find_map(|l| l.strip_prefix("ids "))
+        .unwrap()
+        .split(' ')
+        .map(|id| id.parse().unwrap())
+        .collect();
+    // A turn the CPU share cut short left the second and third waiting.
+    worker.due.extend([ids[1], ids[2]]);
+    std::thread::sleep(20 * MS);
+    let now = worker.now();
+    worker.step(now);
+    let ran: Vec<String> = lock(&shared.logs)
+        .lines()
+        .filter(|l| l.starts_with('t'))
+        .map(str::to_string)
+        .collect();
+    assert_eq!(ran, ["t2", "t3", "t1"]);
+}
+
+/// A save that fails keeps the changes and is tried again, waiting longer
+/// each time.
+#[cfg(unix)]
+#[test]
+fn a_failed_save_keeps_the_changes_and_tries_again() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = Scratch::new("save-retry");
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let mode = |m| std::fs::set_permissions(&data, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o555);
+    if std::fs::write(data.join("probe"), "").is_ok() {
+        mode(0o755);
+        eprintln!("skipped: this user writes into read-only folders");
+        return;
+    }
+    let mut run = start("gentle.storage.set('a', 1);", &data);
+    run.logged("storage could not be saved", 3000 * MS);
+    mode(0o755);
+    let file = data.join(storage::FILE);
+    let started = Instant::now();
+    while std::fs::read_to_string(&file).ok().as_deref() != Some(r#"{"a":1}"#) {
+        assert!(started.elapsed() < 5000 * MS, "{:?}", run.ext.logs());
+        std::thread::sleep(10 * MS);
+    }
+}
+
+/// A storage file that can't be read isn't known to be bad: it stays where
+/// it is, and nothing is saved over it.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_storage_file_stays_and_is_never_saved_over() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = Scratch::new("storage-unreadable");
+    let file = dir.path().join(storage::FILE);
+    std::fs::write(&file, r#"{"a":1}"#).unwrap();
+    let mode = |m| std::fs::set_permissions(&file, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o000);
+    if std::fs::read(&file).is_ok() {
+        mode(0o644);
+        eprintln!("skipped: this user reads unreadable files");
+        return;
+    }
+    let mut run = start("gentle.storage.set('b', 2); gentle.log('set');", dir.path());
+    run.logged("set", 2000 * MS);
+    run.ext.stop();
+    run.ended_within(1000 * MS);
+    mode(0o644);
+    let logs = run.ext.logs();
+    assert!(
+        logs.iter().any(|l| l.contains("could not be read")
+            && l.contains("left in place; storage won't be saved")),
+        "{logs:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), r#"{"a":1}"#);
+    assert!(!dir.path().join(storage::CORRUPT).exists());
+}
+
+/// QuickJS throws `null` when the heap has no room left for the error it
+/// meant to throw.
+#[test]
+fn an_uncaught_null_is_out_of_memory() {
+    let dir = Scratch::new("null");
+    let mut run = start("gentle.after(10, () => { throw null; });", dir.path());
+    assert_eq!(
+        run.disabled(2000 * MS),
+        DisableReason::Fatal(Fatal::OutOfMemory)
+    );
 }

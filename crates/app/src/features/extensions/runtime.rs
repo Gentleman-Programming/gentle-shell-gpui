@@ -47,6 +47,9 @@ pub const OUTPUT_QUEUE: usize = 256;
 const OUTPUT_WAIT: Duration = Duration::from_secs(2);
 /// Storage is saved at most this often while it changes, and on stop.
 const SAVE_EVERY: Duration = Duration::from_secs(1);
+/// A failed save is tried again after [`SAVE_EVERY`], then twice as long
+/// each time up to this.
+const SAVE_RETRY_MAX: Duration = Duration::from_secs(30);
 /// While throttled, how often the thread looks again: [`CpuShare`]'s step.
 const THROTTLE_STEP: Duration = Duration::from_millis(100);
 
@@ -365,9 +368,13 @@ struct Worker<'a> {
     engine: Engine,
     decls: Vec<SettingDecl>,
     state_dir: PathBuf,
-    /// Saving is off: a bad storage file couldn't be set aside.
+    /// Saving is off: a storage file couldn't be read or set aside.
     keep_file: bool,
-    last_save: Duration,
+    /// The soonest the next save may run: [`SAVE_EVERY`] after the last
+    /// one, or the wait after a failure.
+    next_save: Duration,
+    /// The wait after the last failed save; zero once one succeeds.
+    retry: Duration,
     app_start: Instant,
     supervisor: Supervisor,
     share: CpuShare,
@@ -414,7 +421,8 @@ impl Call<'_> {
 
 impl<'a> Worker<'a> {
     /// Reads the storage and loads `main.js`; `None` when it didn't load
-    /// (disabled) or the extension is stopping.
+    /// (disabled). A stop that came meanwhile is left to [`Worker::run`],
+    /// which saves what `main.js` stored.
     fn new(start: Start, outbox: &'a Outbox, events: Receiver<Input>) -> Option<Self> {
         let loaded = storage::load(&start.state_dir);
         let host = Host::new(start.app_start, loaded.map);
@@ -434,7 +442,8 @@ impl<'a> Worker<'a> {
             decls,
             state_dir: start.state_dir,
             keep_file: loaded.keep_file,
-            last_save: Duration::ZERO,
+            next_save: SAVE_EVERY,
+            retry: Duration::ZERO,
             app_start: start.app_start,
             supervisor: Supervisor::new(clock::resolution()),
             share: CpuShare::default(),
@@ -454,10 +463,7 @@ impl<'a> Worker<'a> {
         worker.call(Call::Load, |engine| {
             engine.load(&code, &settings, &language)
         });
-        if outbox.stopping() && !worker.disabled {
-            worker.save(true);
-        }
-        (!worker.disabled && !outbox.stopping()).then_some(worker)
+        (!worker.disabled).then_some(worker)
     }
 
     fn now(&self) -> Duration {
@@ -476,6 +482,11 @@ impl<'a> Worker<'a> {
                 return;
             }
             self.save(false);
+            // Waiting for room in the output queue may have taken the
+            // wake `stop` sent.
+            if self.outbox.stopping() {
+                break;
+            }
             match self.next_wake(throttled) {
                 Some(at) => std::thread::park_timeout(at.saturating_sub(self.now())),
                 None => std::thread::park(),
@@ -503,16 +514,21 @@ impl<'a> Worker<'a> {
 
     /// Runs what is due, in order, while the CPU share allows: new settings
     /// and language, queued events, leftover promise jobs, due timers, the
-    /// next frame.
+    /// next frame. Settings or a language that can't run yet stay in their
+    /// latest-value slot.
     fn step(&mut self, now: Duration) {
-        let (settings, language) = {
-            let mut latest = lock(&self.outbox.shared.latest);
-            (latest.settings.take(), latest.language.take())
-        };
+        let settings = self
+            .may_call()
+            .then(|| lock(&self.outbox.shared.latest).settings.take())
+            .flatten();
         if let Some(values) = settings {
             let values = resolve(&self.decls, &Value::Object(values));
             self.call(Call::Event("settings"), |engine| engine.settings(&values));
         }
+        let language = self
+            .may_call()
+            .then(|| lock(&self.outbox.shared.latest).language.take())
+            .flatten();
         if let Some(code) = language {
             self.call(Call::Event("language"), |engine| engine.language(&code));
         }
@@ -535,7 +551,13 @@ impl<'a> Worker<'a> {
             self.call(Call::Jobs, Engine::jobs);
         }
         let due = self.engine.host.borrow_mut().timers.take_due(now);
-        self.due.extend(due);
+        // A repeating timer still waiting from an earlier turn keeps its
+        // one place: missed ticks aren't replayed.
+        for id in due {
+            if !self.due.contains(&id) {
+                self.due.push_back(id);
+            }
+        }
         while self.may_call() {
             let Some(id) = self.due.pop_front() else {
                 break;
@@ -617,7 +639,7 @@ impl<'a> Worker<'a> {
     }
 
     /// When the loop has something to do next: JS work (held back while
-    /// throttled), the overlay's end, a storage save.
+    /// throttled), a canvas the UI sent, the overlay's end, a storage save.
     fn next_wake(&self, throttled: bool) -> Option<Duration> {
         let now = self.now();
         let pending =
@@ -640,9 +662,13 @@ impl<'a> Worker<'a> {
         if throttled {
             work = work.map(|at| at.max(now + THROTTLE_STEP));
         }
-        let save = (self.engine.host.borrow().dirty && !self.keep_file)
-            .then(|| self.last_save + SAVE_EVERY);
-        [work, self.overlay.as_ref().map(|o| o.ends), save]
+        // Reading it runs no JS: not held back.
+        let canvas = lock(&self.outbox.shared.latest)
+            .canvas
+            .is_some()
+            .then_some(now);
+        let save = (self.engine.host.borrow().dirty && !self.keep_file).then_some(self.next_save);
+        [work, canvas, self.overlay.as_ref().map(|o| o.ends), save]
             .into_iter()
             .flatten()
             .min()
@@ -751,27 +777,37 @@ impl<'a> Worker<'a> {
     }
 
     /// Saves the storage when it changed: at most once per
-    /// [`SAVE_EVERY`], or now when `now`. A failure goes to the log.
+    /// [`SAVE_EVERY`], or now when `now` (stopping). A failure goes to the
+    /// log and keeps the changes, tried again after [`SAVE_EVERY`], then
+    /// twice as long each time up to [`SAVE_RETRY_MAX`].
     fn save(&mut self, now: bool) {
         let at = self.now();
-        if self.keep_file
-            || !self.engine.host.borrow().dirty
-            || !now && at < self.last_save + SAVE_EVERY
-        {
+        if self.keep_file || !self.engine.host.borrow().dirty || !now && at < self.next_save {
             return;
         }
-        let saved = {
-            let mut host = self.engine.host.borrow_mut();
-            host.dirty = false;
-            storage::save(&self.state_dir, &host.storage)
-        };
-        self.last_save = at;
-        if let Err(err) = saved {
-            let mut lines = Vec::new();
-            self.log(&mut lines, format!("storage could not be saved: {err}"));
-            if !now {
-                self.outbox.deliver(lines);
+        let saved = storage::save(&self.state_dir, &self.engine.host.borrow().storage);
+        let err = match saved {
+            Ok(()) => {
+                self.engine.host.borrow_mut().dirty = false;
+                self.retry = Duration::ZERO;
+                self.next_save = at + SAVE_EVERY;
+                return;
             }
+            Err(err) => err,
+        };
+        self.retry = (self.retry * 2).clamp(SAVE_EVERY, SAVE_RETRY_MAX);
+        self.next_save = at + self.retry;
+        let mut lines = Vec::new();
+        if now {
+            // Stopping: the last try. The log keeps it for Configuration.
+            self.log(&mut lines, format!("storage could not be saved: {err}"));
+        } else {
+            let again = self.retry.as_secs();
+            self.log(
+                &mut lines,
+                format!("storage could not be saved: {err}; trying again in {again} s"),
+            );
+            self.outbox.deliver(lines);
         }
     }
 

@@ -43,7 +43,7 @@ pub enum SettingKind {
         max_length: usize,
     },
     Number {
-        /// Kept as declared, so whole numbers past 2^53 compare exactly.
+        /// Kept as declared, so `20` stays a whole number.
         min: Option<Number>,
         max: Option<Number>,
         step: Option<f64>,
@@ -53,7 +53,7 @@ pub enum SettingKind {
 impl SettingKind {
     /// `value` as this kind stores it, or why it doesn't fit. A choice
     /// matches by value (`20.0` is the choice `20`) and comes back as
-    /// declared.
+    /// declared; a number must be one JavaScript holds exactly.
     pub fn check(&self, value: &Value) -> Result<Value, String> {
         match self {
             SettingKind::Toggle => match value {
@@ -77,7 +77,9 @@ impl SettingKind {
                 let Value::Number(n) = value else {
                     return Err("must be a number".to_string());
                 };
-                if let Some(min) = min
+                if !exact_in_js(n) {
+                    Err(NOT_EXACT.to_string())
+                } else if let Some(min) = min
                     .as_ref()
                     .filter(|min| compare(n, min) == Some(Ordering::Less))
                 {
@@ -100,6 +102,20 @@ fn same(a: &Value, b: &Value) -> bool {
         (Value::Number(a), Value::Number(b)) => compare(a, b) == Some(Ordering::Equal),
         _ => a == b,
     }
+}
+
+const NOT_EXACT: &str = "must be a number JavaScript holds exactly";
+
+/// `n` reaches the extension as itself. JavaScript numbers are `f64`: a
+/// whole number with no `f64` (2^53 + 1) would arrive as another one, so a
+/// declared value, a choice or a stored value must have one. Every number
+/// compared then is an `f64`, so comparing is exact.
+fn exact_in_js(n: &Number) -> bool {
+    let whole = n
+        .as_i64()
+        .map(i128::from)
+        .or_else(|| n.as_u64().map(i128::from));
+    whole.is_none_or(|w| w as f64 as i128 == w)
 }
 
 /// `a` against `b` by value: exactly when both are whole numbers (any
@@ -250,6 +266,10 @@ fn number(
     errors: &mut Vec<String>,
 ) -> Option<Number> {
     match obj.get(key)? {
+        Value::Number(n) if !exact_in_js(n) => {
+            errors.push(format!("{path}.{key}: {NOT_EXACT}"));
+            None
+        }
         Value::Number(n) => Some(n.clone()),
         _ => {
             errors.push(format!("{path}.{key}: must be a number"));
@@ -284,6 +304,12 @@ fn parse_choice(obj: &Map<String, Value>, path: &str, errors: &mut Vec<String>) 
         ));
     } else {
         for (i, choice) in choices.iter().enumerate() {
+            if let Value::Number(n) = choice
+                && !exact_in_js(n)
+            {
+                errors.push(format!("{path}.choices[{i}]: {NOT_EXACT}"));
+                continue;
+            }
             if choice.is_string() {
                 text_value(
                     choice,
@@ -496,38 +522,52 @@ mod tests {
     }
 
     #[test]
-    fn whole_numbers_past_2_pow_53_compare_exactly() {
-        let big = |n: u64| json!(n);
-        let d = vec![
-            decl(json!({ "id": "n", "type": "number", "title": "N", "min": 1, "max": 9_007_199_254_740_992u64, "default": 1 })).unwrap(),
-            decl(json!({ "id": "m", "type": "number", "title": "M", "min": 9_007_199_254_740_993u64, "default": 9_007_199_254_740_993u64 })).unwrap(),
-            decl(json!({ "id": "c", "type": "choice", "title": "C", "choices": [9_007_199_254_740_992u64, 9_007_199_254_740_993u64], "default": 9_007_199_254_740_993u64 })).unwrap(),
-        ];
-        assert_eq!(
-            validate_set(&d, "n", &big(9_007_199_254_740_993)),
-            Err("n: must be at most 9007199254740992".to_string())
-        );
-        assert_eq!(
-            validate_set(&d, "n", &big(9_007_199_254_740_992)),
-            Ok(big(9_007_199_254_740_992))
-        );
-        assert_eq!(
-            validate_set(&d, "m", &big(9_007_199_254_740_992)),
-            Err("m: must be at least 9007199254740993".to_string())
-        );
-        // Two distinct choices, each matched as itself.
-        assert_eq!(d[2].default, big(9_007_199_254_740_993));
-        assert_eq!(
-            validate_set(&d, "c", &big(9_007_199_254_740_993)),
-            Ok(big(9_007_199_254_740_993))
-        );
-        assert_eq!(
-            decl(
-                json!({ "id": "n", "type": "number", "title": "N", "max": 9_007_199_254_740_992u64, "default": 9_007_199_254_740_993u64 })
+    fn numbers_a_script_cannot_hold_exactly_are_refused() {
+        // 2^53 + 1 has no f64: the extension would read it as 2^53.
+        let past = 9_007_199_254_740_993u64;
+        let exact = "must be a number JavaScript holds exactly";
+        let cases = [
+            (
+                json!({ "id": "n", "type": "number", "title": "N", "min": past, "default": 1 }),
+                format!("settings[0].min: {exact}"),
             ),
-            Err(vec![
-                "settings[0].default: must be at most 9007199254740992".to_string()
-            ])
+            (
+                json!({ "id": "n", "type": "number", "title": "N", "max": past, "default": 1 }),
+                format!("settings[0].max: {exact}"),
+            ),
+            (
+                json!({ "id": "n", "type": "number", "title": "N", "max": 9_007_199_254_740_992.0, "default": past }),
+                format!("settings[0].default: {exact}"),
+            ),
+            (
+                json!({ "id": "c", "type": "choice", "title": "C", "choices": [9_007_199_254_740_992.0, past], "default": 9_007_199_254_740_992.0 }),
+                format!("settings[0].choices[1]: {exact}"),
+            ),
+        ];
+        for (value, error) in cases {
+            assert_eq!(decl(value.clone()), Err(vec![error]), "{value}");
+        }
+        // 2^53 and 2^60 are f64s: kept as declared, whole or not.
+        let d = vec![
+            decl(json!({ "id": "n", "type": "number", "title": "N", "max": 1_152_921_504_606_846_976u64, "default": 9_007_199_254_740_992u64 })).unwrap(),
+            decl(json!({ "id": "c", "type": "choice", "title": "C", "choices": [9_007_199_254_740_992u64, 1.5], "default": 9_007_199_254_740_992.0 })).unwrap(),
+        ];
+        assert_eq!(d[1].default, json!(9_007_199_254_740_992u64));
+        assert_eq!(
+            validate_set(&d, "n", &json!(past)),
+            Err(format!("n: {exact}"))
+        );
+        assert_eq!(
+            validate_set(&d, "n", &json!(1_152_921_504_606_846_976.0)),
+            Ok(json!(1_152_921_504_606_846_976.0))
+        );
+        assert_eq!(
+            resolve(&d, &json!({ "n": past, "c": past }))["n"],
+            json!(9_007_199_254_740_992u64)
+        );
+        assert_eq!(
+            validate_set(&d, "c", &json!(past)),
+            Err("c: must be one of 9007199254740992, 1.5".to_string())
         );
         // A fraction still compares by value: 30.0 is the choice 30.
         assert_eq!(validate_set(&decls(), "every", &json!(30.0)), Ok(json!(30)));

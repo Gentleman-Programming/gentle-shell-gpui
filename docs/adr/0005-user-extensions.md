@@ -47,7 +47,7 @@ An extension is code written by someone else that runs inside the app's process.
 
 | What | Limit |
 | --- | --- |
-| Storage | 1 MiB serialized per extension, 64 KiB per value, keys of 1–128 chars, nesting ≤ 32. Saved at most once per second, atomically (temporary file and rename), and on disable and exit. An unreadable file is kept aside as `storage.json.corrupt` and the extension starts empty, with a log line. Removing an extension in Configuration deletes its package and its data. |
+| Storage | 1 MiB serialized per extension, 64 KiB per value, keys of 1–128 chars, nesting ≤ 32. Saved at most once per second, atomically (temporary file and rename), and on disable and exit. A file that isn't valid storage is kept aside as `storage.json.corrupt` and the extension starts empty, with a log line; one that can't be read stays in place and nothing is saved over it. Removing an extension in Configuration deletes its package and its data. |
 | Logs | The last 200 lines, ≤ 500 chars each, shown in the extension's details. |
 | Commands, settings | ≤ 32 each per extension. Commands appear in the palette as "*Extension name*: *title*". |
 | Notices | Title ≤ 120 chars, body ≤ 1,000, action labels ≤ 40 (longer text is cut with `…`); ≤ 3 actions; ≤ 8 waiting per extension. |
@@ -60,7 +60,7 @@ An extension is code written by someone else that runs inside the app's process.
 | Call | What it does |
 | --- | --- |
 | `every(ms, fn)`, `after(ms, fn)` → id; `cancel(id)` | Timers run by the host on the extension's thread. |
-| `on(event, fn)` | `command` `{ id }`; `action` `{ notice, action }`; `dismissed` `{ notice }`; `settings` `{ values }`; `language` `{ language }`. Events arrive in the order they happened; events for a notice that was replaced are dropped. |
+| `on(event, fn)` | `command` `{ id }`; `action` `{ notice, action }`; `dismissed` `{ notice }`; `settings` `{ values }`; `language` `{ language }`. `command`, `action` and `dismissed` arrive in the order they happened; `settings` and `language` keep only their latest value and run before the events still waiting; events for a notice that was replaced are dropped. |
 | `storage.get(key)`, `storage.set(key, value)`, `storage.remove(key)` | Private JSON. Reads are local to the extension's thread; `set` throws when a limit is exceeded. |
 | `settings` | Current values of the declared settings, resolved against their declarations. |
 | `notify({ id, title, body, actions, placement, timeoutMs })` | A notice under the core policy. `placement` is `"corner"` (default) or `"center"`. |

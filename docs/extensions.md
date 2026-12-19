@@ -104,6 +104,8 @@ Each setting has `id` (the id rule, unique), `type`, `title` (text, 1–80), an 
 | `text` | a string | `maxLength`: whole number 1–1,024 (default 1,024). |
 | `number` | any number in range | `min`, `max` (optional; `min` ≤ `max`), `step` (optional, > 0; only paces the control, any number in range is accepted). |
 
+Every number (a `default`, a `min`, a `max`, a `step`, a choice, a stored value) must be one JavaScript holds exactly: a whole number past 2⁵³ that a JavaScript number would round, such as `9007199254740993`, is refused.
+
 A stored value that is missing or no longer fits its declaration falls back to its default, setting by setting. Your code never sees a value its declaration doesn't allow.
 
 ### Errors
@@ -155,7 +157,7 @@ Timers: at most 64 live at once (one more fails); a delay under 10 ms becomes 10
 | `settings` | `{ values }` | A setting changed in Configuration; `values` has every setting. |
 | `language` | `{ language }` | The interface language changed. |
 
-Events arrive in the order they happened. Events for a notice you have since replaced are dropped.
+`command`, `action` and `dismissed` arrive in the order they happened. `settings` and `language` are state: changes that arrive while your code is busy become one event with the latest values, handled before the `command`, `action` and `dismissed` events still waiting. Events for a notice you have since replaced are dropped.
 
 ## Budgets: what disables an extension
 
@@ -192,7 +194,7 @@ One private JSON object per extension, kept in memory on its thread; `get` never
 
 - **Saving:** at most once a second, atomically (temporary file, then rename), and when the extension is disabled and when the app quits. A change made less than a second before a crash can be lost.
 - **Where:** `<app data>/user-extension-data/<id>/storage.json`, written only by the app. Don't edit it while the app runs.
-- **Unreadable file:** one that isn't valid JSON or breaks these limits is kept aside as `storage.json.corrupt`; the extension starts with empty storage and a line in its log.
+- **Unreadable file:** one that isn't valid JSON or breaks these limits is kept aside as `storage.json.corrupt`; the extension starts with empty storage and a line in its log. One the app can't read at all (a permission, a disk error) stays where it is: the extension starts empty, with a line in its log, and its storage isn't saved over that file.
 - **Removing** the extension in Configuration deletes its package and its storage.
 
 ## Notices
@@ -214,7 +216,7 @@ The app keeps notices calm, whatever extensions send:
 
 | Rule | Effect |
 | --- | --- |
-| Same extension, same `id` | Replaces the earlier notice where it stands. |
+| Same extension, same `id` | Replaces the earlier notice where it stands; with another `placement`, it moves there and may wait its turn. |
 | Center | One visible at a time; the rest wait in order. |
 | Corner | At most three visible; the rest wait. |
 | A slot frees up | It goes to the waiting notice whose extension shows the fewest. |

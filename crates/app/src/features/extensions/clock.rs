@@ -74,12 +74,16 @@ mod tests {
 
     const MS: Duration = Duration::from_millis(1);
 
+    /// Spins until the thread clock has counted 30 ms (on a busy machine
+    /// that takes longer than 30 ms of wall time; 5 s is the escape hatch),
+    /// then sleeps 40 ms: only the spin may count.
     #[test]
     fn spinning_advances_the_thread_clock_and_sleeping_does_not() {
+        let target = 30 * MS;
         let before = thread_cpu_now();
         let started = Instant::now();
         let mut spins = 0u64;
-        while started.elapsed() < 40 * MS {
+        while thread_cpu_now() - before < target && started.elapsed() < 5000 * MS {
             spins = std::hint::black_box(spins + 1);
         }
         let spun = thread_cpu_now() - before;
@@ -88,13 +92,18 @@ mod tests {
         std::thread::sleep(40 * MS);
         let slept = thread_cpu_now() - before;
 
+        // The wall-clock escape hatch may end the spin first on a starved
+        // machine; then only the direction below is certain.
+        if started.elapsed() < 5000 * MS {
+            assert!(
+                spun >= target,
+                "spinning {:?} counted {spun:?}",
+                started.elapsed()
+            );
+        }
+        assert!(slept < spun, "spun {spun:?}, slept {slept:?}");
         // Windows counts in scheduler ticks: only the direction is certain.
         #[cfg(unix)]
-        {
-            assert!(spun >= 30 * MS, "spinning 40 ms counted {spun:?}");
-            assert!(slept < 10 * MS, "sleeping 40 ms counted {slept:?}");
-        }
-        #[cfg(windows)]
-        assert!(spun > slept, "spun {spun:?}, slept {slept:?}");
+        assert!(slept < 10 * MS, "sleeping 40 ms counted {slept:?}");
     }
 }

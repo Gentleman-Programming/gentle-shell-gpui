@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gentle_core::extensions::budget::HEAP_BYTES;
+use gentle_core::extensions::log::LOG_LINE_MAX;
 use gentle_core::extensions::{Notice, Timers, check_storage_set, is_valid_id};
 use rquickjs::function::Opt;
 use rquickjs::{
@@ -92,8 +93,10 @@ impl Op {
             "overlay" => number(&a)
                 .map(Op::Overlay)
                 .ok_or_else(|| "overlay.play: ms must be a number".to_string()),
+            // Cut before it is queued: the log keeps no more, and a call may
+            // queue many.
             "log" => string(&a)
-                .map(Op::Log)
+                .map(|line| Op::Log(cut_chars(line, LOG_LINE_MAX + 1)))
                 .ok_or_else(|| "log: not text".to_string()),
             "storage.get" | "storage.remove" | "storage.set" => {
                 let Some(key) = string(&a) else {
@@ -126,6 +129,15 @@ impl Op {
         };
         Ok(op)
     }
+}
+
+/// `text`'s first `max` characters. One past the log's limit is kept, so
+/// the log still marks the line as cut.
+fn cut_chars(mut text: String, max: usize) -> String {
+    if let Some((at, _)) = text.char_indices().nth(max) {
+        text.truncate(at);
+    }
+    text
 }
 
 /// `value` as JSON (`JSON.stringify`); `None` when it has none (undefined,
@@ -451,6 +463,12 @@ impl Engine {
     fn thrown(&self, value: Value<'_>) -> Ended {
         if let Some(cut) = self.cut() {
             return cut;
+        }
+        // QuickJS throws `null` when the heap has no room for the error it
+        // meant to throw. A script that throws `null` itself only disables
+        // itself.
+        if value.is_null() {
+            return Ended::OutOfMemory;
         }
         let Some(exception) = value.as_exception() else {
             let text = value

@@ -19,13 +19,15 @@ pub(super) struct Loaded {
     pub map: Map<String, Value>,
     /// Why it starts empty, for the extension's log.
     pub problem: Option<String>,
-    /// A bad file couldn't be set aside: saving would overwrite it, so the
-    /// storage stays in memory.
+    /// A file couldn't be read or a bad one set aside: saving would
+    /// overwrite it, so the storage stays in memory.
     pub keep_file: bool,
 }
 
-/// `dir`'s storage. A file that can't be read, isn't a JSON object or is
-/// over a storage limit is renamed [`CORRUPT`] and the storage starts empty.
+/// `dir`'s storage. A file that isn't a JSON object or is over a storage
+/// limit is renamed [`CORRUPT`] and the storage starts empty. One that
+/// can't be read may be fine (a permission, a busy disk): it stays where it
+/// is and the storage starts empty without saving.
 pub(super) fn load(dir: &Path) -> Loaded {
     let path = dir.join(FILE);
     let problem = match fs::read(&path) {
@@ -36,7 +38,15 @@ pub(super) fn load(dir: &Path) -> Loaded {
                 keep_file: false,
             };
         }
-        Err(err) => format!("{FILE} could not be read ({err})"),
+        Err(err) => {
+            return Loaded {
+                map: Map::new(),
+                problem: Some(format!(
+                    "{FILE} could not be read ({err}): left in place; storage won't be saved, starting empty"
+                )),
+                keep_file: true,
+            };
+        }
         Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
             Ok(Value::Object(map)) => match check_storage(&map) {
                 Ok(()) => {
