@@ -61,7 +61,7 @@ impl Workspace {
             .gap_1();
 
         let spaces = self.sidebar_spaces(cx);
-        let sections = self.sidebar_project_sections();
+        let sections = self.sidebar_project_sections(cx);
         let entries = sections.iter().flat_map(|section| {
             let members = section.visible_members(&self.collapsed_project_groups, false);
             let header = match section {
@@ -72,7 +72,7 @@ impl Workspace {
             };
             header.into_iter().chain(members.iter().copied().map(Ok))
         });
-        for entry in entries {
+        for (position, entry) in entries.enumerate() {
             let index = match entry {
                 Ok(index) => index,
                 Err((name, members, expanded)) => {
@@ -81,7 +81,11 @@ impl Workspace {
                     continue;
                 }
             };
-            let space = &spaces[index];
+            // `spaces` is drawn order ([`Self::sidebar_spaces`]), not
+            // indexed by workspace: find the drawn entry for `index`.
+            let Some(space) = spaces.iter().find(|entry| entry.index == index) else {
+                continue;
+            };
             let color = space.mark.hue();
             let tabs = self.sidebar_tabs(index, cx);
             let open = self.sidebar_space_open(index);
@@ -104,7 +108,8 @@ impl Workspace {
                 .aria_expanded(open)
                 .aria_toggled(space.current.into())
                 .relative()
-                .when(index != 0, |d| d.mt(rems(GROUP_GAP / 16.)))
+                .debug_selector(move || format!("compact-workspace-{index}"))
+                .when(position != 0, |d| d.mt(rems(GROUP_GAP / 16.)))
                 .w(rems(TILE_WIDTH / 16.))
                 .h(rems(TILE_HEIGHT / 16.))
                 .flex_none()
@@ -388,6 +393,15 @@ impl Workspace {
                 d.child(self.sidebar_compact_button(true, cx).test_support())
             })
             .child(list)
+            // The compact rail draws no machine rows, so no machine
+            // row's + either: any open launcher is stale — its trigger
+            // stopped rendering without a close to announce — so the set
+            // is retained against nothing each frame
+            // ([`Self::machine_launchers_prune`]); with nothing open it
+            // is not retained at all: no canvas, no per-frame work.
+            .when(!self.machine_launchers_open.is_empty(), |d| {
+                d.child(self.machine_launchers_prune(Vec::new(), cx))
+            })
             .child(Self::new_workspace_button(
                 "compact-new-workspace",
                 IconName::FolderPlus,

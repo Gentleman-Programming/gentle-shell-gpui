@@ -322,6 +322,7 @@ impl Workspace {
                     }
                 }
                 SavedWorkspace {
+                    id: space.id,
                     name: space.name.clone(),
                     root: space.root.clone(),
                     tabs,
@@ -329,6 +330,7 @@ impl Workspace {
                     last_active: space.last_active,
                     badge: space.badge,
                     sidebar_expanded: space.sidebar_expanded,
+                    opened: space.opened,
                     project_group: space.project_group.clone(),
                 }
             })
