@@ -64,6 +64,11 @@ impl ProvidersView {
     ) {
         let target = remote::login_target(&machine.fingerprint, &machine.name, cx);
         let name = machine.name.clone();
+        // This machine's own sign-in carries the launch its local tabs
+        // were served with; another machine's resolves there as its
+        // plain sessions do, never under this app's local folders.
+        let launch =
+            remote::sign_in_launch(&machine.fingerprint, &pi_rpc::LaunchOptions::current());
         let target = match target {
             Ok(target) => {
                 self.machine = Some((machine, None));
@@ -77,7 +82,7 @@ impl ProvidersView {
         let unoffered = language::text(cx, "providers.machine.unoffered").replace("{}", &name);
         let silent = language::text(cx, "providers.machine.silent").replace("{}", &name);
         self._io = cx.spawn_in(window, async move |this, cx| {
-            let started = remote::open_login(target, unoffered, silent, cx)
+            let started = remote::open_login(target, &launch, unoffered, silent, cx)
                 .await
                 .map(|(login, rx)| (Helper::Machine(login), rx));
             Self::listen(started, this, cx).await;

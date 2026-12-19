@@ -584,6 +584,13 @@ impl Via {
             Self::Local | Self::Paired | Self::Tailnet { owner: true }
         )
     }
+
+    /// Whether it may choose how an agent starts here — carry a session
+    /// or sign-in launch: only this machine's own programs, as `choose`
+    /// on open refuses any other client's launch.
+    fn chooses_launch(self) -> bool {
+        matches!(self, Self::Local)
+    }
 }
 
 /// What a stopped agent leaves for a client that came in as `via`: its exit
@@ -2858,9 +2865,21 @@ impl Server {
             }
             // Signing in to a provider here writes this machine's
             // credentials: the owner's, as running a program here is.
-            DeviceMessage::LoginOpen { id } => {
+            DeviceMessage::LoginOpen { id, launch } => {
                 if !via().is_some_and(Via::runs_programs) {
                     return Err(NOT_OWNER_LOGIN.into());
+                }
+                // A carried launch chooses how sign-in starts here, as
+                // one on open chooses how an agent starts: only a client
+                // on this machine may send one (`choose`, above), because
+                // its folders steer which of this machine's installs the
+                // helper runs under. Anyone else signs in plainly, under
+                // this machine's own selection — as their sessions, which
+                // open plainly, run.
+                if launch.is_some() && !via().is_some_and(Via::chooses_launch) {
+                    return Err(
+                        "only a client on this machine may choose how sign-in starts".into(),
+                    );
                 }
                 let connection = self
                     .state
@@ -2870,7 +2889,7 @@ impl Server {
                     .map(|client| client.connection.clone())
                     .ok_or("the client's connection is closed")?;
                 self.logins
-                    .open(number, &id, connection)
+                    .open_for(number, &id, connection, launch)
                     .map(|()| None)
                     .map_err(Refusal::from)
             }
@@ -4357,17 +4376,47 @@ fn bot_backend(cwd: &Path) -> Result<LaunchSpec, String> {
     pi_rpc::resolve_backend(cwd).map_err(|err| format!("{err:#}"))
 }
 
-/// [`bot_session_file`] in the account's sessions folder or, for a saved
-/// conversation, in `legacy`.
+/// [`bot_conversation_in`] over the account's current sessions folder,
+/// the legacy per-bot folder and — for a saved conversation — every
+/// agent folder the launcher resolver enumerates as a candidate
+/// (`pi_rpc::candidate_agent_dirs`): a launcher switch (on Linux a PATH
+/// winner superseding a stale managed install) moves the current home,
+/// but a bot's saved conversation under the superseded install is still
+/// its own, so resume must not lose it. Nothing outside those
+/// host-enumerated folders counts, and a fresh conversation is accepted
+/// only under the current or legacy folder, as before.
 fn bot_conversation(legacy: Option<&Path>, file: &str, existing: bool) -> bool {
     let sessions = pi_rpc::resolve_homes().agent.join("sessions");
-    bot_session_file(&sessions, file, existing)
+    let candidates = if existing {
+        pi_rpc::candidate_agent_dirs()
+    } else {
+        Vec::new()
+    };
+    bot_conversation_in(&sessions, &candidates, legacy, file, existing)
+}
+
+/// [`bot_session_file`] in `current_sessions`, in `legacy`, or — when
+/// `existing` (a saved conversation is being resumed) — in the sessions
+/// folder of any of `candidate_agents`.
+fn bot_conversation_in(
+    current_sessions: &Path,
+    candidate_agents: &[PathBuf],
+    legacy: Option<&Path>,
+    file: &str,
+    existing: bool,
+) -> bool {
+    bot_session_file(current_sessions, file, existing)
         || legacy.is_some_and(|root| bot_session_file(root, file, existing))
+        || (existing
+            && candidate_agents
+                .iter()
+                .any(|agent| bot_session_file(&agent.join("sessions"), file, existing)))
 }
 
 /// `file` is inside the `sessions` folder. The launcher may report a
-/// not-yet-written file for a fresh conversation. No fallback to another
-/// folder or a fresh conversation on resume.
+/// not-yet-written file for a fresh conversation. No fallback to a
+/// folder outside the enumerated homes, and no fresh conversation on
+/// resume.
 fn bot_session_file(sessions: &Path, file: &str, existing: bool) -> bool {
     let mut path = sessions.to_path_buf();
     let Ok(relative) = Path::new(file).strip_prefix(&path) else {
@@ -4687,6 +4736,64 @@ fn is_question(record: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A bot conversation saved under a former install's agent folder
+    /// (the managed/bundled home a launcher switch superseded) is still
+    /// the bot's own conversation: accepted for resume. An arbitrary
+    /// folder, a not-yet-written file under a former home, and a `..`
+    /// escape stay rejected — the acceptance bound is the enumerated
+    /// candidate homes, nothing else.
+    #[test]
+    fn a_saved_bot_conversation_under_a_former_candidate_home_is_accepted() {
+        let root = std::env::temp_dir().join(format!("gs-bot-former-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let former_agent = root.join("former").join("agent");
+        let saved = former_agent.join("sessions").join("2026").join("bot.jsonl");
+        std::fs::create_dir_all(saved.parent().unwrap()).unwrap();
+        std::fs::write(&saved, "saved\n").unwrap();
+        let current_sessions = root.join("current").join("sessions");
+        std::fs::create_dir_all(&current_sessions).unwrap();
+        let elsewhere = root.join("elsewhere").join("sessions").join("bot.jsonl");
+        std::fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+        std::fs::write(&elsewhere, "not ours\n").unwrap();
+        let text = |path: &Path| path.to_string_lossy().into_owned();
+        let former = [former_agent.clone()];
+        // Saved under the former candidate home: resume may proceed.
+        assert!(bot_conversation_in(
+            &current_sessions,
+            &former,
+            None,
+            &text(&saved),
+            true
+        ));
+        // The same file under no enumerated home: rejected.
+        assert!(!bot_conversation_in(
+            &current_sessions,
+            &former,
+            None,
+            &text(&elsewhere),
+            true
+        ));
+        // A fresh (not yet written) conversation is not accepted under a
+        // former home: candidates are for saved conversations only.
+        let fresh = former_agent.join("sessions").join("fresh.jsonl");
+        assert!(!bot_conversation_in(
+            &current_sessions,
+            &former,
+            None,
+            &text(&fresh),
+            false
+        ));
+        // No `..` escape out of an enumerated sessions folder.
+        assert!(!bot_conversation_in(
+            &current_sessions,
+            &former,
+            None,
+            &format!("{}/../bot.jsonl", text(&former_agent.join("sessions"))),
+            true
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn stop_stderr_lines_go_only_to_clients_that_may_run_programs() {
@@ -5810,6 +5917,48 @@ mod tests {
         }
         drop(client);
         task.join().unwrap();
+        // A carried launch chooses how sign-in starts, so only this
+        // machine's own client may send one, as `choose` refuses a
+        // session launch from anyone else: a paired device (or the tailnet
+        // owner) signing in must not steer the helper to another of this
+        // machine's installs than its plain sessions run. The owner past
+        // that gate signs in plainly, under this machine's own selection.
+        let carried = wire::login_open_with(
+            "s1",
+            &pi_rpc::remote::relay::Launch {
+                path: vec!["/opt/b/bin".into()],
+                ..pi_rpc::remote::relay::Launch::default()
+            },
+        );
+        for via in [Via::Paired, Via::Tailnet { owner: true }] {
+            let (client, _, task) = join(&server, via);
+            client.send(&carried).unwrap();
+            assert_eq!(
+                plain::first_message(&client, HELLO_DEADLINE).unwrap(),
+                json!({"type":"error", "id":"s1",
+                    "message":"only a client on this machine may choose how sign-in starts"}),
+                "{via:?}: a foreign client may not steer sign-in"
+            );
+            drop(client);
+            task.join().unwrap();
+        }
+        // An empty carried launch is still a carried launch: the gate
+        // reads the launch's presence, not what it selects, so a paired
+        // device (or the tailnet owner) sending one is refused exactly
+        // as for a launch that steers the helper somewhere.
+        let empty = wire::login_open_with("s1", &Launch::default());
+        for via in [Via::Paired, Via::Tailnet { owner: true }] {
+            let (client, _, task) = join(&server, via);
+            client.send(&empty).unwrap();
+            assert_eq!(
+                plain::first_message(&client, HELLO_DEADLINE).unwrap(),
+                json!({"type":"error", "id":"s1",
+                    "message":"only a client on this machine may choose how sign-in starts"}),
+                "{via:?}: even an empty carried launch is a choice"
+            );
+            drop(client);
+            task.join().unwrap();
+        }
         // The owner is past the gate: no helper is open by that name.
         for via in [Via::Local, Via::Paired, Via::Tailnet { owner: true }] {
             let (owner, hello, task) = join(&server, via);
@@ -5847,6 +5996,18 @@ mod tests {
         }
         drop(client);
         task.join().unwrap();
+    }
+
+    /// A carried sign-in launch chooses how an agent starts, so only a
+    /// client on this machine may send one — as `choose` refuses a
+    /// session launch from anyone else. Whoever may run a program here
+    /// may still sign in, plainly, under this machine's own selection.
+    #[test]
+    fn only_this_machines_own_client_may_choose_a_sign_in_launch() {
+        assert!(Via::Local.chooses_launch());
+        assert!(!Via::Paired.chooses_launch());
+        assert!(!Via::Tailnet { owner: true }.chooses_launch());
+        assert!(!Via::Tailnet { owner: false }.chooses_launch());
     }
 
     #[test]

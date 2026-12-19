@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::home::{Homes, gentle_pi_root, home_dir, pi_package};
-use crate::launch::{LaunchSpec, child_path, resolve_node};
+use crate::launch::{LaunchSpec, child_path, node_on_path, resolve_node};
 use crate::remote::relay;
 
 const SCRIPT: &str = include_str!("login-helper.mjs");
@@ -256,18 +256,14 @@ impl LoginHelper {
         // A Shell without a locatable gentle-pi package keeps the providers it
         // already had: the helper treats the argument as optional.
         let gentle_pi = gentle_pi_root(spec);
-        // A self-contained or managed install runs its own Node; the PATH may have none.
-        let node = match &spec.bundled {
-            Some(bundled) => bundled.node.clone(),
-            None => resolve_node(&spec.cwd)?,
-        };
+        let node = helper_node(spec)?;
         let script = prepare_script(&script_dir())?;
         let mut command = crate::command(node);
         command
             .args(helper_args(&script, &package, gentle_pi.as_deref()))
             .current_dir(&spec.cwd)
             .env("PI_CODING_AGENT_DIR", &homes.agent)
-            .env("PATH", child_path())
+            .env("PATH", helper_path(spec))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -302,6 +298,35 @@ impl LoginHelper {
     pub fn request(&self, request: &LoginRequest) -> Result<()> {
         self.send(request.to_json())
     }
+}
+
+/// The PATH `spec` carries for its child, when it has one: the selection
+/// its session starts with (a per-request launch's folders included),
+/// absolute entries only as built. A spec without one keeps the global
+/// child PATH.
+fn helper_path(spec: &LaunchSpec) -> OsString {
+    spec.env
+        .iter()
+        .find(|(key, _)| key == "PATH")
+        .map(|(_, value)| value.clone())
+        .unwrap_or_else(child_path)
+}
+
+/// The Node the helper for `spec` runs: a bundled install's own first
+/// (the PATH may have none), else `node` on the spec's own PATH — a
+/// launcher selected from request-specific folders may be the only one
+/// holding Node, where the global search finds none — else the global
+/// merged search, as before.
+fn helper_node(spec: &LaunchSpec) -> Result<PathBuf> {
+    if let Some(bundled) = &spec.bundled {
+        return Ok(bundled.node.clone());
+    }
+    if let Some(path) = spec.env.iter().find(|(key, _)| key == "PATH")
+        && let Some(node) = node_on_path(&spec.cwd, &path.1)
+    {
+        return Ok(node);
+    }
+    resolve_node(&spec.cwd)
 }
 
 /// The folder this user's copy of the helper runs from, in their own cache
@@ -500,6 +525,87 @@ mod tests {
             args(Some(Path::new("gentle-pi"))),
             ["helper.mjs", "pi-coding-agent", "gentle-pi"]
         );
+    }
+
+    /// The helper runs under the selected spec, not this process's
+    /// globals: a launcher selected from request-specific folders whose
+    /// only Node sits in those folders starts its session with
+    /// `spec.env`'s PATH, and sign-in must find that Node and hand the
+    /// helper that PATH; a bundled install's own Node still wins, and a
+    /// spec with no PATH keeps the global child PATH.
+    #[test]
+    fn the_helper_takes_its_node_and_path_from_the_spec() {
+        let root = std::env::temp_dir().join(format!("pi-rpc-helper-spec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bindir = root.join("tools");
+        std::fs::create_dir_all(&bindir).unwrap();
+        let name = if cfg!(windows) { "node.exe" } else { "node" };
+        let node = bindir.join(name);
+        std::fs::write(&node, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mut perms = std::fs::metadata(&node).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&node, perms).unwrap();
+        }
+        let path = std::env::join_paths([bindir.clone()]).unwrap();
+        let spec =
+            |env: Vec<(String, OsString)>, bundled: Option<crate::BundledInstall>| LaunchSpec {
+                program: root.join("gentle-shell"),
+                args: Vec::new(),
+                cwd: root.clone(),
+                env,
+                launcher: root.join("gentle-shell"),
+                bundled,
+            };
+        let selected = spec(vec![("PATH".into(), path.clone())], None);
+        assert_eq!(helper_node(&selected).unwrap(), node);
+        assert_eq!(helper_path(&selected), path);
+        let bundled_node = root.join("bundled-node");
+        let bundled = spec(
+            vec![("PATH".into(), path.clone())],
+            Some(crate::BundledInstall {
+                node: bundled_node.clone(),
+                package: root.clone(),
+                managed: false,
+            }),
+        );
+        assert_eq!(helper_node(&bundled).unwrap(), bundled_node);
+        assert_eq!(helper_path(&bundled), path);
+        let plain = spec(Vec::new(), None);
+        assert_eq!(helper_path(&plain), child_path());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `node_on_path` searches absolute PATH entries only: a relative
+    /// entry (`tools`) would resolve against the session folder, so a
+    /// workspace's own `tools/node` is never the interpreter — while
+    /// the same folder named absolutely is.
+    #[test]
+    fn node_on_path_searches_only_absolute_entries() {
+        let root = std::env::temp_dir().join(format!("pi-rpc-node-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bindir = root.join("tools");
+        std::fs::create_dir_all(&bindir).unwrap();
+        let name = if cfg!(windows) { "node.exe" } else { "node" };
+        let node = bindir.join(name);
+        std::fs::write(&node, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mut perms = std::fs::metadata(&node).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&node, perms).unwrap();
+        }
+        assert_eq!(
+            node_on_path(&root, &OsString::from("tools")),
+            None,
+            "a relative entry must not resolve against the session folder"
+        );
+        let absolute = std::env::join_paths([bindir]).unwrap();
+        assert_eq!(node_on_path(&root, &absolute), Some(node));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A scratch folder of its own for test `name`, emptied first.

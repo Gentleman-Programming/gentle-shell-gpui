@@ -143,7 +143,9 @@
 //!   refused alike: sign in to model providers on that machine, as the
 //!   app's Sign in does here, on the machine's own `auth.json`.
 //!   `{"type":"login_open","id":"…"}` starts the machine's own sign-in
-//!   helper (`login-helper.mjs`, [`crate::LoginHelper`]), answered
+//!   helper, under the launch an optional `"launch"` object names (the
+//!   client's own for its sessions here) when one is sent
+//!   (`login-helper.mjs`, [`crate::LoginHelper`]), answered
 //!   `login_opened`; `{"type":"login_input","id":"…","request":{"type":"list"}}`
 //!   gives it one request ([`crate::LoginRequest`]: `list`, `login` with
 //!   `provider` and `authType`, `logout` with `provider`, `response` with
@@ -674,9 +676,12 @@ pub enum DeviceMessage {
         path: String,
         limit: u64,
     },
-    /// Start the server's machine's sign-in helper, as `id`.
+    /// Start the server's machine's sign-in helper, as `id`. `launch`,
+    /// when sent, is the client's own launch for its sessions here, so
+    /// sign-in resolves the launcher and homes those sessions use.
     LoginOpen {
         id: String,
+        launch: Option<Launch>,
     },
     /// Give sign-in helper `id` one request.
     LoginInput {
@@ -1083,6 +1088,14 @@ pub fn bot_assignment_replies(
 /// `login_open`, to a server: start its sign-in helper as `id`.
 pub fn login_open(id: &str) -> Value {
     json!({"type": "login_open", "id": id})
+}
+
+/// `login_open` carrying `launch`: the client's launch for its sessions
+/// on this machine, so the helper runs under the launcher (and homes)
+/// those sessions selected. An older server reads it as a plain
+/// `login_open`.
+pub fn login_open_with(id: &str, launch: &Launch) -> Value {
+    json!({"type": "login_open", "id": id, "launch": launch.to_json()})
 }
 
 /// `login_input`, to a server: give its sign-in helper `id` `request`.
@@ -2285,6 +2298,10 @@ impl DeviceMessage {
             },
             "login_open" => Self::LoginOpen {
                 id: id(message, "id")?,
+                launch: match message.get("launch").filter(|launch| !launch.is_null()) {
+                    Some(launch) => Some(Launch::parse(launch)?),
+                    None => None,
+                },
             },
             "login_input" => Self::LoginInput {
                 id: id(message, "id")?,
@@ -3849,8 +3866,25 @@ mod tests {
         use crate::LoginRequest;
         assert!(matches!(
             DeviceMessage::parse(&login_open("s1")),
-            Ok(DeviceMessage::LoginOpen { id }) if id == "s1"
+            Ok(DeviceMessage::LoginOpen { id, launch: None }) if id == "s1"
         ));
+        // A launch carried with the open (the tab's own, so sign-in
+        // resolves the launcher and homes its session uses) round-trips;
+        // a malformed one is refused whole.
+        let launch = Launch {
+            path: vec!["/opt/b/bin".into()],
+            ..Launch::default()
+        };
+        assert!(matches!(
+            DeviceMessage::parse(&login_open_with("s1", &launch)),
+            Ok(DeviceMessage::LoginOpen { id, launch: Some(sent) }) if id == "s1" && sent == launch
+        ));
+        assert!(
+            DeviceMessage::parse(
+                &json!({"type": "login_open", "id": "s1", "launch": {"path": "x"}})
+            )
+            .is_err()
+        );
         assert!(matches!(
             DeviceMessage::parse(&login_close("s1")),
             Ok(DeviceMessage::LoginClose { id }) if id == "s1"

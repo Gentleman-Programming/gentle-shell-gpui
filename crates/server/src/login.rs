@@ -54,20 +54,33 @@ impl Logins {
     /// answering on `connection`: `login_opened`, then each message it
     /// writes (`login_message`), and `login_closed` once it ends. Why not,
     /// when the client has one by that id, has as many as it may, or the
-    /// helper can't start here.
-    pub fn open(
+    /// helper can't start here. Under `launch`, when this machine's own
+    /// client sent one (the only client the host lets carry one, as on
+    /// open), the backend and the homes follow the launcher that launch
+    /// selects for its sessions here, so credentials land in those
+    /// sessions' `auth.json` even on Linux, where client PATH folders are
+    /// searched before the server's fallback install. Without one, the
+    /// server's own selection resolves, as a plain session's does.
+    pub fn open_for(
         self: &Arc<Self>,
         client: u64,
         id: &str,
         connection: Arc<Connection>,
+        launch: Option<wire::Launch>,
     ) -> Result<(), String> {
         // As agents start here: the account's home, the server's
         // `gentle-shell` and its homes.
         self.open_with(client, id, connection, || {
             let home = crate::host::folder("~")?;
-            pi_rpc::resolve_backend(&home)
-                .and_then(|spec| LoginHelper::spawn_relayed(&spec, &pi_rpc::resolve_homes()))
-                .map_err(|error| format!("{error:#}"))
+            let spec = match &launch {
+                Some(launch) => pi_rpc::resolve_backend_with(&home, &launch.options()),
+                None => pi_rpc::resolve_backend(&home),
+            };
+            spec.and_then(|spec| {
+                let homes = pi_rpc::resolve_homes_for_launcher(&spec.launcher);
+                LoginHelper::spawn_relayed(&spec, &homes)
+            })
+            .map_err(|error| format!("{error:#}"))
         })
     }
 

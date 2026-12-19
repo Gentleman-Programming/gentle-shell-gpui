@@ -18,7 +18,7 @@ mod stderr_tail;
 
 pub use home::{
     Homes, adopt_standalone_config, backend_homes, gentle_pi_root, launcher_config_path,
-    pi_package, resolve_homes, use_backend_homes,
+    pi_package, resolve_homes, resolve_homes_for_launcher, use_backend_homes,
 };
 pub use login::{
     AuthEvent, AuthPrompt, LoginHelper, LoginMessage, LoginRequest, PromptOption, ProviderInfo,
@@ -31,10 +31,10 @@ pub use job::contain;
 pub use launch::neutral_dir;
 pub use launch::{
     BundledInstall, LaunchOptions, LaunchSpec, PathProbe, backend_version, bundled_install,
-    child_path, command, find_program, forget_cached, forget_versions, managed_install_root,
-    output_within, path_probe, remote_backend, resolve_backend, resolve_backend_with, resolve_node,
-    set_extensions, set_extra_path, set_login_path_file, set_system_prompt, split_args,
-    version_output, version_stderr,
+    candidate_agent_dirs, child_path, command, find_program, forget_cached, forget_versions,
+    managed_install_root, output_within, path_probe, remote_backend, resolve_backend,
+    resolve_backend_with, resolve_node, set_extensions, set_extra_path, set_login_path_file,
+    set_system_prompt, split_args, version_output, version_stderr,
 };
 pub use process::{process_cwd, redirection_guard};
 pub use record::{Record, Response, UiMethod, UiRequest, parse_record};
