@@ -3905,16 +3905,18 @@ function fitViewport() {
     const box = appBox(viewport, { height, full: tallest }, follow);
     if (!box) return;
     // With the keyboard up, the bottom of the screen is the keyboard's: no
-    // room kept for the home indicator.
-    root.classList.toggle('keyboard', Math.min(height, Math.floor(viewport.height)) < tallest - KEYBOARD_MIN);
+    // room kept for the home indicator. Only a touch screen has one: a
+    // computer's window made shorter is no keyboard.
+    const media = (query) => Boolean(window.matchMedia?.(query)?.matches);
+    const touch = media('(pointer: coarse)');
+    root.classList.toggle('keyboard', touch && Math.min(height, Math.floor(viewport.height)) < tallest - KEYBOARD_MIN);
     // An installed app on an iPhone reports a keyboard opened on its side as
     // a sliver (68 px), and upright too from then on until it reopens: the
     // box stays under the keyboard and no height tells how much. Typing on a
     // touch screen with no keyboard seen, on its side or upright once that
     // happened, the composer goes to the top of the screen (app.css); a
     // keyboard seen again or the field left, it comes back.
-    const media = (query) => Boolean(window.matchMedia?.(query)?.matches);
-    const unseen = typing() && !root.classList.contains('keyboard') && media('(pointer: coarse)');
+    const unseen = typing() && !root.classList.contains('keyboard') && touch;
     if (unseen && media('(orientation: landscape)')) blindOnSide = true;
     root.classList.toggle('blind', unseen && blindOnSide);
     root.style.setProperty('--app-top', `${box.top}px`);

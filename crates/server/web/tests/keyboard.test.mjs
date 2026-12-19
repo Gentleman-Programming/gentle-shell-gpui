@@ -18,8 +18,8 @@ const rule = (selector) => {
 
 // A phone 796 tall with nothing focused, and `fitViewport` already run on it.
 // `screen`: the screen's size as the browser reports it, when the test needs it.
-// `pointer`: 'coarse' for a touch screen, else a mouse; the orientation is the layout's.
-function harness({ screen, pointer = 'fine' } = {}) {
+// `pointer`: 'coarse' for a touch screen (a phone), 'fine' for a mouse; the orientation is the layout's.
+function harness({ screen, pointer = 'coarse' } = {}) {
   const start = js.indexOf('const KEYBOARD_MIN');
   assert.ok(start >= 0, 'app.js has the keyboard handling');
   const source = js.slice(start, js.indexOf('// ----', start)).replace('export function', 'function');
@@ -345,6 +345,15 @@ test('the keyboard mark: a shorter visible area or layout, not a browser bar or 
   home.viewport.height = 894;
   home.run(150);
   assert.equal(home.root.classList.contains('keyboard'), false);
+  // A computer's window made shorter, a field focused or not, is no keyboard.
+  for (const focused of [false, true]) {
+    const desk = harness({ pointer: 'fine' });
+    if (focused) desk.focus('TEXTAREA');
+    desk.root.clientHeight = 300;
+    desk.viewport.height = 300;
+    desk.fire('resize');
+    assert.equal(desk.root.classList.contains('keyboard'), false);
+  }
 });
 
 test('a panned page is not slid back unless a field has the focus', () => {
@@ -507,7 +516,7 @@ test('html.blind: never upright with no turn typed on its side first, never with
   assert.equal(seen.root.classList.contains('keyboard'), true);
   assert.equal(seen.root.classList.contains('blind'), false);
   // A mouse (a computer): never, on its side or after.
-  const desk = harness({ screen: IPHONE });
+  const desk = harness({ screen: IPHONE, pointer: 'fine' });
   typingOnItsSide(desk);
   assert.equal(desk.root.classList.contains('blind'), false);
   upright(desk);
