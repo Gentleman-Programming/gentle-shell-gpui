@@ -146,19 +146,23 @@ impl Workspace {
     /// shown one when its root is `folder` (so a second Space at the same
     /// root keeps its own scope), else the workspace rooted at `folder`
     /// (a history opened from a tab working in another workspace's
-    /// repository), else the shown one (a remote folder, or a folder no
-    /// workspace is rooted at).
+    /// repository). A folder on another machine, or one no workspace is
+    /// rooted at, has no owner (#1430 T4): no workspace preference seeds
+    /// it (it opens at HEAD) and its scope is never captured into one —
+    /// a remote repository's HEAD fallback for a branch it lacks must
+    /// not overwrite the shown workspace's local scope.
     fn history_owner(&self, folder: &crate::features::git::Folder) -> Option<usize> {
+        if folder.machine().is_some() {
+            return None;
+        }
         let shown_at_folder = self.space().is_some_and(|space| {
-            folder.machine().is_none()
-                && workspaces::root_key(space.root.clone())
-                    == workspaces::root_key(folder.path().to_path_buf())
+            workspaces::root_key(space.root.clone())
+                == workspaces::root_key(folder.path().to_path_buf())
         });
         if shown_at_folder {
             return Some(self.current);
         }
         self.space_at_root(folder)
-            .or_else(|| self.space().map(|_| self.current))
     }
 
     /// Remember the docked history's shown scope for the Space that owns
@@ -167,19 +171,20 @@ impl Workspace {
     /// owner is the Space recorded when the view was created, so capture
     /// still resolves after the root (or the shown workspace) has moved
     /// on, and a view showing another workspace's repository writes to
-    /// that workspace, never to the shown one.
+    /// that workspace, never to the shown one. An ownerless view stays
+    /// unowned (#1430 T4): it is never re-resolved to whatever workspace
+    /// exists (or is shown) by capture time.
     pub(super) fn capture_history_scope(&mut self, cx: &App) {
-        let Some((folder, view, owner)) = self.sidebar_history.clone() else {
+        let Some((_, view, owner)) = self.sidebar_history.clone() else {
             return;
         };
-        let scope = view.read(cx).scope().clone();
-        let index = match owner {
-            Some(id) => self.spaces.iter().position(|space| space.id == id),
-            None => self.history_owner(&folder),
+        let Some(id) = owner else {
+            return;
         };
-        if let Some(index) = index {
-            self.spaces[index].history_scope = scope;
-        }
+        let Some(index) = self.spaces.iter().position(|space| space.id == id) else {
+            return;
+        };
+        self.spaces[index].history_scope = view.read(cx).scope().clone();
     }
 
     /// The scope a new docked history at `cwd` opens with: its owning
@@ -1622,6 +1627,95 @@ mod history_refresh_tests {
             docked(&workspace, &mut cx),
             ["first"],
             "the second Space keeps its own branch scope, not A's All"
+        );
+    }
+
+    /// #1246/#1430 T4 finding 1: a remote repository where the shown
+    /// workspace's remembered branch does not exist reads as HEAD; that
+    /// fallback must not overwrite the local scope when the local
+    /// history is reopened.
+    #[gpui_kit::test]
+    fn remote_history_fallback_does_not_overwrite_the_local_scope(cx: &mut TestAppContext) {
+        let scratch = crate::TestDir::new();
+        let (root, far) = (scratch.0.join("app"), scratch.0.join("far"));
+        if !repository(&root, "first") || !repository(&far, "far first") {
+            return;
+        }
+        with_side_branch(&root, "on side");
+        let (workspace, mut cx) = super::super::render::tests::drawn_workspaces(
+            cx,
+            vec![Space::new("A".into(), root.clone())],
+            0,
+            1280.,
+            1.,
+        );
+        cx.update(|window, cx| {
+            crate::features::files::init(cx);
+            crate::app::integration::attach_sidebar(&workspace, window, cx);
+        });
+        show_history_at(&workspace, &mut cx, &root);
+        set_docked_scope(
+            &workspace,
+            &mut cx,
+            crate::features::git::Scope::Branch("side".into()),
+        );
+        cx.run_until_parked();
+        assert!(docked(&workspace, &mut cx).iter().any(|s| s == "on side"));
+        // The same repository on another machine, which has no `side`:
+        // a played machine whose folders are this repository's paths.
+        // Its read resolves the inherited branch scope to HEAD (the
+        // fallback `git::log` tests cover); show that resolved scope
+        // directly, then reopen the local history in the same breath,
+        // as returning to the local tab does.
+        let (machine, _heard) = git::tests::played_machine(true);
+        let remote = Folder::on(machine, &far);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.show_git_history(remote, window, cx);
+                let view = ws.sidebar_history.as_ref().unwrap().1.clone();
+                view.update(cx, |view, cx| {
+                    view.show(crate::features::git::Scope::Head, cx)
+                });
+                ws.show_git_history(Folder::here(&root), window, cx);
+            })
+        });
+        cx.run_until_parked();
+        assert!(
+            docked(&workspace, &mut cx).iter().any(|s| s == "on side"),
+            "the local branch scope survives the remote HEAD fallback"
+        );
+    }
+
+    /// #1246/#1430 T4 finding 2: a docked history created before any
+    /// workspace existed is ownerless; creating the first workspace
+    /// (rooted elsewhere) must not capture its scope for that workspace.
+    #[gpui_kit::test]
+    fn ownerless_history_scope_is_not_captured_into_the_first_workspace(cx: &mut TestAppContext) {
+        let scratch = crate::TestDir::new();
+        let (root, other) = (scratch.0.join("app"), scratch.0.join("other"));
+        if !repository(&root, "first") || !repository(&other, "bee first") {
+            return;
+        }
+        with_side_branch(&root, "on side");
+        with_side_branch(&other, "bee on side");
+        let (workspace, mut cx) = drawn_workspace(cx, None::<Space>, 1280., 1.);
+        cx.update(|window, cx| {
+            crate::features::files::init(cx);
+            crate::app::integration::attach_sidebar(&workspace, window, cx);
+        });
+        show_history_at(&workspace, &mut cx, &root);
+        set_docked_scope(&workspace, &mut cx, crate::features::git::Scope::All);
+        cx.run_until_parked();
+        assert!(docked(&workspace, &mut cx).iter().any(|s| s == "on side"));
+        let target = other.clone();
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.create_workspace(None, target, window, cx))
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            docked(&workspace, &mut cx),
+            ["bee first"],
+            "the first workspace opens at its own HEAD, not the ownerless All"
         );
     }
 }

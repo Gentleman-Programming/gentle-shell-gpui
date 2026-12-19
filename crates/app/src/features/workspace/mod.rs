@@ -648,8 +648,9 @@ pub struct Workspace {
         crate::features::git::Folder,
         Entity<crate::features::history::HistoryView>,
         // The Space (`Space::id`) that owns this docked view's scope
-        // (#1246), recorded when it was created; `None` only when no
-        // workspace existed then.
+        // (#1246), recorded when it was created; `None` when it had no
+        // owner then (no workspace existed, or its folder is on another
+        // machine or rooted at no workspace — #1430 T4).
         Option<u64>,
     )>,
     sidebar_visible: bool,
