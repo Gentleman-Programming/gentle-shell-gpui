@@ -178,13 +178,14 @@ pub fn is_locked(paths: &Paths) -> bool {
 /// Identity recorded in `<state>/server.pid` while a server holds
 /// `<state>/server.lock`.
 pub fn lock_owner(paths: &Paths) -> Option<LockOwner> {
-    if !is_locked(paths) {
-        return None;
+    match lock_state(paths) {
+        LockState::Owned(owner) => Some(owner),
+        LockState::Unlocked | LockState::Unknown => None,
     }
-    let text = std::fs::read_to_string(pid_path(paths)).ok()?;
-    if !is_locked(paths) {
-        return None;
-    }
+}
+
+/// The owner recorded in `server.pid` text, if it parses.
+fn parse_owner(text: &str) -> Option<LockOwner> {
     let record: serde_json::Value = serde_json::from_str(text.trim()).ok()?;
     let pid = record["pid"].as_u64().and_then(|p| u32::try_from(p).ok())?;
     let instance = record["instance"].as_str()?.to_string();
@@ -202,6 +203,36 @@ pub fn lock_owner(paths: &Paths) -> Option<LockOwner> {
         instance,
         args,
     })
+}
+
+/// Who owns the state folder according to `<state>/server.lock`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LockState {
+    /// No server holds the lock: none runs, or one that predates the lock.
+    Unlocked,
+    /// A server holds the lock and has published its identity.
+    Owned(LockOwner),
+    /// A server holds the lock but its identity can't be read: it has not
+    /// published `server.pid` yet, or already removed it on its way out.
+    Unknown,
+}
+
+/// The current [`LockState`] of `paths`' state folder, read in one pass: the
+/// lock is held both before and after `server.pid` is read, so the identity
+/// read belongs to the holder seen, and a server that only takes the lock
+/// midway reads as `Unlocked`, never as an unknown holder.
+pub fn lock_state(paths: &Paths) -> LockState {
+    if !is_locked(paths) {
+        return LockState::Unlocked;
+    }
+    let text = std::fs::read_to_string(pid_path(paths)).ok();
+    if !is_locked(paths) {
+        return LockState::Unlocked;
+    }
+    match text.as_deref().and_then(parse_owner) {
+        Some(owner) => LockState::Owned(owner),
+        None => LockState::Unknown,
+    }
 }
 
 /// PID recorded in `<state>/server.pid` while a server holds `<state>/server.lock`.
@@ -972,6 +1003,39 @@ mod tests {
         );
 
         drop(lock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lock_state_distinguishes_unlocked_owned_and_unknown_holders() {
+        let dir = std::env::temp_dir().join(format!("gss-lock-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::in_dir(&dir);
+        paths.create().unwrap();
+        let pid_file = paths.dir.join("server.pid");
+
+        assert_eq!(lock_state(&paths), LockState::Unlocked);
+        // A leftover record means nothing while no server holds the lock.
+        std::fs::write(&pid_file, r#"{"pid":999,"instance":"stale","args":[]}"#).unwrap();
+        assert_eq!(lock_state(&paths), LockState::Unlocked);
+
+        let lock = InstanceLock::acquire_for_server(&paths, "inst-1", &["--web".into()]).unwrap();
+        let owner = LockOwner {
+            pid: std::process::id(),
+            instance: "inst-1".into(),
+            args: vec!["--web".into()],
+        };
+        assert_eq!(lock_state(&paths), LockState::Owned(owner.clone()));
+        assert_eq!(lock_owner(&paths), Some(owner));
+
+        std::fs::remove_file(&pid_file).unwrap();
+        assert_eq!(lock_state(&paths), LockState::Unknown);
+        assert_eq!(lock_owner(&paths), None);
+        std::fs::write(&pid_file, "{malformed").unwrap();
+        assert_eq!(lock_state(&paths), LockState::Unknown);
+
+        drop(lock);
+        assert_eq!(lock_state(&paths), LockState::Unlocked);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
