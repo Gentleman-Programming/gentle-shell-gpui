@@ -1672,6 +1672,16 @@ pub fn output_within(
         match exited {
             Some((_, at)) if at.elapsed() >= DRAIN_GRACE => break,
             None if Instant::now() >= deadline => {
+                // A child leading its own process group (the login shell)
+                // takes what it started with it, or one that inherited stdout
+                // would outlive the run.
+                #[cfg(unix)]
+                // SAFETY: plain syscall on a pid we own; for a child that
+                // isn't a group leader there is no such group and it fails
+                // harmlessly (ESRCH).
+                unsafe {
+                    libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 return None;
@@ -1715,9 +1725,17 @@ struct BasePath {
     /// takes it, and none after `forget_cached`, which wants a fresh read.
     offered: bool,
     /// `value` is still the saved login PATH: the background read hasn't
-    /// answered yet, so a program missing from it may be in the fresh one.
+    /// answered yet, or the login shell read failed, so a program missing
+    /// from it may be in a fresh one.
     provisional: bool,
+    /// When the last login shell read failed: a miss reads it again only
+    /// [`FAILED_READ_RETRY`] later, so a shell that always fails or hangs
+    /// doesn't cost every lookup a run of up to [`LOGIN_PATH_TIMEOUT`].
+    failed_at: Option<std::time::Instant>,
 }
+
+/// How long after a failed login shell read a miss reads it again.
+const FAILED_READ_RETRY: Duration = Duration::from_secs(30);
 
 impl BasePath {
     const fn new() -> Self {
@@ -1726,6 +1744,7 @@ impl BasePath {
             generation: 0,
             offered: false,
             provisional: false,
+            failed_at: None,
         }
     }
 
@@ -1734,6 +1753,7 @@ impl BasePath {
         self.generation += 1;
         self.offered = true;
         self.provisional = false;
+        self.failed_at = None;
     }
 }
 
@@ -1774,13 +1794,16 @@ fn resolve_base(
         base.provisional = true;
         let generation = base.generation;
         std::thread::spawn(move || {
-            let Some(fresh) = login(&source) else {
-                return;
-            };
+            let fresh = login(&source);
             let mut base = state.lock().unwrap_or_else(|e| e.into_inner());
             if base.generation != generation {
                 return;
             }
+            let Some(fresh) = fresh else {
+                // Still the saved PATH, read again only after the delay.
+                base.failed_at = Some(std::time::Instant::now());
+                return;
+            };
             if fresh != saved {
                 save_login_path(&file, &source, &fresh);
             }
@@ -1793,15 +1816,21 @@ fn resolve_base(
     if let (Some(file), Some(fresh)) = (&file, &fresh) {
         save_login_path(file, &source, fresh);
     }
+    // A read that failed or timed out (a busy machine right after login)
+    // isn't the answer for the whole run: the next miss reads it again.
+    base.provisional = fresh.is_none();
+    base.failed_at = fresh.is_none().then(std::time::Instant::now);
     let value = merge_login(fresh);
     base.value = Some(value.clone());
     value
 }
 
 /// The run started on the saved login PATH and the fresh read hasn't
-/// answered: read the login shell now (a program wasn't found, and an
-/// install since the last launch may have added its folder) and keep what it
-/// found. Whether the PATH may have changed; `false` once it is a fresh read.
+/// answered, or the login shell read failed (again only
+/// [`FAILED_READ_RETRY`] after a failure): read the login shell now (a
+/// program wasn't found, and an install since the last launch may have
+/// added its folder) and keep what it found. Whether the PATH may have
+/// changed; `false` once it is a fresh read.
 fn confirm_base(
     state: &'static Mutex<BasePath>,
     file: Option<PathBuf>,
@@ -1809,15 +1838,22 @@ fn confirm_base(
     login: fn(&str) -> Option<OsString>,
 ) -> bool {
     let mut base = state.lock().unwrap_or_else(|e| e.into_inner());
-    if !base.provisional {
+    if !base.provisional
+        || base
+            .failed_at
+            .is_some_and(|failed| failed.elapsed() < FAILED_READ_RETRY)
+    {
         return false;
     }
-    base.provisional = false;
     // The background read, still running, is dropped: this one answers.
     base.generation += 1;
     let Some(fresh) = login(&source) else {
+        // Still unconfirmed: a later miss tries again.
+        base.failed_at = Some(std::time::Instant::now());
         return false;
     };
+    base.provisional = false;
+    base.failed_at = None;
     if let Some(file) = &file {
         save_login_path(file, &source, &fresh);
     }
@@ -2023,6 +2059,22 @@ fn login_shell_path(shell: &str) -> Option<OsString> {
         ])
         .stdin(Stdio::null())
         .stderr(Stdio::null());
+    // Its own session, so a run past the deadline is killed with what its rc
+    // files started (`output_within` kills the group the session leads).
+    // Not just its own process group: an interactive zsh in a background
+    // group of the terminal the app was started from waits to take that
+    // terminal and never answers; with no controlling terminal it can't.
+    #[cfg(unix)]
+    // SAFETY: `setsid` is async-signal-safe, the only kind of call allowed
+    // between fork and exec.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut command, || {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     let (_, out) = output_within(&mut command, LOGIN_PATH_TIMEOUT)?;
     let start = out.find(START)? + START.len();
     let end = out[start..].find(END)? + start;
@@ -2200,6 +2252,39 @@ mod tests {
         let out = output_within(&mut command, std::time::Duration::from_millis(300));
         assert_eq!(out, None);
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    /// A run killed at its deadline takes the processes it started with it
+    /// when it leads its own process group (a login shell whose rc file
+    /// started one that inherited stdout), so none is left holding the pipe.
+    #[cfg(unix)]
+    #[test]
+    fn output_within_kills_the_process_group_of_a_run_past_its_deadline() {
+        use std::os::unix::process::CommandExt as _;
+        let dir = login_dir("killpg");
+        let pid_file = dir.join("pid");
+        let mut command = crate::command("/bin/sh");
+        command
+            .args(["-c", r#"sleep 30 & echo $! > "$1"; wait"#, "sh"])
+            .arg(&pid_file)
+            .process_group(0);
+        let out = output_within(&mut command, Duration::from_millis(500));
+        assert_eq!(out, None);
+        let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        // SAFETY: signal 0 only checks that `pid` exists; nothing is sent.
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the background child outlived the run"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(target_os = "linux")]
@@ -2541,6 +2626,117 @@ mod tests {
         );
         assert_eq!(path, merge_login(None));
         assert!(!none.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A background read of the login shell that fails (or times out) on a
+    /// saved login PATH delays the next read like any failed one: a miss
+    /// right after it doesn't run the shell, one past [`FAILED_READ_RETRY`]
+    /// does.
+    #[test]
+    fn a_failed_background_read_delays_the_next_one() {
+        static STATE: Mutex<BasePath> = Mutex::new(BasePath::new());
+        let dir = login_dir("failed-background");
+        let shell = fake_shell(&dir, "exit 1");
+        let file = dir.join("login-path.json");
+        save_login_path(&file, &shell, OsStr::new("/saved/bin"));
+        let base = || resolve_base(&STATE, Some(file.clone()), shell.clone(), login_shell_path);
+        let confirm = || confirm_base(&STATE, Some(file.clone()), shell.clone(), login_shell_path);
+
+        assert_eq!(first_dir(&base()), Path::new("/saved/bin"));
+        wait_until("the background read", || runs(&shell) == 1);
+        // Past the run's drain grace: the read has come back empty.
+        std::thread::sleep(DRAIN_GRACE * 3);
+        assert!(!confirm());
+        assert_eq!(runs(&shell), 1, "not again right after the failure");
+        {
+            let mut base = STATE.lock().unwrap();
+            // `None` (a clock younger than the delay) counts as past it too.
+            base.failed_at = base
+                .failed_at
+                .and_then(|at| at.checked_sub(FAILED_READ_RETRY));
+        }
+        assert!(!confirm());
+        assert_eq!(runs(&shell), 2, "read again after the delay");
+        assert_eq!(first_dir(&base()), Path::new("/saved/bin"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A login shell read that fails or times out with no saved login PATH
+    /// (a busy machine right after login, #1440) is not the answer for the
+    /// rest of the run: a miss (Try again) past [`FAILED_READ_RETRY`] reads
+    /// the shell again and keeps what it finds. A shell that keeps failing
+    /// is read again at most once per [`FAILED_READ_RETRY`], never on a hit.
+    #[test]
+    fn a_failed_login_shell_is_read_again_on_the_next_miss() {
+        static STATE: Mutex<BasePath> = Mutex::new(BasePath::new());
+        let dir = login_dir("retry");
+        // The first run fails, as one timing out does; later ones answer.
+        let shell = fake_shell(
+            &dir,
+            r#"[ "$n" = 1 ] && exit 1; printf '__GENTLE_PATH_START__%s__GENTLE_PATH_END__' /fresh/bin"#,
+        );
+        let file = dir.join("login-path.json");
+        let base = || resolve_base(&STATE, Some(file.clone()), shell.clone(), login_shell_path);
+        let confirm = || confirm_base(&STATE, Some(file.clone()), shell.clone(), login_shell_path);
+
+        // Past the retry delay, without waiting for it.
+        let age = |state: &Mutex<BasePath>| {
+            let mut base = state.lock().unwrap();
+            // `None` (a clock younger than the delay) counts as past it too.
+            base.failed_at = base
+                .failed_at
+                .and_then(|at| at.checked_sub(FAILED_READ_RETRY));
+        };
+        assert_eq!(base(), merge_login(None));
+        assert_eq!(runs(&shell), 1);
+        assert!(!confirm(), "not again right away");
+        assert_eq!(runs(&shell), 1);
+        age(&STATE);
+        assert!(confirm(), "the failed read was tried again");
+        assert_eq!(first_dir(&base()), Path::new("/fresh/bin"));
+        assert_eq!(runs(&shell), 2);
+        assert_eq!(
+            saved_login_path(&file, &shell),
+            Some(OsString::from("/fresh/bin"))
+        );
+        assert!(!confirm(), "a fresh PATH isn't read again");
+        assert_eq!(runs(&shell), 2);
+
+        static FAILING: Mutex<BasePath> = Mutex::new(BasePath::new());
+        let broken_dir = login_dir("retry-broken");
+        let broken = fake_shell(&broken_dir, "exit 1");
+        let base = || resolve_base(&FAILING, None, broken.clone(), login_shell_path);
+        let confirm = || confirm_base(&FAILING, None, broken.clone(), login_shell_path);
+        assert_eq!(base(), merge_login(None));
+        assert_eq!(base(), merge_login(None));
+        assert_eq!(runs(&broken), 1, "a hit doesn't read the shell");
+        age(&FAILING);
+        assert!(!confirm());
+        assert!(!confirm());
+        assert_eq!(runs(&broken), 2, "a burst of misses reads it once");
+        age(&FAILING);
+        assert!(!confirm());
+        assert_eq!(runs(&broken), 3, "and again after the delay");
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&broken_dir).unwrap();
+    }
+
+    /// `forget_cached` lifts the retry delay of a failed read: the next use
+    /// reads the login shell at once, not [`FAILED_READ_RETRY`] later.
+    #[test]
+    fn forgetting_lifts_the_failed_read_delay() {
+        static STATE: Mutex<BasePath> = Mutex::new(BasePath::new());
+        let dir = login_dir("forget-failed");
+        let shell = fake_shell(
+            &dir,
+            r#"[ "$n" = 1 ] && exit 1; printf '__GENTLE_PATH_START__%s__GENTLE_PATH_END__' /fresh/bin"#,
+        );
+        let base = || resolve_base(&STATE, None, shell.clone(), login_shell_path);
+        assert_eq!(base(), merge_login(None));
+        STATE.lock().unwrap().forget();
+        assert_eq!(first_dir(&base()), Path::new("/fresh/bin"));
+        assert_eq!(runs(&shell), 2);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
