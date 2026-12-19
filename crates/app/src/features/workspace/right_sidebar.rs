@@ -1433,10 +1433,87 @@ mod memory_follow_tests {
 
 #[cfg(test)]
 mod github_panel_tests {
+    use gentle_core::git::github::{ChecksSummary, Issue, PullRequest, RepoSlug, WorkflowRun};
     use gpui_kit::{Entity, TestAppContext, VisualTestContext};
 
-    use super::super::{Space, render::tests::drawn_workspace};
+    use super::super::{
+        Space, Workspace,
+        render::tests::{drawn_workspace, drawn_workspaces},
+    };
+    use crate::features::github::{Filter, GithubView};
     use crate::features::workspaces::LayoutTool;
+
+    fn switch_workspace(workspace: &Entity<Workspace>, index: usize, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.switch_workspace(index, window, cx);
+                ws.sync_docked(window, cx);
+            });
+        });
+    }
+
+    fn repo(owner: &str, name: &str) -> RepoSlug {
+        RepoSlug {
+            owner: owner.to_string(),
+            name: name.to_string(),
+        }
+    }
+
+    fn issue(number: u64, title: &str) -> Issue {
+        Issue {
+            number,
+            title: title.to_string(),
+            state: "OPEN".to_string(),
+            author: "ana".to_string(),
+            labels: Vec::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    fn pull_request(number: u64, title: &str) -> PullRequest {
+        PullRequest {
+            number,
+            title: title.to_string(),
+            state: "OPEN".to_string(),
+            branch: "main".to_string(),
+            author: "ana".to_string(),
+            draft: false,
+            review_decision: String::new(),
+            checks: ChecksSummary {
+                passing: 0,
+                failing: 0,
+                pending: 0,
+            },
+            updated_at: String::new(),
+        }
+    }
+
+    fn run(id: u64) -> WorkflowRun {
+        WorkflowRun {
+            id,
+            workflow: "CI".to_string(),
+            title: "Build".to_string(),
+            branch: "main".to_string(),
+            status: "in_progress".to_string(),
+            conclusion: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    fn shown(
+        panel: &Entity<GithubView>,
+        cx: &VisualTestContext,
+    ) -> (usize, Vec<u64>, Vec<u64>, Vec<u64>, bool) {
+        panel.read_with(cx, |view, _| {
+            (
+                view.loads(),
+                view.issue_numbers(),
+                view.pull_request_numbers(),
+                view.run_ids(),
+                view.is_loading(),
+            )
+        })
+    }
 
     #[gpui_kit::test]
     fn github_panel_stays_alive_without_reloading_across_dock_switches(cx: &mut TestAppContext) {
@@ -1584,5 +1661,311 @@ mod github_panel_tests {
             session.update(cx, |session, cx| session.tool_finished_for_test("c3", cx));
         });
         assert_eq!(refresh_requests(&panel, &cx), 2);
+    }
+
+    #[gpui_kit::test]
+    fn github_cache_reuses_projects_and_keeps_filter_entries_independent(cx: &mut TestAppContext) {
+        let scratch = crate::TestDir::new();
+        let (root_a, root_b, root_c) = (
+            scratch.0.join("a"),
+            scratch.0.join("b"),
+            scratch.0.join("c"),
+        );
+        for root in [&root_a, &root_b, &root_c] {
+            std::fs::create_dir_all(root).unwrap();
+        }
+        let spaces = vec![
+            Space::new("A".into(), root_a),
+            Space::new("B".into(), root_b),
+            Space::new("C".into(), root_c),
+        ];
+        let (workspace, mut cx) = drawn_workspaces(cx, spaces, 0, 1280., 1.);
+        cx.update(|window, cx| {
+            crate::features::files::init(cx);
+            crate::app::integration::attach_sidebar(&workspace, window, cx);
+            workspace.update(cx, |ws, cx| {
+                ws.select_right_tool(LayoutTool::Github, window, cx);
+            });
+        });
+        let panel = cx.update(|_, cx| {
+            let panel = workspace
+                .read(cx)
+                .sidebar_github
+                .as_ref()
+                .unwrap()
+                .0
+                .clone();
+            panel.update(cx, |view, _| view.pause_fetch());
+            panel
+        });
+        assert_eq!(shown(&panel, &cx).0, 1, "the first creation loads once");
+
+        // B is never loaded: switching there fetches once.
+        cx.update(|_, cx| {
+            panel.update(cx, |view, _| {
+                view.queue_load_for_test(
+                    repo("o", "b"),
+                    vec![issue(2, "B open")],
+                    vec![pull_request(202, "B PR")],
+                    vec![run(8)],
+                );
+            });
+        });
+        switch_workspace(&workspace, 1, &mut cx);
+        assert_eq!(
+            shown(&panel, &cx),
+            (2, vec![2], vec![202], vec![8], false),
+            "a never-loaded project fetches once"
+        );
+
+        // C is also never loaded.
+        cx.update(|_, cx| {
+            panel.update(cx, |view, _| {
+                view.queue_load_for_test(repo("o", "c"), vec![issue(3, "C open")], vec![], vec![]);
+            });
+        });
+        switch_workspace(&workspace, 2, &mut cx);
+        assert_eq!(shown(&panel, &cx), (3, vec![3], vec![], vec![], false));
+
+        // Back to B: its cached snapshot shows with no fetch and no loading flash.
+        switch_workspace(&workspace, 1, &mut cx);
+        assert_eq!(
+            shown(&panel, &cx),
+            (3, vec![2], vec![202], vec![8], false),
+            "switching back to a loaded project restores it without a fetch"
+        );
+
+        // A first shows now, then its Closed filter gets its own cache entry.
+        cx.update(|_, cx| {
+            panel.update(cx, |view, _| {
+                view.queue_load_for_test(
+                    repo("o", "a"),
+                    vec![issue(1, "A open")],
+                    vec![pull_request(101, "A PR")],
+                    vec![run(7)],
+                );
+            });
+        });
+        switch_workspace(&workspace, 0, &mut cx);
+        assert_eq!(shown(&panel, &cx), (4, vec![1], vec![101], vec![7], false));
+        cx.update(|_, cx| {
+            panel.update(cx, |view, cx| {
+                view.queue_load_for_test(
+                    repo("o", "a"),
+                    vec![issue(11, "A closed")],
+                    vec![pull_request(111, "A closed PR")],
+                    vec![run(7)],
+                );
+                view.set_filter(Filter::Closed, cx);
+            });
+        });
+        assert_eq!(
+            shown(&panel, &cx),
+            (5, vec![11], vec![111], vec![7], false),
+            "the closed filter has its own entry and keeps the loaded CI runs"
+        );
+        cx.update(|_, cx| {
+            panel.update(cx, |view, cx| view.set_filter(Filter::Open, cx));
+            panel.update(cx, |view, cx| view.set_filter(Filter::Closed, cx));
+        });
+        assert_eq!(
+            shown(&panel, &cx),
+            (5, vec![11], vec![111], vec![7], false),
+            "both filter entries are cached independently"
+        );
+        cx.update(|_, cx| {
+            panel.update(cx, |view, cx| view.set_filter(Filter::Open, cx));
+        });
+        assert_eq!(
+            shown(&panel, &cx),
+            (5, vec![1], vec![101], vec![7], false),
+            "switching back to the open filter uses its cached entry"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn github_manual_and_agent_refresh_fetch_and_update_the_cache(cx: &mut TestAppContext) {
+        let scratch = crate::TestDir::new();
+        let (root_a, root_b) = (scratch.0.join("a"), scratch.0.join("b"));
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+        let spaces = vec![
+            Space::new("A".into(), root_a.clone()),
+            Space::new("B".into(), root_b),
+        ];
+        let (workspace, mut cx) = drawn_workspaces(cx, spaces, 0, 1280., 1.);
+        cx.update(|window, cx| {
+            window.activate_window();
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+            crate::features::files::init(cx);
+            crate::app::integration::attach_sidebar(&workspace, window, cx);
+            workspace.update(cx, |ws, cx| {
+                ws.open_agent_tab(root_a.clone(), window, cx);
+                ws.select_right_tool(LayoutTool::Github, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        let session = cx.update(|_, cx| workspace.read(cx).sessions().pop().unwrap());
+        let panel = cx.update(|_, cx| {
+            let panel = workspace
+                .read(cx)
+                .sidebar_github
+                .as_ref()
+                .unwrap()
+                .0
+                .clone();
+            panel.update(cx, |view, _| view.pause_fetch());
+            panel
+        });
+        // Populate project A's cache through a manual refresh.
+        cx.update(|_, cx| {
+            panel.update(cx, |view, cx| {
+                view.queue_load_for_test(
+                    repo("o", "a"),
+                    vec![issue(1, "A one")],
+                    vec![pull_request(101, "A PR one")],
+                    vec![run(7)],
+                );
+                view.reload(cx);
+            });
+        });
+        assert_eq!(shown(&panel, &cx), (2, vec![1], vec![101], vec![7], false));
+
+        // Another manual refresh always refetches and overwrites the cache.
+        cx.update(|_, cx| {
+            panel.update(cx, |view, cx| {
+                view.queue_load_for_test(
+                    repo("o", "a"),
+                    vec![issue(2, "A two")],
+                    vec![pull_request(102, "A PR two")],
+                    vec![run(8)],
+                );
+                view.reload(cx);
+            });
+        });
+        assert_eq!(shown(&panel, &cx), (3, vec![2], vec![102], vec![8], false));
+        cx.update(|_, cx| {
+            panel.update(cx, |view, _| {
+                view.queue_load_for_test(
+                    repo("o", "b"),
+                    vec![issue(9, "B nine")],
+                    vec![pull_request(909, "B PR")],
+                    vec![run(9)],
+                );
+            });
+        });
+        switch_workspace(&workspace, 1, &mut cx);
+        assert_eq!(shown(&panel, &cx), (4, vec![9], vec![909], vec![9], false));
+        switch_workspace(&workspace, 0, &mut cx);
+        assert_eq!(
+            shown(&panel, &cx),
+            (4, vec![2], vec![102], vec![8], false),
+            "the manual refresh updated project A's cached entry"
+        );
+
+        // Agent refresh also refetches and updates the cache.
+        cx.update(|_, cx| {
+            panel.update(cx, |view, _| {
+                view.queue_load_for_test(
+                    repo("o", "a"),
+                    vec![issue(3, "A three")],
+                    vec![pull_request(103, "A PR three")],
+                    vec![run(10)],
+                );
+            });
+            session.update(cx, |session, _| {
+                session.tool_started_for_test("cache-refresh", "git push")
+            });
+            session.update(cx, |session, cx| {
+                session.tool_finished_for_test("cache-refresh", cx)
+            });
+        });
+        assert_eq!(shown(&panel, &cx), (5, vec![3], vec![103], vec![10], false));
+        switch_workspace(&workspace, 1, &mut cx);
+        switch_workspace(&workspace, 0, &mut cx);
+        assert_eq!(
+            shown(&panel, &cx),
+            (5, vec![3], vec![103], vec![10], false),
+            "the agent refresh updated project A's cached entry"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn github_cache_keeps_at_most_eight_project_filter_entries(cx: &mut TestAppContext) {
+        let scratch = crate::TestDir::new();
+        let roots: Vec<_> = (0..9)
+            .map(|index| scratch.0.join(format!("p{index}")))
+            .collect();
+        for root in &roots {
+            std::fs::create_dir_all(root).unwrap();
+        }
+        let spaces = roots
+            .iter()
+            .enumerate()
+            .map(|(index, root)| Space::new(format!("P{index}"), root.clone()))
+            .collect();
+        let (workspace, mut cx) = drawn_workspaces(cx, spaces, 0, 1280., 1.);
+        cx.update(|window, cx| {
+            crate::features::files::init(cx);
+            crate::app::integration::attach_sidebar(&workspace, window, cx);
+            workspace.update(cx, |ws, cx| {
+                ws.select_right_tool(LayoutTool::Github, window, cx);
+            });
+        });
+        let panel = cx.update(|_, cx| {
+            let panel = workspace
+                .read(cx)
+                .sidebar_github
+                .as_ref()
+                .unwrap()
+                .0
+                .clone();
+            panel.update(cx, |view, _| view.pause_fetch());
+            panel
+        });
+        // P0 is already the panel's folder; populate it with a refresh.
+        cx.update(|_, cx| {
+            panel.update(cx, |view, cx| {
+                view.queue_load_for_test(repo("o", "r"), vec![issue(0, "P")], vec![], vec![]);
+                view.reload(cx);
+            });
+        });
+        for index in 1..9 {
+            cx.update(|_, cx| {
+                panel.update(cx, |view, _| {
+                    view.queue_load_for_test(
+                        repo("o", "r"),
+                        vec![issue(index as u64, "P")],
+                        vec![],
+                        vec![],
+                    );
+                });
+            });
+            switch_workspace(&workspace, index, &mut cx);
+        }
+        assert_eq!(
+            panel.read_with(&cx, |view, _| view.cached_len()),
+            8,
+            "the cache keeps at most eight project/filter entries"
+        );
+        let loads = panel.read_with(&cx, |view, _| view.loads());
+        cx.update(|_, cx| {
+            panel.update(cx, |view, _| {
+                view.queue_load_for_test(
+                    repo("o", "r"),
+                    vec![issue(100, "Evicted")],
+                    vec![],
+                    vec![],
+                );
+            });
+        });
+        switch_workspace(&workspace, 0, &mut cx);
+        assert_eq!(
+            panel.read_with(&cx, |view, _| (view.loads(), view.issue_numbers())),
+            (loads + 1, vec![100]),
+            "the oldest entry was evicted and fetches again"
+        );
     }
 }
