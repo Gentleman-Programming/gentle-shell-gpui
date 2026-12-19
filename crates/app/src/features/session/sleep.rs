@@ -21,12 +21,11 @@ impl SessionView {
     /// whose connection carries it, and its id there. A tab with an agent
     /// process of its own (this computer's, a WSL distro's, a container's)
     /// follows none, and nothing sleeps it.
-    fn served_session(&self) -> Option<(&str, &str)> {
+    fn served_session(&self) -> Option<(String, String)> {
         match (&self.remote, &self.served) {
-            (Some(at), _) => Some((at.machine.as_str(), at.session.as_str())),
-            (None, Some(served)) => {
-                Some((gentle_core::remote_machines::THIS_MACHINE, served.as_str()))
-            }
+            (Some(at), _) => Some((at.machine.clone(), at.session.clone())),
+            // This machine's server, or a WSL distro's.
+            (None, Some(served)) => Some((self.served_machine(), served.clone())),
             (None, None) => None,
         }
     }
@@ -34,8 +33,9 @@ impl SessionView {
     /// Whether the session is asleep, as its server last listed it: no agent
     /// of its own runs, and a message of this tab would start one.
     pub(crate) fn listed_asleep(&self, cx: &App) -> bool {
-        self.served_session()
-            .is_some_and(|(machine, session)| crate::features::remote::asleep(machine, session, cx))
+        self.served_session().is_some_and(|(machine, session)| {
+            crate::features::remote::asleep(&machine, &session, cx)
+        })
     }
 
     /// Take what the server last listed of the session: asleep, or awake.
@@ -81,7 +81,7 @@ impl SessionView {
             // may already be awaiting its snapshot. Only send an attach
             // if the reconnect deliberately left this follower out.
             if let Some((machine, session)) = self.served_session() {
-                let attached = crate::features::remote::attach_deferred(machine, session, cx);
+                let attached = crate::features::remote::attach_deferred(&machine, &session, cx);
                 if attached && asleep {
                     self.start_waking(cx);
                 }

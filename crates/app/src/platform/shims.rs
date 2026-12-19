@@ -31,7 +31,7 @@ pub fn install() {
         return;
     }
     #[cfg(windows)]
-    install_wsl(&dir.join("wsl"));
+    install_wsl(&dir.join("wsl"), &exe);
     for (name, flag) in [
         ("gentle-open", "--open-url"),
         ("gentle-browser", "--browser"),
@@ -51,17 +51,24 @@ pub fn install() {
 
 // A .cmd file is not a command in a Linux shell. Keep these out of the
 // native PATH; only the WSL agent gets the matching executable and directory.
+// An agent the app starts gets the app as `GENTLE_WSL_APP`; one a distro's
+// server starts reads its Windows path from `app`, beside them.
 #[cfg(any(windows, test))]
-fn install_wsl(bin: &Path) {
+fn install_wsl(bin: &Path, exe: &Path) {
     if std::fs::create_dir_all(bin).is_err() {
         return;
     }
+    let exe = exe.to_string_lossy();
+    let _ =
+        crate::features::genui::write_if_changed(&bin.join("app"), exe.trim_start_matches(r"\\?\"));
     for (name, flag) in [
         ("gentle-open", "--open-url"),
         ("gentle-browser", "--browser"),
     ] {
         let path = bin.join(name);
-        let script = format!("#!/bin/sh\nexec \"$GENTLE_WSL_APP\" {flag} \"$@\"\n");
+        let script = format!(
+            "#!/bin/sh\nexec \"${{GENTLE_WSL_APP:-$(/usr/bin/wslpath -u \"$(cat \"${{0%/*}}/app\")\")}}\" {flag} \"$@\"\n"
+        );
         if crate::features::genui::write_if_changed(&path, &script).is_some() {
             make_executable(&path);
         }
@@ -187,13 +194,13 @@ mod tests {
     fn wsl_agent_reaches_both_browser_commands_and_the_starting_instance() {
         let dir = std::env::temp_dir().join(format!("gpui wsl-{}", std::process::id()));
         let bin = dir.join("bin");
-        install_wsl(&bin);
+        let exe = dir.join("Desktop's app.exe");
+        install_wsl(&bin, &exe);
         use std::os::unix::fs::PermissionsExt as _;
         for name in ["gentle-open", "gentle-browser"] {
             std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o644))
                 .unwrap();
         }
-        let exe = dir.join("Desktop's app.exe");
         std::fs::write(&exe, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
         make_executable(&exe);
         let record = Path::new(r"C:\App Data\instance.json");
@@ -239,6 +246,43 @@ mod tests {
                 record.display(),
                 bin.display()
             )
+        );
+    }
+
+    /// An agent a WSL distro's server starts gets the commands' folder on
+    /// its PATH but no `GENTLE_WSL_APP`: they find the app through the
+    /// Windows path written beside them.
+    #[test]
+    fn wsl_commands_find_the_app_beside_them_without_gentle_wsl_app() {
+        let dir = std::env::temp_dir().join(format!("gpui wsl-served-{}", std::process::id()));
+        let bin = dir.join("bin");
+        let exe = dir.join("Desktop's app.exe");
+        install_wsl(&bin, &exe);
+        std::fs::write(&exe, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+        make_executable(&exe);
+        for name in ["gentle-open", "gentle-browser"] {
+            let shim = bin.join(name);
+            // The temporary paths are already POSIX paths on the test host.
+            let script = std::fs::read_to_string(&shim)
+                .unwrap()
+                .replace("/usr/bin/wslpath -u", "printf '%s'");
+            std::fs::write(&shim, script).unwrap();
+        }
+        let output = pi_rpc::command("/bin/sh")
+            .args([
+                "-c",
+                r#"gentle-open 'https://localhost/?a=1' && gentle-browser --json '{"op":"tabs"}'"#,
+            ])
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env_remove("GENTLE_WSL_APP")
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        assert!(output.stderr.is_empty());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "--open-url\nhttps://localhost/?a=1\n--browser\n--json\n{\"op\":\"tabs\"}\n"
         );
     }
 }
