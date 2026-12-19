@@ -45,8 +45,17 @@
 
 * { box-sizing: border-box }
 /* The page never scrolls, bounces or pulls to refresh: only the lists inside do,
-   so the bars and the composer stay put. The keyboard resizes the layout. */
+   so the bars and the composer stay put. The keyboard resizes the layout
+   (on iOS through --app-top and --app-height, which app.js keeps at the
+   visible area: the app is fixed there, so the body never clips it). */
 html, body { margin: 0; height: 100%; overflow: hidden; overscroll-behavior: none }
+/* An installed app on iOS starts one status bar short of the screen, and
+   nothing is drawn in the strip left below it (WebKit 313800). A root taller
+   than that viewport makes iOS give the page the whole screen. The cap: where
+   the viewport is already whole, the page must not grow past it and scroll. */
+@media (display-mode: standalone) {
+  html { min-height: min(100lvh, calc(100% + env(safe-area-inset-top))) }
+}
 body {
   background: var(--panel);
   color: var(--fg);
@@ -74,14 +83,42 @@ code, pre, .mono { font-family: var(--mono) }
 
 /* Shell: one screen at a time, full height, inside the safe area. */
 .app {
-  height: 100dvh;
+  position: fixed;
+  top: var(--app-top, 0px);
+  left: 0;
+  right: 0;
+  height: var(--app-height, 100dvh);
   display: flex;
   flex-direction: column;
   padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
   max-width: 60rem;
   margin: 0 auto;
 }
-.screen { flex: 1; min-height: 0; display: flex; flex-direction: column }
+/* The keyboard up: its top is the bottom of the screen. */
+html.keyboard .app, html.keyboard .sheet { padding-bottom: 0 }
+/* The screen is a size container: what yields when it is short follows its
+   own height (what the banner and the keyboard leave), not the window's. */
+.screen { flex: 1; min-height: 0; display: flex; flex-direction: column; container-type: size }
+/* The keyboard up on a screen too short for its chrome (a phone on its side):
+   the header, the working line, the task pill and the composer need some
+   15.5rem, so under 20rem the transcript would keep less than four lines and
+   the composer's chips would end below the keyboard. The header and the task
+   pill yield until the keyboard goes; the composer, its chips and the working
+   line stay, and the photos about to be sent shrink. */
+@container (max-height: 20rem) {
+  html.keyboard .convhead, html.keyboard .todo-pill { display: none }
+  html.keyboard .thumbs img { width: 2rem; height: 2rem }
+}
+/* Typing with the keyboard up but not reported (app.js html.blind: an
+   installed iPhone app on its side, and upright after that): the bottom of
+   the box is under the keyboard and only some 150 px show above it. The
+   composer, with its photos and its error, goes to the top of the
+   conversation (a question card being answered above it), the transcript
+   under it; the header and the task pill yield. The app's safe-area padding
+   stays. */
+html.blind .composer, html.blind .asks:focus-within { order: -1 }
+html.blind .convhead, html.blind .todo-pill { display: none }
+html.blind .thumbs img { width: 2rem; height: 2rem }
 .screen > main { flex: 1; min-height: 0; display: flex; flex-direction: column }
 .scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; padding: 0 var(--gap) var(--section) }
 .loading { padding: var(--section); color: var(--muted); display: flex; gap: var(--gap); align-items: center }
@@ -388,7 +425,7 @@ button.srow:hover:not(:disabled) { background: var(--hover) }
 .ended:not(.card) { margin-left: max(var(--gap), calc((100% - var(--col)) / 2)); margin-right: max(var(--gap), calc((100% - var(--col)) / 2)) }
 
 /* A pending question or permission */
-.asks { flex: none; max-height: 55dvh; overflow-y: auto; overscroll-behavior: contain; padding: 0 max(var(--gap), calc((100% - var(--col)) / 2)); display: grid; gap: var(--gutter) }
+.asks { flex: 0 1 auto; min-height: 0; max-height: 55dvh; overflow-y: auto; overscroll-behavior: contain; padding: 0 max(var(--gap), calc((100% - var(--col)) / 2)); display: grid; gap: var(--gutter) }
 .ask { display: grid; gap: var(--gap); padding: var(--inset); border-radius: var(--panel-radius); background: var(--surface); border: 1px solid color-mix(in srgb, var(--warning) 42%, transparent) }
 .ask .qh { display: flex; align-items: center; gap: 6px; font-size: var(--meta-size); font-weight: 700; letter-spacing: .09em; text-transform: uppercase; color: var(--warning) }
 .ask .q { font-size: var(--title-size); font-weight: 650; line-height: 1.3; overflow-wrap: anywhere }
@@ -627,12 +664,14 @@ li.done > .ck-row .ck-label { color: var(--muted); text-decoration: line-through
 .bot-days .chip-btn[aria-pressed=true] > span.pill { background: var(--raised); border-color: color-mix(in srgb, var(--petal) 45%, transparent); color: var(--petal) }
 
 /* Sheets: a grabber, an opaque surface, a short entrance. */
-.sheet-back { position: fixed; inset: 0; z-index: 20; background: rgb(0 0 0 / 55%); display: flex; align-items: flex-end; justify-content: center; overscroll-behavior: contain; animation: fade .18s ease-out }
-.sheet { width: 100%; max-width: 40rem; max-height: 85dvh; display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--edge); border-bottom: 0; border-radius: calc(var(--panel-radius) * 1.5) calc(var(--panel-radius) * 1.5) 0 0; padding-bottom: env(safe-area-inset-bottom); animation: rise .26s cubic-bezier(.2, .8, .2, 1) }
+/* A sheet keeps to the visible area the app keeps (--app-top, --app-height),
+   so with the keyboard up its search field and list stay above it. */
+.sheet-back { position: fixed; top: var(--app-top, 0px); left: 0; right: 0; height: var(--app-height, 100dvh); z-index: 20; background: rgb(0 0 0 / 55%); display: flex; align-items: flex-end; justify-content: center; overscroll-behavior: contain; animation: fade .18s ease-out }
+.sheet { width: 100%; max-width: 40rem; max-height: calc(var(--app-height, 100dvh) * .85); display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--edge); border-bottom: 0; border-radius: calc(var(--panel-radius) * 1.5) calc(var(--panel-radius) * 1.5) 0 0; padding-bottom: env(safe-area-inset-bottom); animation: rise .26s cubic-bezier(.2, .8, .2, 1) }
 @keyframes fade { from { opacity: 0 } }
 @keyframes rise { from { opacity: 0; transform: translateY(28px) } }
 .sheet-back.full { align-items: stretch }
-.sheet-back.full .sheet { max-height: none; height: 100dvh; border-radius: 0; border: 0 }
+.sheet-back.full .sheet { max-height: none; height: var(--app-height, 100dvh); border-radius: 0; border: 0 }
 .sheet .grab { flex: none; display: block; width: 36px; height: 4px; margin: var(--gap) auto 0; border-radius: 2px; background: var(--line) }
 .sheet header { flex: none; display: flex; align-items: center; gap: var(--gap); padding: var(--gutter) var(--gap) 0 var(--section) }
 .sheet header h2 { flex: 1; font-size: var(--title-size); font-weight: 650; outline: 0 }
@@ -733,7 +772,7 @@ li.done > .ck-row .ck-label { color: var(--muted); text-decoration: line-through
   .topbar { padding-top: var(--gap) }
   .convhead { padding-left: max(var(--gutter), calc((100% - var(--col)) / 2 - var(--gap))); padding-right: max(var(--gap), calc((100% - var(--col)) / 2)) }
   .sheet-back { align-items: center }
-  .sheet { max-width: 34rem; max-height: 80dvh; border-bottom: 1px solid var(--edge); border-radius: calc(var(--panel-radius) * 1.5); animation: pop .26s cubic-bezier(.2, .8, .2, 1) }
+  .sheet { max-width: 34rem; max-height: calc(var(--app-height, 100dvh) * .8); border-bottom: 1px solid var(--edge); border-radius: calc(var(--panel-radius) * 1.5); animation: pop .26s cubic-bezier(.2, .8, .2, 1) }
   .sheet-back.full { align-items: stretch }
   .sheet-back.full .sheet { max-width: none; border-radius: 0; border: 0 }
 }

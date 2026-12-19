@@ -3836,8 +3836,145 @@ async function pushTest() {
 }
 
 // ---------------------------------------------------------------------------
+// Keyboard on iOS
+
+// iOS ignores the viewport's `interactive-widget`, so 100dvh stays the whole
+// screen with the keyboard up. Older versions keep the layout at full height
+// when it opens and pan the visible area instead: the app follows the
+// visible area, its offset and its height. Newer ones shrink the layout for
+// the keyboard, but then report a visible area shorter than what the screen
+// shows and pan the page by the difference, past the end of the layout,
+// where nothing is drawn (the screen goes black, the composer floats): the
+// app fills the layout from its top (`pinned`) and the page is slid back, as
+// a finger would.
+// `layout`: its height now and the tallest it has been at this width.
+// `follow`: sliding back did not hold, so the visible area after all.
+// While pinch-zoomed the visible area is not the screen, so null.
+const KEYBOARD_MIN = 120;
+const SLIDE_GAP = 250;
+const SLIDE_LIMIT = 12;
+const SETTLE = [300, 600, 1000];
+
+export function appBox(viewport, layout, follow = false) {
+  if (!viewport || Math.abs(viewport.scale - 1) > 0.01) return null;
+  const pinned = !follow && !!layout && layout.height < layout.full - KEYBOARD_MIN;
+  if (pinned) return { top: 0, height: layout.height, pinned };
+  return { top: Math.max(0, Math.round(viewport.offsetTop)), height: Math.floor(viewport.height), pinned };
+}
+
+// The screen's extent across a window as wide as the screen (a phone, either
+// way up), else 0. iOS reports its screen upright however it is held.
+function screenSide(screen, width) {
+  if (!screen) return 0;
+  if (Math.abs(width - screen.width) < 1) return screen.height;
+  if (Math.abs(width - screen.height) < 1) return screen.width;
+  return 0;
+}
+
+// Keeps --app-top and --app-height (app.css's .app) at the box above,
+// html.keyboard while the keyboard is up, and html.blind while it is up unseen.
+function fitViewport() {
+  const viewport = window.visualViewport;
+  if (!viewport) return;
+  const root = document.documentElement;
+  let width = 0;
+  let full = 0;
+  let follow = false;
+  let slides = 0;
+  let slidAt = -Infinity;
+  let retry = false;
+  let blindOnSide = false;
+  const typing = () => {
+    const focused = document.activeElement;
+    return !!focused && (['TEXTAREA', 'INPUT', 'SELECT', 'IFRAME'].includes(focused.tagName) || focused.isContentEditable);
+  };
+  const fit = () => {
+    // A rotation starts over: the tallest layout belongs to one width.
+    if (root.clientWidth !== width) {
+      width = root.clientWidth;
+      full = 0;
+    }
+    // No layout is taller than the screen: while turning, the height of the
+    // other way up can be read for a moment.
+    const side = screenSide(window.screen, width);
+    const height = side ? Math.min(root.clientHeight, side) : root.clientHeight;
+    // Only a layout read with no field focused is one without the keyboard.
+    // Turned with the keyboard up, the screen stands in until there is one.
+    if (!typing()) full = Math.max(full, height);
+    const tallest = Math.max(full || side, height);
+    const box = appBox(viewport, { height, full: tallest }, follow);
+    if (!box) return;
+    // With the keyboard up, the bottom of the screen is the keyboard's: no
+    // room kept for the home indicator.
+    root.classList.toggle('keyboard', Math.min(height, Math.floor(viewport.height)) < tallest - KEYBOARD_MIN);
+    // An installed app on an iPhone reports a keyboard opened on its side as
+    // a sliver (68 px), and upright too from then on until it reopens: the
+    // box stays under the keyboard and no height tells how much. Typing on a
+    // touch screen with no keyboard seen, on its side or upright once that
+    // happened, the composer goes to the top of the screen (app.css); a
+    // keyboard seen again or the field left, it comes back.
+    const media = (query) => Boolean(window.matchMedia?.(query)?.matches);
+    const unseen = typing() && !root.classList.contains('keyboard') && media('(pointer: coarse)');
+    if (unseen && media('(orientation: landscape)')) blindOnSide = true;
+    root.classList.toggle('blind', unseen && blindOnSide);
+    root.style.setProperty('--app-top', `${box.top}px`);
+    root.style.setProperty('--app-height', `${box.height}px`);
+    if (box.pinned && typing() && (viewport.offsetTop > 0.5 || window.scrollY > 0.5)) slideBack();
+  };
+  // One slide is enough where this was measured. Should a system pan again
+  // each time, a few spaced tries, then the visible area is followed instead.
+  const slideBack = () => {
+    const wait = slidAt + SLIDE_GAP - Date.now();
+    if (wait > 0) {
+      if (retry) return;
+      retry = true;
+      setTimeout(() => {
+        retry = false;
+        fit();
+      }, wait);
+      return;
+    }
+    if (slides >= SLIDE_LIMIT) {
+      follow = true;
+      fit();
+      return;
+    }
+    slides += 1;
+    slidAt = Date.now();
+    window.scrollTo(0, 0);
+  };
+  viewport.addEventListener('resize', fit);
+  viewport.addEventListener('scroll', fit);
+  // The layout can settle after the visible area's last event, and after
+  // its own: a resize can read a layout still changing (turned upright, the
+  // height it had on its side), so a few more looks as it settles.
+  window.addEventListener('resize', () => {
+    fit();
+    for (const wait of SETTLE) setTimeout(fit, wait);
+  });
+  // Each field starts over. The keyboard can settle with no event at all, so
+  // a few more looks while it opens.
+  document.addEventListener('focusin', () => {
+    slides = 0;
+    follow = false;
+    fit();
+    for (const wait of SETTLE) setTimeout(fit, wait);
+  });
+  // The keyboard gone, put the page back where it started; never while typing.
+  document.addEventListener('focusout', () => {
+    setTimeout(() => {
+      if (typing()) return;
+      window.scrollTo(0, 0);
+      fit();
+    }, 150);
+  });
+  fit();
+}
+
+// ---------------------------------------------------------------------------
 
 function boot() {
+  fitViewport();
   events = openEvents();
   for (const name of ['online', 'focus']) window.addEventListener(name, reviveAll);
   document.addEventListener('visibilitychange', () => {
