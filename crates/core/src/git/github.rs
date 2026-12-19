@@ -347,6 +347,166 @@ impl RunFilter {
     }
 }
 
+/// Whether a shell command an agent runs can change GitHub state, so the
+/// GitHub panel should refresh: a `git push` or a `gh` subcommand invocation,
+/// including after path prefixes, wrappers, git global flags and shell
+/// chains (`&&`, `;`, `|`, newlines). Quoted mentions such as `echo 'git push'`
+/// are not commands.
+pub fn command_refreshes_github(command: &str) -> bool {
+    command_segments(command).into_iter().any(|segment| {
+        let start = segment_program_start(&segment);
+        let Some(program) = segment.get(start).map(|word| command_program_name(word)) else {
+            return false;
+        };
+        match program {
+            "git" => git_runs_push(&segment[start + 1..]),
+            "gh" => gh_runs_subcommand(&segment[start + 1..]),
+            _ => false,
+        }
+    })
+}
+
+fn command_segments(command: &str) -> Vec<Vec<String>> {
+    let mut segments = Vec::new();
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut started = false;
+    let finish_word = |tokens: &mut Vec<String>, current: &mut String, started: &mut bool| {
+        if *started {
+            tokens.push(std::mem::take(current));
+            *started = false;
+        }
+    };
+    let finish_segment = |segments: &mut Vec<Vec<String>>, tokens: &mut Vec<String>| {
+        if !tokens.is_empty() {
+            segments.push(std::mem::take(tokens));
+        }
+    };
+    for c in command.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => current.push(c),
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                started = true;
+            }
+            None if c == '\n' || c == ';' || c == '|' || c == '&' => {
+                finish_word(&mut tokens, &mut current, &mut started);
+                finish_segment(&mut segments, &mut tokens);
+            }
+            None if c.is_whitespace() => {
+                finish_word(&mut tokens, &mut current, &mut started);
+            }
+            None => {
+                current.push(c);
+                started = true;
+            }
+        }
+    }
+    finish_word(&mut tokens, &mut current, &mut started);
+    finish_segment(&mut segments, &mut tokens);
+    segments
+}
+
+fn segment_program_start(segment: &[String]) -> usize {
+    let token = |at: usize| segment.get(at).map(String::as_str);
+    let mut at = 0;
+    while token(at).is_some_and(is_shell_assignment) {
+        at += 1;
+    }
+    while token(at).is_some_and(|word| {
+        matches!(word, "env" | "sudo" | "nohup" | "exec" | "command")
+            || word.eq_ignore_ascii_case("cmd")
+            || word.eq_ignore_ascii_case("start")
+    }) {
+        at += 1;
+        while token(at).is_some_and(|word| {
+            word.starts_with('-')
+                || is_cmd_flag(word)
+                || word.is_empty()
+                || is_shell_assignment(word)
+        }) {
+            at += 1;
+        }
+    }
+    at
+}
+
+fn is_shell_assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_cmd_flag(word: &str) -> bool {
+    word.strip_prefix('/').is_some_and(|rest| {
+        !rest.is_empty() && rest.len() <= 8 && rest.chars().all(|c| c.is_ascii_alphabetic())
+    })
+}
+
+fn command_program_name(word: &str) -> &str {
+    let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    if name
+        .get(name.len().saturating_sub(4)..)
+        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".exe"))
+    {
+        &name[..name.len() - 4]
+    } else {
+        name
+    }
+}
+
+fn git_option_takes_value(word: &str) -> bool {
+    matches!(
+        word,
+        "-C" | "-c"
+            | "--git-dir"
+            | "--work-tree"
+            | "--namespace"
+            | "--super-prefix"
+            | "--config-env"
+    )
+}
+
+fn git_runs_push(args: &[String]) -> bool {
+    let mut at = 0;
+    while let Some(word) = args.get(at) {
+        if word == "--" {
+            at += 1;
+            continue;
+        }
+        if !word.starts_with('-') {
+            return word == "push";
+        }
+        if git_option_takes_value(word) {
+            at += 2;
+        } else {
+            at += 1;
+        }
+    }
+    false
+}
+
+fn gh_runs_subcommand(args: &[String]) -> bool {
+    let mut at = 0;
+    while let Some(word) = args.get(at) {
+        if word == "--" {
+            return args.get(at + 1).is_some_and(|next| !next.starts_with('-'));
+        }
+        if !word.starts_with('-') {
+            return true;
+        }
+        if matches!(word.as_str(), "--repo" | "-R" | "--hostname") {
+            at += 2;
+        } else {
+            at += 1;
+        }
+    }
+    false
+}
+
 /// Parse `gh run list --json workflowName,displayTitle,headBranch,status,conclusion,updatedAt,databaseId`.
 pub fn parse_runs(json: &str) -> Result<Vec<WorkflowRun>, String> {
     objects(json, "run")?
@@ -477,9 +637,9 @@ fn author(object: &Map<String, Value>) -> String {
 mod tests {
     use super::{
         ChecksSummary, Comment, Issue, IssueDetail, PullRequest, PullRequestDetail, RepoSlug,
-        RunDetail, RunFilter, RunJob, RunStep, WorkflowRun, parse_issue_detail, parse_issues,
-        parse_pull_request_detail, parse_pull_requests, parse_run_detail, parse_runs,
-        repo_from_remote,
+        RunDetail, RunFilter, RunJob, RunStep, WorkflowRun, command_refreshes_github,
+        parse_issue_detail, parse_issues, parse_pull_request_detail, parse_pull_requests,
+        parse_run_detail, parse_runs, repo_from_remote,
     };
 
     fn slug(owner: &str, name: &str) -> Option<RepoSlug> {
@@ -894,6 +1054,52 @@ mod tests {
                 jobs: Vec::new(),
             })
         );
+    }
+
+    #[test]
+    fn github_refresh_commands_are_git_push_and_gh_subcommands() {
+        for command in [
+            "git push",
+            "git push --force-with-lease origin main",
+            "/usr/bin/git push",
+            "GIT_TERMINAL_PROMPT=0 git push",
+            "env FOO=1 git push",
+            "sudo git push",
+            "git -C repo push",
+            "git -C repo --no-pager push",
+            "git --no-pager -C repo -c user.name=x push origin",
+            "cd repo && git push",
+            "npm test; git push",
+            "echo ok\n git push",
+            "gh pr create --fill",
+            "/opt/homebrew/bin/gh pr create",
+            "GH_DEBUG=1 gh run rerun 123 --failed",
+            "cd repo && gh issue list",
+            "gh --repo owner/name pr list",
+            "gh -R owner/name run view 42",
+            "git status && gh pr list",
+        ] {
+            assert!(command_refreshes_github(command), "{command}");
+        }
+        for command in [
+            "",
+            "git commit -m 'git push'",
+            "git status",
+            "git log --grep 'gh pr create'",
+            "git pushup",
+            "echo 'git push'",
+            "echo gh pr create",
+            "printf 'gh run rerun'",
+            "gh",
+            "gh --version",
+            "/usr/bin/gh",
+            "gh --help",
+            "ghost pr create",
+            "npm run build",
+            "git -C repo status",
+        ] {
+            assert!(!command_refreshes_github(command), "{command}");
+        }
     }
 
     #[test]
