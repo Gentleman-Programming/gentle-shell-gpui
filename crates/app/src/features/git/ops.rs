@@ -139,7 +139,7 @@ pub fn branch_delete_check(toplevel: &Folder, branch: &str) -> Result<BranchDele
 
     let head_sym = run(toplevel, &["symbolic-ref", "-q", "HEAD"])
         .ok()
-        .map(|s| s.trim().to_string())
+        .map(|s| s.trim_ascii().to_string())
         .filter(|s| !s.is_empty());
     let target = head_sym
         .as_deref()
@@ -187,7 +187,7 @@ pub fn branch_delete_check(toplevel: &Folder, branch: &str) -> Result<BranchDele
             .lines()
             .find_map(|line| {
                 let (refname, upstream) = line.split_once('\0')?;
-                (refname == full_ref).then_some(upstream.trim())
+                (refname == full_ref).then_some(upstream.trim_ascii())
             })
             .filter(|s| !s.is_empty());
         match up {

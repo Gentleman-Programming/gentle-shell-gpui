@@ -73,7 +73,11 @@ pub fn history_mode(
     first_parent: bool,
 ) -> Option<History> {
     let current = git(toplevel, &["symbolic-ref", "-q", "HEAD"])
-        .and_then(|s| s.trim().strip_prefix("refs/heads/").map(str::to_string))
+        .and_then(|s| {
+            s.trim_ascii()
+                .strip_prefix("refs/heads/")
+                .map(str::to_string)
+        })
         .filter(|s| !s.is_empty());
     let branches: Vec<String> = git(
         toplevel,

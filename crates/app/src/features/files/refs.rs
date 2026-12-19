@@ -708,6 +708,9 @@ impl RefsView {
                     Err(git::ops::DeleteBranchError::Changed) => {
                         if still_here {
                             this.apply(repo, cx);
+                        }
+                        cx.emit(super::GitRan(ran));
+                        if still_here {
                             this.confirm_delete_branch(branch, window, cx);
                             return;
                         }
@@ -717,6 +720,7 @@ impl RefsView {
                             this.error = Some(error);
                             this.apply(repo, cx);
                         }
+                        cx.emit(super::GitRan(ran));
                     }
                 }
                 cx.notify();
