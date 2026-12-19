@@ -174,12 +174,7 @@ impl LaunchSpec {
 
     /// Whether a failed launcher must be repaired by its own installer.
     pub fn requires_installer_repair(&self) -> bool {
-        let home = crate::home::home_dir();
-        let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-        let registered = unix_registered_managed_targets(&home);
-        let candidates =
-            bundled_candidates(&home, local_app_data.as_deref(), &registered, cfg!(windows));
-        self.bundled.is_some() || protected_launcher(&self.launcher, &candidates)
+        self.bundled.is_some() || protected_launcher(&self.launcher, &Installs::here().candidates())
     }
 }
 
@@ -218,7 +213,8 @@ fn protected_launcher(launcher: &Path, candidates: &[PathBuf]) -> bool {
 ///
 /// Order: `$GENTLE_SHELL_BIN`, then the Gentle Shell shipped inside the app
 /// (`crate::embedded`), then an install in its own folder
-/// ([`bundled_launcher`]), then `gentle-shell` on the PATH. GUI launches
+/// ([`bundled_launcher`]), then `gentle-shell` on the PATH, then gentle-ai's
+/// Unix managed install ([`pick_launcher`]). GUI launches
 /// (Finder, a desktop entry) inherit a minimal PATH without the user's Node
 /// version manager, so the login PATH (`login_path`) is merged in first;
 /// the child gets the same PATH so the launcher's `#!/usr/bin/env node`
@@ -256,27 +252,26 @@ impl LaunchOptions {
 /// [`resolve_backend`] with `options` instead of this process's.
 pub fn resolve_backend_with(cwd: &Path, options: &LaunchOptions) -> Result<LaunchSpec> {
     let path = || search_path_with(&options.extra_path);
-    let launcher = match chosen() {
-        Some(Chosen::Embedded(install)) => {
-            return Ok(embedded_spec(
-                &install,
-                cwd,
-                path(),
-                options.system_prompt.as_deref(),
-                &options.extensions,
-            ));
-        }
-        Some(Chosen::Launcher(launcher)) => launcher,
-        None => find_on_path_in(path, |path| {
+    if let Some(install) = chosen_embedded_install() {
+        return Ok(embedded_spec(
+            &install,
+            cwd,
+            path(),
+            options.system_prompt.as_deref(),
+            &options.extensions,
+        ));
+    }
+    let launcher = pick_launcher(&Installs::here(), shell_bin(), || {
+        find_on_path_in(path, |path| {
             which::which_in("gentle-shell", Some(path), cwd).ok()
         })
-        .ok_or_else(|| {
-            anyhow!(
-                "gentle-shell was not found on your PATH.\n\
-                 Install it with `npm i -g gentle-pi`, or set GENTLE_SHELL_BIN to the launcher."
-            )
-        })?,
-    };
+    })
+    .ok_or_else(|| {
+        anyhow!(
+            "gentle-shell was not found on your PATH.\n\
+             Install it with `npm i -g gentle-pi`, or set GENTLE_SHELL_BIN to the launcher."
+        )
+    })?;
     Ok(launch_spec(
         launcher,
         cwd,
@@ -450,45 +445,22 @@ fn embedded_spec(
     }
 }
 
-/// What runs when the PATH is not searched.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Chosen {
-    /// `$GENTLE_SHELL_BIN`, or an install in its own folder.
-    Launcher(PathBuf),
-    /// The Gentle Shell shipped inside the app.
-    Embedded(EmbeddedInstall),
-}
-
-/// `bin` (`$GENTLE_SHELL_BIN`) when not empty, else the `embedded` install,
-/// else the `bundled` launcher.
-fn choose(
-    bin: Option<OsString>,
+/// The `embedded` install unless `bin` (`$GENTLE_SHELL_BIN`, [`shell_bin`])
+/// overrides it (S2): then the embedded Shell is not even looked for.
+fn embedded_unless(
+    bin: Option<&Path>,
     embedded: impl FnOnce() -> Option<EmbeddedInstall>,
-    bundled: impl FnOnce() -> Option<PathBuf>,
-) -> Option<Chosen> {
+) -> Option<EmbeddedInstall> {
     match bin {
-        Some(bin) if !bin.is_empty() => Some(Chosen::Launcher(PathBuf::from(bin))),
-        _ => embedded()
-            .map(Chosen::Embedded)
-            .or_else(|| bundled().map(Chosen::Launcher)),
+        Some(_) => None,
+        None => embedded(),
     }
-}
-
-fn chosen() -> Option<Chosen> {
-    choose(
-        std::env::var_os("GENTLE_SHELL_BIN"),
-        crate::embedded::install,
-        bundled_launcher,
-    )
 }
 
 /// The embedded install, when it is the one chosen: the homes and the
 /// launcher config follow it.
 pub(crate) fn chosen_embedded_install() -> Option<EmbeddedInstall> {
-    match chosen() {
-        Some(Chosen::Embedded(install)) => Some(install),
-        _ => None,
-    }
+    embedded_unless(shell_bin().as_deref(), crate::embedded::install)
 }
 
 /// The `shell/` folder of the Gentle Shell shipped inside the app when it
@@ -497,33 +469,77 @@ pub fn embedded_install_root() -> Option<PathBuf> {
     chosen_embedded_install().map(|install| install.root())
 }
 
-/// gentle-ai's managed install, when it is the launcher chosen without
-/// searching the PATH: the homes and the launcher config follow it.
-pub(crate) fn chosen_managed_install() -> Option<ManagedInstall> {
-    managed_of(chosen())
+/// `$GENTLE_SHELL_BIN`, when set and not empty.
+fn shell_bin() -> Option<PathBuf> {
+    std::env::var_os("GENTLE_SHELL_BIN")
+        .filter(|bin| !bin.is_empty())
+        .map(PathBuf::from)
 }
 
-fn managed_of(chosen: Option<Chosen>) -> Option<ManagedInstall> {
-    match chosen {
-        Some(Chosen::Launcher(launcher)) => managed_install(&launcher),
-        _ => None,
+/// The `gentle-shell` a launch runs: `bin` (`$GENTLE_SHELL_BIN`), else an
+/// install in its own folder ([`Installs::own`]), else the one `on_path`
+/// finds (what the person runs in a terminal), else gentle-ai's Unix managed
+/// install ([`Installs::unix_managed`]). A managed install left behind after
+/// moving to an npm/pnpm global `gentle-pi` must not take over from it
+/// (#1089); when it is the one in use, its `~/.local/bin/gentle-shell`
+/// symlink is what the PATH finds anyway.
+fn pick_launcher(
+    installs: &Installs,
+    bin: Option<PathBuf>,
+    on_path: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    bin.or_else(|| installs.own())
+        .or_else(on_path)
+        .or_else(|| installs.unix_managed())
+}
+
+/// gentle-ai's managed install when it is what [`pick_launcher`] runs. The
+/// PATH is searched only when a Unix managed install could be weighed
+/// against it, so other machines don't pay for a PATH lookup on every homes
+/// read; a managed install reached through the PATH alone (not registered,
+/// outside the default folder) doesn't move the homes.
+fn pick_managed_install(
+    installs: &Installs,
+    bin: Option<PathBuf>,
+    on_path: impl FnOnce() -> Option<PathBuf>,
+) -> Option<ManagedInstall> {
+    let launcher = match bin.or_else(|| installs.own()) {
+        Some(launcher) => launcher,
+        None => {
+            let managed = installs.unix_managed()?;
+            on_path().unwrap_or(managed)
+        }
+    };
+    managed_install(&launcher)
+}
+
+/// gentle-ai's managed install, when it is the launcher a launch runs: the
+/// homes and the launcher config follow it.
+pub(crate) fn chosen_managed_install() -> Option<ManagedInstall> {
+    managed_unless_embedded(chosen_embedded_install(), previous_managed_install)
+}
+
+/// `previous` (the managed install the launch would run without the
+/// embedded Gentle Shell), unless `embedded` is the one that runs.
+fn managed_unless_embedded(
+    embedded: Option<EmbeddedInstall>,
+    previous: impl FnOnce() -> Option<ManagedInstall>,
+) -> Option<ManagedInstall> {
+    match embedded {
+        Some(_) => None,
+        None => previous(),
     }
 }
 
 /// gentle-ai's managed install the app would choose without the embedded
 /// Gentle Shell: where the home it used before comes from
-/// ([`crate::home::previous_layout`]).
+/// ([`crate::home::previous_layout`]). The embedded Gentle Shell is never
+/// consulted.
 pub(crate) fn previous_managed_install() -> Option<ManagedInstall> {
-    previous_managed_in(std::env::var_os("GENTLE_SHELL_BIN"), bundled_launcher)
-}
-
-/// [`previous_managed_install`] for that override and own-folder launcher:
-/// the embedded Gentle Shell is never consulted.
-fn previous_managed_in(
-    bin: Option<OsString>,
-    bundled: impl FnOnce() -> Option<PathBuf>,
-) -> Option<ManagedInstall> {
-    managed_of(choose(bin, || None, bundled))
+    let installs = Installs::here();
+    pick_managed_install(&installs, shell_bin(), || {
+        find_on_path(|path| which::which_in("gentle-shell", Some(path), &installs.home).ok())
+    })
 }
 
 /// The folder of gentle-ai's managed install
@@ -535,16 +551,63 @@ pub fn managed_install_root() -> Option<PathBuf> {
 
 /// Gentle Shell installed in its own folder, when present: the self-contained
 /// install its installer and `gentle-shell upgrade` (since 4.7) set up, with
-/// its own Node and Pi, or gentle-ai's managed install. It wins over a global
-/// npm `gentle-pi` found on the PATH, which upgrading leaves behind and which
-/// may come first there.
+/// its own Node and Pi, or on Windows gentle-ai's managed install. It wins
+/// over a global npm `gentle-pi` found on the PATH, which upgrading leaves
+/// behind and which may come first there.
 pub fn bundled_launcher() -> Option<PathBuf> {
-    let home = crate::home::home_dir();
-    let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    let registered = unix_registered_managed_targets(&home);
-    let candidates =
-        bundled_candidates(&home, local_app_data.as_deref(), &registered, cfg!(windows));
-    first_usable_launcher(candidates, &home, cfg!(windows))
+    Installs::here().own()
+}
+
+/// Where this computer keeps Gentle Shell installs the launcher resolution
+/// weighs against the PATH.
+struct Installs {
+    home: PathBuf,
+    local_app_data: Option<PathBuf>,
+    windows: bool,
+}
+
+impl Installs {
+    fn here() -> Self {
+        Self {
+            home: crate::home::home_dir(),
+            local_app_data: std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+            windows: cfg!(windows),
+        }
+    }
+
+    /// The install in its own folder that wins over the PATH
+    /// ([`bundled_launcher`]).
+    fn own(&self) -> Option<PathBuf> {
+        let candidates =
+            bundled_candidates(&self.home, self.local_app_data.as_deref(), self.windows);
+        first_usable_launcher(candidates, &self.home, self.windows)
+    }
+
+    /// gentle-ai's Unix managed install, newest registered first: what runs
+    /// when nothing is on the PATH.
+    fn unix_managed(&self) -> Option<PathBuf> {
+        if self.windows {
+            return None;
+        }
+        let registered = unix_registered_managed_targets(&self.home);
+        first_usable_launcher(
+            unix_managed_candidates(&self.home, &registered),
+            &self.home,
+            false,
+        )
+    }
+
+    /// Every launcher these installs may have, usable or not: one of them
+    /// is repaired by its own installer, never replaced through npm.
+    fn candidates(&self) -> Vec<PathBuf> {
+        let mut candidates =
+            bundled_candidates(&self.home, self.local_app_data.as_deref(), self.windows);
+        if !self.windows {
+            let registered = unix_registered_managed_targets(&self.home);
+            candidates.extend(unix_managed_candidates(&self.home, &registered));
+        }
+        candidates
+    }
 }
 
 /// The first of `candidates` that is there. On macOS and Linux one outside
@@ -561,23 +624,14 @@ fn first_usable_launcher(candidates: Vec<PathBuf>, home: &Path, windows: bool) -
     })
 }
 
-/// Where those installs keep their launcher: on macOS and Linux
-/// `~/.gentle-shell/bin`, then gentle-ai's Unix managed installs registered in
-/// `~/.gentle-ai/shell-installs.json` (newest first, covering custom
-/// `--target` folders, passed in as `unix_registered_targets` to keep this
-/// function pure) and the conventional
-/// `~/.local/share/gentle-shell/install/bin`; on Windows
+/// Where the installs that win over the PATH keep their launcher: on macOS
+/// and Linux `~/.gentle-shell/bin`; on Windows
 /// `%LOCALAPPDATA%\gentle-shell\bin`, or
 /// `%USERPROFILE%\.gentle-shell-bundle\bin` when the first folder was
 /// refused, then gentle-ai's managed install (its command binding in
 /// `%LOCALAPPDATA%\gentle-shell\install\bin`, gentle-ai
 /// `DiscoverUserShellInstalls`).
-fn bundled_candidates(
-    home: &Path,
-    local_app_data: Option<&Path>,
-    unix_registered_targets: &[PathBuf],
-    windows: bool,
-) -> Vec<PathBuf> {
+fn bundled_candidates(home: &Path, local_app_data: Option<&Path>, windows: bool) -> Vec<PathBuf> {
     if windows {
         let launcher = Path::new("bin").join("gentle-shell.cmd");
         let own = local_app_data.map(|dir| dir.join("gentle-shell"));
@@ -587,25 +641,29 @@ fn bundled_candidates(
             .chain(own.iter().map(|dir| dir.join("install").join(&launcher)))
             .collect()
     } else {
-        let launcher = Path::new("bin").join("gentle-shell");
-        let mut candidates = vec![home.join(".gentle-shell").join(&launcher)];
-        for target in unix_registered_targets {
-            let candidate = target.join(&launcher);
-            if !candidates.contains(&candidate) {
-                candidates.push(candidate);
-            }
-        }
-        let default_managed = home
-            .join(".local")
-            .join("share")
-            .join("gentle-shell")
-            .join("install")
-            .join(&launcher);
-        if !candidates.contains(&default_managed) {
-            candidates.push(default_managed);
-        }
-        candidates
+        vec![home.join(".gentle-shell").join("bin").join("gentle-shell")]
     }
+}
+
+/// Where gentle-ai's Unix managed installs keep their launcher: the targets
+/// registered in `~/.gentle-ai/shell-installs.json` (newest first, covering
+/// custom `--target` folders, passed in as `registered` to keep this
+/// function pure), then the conventional `~/.local/share/gentle-shell/install`.
+fn unix_managed_candidates(home: &Path, registered: &[PathBuf]) -> Vec<PathBuf> {
+    let launcher = Path::new("bin").join("gentle-shell");
+    let default_root = home
+        .join(".local")
+        .join("share")
+        .join("gentle-shell")
+        .join("install");
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for root in registered.iter().chain([&default_root]) {
+        let candidate = root.join(&launcher);
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    }
+    candidates
 }
 
 /// Read a regular (non-symlink) UTF-8 file up to `max_bytes`, avoiding
@@ -1093,6 +1151,23 @@ impl ManagedInstall {
 /// into a folder with the supervisor, its manifest, its Node and its
 /// `gentle-pi`. `None` for any other launcher.
 pub(crate) fn managed_install(launcher: &Path) -> Option<ManagedInstall> {
+    let (install, files) = managed_layout(launcher)?;
+    files.iter().all(|file| file.is_file()).then_some(install)
+}
+
+/// The files gentle-ai's managed install lacks when `launcher` is its
+/// command binding (or a shim to it) and one of the files the app starts it
+/// with is gone (its supervisor, manifest, Node or `gentle-pi`'s CLI), as
+/// when its supervisor refuses every launch; `None` for any other launcher.
+pub(crate) fn missing_managed_files(launcher: &Path) -> Option<Vec<PathBuf>> {
+    let (_, files) = managed_layout(launcher)?;
+    let missing: Vec<PathBuf> = files.into_iter().filter(|file| !file.is_file()).collect();
+    (!missing.is_empty()).then_some(missing)
+}
+
+/// gentle-ai's managed install `launcher` names and the files a launch
+/// needs from it, whether they are there or not.
+fn managed_layout(launcher: &Path) -> Option<(ManagedInstall, [PathBuf; 4])> {
     let script = std::fs::read_to_string(launcher).ok()?;
     let binding = match shim_target(&script) {
         Some(target) => std::fs::read_to_string(target).ok()?,
@@ -1118,10 +1193,8 @@ pub(crate) fn managed_install(launcher: &Path) -> Option<ManagedInstall> {
         agent,
         kind,
     };
-    let laid_out = [supervisor, manifest, install.node(), install.cli()]
-        .iter()
-        .all(|file| file.is_file());
-    laid_out.then_some(install)
+    let files = [supervisor, manifest, install.node(), install.cli()];
+    Some((install, files))
 }
 
 /// Validate gentle-ai's Unix `installation.json` (`userManifest`,
@@ -2319,33 +2392,34 @@ mod tests {
     fn bundled_install_lives_in_gentle_shells_own_folder() {
         let home = Path::new("/home/me");
         assert_eq!(
-            bundled_candidates(home, None, &[], false),
-            [
-                PathBuf::from("/home/me/.gentle-shell/bin/gentle-shell"),
-                PathBuf::from("/home/me/.local/share/gentle-shell/install/bin/gentle-shell"),
-            ]
+            bundled_candidates(home, None, false),
+            [PathBuf::from("/home/me/.gentle-shell/bin/gentle-shell")]
         );
-        // Registered Unix targets follow `~/.gentle-shell` in caller order,
-        // before the conventional default, without duplicates.
+        assert_eq!(
+            unix_managed_candidates(home, &[]),
+            [PathBuf::from(
+                "/home/me/.local/share/gentle-shell/install/bin/gentle-shell"
+            )]
+        );
+        // Registered Unix targets come in caller order, before the
+        // conventional default, without duplicates.
         let registered = [
             PathBuf::from("/home/me/.local/share/gentle-shell/shell-5.2"),
-            PathBuf::from("/home/me/.gentle-shell"),
             PathBuf::from("/home/me/.local/share/gentle-shell/install"),
             PathBuf::from("/home/me/.local/share/gentle-shell/shell-5.2"),
         ];
         assert_eq!(
-            bundled_candidates(home, None, &registered, false),
+            unix_managed_candidates(home, &registered),
             [
-                PathBuf::from("/home/me/.gentle-shell/bin/gentle-shell"),
                 PathBuf::from("/home/me/.local/share/gentle-shell/shell-5.2/bin/gentle-shell"),
                 PathBuf::from("/home/me/.local/share/gentle-shell/install/bin/gentle-shell"),
             ]
         );
         // Windows: LOCALAPPDATA first, the fallback folder after it, then
-        // gentle-ai's managed install (Unix registry targets are ignored).
+        // gentle-ai's managed install.
         let local = Path::new("/home/me/AppData/Local");
         assert_eq!(
-            bundled_candidates(home, Some(local), &registered, true),
+            bundled_candidates(home, Some(local), true),
             [
                 local
                     .join("gentle-shell")
@@ -2361,7 +2435,7 @@ mod tests {
                     .join("gentle-shell.cmd"),
             ]
         );
-        assert_eq!(bundled_candidates(home, None, &[], true).len(), 1);
+        assert_eq!(bundled_candidates(home, None, true).len(), 1);
     }
 
     fn set_mtime(path: &Path, secs: u64) {
@@ -2867,37 +2941,38 @@ mod managed_tests {
 
     /// The home a migration copies from is the managed install's, exactly as
     /// the app resolved it before the embedded Gentle Shell existed
-    /// (`chosen_managed_install` with no payload): its folders as gentle-ai
-    /// lays them out, whatever payload ships beside the app now.
+    /// (`pick_managed_install`): its folders as gentle-ai lays them out,
+    /// whatever payload ships beside the app now.
     #[test]
     fn the_previous_home_is_the_one_chosen_without_a_payload() {
         let layout = layout("previous");
-        let payload = || {
-            Some(crate::embedded::EmbeddedInstall::new(
-                layout.dir.join("app").join("shell"),
-                layout.dir.join("app").join("shell").join("node"),
-                layout.dir.join("data").join("shell"),
-            ))
+        let installs = Installs {
+            home: layout.dir.join("home"),
+            local_app_data: Some(layout.dir.clone()),
+            windows: true,
         };
-        let npm = layout.dir.join("npm-gentle-shell");
-        std::fs::write(&npm, "#!/usr/bin/env node\n").unwrap();
-        let cases: [(Option<OsString>, Option<PathBuf>); 5] = [
-            (None, Some(layout.shim.clone())),
-            (Some(OsString::new()), Some(layout.shim.clone())),
-            (Some(layout.shim.clone().into()), None),
-            (Some(npm.clone().into()), Some(layout.shim.clone())),
-            (None, None),
-        ];
-        for (bin, bundled) in cases {
-            let before = managed_of(choose(bin.clone(), || None, || bundled.clone()));
-            let previous = previous_managed_in(bin.clone(), || bundled.clone());
-            assert_eq!(previous, before, "{bin:?} {bundled:?}");
-            // With the payload the app runs it, yet the previous home stays.
-            if bin.as_ref().is_none_or(|b| b.is_empty()) {
-                assert_eq!(managed_of(choose(bin, payload, || bundled.clone())), None);
-            }
-        }
-        let previous = previous_managed_in(None, || Some(layout.shim.clone())).unwrap();
+        let payload = crate::embedded::EmbeddedInstall::new(
+            layout.dir.join("app").join("shell"),
+            layout.dir.join("app").join("shell").join("node"),
+            layout.dir.join("data").join("shell"),
+        );
+        let nothing = || None::<PathBuf>;
+        let previous = || pick_managed_install(&installs, None, nothing);
+        // With the payload the app runs it, yet the previous home stays.
+        assert_eq!(
+            managed_unless_embedded(Some(payload.clone()), previous),
+            None
+        );
+        assert_eq!(managed_unless_embedded(None, previous), previous());
+        // `$GENTLE_SHELL_BIN` skips the payload altogether.
+        let bin = layout.root.join("bin").join("gentle-shell.cmd");
+        let unreached = || -> Option<EmbeddedInstall> { panic!("not consulted") };
+        assert_eq!(embedded_unless(Some(&bin), unreached), None);
+        assert_eq!(
+            embedded_unless(None, || Some(payload.clone())),
+            Some(payload)
+        );
+        let previous = previous().unwrap();
         let homes = previous.homes();
         assert_eq!(homes.agent, layout.root.join("agent"));
         assert_eq!(homes.config, layout.root.join("config"));
@@ -2905,6 +2980,23 @@ mod managed_tests {
             previous.config_file(),
             layout.root.join("config").join("gentle-shell.json")
         );
+    }
+
+    /// A managed install with a file gone (#662: its supervisor refuses every
+    /// launch) is named as such, with what is gone, not as an unknown launcher.
+    #[test]
+    fn a_broken_managed_install_names_the_files_it_lacks() {
+        let layout = layout("missing");
+        let binding = layout.root.join("bin").join("gentle-shell.cmd");
+        assert_eq!(missing_managed_files(&layout.shim), None);
+        let node = layout.root.join("runtime/node/node.exe");
+        std::fs::remove_file(&node).unwrap();
+        for launcher in [&layout.shim, &binding] {
+            assert_eq!(missing_managed_files(launcher), Some(vec![node.clone()]));
+        }
+        let npm = layout.dir.join("npm-gentle-shell");
+        std::fs::write(&npm, "#!/usr/bin/env node\n").unwrap();
+        assert_eq!(missing_managed_files(&npm), None);
     }
 
     fn unix_layout(name: &str) -> Layout {
@@ -3322,11 +3414,8 @@ mod managed_tests {
         let launcher = Path::new("bin").join("gentle-shell");
         assert!(unix_registered_managed_targets(&guard.dir).is_empty());
         assert_eq!(
-            bundled_candidates(&guard.dir, None, &[], false),
-            [
-                guard.dir.join(".gentle-shell").join(&launcher),
-                default_root.join(&launcher),
-            ]
+            unix_managed_candidates(&guard.dir, &[]),
+            [default_root.join(&launcher)]
         );
 
         // Valid registry orders newest `updated_at` first, deduplicates, and
@@ -3366,9 +3455,8 @@ mod managed_tests {
             [newer.clone(), older.clone(), default_root.clone()]
         );
         assert_eq!(
-            bundled_candidates(&guard.dir, None, &registered, false),
+            unix_managed_candidates(&guard.dir, &registered),
             [
-                guard.dir.join(".gentle-shell").join(&launcher),
                 newer.join(&launcher),
                 older.join(&launcher),
                 default_root.join(&launcher),
@@ -3407,7 +3495,7 @@ mod managed_tests {
         .unwrap();
 
         let chosen = first_usable_launcher(
-            bundled_candidates(&guard.dir, None, &registered, false),
+            unix_managed_candidates(&guard.dir, &registered),
             &guard.dir,
             false,
         )
@@ -3460,11 +3548,112 @@ mod managed_tests {
         std::fs::write(newer.join("installation.json"), moved.to_string()).unwrap();
         assert_eq!(
             first_usable_launcher(
-                bundled_candidates(&guard.dir, None, &registered, false),
+                unix_managed_candidates(&guard.dir, &registered),
                 &guard.dir,
                 false,
             ),
             Some(older_binding)
+        );
+    }
+
+    /// The `gentle-shell` the PATH finds (an npm/pnpm global `gentle-pi`)
+    /// wins over a gentle-ai Unix managed install left behind (#1089), whose
+    /// own homes then stay out; the managed install runs, with its homes,
+    /// when it is the one the PATH finds (its `~/.local/bin` symlink) or when
+    /// nothing is on the PATH. `$GENTLE_SHELL_BIN` and the self-contained
+    /// install still win over the PATH.
+    #[cfg(unix)]
+    #[test]
+    fn the_path_wins_over_a_unix_managed_install_left_behind() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let layout = unix_layout("precedence");
+        let home = layout.dir.clone();
+        let installs = Installs {
+            home: home.clone(),
+            local_app_data: None,
+            windows: false,
+        };
+        let binding = layout.root.join("bin").join("gentle-shell");
+        std::fs::set_permissions(&binding, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let npm_bin = home.join("npm-global").join("bin");
+        std::fs::create_dir_all(&npm_bin).unwrap();
+        let npm = npm_bin.join("gentle-shell");
+        std::fs::write(&npm, "#!/usr/bin/env node\n").unwrap();
+        std::fs::set_permissions(&npm, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let find_in = |dir: &Path| {
+            let dir = dir.to_path_buf();
+            let home = home.clone();
+            move || which::which_in("gentle-shell", Some(&dir), &home).ok()
+        };
+        let nothing = || None::<PathBuf>;
+
+        // An npm global on the PATH runs, and the homes don't follow the
+        // managed install.
+        assert_eq!(
+            pick_launcher(&installs, None, find_in(&npm_bin)).as_deref(),
+            Some(npm.as_path())
+        );
+        assert!(pick_managed_install(&installs, None, find_in(&npm_bin)).is_none());
+
+        // The managed install published on the PATH runs as before, with
+        // its own homes.
+        let shim_dir = layout.shim.parent().unwrap();
+        let launcher = pick_launcher(&installs, None, find_in(shim_dir)).unwrap();
+        assert_eq!(launcher, layout.shim);
+        let spec = launch_spec(launcher, &home, OsString::new(), None, &[]);
+        assert!(spec.managed_by_gentle_ai());
+        assert_eq!(
+            pick_managed_install(&installs, None, find_in(shim_dir)).map(|install| install.root),
+            Some(layout.root.clone())
+        );
+
+        // Nothing on the PATH: the managed install is the fallback.
+        assert_eq!(
+            pick_launcher(&installs, None, nothing).as_deref(),
+            Some(binding.as_path())
+        );
+        assert_eq!(
+            pick_managed_install(&installs, None, nothing).map(|install| install.root),
+            Some(layout.root.clone())
+        );
+
+        // `$GENTLE_SHELL_BIN` wins over everything.
+        assert_eq!(
+            pick_launcher(&installs, Some(binding.clone()), find_in(&npm_bin)),
+            Some(binding.clone())
+        );
+        assert!(pick_managed_install(&installs, Some(binding.clone()), nothing).is_some());
+
+        // The self-contained install wins over the PATH, and no managed
+        // install moves the homes then.
+        let own = home.join(".gentle-shell").join("bin").join("gentle-shell");
+        std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+        std::fs::write(&own, format!("#!/bin/sh\n# {BUNDLED_LAUNCHER_MARK}\n")).unwrap();
+        assert_eq!(
+            pick_launcher(&installs, None, find_in(&npm_bin)),
+            Some(own.clone())
+        );
+        assert!(pick_managed_install(&installs, None, find_in(shim_dir)).is_none());
+    }
+
+    /// On Windows gentle-ai's managed install keeps winning over the PATH.
+    #[test]
+    fn the_windows_managed_install_still_wins_over_the_path() {
+        let layout = layout("windows-precedence");
+        let installs = Installs {
+            home: layout.dir.join("home"),
+            local_app_data: Some(layout.dir.clone()),
+            windows: true,
+        };
+        let on_path = || Some(layout.dir.join("npm").join("gentle-shell.cmd"));
+        assert_eq!(
+            pick_launcher(&installs, None, on_path),
+            Some(layout.root.join("bin").join("gentle-shell.cmd"))
+        );
+        assert_eq!(
+            pick_managed_install(&installs, None, on_path).map(|install| install.root),
+            Some(layout.root.clone())
         );
     }
 
@@ -3878,44 +4067,19 @@ mod embedded_tests {
             .map(|(_, value)| value.as_os_str())
     }
 
-    /// S2: `GENTLE_SHELL_BIN` is the only override of the embedded Shell;
-    /// S6: without one, the order is as before.
+    /// S2: `GENTLE_SHELL_BIN` is the only override of the embedded Shell
+    /// (an empty one is none, [`shell_bin`]); S6: without a payload the
+    /// order is as before ([`pick_launcher`]).
     #[test]
     fn gentle_shell_bin_wins_then_the_embedded_shell_then_its_own_folder() {
         let bin = PathBuf::from("/dev/gentle-shell");
-        let bundled = PathBuf::from("/home/me/.gentle-shell/bin/gentle-shell");
         let unreached = || -> Option<EmbeddedInstall> { panic!("not consulted") };
+        assert_eq!(embedded_unless(Some(&bin), unreached), None);
         assert_eq!(
-            choose(Some(bin.clone().into()), unreached, || None),
-            Some(Chosen::Launcher(bin))
+            embedded_unless(None, || Some(embedded("/app/shell"))),
+            Some(embedded("/app/shell"))
         );
-        assert_eq!(
-            choose(
-                None,
-                || Some(embedded("/app/shell")),
-                || Some(bundled.clone())
-            ),
-            Some(Chosen::Embedded(embedded("/app/shell")))
-        );
-        // An empty override is none.
-        assert_eq!(
-            choose(
-                Some(OsString::new()),
-                || Some(embedded("/app/shell")),
-                || None
-            ),
-            Some(Chosen::Embedded(embedded("/app/shell")))
-        );
-        // No payload: exactly the previous order.
-        assert_eq!(
-            choose(None, || None, || Some(bundled.clone())),
-            Some(Chosen::Launcher(bundled.clone()))
-        );
-        assert_eq!(
-            choose(Some(OsString::new()), || None, || Some(bundled.clone())),
-            Some(Chosen::Launcher(bundled))
-        );
-        assert_eq!(choose(None, || None, || None), None);
+        assert_eq!(embedded_unless(None, || None), None);
     }
 
     #[test]
