@@ -2023,6 +2023,23 @@ fn login_shell_path(shell: &str) -> Option<OsString> {
         ])
         .stdin(Stdio::null())
         .stderr(Stdio::null());
+    // `-i` turns on job control, which opens the controlling terminal and
+    // takes its foreground; killed at the deadline, the shell never hands it
+    // back and the terminal the app was launched from stops answering. A
+    // session of its own leaves it no controlling terminal to take.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // SAFETY: `setsid` is async-signal-safe and touches no memory.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
     let (_, out) = output_within(&mut command, LOGIN_PATH_TIMEOUT)?;
     let start = out.find(START)? + START.len();
     let end = out[start..].find(END)? + start;
@@ -2387,6 +2404,24 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// The login shell runs `-i`, so job control would take the launching
+    /// terminal's foreground; killed at the deadline, it could never give
+    /// it back and that terminal stops answering. It runs as the leader of
+    /// a session of its own, with no controlling terminal to take.
+    #[test]
+    fn the_login_shell_runs_in_a_session_of_its_own() {
+        let dir = login_dir("session");
+        let shell = fake_shell(
+            &dir,
+            r#"printf '__GENTLE_PATH_START__%s %s__GENTLE_PATH_END__' "$$" "$(perl -e 'print getpgrp')""#,
+        );
+        let out = login_shell_path(&shell).expect("the shell answered");
+        let out = out.to_string_lossy();
+        let (pid, pgid) = out.split_once(' ').expect("pid and pgid");
+        assert_eq!(pid, pgid, "the probe leads its own session (setsid)");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A launch with a saved login PATH starts its first session on it
