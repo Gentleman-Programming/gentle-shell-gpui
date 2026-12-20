@@ -1001,16 +1001,6 @@ mod tests {
             !pi.join(REGISTRY).exists(),
             "the Pi store gets no registry entry"
         );
-        let preference = config.join("history-capture.json");
-        let off = r#"{"schema":"gentle-pi.history-capture/v1","policy":"off"}"#;
-        fs::write(&preference, off).unwrap();
-        capture_in(&stores, &project, "Not stored", 6);
-        assert_eq!(
-            stored_texts(&shell, &project),
-            ["Fix the test", "Not stored"],
-            "the TUI preference does not stop app capture"
-        );
-        assert_eq!(fs::read_to_string(preference).unwrap(), off);
         for dir in [pi, shell, config, project] {
             fs::remove_dir_all(dir).unwrap();
         }

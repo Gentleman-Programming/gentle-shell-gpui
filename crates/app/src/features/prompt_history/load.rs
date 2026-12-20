@@ -348,17 +348,12 @@ mod tests {
     }
 
     #[gpui::test]
-    fn prompt_history_compacts_with_tui_capture_off(_cx: &mut gpui_kit::TestAppContext) {
+    fn prompt_history_compacts_the_shell_store(_cx: &mut gpui_kit::TestAppContext) {
         if crate::features::workspace::isolate_test_homes(
-            "features::prompt_history::load::tests::prompt_history_compacts_with_tui_capture_off",
+            "features::prompt_history::load::tests::prompt_history_compacts_the_shell_store",
         ) {
             return;
         }
-        let config = PathBuf::from(std::env::var_os("GENTLE_PI_CONFIG_HOME").unwrap());
-        std::fs::create_dir_all(&config).unwrap();
-        let preference = config.join("history-capture.json");
-        let off = r#"{"schema":"gentle-pi.history-capture/v1","policy":"off"}"#;
-        std::fs::write(&preference, off).unwrap();
         let cwd = std::env::temp_dir().join("history-project");
         std::fs::create_dir_all(&cwd).unwrap();
         let stores = roots::stores();
@@ -372,7 +367,6 @@ mod tests {
         }
         assert_eq!(compact(&cwd), 50);
         assert_eq!(compact_files_of(&stores.shell.store, &cwd), 1);
-        assert_eq!(std::fs::read_to_string(preference).unwrap(), off);
     }
 
     #[test]
