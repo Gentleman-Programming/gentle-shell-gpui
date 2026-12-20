@@ -713,6 +713,10 @@ mod tests {
             assert_eq!(ws.drawn_tab_neighbour(0, 0, 1, cx), Some(2));
             assert_eq!(ws.drawn_tab_neighbour(0, 2, -1, cx), Some(0));
             assert_eq!(ws.drawn_tab_neighbour(0, 2, 1, cx), None, "no Move down");
+            // What the tab menu offers when it opens on each row left.
+            assert_eq!(ws.drawn_tab_moves(0, 11, cx), (false, true));
+            assert_eq!(ws.drawn_tab_moves(0, 13, cx), (true, false));
+            assert_eq!(ws.drawn_tab_moves(0, 99, cx), (false, false), "no such tab");
         });
         ws.update(cx, |ws, cx| ws.move_tab_by(0, 11, 1, cx));
         draw(cx);

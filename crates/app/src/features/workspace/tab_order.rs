@@ -205,6 +205,24 @@ impl Workspace {
         drawn_neighbour(&self.tab_keys(space), choice(cx), &listed, index, direction)
     }
 
+    /// Whether the tab menu offers Move up and Move down for tab `id` of
+    /// workspace `space`: a neighbour drawn on that side, which the order
+    /// may sort apart from the saved list. Asked when the menu opens, since
+    /// each answer builds the workspace's sidebar rows again.
+    pub(super) fn drawn_tab_moves(&self, space: usize, id: usize, cx: &App) -> (bool, bool) {
+        let Some(index) = self
+            .spaces
+            .get(space)
+            .and_then(|s| s.tabs.iter().position(|tab| tab.id == id))
+        else {
+            return (false, false);
+        };
+        (
+            self.drawn_tab_neighbour(space, index, -1, cx).is_some(),
+            self.drawn_tab_neighbour(space, index, 1, cx).is_some(),
+        )
+    }
+
     /// Tab `id` of workspace `space` goes where the tab at position `to` is
     /// drawn; the tabs between shift over and the shown tab stays shown.
     /// The order becomes Manual: the first time, every workspace's tabs are

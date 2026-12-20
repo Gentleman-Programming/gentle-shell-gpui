@@ -629,10 +629,10 @@ impl Workspace {
             id,
             can_rename: tab.kind == PaneKind::Agent && tab.pane.is_some() && space == self.current,
             pinned: tab.pinned,
-            // Neighbours as drawn, which the order may sort apart from the
-            // saved list, and among the rows listed.
-            can_up: self.drawn_tab_neighbour(space, index, -1, cx).is_some(),
-            can_down: self.drawn_tab_neighbour(space, index, 1, cx).is_some(),
+            // Looked up when the menu opens (`drawn_tab_moves`), not for
+            // every row drawn.
+            can_up: false,
+            can_down: false,
             compact: false,
             on_server: self.tab_runs_on_server(&tabs[index], cx),
         };
@@ -642,6 +642,12 @@ impl Workspace {
             MouseButton::Right,
             cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
+                let (can_up, can_down) = this.drawn_tab_moves(space, id, cx);
+                let actions = TabMenu {
+                    can_up,
+                    can_down,
+                    ..actions
+                };
                 this.open_tab_menu(actions, event.position, window, cx);
             }),
         );
