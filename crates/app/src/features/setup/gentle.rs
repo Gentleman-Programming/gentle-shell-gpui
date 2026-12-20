@@ -530,7 +530,7 @@ fn npm_install_with(
                 .destination
                 .as_ref()
                 .map(|destination| prefix_bin(destination.prefix(), cfg!(windows)))
-                .filter(|dir| npm_launcher_in(dir).is_file());
+                .filter(|dir| path_can_hold(dir) && npm_launcher_in(dir).is_file());
             let (Some(dir), Some(toolchain)) = (linked, toolchain) else {
                 return Err(words.shell_installed_off_path.clone());
             };
@@ -556,6 +556,13 @@ fn npm_launcher_in(dir: &Path) -> PathBuf {
     })
 }
 
+/// Whether `dir` can be a PATH entry: a folder holding the PATH separator
+/// (`:` on Unix, `;` on Windows) can't, and `join_paths` would refuse the
+/// whole PATH with it, dropping every other managed folder.
+fn path_can_hold(dir: &Path) -> bool {
+    std::env::join_paths([dir]).is_ok()
+}
+
 fn remember_launcher_dir(toolchain: &Path, dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(toolchain)?;
     std::fs::write(
@@ -565,11 +572,13 @@ fn remember_launcher_dir(toolchain: &Path, dir: &Path) -> std::io::Result<()> {
 }
 
 /// The folder Setup's npm install linked the launcher into outside every
-/// PATH ([`npm_install`]), while the launcher is still there.
+/// PATH ([`npm_install`]), while the launcher is still there and the PATH
+/// can hold the folder.
 pub(super) fn remembered_launcher_dir(toolchain: &Path) -> Option<PathBuf> {
     let text = std::fs::read_to_string(toolchain.join(LAUNCHER_DIR_FILE)).ok()?;
     let dir = PathBuf::from(text.trim());
-    (!dir.as_os_str().is_empty() && npm_launcher_in(&dir).is_file()).then_some(dir)
+    (!dir.as_os_str().is_empty() && path_can_hold(&dir) && npm_launcher_in(&dir).is_file())
+        .then_some(dir)
 }
 
 /// `gentle-shell upgrade` along the launcher's own channel, then the same
@@ -1155,6 +1164,43 @@ mod tests {
             !toolchain.exists(),
             "nothing is remembered in the toolchain folder"
         );
+    }
+
+    /// A folder name holding the PATH separator, which `join_paths` refuses.
+    fn unencodable_name() -> String {
+        let separator = if cfg!(windows) { ';' } else { ':' };
+        format!("with{separator}separator")
+    }
+
+    #[test]
+    fn install_into_a_prefix_the_path_cannot_hold_is_still_off_the_path() {
+        let dir = TempDir::new("gs-npm-unencodable");
+        let prefix = dir.path.join(unencodable_name()).join("22.23.2");
+        let toolchain = dir.path.join("toolchain");
+        let (result, _) = install_into_prefix(&dir.path, &prefix, &toolchain, true);
+        let bin = prefix_bin(&prefix, cfg!(windows));
+        assert!(npm_launcher_in(&bin).is_file(), "npm linked the launcher");
+        assert_eq!(result, Err(Words::english().shell_installed_off_path));
+        assert!(
+            !toolchain.join(LAUNCHER_DIR_FILE).exists(),
+            "a folder the PATH cannot hold is not remembered"
+        );
+    }
+
+    #[test]
+    fn remembered_folder_the_path_cannot_hold_keeps_the_other_folders() {
+        let dir = TempDir::new("gs-npm-unencodable-marker");
+        let bin = dir.path.join(unencodable_name()).join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(npm_launcher_in(&bin), "").unwrap();
+        let toolchain = dir.path.join("toolchain");
+        std::fs::create_dir_all(toolchain.join("bin")).unwrap();
+        remember_launcher_dir(&toolchain, &bin).unwrap();
+        assert_eq!(remembered_launcher_dir(&toolchain), None);
+        let dirs = crate::features::setup::managed_dirs_in(&toolchain);
+        assert!(!dirs.contains(&bin), "{bin:?} in {dirs:?}");
+        assert!(dirs.contains(&toolchain.join("bin")), "{dirs:?}");
+        assert!(std::env::join_paths(&dirs).is_ok(), "{dirs:?}");
     }
 
     #[test]
