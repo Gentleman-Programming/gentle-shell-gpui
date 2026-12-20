@@ -778,6 +778,9 @@ impl SessionView {
         let Some(at) = self.remote.clone() else {
             return;
         };
+        // A switch asked of the attachment before this one is never
+        // answered (as in `workspace_linked`).
+        self.switching = None;
         self.reconnecting = false;
         self._io = Task::ready(());
         match crate::features::remote::follow(&at, cx) {

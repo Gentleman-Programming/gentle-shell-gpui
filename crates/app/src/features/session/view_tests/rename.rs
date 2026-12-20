@@ -817,6 +817,26 @@ fn a_rename_answered_during_a_switch_never_names_the_conversation_switched_to(
     assert_eq!(renames(&played), ["Plan A"], "B is never renamed");
 }
 
+/// `/reload` while a switch is unanswered follows the session again: the
+/// attachment before never answers that switch, so a name given afterwards
+/// goes to the new one instead of waiting for it.
+#[gpui_kit::test]
+fn a_rename_after_a_reload_during_a_switch_is_not_left_waiting(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+    start_switch(&mut played, &view, cx);
+    view.update_in(cx, |view, window, cx| view.restart_backend(window, cx));
+    played.settle(&view, cx);
+    view.update(cx, |view, cx| view.rename("Plan".into(), cx));
+    played.settle(&view, cx);
+    // The new attachment sends through the machine's connection, which the
+    // test doesn't read: a name that was sent is one no longer waiting.
+    let waiting = view.update(cx, |view, _| {
+        let conversation = view.conversation();
+        view.pending_name.take_to_send(conversation)
+    });
+    assert_eq!(waiting, None, "still waiting for the abandoned switch");
+}
+
 /// `/new`: the same wait, for the new session.
 #[gpui_kit::test]
 fn a_rename_during_a_new_session_goes_to_the_new_one(cx: &mut TestAppContext) {
