@@ -3425,7 +3425,7 @@ impl Server {
                     });
                     let (Some(bound), Some(chosen)) = (bound, chosen) else {
                         if let Some(found) = state.session(session) {
-                            found.pane_handles.bound.remove(handle);
+                            found.pane_handles.forget(handle);
                         }
                         return Err(stale_pane(handle));
                     };
@@ -3611,7 +3611,7 @@ impl Server {
             }
             PaneOp::Close { .. } => {
                 if let Some((handle, _)) = named {
-                    handles.bound.remove(handle);
+                    handles.forget(handle);
                 }
             }
             PaneOp::Read { .. }
@@ -3628,7 +3628,7 @@ impl Server {
     fn pane_refused(&self, session: &str, handle: &str, pane: &str, reason: &str) -> String {
         if reason == format!("no pane {pane} in this tab") {
             if let Some(found) = self.state.lock().unwrap().session(session) {
-                found.pane_handles.bound.remove(handle);
+                found.pane_handles.forget(handle);
             }
             return stale_pane(handle);
         }
@@ -6541,11 +6541,41 @@ mod tests {
             plain::first_message(&cli, HELLO_DEADLINE).unwrap()["message"],
             "p1 is no longer valid: run gentle-pane list again"
         );
-        assert!(plain::first_message(&app, Duration::from_millis(100)).is_none());
         let mut state = server.state.lock().unwrap();
         let handles = &state.session("s1").unwrap().pane_handles;
         assert_eq!(handles.bound.len(), 2);
         drop(state);
+        // A handle the app says is gone is forgotten: its pane, listed
+        // again, gets a new one.
+        let read = PaneOp::Read {
+            pane: "p2".into(),
+            lines: 5,
+        };
+        cli.send(&wire::pane("cli", "s1", "tok", &read)).unwrap();
+        let request = plain::first_message(&app, HELLO_DEADLINE).unwrap();
+        app.send(&wire::pane_result(
+            request["id"].as_str().unwrap(),
+            &Err("no pane p4 in this tab".into()),
+        ))
+        .unwrap();
+        assert_eq!(
+            plain::first_message(&cli, HELLO_DEADLINE).unwrap()["message"],
+            "p2 is no longer valid: run gentle-pane list again"
+        );
+        cli.send(&wire::pane("cli", "s1", "tok", &PaneOp::List))
+            .unwrap();
+        let request = plain::first_message(&app, HELLO_DEADLINE).unwrap();
+        app.send(&wire::pane_result(
+            request["id"].as_str().unwrap(),
+            &Ok(json!({"panes": [pane("p4"), pane("p5")]})),
+        ))
+        .unwrap();
+        assert_eq!(
+            plain::first_message(&cli, HELLO_DEADLINE).unwrap(),
+            wire::pane_done("cli", &json!({"panes": [pane("p4"), pane("p3")]}))
+        );
+        // Every op the app was asked is answered above: p1's read wasn't.
+        assert!(plain::first_message(&app, Duration::from_millis(100)).is_none());
         for (connection, task) in [(app, app_task), (cli, cli_task)] {
             drop(connection);
             task.join().unwrap();
