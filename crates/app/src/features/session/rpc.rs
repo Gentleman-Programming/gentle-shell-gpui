@@ -1122,6 +1122,9 @@ impl SessionView {
         self.models.current = ModelInfo::parse(&state["model"]);
         self.models.thinking = state["thinkingLevel"].as_str().unwrap_or("off").to_string();
         self.session_name = state["sessionName"].as_str().map(str::to_string);
+        self.session_seen = state["sessionId"]
+            .as_str()
+            .map(|id| (self.conversation, id.to_string()));
         self.usage.auto_compaction = state["autoCompactionEnabled"].as_bool();
     }
 
@@ -1186,10 +1189,14 @@ impl SessionView {
             {
                 self.unseed_history(file);
             }
-            // Another conversation than the one a snapshot showed before:
-            // what the tab asked of that one (a name still waiting
-            // included) is not this one's.
-            if shown_before.is_some() && all.is_some() && !same_as_before {
+            // Another session than the one the tab knew, in the conversation
+            // it counts now: what the tab asked of that one (a name still
+            // waiting included) is not this one's. The same session's newest
+            // page moved on, or compacted, is still the same conversation.
+            if let (Some((counted, known)), Some(id)) = (&self.session_seen, session.as_str())
+                && *counted == self.conversation
+                && known != id
+            {
                 self.conversation += 1;
             }
             self.reset_conversation();

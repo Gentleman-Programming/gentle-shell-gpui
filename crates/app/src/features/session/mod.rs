@@ -254,6 +254,11 @@ pub struct SessionView {
     /// settled (all but the last, which may have been mid-turn), and a hash
     /// of its session id and them (`rpc::conversation_key`).
     remote_shown: Option<(usize, u64)>,
+    /// The session id the latest state (`get_state`, a snapshot's) said,
+    /// with the conversation count it was said in: a snapshot of another
+    /// session is another conversation, unless the tab already counted one
+    /// on its own since (`/new`, `/clone`, a fork, a switch).
+    session_seen: Option<(u64, String)>,
     composer: Entity<TextareaState>,
     /// The composer has the keyboard: its border takes the accent.
     composer_focused: bool,
@@ -603,6 +608,7 @@ impl SessionView {
             keep_running: false,
             end_remote: false,
             remote_shown: None,
+            session_seen: None,
             composer,
             composer_focused: false,
             voice_provisional: None,

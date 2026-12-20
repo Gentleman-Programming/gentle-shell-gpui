@@ -276,6 +276,13 @@ fn a_rename_while_a_server_agent_sends_its_snapshot_waits_for_it(cx: &mut TestAp
 #[gpui_kit::test]
 fn a_rename_waiting_is_not_sent_to_another_conversation_a_snapshot_brings(cx: &mut TestAppContext) {
     let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+    snap_of(
+        &mut played,
+        &view,
+        cx,
+        "a",
+        json!([{"role": "user", "content": "hello"}]),
+    );
     let up = view.update(cx, |view, _| {
         std::mem::replace(&mut view.backend.status, BackendStatus::Starting)
     });
@@ -323,4 +330,124 @@ fn a_rename_the_connection_lost_on_its_way_is_sent_again_once_reattached(cx: &mu
     answer(&mut played, &view, cx, "set_session_name", renamed());
     assert_eq!(named(&view, cx).as_deref(), Some("Plan"));
     assert_eq!(renames(&played).len(), 2);
+}
+
+/// The host's snapshot of the attached session with `messages`, its newest
+/// page, and a state that doesn't say which session it is.
+fn snap(
+    played: &mut Played,
+    view: &Entity<SessionView>,
+    cx: &mut VisualTestContext,
+    messages: Value,
+) {
+    played.session.deliver(&wire::snapshot(
+        SESSION,
+        messages,
+        json!({"isStreaming": false}),
+        Vec::new(),
+    ));
+    played.settle(view, cx);
+}
+
+/// [`snap`] of the session `id`.
+fn snap_of(
+    played: &mut Played,
+    view: &Entity<SessionView>,
+    cx: &mut VisualTestContext,
+    id: &str,
+    messages: Value,
+) {
+    played.session.deliver(&wire::snapshot(
+        SESSION,
+        messages,
+        json!({"isStreaming": false, "sessionId": id}),
+        Vec::new(),
+    ));
+    played.settle(view, cx);
+}
+
+/// A long conversation's newest page moved on while the connection was down:
+/// the same conversation, whose lost name goes again.
+#[gpui_kit::test]
+fn a_lost_rename_is_sent_again_when_the_newest_page_moved_on(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+    snap(
+        &mut played,
+        &view,
+        cx,
+        json!([{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"},
+               {"role": "user", "content": "c"}]),
+    );
+    view.update(cx, |view, cx| view.rename("Plan".into(), cx));
+    played.settle(&view, cx);
+    played.session.lost();
+    played.settle(&view, cx);
+    played.reattach();
+    snap(
+        &mut played,
+        &view,
+        cx,
+        json!([{"role": "assistant", "content": "b"}, {"role": "user", "content": "c"},
+               {"role": "assistant", "content": "d"}]),
+    );
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan"));
+    assert_eq!(renames(&played), ["Plan", "Plan"]);
+}
+
+#[gpui_kit::test]
+fn reattaching_the_same_conversation_keeps_its_count(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+    snap_of(
+        &mut played,
+        &view,
+        cx,
+        "a",
+        json!([{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"},
+               {"role": "user", "content": "c"}]),
+    );
+    let before = view.read_with(cx, |view, _| view.conversation());
+    played.session.lost();
+    played.settle(&view, cx);
+    played.reattach();
+    // Grown while away: its newest page starts later.
+    snap_of(
+        &mut played,
+        &view,
+        cx,
+        "a",
+        json!([{"role": "assistant", "content": "b"}, {"role": "user", "content": "c"},
+               {"role": "assistant", "content": "d"}]),
+    );
+    assert_eq!(view.read_with(cx, |view, _| view.conversation()), before);
+}
+
+/// A compaction rewrites the start of the conversation, which stays the
+/// same session: a name waiting for it still goes.
+#[gpui_kit::test]
+fn a_rename_waiting_survives_a_compaction_of_its_conversation(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+    snap_of(
+        &mut played,
+        &view,
+        cx,
+        "a",
+        json!([{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}]),
+    );
+    let up = view.update(cx, |view, _| {
+        std::mem::replace(&mut view.backend.status, BackendStatus::Starting)
+    });
+    view.update(cx, |view, cx| view.rename("Plan".into(), cx));
+    played.settle(&view, cx);
+    assert!(renames(&played).is_empty());
+    view.update(cx, |view, _| view.backend.status = up);
+    snap_of(
+        &mut played,
+        &view,
+        cx,
+        "a",
+        json!([{"role": "compactionSummary", "summary": "a and b"},
+               {"role": "user", "content": "c"}]),
+    );
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan"));
+    assert_eq!(renames(&played), ["Plan"]);
 }
