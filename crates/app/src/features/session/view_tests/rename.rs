@@ -879,6 +879,25 @@ fn a_rename_while_the_connection_is_down_waits_for_it(cx: &mut TestAppContext) {
     assert_eq!(renames(&played).len(), 1, "sent once");
 }
 
+/// The same when the tab hasn't heard yet that the connection is down: the
+/// request fails without leaving, and its failure is no refusal.
+#[gpui_kit::test]
+fn a_rename_the_connection_never_took_is_kept_before_the_tab_hears_it_is_down(
+    cx: &mut TestAppContext,
+) {
+    let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+    played.session.lost();
+    // Not settled: the request fails before the tab is told it reconnects.
+    view.update(cx, |view, cx| view.rename("Plan".into(), cx));
+    played.settle(&view, cx);
+    assert!(renames(&played).is_empty(), "nothing to send it to");
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan"));
+    played.reattach();
+    snapshot_again(&mut played, &view, cx);
+    assert_eq!(renames(&played), ["Plan"]);
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan"));
+}
+
 /// `/new`: the same wait, for the new session.
 #[gpui_kit::test]
 fn a_rename_during_a_new_session_goes_to_the_new_one(cx: &mut TestAppContext) {

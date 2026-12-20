@@ -1852,9 +1852,9 @@ impl SessionView {
             // attachment that comes back (`apply_snapshot` sends it again),
             // or goes now when that snapshot landed before this failure.
             // A request that never left, the connection already down, waits
-            // the same way.
+            // the same way, whether or not the tab heard of it yet.
             if let Err(error) = &result
-                && (this.connection_lost(error) || this.reconnecting)
+                && (this.connection_lost(error) || this.never_left(error))
             {
                 this.pending_name.resend();
                 if this.attached_again() {
@@ -1877,6 +1877,13 @@ impl SessionView {
                 this.session_name = Some(name);
             }
         });
+    }
+
+    /// Whether `error` is a request that never left for the other machine,
+    /// its connection down: nothing answered it.
+    fn never_left(&self, error: &anyhow::Error) -> bool {
+        matches!(self.link(), Some(Link::Remote(_)))
+            && error.to_string() == "not connected to the other machine"
     }
 
     /// Whether the snapshot the tab applied last is its server session's
