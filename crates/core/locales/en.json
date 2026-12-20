@@ -503,6 +503,7 @@
   "settings.remote.web.switch_hint": "While this machine is the host, its server serves the phone's web client on this machine only. Put it on your tailnet with tailscale serve: only this machine's owner in Tailscale gets in. It stays on when the server restarts.",
   "settings.remote.web.serving": "Local Phone access server is ready. To connect your phone, configure Tailscale Serve and check the link.",
   "settings.remote.web.not_serving": "Phone access is off: {}",
+  "settings.remote.web.still_serving": "Could not save the new settings. Phone access is still running with the previous configuration: {}",
   "settings.remote.web.command": "1. Copy the command and run it in a terminal on this computer.",
   "settings.remote.web.copy": "Copy command",
   "settings.remote.web.check": "Check Serve and show QR code",

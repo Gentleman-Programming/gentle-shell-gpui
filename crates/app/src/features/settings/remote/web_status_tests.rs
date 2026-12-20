@@ -1,6 +1,7 @@
-//! The status under the Phone access switch: its error is told on or off,
-//! so a save the server couldn't write stays visible while Phone access
-//! is off.
+//! The status under the Phone access switch: a save the server couldn't
+//! write stays visible while Phone access is off; while the previous
+//! listener still serves, the notice says what remains accessible instead
+//! of claiming Phone access is off.
 
 use super::web_status;
 use gpui_kit::{
@@ -16,6 +17,10 @@ const SAVE_FAILED: &str = "could not save the phone access settings: the folder 
 const REFUSED_EN: &str =
     "Phone access is off: could not save the phone access settings: the folder is read-only";
 const REFUSED_ES: &str = "El acceso desde el teléfono está apagado: could not save the phone access settings: the folder is read-only";
+/// What the row shows for that report while the previous listener still
+/// serves, per language: the new settings didn't take, but the old ones do.
+const STILL_EN: &str = "Could not save the new settings. Phone access is still running with the previous configuration: could not save the phone access settings: the folder is read-only";
+const STILL_ES: &str = "No se pudieron guardar los nuevos ajustes. El acceso desde el teléfono sigue funcionando con la configuración anterior: could not save the phone access settings: the folder is read-only";
 const SERVING_EN: &str = "Local Phone access server is ready. To connect your phone, configure Tailscale Serve and check the link.";
 
 fn status(on: bool, error: Option<&str>) -> WebStatus {
@@ -90,13 +95,48 @@ fn phone_access_off_without_an_error_shows_no_status(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("remote-notice-text").is_none());
 }
 
-/// The on state keeps its error: the same notice it always showed.
+/// The regression: a save that failed while the previous listener still
+/// serves says what remains accessible, in both languages — not that
+/// Phone access is off, since it still runs with the previous
+/// configuration.
 #[gpui::test]
-fn phone_access_on_keeps_showing_its_error(cx: &mut TestAppContext) {
-    let (_, cx) = open(cx, status(true, Some(SAVE_FAILED)));
+fn a_failed_save_while_serving_says_phone_access_still_runs(cx: &mut TestAppContext) {
+    let (row, cx) = open(cx, status(true, Some(SAVE_FAILED)));
+    assert!(
+        cx.debug_bounds("remote-error-notice").is_some(),
+        "a failed save while serving must show a notice"
+    );
+    let still = detail(STILL_EN);
+    assert!(
+        cx.debug_bounds(still).is_some(),
+        "the notice must say the new settings could not be saved and Phone \
+         access still runs with the previous configuration, in English"
+    );
+    shown_in(&row, "es", cx);
+    let still = detail(STILL_ES);
+    assert!(
+        cx.debug_bounds(still).is_some(),
+        "the notice must stay that way, in Spanish"
+    );
+}
+
+/// On with an error but no listener left (its port taken, say): nothing
+/// serves, so the row keeps saying Phone access is off.
+#[gpui::test]
+fn a_failed_save_with_no_listener_says_phone_access_is_off(cx: &mut TestAppContext) {
+    let (_, cx) = open(
+        cx,
+        WebStatus {
+            prefix: String::new(),
+            ..status(true, Some(SAVE_FAILED))
+        },
+    );
     assert!(cx.debug_bounds("remote-error-notice").is_some());
     let refused = detail(REFUSED_EN);
-    assert!(cx.debug_bounds(refused).is_some());
+    assert!(
+        cx.debug_bounds(refused).is_some(),
+        "with no listener left, the old notice must stay"
+    );
 }
 
 /// And the on state without an error keeps saying it serves.

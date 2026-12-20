@@ -503,6 +503,7 @@
   "settings.remote.web.switch_hint": "Mientras esta máquina es el host, su servidor sirve el cliente web del teléfono solo en esta máquina. Ponlo en tu tailnet con tailscale serve: solo entra el dueño de esta máquina en Tailscale. Sigue activo cuando el servidor se reinicia.",
   "settings.remote.web.serving": "El servidor local de acceso desde el teléfono está listo. Para conectar el teléfono, configura Tailscale Serve y comprueba el enlace.",
   "settings.remote.web.not_serving": "El acceso desde el teléfono está apagado: {}",
+  "settings.remote.web.still_serving": "No se pudieron guardar los nuevos ajustes. El acceso desde el teléfono sigue funcionando con la configuración anterior: {}",
   "settings.remote.web.command": "1. Copia el comando y ejecútalo en una terminal de este equipo.",
   "settings.remote.web.copy": "Copiar comando",
   "settings.remote.web.check": "Comprobar Serve y mostrar QR",

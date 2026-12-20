@@ -343,10 +343,16 @@ fn phone_target(cx: &App) -> Option<String> {
 
 /// The status under the Phone access switch: why the last change didn't
 /// take — `web`'s error, on or off, so a save the server couldn't write is
-/// told even while Phone access is off — or, while it is on and has no
-/// error, that it serves.
+/// told even while Phone access is off; while the switch is on and the
+/// previous listener still serves (`prefix` is set only while one runs, so
+/// that is a save that failed while the old configuration keeps serving),
+/// the notice says what remains accessible instead of claiming Phone
+/// access is off — or, while it is on and has no error, that it serves.
 fn web_status(web: &WebStatus, cx: &App) -> Option<Div> {
     match &web.error {
+        Some(error) if web.on && !web.prefix.is_empty() => Some(error_notice(
+            language::text(cx, "settings.remote.web.still_serving").replace("{}", error),
+        )),
         Some(error) => Some(error_notice(
             language::text(cx, "settings.remote.web.not_serving").replace("{}", error),
         )),

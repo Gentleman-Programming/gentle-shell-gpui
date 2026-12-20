@@ -274,9 +274,9 @@ pub fn status(paths: &Paths) -> Result<()> {
     // Whether it serves the phone, never where: the prefix is secret, and
     // this output ends up pasted in bug reports. `phone-url` says where.
     if let Ok(web) = web_status(&connection) {
-        match (web.on, web.error) {
+        match (web.on, status_error_text(&web)) {
             (false, _) => {}
-            (true, Some(error)) => println!("phone access: not serving ({error})"),
+            (true, Some(line)) => println!("{line}"),
             (true, None) => println!(
                 "phone access: serving; `gentle-shell-server phone-url` says how to reach it"
             ),
@@ -304,8 +304,8 @@ pub fn phone_url(paths: &Paths) -> Result<()> {
              Desktop under Configuration > Remote access > Tailnet > Phone access"
         );
     }
-    if let Some(error) = &web.error {
-        bail!("phone access is not serving: {error}");
+    if let Some(error) = phone_url_error_text(&web) {
+        bail!("{error}");
     }
     print!(
         "{}",
@@ -385,6 +385,40 @@ fn phone_text(web: &relay::WebStatus, name: impl FnOnce() -> Option<String>) -> 
          machine's owner.\n"
     ));
     text
+}
+
+/// How `status` words phone access's error, as `web` says it: a save that
+/// failed while the previous listener still runs — the prefix is set only
+/// while one runs — could not save the new settings, and phone access is
+/// still running with the previous configuration; with no listener, phone
+/// access is not serving. `None` without an error.
+fn status_error_text(web: &relay::WebStatus) -> Option<String> {
+    let error = web.error.as_deref()?;
+    Some(if web.prefix.is_empty() {
+        format!("phone access: not serving ({error})")
+    } else {
+        format!(
+            "phone access: the new settings could not be saved; it is still running with \
+             the previous configuration ({error})"
+        )
+    })
+}
+
+/// How `phone-url` fails for phone access that is on but `web` says carries
+/// an error: a save that failed while the previous listener still runs — the
+/// prefix is set only while one runs — leaves phone access running with the
+/// previous configuration; with no listener, it is not serving. `None`
+/// without an error.
+fn phone_url_error_text(web: &relay::WebStatus) -> Option<String> {
+    let error = web.error.as_deref()?;
+    Some(if web.prefix.is_empty() {
+        format!("phone access is not serving: {error}")
+    } else {
+        format!(
+            "the new settings could not be saved; phone access is still running with the \
+             previous configuration: {error}"
+        )
+    })
 }
 
 /// How the server says phone access stands.
@@ -1217,6 +1251,59 @@ mod tests {
             serve
         );
         assert_eq!(phone_text(&with_header(None), name), serve);
+    }
+
+    /// A save that failed while the previous listener still serves (its
+    /// prefix is set only while one runs) leaves phone access running with
+    /// the previous configuration: `status` and `phone-url` say what remains
+    /// accessible and keep the reason; with no listener, both say phone
+    /// access is not serving.
+    #[test]
+    fn a_failed_save_words_what_still_serves_or_that_nothing_serves() {
+        let error = "could not save the phone access settings: the folder is read-only";
+        let live = relay::WebStatus {
+            error: Some(error.to_string()),
+            ..serving(47472, None, None)
+        };
+        let stopped = relay::WebStatus {
+            error: Some(error.to_string()),
+            prefix: String::new(),
+            ..serving(47472, None, None)
+        };
+        assert_eq!(
+            status_error_text(&live).as_deref(),
+            Some(
+                "phone access: the new settings could not be saved; it is still running \
+                  with the previous configuration (could not save the phone access \
+                  settings: the folder is read-only)"
+            )
+        );
+        assert_eq!(
+            status_error_text(&stopped).as_deref(),
+            Some(
+                "phone access: not serving (could not save the phone access settings: \
+                  the folder is read-only)"
+            )
+        );
+        assert_eq!(
+            phone_url_error_text(&live).as_deref(),
+            Some(
+                "the new settings could not be saved; phone access is still running with \
+                  the previous configuration: could not save the phone access settings: \
+                  the folder is read-only"
+            )
+        );
+        assert_eq!(
+            phone_url_error_text(&stopped).as_deref(),
+            Some(
+                "phone access is not serving: could not save the phone access settings: \
+                  the folder is read-only"
+            )
+        );
+        // Without an error the helpers say nothing: `status` keeps its
+        // serving line and `phone-url` prints the address.
+        assert_eq!(status_error_text(&serving(47472, None, None)), None);
+        assert_eq!(phone_url_error_text(&serving(47472, None, None)), None);
     }
 
     #[test]
