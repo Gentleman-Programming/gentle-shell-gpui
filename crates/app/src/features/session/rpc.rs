@@ -1151,6 +1151,7 @@ impl SessionView {
         }
         self.reconnecting = false;
         self.waking = None;
+        self.snapshot_attachment = snapshot["attachment"].as_u64();
         // Image fetches sent before it may have been lost on the way.
         self.image_cache.retry_pending();
         let all = snapshot["messages"].as_array();
@@ -1759,13 +1760,17 @@ impl SessionView {
             return;
         };
         let command = json!({"type": "set_session_name", "name": name});
-        self.request(command, cx, move |this, result, _| {
+        self.request(command, cx, move |this, result, cx| {
             // Lost on the way, unanswered: it waits for the snapshot of the
-            // attachment that comes back (`apply_snapshot` sends it again).
+            // attachment that comes back (`apply_snapshot` sends it again),
+            // or goes now when that snapshot landed before this failure.
             if let Err(error) = &result
                 && this.connection_lost(error)
             {
                 this.pending_name.resend();
+                if this.attached_again() {
+                    this.send_pending_name(cx);
+                }
                 return;
             }
             // Only the answer to the latest choice ends its wait; an earlier
@@ -1781,6 +1786,21 @@ impl SessionView {
                 this.session_name = Some(name);
             }
         });
+    }
+
+    /// Whether the snapshot the tab applied last is its server session's
+    /// live attachment's: the connection a request lost was replaced and the
+    /// tab is following the new one. Never while disconnected (the lost
+    /// attachment, and no snapshot yet for the next).
+    fn attached_again(&self) -> bool {
+        match (self.link(), self.snapshot_attachment) {
+            (Some(Link::Remote(session)), Some(attachment)) => {
+                !self.reconnecting
+                    && !self.awaiting_workspace_snapshot
+                    && session.current_snapshot(&json!({"attachment": attachment}))
+            }
+            _ => false,
+        }
     }
 
     /// The first prompt of a conversation without a name: ask the tab's

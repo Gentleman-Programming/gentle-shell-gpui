@@ -138,6 +138,14 @@ impl Played {
         self.settle_answering(view, cx, false);
     }
 
+    /// Hand the tab what its host sent so far, before any task waiting on
+    /// a response runs: a reply the connection lost reaches the tab after
+    /// what came on the next attachment.
+    pub(super) fn deliver_first(&mut self, view: &Entity<SessionView>, cx: &mut VisualTestContext) {
+        let items: Vec<Incoming> = std::iter::from_fn(|| self.items.try_recv().ok()).collect();
+        view.update_in(cx, |view, window, cx| view.handle_batch(items, window, cx));
+    }
+
     /// [`Self::settle`], with a host that answers the tab's Desktop channel
     /// (`desktop_answer`) when `answering`.
     fn settle_answering(

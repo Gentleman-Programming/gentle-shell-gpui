@@ -259,6 +259,9 @@ pub struct SessionView {
     /// session is another conversation, unless the tab already counted one
     /// on its own since (`/new`, `/clone`, a fork, a switch).
     session_seen: Option<(u64, String)>,
+    /// The attachment whose snapshot the tab applied last: while it is
+    /// still the server session's live one, the tab is attached again.
+    snapshot_attachment: Option<u64>,
     composer: Entity<TextareaState>,
     /// The composer has the keyboard: its border takes the accent.
     composer_focused: bool,
@@ -609,6 +612,7 @@ impl SessionView {
             end_remote: false,
             remote_shown: None,
             session_seen: None,
+            snapshot_attachment: None,
             composer,
             composer_focused: false,
             voice_provisional: None,

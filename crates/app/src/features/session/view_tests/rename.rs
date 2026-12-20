@@ -451,3 +451,44 @@ fn a_rename_waiting_survives_a_compaction_of_its_conversation(cx: &mut TestAppCo
     assert_eq!(named(&view, cx).as_deref(), Some("Plan"));
     assert_eq!(renames(&played), ["Plan"]);
 }
+
+/// The next attachment's snapshot lands before the lost request's failure
+/// reaches the tab: the name still goes again, once.
+#[gpui_kit::test]
+fn a_lost_rename_is_sent_again_when_its_failure_comes_after_the_snapshot(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+    view.update(cx, |view, cx| view.rename("Plan".into(), cx));
+    played.settle(&view, cx);
+    assert_eq!(renames(&played), ["Plan"]);
+    played.session.lost();
+    played.reattach();
+    played.session.deliver(&wire::snapshot(
+        SESSION,
+        json!([{"role": "user", "content": "hello"}]),
+        json!({"isStreaming": false}),
+        Vec::new(),
+    ));
+    played.deliver_first(&view, cx);
+    played.settle(&view, cx);
+    assert_eq!(renames(&played), ["Plan", "Plan"]);
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan"));
+    answer(&mut played, &view, cx, "set_session_name", renamed());
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan"));
+    assert_eq!(renames(&played).len(), 2);
+}
+
+/// Lost again before the next attachment: nothing is sent while there is
+/// none, and the name goes once the snapshot lands.
+#[gpui_kit::test]
+fn a_lost_rename_waits_while_the_connection_is_down(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+    view.update(cx, |view, cx| view.rename("Plan".into(), cx));
+    played.settle(&view, cx);
+    played.session.lost();
+    played.settle(&view, cx);
+    assert_eq!(renames(&played), ["Plan"], "not while disconnected");
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan"));
+    played.reattach();
+    snapshot_again(&mut played, &view, cx);
+    assert_eq!(renames(&played), ["Plan", "Plan"]);
+}
