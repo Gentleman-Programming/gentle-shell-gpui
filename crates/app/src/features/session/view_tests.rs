@@ -9274,6 +9274,63 @@ fn the_escape_that_stops_the_turn_resolves_a_minimized_question(cx: &mut TestApp
     }
 }
 
+/// A restart requested while a folded question waits is released when that
+/// question leaves, even if the turn had already settled by then: removing
+/// the last question must recheck the restart, not wait for another batch.
+#[gpui::test]
+fn removing_the_last_question_releases_a_pending_restart(cx: &mut TestAppContext) {
+    let (view, cx) = tab_with_question_keys(cx);
+    let restarts = Rc::new(std::cell::Cell::new(0));
+    cx.update(|_, cx| {
+        cx.set_global(super::InertTestBackend(restarts.clone()));
+    });
+    show_select(&view, cx, "Pick one".into(), &["First", "Second"]);
+    cx.simulate_keystrokes("ctrl-shift-m");
+    assert!(drawn(cx, "dialog-strip"));
+    view.update(cx, |view, cx| {
+        view.transcript.running = true;
+        view.sync_view(cx);
+        view.reload(cx);
+        assert!(
+            view.backend.restart_pending,
+            "a reload waits while the turn runs"
+        );
+    });
+
+    // The turn settles while the folded question still waits: its presence
+    // holds the restart back.
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            vec![pi_rpc::Incoming::Event(
+                json!({"type": "agent_settled", "aborted": true}),
+            )],
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        restarts.get(),
+        0,
+        "the waiting question still holds the restart"
+    );
+    assert!(view.read_with(cx, |view, _| view.backend.restart_pending));
+
+    // The deferred cleanup removes the last question: the restart goes ahead.
+    let id = view.read_with(cx, |view, _| {
+        view.extension.dialogs.front().unwrap().id.clone()
+    });
+    view.update_in(cx, |view, window, cx| view.cancel_dialog(&id, window, cx));
+    cx.run_until_parked();
+    assert_eq!(
+        restarts.get(),
+        1,
+        "removing the last question releases the restart"
+    );
+    assert!(!view.read_with(cx, |view, _| view.backend.restart_pending));
+    assert!(!view.read_with(cx, |view, _| view.needs_you()));
+}
+
 /// The double Esc that stops only a `!command` (no turn runs) leaves a
 /// folded question waiting: it belongs to no turn the stop ends.
 #[gpui::test]

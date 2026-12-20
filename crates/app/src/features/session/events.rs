@@ -60,10 +60,7 @@ impl SessionView {
     ) {
         for incoming in batch {
             self.handle(incoming, window, cx);
-            if self.backend.restart_pending
-                && !self.transcript.running
-                && self.extension.dialogs.is_empty()
-            {
+            if self.restart_ready() {
                 // The rest of the batch belongs to the backend being replaced.
                 self.restart_backend(window, cx);
                 break;
@@ -762,6 +759,11 @@ impl SessionView {
         }
         self.sync_chrome(cx);
         cx.notify();
+        // A dialog can be what held a requested restart back, its turn having
+        // settled while it waited: removing the last one releases the restart.
+        if self.restart_ready() {
+            self.restart_backend(window, cx);
+        }
     }
 
     pub(crate) fn refresh_git(&mut self, cx: &mut Context<Self>) {
