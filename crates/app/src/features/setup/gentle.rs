@@ -1167,11 +1167,15 @@ mod tests {
     }
 
     /// A folder name holding the PATH separator, which `join_paths` refuses.
+    /// Unix only: on Windows `join_paths` quotes a folder holding `;`, and
+    /// the only character it refuses (`"`) can't be in a file name, so no
+    /// folder there is one the PATH cannot hold.
+    #[cfg(unix)]
     fn unencodable_name() -> String {
-        let separator = if cfg!(windows) { ';' } else { ':' };
-        format!("with{separator}separator")
+        "with:separator".to_owned()
     }
 
+    #[cfg(unix)]
     #[test]
     fn install_into_a_prefix_the_path_cannot_hold_is_still_off_the_path() {
         let dir = TempDir::new("gs-npm-unencodable");
@@ -1187,6 +1191,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn remembered_folder_the_path_cannot_hold_keeps_the_other_folders() {
         let dir = TempDir::new("gs-npm-unencodable-marker");
