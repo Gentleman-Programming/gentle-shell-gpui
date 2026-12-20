@@ -254,6 +254,11 @@ pub struct SessionView {
     /// settled (all but the last, which may have been mid-turn), and a hash
     /// of its session id and them (`rpc::conversation_key`).
     remote_shown: Option<(usize, u64)>,
+    /// The same snapshot's start, as [`Self::remote_shown`] hashes it but
+    /// counting its first message even when it is the last: only to tell
+    /// another conversation in a state without a session id, never whether
+    /// the view continues.
+    remote_start: Option<(usize, u64)>,
     /// The session id the latest state (`get_state`, a snapshot's) said,
     /// with the conversation count it was said in: a snapshot of another
     /// session is another conversation, unless the tab already counted one
@@ -611,6 +616,7 @@ impl SessionView {
             keep_running: false,
             end_remote: false,
             remote_shown: None,
+            remote_start: None,
             session_seen: None,
             snapshot_attachment: None,
             composer,

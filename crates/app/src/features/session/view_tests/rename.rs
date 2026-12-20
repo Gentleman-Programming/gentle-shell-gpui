@@ -659,3 +659,47 @@ fn a_late_state_read_does_not_give_the_next_conversation_its_file_or_name(
     assert_eq!(file(&view, cx), Some(PathBuf::from("b.jsonl")));
     assert_ne!(named(&view, cx).as_deref(), Some("Plan A"));
 }
+
+/// The view shown before had one message: its start still tells another
+/// conversation without ids, so a name waiting for it doesn't reach that one.
+#[gpui_kit::test]
+fn a_rename_waiting_is_not_sent_to_another_conversation_after_a_one_message_view(
+    cx: &mut TestAppContext,
+) {
+    let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+    snap(&mut played, &view, cx, json!([{"role": "user", "content": "a"}]));
+    let up = view.update(cx, |view, _| {
+        std::mem::replace(&mut view.backend.status, BackendStatus::Starting)
+    });
+    view.update(cx, |view, cx| view.rename("Plan A".into(), cx));
+    played.settle(&view, cx);
+    assert!(renames(&played).is_empty());
+    view.update(cx, |view, _| view.backend.status = up);
+    snap(&mut played, &view, cx, json!([{"role": "user", "content": "b"}]));
+    assert!(renames(&played).is_empty(), "{:?}", renames(&played));
+    assert_ne!(named(&view, cx).as_deref(), Some("Plan A"));
+}
+
+/// The same one-message conversation shown again (a reconnect), or grown
+/// since, is still the one the name waits for.
+#[gpui_kit::test]
+fn a_rename_waiting_still_goes_to_a_one_message_conversation_shown_again(
+    cx: &mut TestAppContext,
+) {
+    let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+    snap(&mut played, &view, cx, json!([{"role": "user", "content": "a"}]));
+    let up = view.update(cx, |view, _| {
+        std::mem::replace(&mut view.backend.status, BackendStatus::Starting)
+    });
+    view.update(cx, |view, cx| view.rename("Plan A".into(), cx));
+    played.settle(&view, cx);
+    view.update(cx, |view, _| view.backend.status = up);
+    snap(
+        &mut played,
+        &view,
+        cx,
+        json!([{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}]),
+    );
+    assert_eq!(renames(&played), ["Plan A"]);
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan A"));
+}

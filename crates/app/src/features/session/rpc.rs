@@ -1199,25 +1199,48 @@ impl SessionView {
                 conversation_key(session, omitted, &messages[..count]),
             )
         });
+        // Without a session id, another conversation is told by its start:
+        // the first message counts even when it was the only one (a
+        // one-message view and another one-message conversation share no
+        // settled message). An empty view starts any conversation.
+        let start = |messages: &[Value]| settled(messages).max(messages.len().min(1));
+        let same_start = all
+            .zip(self.remote_start)
+            .is_some_and(|(messages, (count, key))| {
+                messages.len() >= count
+                    && conversation_key(session, omitted, &messages[..count]) == key
+            });
+        let start_before = std::mem::replace(
+            &mut self.remote_start,
+            all.map(|messages| {
+                let count = start(messages);
+                (count, conversation_key(session, omitted, &messages[..count]))
+            }),
+        );
+        // Another session than the one the tab knew, in the conversation it
+        // counts now: what the tab asked of that one (a name still waiting
+        // included) is not this one's. The same session's newest page moved
+        // on, or compacted, is still the same conversation. A state that
+        // doesn't say which session it is leaves only the messages to tell:
+        // another start than the snapshot shown before. That start is told
+        // apart even where the view continues (a one-message view, whose
+        // only message wasn't settled): the count moves, the view doesn't.
+        let another = !starting
+            && match (&self.session_seen, session.as_str()) {
+                (Some((counted, known)), Some(id)) => {
+                    !continues && *counted == self.conversation && known != id
+                }
+                _ => start_before.is_some() && all.is_some() && !same_start,
+            };
+        if another {
+            self.conversation += 1;
+        }
         if !starting && !continues {
             // Another conversation than the file's: the prompt history goes
             // back to before the file seeded it, for the snapshot's to seed.
             if let Preload::Shown(file) = std::mem::replace(&mut self.backend.preload, Preload::Off)
             {
                 self.unseed_history(file);
-            }
-            // Another session than the one the tab knew, in the conversation
-            // it counts now: what the tab asked of that one (a name still
-            // waiting included) is not this one's. The same session's newest
-            // page moved on, or compacted, is still the same conversation.
-            // A state that doesn't say which session it is leaves only the
-            // messages to tell: another start than the snapshot shown before.
-            let another = match (&self.session_seen, session.as_str()) {
-                (Some((counted, known)), Some(id)) => *counted == self.conversation && known != id,
-                _ => shown_before.is_some() && all.is_some() && !same_as_before,
-            };
-            if another {
-                self.conversation += 1;
             }
             self.reset_conversation();
         }

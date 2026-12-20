@@ -751,6 +751,7 @@ impl SessionView {
         if matches!(self.backend.status, BackendStatus::Ready(Link::Remote(_))) {
             self.awaiting_workspace_snapshot = true;
             self.remote_shown = None;
+            self.remote_start = None;
             return;
         }
         self.sync_genui_mode(cx);
