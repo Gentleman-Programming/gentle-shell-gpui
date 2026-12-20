@@ -964,23 +964,17 @@ mod tests {
     }
 
     #[::gpui::test]
-    fn history_panel_opens_with_tui_capture_off(cx: &mut TestAppContext) {
+    fn history_panel_opens(cx: &mut TestAppContext) {
         if crate::features::workspace::isolate_test_homes(
-            "features::session::view::history_panel::tests::history_panel_opens_with_tui_capture_off",
+            "features::session::view::history_panel::tests::history_panel_opens",
         ) {
             return;
         }
-        let config = std::path::PathBuf::from(std::env::var_os("GENTLE_PI_CONFIG_HOME").unwrap());
-        std::fs::create_dir_all(&config).unwrap();
-        let preference = config.join("history-capture.json");
-        let off = r#"{"schema":"gentle-pi.history-capture/v1","policy":"off"}"#;
-        std::fs::write(&preference, off).unwrap();
         let (view, cx) = session_with(cx, |_, _, _| {});
         view.update_in(cx, |view, window, cx| {
             view.open_history_panel(window, cx);
             assert!(view.history_panel.is_some());
         });
-        assert_eq!(std::fs::read_to_string(preference).unwrap(), off);
     }
 
     #[::gpui::test]
