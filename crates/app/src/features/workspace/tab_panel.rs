@@ -2204,4 +2204,28 @@ pub(super) mod tests {
             assert_eq!(rows[0].title.as_ref(), "Plan del sprint");
         });
     }
+
+    /// The icon rail has no room for a title: Rename (from the menu, here
+    /// on an unloaded tab of another workspace) floats its field beside the
+    /// tile, where it takes the name.
+    #[gpui::test]
+    fn renaming_from_the_icon_rail_shows_the_field_beside_the_tile(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = restored_agents(cx);
+        cx.update(|_, cx| workspace.update(cx, |ws, cx| ws.set_sidebar_compact(true, cx)));
+        draw(&mut cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.rename_tab_from_menu(1, 21, window, cx))
+        });
+        draw(&mut cx);
+        assert!(
+            cx.debug_bounds("compact-tab-rename").is_some(),
+            "the field is on screen"
+        );
+        type_new_name("Plan del sprint", &mut cx);
+        workspace.read_with(&cx, |ws, cx| {
+            assert!(ws.renaming.is_none(), "Enter closes the field");
+            let rows = ws.sidebar_tabs(1, cx);
+            assert_eq!(rows[0].title.as_ref(), "Plan del sprint");
+        });
+    }
 }

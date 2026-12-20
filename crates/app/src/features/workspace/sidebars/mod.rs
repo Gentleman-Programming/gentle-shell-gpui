@@ -651,20 +651,18 @@ impl Workspace {
         }
     }
 
-    /// A tab's title, or the rename field while it is being renamed.
-    pub(super) fn tab_title(
+    /// The rename field of `tab`, while it is the one being renamed.
+    pub(super) fn tab_rename_input(
         &self,
         tab: &TabEntry,
-        size: f32,
-        color: Hsla,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        if let Some(rename) = self
+    ) -> Option<AnyElement> {
+        let rename = self
             .renaming
             .as_ref()
-            .filter(|r| tab.space == self.current && Some(r.pane) == tab.pane)
-        {
-            return div()
+            .filter(|r| tab.space == self.current && Some(r.pane) == tab.pane)?;
+        Some(
+            div()
                 .flex_1()
                 .min_w_0()
                 .h(rems(20. / 16.))
@@ -674,7 +672,20 @@ impl Workspace {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_action(cx.listener(Self::cancel_tab_rename))
                 .child(Input::new(&rename.input).appearance(false).xsmall())
-                .into_any_element();
+                .into_any_element(),
+        )
+    }
+
+    /// A tab's title, or the rename field while it is being renamed.
+    pub(super) fn tab_title(
+        &self,
+        tab: &TabEntry,
+        size: f32,
+        color: Hsla,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if let Some(field) = self.tab_rename_input(tab, cx) {
+            return field;
         }
         div()
             .flex_1()

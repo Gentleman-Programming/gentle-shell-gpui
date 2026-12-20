@@ -332,7 +332,29 @@ impl Workspace {
                                 ),
                             ))
                         },
-                    );
+                    )
+                    // The rail has no room for the field: it floats beside
+                    // the tile, as a project group's does.
+                    .when_some(self.tab_rename_input(&tab, cx), |d, field| {
+                        d.child(
+                            deferred(
+                                anchored().snap_to_window_with_margin(px(8.)).child(
+                                    h_flex()
+                                        .debug_selector(|| "compact-tab-rename".into())
+                                        .occlude()
+                                        .ml(rems((TILE_WIDTH + 4.) / 16.))
+                                        .w(rems(180. / 16.))
+                                        .p_1()
+                                        .rounded_md()
+                                        .bg(ui::popover_bg())
+                                        .border_1()
+                                        .border_color(ui::border())
+                                        .child(field),
+                                ),
+                            )
+                            .with_priority(1),
+                        )
+                    });
                 list = list.child(self.tab_row_behavior(row, &tab, cx));
             }
             // An empty workspace keeps its button, or expanding it would
