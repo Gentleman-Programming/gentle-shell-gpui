@@ -2766,7 +2766,7 @@ mod tests {
     use gentle_core::remote_tab_close::RemoteTabClose;
 
     use super::super::super::remote_close;
-    use super::super::super::render::tests::drawn_workspace;
+    use super::super::super::render::tests::{drawn_workspace, drawn_workspaces};
     use super::super::super::{Space, Tab, TabState, Workspace};
     use super::launcher_tests::relay_pair;
     use super::{Placement, SavedMachine, SessionRef, remote};
@@ -5351,6 +5351,177 @@ mod tests {
             "the workspace stays, its empty state shown"
         );
         assert!(workspace.read_with(&cx, |ws, _| ws.closed.is_empty()));
+        cx.update(|window, cx| {
+            let ws = workspace.read(cx);
+            assert_eq!(
+                window.focused(cx),
+                Some(ws.focus.clone()),
+                "the emptied workspace's own root holds the keyboard"
+            );
+        });
+    }
+
+    /// A session closing in a workspace that is not on screen — even when
+    /// its tab is that workspace's last — leaves the keyboard where the
+    /// person is looking.
+    #[gpui_kit::test]
+    fn a_closed_session_in_a_background_workspace_leaves_the_keyboard_alone(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = Scratch(std::env::temp_dir().join(format!(
+            "gentle-closed-background-space-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        cx.executor().allow_parking();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let (workspace, mut cx) = drawn_workspaces(
+            cx,
+            vec![
+                Space::new("here".into(), dir.0.clone()),
+                Space::new("other".into(), dir.0.clone()),
+            ],
+            0,
+            1280.,
+            1.,
+        );
+        let (studio, host, attached) =
+            playing_studio(&mut cx, &dir, vec![SessionInfo::named("far", "far")]);
+        // The shown workspace has a terminal of its own, holding the
+        // keyboard.
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.open_workspace_tab(0, PaneKind::Terminal, window, cx)
+            })
+        });
+        let shown = workspace.read_with(&cx, |ws, _| ws.focused_pane()).unwrap();
+        let keyboard = workspace.read_with(&cx, |ws, _| ws.panes[&shown].item.focus.clone());
+        // The other workspace holds the machine's session, its only tab.
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.switch_workspace(1, window, cx));
+        });
+        let at = SessionRef {
+            machine: studio.fingerprint.clone(),
+            machine_name: studio.name.clone(),
+            session: "far".into(),
+            title: "far".into(),
+        };
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.on_open_remote_session(&remote::OpenSession(at), window, cx)
+            })
+        });
+        until_shot(&mut cx, "the tab to attach", |_| {
+            attached.load(std::sync::atomic::Ordering::SeqCst) > 0
+        });
+        // Back on the first workspace: its terminal has the keyboard.
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.switch_workspace(0, window, cx));
+        });
+        cx.update(|window, cx| {
+            assert_eq!(window.focused(cx), Some(keyboard.clone()));
+        });
+
+        host.send(&pi_rpc::remote::relay::detached(
+            "far",
+            pi_rpc::remote::relay::SESSION_CLOSED,
+        ))
+        .unwrap();
+        until_shot(&mut cx, "the background tab to go", |cx| {
+            workspace.read_with(cx, |ws, _| ws.spaces[1].tabs.is_empty())
+        });
+
+        cx.update(|window, cx| {
+            let ws = workspace.read(cx);
+            assert_eq!(ws.current, 0, "the shown workspace stays shown");
+            assert_eq!(ws.spaces[0].tabs.len(), 1, "its own tab stays");
+            assert_eq!(
+                window.focused(cx),
+                Some(keyboard.clone()),
+                "the keyboard stays on the shown workspace"
+            );
+            assert!(
+                !ws.focus.is_focused(window),
+                "the emptied background workspace did not take the keyboard"
+            );
+        });
+    }
+
+    /// The sidebar row's × on a paired machine's tab asks first, and the
+    /// answer still lands on the next open session in the sidebar's order
+    /// rather than on the tab read before it.
+    #[gpui_kit::test]
+    fn a_sidebar_close_through_the_remote_prompt_lands_on_the_next_session(
+        cx: &mut TestAppContext,
+    ) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-close-prompt-sidebar-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let hello = serde_json::json!({"type": "hello", "version": 1});
+        let (workspace, mut cx, at, _received) = paired_session(cx, &scratch, &hello);
+        // A terminal, the machine's session, another terminal: opened in
+        // that order, so the sidebar draws [third, machine, first].
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.open_workspace_tab(0, PaneKind::Terminal, window, cx);
+                ws.on_open_remote_session(&remote::OpenSession(at), window, cx);
+                ws.open_workspace_tab(0, PaneKind::Terminal, window, cx);
+            })
+        });
+        let ids: Vec<usize> = workspace.read_with(&cx, |ws, _| {
+            ws.spaces[0].tabs.iter().map(|tab| tab.id).collect()
+        });
+        assert_eq!(ids.len(), 3);
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                for (n, id) in ids.iter().enumerate() {
+                    ws.tab_stamps.insert(
+                        *id,
+                        gentle_core::workspaces::TabStamps {
+                            opened: (n + 1) as u64,
+                            active: 0,
+                        },
+                    );
+                }
+                cx.notify();
+            })
+        });
+        // Show the machine's tab (index 1); the tab read before it is the
+        // last one opened, the one above it in the sidebar.
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.activate(1, window, cx));
+        });
+        assert_eq!(
+            workspace.read_with(&cx, |ws, _| ws.spaces[0].previous),
+            Some(ids[2])
+        );
+
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.close_tab_by_id(ids[1], window, cx));
+        });
+        assert!(
+            cx.update(|window, cx| window.has_active_dialog(cx)),
+            "a paired machine's tab asks before closing"
+        );
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.answer_remote_tab_close(0, ids[1], RemoteTabClose::End, false, window, cx);
+            })
+        });
+
+        workspace.read_with(&cx, |ws, _| {
+            assert_eq!(
+                ws.spaces[0].tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+                vec![ids[0], ids[2]]
+            );
+            assert_eq!(
+                ws.tab().map(|tab| tab.id),
+                Some(ids[0]),
+                "the next open session in the sidebar's order, not the one read before"
+            );
+        });
     }
 
     /// A closed session whose tab is not the one on screen loses its tab
@@ -5373,6 +5544,13 @@ mod tests {
             })
         );
 
+        // The keyboard is on the workspace's own root (the sidebar has it,
+        // say), not on a pane.
+        cx.update(|window, cx| {
+            let root = workspace.read(cx).focus.clone();
+            root.focus(window, cx);
+            assert_eq!(window.focused(cx), Some(root));
+        });
         host.send(&pi_rpc::remote::relay::detached(
             "s1",
             pi_rpc::remote::relay::SESSION_CLOSED,
@@ -5384,6 +5562,14 @@ mod tests {
         .unwrap();
         until_shot(&mut cx, "the background tab to go", |cx| {
             workspace.read_with(cx, |ws, _| ws.spaces[0].tabs.len()) == 1
+        });
+        cx.update(|window, cx| {
+            let ws = workspace.read(cx);
+            assert_eq!(
+                window.focused(cx),
+                Some(ws.focus.clone()),
+                "the tab on screen was not touched, so the keyboard stays put"
+            );
         });
 
         assert_eq!(

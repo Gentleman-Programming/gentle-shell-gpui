@@ -644,6 +644,8 @@ pub struct Workspace {
     /// or sidebar row) so the text field draws there.
     workspace_rename: Option<WorkspaceRename>,
     tab_selection: Option<TabSelection>,
+    /// The close waiting on the remote-close prompt, with where it came from.
+    pending_close: Option<remote_close::PendingClose>,
     tab_search: Entity<InputState>,
     save_task: Option<Task<()>>,
     /// Re-reads every pane's title and busy state once a second (non-agent
@@ -910,6 +912,7 @@ impl Workspace {
             open_menu: None,
             workspace_rename: None,
             tab_selection: None,
+            pending_close: None,
             tab_search,
             save_task: None,
             notices: cx.new(|_| Notices::default()),

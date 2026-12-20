@@ -1457,6 +1457,7 @@ pub(super) mod tests {
                         open_menu: None,
                         workspace_rename: None,
                         tab_selection: None,
+                        pending_close: None,
                         tab_search: cx.new(|cx| InputState::new(window, cx)),
                         save_task: Some(Task::ready(())),
                         _title_poll: Task::ready(()),

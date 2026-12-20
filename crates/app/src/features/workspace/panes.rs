@@ -1959,7 +1959,7 @@ impl Workspace {
             self.close_unbuilt_tab(space, index, after, window, cx);
             return;
         }
-        if self.ask_remote_close(space, index, window, cx) {
+        if self.ask_remote_close(space, index, after, window, cx) {
             return;
         }
         let leaves = self.spaces[space].tabs[index].leaves();
@@ -2170,11 +2170,24 @@ impl Workspace {
             let next = next
                 .filter(|_| was_shown)
                 .and_then(|id| self.spaces[space].tabs.iter().position(|t| t.id == id));
-            self.activate(next.unwrap_or(self.spaces[space].active), window, cx);
+            match (after, was_shown) {
+                // A session closed elsewhere, on a tab that wasn't the one on
+                // screen: nothing is shown in its place and the keyboard stays
+                // where the person left it.
+                (AfterClose::Session, false) => {
+                    self.schedule_save(cx);
+                    cx.notify();
+                }
+                _ => {
+                    self.activate(next.unwrap_or(self.spaces[space].active), window, cx);
+                }
+            }
         } else {
-            // Closing the last tab leaves an empty workspace with no pane to
-            // own the keyboard: keep the root handle focused so the
-            // window-level shortcuts stay reachable there.
+            // Only the workspace on screen owns the keyboard: emptying a
+            // background one leaves the focus where the person is looking.
+            // The shown workspace emptied leaves no pane to own it, so its
+            // root handle keeps it and the window-level shortcuts stay
+            // reachable there.
             if space == self.current {
                 self.focus_active(window, cx);
             }
