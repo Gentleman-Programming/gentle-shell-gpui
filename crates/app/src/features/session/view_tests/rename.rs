@@ -241,9 +241,7 @@ fn linked_to_server(view: &Entity<SessionView>, up: BackendStatus, cx: &mut Visu
 }
 
 #[gpui_kit::test]
-fn a_rename_before_a_server_agent_is_up_is_sent_once_its_snapshot_lands(
-    cx: &mut TestAppContext,
-) {
+fn a_rename_before_a_server_agent_is_up_is_sent_once_its_snapshot_lands(cx: &mut TestAppContext) {
     let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
     let up = view.update(cx, |view, _| {
         std::mem::replace(&mut view.backend.status, BackendStatus::Starting)
@@ -276,9 +274,7 @@ fn a_rename_while_a_server_agent_sends_its_snapshot_waits_for_it(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
-fn a_rename_waiting_is_not_sent_to_another_conversation_a_snapshot_brings(
-    cx: &mut TestAppContext,
-) {
+fn a_rename_waiting_is_not_sent_to_another_conversation_a_snapshot_brings(cx: &mut TestAppContext) {
     let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
     let up = view.update(cx, |view, _| {
         std::mem::replace(&mut view.backend.status, BackendStatus::Starting)
@@ -308,4 +304,23 @@ fn a_rename_waiting_is_not_sent_to_another_conversation_a_snapshot_brings(
     );
     assert!(renames(&played).is_empty(), "A's name never reaches B");
     assert_eq!(named(&view, cx).as_deref(), Some("Plan B"));
+}
+
+#[gpui_kit::test]
+fn a_rename_the_connection_lost_on_its_way_is_sent_again_once_reattached(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+    view.update(cx, |view, cx| view.rename("Plan".into(), cx));
+    played.settle(&view, cx);
+    assert_eq!(renames(&played), ["Plan"]);
+    // The connection goes before the agent answers.
+    played.session.lost();
+    played.settle(&view, cx);
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan"));
+    // Attached again: the host's snapshot, then the name goes again.
+    played.reattach();
+    snapshot_again(&mut played, &view, cx);
+    assert_eq!(renames(&played), ["Plan", "Plan"]);
+    answer(&mut played, &view, cx, "set_session_name", renamed());
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan"));
+    assert_eq!(renames(&played).len(), 2);
 }

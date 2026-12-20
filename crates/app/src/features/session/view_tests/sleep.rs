@@ -123,6 +123,15 @@ pub(super) fn tab(
 }
 
 impl Played {
+    /// Attach the session again through a new played connection, as the
+    /// app does once its machine is back after [`RemoteSession::lost`].
+    pub(super) fn reattach(&mut self) {
+        let (app_side, host_side) = pair();
+        self.session.attach(Arc::new(app_side));
+        self.host = host_side.incoming();
+        self._host = host_side;
+    }
+
     /// Hand the tab what its host sent and collect what it sends, until
     /// nothing moves.
     pub(super) fn settle(&mut self, view: &Entity<SessionView>, cx: &mut VisualTestContext) {

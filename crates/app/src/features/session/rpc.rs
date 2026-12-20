@@ -176,18 +176,24 @@ impl SessionView {
         match result {
             Ok(data) => Some(data),
             Err(error) => {
-                let disconnected = matches!(self.link(), Some(Link::Remote(_)))
-                    && error.downcast_ref::<std::io::Error>().is_some_and(|error| {
-                        error.kind() == std::io::ErrorKind::ConnectionAborted
-                            && error.to_string() == "the connection to the other machine was lost"
-                    });
-                if !disconnected {
+                if !self.connection_lost(&error) {
                     self.transcript
                         .notice(NoticeLevel::Error, format!("{error:#}"));
                 }
                 None
             }
         }
+    }
+
+    /// Whether `error` is the connection to the other machine going away
+    /// before the request was answered: the tab says it reconnects, and the
+    /// request may be asked again once it has.
+    pub(super) fn connection_lost(&self, error: &anyhow::Error) -> bool {
+        matches!(self.link(), Some(Link::Remote(_)))
+            && error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                error.kind() == std::io::ErrorKind::ConnectionAborted
+                    && error.to_string() == "the connection to the other machine was lost"
+            })
     }
 
     /// Act on a Desktop decision: say what failed through the tab's report
@@ -1747,6 +1753,14 @@ impl SessionView {
         };
         let command = json!({"type": "set_session_name", "name": name});
         self.request(command, cx, move |this, result, _| {
+            // Lost on the way, unanswered: it waits for the snapshot of the
+            // attachment that comes back (`apply_snapshot` sends it again).
+            if let Err(error) = &result
+                && this.connection_lost(error)
+            {
+                this.pending_name.resend();
+                return;
+            }
             // Only the answer to the latest choice ends its wait; an earlier
             // one's still names the agent, hidden under the latest choice.
             this.pending_name.answered(conversation, generation);
