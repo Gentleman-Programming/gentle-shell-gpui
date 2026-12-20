@@ -589,18 +589,23 @@ fn prefix_bin(prefix: &Path, windows: bool) -> PathBuf {
 
 /// The app-owned toolchain folders that exist: managed Node, the user npm
 /// prefix, loose binaries (Engram), the Maestro CLI and its Java, the
-/// music player, and the Android SDK's emulator and adb when installed.
+/// music player, the Android SDK's emulator and adb when installed, and the
+/// folder outside every PATH where Setup's npm install linked the launcher.
 fn managed_dirs() -> Vec<PathBuf> {
-    let Some(toolchain) = toolchain_dir() else {
-        return Vec::new();
-    };
+    toolchain_dir()
+        .map(|toolchain| managed_dirs_in(&toolchain))
+        .unwrap_or_default()
+}
+
+/// [`managed_dirs`] for the toolchain folder `toolchain`.
+fn managed_dirs_in(toolchain: &Path) -> Vec<PathBuf> {
     let windows = cfg!(windows);
     [
         prefix_bin(&toolchain.join("node"), windows),
         prefix_bin(&toolchain.join("npm-global"), windows),
         toolchain.join("bin"),
-        maestro::toolchain_bin(&toolchain),
-        maestro::toolchain_java_bin(&toolchain),
+        maestro::toolchain_bin(toolchain),
+        maestro::toolchain_java_bin(toolchain),
         // gentle-stream, so `/gentle:music` in a terminal tab finds it too.
         toolchain.join("music").join("bin"),
     ]
@@ -609,6 +614,9 @@ fn managed_dirs() -> Vec<PathBuf> {
     .chain(crate::features::devices::android_tool_dirs())
     // agent-device, once "Agents can use devices" installed it.
     .chain(devices::agent_bin_dir())
+    // The launcher npm linked outside every PATH (a pnpm-managed Node's
+    // `nodejs/<version>/bin`), with the Node next to it.
+    .chain(gentle::remembered_launcher_dir(toolchain))
     .filter(|dir| dir.is_dir())
     .collect()
 }
