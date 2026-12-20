@@ -50,7 +50,10 @@ what a command printed.
 left, right, ctrl-<letter>; `--text <text>` types text).
   - `gentle-pane close <pane>` closes a pane. Never close your own pane (the one `list` marks with \
 `*`).
-  It acts only within your own tab. It exits 1 with the reason (for example, no Gentle Shell Desktop \
+  It acts only within your own tab. `read`, `wait`, `run`, `keys` and `close` reach the panes of \
+your tab on your own machine; a pane that `list` shows on another machine is refused unless the \
+person turns on Configuration → Remote access → Agents reach other machines' panes, so tell the \
+person instead of retrying. It exits 1 with the reason (for example, no Gentle Shell Desktop \
 is showing this session, or no such pane) and 2 for a usage mistake. Run `gentle-pane --help` when \
 unsure.
 ";

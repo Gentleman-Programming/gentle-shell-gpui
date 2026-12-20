@@ -9019,6 +9019,14 @@ fn checked_pane_guidance(scratch: &Scratch) -> PathBuf {
         text.contains("Pane ids come from `list` and `split` and expire"),
         "{text}"
     );
+    assert!(
+        text.contains(
+            "a pane that `list` shows on another machine is refused unless the person turns on \
+             Configuration → Remote access → Agents reach other machines' panes, so tell the \
+             person instead of retrying"
+        ),
+        "{text}"
+    );
     file
 }
 
