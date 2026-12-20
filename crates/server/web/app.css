@@ -324,6 +324,7 @@ button.srow:hover:not(:disabled) { background: var(--hover) }
 .say code { background: var(--well); border-radius: var(--small-radius); padding: 0 4px; font-size: .9em; overflow-wrap: break-word }
 .say pre { margin: 0; padding: var(--inset); border-radius: var(--row-radius); background: var(--well); font: var(--tab-size)/1.55 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere }
 .say .fail { color: var(--error); font-size: var(--tab-size) }
+.say .resend { width: auto; min-height: 36px; justify-self: start }
 /* An approval's trail: what was decided, and when, left where it was asked. */
 .trail { display: flex; flex-wrap: wrap; align-items: center; gap: 4px var(--gap); align-self: flex-start; max-width: 100%; padding: 6px var(--inset) 6px var(--gap); border-radius: var(--row-radius); background: color-mix(in srgb, var(--success) 10%, var(--surface)); border: 1px solid color-mix(in srgb, var(--success) 24%, transparent); color: var(--success); font-size: var(--tab-size); font-weight: 550; animation: appear .22s ease-out }
 .trail.bad { color: var(--error); background: color-mix(in srgb, var(--error) 10%, var(--surface)); border-color: color-mix(in srgb, var(--error) 24%, transparent) }

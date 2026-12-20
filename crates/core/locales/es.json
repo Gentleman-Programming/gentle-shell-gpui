@@ -2397,6 +2397,8 @@
   "phone.ui.strip_needs": "Te necesita",
   "phone.ui.strip_waiting_answer": "esperando una respuesta",
   "phone.ui.composer_waits": "Responde la pregunta o escribe al agente…",
+  "phone.ui.resend": "Reenviar",
+  "phone.ui.resend_image": "No se pudo cargar la imagen de este turno, así que no se reenvió.",
   "phone.ui.bar_label": "Opciones de la sesión, se desplaza de lado",
   "phone.ui.question": "Pregunta",
   "phone.ui.steps": "{n} pasos",

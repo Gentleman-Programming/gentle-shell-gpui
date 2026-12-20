@@ -1645,6 +1645,86 @@ test('the approval trail renders for every way of answering', () => {
   delete globalThis.document; delete globalThis.Node;
 });
 
+// A turn that ended in an error offers Resend, once, on the latest turn while the agent is idle.
+const failedTurn = (text, stopReason = 'stop', extra = {}) => [
+  { role: 'user', content: typeof text === 'string' ? text : text },
+  { role: 'assistant', content: [{ type: 'text', text: 'ok' }], stopReason, ...extra },
+];
+const quota = { errorMessage: 'Quota exhausted' };
+const resendButtons = (c, resend = () => {}) => c.items.flatMap((item) => byTag(renderItem(item, new Set(), { resend }), 'BUTTON')).filter((b) => b.textContent === 'Resend');
+
+test('a failed turn that is the latest, while idle, offers Resend; an aborted or successful one does not', (t) => {
+  fakeDom();
+  app.useTexts(botCatalog);
+  t.after(() => { app.useTexts(null); delete globalThis.document; delete globalThis.Node; });
+  const idle = (messages) => {
+    const { c, loadSnapshot } = transcriptModel();
+    loadSnapshot({ messages, state: { isStreaming: false } });
+    return c;
+  };
+  assert.equal(resendButtons(idle([...failedTurn('first'), ...failedTurn('again', 'error', quota)])).length, 1);
+  assert.equal(resendButtons(idle([...failedTurn('first'), ...failedTurn('again', 'aborted')])).length, 0, 'the reader stopped it: nothing failed');
+  assert.equal(resendButtons(idle([...failedTurn('first'), ...failedTurn('again')])).length, 0, 'a turn that went well renders as before');
+  assert.equal(resendButtons(idle([...failedTurn('again', 'error', quota), ...failedTurn('next')])).length, 0, 'not the latest turn');
+  assert.equal(resendButtons(idle([...failedTurn('again', 'error', quota), { role: 'user', content: 'and then' }])).length, 0, 'a prompt came after it');
+  const streaming = transcriptModel();
+  streaming.loadSnapshot({ messages: failedTurn('again', 'error', quota), state: { isStreaming: true } });
+  assert.equal(resendButtons(streaming.c).length, 0, 'the agent is working');
+  assert.equal(resendButtons(idle(failedTurn('again', 'error', quota)), undefined).length, 1);
+  // The same without a screen to send from: no button.
+  const bare = idle(failedTurn('again', 'error', quota));
+  assert.equal(bare.items.flatMap((item) => byTag(renderItem(item), 'BUTTON')).length, 0);
+});
+
+test('Resend follows the live records: it shows when the failed turn settles, and goes when a new prompt starts', (t) => {
+  fakeDom();
+  app.useTexts(botCatalog);
+  t.after(() => { app.useTexts(null); delete globalThis.document; delete globalThis.Node; });
+  const { c, loadSnapshot, applyRecord } = transcriptModel();
+  loadSnapshot({ messages: [], state: { isStreaming: false } });
+  applyRecord({ type: 'agent_start' });
+  applyRecord({ type: 'message_start', message: { role: 'user', content: [{ type: 'text', text: 'fix it' }, pic()] } });
+  applyRecord({ type: 'message_start', message: { role: 'assistant', content: [] } });
+  applyRecord({ type: 'message_end', message: { role: 'assistant', content: [], stopReason: 'error', ...quota } });
+  assert.equal(resendButtons(c).length, 0, 'still working');
+  applyRecord({ type: 'agent_end' });
+  const [button] = resendButtons(c);
+  assert.ok(button, 'idle: the failed turn can be sent again');
+  const sent = [];
+  resendButtons(c, (prompt) => sent.push(prompt))[0].click();
+  assert.deepEqual(sent, [{ kind: 'user', text: 'fix it', images: [{ mimeType: 'image/png', data: PNG }] }]);
+  applyRecord({ type: 'agent_start' });
+  assert.equal(resendButtons(c).length, 0, 'a new turn is running');
+  applyRecord({ type: 'message_start', message: { role: 'user', content: 'fix it' } });
+  applyRecord({ type: 'agent_end' });
+  assert.equal(resendButtons(c).length, 0, 'the failed turn is no longer the latest');
+});
+
+test('tapping Resend sends the failed prompt once as a prompt, with its images, and leaves the draft alone', async (t) => {
+  const { root, stream } = conversationOf(t, { id: 's7', state: 'idle', title: 'Quota', cwd: '/work/x' });
+  stream.fire('snapshot', {
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'ship it' }, pic()] }, { role: 'assistant', content: [], stopReason: 'error', ...quota }],
+    state: { isStreaming: false }, questions: [],
+  });
+  await settle();
+  const field = all(classed(root, 'composer')[0]).find((n) => n.tagName === 'TEXTAREA');
+  field.value = 'something else I am typing';
+  const commands = () => globalThis.fetch.mock.calls
+    .filter(({ arguments: [path] }) => path === 'api/command')
+    .map(({ arguments: [, request] }) => JSON.parse(request.body).command);
+  const before = commands().length;
+  const button = buttonNamed(root, 'Resend');
+  assert.ok(button, 'on the error');
+  assert.ok(classed(root, 'say').some((n) => all(n).includes(button)), 'next to the error line');
+  await Promise.all([button.click(), button.click()]);
+  await settle();
+  assert.deepEqual(commands().slice(before), [{ type: 'prompt', message: 'ship it', images: [pic()] }], 'one prompt, not two');
+  assert.equal(field.value, 'something else I am typing', 'the draft is untouched');
+  stream.fire('record', { type: 'agent_start' });
+  await settle();
+  assert.equal(buttonNamed(root, 'Resend'), undefined, 'a new turn is running');
+});
+
 test('a sheet has a grabber, makes the page inert, keeps Tab inside and gives focus back on Escape', (t) => {
   const { appEl } = page(t);
   const behind = new Dom('div');

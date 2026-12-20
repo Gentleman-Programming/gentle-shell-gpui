@@ -238,7 +238,7 @@ Make host sends the chosen machine's server this computer's list (`name`, `host`
 
 ## Phone access
 
-The host serves a web client for the phone: every machine of its list with its sessions by state, a session's conversation with its composer, Stop and its questions, and a new session in a folder picked there. The phone reaches it through `tailscale serve`, which puts HTTPS in front on the owner's tailnet; nothing new listens on the network.
+The host serves a web client for the phone: every machine of its list with its sessions by state, a session's conversation with its composer, Stop and its questions, and a new session in a folder picked there. When the latest turn ended in an error (a spent quota, say), **Resend** under that error sends its prompt, with its images, again with the model chosen now; a turn you stopped doesn't offer it. The phone reaches it through `tailscale serve`, which puts HTTPS in front on the owner's tailnet; nothing new listens on the network.
 
 ```mermaid
 flowchart LR
