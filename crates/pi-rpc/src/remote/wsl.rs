@@ -115,6 +115,7 @@ pub fn connect(distro: &str) -> Result<(Connection, Value)> {
             "could not start the bridge to WSL {distro}: {error:#}"
         )))
     })?;
+    let asked = std::time::Instant::now();
     let reply = connection
         .send(&hello())
         .ok()
@@ -131,7 +132,11 @@ pub fn connect(distro: &str) -> Result<(Connection, Value)> {
                 let _ = stderr.join();
             }
             let said = said(&written.lock().unwrap());
-            Err(failure(distro, said.trim()))
+            Err(failure(
+                distro,
+                said.trim(),
+                asked.elapsed() >= HELLO_DEADLINE,
+            ))
         }
     }
 }
@@ -153,8 +158,9 @@ fn said(written: &[u8]) -> String {
 }
 
 /// Why the bridge in `distro` ended before the server said `hello`, from
-/// what `wsl.exe` and the distro's shell wrote to stderr.
-fn failure(distro: &str, said: &str) -> anyhow::Error {
+/// what `wsl.exe` and the distro's shell wrote to stderr, and whether it
+/// ran out of [`HELLO_DEADLINE`] or closed first.
+fn failure(distro: &str, said: &str, timed_out: bool) -> anyhow::Error {
     let last = said.lines().last().unwrap_or_default();
     if ["not found", "No such file"]
         .iter()
@@ -165,9 +171,13 @@ fn failure(distro: &str, said: &str) -> anyhow::Error {
              ~/.local/bin"
         )));
     }
-    if said.is_empty() {
+    if said.is_empty() && timed_out {
         anyhow!(Unreachable(format!(
             "WSL {distro} did not answer as a {SERVER_PROGRAM} within {HELLO_DEADLINE:?}"
+        )))
+    } else if said.is_empty() {
+        anyhow!(Unreachable(format!(
+            "WSL {distro} closed before its {SERVER_PROGRAM} said hello"
         )))
     } else {
         anyhow!(Unreachable(format!(
@@ -206,6 +216,7 @@ mod tests {
         let missing = failure(
             "Ubuntu",
             "sh: 1: exec: /home/me/.local/bin/gentle-shell-server: not found",
+            false,
         );
         assert!(missing.is::<Unreachable>());
         assert!(
@@ -218,13 +229,21 @@ mod tests {
             .encode_utf16()
             .flat_map(u16::to_le_bytes)
             .collect();
-        let unknown = failure("Nope", &said(&utf16));
+        let unknown = failure("Nope", &said(&utf16), false);
         assert!(
             unknown
                 .to_string()
                 .ends_with("There is no distribution with the supplied name.")
         );
-        assert!(failure("Ubuntu", "").to_string().contains("did not answer"));
+        assert!(
+            failure("Ubuntu", "", true)
+                .to_string()
+                .contains("did not answer")
+        );
+        // A bridge that ends at once, saying nothing, didn't run out of time.
+        let closed = failure("Ubuntu", "", false).to_string();
+        assert!(closed.contains("closed before"), "{closed}");
+        assert!(!closed.contains("within"), "{closed}");
     }
 
     #[test]
