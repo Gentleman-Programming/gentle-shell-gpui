@@ -860,6 +860,25 @@ fn a_name_on_its_way_when_a_restart_interrupts_a_switch_stays_with_the_conversat
     assert_eq!(named(&view, cx).as_deref(), Some("Plan A"));
 }
 
+/// A name given while the connection to the server is down waits for it:
+/// nothing can take it yet, and the snapshot of the next attachment sends it.
+#[gpui_kit::test]
+fn a_rename_while_the_connection_is_down_waits_for_it(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+    played.session.lost();
+    played.settle(&view, cx);
+    view.update(cx, |view, cx| view.rename("Plan".into(), cx));
+    played.settle(&view, cx);
+    assert!(renames(&played).is_empty(), "nothing to send it to");
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan"));
+    played.reattach();
+    snapshot_again(&mut played, &view, cx);
+    assert_eq!(renames(&played), ["Plan"]);
+    answer(&mut played, &view, cx, "set_session_name", renamed());
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan"));
+    assert_eq!(renames(&played).len(), 1, "sent once");
+}
+
 /// `/new`: the same wait, for the new session.
 #[gpui_kit::test]
 fn a_rename_during_a_new_session_goes_to_the_new_one(cx: &mut TestAppContext) {

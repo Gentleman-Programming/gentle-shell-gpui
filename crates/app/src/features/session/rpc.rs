@@ -1833,8 +1833,13 @@ impl SessionView {
         // A server's agent takes requests once its snapshot is here
         // (`apply_snapshot` sends it then). While a switch is on its way the
         // agent still holds the session before: the name goes once it
-        // answers (the state read after it, or the failure).
-        if self.link().is_none() || self.awaiting_workspace_snapshot || self.switching.is_some() {
+        // answers (the state read after it, or the failure). A connection
+        // that is down takes nothing: the snapshot of the next one sends it.
+        if self.link().is_none()
+            || self.awaiting_workspace_snapshot
+            || self.reconnecting
+            || self.switching.is_some()
+        {
             return;
         }
         let conversation = self.conversation;
@@ -1846,8 +1851,10 @@ impl SessionView {
             // Lost on the way, unanswered: it waits for the snapshot of the
             // attachment that comes back (`apply_snapshot` sends it again),
             // or goes now when that snapshot landed before this failure.
+            // A request that never left, the connection already down, waits
+            // the same way.
             if let Err(error) = &result
-                && this.connection_lost(error)
+                && (this.connection_lost(error) || this.reconnecting)
             {
                 this.pending_name.resend();
                 if this.attached_again() {
