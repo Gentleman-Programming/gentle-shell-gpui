@@ -9014,6 +9014,10 @@ fn checked_pane_guidance(scratch: &Scratch) -> PathBuf {
         text.contains("on Windows, pass the whole command as one line"),
         "{text}"
     );
+    assert!(
+        text.contains("Pane ids come from `list` and `split` and expire"),
+        "{text}"
+    );
     file
 }
 

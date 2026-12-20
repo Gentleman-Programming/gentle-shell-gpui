@@ -39,7 +39,8 @@ on Windows, pass the whole command as one line (`-- \"npm run dev\"`), as with `
 It prints one line ending in the new pane's id (like `p7`). When it says `in a tab of its own`, \
 that pane is outside your tab, so its id can't be used with read, run, keys or close.
   - `gentle-pane list` shows the tab's panes (id, kind, machine, folder; `*` marks yours); use it \
-to find ids.
+to find ids. Pane ids come from `list` and `split` and expire: when one is `no longer valid`, run \
+`gentle-pane list` again.
   - `gentle-pane read <pane> [--lines N]` prints a terminal's last lines (default 50): use it to see \
 what a command printed.
   - `gentle-pane wait <pane> <text> [--timeout <s>]` returns once the terminal shows the text \
