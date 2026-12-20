@@ -2210,8 +2210,32 @@ pub(super) mod tests {
     /// tile, where it takes the name.
     #[gpui::test]
     fn renaming_from_the_icon_rail_shows_the_field_beside_the_tile(cx: &mut TestAppContext) {
+        rename_from_the_icon_rail_at(100, cx);
+    }
+
+    /// At 150 % interface size the field still starts in the middle of the
+    /// (larger) gap before the agent panel.
+    #[gpui::test]
+    fn renaming_from_the_icon_rail_at_150_percent_keeps_the_field_in_the_gap(
+        cx: &mut TestAppContext,
+    ) {
+        rename_from_the_icon_rail_at(150, cx);
+    }
+
+    /// Rename from the menu of the rail's tile for tab 21, at interface size
+    /// `percent`: the field floats in the middle of the gap before the agent
+    /// panel and takes the name.
+    fn rename_from_the_icon_rail_at(percent: u16, cx: &mut TestAppContext) {
         let (workspace, mut cx) = restored_agents(cx);
-        cx.update(|_, cx| workspace.update(cx, |ws, cx| ws.set_sidebar_compact(true, cx)));
+        cx.update(|_, cx| {
+            // What Settings' interface size does, without saving it: the
+            // window root makes the font size its rem size.
+            cx.global_mut::<crate::shared::themes::Themes>()
+                .interface_size = percent;
+            crate::shared::ui::apply_theme(cx);
+            cx.refresh_windows();
+            workspace.update(cx, |ws, cx| ws.set_sidebar_compact(true, cx))
+        });
         draw(&mut cx);
         cx.update(|window, cx| {
             workspace.update(cx, |ws, cx| ws.rename_tab_from_menu(1, 21, window, cx))
@@ -2223,9 +2247,12 @@ pub(super) mod tests {
         let panel = cx
             .debug_bounds("sidebar-adjacent-body")
             .expect("the agent panel is on screen");
+        let rem = cx.update(|window, _| window.rem_size());
+        assert_eq!(rem, px(16. * f32::from(percent) / 100.), "interface size");
+        let half_gap = gpui_kit::rems(super::super::responsive::ROW_GAP / 2. / 16.).to_pixels(rem);
         assert_eq!(
             field.left(),
-            panel.left() - px(super::super::responsive::ROW_GAP / 2.),
+            panel.left() - half_gap,
             "the field starts in the middle of the gap before the agent panel"
         );
         type_new_name("Plan del sprint", &mut cx);
@@ -2273,6 +2300,48 @@ pub(super) mod tests {
         workspace.read_with(&cx, |ws, _| {
             assert!(ws.renaming.is_none(), "Enter closes the field");
             assert_eq!(ws.pane_title(renamed).as_ref(), "Plan del sprint");
+        });
+    }
+
+    /// A double click on an agent tab's rail tile opens its rename field
+    /// beside the tile, and what is typed and confirmed is its title.
+    #[gpui::test]
+    fn double_clicking_a_rail_tile_renames_its_tab(cx: &mut TestAppContext) {
+        use gpui_kit::{MouseDownEvent, MouseUpEvent};
+
+        let (workspace, mut cx) = restored_agents(cx);
+        cx.update(|_, cx| workspace.update(cx, |ws, cx| ws.set_sidebar_compact(true, cx)));
+        draw(&mut cx);
+        assert!(cx.debug_bounds("compact-tab-rename").is_none());
+        let position = cx
+            .debug_bounds("sidebar-tab-0-0")
+            .expect("the tab's tile is in the rail")
+            .center();
+        for click_count in [1, 2] {
+            cx.simulate_event(MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Modifiers::none(),
+                click_count,
+                first_mouse: false,
+            });
+            cx.simulate_event(MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Modifiers::none(),
+                click_count,
+            });
+        }
+        draw(&mut cx);
+        assert!(
+            cx.debug_bounds("compact-tab-rename").is_some(),
+            "the field floats beside the tile"
+        );
+        type_new_name("Plan del sprint", &mut cx);
+        workspace.read_with(&cx, |ws, cx| {
+            assert!(ws.renaming.is_none(), "Enter closes the field");
+            let rows = ws.sidebar_tabs(0, cx);
+            assert_eq!(rows[0].title.as_ref(), "Plan del sprint");
         });
     }
 }
