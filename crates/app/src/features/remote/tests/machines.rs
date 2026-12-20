@@ -922,6 +922,111 @@ mod host_role {
     }
 
     #[gpui_kit::test]
+    fn windows_first_host_rejects_invalid_wire_payload_before_pending(cx: &mut TestAppContext) {
+        let scratch = Scratch::new("windows-first-host-wire-limits");
+        start(&scratch, cx);
+        let (connection, peer) = recovery_peer();
+        let hello = json!({"type":"hello", "version":1, "os":"windows", "firstHostRecovery":true});
+        cx.update(|cx| {
+            super::super::super::serve_machine(
+                Saved::this_machine(),
+                connection,
+                &hello,
+                Vec::new(),
+                cx,
+            )
+        });
+        let source = cx.update(|cx| {
+            super::super::super::machines::test_connection(remote_machines::THIS_MACHINE, cx)
+        });
+        let incoming = peer.incoming();
+        let marker = json!({"type":"test_marker"});
+        let drain_to_marker = |cx: &mut TestAppContext, setup: bool| {
+            source.send(&marker).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Ok(message) = incoming.try_recv() {
+                    if message == marker {
+                        break;
+                    }
+                    assert!(setup, "unexpected outbound request: {message}");
+                }
+                assert!(Instant::now() < deadline, "marker not received");
+                tick(cx);
+            }
+        };
+        drain_to_marker(cx, true);
+        let machine = Saved {
+            name: "ok".into(),
+            host: "host".into(),
+            port: 1,
+            fingerprint: "paired".into(),
+        };
+        let oversized = format!("{}x", "é".repeat(128));
+        for list in [
+            vec![Saved {
+                name: String::new(),
+                ..machine.clone()
+            }],
+            vec![Saved {
+                fingerprint: String::new(),
+                ..machine.clone()
+            }],
+            vec![Saved {
+                name: oversized.clone(),
+                ..machine.clone()
+            }],
+            vec![Saved {
+                host: oversized.clone(),
+                ..machine.clone()
+            }],
+            vec![Saved {
+                fingerprint: oversized,
+                ..machine.clone()
+            }],
+            vec![
+                Saved {
+                    name: "ok".into(),
+                    ..machine.clone()
+                };
+                257
+            ],
+        ] {
+            save_machines(&scratch, &list);
+            let path = scratch.0.join("remote/machines.json");
+            let before = std::fs::read(&path).unwrap();
+            assert_eq!(
+                cx.update(|cx| make_host(remote_machines::THIS_MACHINE, cx))
+                    .unwrap_err(),
+                "The machine list cannot be sent. Check that every machine has a name and fingerprint, shorten any long fields, or remove machines, then try again."
+            );
+            assert_eq!(saved(&scratch), list);
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            drain_to_marker(cx, false);
+        }
+        let valid = Saved {
+            name: "é".repeat(128),
+            ..machine
+        };
+        let list = vec![valid; 256];
+        save_machines(&scratch, &list);
+        cx.update(|cx| make_host(remote_machines::THIS_MACHINE, cx))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(message) = incoming.try_recv() {
+                assert_eq!(message["type"], "first_host_apply");
+                assert_eq!(message["id"], "host-1");
+                assert_eq!(message["machines"], serde_json::to_value(&list).unwrap());
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            tick(cx);
+        }
+        assert_eq!(saved(&scratch), list);
+    }
+
+    #[gpui_kit::test]
     fn windows_first_host_advertised_epoch_keys_and_reconnect(cx: &mut TestAppContext) {
         let scratch = Scratch::new("windows-recovery-epoch");
         start(&scratch, cx);

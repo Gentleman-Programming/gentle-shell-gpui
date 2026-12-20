@@ -2735,9 +2735,9 @@ pub fn make_host(fingerprint: &str, cx: &mut App) -> Result<(), String> {
             Some((machine.saved.name.clone(), machine.connection.clone()?))
         });
     let id = format!("host-{}", machines.opens + 1);
-    let key = if windows_first_host {
+    let apply = if windows_first_host {
         let nonce = RandomState::new().hash_one(&id);
-        Some(match &target.first_host_recovery_epoch {
+        let key = match &target.first_host_recovery_epoch {
             Some(epoch) => epoch
                 .as_str()
                 .and_then(|epoch| wire::first_host_recovery_key(epoch, &format!("{nonce:016x}")))
@@ -2745,7 +2745,12 @@ pub fn make_host(fingerprint: &str, cx: &mut App) -> Result<(), String> {
                     language::text(cx, "settings.remote.machines.windows_host_unverified")
                 })?,
             None => format!("first-host-{nonce:016x}-{id}"),
-        })
+        };
+        let request = wire::first_host_apply(&id, &key, &entries(&list));
+        DeviceMessage::parse(&request).map_err(|_| {
+            language::text(cx, "settings.remote.machines.windows_host_invalid_list")
+        })?;
+        Some((key, request))
     } else {
         None
     };
@@ -2753,9 +2758,9 @@ pub fn make_host(fingerprint: &str, cx: &mut App) -> Result<(), String> {
     let name = target.saved.name.clone();
     let machines = &mut cx.global_mut::<Remote>().machines;
     machines.opens += 1;
-    if let Some(key) = key {
+    if let Some((key, request)) = apply {
         machines.first_host = Some(FirstHostAttempt {
-            key: key.clone(),
+            key,
             id: id.clone(),
             connection: Arc::downgrade(&connection),
             phase: FirstHostPhase::Apply,
@@ -2763,10 +2768,7 @@ pub fn make_host(fingerprint: &str, cx: &mut App) -> Result<(), String> {
             stopped: false,
         });
         // A send failure can still mean the server received the request.
-        let result = send_first_host_apply(
-            &connection,
-            &wire::first_host_apply(&id, &key, &entries(&list)),
-        );
+        let result = send_first_host_apply(&connection, &request);
         if result.is_err() {
             machines.resolve_first_host(&connection);
             cx.refresh_windows();

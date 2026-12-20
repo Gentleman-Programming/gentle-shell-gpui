@@ -579,6 +579,7 @@
   "settings.remote.machines.host_promotion_pending": "Espera a que termine la configuración de Windows como host antes de añadir otro servidor.",
   "settings.remote.machines.host_windows": "Su servidor solo funciona mientras alguien tiene la sesión iniciada en Windows, así que no puede atender a tus otros dispositivos mientras no estás.",
   "settings.remote.machines.windows_host_exists": "Este equipo Windows solo puede ser el primer host si no hay otro host ni servidor configurado.",
+  "settings.remote.machines.windows_host_invalid_list": "No se puede enviar la lista de máquinas. Comprueba que cada máquina tenga un nombre y una huella, acorta los campos largos o elimina máquinas y vuelve a intentarlo.",
   "settings.remote.machines.windows_host_unverified": "No se pudo verificar que este equipo Windows pueda ser el primer host. Termina cualquier configuración de máquinas pendiente e inténtalo de nuevo.",
   "settings.remote.machines.windows_host_confirmation_pending": "La configuración de Windows como host sigue pendiente de confirmación. Puedes dejar de esperar para añadir servidores; la promoción aún puede hacerse efectiva.",
   "settings.remote.machines.windows_host_confirmation_stopped": "Dejaste de esperar y puedes añadir servidores. La promoción de Windows como host sigue sin confirmarse y aún puede hacerse efectiva.",

@@ -579,6 +579,7 @@
   "settings.remote.machines.host_promotion_pending": "Wait for Windows host setup to finish before adding another server.",
   "settings.remote.machines.host_windows": "Its server runs only while someone is signed in to Windows, so it can't serve your other devices while you're away.",
   "settings.remote.machines.windows_host_exists": "This Windows PC can become the first host only when no other host or server is configured.",
+  "settings.remote.machines.windows_host_invalid_list": "The machine list cannot be sent. Check that every machine has a name and fingerprint, shorten any long fields, or remove machines, then try again.",
   "settings.remote.machines.windows_host_unverified": "Could not verify that this Windows PC can become the first host. Finish any pending machine setup and try again.",
   "settings.remote.machines.windows_host_confirmation_pending": "Windows host setup is still awaiting confirmation. You can stop waiting to add servers; the promotion may still take effect.",
   "settings.remote.machines.windows_host_confirmation_stopped": "You stopped waiting and can add servers. Windows host promotion is still unconfirmed and may take effect.",
