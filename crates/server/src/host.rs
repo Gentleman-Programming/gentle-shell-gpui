@@ -649,11 +649,13 @@ fn named_pane(op: &mut PaneOp) -> Option<&mut String> {
 struct PaneHandles {
     last: u64,
     bound: HashMap<String, PaneHandle>,
+    /// `bound` turned around: each bound pane's handle.
+    by_pane: HashMap<PaneHandle, String>,
 }
 
 /// What a pane handle names: client `client`'s attachment `attachment`
 /// (to the session) and, in that app, pane `pane`.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct PaneHandle {
     client: u64,
     attachment: u64,
@@ -663,13 +665,28 @@ struct PaneHandle {
 impl PaneHandles {
     /// The handle for `bound`: the one it already has, or a new one.
     fn issue(&mut self, bound: PaneHandle) -> String {
-        if let Some((handle, _)) = self.bound.iter().find(|(_, b)| **b == bound) {
+        if let Some(handle) = self.by_pane.get(&bound) {
             return handle.clone();
         }
         self.last += 1;
         let handle = format!("p{}", self.last);
+        self.by_pane.insert(bound.clone(), handle.clone());
         self.bound.insert(handle.clone(), bound);
         handle
+    }
+
+    /// Handle `handle` names nothing any more.
+    fn forget(&mut self, handle: &str) {
+        if let Some(bound) = self.bound.remove(handle) {
+            self.by_pane.remove(&bound);
+        }
+    }
+
+    /// Only the handles whose pane `keep` keeps.
+    fn retain(&mut self, mut keep: impl FnMut(&PaneHandle) -> bool) {
+        self.by_pane.retain(|bound, _| keep(bound));
+        let by_pane = &self.by_pane;
+        self.bound.retain(|_, bound| by_pane.contains_key(bound));
     }
 }
 
@@ -3528,7 +3545,8 @@ impl Server {
     /// The app's `ok` for `op` on `session`, asked of client attachment
     /// `(client, attachment)`, with the pane ids it gives written as the
     /// session's handles (issued for that attachment); a `close` of handle
-    /// `named.0` forgets it.
+    /// `named.0` forgets it, and a `list` forgets that attachment's panes
+    /// it doesn't show.
     fn pane_answered(
         &self,
         session: &str,
@@ -3552,10 +3570,25 @@ impl Server {
         let Some(found) = state.session(session) else {
             return ok;
         };
+        // A list shows all of that attachment's panes there still are.
+        let listed: Option<HashSet<&str>> = matches!(op, PaneOp::List)
+            .then(|| ok.get("panes").and_then(Value::as_array))
+            .flatten()
+            .map(|panes| {
+                panes
+                    .iter()
+                    .filter_map(|pane| pane.get("id").and_then(Value::as_str))
+                    .collect()
+            });
         let handles = &mut found.pane_handles;
-        handles
-            .bound
-            .retain(|_, b| live.contains(&(b.client, b.attachment)));
+        handles.retain(|b| {
+            let here = (b.client, b.attachment);
+            live.contains(&here)
+                && (here != (client, attachment)
+                    || listed
+                        .as_ref()
+                        .is_none_or(|ids| ids.contains(b.pane.as_str())))
+        });
         let mut issue = |id: Option<&mut Value>| {
             if let Some(id) = id
                 && let Some(pane) = id.as_str()
@@ -6463,6 +6496,56 @@ mod tests {
                 "message": "the app didn't answer within 35 seconds"})
         );
         assert!(server.panes.lock().unwrap().is_empty());
+        for (connection, task) in [(app, app_task), (cli, cli_task)] {
+            drop(connection);
+            task.join().unwrap();
+        }
+        process.shutdown(STOP_GRACE);
+    }
+
+    /// A `list` from an app forgets the handles of that app's panes it no
+    /// longer shows (the person closed them): they are refused without
+    /// asking anyone, and the panes still there keep theirs.
+    #[cfg(unix)]
+    #[test]
+    fn a_list_forgets_the_handles_of_panes_that_closed() {
+        let server = test_server("pane-list-prunes", None);
+        let process = quiet_session(&server, "s1", "tok");
+        let (app, app_number, app_task) = joined(&server, Via::Local);
+        let (cli, _, cli_task) = joined(&server, Via::Local);
+        attached(&server, app_number, "s1", true, Instant::now());
+        assert_eq!(handle(&server, "s1", app_number, "p3"), "p1");
+        assert_eq!(handle(&server, "s1", app_number, "p4"), "p2");
+        let pane = |id: &str| {
+            json!({"id": id, "kind": "terminal", "machine": "this computer",
+                "cwd": "/w", "self": false})
+        };
+        cli.send(&wire::pane("cli", "s1", "tok", &PaneOp::List))
+            .unwrap();
+        let request = plain::first_message(&app, HELLO_DEADLINE).unwrap();
+        app.send(&wire::pane_result(
+            request["id"].as_str().unwrap(),
+            &Ok(json!({"panes": [pane("p4"), pane("p5")]})),
+        ))
+        .unwrap();
+        assert_eq!(
+            plain::first_message(&cli, HELLO_DEADLINE).unwrap(),
+            wire::pane_done("cli", &json!({"panes": [pane("p2"), pane("p3")]}))
+        );
+        let read = PaneOp::Read {
+            pane: "p1".into(),
+            lines: 5,
+        };
+        cli.send(&wire::pane("cli", "s1", "tok", &read)).unwrap();
+        assert_eq!(
+            plain::first_message(&cli, HELLO_DEADLINE).unwrap()["message"],
+            "p1 is no longer valid: run gentle-pane list again"
+        );
+        assert!(plain::first_message(&app, Duration::from_millis(100)).is_none());
+        let mut state = server.state.lock().unwrap();
+        let handles = &state.session("s1").unwrap().pane_handles;
+        assert_eq!(handles.bound.len(), 2);
+        drop(state);
         for (connection, task) in [(app, app_task), (cli, cli_task)] {
             drop(connection);
             task.join().unwrap();
