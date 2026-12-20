@@ -9244,6 +9244,63 @@ fn a_restart_cancels_the_pane_requests_of_the_agent_it_replaced() {
     );
 }
 
+/// Putting a session to sleep, or waking it, while a split waits for the
+/// app ends that split as a restart does: the command hears the agent
+/// restarted and the app is told to drop it (`pane_cancel`).
+#[test]
+fn hibernating_or_waking_cancels_the_pane_requests_of_the_agent_before() {
+    let scratch = Scratch::new("panehib");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let app = scratch.client();
+    app.send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&app, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    app.send(&relay::desktop_attach(&session)).unwrap();
+    next(&app, "snapshot");
+    let token = pane_token(&app, &session, "e1");
+    let bin = scratch.0.join("state/bin");
+    let restarted = (
+        Some(1),
+        String::new(),
+        "Error: the agent restarted before the app answered; check with gentle-pane list before retrying\n"
+            .to_string(),
+    );
+    let split = || {
+        let split = gentle_pane(
+            &scratch,
+            &bin,
+            (&session, &token),
+            &project,
+            &["split", "--terminal", "--right"],
+        );
+        let request = next(&app, "pane_request");
+        (split, request["id"].as_str().unwrap().to_string())
+    };
+
+    quiet();
+    let (asleep, id) = split();
+    app.send(&relay::hibernate(&session)).unwrap();
+    assert_eq!(
+        next(&app, "pane_cancel"),
+        json!({"type": "pane_cancel", "id": id})
+    );
+    assert_eq!(outcome(asleep.wait_with_output().unwrap()), restarted);
+
+    // Asked while it sleeps, then a request wakes it.
+    let (woken, id) = split();
+    app.send(&relay::request(&session, "e2", json!({"type": "env"})))
+        .unwrap();
+    assert_eq!(
+        next(&app, "pane_cancel"),
+        json!({"type": "pane_cancel", "id": id})
+    );
+    assert_eq!(outcome(woken.wait_with_output().unwrap()), restarted);
+    assert_eq!(agents_started(&scratch).len(), 2);
+}
+
 /// A session woken from hibernation: its new agent is told the same
 /// session and pane token, finds `gentle-pane` first on its PATH and is
 /// told how to use it, so `gentle-pane` works as before it slept.
