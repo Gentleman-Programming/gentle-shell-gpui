@@ -366,15 +366,47 @@ fn snap_of(
     played.settle(view, cx);
 }
 
-/// A long conversation's newest page moved on while the connection was down:
-/// the same conversation, whose lost name goes again.
+/// A state that doesn't say which session it is (a raw state read, another
+/// backend): another conversation is told by its messages, and a name still
+/// waiting for the one shown before doesn't reach it.
 #[gpui_kit::test]
-fn a_lost_rename_is_sent_again_when_the_newest_page_moved_on(cx: &mut TestAppContext) {
+fn a_rename_waiting_is_not_sent_to_another_conversation_a_snapshot_without_id_brings(
+    cx: &mut TestAppContext,
+) {
     let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
     snap(
         &mut played,
         &view,
         cx,
+        json!([{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}]),
+    );
+    let up = view.update(cx, |view, _| {
+        std::mem::replace(&mut view.backend.status, BackendStatus::Starting)
+    });
+    view.update(cx, |view, cx| view.rename("Plan A".into(), cx));
+    played.settle(&view, cx);
+    assert!(renames(&played).is_empty());
+    view.update(cx, |view, _| view.backend.status = up);
+    snap(
+        &mut played,
+        &view,
+        cx,
+        json!([{"role": "user", "content": "another"}, {"role": "assistant", "content": "one"}]),
+    );
+    assert!(renames(&played).is_empty(), "{:?}", renames(&played));
+    assert_ne!(named(&view, cx).as_deref(), Some("Plan A"));
+}
+
+/// A long conversation's newest page moved on while the connection was down:
+/// the same conversation, whose lost name goes again.
+#[gpui_kit::test]
+fn a_lost_rename_is_sent_again_when_the_newest_page_moved_on(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+    snap_of(
+        &mut played,
+        &view,
+        cx,
+        "a",
         json!([{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"},
                {"role": "user", "content": "c"}]),
     );
@@ -383,10 +415,11 @@ fn a_lost_rename_is_sent_again_when_the_newest_page_moved_on(cx: &mut TestAppCon
     played.session.lost();
     played.settle(&view, cx);
     played.reattach();
-    snap(
+    snap_of(
         &mut played,
         &view,
         cx,
+        "a",
         json!([{"role": "assistant", "content": "b"}, {"role": "user", "content": "c"},
                {"role": "assistant", "content": "d"}]),
     );

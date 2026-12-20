@@ -1194,10 +1194,15 @@ impl SessionView {
             // it counts now: what the tab asked of that one (a name still
             // waiting included) is not this one's. The same session's newest
             // page moved on, or compacted, is still the same conversation.
-            if let (Some((counted, known)), Some(id)) = (&self.session_seen, session.as_str())
-                && *counted == self.conversation
-                && known != id
-            {
+            // A state that doesn't say which session it is leaves only the
+            // messages to tell: another start than the snapshot shown before.
+            let another = match (&self.session_seen, session.as_str()) {
+                (Some((counted, known)), Some(id)) => {
+                    *counted == self.conversation && known != id
+                }
+                _ => shown_before.is_some() && all.is_some() && !same_as_before,
+            };
+            if another {
                 self.conversation += 1;
             }
             self.reset_conversation();
