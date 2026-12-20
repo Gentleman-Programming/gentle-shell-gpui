@@ -1348,6 +1348,63 @@ mod tests {
         });
     }
 
+    /// A folded project group, a workspace inside it and one outside,
+    /// a keyboard walk over the status sections, then Group by: None:
+    /// the workspace the walk reached stays the active one, the group
+    /// keeps its members and stays folded.
+    #[::gpui::test]
+    fn status_and_back_keeps_the_walk_the_members_and_the_fold(cx: &mut TestAppContext) {
+        use gentle_core::workspace_groups::WorkspaceGroupBy;
+
+        use crate::features::workspace::workspace_group;
+        let (ws, mut cx) = fixture(cx);
+        let cx = &mut cx;
+        // A sits in the folded group G, B outside it; A is the active one.
+        ws.update(cx, |ws, _| {
+            ws.spaces[0].project_group = Some("G".into());
+            ws.collapsed_project_groups = vec!["G".into()];
+        });
+        // Group by: Status: the sections draw both workspaces, the
+        // keyboard reaches B.
+        cx.update(|_, cx| {
+            cx.set_global(workspace_group::Choice(WorkspaceGroupBy::Status));
+        });
+        draw(cx);
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.on_next_workspace(&NextWorkspace, window, cx)
+            });
+        });
+        draw(cx);
+        ws.read_with(cx, |ws, _| assert_eq!(ws.current, 1));
+        // Group by: None: the walk's workspace stays active, G keeps
+        // its member and stays folded.
+        cx.update(|_, cx| {
+            cx.set_global(workspace_group::Choice(WorkspaceGroupBy::None));
+        });
+        draw(cx);
+        ws.read_with(cx, |ws, _| {
+            assert_eq!(
+                ws.current, 1,
+                "the workspace the keyboard reached stays the active one"
+            );
+            assert_eq!(
+                ws.spaces[0].project_group,
+                Some("G".into()),
+                "the group's membership is unchanged"
+            );
+            assert_eq!(
+                ws.spaces[1].project_group, None,
+                "the workspace outside the group stays outside it"
+            );
+            assert_eq!(
+                ws.collapsed_project_groups,
+                vec!["G".to_string()],
+                "the group stays folded"
+            );
+        });
+    }
+
     /// The compact rail draws no project group while Group by: Status is
     /// on — the status sections replace the project layout — and Group
     /// by: None draws the groups again, a group's members together.
