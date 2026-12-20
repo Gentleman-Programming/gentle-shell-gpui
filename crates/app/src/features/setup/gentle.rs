@@ -534,9 +534,25 @@ fn npm_install_with(
             let (Some(dir), Some(toolchain)) = (linked, toolchain) else {
                 return Err(words.shell_installed_off_path.clone());
             };
+            let marker = toolchain.join(LAUNCHER_DIR_FILE);
+            let earlier = std::fs::read(&marker).ok();
             remember_launcher_dir(toolchain, &dir)
                 .map_err(|e| format!("{} {}: {e}", words.error_create, toolchain.display()))?;
-            resolve().ok_or_else(|| words.shell_installed_off_path.clone())?
+            match resolve() {
+                Some(spec) => spec,
+                None => {
+                    // The launcher is there but still doesn't resolve (on
+                    // Unix, one without execute permission): take the
+                    // folder back so later checks don't put it on the PATH,
+                    // and apply the PATH again without it.
+                    let _ = match earlier {
+                        Some(earlier) => std::fs::write(&marker, earlier),
+                        None => std::fs::remove_file(&marker),
+                    };
+                    let _ = resolve();
+                    return Err(words.shell_installed_off_path.clone());
+                }
+            }
         }
     };
     log(format!("{} {}.", words.shell_at, spec.launcher.display()));
@@ -556,9 +572,10 @@ fn npm_launcher_in(dir: &Path) -> PathBuf {
     })
 }
 
-/// Whether `dir` can be a PATH entry: a folder holding the PATH separator
-/// (`:` on Unix, `;` on Windows) can't, and `join_paths` would refuse the
-/// whole PATH with it, dropping every other managed folder.
+/// Whether `dir` can be a PATH entry: on Unix a folder holding `:` can't,
+/// and `join_paths` would refuse the whole PATH with it, dropping every
+/// other managed folder. On Windows `join_paths` quotes a folder holding
+/// `;` and refuses only `"`, which no file name holds.
 fn path_can_hold(dir: &Path) -> bool {
     std::env::join_paths([dir]).is_ok()
 }
@@ -1100,6 +1117,18 @@ mod tests {
         toolchain: &Path,
         links_launcher: bool,
     ) -> (Result<(), String>, Vec<String>) {
+        install_into_prefix_resolving(dir, prefix, toolchain, links_launcher, resolve_in_toolchain)
+    }
+
+    /// [`install_into_prefix`] with `resolve` standing in for the app's
+    /// launcher resolution.
+    fn install_into_prefix_resolving(
+        dir: &Path,
+        prefix: &Path,
+        toolchain: &Path,
+        links_launcher: bool,
+        resolve: impl Fn(&Path) -> Option<pi_rpc::LaunchSpec>,
+    ) -> (Result<(), String>, Vec<String>) {
         let npm = installing_npm(&dir.join("pnpm-shims"), prefix, links_launcher);
         let words = Words::english();
         let InstallDecision { action, npm: plan } =
@@ -1111,7 +1140,7 @@ mod tests {
         let lines = std::sync::Mutex::new(Vec::new());
         let log = |line: String| lines.lock().unwrap().push(line);
         let result = npm_install_with(chosen, plan, &log, &words, Some(toolchain), || {
-            resolve_in_toolchain(toolchain)
+            resolve(toolchain)
         });
         (result, lines.into_inner().unwrap())
     }
@@ -1205,6 +1234,60 @@ mod tests {
         let dirs = crate::features::setup::managed_dirs_in(&toolchain);
         assert!(!dirs.contains(&bin), "{bin:?} in {dirs:?}");
         assert!(dirs.contains(&toolchain.join("bin")), "{dirs:?}");
+        assert!(std::env::join_paths(&dirs).is_ok(), "{dirs:?}");
+    }
+
+    /// The launcher npm linked is there but the app still can't resolve it
+    /// (on Unix, a file without execute permission): the folder written for
+    /// it is taken back, so later checks don't put it on the PATH.
+    #[test]
+    fn a_launcher_that_still_does_not_resolve_leaves_no_folder_remembered() {
+        let dir = TempDir::new("gs-npm-unresolved");
+        let prefix = dir.path.join("pnpm").join("nodejs").join("22.23.2");
+        let toolchain = dir.path.join("toolchain");
+        let (result, _) =
+            install_into_prefix_resolving(&dir.path, &prefix, &toolchain, true, |_| None);
+        assert_eq!(result, Err(Words::english().shell_installed_off_path));
+        assert!(
+            !toolchain.join(LAUNCHER_DIR_FILE).exists(),
+            "no folder is remembered"
+        );
+        assert_eq!(remembered_launcher_dir(&toolchain), None);
+    }
+
+    /// The same failure with a folder remembered by an earlier install
+    /// keeps that earlier folder.
+    #[test]
+    fn a_launcher_that_still_does_not_resolve_keeps_the_earlier_folder() {
+        let dir = TempDir::new("gs-npm-unresolved-earlier");
+        let earlier = dir.path.join("earlier").join("bin");
+        std::fs::create_dir_all(&earlier).unwrap();
+        std::fs::write(npm_launcher_in(&earlier), "").unwrap();
+        let toolchain = dir.path.join("toolchain");
+        remember_launcher_dir(&toolchain, &earlier).unwrap();
+        let prefix = dir.path.join("pnpm").join("nodejs").join("22.23.2");
+        let (result, _) =
+            install_into_prefix_resolving(&dir.path, &prefix, &toolchain, true, |_| None);
+        assert_eq!(result, Err(Words::english().shell_installed_off_path));
+        assert_eq!(remembered_launcher_dir(&toolchain), Some(earlier));
+    }
+
+    /// On Windows `join_paths` quotes a folder holding `;`, so such a
+    /// folder is remembered and stays on the PATH.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_holding_a_semicolon_stays_on_the_windows_path() {
+        let dir = TempDir::new("gs-npm-semicolon");
+        let bin = dir.path.join("with;semicolon").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(npm_launcher_in(&bin), "").unwrap();
+        assert!(path_can_hold(&bin));
+        let toolchain = dir.path.join("toolchain");
+        std::fs::create_dir_all(toolchain.join("bin")).unwrap();
+        remember_launcher_dir(&toolchain, &bin).unwrap();
+        assert_eq!(remembered_launcher_dir(&toolchain), Some(bin.clone()));
+        let dirs = crate::features::setup::managed_dirs_in(&toolchain);
+        assert!(dirs.contains(&bin), "{dirs:?}");
         assert!(std::env::join_paths(&dirs).is_ok(), "{dirs:?}");
     }
 
