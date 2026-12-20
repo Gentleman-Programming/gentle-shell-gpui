@@ -73,7 +73,8 @@ pub use runner::Runner;
 #[cfg(test)]
 pub(crate) use terminals::TestTerminalConnections;
 pub(crate) use terminals::{
-    RelayTerminal, StartTerminal, TerminalInfo, TerminalRecord, start_terminal,
+    Keeper, RelayTerminal, StartTerminal, TerminalInfo, TerminalRecord, start_leased_terminal,
+    start_terminal,
 };
 
 /// One of a machine's sessions, as a tab follows it.

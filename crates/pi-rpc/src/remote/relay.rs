@@ -118,7 +118,16 @@
 //!   `terminals`; `terminal_attach`, `terminal_input` (`data` base64),
 //!   `terminal_resize` and `terminal_close` name the `terminal`. Its output
 //!   comes as `terminal_output` (base64 `data`) to the one client attached,
-//!   and `terminal_exit` when its shell ends.
+//!   and `terminal_exit` when its shell ends. When the `hello` also says
+//!   `"terminalLease": true` ([`super::plain::supports_terminal_lease`]),
+//!   `terminal_open` may say `"lease": true` (the app's terminal for an
+//!   agent's split): that shell is ended, as `terminal_close` ends one, when
+//!   the connection that opened it ends before sending
+//!   `{"type":"terminal_keep","id":"…","terminal":"…"}` (no reply; only
+//!   that connection may), so an open whose answer is lost leaves no shell
+//!   running unseen; once kept it is like any other. An older server ignores
+//!   `lease` and refuses `terminal_keep`, so neither goes to one that
+//!   doesn't say so.
 //! - To a server whose `hello` says `"engram": true`
 //!   ([`super::plain::runs_engram`]), from the same clients `exec` is for,
 //!   refused alike: `{"type":"engram","id":"…","read":{"kind":"recent","project":"shop","limit":61}}`
@@ -658,11 +667,19 @@ pub enum DeviceMessage {
     TerminalList {
         id: String,
     },
+    /// `lease`: ended when the connection that opened it ends before it
+    /// sends `terminal_keep` (an agent split's terminal).
     TerminalOpen {
         id: String,
         cwd: String,
         rows: u16,
         cols: u16,
+        lease: bool,
+    },
+    /// A leased terminal its opener now shows: one like any other from then on.
+    TerminalKeep {
+        id: String,
+        terminal: String,
     },
     TerminalAttach {
         id: String,
@@ -2244,6 +2261,14 @@ impl DeviceMessage {
                 cwd: cwd(message)?,
                 rows: terminal_dimension(message, "rows")?,
                 cols: terminal_dimension(message, "cols")?,
+                lease: match message.get("lease") {
+                    None | Some(Value::Null) => false,
+                    Some(lease) => lease.as_bool().ok_or("lease must be true or false")?,
+                },
+            },
+            "terminal_keep" => Self::TerminalKeep {
+                id: id(message, "id")?,
+                terminal: id(message, "terminal")?,
             },
             "terminal_attach" => Self::TerminalAttach {
                 id: id(message, "id")?,
@@ -4485,7 +4510,7 @@ mod tests {
             DeviceMessage::parse(
                 &json!({"type": "terminal_open", "id": "req", "cwd": "/work", "rows": 24, "cols": 80})
             ),
-            Ok(DeviceMessage::TerminalOpen { id, cwd, rows: 24, cols: 80 })
+            Ok(DeviceMessage::TerminalOpen { id, cwd, rows: 24, cols: 80, lease: false })
                 if id == "req" && cwd == "/work"
         ));
         assert!(matches!(
@@ -4512,6 +4537,40 @@ mod tests {
             DeviceMessage::parse(&json!({"type": "terminal_close", "id": "req", "terminal": "term"})),
             Ok(DeviceMessage::TerminalClose { id, terminal }) if id == "req" && terminal == "term"
         ));
+    }
+
+    /// An agent split's terminal opens leased (`lease`) until `terminal_keep`;
+    /// a `lease` that isn't true or false is refused.
+    #[test]
+    fn a_terminal_open_may_be_leased_and_then_kept() {
+        for (lease, leased) in [
+            (json!(true), true),
+            (json!(false), false),
+            (json!(null), false),
+        ] {
+            assert!(matches!(
+                DeviceMessage::parse(&json!({"type": "terminal_open", "id": "req",
+                    "cwd": "/work", "rows": 24, "cols": 80, "lease": lease})),
+                Ok(DeviceMessage::TerminalOpen { lease, .. }) if lease == leased
+            ));
+        }
+        assert_eq!(
+            DeviceMessage::parse(&json!({"type": "terminal_open", "id": "req",
+                "cwd": "/work", "rows": 24, "cols": 80, "lease": "yes"}))
+            .err()
+            .as_deref(),
+            Some("lease must be true or false")
+        );
+        assert!(matches!(
+            DeviceMessage::parse(&json!({"type": "terminal_keep", "id": "req", "terminal": "term"})),
+            Ok(DeviceMessage::TerminalKeep { id, terminal }) if id == "req" && terminal == "term"
+        ));
+        assert_eq!(
+            DeviceMessage::parse(&json!({"type": "terminal_keep", "id": "req"}))
+                .err()
+                .as_deref(),
+            Some("terminal must be text of 1 to 256 bytes")
+        );
     }
 
     #[test]

@@ -492,7 +492,9 @@ impl Workspace {
     /// running `command`, placed beside `target` once that machine opened
     /// it. One that can't be shown (its pane closed meanwhile, the window
     /// is gone, or it opened after its server stopped waiting) is ended
-    /// there before the answer ([`end_unshown_terminal`]).
+    /// there before the answer ([`end_unshown_terminal`]). It opens leased
+    /// where that machine leases terminals, and is kept only once placed:
+    /// one whose answer is lost with its connection is ended there.
     #[allow(clippy::too_many_arguments)]
     fn relay_terminal_for_agent(
         &mut self,
@@ -521,10 +523,11 @@ impl Workspace {
         let (machine, direction) = (machine.to_string(), split.direction);
         let command = split.command.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let connection = match remote::start_terminal(there, start, unavailable, cx).await {
-                Ok(connection) => connection,
-                Err(why) => return answer.send(Err(format!("{why:#}"))),
-            };
+            let connection =
+                match remote::start_leased_terminal(there, start, unavailable, cx).await {
+                    Ok(connection) => connection,
+                    Err(why) => return answer.send(Err(format!("{why:#}"))),
+                };
             let terminal = connection.id().to_string();
             let late = answer.late(cx.background_executor().now()) || answer.cancelled();
             // Taken by the pane that shows it; else still here to end it.
@@ -543,6 +546,7 @@ impl Workspace {
                     let Some(connection) = connection.take() else {
                         return Err(remote::NO_PANE.to_string());
                     };
+                    let keeper = connection.keeper();
                     let new = this.relay_terminal_item(
                         machine.clone(),
                         title,
@@ -553,6 +557,13 @@ impl Workspace {
                     );
                     let placed = this.place_for_agent(target, new, direction, window, cx);
                     if placed.is_ok() {
+                        // Shown: no longer ended with its connection there.
+                        if let Some(Err(why)) = keeper.map(remote::Keeper::keep) {
+                            eprintln!(
+                                "gentle-shell-gpui: could not keep the terminal of {}: {why:#}",
+                                pane_name(new)
+                            );
+                        }
                         ran = this.run_in(new, &command, cx);
                     }
                     placed
@@ -990,6 +1001,90 @@ mod tests {
         assert_eq!(typed["terminal"], "t1");
         assert_eq!(typed["data"], STANDARD.encode(b"cargo test\r"));
         assert_eq!(answers_after(&mut cx, &server), Vec::<Value>::new());
+    }
+
+    /// A machine whose server leases terminals (`terminalLease`) opens an
+    /// agent's terminal leased to its connection, and is told to keep it
+    /// only once its pane is placed; one whose request was cancelled
+    /// meanwhile is never kept, but ended. A server that doesn't say so
+    /// hears neither.
+    #[gpui_kit::test]
+    fn a_remote_terminal_is_leased_until_its_pane_is_placed(cx: &mut TestAppContext) {
+        let dir = Scratch::new("remote-terminal-lease");
+        let hello = json!({"type":"hello", "version":1, "terminalSessions":true,
+            "terminalLease":true});
+        let (workspace, mut cx, server) = with_studio(cx, &dir, &hello);
+        studio_tab(&workspace, &mut cx, "s1");
+        let asked = split(Kind::Terminal, Some(Direction::Right), "/home/me/app", &[]);
+
+        let shell = queue_terminal(&mut cx, &hello);
+        server
+            .send(&wire::pane_request("p1", "s1", &asked))
+            .unwrap();
+        assert_eq!(
+            next_of(&mut cx, &shell, "terminal_open"),
+            json!({"type":"terminal_open", "id":"open", "cwd":"/home/me/app",
+                "rows":24, "cols":80, "lease":true})
+        );
+        shell
+            .send(&json!({"type":"terminal_opened", "id":"open", "terminal":"t1"}))
+            .unwrap();
+        let kept = next_of(&mut cx, &shell, "terminal_keep");
+        assert_eq!(
+            (&kept["terminal"], kept["id"].is_string()),
+            (&json!("t1"), true)
+        );
+        // Sent once the pane was placed (in the same update): it is shown.
+        workspace.read_with(&cx, |ws, cx| {
+            assert!(
+                ws.relay_terminal_pane(&studio().fingerprint, "t1", cx)
+                    .is_some()
+            );
+        });
+        assert_eq!(
+            up_to_answer(&mut cx, &server).last().unwrap()["ok"]["direction"],
+            "right"
+        );
+
+        let shell = queue_terminal(&mut cx, &hello);
+        server
+            .send(&wire::pane_request("p2", "s1", &asked))
+            .unwrap();
+        assert_eq!(next_of(&mut cx, &shell, "terminal_open")["lease"], true);
+        server.send(&wire::pane_cancel("p2")).unwrap();
+        assert_eq!(answers_after(&mut cx, &server), Vec::<Value>::new());
+        shell
+            .send(&json!({"type":"terminal_opened", "id":"open", "terminal":"t2"}))
+            .unwrap();
+        let mut sent = up_to(&mut cx, &shell, "terminal_close");
+        cx.run_until_parked();
+        sent.extend(std::iter::from_fn(|| shell.incoming().try_recv().ok()));
+        assert!(
+            sent.iter().all(|record| record["type"] != "terminal_keep"),
+            "kept a terminal no pane shows: {sent:?}"
+        );
+
+        // An older server: no lease, no keep.
+        let older = json!({"type":"hello", "version":1, "terminalSessions":true});
+        let shell = queue_terminal(&mut cx, &older);
+        server
+            .send(&wire::pane_request("p3", "s1", &asked))
+            .unwrap();
+        assert!(
+            next_of(&mut cx, &shell, "terminal_open")
+                .get("lease")
+                .is_none()
+        );
+        shell
+            .send(&json!({"type":"terminal_opened", "id":"open", "terminal":"t3"}))
+            .unwrap();
+        assert_eq!(up_to_answer(&mut cx, &server).last().unwrap()["id"], "p3");
+        cx.run_until_parked();
+        let sent: Vec<Value> = std::iter::from_fn(|| shell.incoming().try_recv().ok()).collect();
+        assert!(
+            sent.iter().all(|record| record["type"] != "terminal_keep"),
+            "an older server was told terminal_keep: {sent:?}"
+        );
     }
 
     /// Another machine's agent asks for a terminal and its pane closes
@@ -1453,19 +1548,24 @@ mod tests {
     /// last. The app's clock stays put: waiting here never makes a pane
     /// late ([`PaneAnswer::late`]).
     fn up_to_answer(cx: &mut VisualTestContext, peer: &Connection) -> Vec<Value> {
+        up_to(cx, peer, "pane_result")
+    }
+
+    /// What the app sent to `peer` up to its first message of `kind`.
+    fn up_to(cx: &mut VisualTestContext, peer: &Connection, kind: &str) -> Vec<Value> {
         let deadline = Instant::now() + Duration::from_secs(10);
         let incoming = peer.incoming();
         let mut sent = Vec::new();
         loop {
             cx.run_until_parked();
             while let Ok(record) = incoming.try_recv() {
-                let answer = record["type"] == "pane_result";
+                let last = record["type"] == kind;
                 sent.push(record);
-                if answer {
+                if last {
                     return sent;
                 }
             }
-            assert!(Instant::now() < deadline, "the app sent no pane_result");
+            assert!(Instant::now() < deadline, "the app sent no {kind}");
             std::thread::sleep(Duration::from_millis(5));
         }
     }

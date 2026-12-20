@@ -464,6 +464,8 @@ pub fn hello(terminals: bool) -> Value {
     hello["login"] = json!(true);
     if terminals {
         hello["terminalSessions"] = json!(true);
+        // An agent split's terminal may open leased (plain::supports_terminal_lease).
+        hello["terminalLease"] = json!(true);
     }
     hello["os"] = json!(std::env::consts::OS);
     hello
@@ -2633,6 +2635,7 @@ impl Server {
             }
             DeviceMessage::TerminalList { .. }
             | DeviceMessage::TerminalOpen { .. }
+            | DeviceMessage::TerminalKeep { .. }
             | DeviceMessage::TerminalAttach { .. }
             | DeviceMessage::TerminalInput { .. }
             | DeviceMessage::TerminalResize { .. }

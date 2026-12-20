@@ -6046,13 +6046,14 @@ fn a_device_pairs_with_the_server_and_only_this_machine_manages_pairing() {
     let paired_hello = json!({"type": "hello", "version": 1,
         "server": env!("CARGO_PKG_VERSION"), "closeUndo": true, "exec": true,
         "engram": true, "files": true, "login": true, "terminalSessions": true,
-        "os": std::env::consts::OS});
+        "terminalLease": true, "os": std::env::consts::OS});
     assert_eq!(hello, paired_hello);
     assert!(plain::runs_exec(&hello));
     assert!(plain::runs_login(&hello));
     assert!(plain::runs_engram(&hello));
     assert!(plain::runs_files(&hello));
     assert!(plain::supports_terminal_sessions(&hello));
+    assert!(plain::supports_terminal_lease(&hello));
     assert!(plain::closes_with_undo(&hello));
     // Told the new device, and no longer asked about it, in either order.
     let (mut devices, mut answered) = (Vec::new(), false);
