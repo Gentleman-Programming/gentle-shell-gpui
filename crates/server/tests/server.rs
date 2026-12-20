@@ -10911,6 +10911,17 @@ fn duplicate_server_run_is_refused_by_instance_lock_and_concurrent_start_succeed
         "second cold start failed: {}",
         String::from_utf8_lossy(&second_out.stderr)
     );
+    // The first start launched the server; the second joined it.
+    let first_said = String::from_utf8_lossy(&first_out.stdout);
+    assert!(
+        first_said.starts_with("started"),
+        "first start should report started: {first_said}"
+    );
+    let second_said = String::from_utf8_lossy(&second_out.stdout);
+    assert!(
+        second_said.starts_with("already running"),
+        "second start should report already running: {second_said}"
+    );
 
     let pid_after = std::fs::read_to_string(state.join("server.pid"))
         .unwrap()

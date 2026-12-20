@@ -477,6 +477,13 @@ fn unix_connect_with_timeout(path: &Path, timeout: Duration) -> std::io::Result<
                 ));
             };
             std::thread::sleep(remaining.min(Duration::from_millis(5)));
+            // No retry once the budget is spent, even after the last sleep.
+            if Instant::now() >= deadline {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "unix connect timed out",
+                ));
+            }
             continue;
         }
         if raw == Some(libc::EINPROGRESS) || raw == Some(libc::EALREADY) {

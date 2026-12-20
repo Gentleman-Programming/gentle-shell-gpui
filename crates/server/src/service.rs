@@ -209,7 +209,8 @@ fn keep_std_handles_here() {
 const OWNERSHIP_CHANGED: &str =
     "server ownership changed while stopping; a new server instance is running";
 const OWNERSHIP_UNCONFIRMED: &str = "server ownership could not be confirmed while stopping: \
-     the lock holder had not published its identity yet; try again";
+     a server published its identity only after the stop began, so it can't be told apart \
+     from a successor; run stop again to stop the server that runs now";
 
 #[derive(Debug, PartialEq, Eq)]
 enum StopOutcome {
@@ -232,36 +233,24 @@ fn stop_within(
     stop_deadline: Duration,
 ) -> Result<StopOutcome> {
     let until = Instant::now() + stop_deadline;
-    // Only a server seen holding the lock with a published identity, or a
-    // lockless (legacy) one, may be stopped; a lock holder with no identity
-    // yet can't be told apart from a successor that takes over, so it is
-    // never adopted.
-    let observed_owner = match local::lock_state(paths) {
-        local::LockState::Owned(owner) => Some(owner),
-        local::LockState::Unlocked => None,
-        local::LockState::Unknown => {
-            return wait_for_unknown_owner_to_exit(paths, until, stop_deadline);
-        }
-    };
+    // The server to stop is the one seen when the stop began: the lock's
+    // published owner, else whichever server answers while the lock still
+    // looks the same (one holding it without `server.pid`, as servers built
+    // before that record do, or one without the lock at all). A server whose
+    // identity shows up only later can't be told apart from a successor, so
+    // it is never adopted.
+    let observed = local::lock_state(paths);
     let (connection, target_instance) =
         match connect_greet_within(paths, connect_deadline.min(stop_deadline)) {
             Ok((connection, hello)) => {
                 let actual_instance = hello["instance"].as_str().map(str::to_owned);
-                match &observed_owner {
-                    Some(expected) => {
-                        if actual_instance.as_deref() != Some(expected.instance.as_str()) {
-                            bail!("{OWNERSHIP_CHANGED}");
-                        }
-                    }
-                    // Seen lockless: only a server still without the lock is
-                    // the one asked to stop.
-                    None => {
-                        if local::lock_state(paths) != local::LockState::Unlocked {
-                            bail!("{OWNERSHIP_CHANGED}");
-                        }
-                    }
+                if !is_observed_server(paths, &observed, actual_instance.as_deref()) {
+                    bail!("{OWNERSHIP_CHANGED}");
                 }
-                let target = actual_instance.or_else(|| observed_owner.map(|owner| owner.instance));
+                let target = actual_instance.or(match observed {
+                    local::LockState::Owned(owner) => Some(owner.instance),
+                    _ => None,
+                });
                 (connection, target)
             }
             Err(_) => {
@@ -269,13 +258,13 @@ fn stop_within(
                     && !local::is_reachable(paths)
                     && !local::is_locked(paths)
                 {
-                    if observed_owner.is_some() {
+                    if observed != local::LockState::Unlocked {
                         return Ok(StopOutcome::Stopped);
                     }
                     return Ok(StopOutcome::NotRunning);
                 }
                 let Some((connection, target)) =
-                    wait_for_locked_server(paths, observed_owner, until, stop_deadline)?
+                    wait_for_locked_server(paths, &observed, until, stop_deadline)?
                 else {
                     return Ok(StopOutcome::Stopped);
                 };
@@ -287,27 +276,58 @@ fn stop_within(
     Ok(StopOutcome::Stopped)
 }
 
+/// Whether the server that answered as `actual_instance` is the one `observed`
+/// when the stop began.
+fn is_observed_server(
+    paths: &Paths,
+    observed: &local::LockState,
+    actual_instance: Option<&str>,
+) -> bool {
+    match observed {
+        local::LockState::Owned(expected) => actual_instance == Some(expected.instance.as_str()),
+        // Seen without a published owner: only a server for which that still
+        // holds is it. A server that publishes `server.pid` does so before it
+        // listens, so one answering with a published owner came later.
+        local::LockState::Unlocked | local::LockState::Unknown => {
+            local::lock_state(paths) == *observed
+        }
+    }
+}
+
 fn wait_for_locked_server(
     paths: &Paths,
-    expected_owner: Option<local::LockOwner>,
+    observed: &local::LockState,
     until: Instant,
     deadline: Duration,
 ) -> Result<Option<(Connection, Option<String>)>> {
+    // A holder without a published owner that let the lock go is gone: a
+    // holder seen after that is another server.
+    let mut released = false;
     while let Some(remaining) = until
         .checked_duration_since(Instant::now())
         .filter(|dur| !dur.is_zero())
     {
-        match (&expected_owner, local::lock_state(paths)) {
-            (Some(expected), local::LockState::Owned(current))
+        match (observed, local::lock_state(paths)) {
+            (local::LockState::Owned(expected), local::LockState::Owned(current))
                 if expected.instance != current.instance =>
             {
                 bail!("{OWNERSHIP_CHANGED}");
             }
             // Seen lockless when the stop began: a lock holder now is a
             // server that started since, never the one asked to stop.
-            (None, local::LockState::Owned(_) | local::LockState::Unknown) => {
+            (
+                local::LockState::Unlocked,
+                local::LockState::Owned(_) | local::LockState::Unknown,
+            ) => {
                 bail!("{OWNERSHIP_CHANGED}");
             }
+            (local::LockState::Unknown, local::LockState::Owned(_)) => {
+                bail!("{OWNERSHIP_UNCONFIRMED}");
+            }
+            (local::LockState::Unknown, local::LockState::Unknown) if released => {
+                bail!("{OWNERSHIP_UNCONFIRMED}");
+            }
+            (local::LockState::Unknown, local::LockState::Unlocked) => released = true,
             _ => {}
         }
         if !local::is_locked(paths) && !local::is_reachable(paths) && !local::is_locked(paths) {
@@ -317,11 +337,7 @@ fn wait_for_locked_server(
             connect_greet_within(paths, remaining.min(local::PROBE_DEADLINE))
         {
             let actual_instance = hello["instance"].as_str().map(str::to_owned);
-            let still_owner = match &expected_owner {
-                Some(expected) => actual_instance.as_deref() == Some(expected.instance.as_str()),
-                None => local::lock_state(paths) == local::LockState::Unlocked,
-            };
-            if !still_owner {
+            if released || !is_observed_server(paths, observed, actual_instance.as_deref()) {
                 drop(connection);
                 bail!("{OWNERSHIP_CHANGED}");
             }
@@ -336,44 +352,6 @@ fn wait_for_locked_server(
         return Ok(None);
     }
     bail!("the server did not stop within {deadline:?}")
-}
-
-/// A server held the lock without a published identity when the stop began:
-/// one starting up, or one already shutting down. Wait for it to release the
-/// lock and close its endpoint without connecting to anything; an owner that
-/// shows up meanwhile can't be told apart from a successor, so it fails.
-fn wait_for_unknown_owner_to_exit(
-    paths: &Paths,
-    until: Instant,
-    deadline: Duration,
-) -> Result<StopOutcome> {
-    let mut released = false;
-    loop {
-        match local::lock_state(paths) {
-            local::LockState::Owned(_) => bail!("{OWNERSHIP_UNCONFIRMED}"),
-            local::LockState::Unknown if released => bail!("{OWNERSHIP_UNCONFIRMED}"),
-            local::LockState::Unknown => {}
-            local::LockState::Unlocked => {
-                released = true;
-                if !local::is_reachable(paths) && !local::is_locked(paths) {
-                    return Ok(StopOutcome::Stopped);
-                }
-            }
-        }
-        let Some(remaining) = until
-            .checked_duration_since(Instant::now())
-            .filter(|dur| !dur.is_zero())
-        else {
-            if released {
-                bail!("the server did not stop within {deadline:?}");
-            }
-            bail!(
-                "the server did not stop within {deadline:?}: its owner record (server.pid) \
-                 could not be read, so no shutdown was requested"
-            );
-        };
-        std::thread::sleep(remaining.min(Duration::from_millis(20)));
-    }
 }
 
 #[cfg(test)]
@@ -974,7 +952,15 @@ fn install_run_key(paths: &Paths, exe: &Path, options: &Options) -> Result<()> {
     // A running server keeps its old binary and options: replace it, as
     // systemd's restart and launchd's bootout and bootstrap do.
     stop(paths)?;
-    start(paths, options)?;
+    // `start` reports `false` when another server answered instead of the
+    // one it launched (one started meanwhile, maybe by another binary or
+    // with other options): that isn't the replacement this install asked for.
+    if !start(paths, options)? {
+        bail!(
+            "another server started while installing; stop it and run install again \
+             so the installed binary and options apply"
+        );
+    }
     println!("installed; the server runs now and when you sign in to Windows");
     Ok(())
 }
@@ -1803,7 +1789,7 @@ mod tests {
         releaser.join().unwrap();
 
         // One that keeps the lock without ever publishing an owner fails at
-        // the deadline instead of reporting success, and says why.
+        // the deadline instead of reporting success.
         let stuck = local::InstanceLock::acquire(&paths).unwrap();
         forget_published_owner(&paths);
         let err = stop_within(
@@ -1812,11 +1798,8 @@ mod tests {
             Duration::from_millis(200),
         )
         .unwrap_err();
-        let message = format!("{err:#}");
         assert!(
-            message.contains("did not stop within")
-                && message.contains("owner record")
-                && message.contains("no shutdown was requested"),
+            format!("{err:#}").contains("did not stop within"),
             "unexpected error: {err:#}"
         );
         drop(stuck);
@@ -1912,11 +1895,22 @@ mod tests {
         let paths = Paths::in_dir(&dir);
         paths.create().unwrap();
 
-        // The unknown holder releases the lock while its endpoint stays open,
-        // then another holder without a published identity takes it.
+        // The unknown holder releases the lock while its endpoint stays open
+        // (hanging up on every greeting, so the stop keeps polling), then
+        // another holder without a published identity takes it.
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
         let lock_a = local::InstanceLock::acquire(&paths).unwrap();
         forget_published_owner(&paths);
         let raw_a = bind_raw_listener(&paths);
+        let stopper_done = Arc::new(AtomicBool::new(false));
+        let hang_up_done = Arc::clone(&stopper_done);
+        let hang_up = std::thread::spawn(move || {
+            while !hang_up_done.load(Ordering::SeqCst) {
+                drop(accept_until_done(&raw_a, &hang_up_done));
+            }
+        });
         let stopper = spawn_stop(&paths);
         std::thread::sleep(Duration::from_millis(100));
         drop(lock_a);
@@ -1925,13 +1919,46 @@ mod tests {
         forget_published_owner(&paths);
 
         let result = stopper.join().unwrap();
-        drop(raw_a);
+        stopper_done.store(true, Ordering::SeqCst);
+        hang_up.join().unwrap();
         drop(lock_b);
         let err = result.expect_err("a new unknown holder must not count as the one stopped");
         assert!(
             format!("{err:#}").contains("could not be confirmed"),
             "unexpected error: {err:#}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_within_stops_a_lock_holder_that_never_publishes_an_owner_record() {
+        let dir = std::env::temp_dir().join(format!("gss-svc-pidless-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::in_dir(&dir);
+        paths.create().unwrap();
+
+        // A server built before server.pid holds server.lock and answers
+        // `hello` with its instance, but never publishes an owner record.
+        let lock = local::InstanceLock::acquire(&paths).unwrap();
+        forget_published_owner(&paths);
+        let older = bind_raw_listener(&paths);
+        let endpoint = paths.endpoint.clone();
+        let server = std::thread::spawn(move || {
+            let stopped = accept_within(&older, Duration::from_secs(2)).is_some_and(|stream| {
+                answer_hello_and_see_stop(stream, Some("older-inst"), Duration::from_secs(2))
+            });
+            drop(older);
+            let _ = std::fs::remove_file(&endpoint);
+            drop(lock);
+            stopped
+        });
+
+        let outcome = stop_within(&paths, Duration::from_secs(2), Duration::from_secs(3));
+        assert!(
+            server.join().unwrap(),
+            "a lock holder without an owner record must receive stop_server"
+        );
+        assert_eq!(outcome.unwrap(), StopOutcome::Stopped);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
