@@ -1643,6 +1643,25 @@ test('an extension message opened live stays the one open when a notice, which n
   assert.deepEqual(['old note', 'recent note', 'note A', 'note B'].map((text) => opened(root, text)), ['false', 'false', 'true', 'false']);
 });
 
+test('a row a reconnect trimmed away does not leave an unrelated row open once the whole conversation loads', async (t) => {
+  const { root, stream, sources } = conversationOf(t, { id: 's2', state: 'idle', title: 'Long', cwd: '/work/x' });
+  const latest = [said('user', 'latest ask'), said('assistant', 'latest answer')];
+  stream.fire('snapshot', { messages: [said('user', 'mid ask'), note('mid note'), ...latest], state: { isStreaming: false }, questions: [], earlier: { messages: 2 } });
+  await settle();
+  foldedRow(root, 'mid note').click();
+  assert.equal(opened(root, 'mid note'), 'true');
+  // Back after a reconnect, the conversation grew: the opened row is no longer shown.
+  stream.fire('snapshot', { messages: latest, state: { isStreaming: false }, questions: [], earlier: { messages: 4 } });
+  await settle();
+  await earlierButton(root).click();
+  wholeStream(sources)[0].fire('snapshot', {
+    messages: [said('user', 'first ask'), note('old note'), said('user', 'mid ask'), note('mid note'), ...latest], state: { isStreaming: false }, questions: [],
+  });
+  await settle();
+  // Its opened state went with the reconnect; it names no other row.
+  assert.deepEqual([opened(root, 'old note'), opened(root, 'mid note')], ['false', 'false']);
+});
+
 test('an opened extension message stays open when the same whole conversation comes again', async (t) => {
   const { root, stream } = conversationOf(t, { id: 's2', state: 'idle', title: 'Long', cwd: '/work/x' });
   const snap = { messages: [said('user', 'first ask'), note('old note'), said('user', 'latest ask'), note('recent note')], state: { isStreaming: false }, questions: [] };

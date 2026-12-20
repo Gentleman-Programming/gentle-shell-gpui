@@ -2346,16 +2346,20 @@ export function conversation(machineId, sessionId) {
         // rows. Each keeps its order among the rows of its kind from where the
         // shorter conversation began: its shell commands all came from its
         // snapshot, and its extension messages, from the snapshot or live, come
-        // in the same order.
+        // in the same order. Every other such place goes: a reconnect may have
+        // trimmed its row away, and in the whole conversation it names another.
+        // An ordinary snapshot, the same whole conversation again included,
+        // keeps them all.
+        const positional = /^(custom|shell)-\d+$/;
         const opened = [];
         if (anchorAt != null) {
           for (const key of expanded) {
-            const item = /^(custom|shell)-\d+$/.test(key) && c.items.find((it) => it.id === key);
-            if (item) opened.push({ key, kind: item.kind, k: c.items.filter((it) => it.kind === item.kind).indexOf(item) });
+            const item = positional.test(key) && c.items.find((it) => it.id === key);
+            if (item) opened.push({ kind: item.kind, k: c.items.filter((it) => it.kind === item.kind).indexOf(item) });
           }
+          for (const key of [...expanded]) if (positional.test(key)) expanded.delete(key);
         }
         loadSnapshot(snap, anchorAt);
-        for (const { key } of opened) expanded.delete(key);
         for (const { kind, k } of opened) {
           const item = c.items.slice(c.anchor ?? c.items.length).filter((it) => it.kind === kind)[k];
           if (item) expanded.add(item.id);
