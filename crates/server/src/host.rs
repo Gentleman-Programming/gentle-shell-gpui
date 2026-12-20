@@ -673,21 +673,28 @@ impl PaneHandles {
     }
 }
 
-/// `text` with every whole word `from` (a pane id) written `to`.
+/// An app's error `text` about its pane `from` with that pane written
+/// `to`, only where the app's errors name it: `<text> didn't appear in
+/// <id> within <n> seconds` (the agent's text first, kept), `the person
+/// was asked to confirm closing <id>`, or a leading `<id>` (`<id> is not a
+/// terminal`, `<id>'s terminal …`). Any other text is kept as it is.
 fn renamed_pane(text: &str, from: &str, to: &str) -> String {
-    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
-    let mut out = String::with_capacity(text.len());
-    let mut done = 0;
-    for (at, _) in text.match_indices(from) {
-        let end = at + from.len();
-        if !word(text[..at].chars().next_back()) && !word(text[end..].chars().next()) {
-            out.push_str(&text[done..at]);
-            out.push_str(to);
-            done = end;
+    let waited = format!(" didn't appear in {from} within ");
+    if let Some(at) = text.rfind(&waited) {
+        let rest = &text[at + waited.len()..];
+        let secs = rest.strip_suffix(" seconds");
+        if secs.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
+            return format!("{} didn't appear in {to} within {rest}", &text[..at]);
         }
     }
-    out.push_str(&text[done..]);
-    out
+    let closing = "the person was asked to confirm closing ";
+    if text.strip_prefix(closing) == Some(from) {
+        return format!("{closing}{to}");
+    }
+    match text.strip_prefix(from) {
+        Some(rest) if rest.starts_with([' ', '\'']) => format!("{to}{rest}"),
+        _ => text.to_string(),
+    }
 }
 
 /// Phone access: how it is switched, and while it serves, where.
@@ -6597,6 +6604,66 @@ mod tests {
         // Once detached, the first app is asked nothing more.
         assert!(plain::first_message(&first, Duration::from_millis(100)).is_none());
         for (connection, task) in [(first, first_task), (second, second_task), (cli, cli_task)] {
+            drop(connection);
+            task.join().unwrap();
+        }
+        process.shutdown(STOP_GRACE);
+    }
+
+    /// An app's error names the handle where it names the pane, and only
+    /// there: the agent's own text it echoes stays as the agent wrote it,
+    /// even when it reads like the app's id.
+    #[cfg(unix)]
+    #[test]
+    fn a_pane_error_names_the_handle_only_where_it_names_the_pane() {
+        let server = test_server("pane-renamed", None);
+        let process = quiet_session(&server, "s1", "tok");
+        let (app, app_number, app_task) = joined(&server, Via::Local);
+        let (cli, _, cli_task) = joined(&server, Via::Local);
+        attached(&server, app_number, "s1", true, Instant::now());
+        let handle = handle(&server, "s1", app_number, "p3");
+        assert_eq!(handle, "p1");
+        let refused = |op: PaneOp, error: &str| {
+            cli.send(&wire::pane("cli", "s1", "tok", &op)).unwrap();
+            let request = plain::first_message(&app, HELLO_DEADLINE).unwrap();
+            app.send(&wire::pane_result(
+                request["id"].as_str().unwrap(),
+                &Err(error.into()),
+            ))
+            .unwrap();
+            plain::first_message(&cli, HELLO_DEADLINE).unwrap()["message"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let wait = |text: &str| PaneOp::Wait {
+            pane: handle.clone(),
+            text: text.into(),
+            timeout_secs: 1,
+        };
+        assert_eq!(
+            refused(wait("p3"), "p3 didn't appear in p3 within 1 seconds"),
+            "p3 didn't appear in p1 within 1 seconds"
+        );
+        assert_eq!(
+            refused(
+                wait("x in p3 within 1"),
+                "x in p3 within 1 didn't appear in p3 within 1 seconds"
+            ),
+            "x in p3 within 1 didn't appear in p1 within 1 seconds"
+        );
+        let close = PaneOp::Close {
+            pane: handle.clone(),
+        };
+        assert_eq!(
+            refused(close.clone(), "the person was asked to confirm closing p3"),
+            "the person was asked to confirm closing p1"
+        );
+        assert_eq!(
+            refused(close, "p3's terminal didn't end: p3"),
+            "p1's terminal didn't end: p3"
+        );
+        for (connection, task) in [(app, app_task), (cli, cli_task)] {
             drop(connection);
             task.join().unwrap();
         }
