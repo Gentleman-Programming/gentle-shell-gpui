@@ -37,7 +37,7 @@
 //! (`--web`, or `web` from this machine), serves the phone on loopback
 //! ([`crate::web`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::TcpListener;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -592,8 +592,100 @@ struct Server {
     _ownership: Option<Arc<std::fs::File>>,
 }
 
-/// A `pane_request`'s client number and where its outcome goes.
-type PaneWait = (u64, mpsc::Sender<Result<Value, String>>);
+/// A `pane_request` waiting for its `pane_result`.
+struct PaneWait {
+    /// The client it was sent to: only it may answer.
+    asked: u64,
+    /// The session whose agent asked, and that agent's generation: once
+    /// another agent replaces it, the request ends ([`AGENT_RESTARTED`]).
+    session: String,
+    generation: u64,
+    /// Where its outcome goes.
+    outcome: mpsc::Sender<Result<Value, String>>,
+}
+
+/// Why a pane request ended when the agent that asked was replaced or put
+/// to sleep before the app answered.
+const AGENT_RESTARTED: &str = "the agent restarted; nothing was opened or typed";
+
+/// Why an op naming pane handle `handle` is refused: no such handle, its
+/// pane closed, or the app attachment that listed it is gone.
+fn stale_pane(handle: &str) -> String {
+    format!("{handle} is no longer valid: run gentle-pane list again")
+}
+
+/// The pane `op` names, if any.
+fn pane_of(op: &PaneOp) -> Option<&str> {
+    match op {
+        PaneOp::Read { pane, .. }
+        | PaneOp::Wait { pane, .. }
+        | PaneOp::Run { pane, .. }
+        | PaneOp::Keys { pane, .. }
+        | PaneOp::Close { pane } => Some(pane),
+        PaneOp::Split(_) | PaneOp::List => None,
+    }
+}
+
+/// The pane `op` names, to write another id in.
+fn named_pane(op: &mut PaneOp) -> Option<&mut String> {
+    match op {
+        PaneOp::Read { pane, .. }
+        | PaneOp::Wait { pane, .. }
+        | PaneOp::Run { pane, .. }
+        | PaneOp::Keys { pane, .. }
+        | PaneOp::Close { pane } => Some(pane),
+        PaneOp::Split(_) | PaneOp::List => None,
+    }
+}
+
+/// The pane ids a session's agent was given (`p<k>`, by `split` and
+/// `list`): each names one pane of the app that answered, by that app's
+/// own id, through the attachment it was asked on. Numbers are never
+/// reused.
+#[derive(Default)]
+struct PaneHandles {
+    last: u64,
+    bound: HashMap<String, PaneHandle>,
+}
+
+/// What a pane handle names: client `client`'s attachment `attachment`
+/// (to the session) and, in that app, pane `pane`.
+#[derive(Clone, PartialEq)]
+struct PaneHandle {
+    client: u64,
+    attachment: u64,
+    pane: String,
+}
+
+impl PaneHandles {
+    /// The handle for `bound`: the one it already has, or a new one.
+    fn issue(&mut self, bound: PaneHandle) -> String {
+        if let Some((handle, _)) = self.bound.iter().find(|(_, b)| **b == bound) {
+            return handle.clone();
+        }
+        self.last += 1;
+        let handle = format!("p{}", self.last);
+        self.bound.insert(handle.clone(), bound);
+        handle
+    }
+}
+
+/// `text` with every whole word `from` (a pane id) written `to`.
+fn renamed_pane(text: &str, from: &str, to: &str) -> String {
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    let mut out = String::with_capacity(text.len());
+    let mut done = 0;
+    for (at, _) in text.match_indices(from) {
+        let end = at + from.len();
+        if !word(text[..at].chars().next_back()) && !word(text[end..].chars().next()) {
+            out.push_str(&text[done..at]);
+            out.push_str(to);
+            done = end;
+        }
+    }
+    out.push_str(&text[done..]);
+    out
+}
 
 /// Phone access: how it is switched, and while it serves, where.
 struct Web {
@@ -798,6 +890,8 @@ struct Session {
     /// What its agent proves it is with when it asks for the panes of the
     /// tab that shows it (`GENTLE_SHELL_PANE_TOKEN`); kept across restarts.
     pane_token: String,
+    /// The pane ids its agent was given, and what each names.
+    pane_handles: PaneHandles,
     /// The large images of the history last sent to a client, which it
     /// fetches by reference ([`Images`]).
     images: Images,
@@ -1522,6 +1616,7 @@ impl Server {
             restored: false,
             named: false,
             pane_token,
+            pane_handles: PaneHandles::default(),
             images: Images::default(),
             image_file: Arc::default(),
         });
@@ -1832,7 +1927,7 @@ impl Server {
         self.panes
             .lock()
             .unwrap()
-            .retain(|_, (asked, _)| *asked != number);
+            .retain(|_, wait| wait.asked != number);
     }
 
     /// Listen for paired devices as `setting` says (saved), or as the saved
@@ -2264,11 +2359,11 @@ impl Server {
             return;
         };
         let mut panes = self.panes.lock().unwrap();
-        if !panes.get(id).is_some_and(|(asked, _)| *asked == number) {
+        if !panes.get(id).is_some_and(|wait| wait.asked == number) {
             return;
         }
-        if let Some((_, wait)) = panes.remove(id) {
-            let _ = wait.send(Err(
+        if let Some(wait) = panes.remove(id) {
+            let _ = wait.outcome.send(Err(
                 "the app sent an answer this server can't read (update Gentle Shell Desktop)"
                     .into(),
             ));
@@ -2687,11 +2782,11 @@ impl Server {
             DeviceMessage::PaneResult { id, outcome } => {
                 // Answered only by the client it was sent to.
                 let mut panes = self.panes.lock().unwrap();
-                if !panes.get(&id).is_some_and(|(asked, _)| *asked == number) {
+                if !panes.get(&id).is_some_and(|wait| wait.asked == number) {
                     return Err("there is no such pane request".into());
                 }
-                if let Some((_, wait)) = panes.remove(&id) {
-                    let _ = wait.send(outcome);
+                if let Some(wait) = panes.remove(&id) {
+                    let _ = wait.outcome.send(outcome);
                 }
                 Ok(None)
             }
@@ -3259,8 +3354,11 @@ impl Server {
     /// Ask the client attached to `session` with `panes` that used it last
     /// to do `op` on the panes of the tab showing it, when `token` is the
     /// session's; client `number` is answered `pane_done` (the client's
-    /// answer as it sent it) or `error` under `id` once that client
-    /// answers, leaves, or the op's wait ([`wire::pane_wait`]) passes.
+    /// answer, its pane ids written as the session's handles) or `error`
+    /// under `id` once that client answers, leaves, or the op's wait
+    /// ([`wire::pane_wait`]) passes. An op that names a pane handle goes
+    /// only to the attachment that listed it, by that app's own id, and is
+    /// refused when that attachment is gone or the handle is unknown.
     fn pane(
         self: &Arc<Self>,
         number: u64,
@@ -3272,33 +3370,73 @@ impl Server {
         use subtle::ConstantTimeEq as _;
         let host_id = format!("pane-{}", self.next());
         let (outcome, waiting) = mpsc::channel();
-        let chosen = {
+        let mut asked_op = op.clone();
+        let (chosen, attachment, handle) = {
             let mut state = self.state.lock().unwrap();
             let found = state.session(session).ok_or(NO_SESSION)?;
             if !bool::from(found.pane_token.as_bytes().ct_eq(token.as_bytes())) {
                 return Err("this session's pane token doesn't match".into());
             }
-            let chosen = state
-                .clients
-                .iter()
-                .filter(|client| client.via.runs_programs())
-                .filter_map(|client| {
-                    let attachment = client
-                        .attached
-                        .iter()
-                        .find(|a| a.session == session && a.panes)?;
-                    Some((attachment.used, client))
-                })
-                .max_by_key(|(used, _)| *used)
-                .map(|(_, client)| client)
-                .ok_or("no Gentle Shell Desktop is showing this session")?;
+            let generation = found.generation;
+            let handle = pane_of(&op).map(str::to_string);
+            let (chosen, attachment) = match &handle {
+                // Only the attachment that listed it, still there.
+                Some(handle) => {
+                    let bound = found.pane_handles.bound.get(handle).cloned();
+                    let chosen = bound.as_ref().and_then(|bound| {
+                        let client = state.clients.iter().find(|client| {
+                            client.number == bound.client && client.via.runs_programs()
+                        })?;
+                        client
+                            .attached
+                            .iter()
+                            .any(|a| {
+                                a.number == bound.attachment && a.session == session && a.panes
+                            })
+                            .then_some(client)
+                    });
+                    let (Some(bound), Some(chosen)) = (bound, chosen) else {
+                        if let Some(found) = state.session(session) {
+                            found.pane_handles.bound.remove(handle);
+                        }
+                        return Err(stale_pane(handle));
+                    };
+                    if let Some(pane) = named_pane(&mut asked_op) {
+                        *pane = bound.pane;
+                    }
+                    (chosen, bound.attachment)
+                }
+                None => state
+                    .clients
+                    .iter()
+                    .filter(|client| client.via.runs_programs())
+                    .filter_map(|client| {
+                        let attachment = client
+                            .attached
+                            .iter()
+                            .find(|a| a.session == session && a.panes)?;
+                        Some((attachment.used, client, attachment.number))
+                    })
+                    .max_by_key(|(used, ..)| *used)
+                    .map(|(_, client, attachment)| (client, attachment))
+                    .ok_or("no Gentle Shell Desktop is showing this session")?,
+            };
             // Registered before it is sent, and while the client is listed:
             // one leaving drops it (`serve_client`).
-            self.panes
-                .lock()
-                .unwrap()
-                .insert(host_id.clone(), (chosen.number, outcome));
-            chosen.connection.clone()
+            self.panes.lock().unwrap().insert(
+                host_id.clone(),
+                PaneWait {
+                    asked: chosen.number,
+                    session: session.to_string(),
+                    generation,
+                    outcome,
+                },
+            );
+            (
+                chosen.connection.clone(),
+                (chosen.number, attachment),
+                handle,
+            )
         };
         // Its waiter first: a request the app got always has one.
         let server = self.clone();
@@ -3306,17 +3444,26 @@ impl Server {
         let app = chosen.clone();
         let timeout = (self.pane_wait)(&op);
         let said = wire::pane_wait(&op).as_secs();
+        let session_id = session.to_string();
+        let app_pane = pane_of(&asked_op).map(str::to_string);
         let spawned = self.answer_apart(number, "pane", move |_| {
             let outcome = waiting.recv_timeout(timeout);
             server.panes.lock().unwrap().remove(&wait);
             // No answer counts any more: the app drops what it still opens
             // for it. One that left (or an old app) hears nothing.
-            if outcome.is_err() {
+            if outcome.is_err() || matches!(&outcome, Ok(Err(why)) if why == AGENT_RESTARTED) {
                 let _ = app.send(&wire::pane_cancel(&wait));
             }
+            let named = handle.as_deref().zip(app_pane.as_deref());
             let reason = match outcome {
-                Ok(Ok(ok)) => return wire::pane_done(&id, &ok),
-                Ok(Err(reason)) => reason,
+                Ok(Ok(ok)) => {
+                    let ok = server.pane_answered(&session_id, attachment, &op, named, ok);
+                    return wire::pane_done(&id, &ok);
+                }
+                Ok(Err(reason)) => match named {
+                    Some((handle, pane)) => server.pane_refused(&session_id, handle, pane, &reason),
+                    None => reason,
+                },
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     format!("the app didn't answer within {said} seconds")
                 }
@@ -3336,12 +3483,105 @@ impl Server {
         }
         // Sent with the state free: a slow client holds up no one else.
         // Not sent, its waiter answers why, once.
-        if let Err(error) = chosen.send(&wire::pane_request(&host_id, session, &op))
-            && let Some((_, wait)) = self.panes.lock().unwrap().remove(&host_id)
+        if let Err(error) = chosen.send(&wire::pane_request(&host_id, session, &asked_op))
+            && let Some(wait) = self.panes.lock().unwrap().remove(&host_id)
         {
-            let _ = wait.send(Err(format!("could not ask the app: {error:#}")));
+            let _ = wait
+                .outcome
+                .send(Err(format!("could not ask the app: {error:#}")));
         }
         Ok(())
+    }
+
+    /// The app's `ok` for `op` on `session`, asked of client attachment
+    /// `(client, attachment)`, with the pane ids it gives written as the
+    /// session's handles (issued for that attachment); a `close` of handle
+    /// `named.0` forgets it.
+    fn pane_answered(
+        &self,
+        session: &str,
+        (client, attachment): (u64, u64),
+        op: &PaneOp,
+        named: Option<(&str, &str)>,
+        mut ok: Value,
+    ) -> Value {
+        let mut state = self.state.lock().unwrap();
+        // Handles of attachments gone name nothing any more.
+        let live: HashSet<(u64, u64)> = state
+            .clients
+            .iter()
+            .flat_map(|c| {
+                c.attached
+                    .iter()
+                    .filter(|a| a.session == session)
+                    .map(move |a| (c.number, a.number))
+            })
+            .collect();
+        let Some(found) = state.session(session) else {
+            return ok;
+        };
+        let handles = &mut found.pane_handles;
+        handles
+            .bound
+            .retain(|_, b| live.contains(&(b.client, b.attachment)));
+        let mut issue = |id: Option<&mut Value>| {
+            if let Some(id) = id
+                && let Some(pane) = id.as_str()
+            {
+                *id = Value::String(handles.issue(PaneHandle {
+                    client,
+                    attachment,
+                    pane: pane.to_string(),
+                }));
+            }
+        };
+        match op {
+            PaneOp::Split(_) => issue(ok.get_mut("pane")),
+            PaneOp::List => {
+                if let Some(panes) = ok.get_mut("panes").and_then(Value::as_array_mut) {
+                    for pane in panes {
+                        issue(pane.get_mut("id"));
+                    }
+                }
+            }
+            PaneOp::Close { .. } => {
+                if let Some((handle, _)) = named {
+                    handles.bound.remove(handle);
+                }
+            }
+            PaneOp::Read { .. }
+            | PaneOp::Wait { .. }
+            | PaneOp::Run { .. }
+            | PaneOp::Keys { .. } => {}
+        }
+        ok
+    }
+
+    /// Why the app refused an op on handle `handle` (its pane `pane`), as
+    /// the agent knows it: a pane it doesn't have any more is a handle no
+    /// longer valid, forgotten; otherwise its reason naming the handle.
+    fn pane_refused(&self, session: &str, handle: &str, pane: &str, reason: &str) -> String {
+        if reason == format!("no pane {pane} in this tab") {
+            if let Some(found) = self.state.lock().unwrap().session(session) {
+                found.pane_handles.bound.remove(handle);
+            }
+            return stale_pane(handle);
+        }
+        renamed_pane(reason, pane, handle)
+    }
+
+    /// Session `id`'s agent was replaced or put to sleep, its generation
+    /// now `generation`: each pane request an earlier agent made ends at
+    /// once ([`AGENT_RESTARTED`]), and its waiter tells the app asked to
+    /// drop it (`pane_cancel`).
+    fn end_pane_requests(&self, id: &str, generation: u64) {
+        self.panes.lock().unwrap().retain(|_, wait| {
+            if wait.session != id || wait.generation == generation {
+                return true;
+            }
+            let _ = wait.outcome.send(Err(AGENT_RESTARTED.into()));
+            false
+        });
     }
 
     /// The lock that orders starting session `id`'s agent again with putting
@@ -3465,6 +3705,7 @@ impl Server {
         state.announce();
         drop(state);
         eprintln!("session {id}: woken");
+        self.end_pane_requests(id, generation);
         self.follow_later(id, generation, incoming)?;
         self.remember_file_later(id);
         // Their client never detached, so it gets what the new agent says
@@ -3665,6 +3906,7 @@ impl Server {
                 // The exit of the agent it just lost is neither its failure
                 // nor its end: its follower is of a generation it left.
                 session.generation += 1;
+                self.end_pane_requests(id, session.generation);
                 session.work = Work::default();
                 // Asleep, it holds no images: a fetch reads them from its file.
                 session.images = Images::default();
@@ -4108,6 +4350,7 @@ impl Server {
                 restored: start.restored,
                 named: false,
                 pane_token,
+                pane_handles: PaneHandles::default(),
                 images: Images::default(),
                 image_file: Arc::default(),
             });
@@ -4189,6 +4432,7 @@ impl Server {
             // Restarted: a close waiting to stop it is undone.
             session.closed = None;
             session.generation += 1;
+            self.end_pane_requests(id, session.generation);
             session.work = Work::default();
             let launch = if bot.is_some() {
                 None
@@ -5776,6 +6020,7 @@ mod tests {
             restored: false,
             named: false,
             pane_token: token.into(),
+            pane_handles: PaneHandles::default(),
             images: Images::default(),
             image_file: Arc::default(),
         });
@@ -5801,6 +6046,23 @@ mod tests {
             panes,
             used,
         });
+    }
+
+    /// The handle session `session`'s agent was given for pane `pane` of
+    /// the app that is client `number`, as a `list` from it would issue.
+    #[cfg(unix)]
+    fn handle(server: &Server, session: &str, number: u64, pane: &str) -> String {
+        let mut state = server.state.lock().unwrap();
+        let attachment = state.client(number).unwrap().attached[0].number;
+        state
+            .session(session)
+            .unwrap()
+            .pane_handles
+            .issue(PaneHandle {
+                client: number,
+                attachment,
+                pane: pane.into(),
+            })
     }
 
     /// A terminal `split` for session `s1` with `token`.
@@ -5974,9 +6236,10 @@ mod tests {
         latest
             .send(&wire::pane_result(&id, &Ok(opened.clone())))
             .unwrap();
+        // Its pane id, as the session's first handle.
         assert_eq!(
             plain::first_message(&cli, HELLO_DEADLINE).unwrap(),
-            wire::pane_done("cli", &opened)
+            wire::pane_done("cli", &json!({"pane": "p1", "direction": "right"}))
         );
         // Answered once.
         latest
@@ -6020,8 +6283,8 @@ mod tests {
         process.shutdown(STOP_GRACE);
     }
 
-    /// Every op goes as a split does, to the app that used the session
-    /// last, and the command gets the app's answer as it sent it.
+    /// An op naming a pane goes to the app that listed it, by that app's
+    /// own id, and the command gets the app's answer as it sent it.
     #[cfg(unix)]
     #[test]
     fn every_pane_op_goes_to_the_app_and_back_as_it_answered() {
@@ -6031,7 +6294,7 @@ mod tests {
         let (cli, _, cli_task) = joined(&server, Via::Local);
         attached(&server, app_number, "s1", true, Instant::now());
         let read = PaneOp::Read {
-            pane: "p3".into(),
+            pane: handle(&server, "s1", app_number, "p3"),
             lines: 20,
         };
         cli.send(&wire::pane("cli", "s1", "tok", &read)).unwrap();
@@ -6075,7 +6338,7 @@ mod tests {
         let (cli, _, cli_task) = joined(&server, Via::Local);
         attached(&server, app_number, "s1", true, Instant::now());
         let read = PaneOp::Read {
-            pane: "p3".into(),
+            pane: handle(&server, "s1", app_number, "p3"),
             lines: 20,
         };
         cli.send(&wire::pane("cli", "s1", "tok", &read)).unwrap();
@@ -6125,7 +6388,7 @@ mod tests {
         let (cli, _, cli_task) = joined(&server, Via::Local);
         attached(&server, app_number, "s1", true, Instant::now());
         let wait = PaneOp::Wait {
-            pane: "p3".into(),
+            pane: handle(&server, "s1", app_number, "p3"),
             text: "ready".into(),
             timeout_secs: 30,
         };
@@ -6141,6 +6404,146 @@ mod tests {
         );
         assert!(server.panes.lock().unwrap().is_empty());
         for (connection, task) in [(app, app_task), (cli, cli_task)] {
+            drop(connection);
+            task.join().unwrap();
+        }
+        process.shutdown(STOP_GRACE);
+    }
+
+    /// The pane ids an agent gets are the server's handles, each bound to
+    /// the app (and attachment) that listed the pane: an op naming one goes
+    /// to that app even after another used the session, and a handle whose
+    /// app detached, or whose pane closed, is refused without asking
+    /// anyone. Another app's panes get new handles, though their own ids
+    /// overlap the first app's; its errors name the handle.
+    #[cfg(unix)]
+    #[test]
+    fn pane_handles_stay_with_the_app_that_issued_them() {
+        let server = test_server("pane-handles", None);
+        let process = quiet_session(&server, "s1", "tok");
+        let (first, first_number, first_task) = joined(&server, Via::Local);
+        let (second, second_number, second_task) = joined(&server, Via::Local);
+        let (cli, _, cli_task) = joined(&server, Via::Local);
+        let now = Instant::now();
+        attached(&server, second_number, "s1", true, now);
+        attached(
+            &server,
+            first_number,
+            "s1",
+            true,
+            now + Duration::from_secs(1),
+        );
+        let ask = |op: PaneOp| cli.send(&wire::pane("cli", "s1", "tok", &op)).unwrap();
+        // `app` is asked `op` and answers `outcome`; what the command hears.
+        let answered = |app: &Connection, op: Value, outcome: Result<Value, String>| {
+            let request = plain::first_message(app, HELLO_DEADLINE).unwrap();
+            assert_eq!(
+                (&request["type"], &request["op"]),
+                (&json!("pane_request"), &op),
+                "{request}"
+            );
+            app.send(&wire::pane_result(
+                request["id"].as_str().unwrap(),
+                &outcome,
+            ))
+            .unwrap();
+            plain::first_message(&cli, HELLO_DEADLINE).unwrap()
+        };
+        let refused = |handle: &str| {
+            json!({"type": "error", "id": "cli", "session": "s1",
+                "message": format!("{handle} is no longer valid: run gentle-pane list again")})
+        };
+        let read = |pane: &str| PaneOp::Read {
+            pane: pane.into(),
+            lines: 5,
+        };
+        let pane = |id: &str| {
+            json!({"id": id, "kind": "terminal", "machine": "this computer",
+                "cwd": "/w", "self": false})
+        };
+
+        ask(PaneOp::List);
+        assert_eq!(
+            answered(
+                &first,
+                json!({"op": "list"}),
+                Ok(json!({"panes": [pane("p3"), pane("p4")]}))
+            ),
+            wire::pane_done("cli", &json!({"panes": [pane("p1"), pane("p2")]}))
+        );
+        // The second app uses the session last now.
+        {
+            let mut state = server.state.lock().unwrap();
+            state.client(second_number).unwrap().attached[0].used = now + Duration::from_secs(9);
+        }
+        ask(PaneOp::Close { pane: "p2".into() });
+        assert_eq!(
+            answered(&first, json!({"op": "close", "pane": "p4"}), Ok(json!({}))),
+            wire::pane_done("cli", &json!({}))
+        );
+        // Closed, its handle is gone.
+        ask(read("p2"));
+        assert_eq!(
+            plain::first_message(&cli, HELLO_DEADLINE).unwrap(),
+            refused("p2")
+        );
+        first
+            .send(&json!({"type": "detach", "session": "s1"}))
+            .unwrap();
+        assert_eq!(
+            plain::first_message(&first, HELLO_DEADLINE).unwrap()["type"],
+            "detached"
+        );
+        ask(read("p1"));
+        assert_eq!(
+            plain::first_message(&cli, HELLO_DEADLINE).unwrap(),
+            refused("p1")
+        );
+        ask(read("p9"));
+        assert_eq!(
+            plain::first_message(&cli, HELLO_DEADLINE).unwrap(),
+            refused("p9")
+        );
+
+        // The second app's own ids overlap the first's: new handles. The
+        // first thing it is asked is this list: no refused op reached it.
+        ask(PaneOp::List);
+        assert_eq!(
+            answered(
+                &second,
+                json!({"op": "list"}),
+                Ok(json!({"panes": [pane("p1"), pane("p4")]}))
+            ),
+            wire::pane_done("cli", &json!({"panes": [pane("p3"), pane("p4")]}))
+        );
+        ask(read("p3"));
+        assert_eq!(
+            answered(
+                &second,
+                json!({"op": "read", "pane": "p1", "lines": 5}),
+                Err("p1 is not a terminal".into())
+            ),
+            json!({"type": "error", "id": "cli", "message": "p3 is not a terminal"})
+        );
+        // A pane the person closed is a handle no longer valid.
+        ask(read("p4"));
+        assert_eq!(
+            answered(
+                &second,
+                json!({"op": "read", "pane": "p4", "lines": 5}),
+                Err("no pane p4 in this tab".into())
+            )["message"],
+            refused("p4")["message"]
+        );
+        ask(read("p4"));
+        assert_eq!(
+            plain::first_message(&cli, HELLO_DEADLINE).unwrap(),
+            refused("p4")
+        );
+        assert!(server.panes.lock().unwrap().is_empty());
+        // Once detached, the first app is asked nothing more.
+        assert!(plain::first_message(&first, Duration::from_millis(100)).is_none());
+        for (connection, task) in [(first, first_task), (second, second_task), (cli, cli_task)] {
             drop(connection);
             task.join().unwrap();
         }

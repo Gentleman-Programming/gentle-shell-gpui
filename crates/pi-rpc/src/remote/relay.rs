@@ -211,7 +211,17 @@
 //!   given. The host sends `pane_request` to the client attached with
 //!   `panes` that used the session last and answers `pane_done` with the
 //!   device's `id`, or `error` when none is attached, it refuses or it
-//!   doesn't answer in [`pane_wait`].
+//!   doesn't answer in [`pane_wait`]. The pane ids a `pane` names and
+//!   `pane_done` gives are the host's handles, not the app's: each is
+//!   bound to the attachment (client and attach) whose `split` or `list`
+//!   gave it and to that app's own id. An op naming one goes only to that
+//!   attachment, with the app's id, even when another used the session
+//!   later; one that is unknown, closed (by `close`, or the app answers
+//!   that its pane is gone), or whose attachment detached or left is
+//!   refused (`<id> is no longer valid: run gentle-pane list again`) and
+//!   no client is asked. A pending `pane` ends with `error` (`the agent
+//!   restarted; nothing was opened or typed`) once the session's agent is
+//!   replaced or put to sleep.
 //! - `{"type":"pane_result","id":"…","ok":{…}}` (or `"error":"…"`): a
 //!   client's answer to `pane_request` `id`: what it did, by op: split
 //!   `{"pane":"p7","direction":"right"}` (`right`, `down`, or `tab` when it
@@ -290,11 +300,13 @@
 //! - `{"type":"pane_request","id":"…","session":"…","op":{…}}`: to the
 //!   one client chosen for a `pane`; it answers `pane_result`.
 //! - `{"type":"pane_done","id":"…","ok":{…}}`: the client did what `pane`
-//!   `id` asked; `ok` is its `pane_result`'s, as it sent it.
+//!   `id` asked; `ok` is its `pane_result`'s, its pane ids (split's
+//!   `pane`, list's `panes[].id`) written as the host's handles.
 //! - `{"type":"pane_cancel","id":"…"}`: to the client asked `pane_request`
 //!   `id` once the host stopped waiting for its answer (it took too long,
-//!   or the host stops): a pane it opens for it isn't shown. A client that
-//!   doesn't know it ignores it.
+//!   the agent that asked was replaced or put to sleep, or the host
+//!   stops): a pane it opens for it isn't shown. A client that doesn't
+//!   know it ignores it.
 //! - `{"type":"error","message":"…"}`, with the `session` and `id` of the
 //!   message it refuses when it has them; nothing changed. An `attach`
 //!   refused because its backend stopped may also carry the same optional
