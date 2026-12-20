@@ -2217,9 +2217,16 @@ pub(super) mod tests {
             workspace.update(cx, |ws, cx| ws.rename_tab_from_menu(1, 21, window, cx))
         });
         draw(&mut cx);
-        assert!(
-            cx.debug_bounds("compact-tab-rename").is_some(),
-            "the field is on screen"
+        let field = cx
+            .debug_bounds("compact-tab-rename")
+            .expect("the field is on screen");
+        let panel = cx
+            .debug_bounds("sidebar-adjacent-body")
+            .expect("the agent panel is on screen");
+        assert_eq!(
+            field.left(),
+            panel.left() - px(super::super::responsive::ROW_GAP / 2.),
+            "the field starts in the middle of the gap before the agent panel"
         );
         type_new_name("Plan del sprint", &mut cx);
         workspace.read_with(&cx, |ws, cx| {

@@ -19,6 +19,39 @@ mod parts;
 pub use keys::bind_keys;
 pub(super) use keys::{TabList, TabListKind};
 
+/// How far right of a rail tile's left edge its floating rename field
+/// starts, so it begins in the middle of the gap between the rail and the
+/// agent panel: tiles are centered in the rail, so the rest of the tile and
+/// the rail's far margin add up to `(rail + tile) / 2`, then half the gap.
+const RAIL_FIELD_OFFSET: f32 =
+    (COMPACT_SIDEBAR_WIDTH + compact::TILE_WIDTH) / 2. + responsive::ROW_GAP / 2.;
+
+/// A rename field floating beside a rail tile, which has no room for it.
+/// The tile must be `relative`.
+fn rail_rename_float(selector: &'static str, field: impl IntoElement) -> impl IntoElement {
+    // Pinned to the tile's left edge (vertically centered on it): left to
+    // the tile's own `justify_center`, the wide field would start left of
+    // the window and get snapped to its margin.
+    h_flex().absolute().left_0().top_0().bottom_0().child(
+        deferred(
+            anchored().snap_to_window_with_margin(px(8.)).child(
+                h_flex()
+                    .debug_selector(move || selector.into())
+                    .occlude()
+                    .ml(rems(RAIL_FIELD_OFFSET / 16.))
+                    .w(rems(180. / 16.))
+                    .p_1()
+                    .rounded_md()
+                    .bg(ui::popover_bg())
+                    .border_1()
+                    .border_color(ui::border())
+                    .child(field),
+            ),
+        )
+        .with_priority(1),
+    )
+}
+
 /// One tab as the sidebar draws it.
 #[derive(Clone)]
 pub(super) struct TabEntry {
@@ -411,23 +444,10 @@ impl Workspace {
             })
             // The rail has no room for the field: it floats beside the tile.
             .when(compact && renaming, |d| {
-                d.child(
-                    deferred(
-                        anchored().snap_to_window_with_margin(px(8.)).child(
-                            h_flex()
-                                .occlude()
-                                .ml(rems(32. / 16.))
-                                .w(rems(180. / 16.))
-                                .p_1()
-                                .rounded_md()
-                                .bg(ui::popover_bg())
-                                .border_1()
-                                .border_color(ui::border())
-                                .child(self.group_rename_input(cx)),
-                        ),
-                    )
-                    .with_priority(1),
-                )
+                d.child(rail_rename_float(
+                    "compact-group-rename",
+                    self.group_rename_input(cx),
+                ))
             })
             .drag_over::<WorkspaceDrag>(|style, _, _, _| style.bg(ui::petal().opacity(0.18)))
             .on_drop(cx.listener(move |this, drag: &WorkspaceDrag, window, cx| {

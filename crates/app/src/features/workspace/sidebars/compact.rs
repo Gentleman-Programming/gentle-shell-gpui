@@ -17,7 +17,7 @@ use crate::shared::language;
 // Tiles are smaller than the rail and centered in it, so the column keeps
 // a margin on each side and a badge on a tile's corner stays inside it.
 const RAIL_INSET: f32 = 2.;
-const TILE_WIDTH: f32 = 28.;
+pub(super) const TILE_WIDTH: f32 = 28.;
 const TILE_HEIGHT: f32 = 28.;
 const SESSION_HEIGHT: f32 = 24.;
 const GROUP_GAP: f32 = 6.;
@@ -336,24 +336,7 @@ impl Workspace {
                     // The rail has no room for the field: it floats beside
                     // the tile, as a project group's does.
                     .when_some(self.tab_rename_input(&tab, cx), |d, field| {
-                        d.child(
-                            deferred(
-                                anchored().snap_to_window_with_margin(px(8.)).child(
-                                    h_flex()
-                                        .debug_selector(|| "compact-tab-rename".into())
-                                        .occlude()
-                                        .ml(rems((TILE_WIDTH + 4.) / 16.))
-                                        .w(rems(180. / 16.))
-                                        .p_1()
-                                        .rounded_md()
-                                        .bg(ui::popover_bg())
-                                        .border_1()
-                                        .border_color(ui::border())
-                                        .child(field),
-                                ),
-                            )
-                            .with_priority(1),
-                        )
+                        d.child(rail_rename_float("compact-tab-rename", field))
                     });
                 list = list.child(self.tab_row_behavior(row, &tab, cx));
             }
