@@ -1058,9 +1058,14 @@ impl SessionView {
             if let Some(state) = this.report(result) {
                 let first_record = this.process().and_then(|p| p.first_record());
                 this.backend.startup.state_answered(first_record);
-                this.apply_state(&state);
-                this.state_answered_in(asked, &state);
-                this.session_file = state["sessionFile"].as_str().map(PathBuf::from);
+                // An answer that arrives after the tab moved on to another
+                // conversation names the one before: neither its state nor
+                // its file is this one's.
+                if asked == this.conversation {
+                    this.apply_state(&state);
+                    this.state_answered_in(asked, &state);
+                    this.session_file = state["sessionFile"].as_str().map(PathBuf::from);
+                }
             }
             // A name given while the agent wasn't up goes now, after the
             // conversation it names is the one shown.
@@ -1692,6 +1697,9 @@ impl SessionView {
                 && data["cancelled"] != true
             {
                 this.reset_conversation();
+                // The file is the new session's, which its state read names:
+                // never the one it replaced, should that read fail.
+                this.session_file = None;
                 this.reset_desktop_channel();
                 this.refresh_state(cx);
                 this.refresh_git(cx);

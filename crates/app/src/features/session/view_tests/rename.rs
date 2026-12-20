@@ -586,3 +586,76 @@ fn a_lost_rename_waits_while_the_connection_is_down(cx: &mut TestAppContext) {
     snapshot_again(&mut played, &view, cx);
     assert_eq!(renames(&played), ["Plan", "Plan"]);
 }
+
+/// The session file the tab would resume on a restart.
+fn file(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> Option<PathBuf> {
+    view.read_with(cx, |view, _| view.session_file())
+}
+
+/// `/new` replaces A's session: when B's own state read fails, the tab
+/// doesn't keep A's file, which a restart would reopen in B's place.
+#[gpui_kit::test]
+fn a_new_session_whose_state_read_fails_does_not_keep_the_old_file(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+    view.update(cx, |view, _| {
+        view.session_file = Some(PathBuf::from("a.jsonl"))
+    });
+    view.update_in(cx, |view, window, cx| view.new_session(window, cx));
+    played.settle(&view, cx);
+    answer(
+        &mut played,
+        &view,
+        cx,
+        "new_session",
+        json!({"type": "response", "command": "new_session", "success": true,
+               "data": {"cancelled": false}}),
+    );
+    answer(
+        &mut played,
+        &view,
+        cx,
+        "get_state",
+        json!({"type": "response", "command": "get_state", "success": false,
+               "error": "no"}),
+    );
+    assert_eq!(file(&view, cx), None);
+}
+
+/// A state read sent in A and answered after the tab switched to B names A:
+/// neither A's file nor A's name becomes B's.
+#[gpui_kit::test]
+fn a_late_state_read_does_not_give_the_next_conversation_its_file_or_name(
+    cx: &mut TestAppContext,
+) {
+    let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+    view.update(cx, |view, cx| view.refresh_state(cx));
+    played.settle(&view, cx);
+    let late = played
+        .sent_of("request")
+        .iter()
+        .rev()
+        .find(|request| request["command"]["type"] == "get_state")
+        .and_then(|request| request["id"].as_str().map(str::to_string))
+        .expect("a get_state request");
+    view.update(cx, |view, cx| {
+        view.open_session(PathBuf::from("b.jsonl"), cx)
+    });
+    played.settle(&view, cx);
+    answer(
+        &mut played,
+        &view,
+        cx,
+        "switch_session",
+        json!({"type": "response", "command": "switch_session", "success": true,
+               "data": {"cancelled": false}}),
+    );
+    played.session.deliver(&wire::response(
+        SESSION,
+        &late,
+        json!({"type": "response", "command": "get_state", "success": true,
+               "data": {"sessionFile": "a.jsonl", "sessionName": "Plan A"}}),
+    ));
+    played.settle(&view, cx);
+    assert_eq!(file(&view, cx), Some(PathBuf::from("b.jsonl")));
+    assert_ne!(named(&view, cx).as_deref(), Some("Plan A"));
+}
