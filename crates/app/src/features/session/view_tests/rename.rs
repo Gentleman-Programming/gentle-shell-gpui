@@ -777,6 +777,46 @@ fn a_rename_during_a_switch_that_fails_stays_with_the_conversation_kept(cx: &mut
     assert_eq!(renames(&played).len(), 1, "sent once");
 }
 
+/// A name sent before the switch and taken while it is on its way named A,
+/// which the agent still held: a switch that fails keeps the tab on A, named.
+#[gpui_kit::test]
+fn a_rename_answered_during_a_switch_that_fails_names_the_conversation_kept(
+    cx: &mut TestAppContext,
+) {
+    let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+    view.update(cx, |view, cx| view.rename("Plan A".into(), cx));
+    played.settle(&view, cx);
+    assert_eq!(renames(&played), ["Plan A"]);
+    start_switch(&mut played, &view, cx);
+    answer(&mut played, &view, cx, "set_session_name", renamed());
+    answer(&mut played, &view, cx, "switch_session", switched(false));
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan A"));
+    assert_eq!(renames(&played), ["Plan A"], "sent once");
+}
+
+/// The same answer before a switch that succeeds: the name stays A's and B,
+/// which has none, shows none.
+#[gpui_kit::test]
+fn a_rename_answered_during_a_switch_never_names_the_conversation_switched_to(
+    cx: &mut TestAppContext,
+) {
+    let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+    view.update(cx, |view, cx| view.rename("Plan A".into(), cx));
+    played.settle(&view, cx);
+    start_switch(&mut played, &view, cx);
+    answer(&mut played, &view, cx, "set_session_name", renamed());
+    answer(&mut played, &view, cx, "switch_session", switched(true));
+    answer(
+        &mut played,
+        &view,
+        cx,
+        "get_state",
+        json!({"type": "response", "command": "get_state", "success": true, "data": {}}),
+    );
+    assert_eq!(named(&view, cx), None);
+    assert_eq!(renames(&played), ["Plan A"], "B is never renamed");
+}
+
 /// `/new`: the same wait, for the new session.
 #[gpui_kit::test]
 fn a_rename_during_a_new_session_goes_to_the_new_one(cx: &mut TestAppContext) {

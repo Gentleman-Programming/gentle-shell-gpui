@@ -1859,8 +1859,10 @@ impl SessionView {
             // one's still names the agent, hidden under the latest choice.
             this.pending_name.answered(conversation, generation);
             // The tab shows another conversation now: the answer, taken or
-            // refused, was about the one it named.
-            if this.conversation != conversation {
+            // refused, was about the one it named. While a switch is on its
+            // way that one is still shown, and kept should the switch fail
+            // (one that lands clears the name with the rest of its state).
+            if this.conversation != conversation && this.switching != Some(conversation) {
                 return;
             }
             if this.report(result).is_some() {
