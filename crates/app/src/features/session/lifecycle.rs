@@ -460,6 +460,17 @@ impl SessionView {
         self.backend.launching_session = None;
         self.history.clear();
         self.awaiting_workspace_snapshot = false;
+        // A switch asked of the backend before this one is never answered:
+        // the tab is still on the conversation it was leaving, counted
+        // again as that one. A name given meanwhile is its too when this
+        // start resumes it, as when a switch fails; one that asks for the
+        // switch again leaves the name waiting for where it goes.
+        if let Some(before) = self.switching.take() {
+            if self.backend.pending_session == self.session_file() {
+                self.pending_name.move_to(self.conversation, before);
+            }
+            self.conversation = before;
+        }
         self.reconnecting = false;
         self.backend.stderr.clear();
         #[cfg(test)]
@@ -778,9 +789,6 @@ impl SessionView {
         let Some(at) = self.remote.clone() else {
             return;
         };
-        // A switch asked of the attachment before this one is never
-        // answered (as in `workspace_linked`).
-        self.switching = None;
         self.reconnecting = false;
         self._io = Task::ready(());
         match crate::features::remote::follow(&at, cx) {

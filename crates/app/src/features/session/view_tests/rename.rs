@@ -826,15 +826,38 @@ fn a_rename_after_a_reload_during_a_switch_is_not_left_waiting(cx: &mut TestAppC
     start_switch(&mut played, &view, cx);
     view.update_in(cx, |view, window, cx| view.restart_backend(window, cx));
     played.settle(&view, cx);
+    // The test plays the host of the new attachment from here on.
+    played.session = view.read_with(cx, |view, _| match view.link() {
+        Some(Link::Remote(session)) => session,
+        _ => panic!("the tab is not following its session"),
+    });
+    played.reattach();
     view.update(cx, |view, cx| view.rename("Plan".into(), cx));
     played.settle(&view, cx);
-    // The new attachment sends through the machine's connection, which the
-    // test doesn't read: a name that was sent is one no longer waiting.
-    let waiting = view.update(cx, |view, _| {
-        let conversation = view.conversation();
-        view.pending_name.take_to_send(conversation)
-    });
-    assert_eq!(waiting, None, "still waiting for the abandoned switch");
+    assert_eq!(
+        renames(&played),
+        ["Plan"],
+        "not left waiting for the switch"
+    );
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan"));
+}
+
+/// The same restart with a name still on its way to A: the tab resumes A,
+/// counted as A again, so the name is still A's and shown.
+#[gpui_kit::test]
+fn a_name_on_its_way_when_a_restart_interrupts_a_switch_stays_with_the_conversation_resumed(
+    cx: &mut TestAppContext,
+) {
+    let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+    let before = view.read_with(cx, |view, _| view.conversation());
+    view.update(cx, |view, cx| view.rename("Plan A".into(), cx));
+    played.settle(&view, cx);
+    assert_eq!(renames(&played), ["Plan A"]);
+    start_switch(&mut played, &view, cx);
+    view.update_in(cx, |view, window, cx| view.restart_backend(window, cx));
+    played.settle(&view, cx);
+    assert_eq!(view.read_with(cx, |view, _| view.conversation()), before);
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan A"));
 }
 
 /// `/new`: the same wait, for the new session.
