@@ -229,6 +229,7 @@ impl Workspace {
                         list = list.child(
                             h_flex()
                                 .id(SharedString::from(format!("compact-pane-{tab_id}-{leaf}")))
+                                .debug_selector(move || format!("compact-pane-{tab_id}-{leaf}"))
                                 .role(Role::Tab)
                                 .aria_label(title)
                                 .aria_selected(selected)
@@ -264,6 +265,11 @@ impl Workspace {
                                     needs_you,
                                     cx.reduce_motion(),
                                 ))
+                                // Beside the tile of the pane being renamed,
+                                // as a single pane tab's is: only one matches.
+                                .when_some(self.pane_rename_input(index, pane, cx), |d, field| {
+                                    d.child(rail_rename_float("compact-tab-rename", field))
+                                })
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     if let Some(pane) = pane {
                                         this.reveal_pane(pane, window, cx);

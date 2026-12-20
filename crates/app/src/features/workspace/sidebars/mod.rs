@@ -677,10 +677,21 @@ impl Workspace {
         tab: &TabEntry,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        self.pane_rename_input(tab.space, tab.pane, cx)
+    }
+
+    /// The rename field of `pane` in workspace `space`, while it is the
+    /// pane being renamed: a split tab's rail tiles are one per pane.
+    pub(super) fn pane_rename_input(
+        &self,
+        space: usize,
+        pane: Option<PaneId>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let rename = self
             .renaming
             .as_ref()
-            .filter(|r| tab.space == self.current && Some(r.pane) == tab.pane)?;
+            .filter(|r| space == self.current && Some(r.pane) == pane)?;
         Some(
             div()
                 .flex_1()

@@ -2235,4 +2235,44 @@ pub(super) mod tests {
             assert_eq!(rows[0].title.as_ref(), "Plan del sprint");
         });
     }
+
+    /// A split tab has a rail tile per pane: the field being renamed
+    /// floats beside the tile of the pane it renames, and still takes the
+    /// name when the rail appears after Rename opened it.
+    #[gpui::test]
+    fn renaming_a_split_tab_keeps_its_field_in_the_icon_rail(cx: &mut TestAppContext) {
+        use crate::shared::pane::SplitAxis;
+
+        let (workspace, mut cx) = restored_agents(cx);
+        let renamed = cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let agent = Some((PaneKind::Agent, std::env::temp_dir()));
+                ws.split(SplitAxis::Horizontal, agent, false, window, cx);
+                ws.rename_tab_from_menu(0, 11, window, cx);
+                ws.focused_pane().unwrap()
+            })
+        });
+        draw(&mut cx);
+        workspace.read_with(&cx, |ws, _| {
+            assert_eq!(ws.spaces[0].tabs[0].state.leaves().len(), 2, "split");
+            assert_eq!(ws.renaming.as_ref().map(|r| r.pane), Some(renamed));
+        });
+        cx.update(|_, cx| workspace.update(cx, |ws, cx| ws.set_sidebar_compact(true, cx)));
+        draw(&mut cx);
+        let field = cx
+            .debug_bounds("compact-tab-rename")
+            .expect("the field is on screen");
+        let tile = cx
+            .debug_bounds("compact-pane-11-1")
+            .expect("the renamed pane's tile is on screen");
+        assert!(
+            field.top() < tile.bottom() && field.bottom() > tile.top(),
+            "the field floats beside the renamed pane's tile"
+        );
+        type_new_name("Plan del sprint", &mut cx);
+        workspace.read_with(&cx, |ws, _| {
+            assert!(ws.renaming.is_none(), "Enter closes the field");
+            assert_eq!(ws.pane_title(renamed).as_ref(), "Plan del sprint");
+        });
+    }
 }
