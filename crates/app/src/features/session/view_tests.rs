@@ -4929,6 +4929,61 @@ fn clicking_a_queued_message_edits_it_and_requeues_the_others(cx: &mut TestAppCo
     );
 }
 
+/// Alt+Up in the composer edits the first queued message, as clicking its
+/// row does: the others are queued again in their order and queue.
+#[cfg(unix)]
+#[gpui::test]
+fn alt_up_edits_the_first_queued_message(cx: &mut TestAppContext) {
+    let (view, cx) = running_tab_with_escape(cx);
+    cx.update(|_, cx| {
+        cx.bind_keys([gpui_kit::KeyBinding::new(
+            "alt-up",
+            super::EditQueued,
+            Some(super::CONTEXT),
+        )])
+    });
+    let backend = Backend::start(&view, cx);
+    let queue = json!({"steering": ["first", "second"], "followUp": ["later"]});
+    std::fs::write(backend.dir.join("queue.json"), queue.to_string()).unwrap();
+    let mut update = queue.clone();
+    update["type"] = "queue_update".into();
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch([pi_rpc::Incoming::Event(update)], window, cx);
+    });
+    assert!(drawn(cx, "queued-message-0"));
+
+    cx.simulate_keystrokes("alt-up");
+    cx.run_until_parked();
+    backend.settle(&view, cx, |read| {
+        read.iter().any(|kind| kind == "clear_queue")
+    });
+    // A second marker: what the answer sent is read by now too.
+    backend.settle(&view, cx, |_| true);
+    let commands = read_commands(&backend);
+    backend.stop(&view, cx);
+
+    let sent: Vec<_> = commands
+        .iter()
+        .filter(|c| {
+            matches!(
+                c["type"].as_str(),
+                Some("clear_queue" | "steer" | "follow_up")
+            )
+        })
+        .collect();
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert_eq!(sent[0]["type"], "clear_queue");
+    assert_eq!(sent[1]["type"], "steer");
+    assert_eq!(sent[1]["message"], "second");
+    assert_eq!(sent[2]["type"], "follow_up");
+    assert_eq!(sent[2]["message"], "later");
+    assert_eq!(composer_text(&view, cx), "first\n\ndraft");
+    assert!(
+        view.read_with(cx, |view, _| view.live.stopping.is_none()),
+        "no stop"
+    );
+}
+
 /// With `A, B` queued, edit `A` and press Enter on the draft before
 /// `clear_queue` answers; `also` runs in the same turn, before the answer.
 #[cfg(unix)]

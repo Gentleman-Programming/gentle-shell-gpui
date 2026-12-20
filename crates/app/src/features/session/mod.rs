@@ -63,7 +63,13 @@ actions!(
         ToggleVoice,
         DeleteToLineStart,
         DeleteToLineEnd,
-        ClearComposer
+        ClearComposer,
+        ScrollToStart,
+        ScrollToEnd,
+        PreviousPrompt,
+        NextPrompt,
+        ToggleThinking,
+        EditQueued
     ]
 );
 

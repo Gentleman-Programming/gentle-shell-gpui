@@ -1044,6 +1044,66 @@ impl SessionView {
         cx.notify();
     }
 
+    /// Ctrl+T: every thinking block opens if any is folded, else they all
+    /// fold. The blocks a click toggles one at a time, together.
+    pub(super) fn toggle_thinking(
+        &mut self,
+        _: &super::ToggleThinking,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use gentle_core::transcript::{Block, Item};
+        if !self.composer.focus_handle(cx).is_focused(window) {
+            cx.propagate();
+            return;
+        }
+        // Each block with whether it is live: a live thought reads along and
+        // a finished one folds, so one is open when its liveness and its
+        // key disagree (see the block's row).
+        let blocks: Vec<(usize, usize, bool)> = self
+            .transcript
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, item)| match item {
+                Item::Assistant { blocks, .. } => Some((ix, blocks)),
+                _ => None,
+            })
+            .flat_map(|(ix, blocks)| {
+                blocks
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(block_ix, block)| {
+                        matches!(block, Block::Thinking(_)).then_some((ix, block_ix))
+                    })
+            })
+            .map(|(ix, block_ix)| {
+                (
+                    ix,
+                    block_ix,
+                    self.live.thinking.contains_key(&(ix, block_ix)),
+                )
+            })
+            .collect();
+        let Some(&(first, _, _)) = blocks.first() else {
+            return;
+        };
+        let last = blocks[blocks.len() - 1].0;
+        let open_all = blocks.iter().any(|&(ix, block_ix, live)| {
+            live == self.expanded.contains(&fold_key(ix, block_ix, THINKING))
+        });
+        for (ix, block_ix, live) in blocks {
+            let key = fold_key(ix, block_ix, THINKING);
+            if live != open_all {
+                self.expanded.insert(key);
+            } else {
+                self.expanded.remove(&key);
+            }
+        }
+        self.list.remeasure_items(first..last + 1);
+        cx.notify();
+    }
+
     /// Fold or unfold the run of steps that starts at `start`.
     fn toggle_group(&mut self, start: usize, cx: &mut Context<Self>) {
         let key = group_key(start);
@@ -3187,6 +3247,12 @@ impl Render for SessionView {
             .on_action(cx.listener(Self::delete_to_line_start))
             .on_action(cx.listener(Self::delete_to_line_end))
             .on_action(cx.listener(Self::clear_composer))
+            .on_action(cx.listener(Self::scroll_to_start))
+            .on_action(cx.listener(Self::scroll_to_end))
+            .on_action(cx.listener(Self::previous_prompt))
+            .on_action(cx.listener(Self::next_prompt))
+            .on_action(cx.listener(Self::toggle_thinking))
+            .on_action(cx.listener(Self::edit_queued_first))
             .capture_action(cx.listener(Self::copy_selection))
             .capture_key_down(cx.listener(Self::on_dialog_key))
             .capture_key_up(cx.listener(Self::on_key_up))
