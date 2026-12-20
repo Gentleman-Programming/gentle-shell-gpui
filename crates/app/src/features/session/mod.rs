@@ -347,6 +347,10 @@ pub struct SessionView {
     pending_name: gentle_core::session_name::PendingName,
     session_file: Option<PathBuf>,
     fork_pending: bool,
+    /// A switch to another session (`switch_session`, `/new`, `/clone`) is
+    /// on its way, asked in this conversation: the agent still holds it, so
+    /// a name given meanwhile waits for the answer.
+    switching: Option<u64>,
     /// Which conversation the tab shows, counting each time another one
     /// replaces it on this backend (`/new`, `/clone`, switching to
     /// another session); a restart or resume on the same one keeps it.
@@ -659,6 +663,7 @@ impl SessionView {
             pending_name: Default::default(),
             session_file: None,
             fork_pending: false,
+            switching: None,
             conversation: 0,
             title: None,
             restored_title: None,

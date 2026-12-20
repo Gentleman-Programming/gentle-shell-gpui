@@ -1060,8 +1060,9 @@ impl SessionView {
                 this.backend.startup.state_answered(first_record);
                 // An answer that arrives after the tab moved on to another
                 // conversation names the one before: neither its state nor
-                // its file is this one's.
-                if asked == this.conversation {
+                // its file is this one's. While a switch is on its way, the
+                // one before is still shown (and kept should it fail).
+                if asked == this.conversation || this.switching == Some(asked) {
                     this.apply_state(&state);
                     this.state_answered_in(asked, &state);
                     this.session_file = state["sessionFile"].as_str().map(PathBuf::from);
@@ -1214,7 +1215,10 @@ impl SessionView {
             &mut self.remote_start,
             all.map(|messages| {
                 let count = start(messages);
-                (count, conversation_key(session, omitted, &messages[..count]))
+                (
+                    count,
+                    conversation_key(session, omitted, &messages[..count]),
+                )
             }),
         );
         // Another session than the one the tab knew, in the conversation it
@@ -1715,7 +1719,9 @@ impl SessionView {
         // it switches (the new session's startup notices) is the new one's.
         let before = self.conversation;
         self.conversation += 1;
+        self.start_switch(before);
         self.request(command, cx, move |this, result, cx| {
+            this.end_switch(before);
             if let Some(data) = this.report(result)
                 && data["cancelled"] != true
             {
@@ -1727,9 +1733,35 @@ impl SessionView {
                 this.refresh_state(cx);
                 this.refresh_git(cx);
             } else {
-                this.conversation = before;
+                this.switch_failed(before, cx);
             }
         });
+    }
+
+    /// A switch asked in conversation `before` is on its way (a request is
+    /// only sent with a link; one never answered is cleared by the next
+    /// link, `workspace_linked`).
+    fn start_switch(&mut self, before: u64) {
+        if self.link().is_some() {
+            self.switching = Some(before);
+        }
+    }
+
+    /// The switch asked in `before` was answered. A later switch still on
+    /// its way keeps waiting.
+    fn end_switch(&mut self, before: u64) {
+        if self.switching == Some(before) {
+            self.switching = None;
+        }
+    }
+
+    /// The switch asked in `before` failed or was cancelled: the tab stays
+    /// on that conversation, and a name given meanwhile (shown over it the
+    /// whole time) is its, sent now that the agent answered.
+    fn switch_failed(&mut self, before: u64, cx: &mut Context<Self>) {
+        self.pending_name.move_to(self.conversation, before);
+        self.conversation = before;
+        self.send_pending_name(cx);
     }
 
     /// RPC `switch_session` to a saved conversation.
@@ -1745,7 +1777,9 @@ impl SessionView {
             self.conversation += 1;
         }
         let command = json!({"type": "switch_session", "sessionPath": path});
+        self.start_switch(before);
         self.request(command, cx, move |this, result, cx| {
+            this.end_switch(before);
             let switched = this
                 .report(result)
                 .is_some_and(|data| data["cancelled"] != true);
@@ -1758,7 +1792,7 @@ impl SessionView {
                 this.reset_desktop_channel();
                 this.refresh_state(cx);
             } else {
-                this.conversation = before;
+                this.switch_failed(before, cx);
             }
         });
     }
@@ -1797,8 +1831,10 @@ impl SessionView {
     /// none is on its way.
     pub(super) fn send_pending_name(&mut self, cx: &mut Context<Self>) {
         // A server's agent takes requests once its snapshot is here
-        // (`apply_snapshot` sends it then).
-        if self.link().is_none() || self.awaiting_workspace_snapshot {
+        // (`apply_snapshot` sends it then). While a switch is on its way the
+        // agent still holds the session before: the name goes once it
+        // answers (the state read after it, or the failure).
+        if self.link().is_none() || self.awaiting_workspace_snapshot || self.switching.is_some() {
             return;
         }
         let conversation = self.conversation;

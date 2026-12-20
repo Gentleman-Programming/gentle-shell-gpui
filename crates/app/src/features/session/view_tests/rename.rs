@@ -624,9 +624,7 @@ fn a_new_session_whose_state_read_fails_does_not_keep_the_old_file(cx: &mut Test
 /// A state read sent in A and answered after the tab switched to B names A:
 /// neither A's file nor A's name becomes B's.
 #[gpui_kit::test]
-fn a_late_state_read_does_not_give_the_next_conversation_its_file_or_name(
-    cx: &mut TestAppContext,
-) {
+fn a_late_state_read_does_not_give_the_next_conversation_its_file_or_name(cx: &mut TestAppContext) {
     let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
     view.update(cx, |view, cx| view.refresh_state(cx));
     played.settle(&view, cx);
@@ -667,7 +665,12 @@ fn a_rename_waiting_is_not_sent_to_another_conversation_after_a_one_message_view
     cx: &mut TestAppContext,
 ) {
     let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
-    snap(&mut played, &view, cx, json!([{"role": "user", "content": "a"}]));
+    snap(
+        &mut played,
+        &view,
+        cx,
+        json!([{"role": "user", "content": "a"}]),
+    );
     let up = view.update(cx, |view, _| {
         std::mem::replace(&mut view.backend.status, BackendStatus::Starting)
     });
@@ -675,7 +678,12 @@ fn a_rename_waiting_is_not_sent_to_another_conversation_after_a_one_message_view
     played.settle(&view, cx);
     assert!(renames(&played).is_empty());
     view.update(cx, |view, _| view.backend.status = up);
-    snap(&mut played, &view, cx, json!([{"role": "user", "content": "b"}]));
+    snap(
+        &mut played,
+        &view,
+        cx,
+        json!([{"role": "user", "content": "b"}]),
+    );
     assert!(renames(&played).is_empty(), "{:?}", renames(&played));
     assert_ne!(named(&view, cx).as_deref(), Some("Plan A"));
 }
@@ -683,11 +691,14 @@ fn a_rename_waiting_is_not_sent_to_another_conversation_after_a_one_message_view
 /// The same one-message conversation shown again (a reconnect), or grown
 /// since, is still the one the name waits for.
 #[gpui_kit::test]
-fn a_rename_waiting_still_goes_to_a_one_message_conversation_shown_again(
-    cx: &mut TestAppContext,
-) {
+fn a_rename_waiting_still_goes_to_a_one_message_conversation_shown_again(cx: &mut TestAppContext) {
     let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
-    snap(&mut played, &view, cx, json!([{"role": "user", "content": "a"}]));
+    snap(
+        &mut played,
+        &view,
+        cx,
+        json!([{"role": "user", "content": "a"}]),
+    );
     let up = view.update(cx, |view, _| {
         std::mem::replace(&mut view.backend.status, BackendStatus::Starting)
     });
@@ -702,4 +713,115 @@ fn a_rename_waiting_still_goes_to_a_one_message_conversation_shown_again(
     );
     assert_eq!(renames(&played), ["Plan A"]);
     assert_eq!(named(&view, cx).as_deref(), Some("Plan A"));
+}
+
+/// Start switching to saved conversation B; its answer is left to the test.
+fn start_switch(played: &mut Played, view: &Entity<SessionView>, cx: &mut VisualTestContext) {
+    view.update(cx, |view, cx| {
+        view.open_session(PathBuf::from("b.jsonl"), cx)
+    });
+    played.settle(view, cx);
+}
+
+fn switched(ok: bool) -> Value {
+    if ok {
+        json!({"type": "response", "command": "switch_session", "success": true,
+               "data": {"cancelled": false}})
+    } else {
+        json!({"type": "response", "command": "switch_session", "success": false,
+               "error": "no"})
+    }
+}
+
+/// A name given while the switch to B is on its way is B's: the agent, which
+/// still holds A, gets it only once it holds B.
+#[gpui_kit::test]
+fn a_rename_during_a_switch_goes_to_the_conversation_switched_to(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+    start_switch(&mut played, &view, cx);
+    view.update(cx, |view, cx| view.rename("Plan B".into(), cx));
+    played.settle(&view, cx);
+    assert!(renames(&played).is_empty(), "not while the agent holds A");
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan B"));
+    answer(&mut played, &view, cx, "switch_session", switched(true));
+    answer(
+        &mut played,
+        &view,
+        cx,
+        "get_state",
+        json!({"type": "response", "command": "get_state", "success": true, "data": {}}),
+    );
+    assert_eq!(renames(&played), ["Plan B"]);
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan B"));
+    answer(&mut played, &view, cx, "set_session_name", renamed());
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan B"));
+    assert_eq!(renames(&played).len(), 1, "sent once");
+}
+
+/// The switch fails: the tab stays on A, and the name given meanwhile, which
+/// the tab showed, is A's now; it goes to A only once the tab is back on it.
+#[gpui_kit::test]
+fn a_rename_during_a_switch_that_fails_stays_with_the_conversation_kept(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+    let before = view.read_with(cx, |view, _| view.conversation());
+    start_switch(&mut played, &view, cx);
+    view.update(cx, |view, cx| view.rename("Plan B".into(), cx));
+    played.settle(&view, cx);
+    assert!(renames(&played).is_empty(), "not while switching");
+    answer(&mut played, &view, cx, "switch_session", switched(false));
+    assert_eq!(view.read_with(cx, |view, _| view.conversation()), before);
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan B"));
+    assert_eq!(renames(&played), ["Plan B"]);
+    answer(&mut played, &view, cx, "set_session_name", renamed());
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan B"));
+    assert_eq!(renames(&played).len(), 1, "sent once");
+}
+
+/// `/new`: the same wait, for the new session.
+#[gpui_kit::test]
+fn a_rename_during_a_new_session_goes_to_the_new_one(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+    view.update_in(cx, |view, window, cx| view.new_session(window, cx));
+    played.settle(&view, cx);
+    view.update(cx, |view, cx| view.rename("Plan B".into(), cx));
+    played.settle(&view, cx);
+    assert!(renames(&played).is_empty(), "not while the agent holds A");
+    answer(
+        &mut played,
+        &view,
+        cx,
+        "new_session",
+        json!({"type": "response", "command": "new_session", "success": true,
+               "data": {"cancelled": false}}),
+    );
+    answer(
+        &mut played,
+        &view,
+        cx,
+        "get_state",
+        json!({"type": "response", "command": "get_state", "success": true, "data": {}}),
+    );
+    assert_eq!(renames(&played), ["Plan B"]);
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan B"));
+}
+
+/// A state read of A answered while the switch to B is on its way is still
+/// the conversation shown: a switch that fails keeps it.
+#[gpui_kit::test]
+fn a_state_read_answered_during_a_switch_that_fails_is_kept(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+    view.update(cx, |view, cx| view.refresh_state(cx));
+    played.settle(&view, cx);
+    start_switch(&mut played, &view, cx);
+    answer(
+        &mut played,
+        &view,
+        cx,
+        "get_state",
+        json!({"type": "response", "command": "get_state", "success": true,
+               "data": {"sessionName": "Plan A", "sessionFile": "a.jsonl"}}),
+    );
+    answer(&mut played, &view, cx, "switch_session", switched(false));
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan A"));
+    assert_eq!(file(&view, cx), Some(PathBuf::from("a.jsonl")));
 }

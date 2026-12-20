@@ -77,6 +77,15 @@ impl PendingName {
         self.sent = false;
     }
 
+    /// The tab stays on conversation `to` after all (a switch away from it
+    /// failed): a name still waiting for `from`, the one it was switching
+    /// to, is `to`'s, shown and sent there.
+    pub fn move_to(&mut self, from: u64, to: u64) {
+        if self.shown(from).is_some() {
+            self.conversation = to;
+        }
+    }
+
     /// The backend it was sent to went away before answering (a restart):
     /// the name waits to be sent to the next one.
     pub fn resend(&mut self) {
@@ -167,6 +176,28 @@ mod tests {
         assert_eq!(pending.take_to_send(B), None);
         // Still A's, should the tab go back to it.
         assert_eq!(pending.take_to_send(A).unwrap().1, "Plan A");
+    }
+
+    #[test]
+    fn a_name_moved_to_another_conversation_is_shown_and_sent_there() {
+        let mut pending = PendingName::default();
+        pending.choose(B, "Plan");
+        pending.move_to(B, A);
+        assert_eq!(pending.shown(B), None);
+        assert_eq!(pending.shown(A), Some("Plan"));
+        let (sent, name) = pending.take_to_send(A).unwrap();
+        assert_eq!(name, "Plan");
+        pending.answered(A, sent);
+        assert_eq!(pending.shown(A), None);
+    }
+
+    #[test]
+    fn only_a_name_for_the_conversation_moved_from_moves() {
+        let mut pending = PendingName::default();
+        pending.choose(A, "Plan");
+        pending.move_to(B, 7);
+        assert_eq!(pending.shown(A), Some("Plan"));
+        assert_eq!(pending.shown(7), None);
     }
 
     #[test]

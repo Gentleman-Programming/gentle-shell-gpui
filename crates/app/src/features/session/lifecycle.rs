@@ -745,6 +745,8 @@ impl SessionView {
     }
 
     pub(super) fn workspace_linked(&mut self, cx: &mut Context<Self>) {
+        // A switch asked of the backend before this one is never answered.
+        self.switching = None;
         // The server already asked for state and messages. A loss before
         // its snapshot would fail any requests we sent now, including a
         // queued prompt or switch, even if the attachment later recovers.
