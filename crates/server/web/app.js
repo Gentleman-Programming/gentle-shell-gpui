@@ -1904,7 +1904,11 @@ export function conversation(machineId, sessionId) {
   // Sends a failed turn's prompt again, as the composer would: the agent runs
   // it with the model chosen now. The draft stays as it is.
   async function resend(prompt, item) {
-    if (c.sending || isWorking()) return;
+    if (c.sending || isWorking()) {
+      // Not sent: give the tapped button back, still on this turn.
+      redrawItem(item);
+      return;
+    }
     c.sending = true;
     sendError.textContent = '';
     drawChrome();
@@ -1912,8 +1916,9 @@ export function conversation(machineId, sessionId) {
       const cmd = { type: 'prompt', message: prompt.text };
       if (prompt.images.length) {
         cmd.images = await Promise.all(prompt.images.map(async ({ mimeType, data, ref }) => {
-          const got = data || (await rctx.fetchImage(ref));
-          if (!got) throw new Error(ui('resend_image'));
+          // A lookup the host refuses (the image is gone) is the same as one with no data.
+          const got = data || (await rctx.fetchImage(ref).catch(() => null))?.data;
+          if (typeof got !== 'string' || !got) throw new Error(ui('resend_image'));
           return { type: 'image', mimeType, data: got };
         }));
       }
@@ -1923,9 +1928,15 @@ export function conversation(machineId, sessionId) {
       sendError.textContent = error.message;
     }
     c.sending = false;
+    redrawItem(item);
+    drawChrome();
+  }
+
+  // Draws `item` again, unless the transcript was replaced meanwhile.
+  function redrawItem(item) {
+    if (!c.items.includes(item)) return;
     c.dirty.add(item);
     schedule();
-    drawChrome();
   }
 
   async function stop() {

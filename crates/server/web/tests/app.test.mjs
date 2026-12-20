@@ -1725,6 +1725,99 @@ test('tapping Resend sends the failed prompt once as a prompt, with its images, 
   assert.equal(buttonNamed(root, 'Resend'), undefined, 'a new turn is running');
 });
 
+// A conversation whose last turn failed, with `onCommand` answering what it sends (nothing returned: success).
+function failedConversation(t, onCommand, messages) {
+  const sent = [];
+  const env = page(t, [studio([{ id: 's7', state: 'idle', title: 'Quota', cwd: '/work/x' }])], async (path, request) => {
+    if (path === 'api/command') {
+      const { command } = JSON.parse(request.body);
+      if (command.type === 'prompt') sent.push(command);
+      const reply = await onCommand(command);
+      if (reply) return reply;
+    }
+    return answer({ ok: true, success: true, data: {} });
+  });
+  const view = app.conversation('m', 's7');
+  env.leaves.push(() => view.leave());
+  const stream = env.sources.find((s) => s.url.startsWith('api/session'));
+  const snapshot = (list) => stream.fire('snapshot', { messages: list, state: { isStreaming: false }, questions: [] });
+  snapshot(messages);
+  return { ...env, stream, sent, snapshot };
+}
+const refImage = { type: 'image', mimeType: 'image/png', ref: 'ab12-300000' };
+const failedWith = (images) => [{ role: 'user', content: [{ type: 'text', text: 'ship it' }, ...images] }, { role: 'assistant', content: [], stopReason: 'error', ...quota }];
+const errorLine = (root) => classed(root, 'err').map(textOf).join('');
+
+test('Resend sends an image held by reference as its base64 data, not the lookup’s answer', async (t) => {
+  let lookups = 0;
+  const { root, sent } = failedConversation(t, (command) => {
+    if (command.type !== 'get_image') return null;
+    // The thumbnail’s lookup never answers: Resend has to fetch the image itself.
+    if (++lookups === 1) return new Promise(() => {});
+    return answer({ type: 'response', command: 'get_image', success: true, data: { mimeType: 'image/png', data: PNG } });
+  }, failedWith([refImage]));
+  await settle();
+  await buttonNamed(root, 'Resend').click();
+  await settle();
+  assert.deepEqual(sent, [{ type: 'prompt', message: 'ship it', images: [pic()] }]);
+  assert.equal(errorLine(root), '');
+});
+
+test('Resend says the image couldn’t be loaded when its lookup is refused, and sends nothing', async (t) => {
+  const { root, sent } = failedConversation(t, (command) => (command.type === 'get_image'
+    ? answer({ type: 'response', command: 'get_image', success: false, error: 'that image is no longer there' })
+    : null), failedWith([refImage]));
+  await settle();
+  await buttonNamed(root, 'Resend').click();
+  await settle();
+  assert.deepEqual(sent, []);
+  assert.equal(errorLine(root), botCatalog['phone.ui.resend_image']);
+  assert.ok(buttonNamed(root, 'Resend'), 'it can be tried again');
+});
+
+test('a Resend tap during a composer send that then fails leaves the button working', async (t) => {
+  let fail;
+  const { root, sent } = failedConversation(t, (command) => {
+    if (command.type === 'prompt' && command.message === 'draft') return new Promise((resolve) => { fail = () => resolve(answer({ success: false, error: 'offline' })); });
+    return null;
+  }, failedWith([]));
+  await settle();
+  const field = all(classed(root, 'composer')[0]).find((n) => n.tagName === 'TEXTAREA');
+  field.value = 'draft';
+  await classed(root, 'composer')[0].fire('submit');
+  await settle();
+  await buttonNamed(root, 'Resend').click();
+  await settle();
+  assert.deepEqual(sent.map((c) => c.message), ['draft'], 'the tap sent nothing while the composer was sending');
+  fail();
+  await settle();
+  assert.equal(errorLine(root), 'offline');
+  const button = buttonNamed(root, 'Resend');
+  assert.ok(button, 'the failed turn can still be sent again');
+  assert.ok(!button.disabled, 'and it is not left disabled');
+  await button.click();
+  await settle();
+  assert.deepEqual(sent.map((c) => c.message), ['draft', 'ship it']);
+});
+
+test('a Resend that finishes after the transcript was replaced doesn’t add its old turn to the new one', async (t) => {
+  let release;
+  const { root, sent, snapshot } = failedConversation(t, (command) => (command.type === 'prompt'
+    ? new Promise((resolve) => { release = () => resolve(answer({ ok: true, success: true, data: {} })); })
+    : null), failedWith([]));
+  await settle();
+  await buttonNamed(root, 'Resend').click();
+  await settle();
+  assert.equal(sent.length, 1);
+  snapshot([{ role: 'user', content: 'other' }, { role: 'assistant', content: [{ type: 'text', text: 'fine' }], stopReason: 'stop' }]);
+  await settle();
+  release();
+  await settle();
+  await settle();
+  assert.doesNotMatch(textOf(classed(root, 'tx')[0]), /Quota exhausted/);
+  assert.match(textOf(classed(root, 'tx')[0]), /other.*fine/);
+});
+
 test('a sheet has a grabber, makes the page inert, keeps Tab inside and gives focus back on Escape', (t) => {
   const { appEl } = page(t);
   const behind = new Dom('div');
