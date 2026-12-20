@@ -1057,8 +1057,12 @@ impl Workspace {
         }
         .into();
         let (machine, session) = (at.machine.clone(), at.session.clone());
+        // The row's place in the drawn order, as its bounds are looked up:
+        // the same key as its `.id`, which the drawn position keys.
+        let drawn = format!("sidebar-remote-session-{key}");
         h_flex()
             .id(SharedString::from(format!("sidebar-remote-session-{key}")))
+            .debug_selector(move || drawn.clone())
             .role(Role::Button)
             .aria_label(title.clone())
             .aria_toggled(shown.into())
@@ -6750,6 +6754,234 @@ mod tests {
         cx.update(|_, cx| cx.set_global(workspace_order::Choice(WorkspaceOrder::Manual)));
         workspace.update(&mut cx, |ws, cx| ws.workspace_order_changed(cx));
         assert_eq!(order(&mut cx), vec![0, 1, 2]);
+    }
+
+    /// The whole flow a paired machine could only demonstrate, through
+    /// the app's own harness: under Last activity a machine's working
+    /// session `A` draws ahead of its idle `B`; the pointer over the
+    /// sidebar freezes the rows, and while it holds the server re-serves
+    /// its list — `A` went idle since 50, `B` works since 100 — a fresh
+    /// order the freeze must not draw. The pointer leaves and the rows
+    /// settle with `B` ahead, and both ways of opening `A` reach `A`
+    /// itself, never `B`, the session that took its place at the head:
+    /// its sidebar row, and the switcher's item for it. Each is named by
+    /// the record the machine receives — the tab's `attach` and its
+    /// `close`.
+    /// (Like the module, the test is `cfg(all(test, unix))`: its
+    /// relay harness, `server_side`, is a UnixStream pair.)
+    #[gpui_kit::test]
+    fn a_frozen_machines_rows_settle_and_open_the_session_they_show(cx: &mut TestAppContext) {
+        use crate::features::workspace::{TabLayout, workspace_order};
+        use gentle_core::workspaces::WorkspaceOrder;
+        use gpui_kit::VisualTestContext;
+        use pi_rpc::remote::relay::Activity;
+
+        // The re-served list arrives on the machine connection's own
+        // reader thread.
+        cx.executor().allow_parking();
+
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-frozen-settle-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let space = Space::new("app".into(), scratch.0.clone());
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        // The freeze the test engages is the vertical sidebar's.
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx))
+        });
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        let saved = SavedMachine::over_ssh(&SshAddress::parse("ssh://me@box").unwrap());
+        let fingerprint = saved.fingerprint.clone();
+        // A server whose hello offers the undo window: closing its tab
+        // is plain, asking nothing of the person.
+        let hello = serde_json::json!({"type": "hello", "version": 1, "closeUndo": true});
+        // The machine serves over one connection and re-serves over
+        // another — the re-served list arrives on the connection its
+        // own reader loop reads, which `remote::reconnect` starts, as
+        // the app's own reconnect does. Both ends of the second are
+        // the test's: the re-served lists arrive on it, and the tab's
+        // own `attach` and `close` records are read from it.
+        let (connection, _) = server_side();
+        let (ours, server) = server_side();
+        let doing = |id: &str, state: Activity, since: u64| SessionInfo {
+            activity: Some(state),
+            since: Some(since),
+            ..SessionInfo::named(id, id)
+        };
+        cx.update(|_, cx| {
+            remote::load(Some(store), Some(dir), false, cx);
+            remote::serve_machine(
+                saved,
+                connection,
+                &hello,
+                vec![
+                    doing("A", Activity::Working, 900),
+                    doing("B", Activity::Idle, 30),
+                ],
+                cx,
+            );
+            cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity));
+        });
+        let order = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |ws, cx| {
+                let machine = remote::get(cx)
+                    .unwrap()
+                    .machines()
+                    .iter()
+                    .find(|machine| machine.saved.fingerprint == fingerprint)
+                    .unwrap();
+                ws.machine_session_order(machine, cx)
+            })
+        };
+        let draw = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        };
+        draw(&mut cx);
+        // Last activity: the working `A` draws ahead of the idle `B`.
+        assert_eq!(order(&mut cx), vec![0, 1]);
+
+        // The pointer enters the sidebar: the rows freeze as drawn.
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(true, cx));
+        // While the rows hold, the server re-serves its list — `A` went
+        // idle and `B` works now, so the fresh order puts `B` ahead.
+        cx.update(|_, cx| remote::reconnect(&fingerprint, Some(ours), &hello, cx));
+        server
+            .send(&pi_rpc::remote::relay::sessions(&[
+                doing("A", Activity::Idle, 50),
+                doing("B", Activity::Working, 100),
+            ]))
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while cx.update(|_, cx| {
+            remote::get(cx)
+                .unwrap()
+                .machines()
+                .iter()
+                .find(|machine| machine.saved.fingerprint == fingerprint)
+                .unwrap()
+                .sessions_listed()
+        }) < 2
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the re-served list never arrived"
+            );
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            order(&mut cx),
+            vec![0, 1],
+            "frozen: the rows keep their places while the pointer is over the sidebar"
+        );
+        // The pointer leaves the list: the rows settle to the fresh
+        // order — `B` ahead now.
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(false, cx));
+        assert_eq!(
+            order(&mut cx),
+            vec![1, 0],
+            "leaving settles the fresh order"
+        );
+
+        // The next record of `kind` the machine receives: the tab's own
+        // requests (its `attach`, its `close`) count; `list` and whatever
+        // else the connection carries does not.
+        let received = |cx: &mut VisualTestContext, kind: &str| -> serde_json::Value {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                cx.run_until_parked();
+                if let Ok(record) = server.incoming().try_recv() {
+                    if record["type"].as_str() == Some(kind) {
+                        return record;
+                    }
+                    continue;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the machine received no {kind}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let click = |cx: &mut VisualTestContext, selector: &'static str| {
+            let at = cx.debug_bounds(selector).expect(selector).center();
+            cx.simulate_click(at, gpui_kit::Modifiers::none());
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        };
+
+        // (1) Clicking `A`'s row — the second row now, the first being
+        // `B`'s — attaches `A` itself.
+        draw(&mut cx);
+        click(&mut cx, "sidebar-remote-session-0-1");
+        assert_eq!(
+            received(&mut cx, "attach"),
+            serde_json::json!({"type": "attach", "session": "A", "historyPaging": true}),
+            "clicking A's row attaches A, never the session that took its place"
+        );
+        // The tab it opened followed `A`; closing it says so on the
+        // same connection, and leaves the switcher nothing to reveal.
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let index = ws.spaces[0].active;
+                ws.close_tab(index, window, cx);
+            })
+        });
+        assert_eq!(
+            received(&mut cx, "close"),
+            serde_json::json!({"type": "close", "session": "A", "undo": 300}),
+            "the tab A's row opened followed A"
+        );
+        // The close hid `A` here until its server lists it again, as the
+        // undo window keeps it running there: the server re-serves its
+        // list, `A` back among its sessions.
+        server
+            .send(&pi_rpc::remote::relay::sessions(&[
+                doing("A", Activity::Idle, 50),
+                doing("B", Activity::Working, 100),
+            ]))
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while cx.update(|_, cx| {
+            remote::get(cx)
+                .unwrap()
+                .machines()
+                .iter()
+                .find(|machine| machine.saved.fingerprint == fingerprint)
+                .unwrap()
+                .sessions_listed()
+        }) < 3
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the server's list never came back"
+            );
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        // (2) Choosing `A` in the switcher: the chip's menu lists the
+        // machine's sessions in the settled order — `B`'s row, then
+        // `A`'s — after the workspace, its search and bots items and
+        // the machine's own row.
+        draw(&mut cx);
+        click(&mut cx, "workspace-chip");
+        cx.simulate_keystrokes("down down down down down down enter");
+        assert_eq!(
+            received(&mut cx, "attach"),
+            serde_json::json!({"type": "attach", "session": "A", "historyPaging": true}),
+            "choosing A in the switcher attaches A, never the session that took its place"
+        );
     }
 
     /// A machine that connects while the pointer is already over the
