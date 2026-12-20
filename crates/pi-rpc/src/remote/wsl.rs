@@ -108,7 +108,13 @@ pub fn connect(distro: &str) -> Result<(Connection, Value)> {
             ))));
         }
     };
-    let connection = Connection::plain(Stream::Child(child), label(distro))?;
+    // A bridge that can't start (its own threads) leaves the distro's server
+    // unreachable, as every other failure here does; `start` stops wsl.exe.
+    let connection = Connection::plain(Stream::Child(child), label(distro)).map_err(|error| {
+        anyhow!(Unreachable(format!(
+            "could not start the bridge to WSL {distro}: {error:#}"
+        )))
+    })?;
     let reply = connection
         .send(&hello())
         .ok()
