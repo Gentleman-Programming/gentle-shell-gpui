@@ -4087,6 +4087,19 @@ export function todoProgress(tasks) {
   return { done, total: counted.length, current };
 }
 
+// Resend, under the error of the latest turn: sends the prompt it failed on
+// again, with the model chosen now. `send(prompt, item)` does the sending.
+function resendButton(item, send) {
+  const button = h('button', {
+    class: 'btn sec resend', type: 'button',
+    onclick: () => {
+      button.disabled = true;
+      send(item.resend, item);
+    },
+  }, ui('resend'));
+  return button;
+}
+
 // `ctx.surfaces` holds the surfaces by id, the latest version of each, and
 // `ctx.surfaceCtx(snap)` what a surface sends the reader's edits with.
 export function renderItem(item, expanded = new Set(), ctx = {}) {
@@ -4100,10 +4113,10 @@ export function renderItem(item, expanded = new Set(), ctx = {}) {
       // thoughts as one.
       const parts = [];
       let texts = [];
-      const say = (error) => {
+      const say = (error, button) => {
         const text = texts.join('\n\n').trim();
         texts = [];
-        if (text || error) parts.push(h('div', { class: 'md' }, text ? markdown(text) : null, error ? h('p', { class: 'fail' }, error) : null));
+        if (text || error) parts.push(h('div', { class: 'md' }, text ? markdown(text) : null, error ? h('p', { class: 'fail' }, error) : null, button));
       };
       const shown = thoughtsShown();
       item.blocks.forEach((b, i) => {
@@ -4112,7 +4125,7 @@ export function renderItem(item, expanded = new Set(), ctx = {}) {
         say();
         parts.push(thoughtRow(b.text.trim(), `${item.id}-${i}`, item.streaming && !b.done && i === item.blocks.length - 1, expanded, ctx.reveal));
       });
-      say(item.error);
+      say(item.error, item.resend && !item.resent && ctx.resend ? resendButton(item, ctx.resend) : null);
       return parts.length ? h('div', { class: 'say' }, parts) : h('span', { hidden: true });
     }
     case 'tool':
@@ -4182,6 +4195,31 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
   }
   function touch(item) {
     c.dirty.add(item);
+  }
+
+  // The turn the reader can send again: the latest one, if it ended in an
+  // error (not one the reader stopped) and the agent is idle. Its error
+  // carries the prompt it answered, as `resend`.
+  let resendable = null;
+  function syncResend() {
+    let target = null;
+    for (let i = c.items.length - 1; i >= 0 && !c.working; i--) {
+      const item = c.items[i];
+      if (item.kind === 'user') break;
+      if (item.kind !== 'assistant') continue;
+      const prompt = item.failed ? c.items.slice(0, i).findLast((x) => x.kind === 'user') : null;
+      if (prompt) {
+        item.resend = prompt;
+        target = item;
+      }
+      break;
+    }
+    if (resendable && resendable !== target) {
+      delete resendable.resend;
+      touch(resendable);
+    }
+    if (target && target !== resendable) touch(target);
+    resendable = target;
   }
 
   function closeStream() {
@@ -4289,7 +4327,9 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
           break;
         }
         case 'assistant': {
-          items.push({ kind: 'assistant', sent: m.timestamp, blocks: blocksOf(m.content), streaming: false, error: assistantError(m) });
+          const said = { kind: 'assistant', sent: m.timestamp, blocks: blocksOf(m.content), streaming: false, error: assistantError(m) };
+          if (m.stopReason === 'error') said.failed = true;
+          items.push(said);
           for (const block of Array.isArray(m.content) ? m.content : []) {
             if (block?.type !== 'toolCall') continue;
             const result = results.get(block.id);
@@ -4370,6 +4410,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     const file = snap?.state?.sessionFile;
     const lines = file && file === c.state?.sessionFile ? pageLines() : new Map();
     const { start } = c;
+    resendable = null;
     c.items = [];
     c.start = `${file || ''}-${snap?.historyBefore || ''}`;
     c.before = snap?.historyBefore || null;
@@ -4429,6 +4470,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     }
     const open = [...c.questions.values()].at(-1);
     if (open) remember({ lead: shownCard(open.req).title || open.req.message || 'Asks a question' });
+    syncResend();
   }
 
   // A question the reader answered leaves its decision in the transcript:
@@ -4442,6 +4484,11 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
   }
 
   function applyRecord(r) {
+    apply(r);
+    syncResend();
+  }
+
+  function apply(r) {
     switch (r?.type) {
       case 'agent_start':
         c.interrupted = false;
@@ -4512,6 +4559,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
           item.blocks = blocksOf(m.content);
           item.streaming = false;
           item.error = assistantError(m);
+          if (m.stopReason === 'error') item.failed = true;
           touch(item);
           c.streamIx = null;
           const text = item.blocks.filter((b) => b.type === 'text').map((b) => b.text).join(' ').trim();
@@ -4645,6 +4693,7 @@ export function conversation(machineId, sessionId) {
     get surfaces() { return c.surfaces; },
     reveal,
     fetchImage: async (ref) => (await command({ type: 'get_image', ref }))?.data,
+    resend: (prompt, item) => resend(prompt, item),
     surfaceCtx: (snap) => ({
       ui,
       send: async (changes, summary, spec) => {
@@ -5346,6 +5395,33 @@ export function conversation(machineId, sessionId) {
     drawThumbs();
     c.sending = false;
     c.sendingText = null;
+    drawChrome();
+  }
+
+  // Sends a failed turn's prompt again, as the composer would: the agent runs
+  // it with the model chosen now. The draft stays as it is.
+  async function resend(prompt, item) {
+    if (c.sending || isWorking()) return;
+    c.sending = true;
+    sendError.textContent = '';
+    drawChrome();
+    try {
+      const cmd = { type: 'prompt', message: prompt.text };
+      if (prompt.images.length) {
+        cmd.images = await Promise.all(prompt.images.map(async ({ mimeType, data, ref }) => {
+          const got = data || (await rctx.fetchImage(ref));
+          if (!got) throw new Error(ui('resend_image'));
+          return { type: 'image', mimeType, data: got };
+        }));
+      }
+      await command(cmd);
+      item.resent = true;
+    } catch (error) {
+      sendError.textContent = error.message;
+    }
+    c.sending = false;
+    c.dirty.add(item);
+    schedule();
     drawChrome();
   }
 
