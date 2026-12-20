@@ -2415,11 +2415,16 @@ mod tests {
         let dir = login_dir("session");
         let shell = fake_shell(
             &dir,
-            r#"printf '__GENTLE_PATH_START__%s %s__GENTLE_PATH_END__' "$$" "$(perl -e 'print getpgrp')""#,
+            // POSIX `ps`, or /proc on Linux; no other tool is assumed.
+            r#"pg=$(ps -o pgid= -p $$ 2>/dev/null || cut -d' ' -f5 /proc/$$/stat 2>/dev/null); printf '__GENTLE_PATH_START__%s %s__GENTLE_PATH_END__' "$$" "$(echo $pg)""#,
         );
         let out = login_shell_path(&shell).expect("the shell answered");
         let out = out.to_string_lossy();
         let (pid, pgid) = out.split_once(' ').expect("pid and pgid");
+        assert!(
+            !pgid.is_empty(),
+            "the stand-in shell could not read its process group"
+        );
         assert_eq!(pid, pgid, "the probe leads its own session (setsid)");
         std::fs::remove_dir_all(&dir).unwrap();
     }
