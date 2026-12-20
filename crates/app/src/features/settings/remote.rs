@@ -26,7 +26,7 @@ use pi_rpc::remote::relay::{NotifyChannel, NtfySetting};
 use super::SettingsView;
 use super::layout::{control, field, section, section_described, setting, stacked};
 use crate::features::remote;
-use crate::features::workspace::remote_close;
+use crate::features::workspace::{agent_panes, remote_close};
 use crate::shared::{button::ActionButton, language, qr, ui};
 
 /// The fields a person types into, in the order shown.
@@ -509,6 +509,35 @@ impl SettingsView {
             }),
         )))
         .child(div().pt_2().text_xs().text_color(ui::muted()).child(now))
+    }
+
+    /// Whether an agent's `gentle-pane` reaches the panes of its tab on
+    /// another machine than its own: off or on.
+    pub(super) fn agent_panes_section(&self, cx: &mut Context<Self>) -> Div {
+        let allowed = agent_panes::other_machines_allowed(cx);
+        let switch = cx.listener(|_, index: &usize, _, cx| {
+            agent_panes::allow_other_machines(*index == 1, cx);
+            cx.notify();
+        });
+        section_described(
+            IconName::SquareTerminal,
+            language::text(cx, "settings.remote.agent_panes.title"),
+            language::text(cx, "settings.remote.agent_panes.description"),
+        )
+        .child(control(
+            language::text(cx, "settings.remote.agent_panes.switch"),
+            false,
+            ui::segmented(
+                "remote-agent-panes",
+                language::text(cx, "settings.remote.agent_panes.switch"),
+                &[
+                    language::text(cx, "settings.toggle.off"),
+                    language::text(cx, "settings.toggle.on"),
+                ],
+                Some(usize::from(allowed)),
+                switch,
+            ),
+        ))
     }
 
     /// Open on Remote access (the title bar's Host chip, the sidebar).
