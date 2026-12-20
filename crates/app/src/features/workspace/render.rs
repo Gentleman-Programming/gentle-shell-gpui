@@ -261,6 +261,16 @@ impl Render for Workspace {
         // moves a row under a pointer entering between its stamp and
         // this repaint.
         self.note_workspace_order_drawn(cx);
+        // A workspace restored with no tabs has no pane to take the keyboard and
+        // never passes through `activate`, so the window is left with nothing
+        // focused: the leader's guide opens (it is a window-level interceptor)
+        // but every choice is dispatched along an empty focus path and dropped.
+        // Take the root handle here, once, until a pane or an overlay does — the
+        // same handle a switch into an empty workspace and a closed last tab
+        // already focus.
+        if self.tab().is_none() && window.focused(cx).is_none() {
+            self.focus.focus(window, cx);
+        }
         // Follow keyboard focus into panes (a terminal focused by its own click).
         let inside = self.tab().and_then(|tab| {
             // The native page can own the keyboard while GPUI remembers the previous handle.
