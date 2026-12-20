@@ -3465,6 +3465,9 @@ impl Server {
                 }
                 Ok(Err(reason)) => match named {
                     Some((handle, pane)) => server.pane_refused(&session_id, handle, pane, &reason),
+                    None if matches!(op, PaneOp::Split(_)) => {
+                        server.split_refused(&session_id, attachment, reason)
+                    }
                     None => reason,
                 },
                 Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -3571,6 +3574,34 @@ impl Server {
             return stale_pane(handle);
         }
         renamed_pane(reason, pane, handle)
+    }
+
+    /// Why the app's split failed, as the agent knows it: when the app
+    /// opened the pane anyway (`<id> opened, but …`), that pane is named by
+    /// a handle bound as a split's answer would be (client attachment
+    /// `(client, attachment)`).
+    fn split_refused(
+        &self,
+        session: &str,
+        (client, attachment): (u64, u64),
+        reason: String,
+    ) -> String {
+        let Some((pane, why)) = reason.split_once(" opened, but ") else {
+            return reason;
+        };
+        let app_id = pane
+            .strip_prefix('p')
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        let mut state = self.state.lock().unwrap();
+        let Some(found) = state.session(session).filter(|_| app_id) else {
+            return reason;
+        };
+        let handle = found.pane_handles.issue(PaneHandle {
+            client,
+            attachment,
+            pane: pane.to_string(),
+        });
+        format!("{handle} opened, but {why}")
     }
 
     /// Session `id`'s agent was replaced or put to sleep, its generation
@@ -6547,6 +6578,51 @@ mod tests {
         // Once detached, the first app is asked nothing more.
         assert!(plain::first_message(&first, Duration::from_millis(100)).is_none());
         for (connection, task) in [(first, first_task), (second, second_task), (cli, cli_task)] {
+            drop(connection);
+            task.join().unwrap();
+        }
+        process.shutdown(STOP_GRACE);
+    }
+
+    /// A split the app opened but couldn't type its command into answers
+    /// an error naming the pane it opened: the agent hears the server's
+    /// handle for it, which then reaches that pane.
+    #[cfg(unix)]
+    #[test]
+    fn a_split_that_opened_but_could_not_type_names_its_handle() {
+        let server = test_server("pane-opened", None);
+        let process = quiet_session(&server, "s1", "tok");
+        let (app, app_number, app_task) = joined(&server, Via::Local);
+        let (cli, _, cli_task) = joined(&server, Via::Local);
+        attached(&server, app_number, "s1", true, Instant::now());
+        // The app's p1 is another pane, already the agent's p1.
+        assert_eq!(handle(&server, "s1", app_number, "p1"), "p1");
+        cli.send(&split_with("tok")).unwrap();
+        let request = plain::first_message(&app, HELLO_DEADLINE).unwrap();
+        app.send(&wire::pane_result(
+            request["id"].as_str().unwrap(),
+            &Err("p7 opened, but its terminal isn't connected".into()),
+        ))
+        .unwrap();
+        assert_eq!(
+            plain::first_message(&cli, HELLO_DEADLINE).unwrap(),
+            json!({"type": "error", "id": "cli",
+                "message": "p2 opened, but its terminal isn't connected"})
+        );
+        let close = PaneOp::Close { pane: "p2".into() };
+        cli.send(&wire::pane("cli", "s1", "tok", &close)).unwrap();
+        let request = plain::first_message(&app, HELLO_DEADLINE).unwrap();
+        assert_eq!(request["op"], json!({"op": "close", "pane": "p7"}));
+        app.send(&wire::pane_result(
+            request["id"].as_str().unwrap(),
+            &Ok(json!({})),
+        ))
+        .unwrap();
+        assert_eq!(
+            plain::first_message(&cli, HELLO_DEADLINE).unwrap(),
+            wire::pane_done("cli", &json!({}))
+        );
+        for (connection, task) in [(app, app_task), (cli, cli_task)] {
             drop(connection);
             task.join().unwrap();
         }
