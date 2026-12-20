@@ -1668,6 +1668,8 @@ mod tests {
         use gentle_core::remote_machines::Machine as Saved;
         use std::io::BufRead as _;
 
+        // The connection's reader thread wakes the app's tasks.
+        cx.executor().allow_parking();
         cx.update(|cx| {
             gpui_kit::init(cx);
             cx.set_reduce_motion(true);
