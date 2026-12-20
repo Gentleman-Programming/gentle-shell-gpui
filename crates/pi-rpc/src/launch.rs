@@ -331,6 +331,20 @@ fn launch_spec(
     prompt: Option<&Path>,
     extensions: &[PathBuf],
 ) -> LaunchSpec {
+    launch_spec_in(launcher, cwd, path, prompt, extensions, |key| {
+        std::env::var_os(key)
+    })
+}
+
+/// [`launch_spec`] with `inherited` as the app's own environment.
+fn launch_spec_in(
+    launcher: PathBuf,
+    cwd: &Path,
+    path: OsString,
+    prompt: Option<&Path>,
+    extensions: &[PathBuf],
+    inherited: impl Fn(&str) -> Option<OsString>,
+) -> LaunchSpec {
     let managed = managed_install(&launcher);
     // Launcher options such as `--link` or `--home <dir>` go before the Pi
     // args. A managed install takes none: its supervisor refuses them too.
@@ -356,6 +370,16 @@ fn launch_spec(
     // interactive RPC hosts (gentle-shell docs: "Interactive RPC hosts").
     let mut env: Vec<(String, OsString)> =
         vec![("GENTLE_SHELL_INTERACTIVE_HOST".into(), "1".into())];
+    // #1407: an old gentle-ai on the PATH self-updates on every run (on
+    // Windows, a visible installer window), and Gentle Shell's extensions run
+    // it on every session start. Agents run it with its self-update off,
+    // unless the person set this variable themselves. What the agent runs
+    // (its bash tool, `!command`) inherits it; terminal panes don't get it,
+    // so gentle-ai run by hand there updates as usual.
+    const NO_SELF_UPDATE: &str = "GENTLE_AI_NO_SELF_UPDATE";
+    if inherited(NO_SELF_UPDATE).is_none() {
+        env.push((NO_SELF_UPDATE.into(), "1".into()));
+    }
     match managed {
         Some(managed) => {
             env.extend(managed.env(&path));
@@ -2781,6 +2805,64 @@ mod managed_tests {
             assert_eq!(version.get_program(), spec.program.as_os_str());
             let args: Vec<&OsStr> = version.get_args().collect();
             assert_eq!(args, [cli.as_os_str(), OsStr::new("--version")]);
+        }
+    }
+
+    /// The env the spawned agent gets for `key`: what the spec sets, as
+    /// `PiProcess::spawn` and the launcher commands apply it.
+    fn spawned_env(spec: &LaunchSpec, key: &str) -> Option<OsString> {
+        spec.launcher_command(["--version"])
+            .get_envs()
+            .find(|(k, _)| *k == OsStr::new(key))
+            .and_then(|(_, value)| value.map(OsStr::to_os_string))
+    }
+
+    /// #1407: an old gentle-ai on the PATH self-updates on every run (a
+    /// visible installer window on Windows); agents the app starts run it
+    /// with its self-update off, managed install or plain launcher alike.
+    #[test]
+    fn agents_run_gentle_ai_without_self_update() {
+        let layout = layout("no-self-update");
+        let npm = layout.dir.join("npm-gentle-shell");
+        std::fs::write(&npm, "#!/usr/bin/env node\n").unwrap();
+        for launcher in [layout.shim.clone(), npm] {
+            let spec = launch_spec_in(launcher, &layout.dir, OsString::new(), None, &[], |_| None);
+            assert_eq!(
+                env_of(&spec, "GENTLE_AI_NO_SELF_UPDATE"),
+                Some(OsStr::new("1"))
+            );
+            assert_eq!(
+                spawned_env(&spec, "GENTLE_AI_NO_SELF_UPDATE").as_deref(),
+                Some(OsStr::new("1"))
+            );
+        }
+    }
+
+    /// A person who set GENTLE_AI_NO_SELF_UPDATE themselves (to anything)
+    /// keeps their value: the app sets nothing and the agent inherits it.
+    #[test]
+    fn a_users_gentle_ai_self_update_choice_is_kept() {
+        let layout = layout("user-self-update");
+        let npm = layout.dir.join("npm-gentle-shell");
+        std::fs::write(&npm, "#!/usr/bin/env node\n").unwrap();
+        for launcher in [layout.shim.clone(), npm] {
+            for value in ["0", ""] {
+                let spec = launch_spec_in(
+                    launcher.clone(),
+                    &layout.dir,
+                    OsString::new(),
+                    None,
+                    &[],
+                    |key| (key == "GENTLE_AI_NO_SELF_UPDATE").then(|| value.into()),
+                );
+                assert_eq!(env_of(&spec, "GENTLE_AI_NO_SELF_UPDATE"), None);
+                assert_eq!(spawned_env(&spec, "GENTLE_AI_NO_SELF_UPDATE"), None);
+                // The app's other agent variables are still set.
+                assert_eq!(
+                    env_of(&spec, "GENTLE_SHELL_INTERACTIVE_HOST"),
+                    Some(OsStr::new("1"))
+                );
+            }
         }
     }
 
