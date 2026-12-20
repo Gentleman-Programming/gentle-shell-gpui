@@ -1158,14 +1158,14 @@ impl SessionView {
         let preloaded = !starting
             && matches!(&self.backend.preload,
                 Preload::Shown(file) if all.is_some_and(|messages| same_conversation(&file.messages, messages)));
-        let continues = preloaded
-            || !self.transcript.items.is_empty()
-                && all
-                    .zip(self.remote_shown)
-                    .is_some_and(|(messages, (count, key))| {
-                        messages.len() >= count
-                            && conversation_key(session, omitted, &messages[..count]) == key
-                    });
+        let shown_before = self.remote_shown;
+        let same_as_before = all
+            .zip(shown_before)
+            .is_some_and(|(messages, (count, key))| {
+                messages.len() >= count
+                    && conversation_key(session, omitted, &messages[..count]) == key
+            });
+        let continues = preloaded || !self.transcript.items.is_empty() && same_as_before;
         self.remote_shown = all.map(|messages| {
             let count = settled(messages);
             (
@@ -1179,6 +1179,12 @@ impl SessionView {
             if let Preload::Shown(file) = std::mem::replace(&mut self.backend.preload, Preload::Off)
             {
                 self.unseed_history(file);
+            }
+            // Another conversation than the one a snapshot showed before:
+            // what the tab asked of that one (a name still waiting
+            // included) is not this one's.
+            if shown_before.is_some() && all.is_some() && !same_as_before {
+                self.conversation += 1;
             }
             self.reset_conversation();
         }
@@ -1224,6 +1230,10 @@ impl SessionView {
             self.refresh_model_default(cx);
             self.run_pending_actions(cx);
         }
+        // A name given while the agent wasn't up, or whose request the
+        // connection lost, goes now: the snapshot shows the conversation it
+        // names (another one counted as such above).
+        self.send_pending_name(cx);
     }
 
     fn note_incomplete_history(&mut self, empty: bool, warning: String) {
@@ -1726,7 +1736,9 @@ impl SessionView {
     /// Send the name given here that waits for the agent, when it is up and
     /// none is on its way.
     pub(super) fn send_pending_name(&mut self, cx: &mut Context<Self>) {
-        if self.link().is_none() {
+        // A server's agent takes requests once its snapshot is here
+        // (`apply_snapshot` sends it then).
+        if self.link().is_none() || self.awaiting_workspace_snapshot {
             return;
         }
         let conversation = self.conversation;

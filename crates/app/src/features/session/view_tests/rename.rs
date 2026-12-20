@@ -9,7 +9,7 @@ use gpui_kit::{Entity, TestAppContext, VisualTestContext};
 use serde_json::{Value, json};
 
 use super::super::SessionView;
-use super::super::state::BackendStatus;
+use super::super::state::{BackendStatus, Link};
 use super::sleep::{self, Played, SESSION};
 use pi_rpc::remote::relay as wire;
 
@@ -217,4 +217,95 @@ fn change_cwd_drops_a_rename_still_waiting_for_the_agent(cx: &mut TestAppContext
     );
     assert!(renames(&played).is_empty(), "{:?}", renames(&played));
     assert_ne!(named(&view, cx).as_deref(), Some("Plan"));
+}
+
+/// The host's snapshot of the conversation [`sleep::tab`] attached to, as a
+/// new attachment (a start, a reconnect) gets it.
+fn snapshot_again(played: &mut Played, view: &Entity<SessionView>, cx: &mut VisualTestContext) {
+    played.session.deliver(&wire::snapshot(
+        SESSION,
+        json!([{"role": "user", "content": "hello"}]),
+        json!({"isStreaming": false}),
+        Vec::new(),
+    ));
+    played.settle(view, cx);
+}
+
+/// The tab's agent came up through its server: the server reads the state
+/// and the messages itself and its snapshot brings them.
+fn linked_to_server(view: &Entity<SessionView>, up: BackendStatus, cx: &mut VisualTestContext) {
+    view.update(cx, |view, cx| {
+        view.backend.status = up;
+        view.workspace_linked(cx);
+    });
+}
+
+#[gpui_kit::test]
+fn a_rename_before_a_server_agent_is_up_is_sent_once_its_snapshot_lands(
+    cx: &mut TestAppContext,
+) {
+    let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+    let up = view.update(cx, |view, _| {
+        std::mem::replace(&mut view.backend.status, BackendStatus::Starting)
+    });
+    view.update(cx, |view, cx| view.rename("Plan".into(), cx));
+    played.settle(&view, cx);
+    assert!(renames(&played).is_empty());
+    linked_to_server(&view, up, cx);
+    played.settle(&view, cx);
+    assert!(renames(&played).is_empty(), "not before its snapshot");
+    snapshot_again(&mut played, &view, cx);
+    assert_eq!(renames(&played), ["Plan"]);
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan"));
+    answer(&mut played, &view, cx, "set_session_name", renamed());
+    assert_eq!(renames(&played), ["Plan"], "sent once");
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan"));
+}
+
+#[gpui_kit::test]
+fn a_rename_while_a_server_agent_sends_its_snapshot_waits_for_it(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+    let up = BackendStatus::Ready(Link::Remote(played.session.clone()));
+    linked_to_server(&view, up, cx);
+    view.update(cx, |view, cx| view.rename("Plan".into(), cx));
+    played.settle(&view, cx);
+    assert!(renames(&played).is_empty(), "not before its snapshot");
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan"));
+    snapshot_again(&mut played, &view, cx);
+    assert_eq!(renames(&played), ["Plan"]);
+}
+
+#[gpui_kit::test]
+fn a_rename_waiting_is_not_sent_to_another_conversation_a_snapshot_brings(
+    cx: &mut TestAppContext,
+) {
+    let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+    let up = view.update(cx, |view, _| {
+        std::mem::replace(&mut view.backend.status, BackendStatus::Starting)
+    });
+    view.update(cx, |view, cx| view.rename("Plan A".into(), cx));
+    played.settle(&view, cx);
+    view.update(cx, |view, _| view.backend.status = up);
+    // The session now holds another conversation, whose name is its own.
+    played.session.deliver(&wire::snapshot(
+        SESSION,
+        json!([{"role": "user", "content": "another"}]),
+        json!({"isStreaming": false, "sessionId": "b", "sessionName": "Plan B"}),
+        Vec::new(),
+    ));
+    played.settle(&view, cx);
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan B"));
+    // Nor later, once the state is read again.
+    view.update(cx, |view, cx| view.refresh_state(cx));
+    played.settle(&view, cx);
+    answer(
+        &mut played,
+        &view,
+        cx,
+        "get_state",
+        json!({"type": "response", "command": "get_state", "success": true,
+               "data": {"sessionName": "Plan B"}}),
+    );
+    assert!(renames(&played).is_empty(), "A's name never reaches B");
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan B"));
 }
