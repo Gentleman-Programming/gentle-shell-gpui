@@ -454,6 +454,67 @@ fn reattaching_the_same_conversation_keeps_its_count(cx: &mut TestAppContext) {
     assert_eq!(view.read_with(cx, |view, _| view.conversation()), before);
 }
 
+/// A state read sent in conversation A is answered after the tab switched to
+/// B: it doesn't make A's session the one B's count knows, so B's snapshot
+/// keeps B's name waiting.
+#[gpui_kit::test]
+fn a_late_state_read_does_not_mark_the_next_conversation_as_another(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+    snap_of(
+        &mut played,
+        &view,
+        cx,
+        "a",
+        json!([{"role": "user", "content": "a"}]),
+    );
+    view.update(cx, |view, cx| view.refresh_state(cx));
+    played.settle(&view, cx);
+    let late = played
+        .sent_of("request")
+        .iter()
+        .rev()
+        .find(|request| request["command"]["type"] == "get_state")
+        .and_then(|request| request["id"].as_str().map(str::to_string))
+        .expect("a get_state request");
+    // Conversation B, before A's state read is answered.
+    view.update(cx, |view, cx| {
+        view.open_session(PathBuf::from("b.jsonl"), cx)
+    });
+    played.settle(&view, cx);
+    answer(
+        &mut played,
+        &view,
+        cx,
+        "switch_session",
+        json!({"type": "response", "command": "switch_session", "success": true,
+               "data": {"cancelled": false}}),
+    );
+    let before = view.read_with(cx, |view, _| view.conversation());
+    played.session.deliver(&wire::response(
+        SESSION,
+        &late,
+        json!({"type": "response", "command": "get_state", "success": true,
+               "data": {"sessionId": "a"}}),
+    ));
+    played.settle(&view, cx);
+    let up = view.update(cx, |view, _| {
+        std::mem::replace(&mut view.backend.status, BackendStatus::Starting)
+    });
+    view.update(cx, |view, cx| view.rename("Plan B".into(), cx));
+    played.settle(&view, cx);
+    view.update(cx, |view, _| view.backend.status = up);
+    snap_of(
+        &mut played,
+        &view,
+        cx,
+        "b",
+        json!([{"role": "user", "content": "b"}]),
+    );
+    assert_eq!(view.read_with(cx, |view, _| view.conversation()), before);
+    assert_eq!(renames(&played), ["Plan B"]);
+    assert_eq!(named(&view, cx).as_deref(), Some("Plan B"));
+}
+
 /// A compaction rewrites the start of the conversation, which stays the
 /// same session: a name waiting for it still goes.
 #[gpui_kit::test]

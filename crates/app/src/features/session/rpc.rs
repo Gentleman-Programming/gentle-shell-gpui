@@ -1050,7 +1050,8 @@ impl SessionView {
 
     pub(super) fn refresh_state(&mut self, cx: &mut Context<Self>) {
         self.set_model_default(None, cx);
-        self.request(json!({"type": "get_state"}), cx, |this, result, cx| {
+        let asked = self.conversation;
+        self.request(json!({"type": "get_state"}), cx, move |this, result, cx| {
             // The backend's answer names the model (or none): the default
             // shown meanwhile goes, even when it failed.
             this.models.provisional = Provisional::Off;
@@ -1058,6 +1059,7 @@ impl SessionView {
                 let first_record = this.process().and_then(|p| p.first_record());
                 this.backend.startup.state_answered(first_record);
                 this.apply_state(&state);
+                this.state_answered_in(asked, &state);
                 this.session_file = state["sessionFile"].as_str().map(PathBuf::from);
             }
             // A name given while the agent wasn't up goes now, after the
@@ -1122,10 +1124,19 @@ impl SessionView {
         self.models.current = ModelInfo::parse(&state["model"]);
         self.models.thinking = state["thinkingLevel"].as_str().unwrap_or("off").to_string();
         self.session_name = state["sessionName"].as_str().map(str::to_string);
-        self.session_seen = state["sessionId"]
-            .as_str()
-            .map(|id| (self.conversation, id.to_string()));
         self.usage.auto_compaction = state["autoCompactionEnabled"].as_bool();
+    }
+
+    /// The session a state names, as the one the conversation counted when
+    /// it was asked knows. An answer that arrives after the tab moved on to
+    /// another conversation (its own /new, /clone, fork or switch) names the
+    /// one before: it is not recorded.
+    pub(super) fn state_answered_in(&mut self, asked: u64, state: &Value) {
+        if asked == self.conversation {
+            self.session_seen = state["sessionId"]
+                .as_str()
+                .map(|id| (self.conversation, id.to_string()));
+        }
     }
 
     /// A remote session's snapshot, on attaching or attaching again: its
@@ -1197,9 +1208,7 @@ impl SessionView {
             // A state that doesn't say which session it is leaves only the
             // messages to tell: another start than the snapshot shown before.
             let another = match (&self.session_seen, session.as_str()) {
-                (Some((counted, known)), Some(id)) => {
-                    *counted == self.conversation && known != id
-                }
+                (Some((counted, known)), Some(id)) => *counted == self.conversation && known != id,
                 _ => shown_before.is_some() && all.is_some() && !same_as_before,
             };
             if another {
@@ -1209,6 +1218,7 @@ impl SessionView {
         }
         self.extension.dialogs.clear();
         self.apply_state(&snapshot["state"]);
+        self.state_answered_in(self.conversation, &snapshot["state"]);
         if starting {
             self.models.provisional = Provisional::Off;
             self.backend.startup.state_answered(None);
