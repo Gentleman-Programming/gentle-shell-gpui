@@ -10798,3 +10798,149 @@ fn phone_private_bot_create_is_owner_only_and_forwards_to_the_relay() {
     assert!(listed.contains(&json!(id)), "{listed:?}");
     assert!(listed.contains(&existing), "{listed:?}");
 }
+
+#[test]
+fn duplicate_server_run_is_refused_by_instance_lock_and_concurrent_start_succeeds() {
+    let scratch = Scratch::new("lock");
+    let client = scratch.client();
+    assert!(scratch.0.join("state").join("server.lock").exists());
+
+    // A second `run` against the same state folder fails immediately on the
+    // OS instance lock rather than racing endpoint or network binds.
+    let duplicate = scratch.command("run").output().unwrap();
+    assert!(!duplicate.status.success());
+    let stderr = String::from_utf8_lossy(&duplicate.stderr);
+    assert!(
+        stderr.contains("a server already listens"),
+        "expected lock refusal in stderr, got: {stderr}"
+    );
+
+    // Concurrent `start` while a server already runs succeeds cleanly.
+    let again = scratch.command("start").output().unwrap();
+    assert!(
+        again.status.success(),
+        "second start failed: {}",
+        String::from_utf8_lossy(&again.stderr)
+    );
+
+    // Once stopped, the lock is released and a fresh server starts cleanly.
+    drop(client);
+    let stopped = scratch.command("stop").output().unwrap();
+    assert!(
+        stopped.status.success(),
+        "stop failed: {}",
+        String::from_utf8_lossy(&stopped.stderr)
+    );
+    let restarted = scratch.command("start").output().unwrap();
+    assert!(
+        restarted.status.success(),
+        "restart after stop failed: {}",
+        String::from_utf8_lossy(&restarted.stderr)
+    );
+    let _ = scratch.command("stop").output();
+
+    // Cold-start race: hold the first server in `restore()` via a FIFO at
+    // `sessions.json`, launch a second `start` before restore completes, then
+    // release restore and verify both succeed with only one server instance.
+    let cold = Scratch::new("lock-cold");
+    let state = cold.0.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let fifo = state.join("sessions.json");
+    let fifo_c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: `fifo_c` is a valid NUL-terminated path for `mkfifo`.
+    assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+
+    let mut first = cold
+        .command("start")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let wait_until = std::time::Instant::now() + Duration::from_secs(5);
+    let mut fifo_writer = loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+        {
+            Ok(file) => break file,
+            Err(_) if std::time::Instant::now() < wait_until => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => panic!("first server never reached restore: {err}"),
+        }
+    };
+
+    let pid_before = std::fs::read_to_string(state.join("server.pid"))
+        .unwrap()
+        .trim()
+        .to_string();
+    assert!(!pid_before.is_empty());
+
+    let mut second = cold
+        .command("start")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        first.try_wait().unwrap().is_none(),
+        "first start must still wait while restore is held"
+    );
+    assert!(
+        second.try_wait().unwrap().is_none(),
+        "second start must wait on the restoring server rather than seeing it alive"
+    );
+
+    fifo_writer.write_all(b"[]").unwrap();
+    drop(fifo_writer);
+
+    let first_out = first.wait_with_output().unwrap();
+    assert!(
+        first_out.status.success(),
+        "first cold start failed: {}",
+        String::from_utf8_lossy(&first_out.stderr)
+    );
+    let second_out = second.wait_with_output().unwrap();
+    assert!(
+        second_out.status.success(),
+        "second cold start failed: {}",
+        String::from_utf8_lossy(&second_out.stderr)
+    );
+    // The first start launched the server; the second joined it.
+    let first_said = String::from_utf8_lossy(&first_out.stdout);
+    assert!(
+        first_said.starts_with("started"),
+        "first start should report started: {first_said}"
+    );
+    let second_said = String::from_utf8_lossy(&second_out.stdout);
+    assert!(
+        second_said.starts_with("already running"),
+        "second start should report already running: {second_said}"
+    );
+
+    let pid_after = std::fs::read_to_string(state.join("server.pid"))
+        .unwrap()
+        .trim()
+        .to_string();
+    assert_eq!(
+        pid_before, pid_after,
+        "only one server instance should own server.lock"
+    );
+    let log = std::fs::read_to_string(state.join("server.log")).unwrap();
+    assert_eq!(
+        log.matches("listening at").count(),
+        1,
+        "expected only one listening server instance, log:\n{log}"
+    );
+    let cold_stopped = cold.command("stop").output().unwrap();
+    assert!(
+        cold_stopped.status.success(),
+        "cold-start stop failed: {}",
+        String::from_utf8_lossy(&cold_stopped.stderr)
+    );
+}
