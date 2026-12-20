@@ -9230,7 +9230,7 @@ fn a_restart_cancels_the_pane_requests_of_the_agent_it_replaced() {
         (
             Some(1),
             String::new(),
-            "Error: the agent restarted; nothing was opened or typed\n".into()
+            "Error: the agent restarted before the app answered; check with gentle-pane list before retrying\n".into()
         )
     );
     app.send(&relay::pane_result(

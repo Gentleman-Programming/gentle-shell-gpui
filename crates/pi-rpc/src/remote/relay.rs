@@ -229,8 +229,9 @@
 //!   that its pane is gone), or whose attachment detached or left is
 //!   refused (`<id> is no longer valid: run gentle-pane list again`) and
 //!   no client is asked. A pending `pane` ends with `error` (`the agent
-//!   restarted; nothing was opened or typed`) once the session's agent is
-//!   replaced or put to sleep.
+//!   restarted before the app answered; check with gentle-pane list
+//!   before retrying`) once the session's agent is replaced or put to
+//!   sleep; the client may have acted on it already.
 //! - `{"type":"pane_result","id":"…","ok":{…}}` (or `"error":"…"`): a
 //!   client's answer to `pane_request` `id`: what it did, by op: split
 //!   `{"pane":"p7","direction":"right"}` (`right`, `down`, or `tab` when it

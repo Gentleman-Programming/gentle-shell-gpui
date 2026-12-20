@@ -607,8 +607,9 @@ struct PaneWait {
 }
 
 /// Why a pane request ended when the agent that asked was replaced or put
-/// to sleep before the app answered.
-const AGENT_RESTARTED: &str = "the agent restarted; nothing was opened or typed";
+/// to sleep before the app answered: the app may have acted already.
+const AGENT_RESTARTED: &str =
+    "the agent restarted before the app answered; check with gentle-pane list before retrying";
 
 /// Why an op naming pane handle `handle` is refused: no such handle, its
 /// pane closed, or the app attachment that listed it is gone.
@@ -3374,7 +3375,7 @@ impl Server {
         let host_id = format!("pane-{}", self.next());
         let (outcome, waiting) = mpsc::channel();
         let mut asked_op = op.clone();
-        let (chosen, attachment, handle) = {
+        let (chosen, attachment, handle, generation) = {
             let mut state = self.state.lock().unwrap();
             let found = state.session(session).ok_or(NO_SESSION)?;
             if !bool::from(found.pane_token.as_bytes().ct_eq(token.as_bytes())) {
@@ -3439,6 +3440,7 @@ impl Server {
                 chosen.connection.clone(),
                 (chosen.number, attachment),
                 handle,
+                generation,
             )
         };
         // Its waiter first: a request the app got always has one.
@@ -3487,6 +3489,18 @@ impl Server {
             self.panes.lock().unwrap().remove(&host_id);
             return Err(format!("could not wait for the app: {error}"));
         }
+        // The agent that asked is still the session's: else it isn't sent,
+        // and its waiter hears so (now, or from the restart) once.
+        let current = || {
+            let mut state = self.state.lock().unwrap();
+            state.session(session).map(|found| found.generation) == Some(generation)
+        };
+        if !current() {
+            if let Some(wait) = self.panes.lock().unwrap().remove(&host_id) {
+                let _ = wait.outcome.send(Err(AGENT_RESTARTED.into()));
+            }
+            return Ok(());
+        }
         // Sent with the state free: a slow client holds up no one else.
         // Not sent, its waiter answers why, once.
         if let Err(error) = chosen.send(&wire::pane_request(&host_id, session, &asked_op))
@@ -3495,6 +3509,11 @@ impl Server {
             let _ = wait
                 .outcome
                 .send(Err(format!("could not ask the app: {error:#}")));
+        }
+        // A restart while it was sent: its waiter's `pane_cancel` may have
+        // gone first, so the app hears it again, after the request.
+        if !current() {
+            let _ = chosen.send(&wire::pane_cancel(&host_id));
         }
         Ok(())
     }
