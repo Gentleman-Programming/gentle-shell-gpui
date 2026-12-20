@@ -245,7 +245,7 @@ fn stop_within(
             Ok((connection, hello)) => {
                 let actual_instance = hello["instance"].as_str().map(str::to_owned);
                 if !is_observed_server(paths, &observed, actual_instance.as_deref()) {
-                    bail!("{OWNERSHIP_CHANGED}");
+                    return Err(not_the_observed_server(&observed));
                 }
                 let target = actual_instance.or(match observed {
                     local::LockState::Owned(owner) => Some(owner.instance),
@@ -274,6 +274,22 @@ fn stop_within(
     connection.send(&json!({"type": "stop_server"}))?;
     wait_for_instance_stop(paths, target_instance.as_deref(), until, stop_deadline)?;
     Ok(StopOutcome::Stopped)
+}
+
+/// Why a server that answered is not the one `observed` when the stop began.
+/// Against a recorded owner, the record may also be one a server left when it
+/// exited without cleanup, read while an older version that doesn't write it
+/// holds the lock: say how that one is stopped, since running stop again
+/// meets the same record.
+fn not_the_observed_server(observed: &local::LockState) -> anyhow::Error {
+    match observed {
+        local::LockState::Owned(_) => anyhow!(
+            "{OWNERSHIP_CHANGED}, or server.pid was left by a server that exited without \
+             cleaning up while an older version that doesn't write it runs now; stop that \
+             one with its own `stop` or its service manager"
+        ),
+        local::LockState::Unlocked | local::LockState::Unknown => anyhow!("{OWNERSHIP_CHANGED}"),
+    }
 }
 
 /// Whether the server that answered as `actual_instance` is the one `observed`
@@ -339,7 +355,7 @@ fn wait_for_locked_server(
             let actual_instance = hello["instance"].as_str().map(str::to_owned);
             if released || !is_observed_server(paths, observed, actual_instance.as_deref()) {
                 drop(connection);
-                bail!("{OWNERSHIP_CHANGED}");
+                return Err(not_the_observed_server(observed));
             }
             return Ok(Some((connection, actual_instance)));
         }
@@ -942,6 +958,20 @@ fn plist_text(args: &[String], log: &Path) -> String {
 }
 
 fn install_run_key(paths: &Paths, exe: &Path, options: &Options) -> Result<()> {
+    // A running server keeps its old binary and options: replace it, as
+    // systemd's restart and launchd's bootout and bootstrap do.
+    stop(paths)?;
+    // `start` reports `false` when another server answered instead of the
+    // one it launched (one started meanwhile, maybe by another binary or
+    // with other options): that isn't the replacement this install asked for.
+    // The sign-in entry is written only once the replacement runs, so a
+    // refused install leaves the previous entry as it was.
+    if !start(paths, options)? {
+        bail!(
+            "another server started while installing; stop it and run install again \
+             so the installed binary and options apply"
+        );
+    }
     let line = run_line(exe, &options.args());
     run(
         "reg",
@@ -949,18 +979,6 @@ fn install_run_key(paths: &Paths, exe: &Path, options: &Options) -> Result<()> {
             "add", RUN_KEY, "/v", RUN_VALUE, "/t", "REG_SZ", "/d", &line, "/f",
         ],
     )?;
-    // A running server keeps its old binary and options: replace it, as
-    // systemd's restart and launchd's bootout and bootstrap do.
-    stop(paths)?;
-    // `start` reports `false` when another server answered instead of the
-    // one it launched (one started meanwhile, maybe by another binary or
-    // with other options): that isn't the replacement this install asked for.
-    if !start(paths, options)? {
-        bail!(
-            "another server started while installing; stop it and run install again \
-             so the installed binary and options apply"
-        );
-    }
     println!("installed; the server runs now and when you sign in to Windows");
     Ok(())
 }
@@ -1959,6 +1977,43 @@ mod tests {
             "a lock holder without an owner record must receive stop_server"
         );
         assert_eq!(outcome.unwrap(), StopOutcome::Stopped);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_within_explains_an_owner_record_left_by_a_server_that_crashed() {
+        let dir = std::env::temp_dir().join(format!("gss-svc-stale-record-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::in_dir(&dir);
+        paths.create().unwrap();
+
+        // A server that never writes server.pid holds the lock, while the
+        // record left by a server that exited without cleanup names another.
+        let lock = local::InstanceLock::acquire(&paths).unwrap();
+        std::fs::write(
+            paths.dir.join("server.pid"),
+            r#"{"pid":999999,"instance":"crashed-inst","args":[]}"#,
+        )
+        .unwrap();
+        let older = bind_raw_listener(&paths);
+        let server = std::thread::spawn(move || {
+            accept_within(&older, Duration::from_secs(2)).is_some_and(|stream| {
+                answer_hello_and_see_stop(stream, Some("older-inst"), Duration::from_secs(1))
+            })
+        });
+
+        let result = stop_within(&paths, Duration::from_secs(2), Duration::from_secs(3));
+        assert!(
+            !server.join().unwrap(),
+            "a server that isn't the recorded owner must not receive stop_server"
+        );
+        drop(lock);
+        let err = result.expect_err("the stop must refuse a server other than the recorded owner");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("ownership changed") && message.contains("exited without cleaning up"),
+            "unexpected error: {err:#}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
