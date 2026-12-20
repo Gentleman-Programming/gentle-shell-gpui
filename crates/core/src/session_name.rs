@@ -17,6 +17,9 @@ pub struct PendingName {
     conversation: u64,
     /// Sent, and its answer still on its way.
     sent: bool,
+    /// Which choice it is, counted over every choice: an answer clears only
+    /// the choice it answers, even when an earlier one had the same text.
+    generation: u64,
 }
 
 impl PendingName {
@@ -32,6 +35,7 @@ impl PendingName {
             name: Some(name.to_string()),
             conversation,
             sent: false,
+            generation: self.generation + 1,
         };
         true
     }
@@ -45,23 +49,32 @@ impl PendingName {
     }
 
     /// The name to send now to the agent showing `conversation`: one waiting
-    /// for it and not on its way already.
-    pub fn take_to_send(&mut self, conversation: u64) -> Option<String> {
+    /// for it and not on its way already, with the choice it is, which its
+    /// answer gives back to [`Self::answered`].
+    pub fn take_to_send(&mut self, conversation: u64) -> Option<(u64, String)> {
         if self.sent {
             return None;
         }
         let name = self.shown(conversation)?.to_string();
         self.sent = true;
-        Some(name)
+        Some((self.generation, name))
     }
 
-    /// The agent answered the request that sent `name` for `conversation`,
-    /// taking it or not: it no longer waits, unless another name was chosen
-    /// meanwhile.
-    pub fn answered(&mut self, conversation: u64, name: &str) {
-        if self.shown(conversation) == Some(name) {
-            *self = Self::default();
+    /// The agent answered the request that sent choice `generation` for
+    /// `conversation`, taking it or not: it no longer waits, unless another
+    /// name was chosen meanwhile (the same text chosen again included).
+    pub fn answered(&mut self, conversation: u64, generation: u64) {
+        if self.shown(conversation).is_some() && self.generation == generation {
+            self.forget();
         }
+    }
+
+    /// Nothing waits any more (the conversation it named is gone). The
+    /// choices keep their count, so a late answer to one never clears a
+    /// later one.
+    pub fn forget(&mut self) {
+        self.name = None;
+        self.sent = false;
     }
 
     /// The backend it was sent to went away before answering (a restart):
@@ -85,10 +98,11 @@ mod tests {
         let mut pending = PendingName::default();
         assert!(pending.choose(A, "  Plan del sprint "));
         assert_eq!(pending.shown(A), Some("Plan del sprint"));
-        assert_eq!(pending.take_to_send(A).as_deref(), Some("Plan del sprint"));
+        let (sent, name) = pending.take_to_send(A).unwrap();
+        assert_eq!(name, "Plan del sprint");
         assert_eq!(pending.take_to_send(A), None, "already on its way");
         assert_eq!(pending.shown(A), Some("Plan del sprint"));
-        pending.answered(A, "Plan del sprint");
+        pending.answered(A, sent);
         assert_eq!(pending.shown(A), None);
         assert_eq!(pending.take_to_send(A), None);
     }
@@ -107,20 +121,42 @@ mod tests {
     fn a_later_name_outlives_the_answer_to_an_earlier_one() {
         let mut pending = PendingName::default();
         pending.choose(A, "First");
-        assert_eq!(pending.take_to_send(A).as_deref(), Some("First"));
+        let (first, name) = pending.take_to_send(A).unwrap();
+        assert_eq!(name, "First");
         pending.choose(A, "Second");
-        pending.answered(A, "First");
+        pending.answered(A, first);
         assert_eq!(pending.shown(A), Some("Second"));
-        assert_eq!(pending.take_to_send(A).as_deref(), Some("Second"));
+        assert_eq!(pending.take_to_send(A).unwrap().1, "Second");
+    }
+
+    #[test]
+    fn only_the_answer_to_the_latest_choice_clears_it_even_with_the_same_text() {
+        let mut pending = PendingName::default();
+        pending.choose(A, "First");
+        let first = pending.take_to_send(A).unwrap();
+        pending.choose(A, "Second");
+        let second = pending.take_to_send(A).unwrap();
+        pending.choose(A, "First");
+        let last = pending.take_to_send(A).unwrap();
+        assert_eq!(last.1, "First");
+        pending.answered(A, first.0);
+        assert_eq!(pending.shown(A), Some("First"), "the first answer is stale");
+        pending.answered(A, second.0);
+        assert_eq!(pending.shown(A), Some("First"), "so is the second");
+        pending.answered(A, last.0);
+        assert_eq!(pending.shown(A), None);
     }
 
     #[test]
     fn a_name_sent_to_a_backend_that_went_away_is_sent_again() {
         let mut pending = PendingName::default();
         pending.choose(A, "Plan");
-        pending.take_to_send(A);
+        let (sent, _) = pending.take_to_send(A).unwrap();
         pending.resend();
-        assert_eq!(pending.take_to_send(A).as_deref(), Some("Plan"));
+        let (again, name) = pending.take_to_send(A).unwrap();
+        assert_eq!((again, name.as_str()), (sent, "Plan"), "the same choice");
+        pending.answered(A, sent);
+        assert_eq!(pending.shown(A), None);
     }
 
     #[test]
@@ -130,17 +166,17 @@ mod tests {
         assert_eq!(pending.shown(B), None);
         assert_eq!(pending.take_to_send(B), None);
         // Still A's, should the tab go back to it.
-        assert_eq!(pending.take_to_send(A).as_deref(), Some("Plan A"));
+        assert_eq!(pending.take_to_send(A).unwrap().1, "Plan A");
     }
 
     #[test]
     fn an_answer_for_another_conversation_leaves_the_name_waiting() {
         let mut pending = PendingName::default();
         pending.choose(A, "Plan");
-        pending.take_to_send(A);
-        pending.answered(B, "Plan");
+        let (sent, _) = pending.take_to_send(A).unwrap();
+        pending.answered(B, sent);
         assert_eq!(pending.shown(A), Some("Plan"));
-        pending.answered(A, "Plan");
+        pending.answered(A, sent);
         assert_eq!(pending.shown(A), None);
     }
 }

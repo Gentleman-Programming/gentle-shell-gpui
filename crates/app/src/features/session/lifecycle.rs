@@ -183,7 +183,7 @@ impl SessionView {
         self.backend.launching_session = None;
         self.restored_title = None;
         // So does a name given here the old folder's agent never took.
-        self.pending_name = Default::default();
+        self.pending_name.forget();
         if self.backend.started {
             self.start(window, cx);
         } else {

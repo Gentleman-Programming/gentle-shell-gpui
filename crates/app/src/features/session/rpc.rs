@@ -1730,12 +1730,14 @@ impl SessionView {
             return;
         }
         let conversation = self.conversation;
-        let Some(name) = self.pending_name.take_to_send(conversation) else {
+        let Some((generation, name)) = self.pending_name.take_to_send(conversation) else {
             return;
         };
         let command = json!({"type": "set_session_name", "name": name});
         self.request(command, cx, move |this, result, _| {
-            this.pending_name.answered(conversation, &name);
+            // Only the answer to the latest choice ends its wait; an earlier
+            // one's still names the agent, hidden under the latest choice.
+            this.pending_name.answered(conversation, generation);
             // The tab shows another conversation now: the answer, taken or
             // refused, was about the one it named.
             if this.conversation != conversation {
