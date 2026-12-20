@@ -273,6 +273,16 @@ impl Store {
         self.save(&list)
     }
 
+    /// Drop every subscription: the list goes empty in memory and in the
+    /// file, which is replaced with an empty one, atomically and owner
+    /// only. When the saved owner changes, the phones enrolled for the old
+    /// one hear no more.
+    pub fn clear(&self) -> Result<()> {
+        let mut list = self.list.lock().unwrap();
+        list.clear();
+        self.save(&list)
+    }
+
     fn save(&self, list: &[Subscription]) -> Result<()> {
         let value = Value::Array(list.iter().map(Subscription::to_value).collect());
         crate::saved::write_private(&self.file, &value.to_string())
@@ -581,6 +591,36 @@ mod tests {
         let mut gone = machines("waiting");
         gone[0]["status"] = json!("unreachable");
         assert_eq!(changes(&at("working"), &states(&gone)), vec![]);
+    }
+
+    #[test]
+    fn clearing_drops_every_subscription_in_memory_and_in_the_file() {
+        let dir = std::env::temp_dir().join(format!("gss-push-clear-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::load(&dir);
+        let phone = |n: u8| Subscription {
+            endpoint: format!("https://push.invalid/send/{n}"),
+            p256dh: vec![4u8; 65],
+            auth: vec![7u8; 16],
+        };
+        store.add(phone(1)).unwrap();
+        store.add(phone(2)).unwrap();
+        assert_eq!(store.list().len(), 2);
+        assert!(store.has("https://push.invalid/send/1"));
+        store.clear().unwrap();
+        assert!(store.list().is_empty());
+        assert!(!store.has("https://push.invalid/send/1"));
+        // The file is empty too, and a store loaded from it has none.
+        assert_eq!(
+            std::fs::read_to_string(dir.join("web-push.json")).unwrap(),
+            "[]"
+        );
+        assert!(Store::load(&dir).list().is_empty());
+        // And it takes new subscriptions again.
+        store.add(phone(3)).unwrap();
+        assert_eq!(Store::load(&dir).list().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

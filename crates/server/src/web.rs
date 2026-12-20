@@ -297,10 +297,7 @@ pub fn read_settings(
             .and_then(|saved| WebProxy::from_json(&saved)),
     };
     let proxy = proxy.map_err(|why| {
-        format!(
-            "phone access: the saved proxy settings are invalid: {why}; \
-             save them again or remove web.json"
-        )
+        format!("the saved proxy settings are invalid: {why}; save them again or remove web.json")
     });
     (switch, proxy)
 }
@@ -1162,10 +1159,31 @@ fn answer(hub: &Hub, request: &Request) -> Answer {
     }
 }
 
+/// The hub's notification sender, however often serving starts again with
+/// that hub; replaced when it serves with another.
+type Started = Option<(std::sync::Weak<Hub>, Arc<crate::push::Sender>)>;
+static STARTED: Mutex<Started> = Mutex::new(None);
+
+/// Drop every Web Push subscription, the one serving with and the file
+/// keeping them: when the saved owner changes, the phones enrolled for the
+/// old one are not the new owner's, and hear no more of its sessions.
+pub fn clear_subscriptions(state: &Path) {
+    let sender = {
+        let started = STARTED.lock().unwrap();
+        started.as_ref().map(|(_, sender)| sender.clone())
+    };
+    let cleared = match sender {
+        Some(sender) => sender.store.clear(),
+        // No sender runs: empty the file, so the first one loads none.
+        None => crate::push::Store::load(state).clear(),
+    };
+    if let Err(error) = cleared {
+        eprintln!("phone access: could not clear the push subscriptions: {error:#}");
+    }
+}
+
 /// The hub's notification sender, started with it the first time.
 fn notifications(hub: &Arc<Hub>, state: &Path) -> Option<Arc<crate::push::Sender>> {
-    type Started = Option<(std::sync::Weak<Hub>, Arc<crate::push::Sender>)>;
-    static STARTED: Mutex<Started> = Mutex::new(None);
     let mut started = STARTED.lock().unwrap();
     if let Some((watched, sender)) = started.as_ref()
         && watched
@@ -1963,12 +1981,10 @@ mod tests {
             read_settings(&file, 47472),
             (
                 on,
-                Err(
-                    "phone access: the saved proxy settings are invalid: the bind address \
+                Err("the saved proxy settings are invalid: the bind address \
                      can't be a wildcard (0.0.0.0 or ::); name one address; save them again \
                      or remove web.json"
-                        .into()
-                )
+                    .into())
             )
         );
         // One that can't be read as settings either.
@@ -1977,7 +1993,7 @@ mod tests {
         assert!(!switch.enabled);
         let why = proxy.unwrap_err();
         assert!(
-            why.starts_with("phone access: the saved proxy settings are invalid: "),
+            why.starts_with("the saved proxy settings are invalid: "),
             "{why}"
         );
         // As a file of an older server: the default.

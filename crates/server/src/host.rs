@@ -332,6 +332,12 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
     let web_file = paths.dir.join("web.json");
     let (saved_switch, saved_proxy) = web::read_settings(&web_file, web::DEFAULT_PORT);
     let mut web_switch = saved_switch;
+    // The identity the saved settings name, for the options that replace
+    // them: the phones enrolled for another owner hear no more.
+    let saved_identity = saved_proxy
+        .as_ref()
+        .ok()
+        .map(|saved| (saved.identity_header.clone(), saved.owner.clone()));
     let (mut web_proxy, mut web_invalid) = match saved_proxy {
         Ok(proxy) => (proxy, None),
         Err(why) => (WebProxy::default(), Some(why)),
@@ -349,6 +355,18 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
             // them again.
             Some(proxy) => match web::write_settings(&web_file, web_switch, proxy) {
                 Ok(()) => {
+                    // The owner changed with these options: the phones
+                    // enrolled for the old one are not the new owner's.
+                    let owner_changed = match &saved_identity {
+                        Some((header, owner)) => {
+                            *header != proxy.identity_header || *owner != proxy.owner
+                        }
+                        // Settings that can't be used are replaced.
+                        None => true,
+                    };
+                    if owner_changed {
+                        web::clear_subscriptions(&paths.dir);
+                    }
                     web_proxy = proxy.clone();
                     web_invalid = None;
                 }
@@ -1896,6 +1914,14 @@ impl Server {
                     drop(web);
                     self.tell_local(&self.hosting_message());
                     return;
+                }
+                // The saved owner changed: the phones enrolled for the old
+                // one are not the new owner's, and hear no more of its
+                // sessions; dropped before it serves with the new settings.
+                if web.proxy.identity_header != proxy.identity_header
+                    || web.proxy.owner != proxy.owner
+                {
+                    web::clear_subscriptions(&self.paths.dir);
                 }
                 web.switch = switch;
                 web.proxy = proxy;
@@ -5441,7 +5467,7 @@ mod tests {
         let why = proxy.unwrap_err();
         assert_eq!(
             why,
-            "phone access: the saved proxy settings are invalid: trusted proxies need an \
+            "the saved proxy settings are invalid: trusted proxies need an \
              identity header and an owner; save them again or remove web.json"
         );
         {
@@ -5476,6 +5502,75 @@ mod tests {
         assert_eq!(told.error.as_deref(), Some(NOT_HOST));
         assert!(server.web.lock().unwrap().invalid.is_none());
         std::fs::remove_dir_all(&server.paths.dir).unwrap();
+    }
+
+    /// An owner change revokes Web Push: the subscriptions saved for the
+    /// old owner are dropped when the settings that name the owner change;
+    /// a change that keeps the owner keeps them.
+    #[test]
+    fn an_owner_change_drops_the_push_subscriptions_of_the_old_owner() {
+        #[cfg(unix)]
+        let server = test_server("web-owner", None);
+        #[cfg(not(unix))]
+        let server = test_server("web-owner");
+        let dir = server.paths.dir.clone();
+        std::fs::create_dir_all(&dir).unwrap();
+        let enroll = || {
+            crate::push::Store::load(&dir)
+                .add(crate::push::Subscription {
+                    endpoint: "https://push.invalid/send/1".into(),
+                    p256dh: vec![4u8; 65],
+                    auth: vec![7u8; 16],
+                })
+                .unwrap();
+        };
+        enroll();
+        assert_eq!(crate::push::Store::load(&dir).list().len(), 1);
+        // A change of the port and the public host, the owner staying: the
+        // phone stays subscribed.
+        server.apply_web(
+            Some(true),
+            Some(8080),
+            Some(WebProxy {
+                host: Some("phone.example.com".into()),
+                ..WebProxy::default()
+            }),
+        );
+        assert_eq!(
+            crate::push::Store::load(&dir).list().len(),
+            1,
+            "the owner stayed, so the phone stays"
+        );
+        // The saved owner changes: the phone enrolled for the old one is
+        // dropped, before it serves with the new settings.
+        server.apply_web(
+            Some(true),
+            Some(8080),
+            Some(WebProxy {
+                identity_header: Some("X-Auth-Email".into()),
+                owner: Some("me@example.com".into()),
+                ..WebProxy::default()
+            }),
+        );
+        assert_eq!(
+            crate::push::Store::load(&dir).list().len(),
+            0,
+            "an owner change drops the subscriptions of the old owner"
+        );
+        // The settings change again with the owner kept: nothing more is
+        // dropped.
+        enroll();
+        server.apply_web(
+            Some(true),
+            Some(9090),
+            Some(WebProxy {
+                identity_header: Some("X-Auth-Email".into()),
+                owner: Some("me@example.com".into()),
+                ..WebProxy::default()
+            }),
+        );
+        assert_eq!(crate::push::Store::load(&dir).list().len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Once the server starts stopping it no longer saves phone access

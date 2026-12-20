@@ -128,6 +128,17 @@ fn save_web_options(
     });
     let (switch, saved) = web::read_settings(&file, web::DEFAULT_PORT);
     let switch = on.unwrap_or(switch);
+    // The saved owner changed with the settings given: the phones enrolled
+    // for the old one are not the new owner's, and hear no more of its
+    // sessions.
+    let owner_changed = match (&given, &saved) {
+        (Some(proxy), Ok(saved)) => {
+            saved.identity_header != proxy.identity_header || saved.owner != proxy.owner
+        }
+        // Settings that can't be used are replaced by the ones given.
+        (Some(_), Err(_)) => true,
+        (None, _) => false,
+    };
     let proxy = match &given {
         Some(proxy) => proxy.clone(),
         None => saved.map_err(|why| anyhow!(why))?,
@@ -138,6 +149,9 @@ fn save_web_options(
             file.display()
         )
     })?;
+    if owner_changed {
+        web::clear_subscriptions(&paths.dir);
+    }
     stop()?;
     // The stopped server could write `web.json` until it was gone (a change
     // from Desktop): what was given wins over it, the rest stays. What it
@@ -274,12 +288,19 @@ pub fn status(paths: &Paths) -> Result<()> {
     // Whether it serves the phone, never where: the prefix is secret, and
     // this output ends up pasted in bug reports. `phone-url` says where.
     if let Ok(web) = web_status(&connection) {
-        match (web.on, status_error_text(&web)) {
-            (false, _) => {}
-            (true, Some(line)) => println!("{line}"),
-            (true, None) => println!(
-                "phone access: serving; `gentle-shell-server phone-url` says how to reach it"
-            ),
+        if !web.on {
+            // A save the server couldn't write is told even while phone
+            // access is off, as the page does.
+            if let Some(line) = off_error_text(&web) {
+                println!("{line}");
+            }
+        } else {
+            match status_error_text(&web) {
+                Some(line) => println!("{line}"),
+                None => println!(
+                    "phone access: serving; `gentle-shell-server phone-url` says how to reach it"
+                ),
+            }
         }
     }
     Ok(())
@@ -299,6 +320,9 @@ pub fn phone_url(paths: &Paths) -> Result<()> {
     })?;
     let web = web_status(&connection)?;
     if !web.on {
+        if let Some(why) = off_error_text(&web) {
+            bail!("{why}");
+        }
         bail!(
             "phone access is off; start the server with --web, or switch it on in Gentle Shell \
              Desktop under Configuration > Remote access > Tailnet > Phone access"
@@ -385,6 +409,14 @@ fn phone_text(web: &relay::WebStatus, name: impl FnOnce() -> Option<String>) -> 
          machine's owner.\n"
     ));
     text
+}
+
+/// How `status` and `phone-url` word phone access that is off while `web`
+/// carries an error: a save the server couldn't write — an enable or a
+/// change tried from the page — or saved proxy settings that can't be
+/// used. `None` without an error.
+fn off_error_text(web: &relay::WebStatus) -> Option<String> {
+    Some(format!("phone access is off: {}", web.error.as_deref()?))
 }
 
 /// How `status` words phone access's error, as `web` says it: a save that
@@ -1021,7 +1053,7 @@ mod tests {
         });
         let why = refused.unwrap_err().to_string();
         assert!(
-            why.starts_with("phone access: the saved proxy settings are invalid: "),
+            why.starts_with("the saved proxy settings are invalid: "),
             "{why}"
         );
         assert_eq!(
@@ -1029,6 +1061,66 @@ mod tests {
             invalid
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `install` saving proxy settings with another owner drops the push
+    /// subscriptions enrolled for the old one: the phones that hear of the
+    /// new owner's sessions are the new owner's. The same owner keeps them.
+    #[test]
+    fn install_with_another_owner_drops_the_push_subscriptions_of_the_old_one() {
+        use pi_rpc::remote::proxy::WebProxy;
+        let dir = std::env::temp_dir().join(format!("gss-svc-owner-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::in_dir(&dir);
+        paths.create().unwrap();
+        let old = WebProxy {
+            identity_header: Some("X-Auth-Email".into()),
+            owner: Some("old@example.com".into()),
+            ..WebProxy::default()
+        };
+        let new = WebProxy {
+            identity_header: Some("X-Auth-Email".into()),
+            owner: Some("new@example.com".into()),
+            ..WebProxy::default()
+        };
+        let file = dir.join("web.json");
+        let switch = crate::tailnet::Switch {
+            enabled: true,
+            port: 8080,
+        };
+        web::write_settings(&file, switch, &old).unwrap();
+        let enroll = || {
+            crate::push::Store::load(&dir)
+                .add(crate::push::Subscription {
+                    endpoint: "https://push.invalid/send/1".into(),
+                    p256dh: vec![4u8; 65],
+                    auth: vec![7u8; 16],
+                })
+                .unwrap();
+        };
+        enroll();
+        assert_eq!(crate::push::Store::load(&dir).list().len(), 1);
+        // The saved owner changes with the settings install saves.
+        let given = Options::parse(
+            &[
+                "--web=8080",
+                "--web-identity-header=X-Auth-Email",
+                "--web-owner=new@example.com",
+            ]
+            .map(String::from),
+        )
+        .unwrap();
+        save_web_options(&paths, &given, || Ok(())).unwrap();
+        assert_eq!(crate::push::Store::load(&dir).list().len(), 0);
+        assert_eq!(
+            web::read_settings(&file, web::DEFAULT_PORT),
+            (switch, Ok(new))
+        );
+        // The same owner again keeps the phones enrolled.
+        enroll();
+        save_web_options(&paths, &given, || Ok(())).unwrap();
+        assert_eq!(crate::push::Store::load(&dir).list().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The server `install` stops can write `web.json` until it is gone (a
@@ -1304,6 +1396,32 @@ mod tests {
         // serving line and `phone-url` prints the address.
         assert_eq!(status_error_text(&serving(47472, None, None)), None);
         assert_eq!(phone_url_error_text(&serving(47472, None, None)), None);
+    }
+
+    /// A save the server couldn't write is told while phone access is off,
+    /// in `status` and `phone-url` alike: the switch's state and the
+    /// reason, not silence. Without an error there is nothing to tell.
+    #[test]
+    fn a_failed_save_is_told_while_phone_access_is_off() {
+        let error = "could not save the phone access settings: the folder is read-only";
+        let off = relay::WebStatus {
+            on: false,
+            error: Some(error.to_string()),
+            ..serving(47472, None, None)
+        };
+        assert_eq!(
+            off_error_text(&off).as_deref(),
+            Some(
+                "phone access is off: could not save the phone access settings: the folder is \
+                 read-only"
+            )
+        );
+        let quiet = relay::WebStatus {
+            on: false,
+            error: None,
+            ..serving(47472, None, None)
+        };
+        assert_eq!(off_error_text(&quiet), None);
     }
 
     #[test]

@@ -8036,7 +8036,7 @@ fn invalid_saved_proxy_settings_keep_phone_access_from_serving_until_saved_again
             true,
             "",
             Some(
-                "phone access: the saved proxy settings are invalid: an identity header and an \
+                "the saved proxy settings are invalid: an identity header and an \
                  owner go together; save them again or remove web.json"
             )
         )
@@ -8220,7 +8220,7 @@ fn a_run_whose_web_switch_cant_be_saved_keeps_the_saved_switch() {
     let web = web_of(&client);
     let error = web.error.clone().unwrap_or_default();
     assert!(
-        error.starts_with("phone access: the saved proxy settings are invalid: "),
+        error.starts_with("the saved proxy settings are invalid: "),
         "{error}"
     );
     assert_eq!((web.on, web.prefix.as_str()), (false, ""));
@@ -8280,10 +8280,14 @@ fn install_that_cannot_save_its_phone_access_settings_leaves_the_running_server(
     std::fs::write(&file, invalid).unwrap();
     let install = scratch.command("install").arg("--web").output().unwrap();
     assert!(!install.status.success(), "{install:?}");
+    let told = String::from_utf8_lossy(&install.stderr).into_owned();
     assert!(
-        String::from_utf8_lossy(&install.stderr)
-            .contains("phone access: the saved proxy settings are invalid: "),
+        told.contains("the saved proxy settings are invalid: "),
         "{install:?}"
+    );
+    assert!(
+        !told.contains("phone access: the saved proxy settings"),
+        "the reason is not prefixed again: {install:?}"
     );
     assert!(
         !String::from_utf8_lossy(&install.stdout).contains("stopped"),
@@ -8295,6 +8299,167 @@ fn install_that_cannot_save_its_phone_access_settings_leaves_the_running_server(
         "{status:?}"
     );
     assert_eq!(std::fs::read_to_string(&file).unwrap(), invalid);
+}
+
+/// An owner change revokes Web Push end to end: the phone enrolled for the
+/// old owner is dropped from the sender that serves with the new settings,
+/// so it hears no more of the new owner's sessions, and the file keeping
+/// the subscriptions is empty for the next start.
+#[test]
+fn an_owner_change_drops_the_push_subscriptions_of_the_old_owner() {
+    use pi_rpc::remote::proxy::WebProxy;
+    let scratch = Scratch::new("webowner");
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .arg("--web-local")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    assert_eq!(
+        web.prefix.len(),
+        64,
+        "serving: {}",
+        web.error.as_deref().unwrap_or_default()
+    );
+    // A phone enrolls for the old owner (the default proxy: no identity
+    // header yet).
+    let (status, push) = http((port, &web.prefix), "GET", "/api/push", None, None);
+    assert_eq!(status, 200, "{push}");
+    let subscription = json!({"endpoint": "https://push.invalid/send/1", "keys": {
+        "p256dh": push["key"].as_str().unwrap(),
+        "auth": "BTBZMqHH6r4Tts7J_aSIgg"}});
+    let body = json!({"subscribe": subscription});
+    assert_eq!(
+        http((port, &web.prefix), "POST", "/api/push", None, Some(&body)).1,
+        json!({"ok": true})
+    );
+    let kept = http(
+        (port, &web.prefix),
+        "GET",
+        "/api/push?endpoint=https%3A%2F%2Fpush.invalid%2Fsend%2F1",
+        None,
+        None,
+    )
+    .1;
+    assert_eq!(kept["subscribed"], true);
+    // The saved settings name another owner: it serves again with them.
+    let proxy = WebProxy {
+        identity_header: Some("X-Auth-Email".into()),
+        owner: Some("new@example.com".into()),
+        ..Default::default()
+    };
+    client.send(&relay::web_proxy(&proxy)).unwrap();
+    let web = web_of(&client);
+    assert_eq!(web.proxy.owner.as_deref(), Some("new@example.com"));
+    assert_eq!(web.prefix.len(), 64, "still serving");
+    // The old owner's phone is dropped from the sender that serves now:
+    // it is no longer subscribed, asked with the new owner's header.
+    let answer = raw(
+        port,
+        &format!(
+            "GET /{prefix}/api/push?endpoint=https%3A%2F%2Fpush.invalid%2Fsend%2F1 \
+             HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+             X-Auth-Email: new@example.com\r\nConnection: close\r\n\r\n",
+            prefix = web.prefix
+        ),
+    );
+    let (_, body) = answer.split_once("\r\n\r\n").unwrap();
+    let kept: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(
+        kept["subscribed"], false,
+        "the old owner's phone is dropped: {answer}"
+    );
+    // And the file keeping them is empty, so a restart loads none.
+    assert_eq!(
+        std::fs::read_to_string(scratch.0.join("state/web-push.json")).unwrap(),
+        "[]"
+    );
+    drop(client);
+    assert!(scratch.command("stop").output().unwrap().status.success());
+}
+
+/// `start` with proxy options naming another owner drops the push
+/// subscriptions enrolled for the old one: they are gone before the server
+/// serves with the new settings.
+#[test]
+fn start_with_another_owner_drops_the_push_subscriptions_of_the_old_one() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+    let scratch = Scratch::new("webowner-start");
+    let port = free_port();
+    // Saved for the old owner, with a phone enrolled for it.
+    let state = scratch.0.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(
+        state.join("web.json"),
+        json!({"enabled": false, "port": port, "identityHeader": "X-Auth-Email",
+               "owner": "old@example.com"})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        state.join("web-push.json"),
+        json!([{"endpoint": "https://push.invalid/send/1", "keys": {
+            "p256dh": B64.encode([4u8; 65]), "auth": B64.encode([7u8; 16])}}])
+        .to_string(),
+    )
+    .unwrap();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .arg("--web-identity-header=X-Auth-Email")
+        .arg("--web-owner=new@example.com")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    // The saved owner changed with the options: the old owner's phone is
+    // dropped, and the new settings are the ones saved.
+    assert_eq!(
+        std::fs::read_to_string(state.join("web-push.json")).unwrap(),
+        "[]"
+    );
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(state.join("web.json")).unwrap()).unwrap();
+    assert_eq!(saved["owner"], "new@example.com");
+    assert!(scratch.command("stop").output().unwrap().status.success());
+}
+
+/// A save the server couldn't write is told by `status` and `phone-url`
+/// while Phone access is off, as the page does: the switch's state and the
+/// reason, not silence.
+#[test]
+fn a_failed_save_is_told_by_status_and_phone_url_while_phone_access_is_off() {
+    let scratch = Scratch::new("webofferror");
+    // Saved proxy settings that can't be used: phone access stays off and
+    // says why.
+    let state = scratch.0.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let invalid = r#"{"enabled":false,"port":8080,"owner":"me@example.com"}"#;
+    std::fs::write(state.join("web.json"), invalid).unwrap();
+    let started = scratch.command("start").output().unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let status = scratch.command("status").output().unwrap();
+    assert!(status.status.success(), "{status:?}");
+    let said = String::from_utf8_lossy(&status.stdout).into_owned();
+    assert!(said.contains("phone access is off"), "{said}");
+    assert!(
+        said.contains("an identity header and an owner go together"),
+        "{said}"
+    );
+    let url = scratch.command("phone-url").output().unwrap();
+    assert!(!url.status.success(), "{url:?}");
+    let said = String::from_utf8_lossy(&url.stderr).into_owned();
+    assert!(said.contains("phone access is off"), "{said}");
+    assert!(
+        said.contains("an identity header and an owner go together"),
+        "{said}"
+    );
+    assert!(scratch.command("stop").output().unwrap().status.success());
 }
 
 /// A stand-in `ssh` in `scratch`'s `bin` that notes each call in
