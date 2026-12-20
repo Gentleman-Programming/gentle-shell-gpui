@@ -183,3 +183,38 @@ fn a_rename_still_waiting_for_the_agent_is_not_sent_to_another_conversation(
     assert!(renames(&played).is_empty(), "A's name never reaches B");
     assert_eq!(named(&view, cx).as_deref(), Some("Plan B"));
 }
+
+/// Changing folder starts the conversation fresh: a name still waiting for
+/// the old folder's agent is neither shown nor sent to the new one.
+#[gpui_kit::test]
+fn change_cwd_drops_a_rename_still_waiting_for_the_agent(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = sleep::tab(vec![sleep::listed(false)], cx);
+    let up = view.update(cx, |view, _| {
+        std::mem::replace(&mut view.backend.status, BackendStatus::Starting)
+    });
+    view.update(cx, |view, cx| view.rename("Plan".into(), cx));
+    played.settle(&view, cx);
+    assert!(renames(&played).is_empty());
+    let folder = std::env::temp_dir().join("elsewhere");
+    view.update_in(cx, |view, window, cx| {
+        // Not restarted here: the agent the new folder gets is played below.
+        view.backend.started = false;
+        view.change_cwd(folder, window, cx);
+    });
+    assert_ne!(named(&view, cx).as_deref(), Some("Plan"));
+    // The new folder's agent is up and answers its first state read.
+    view.update(cx, |view, cx| {
+        view.backend.status = up;
+        view.refresh_state(cx);
+    });
+    played.settle(&view, cx);
+    answer(
+        &mut played,
+        &view,
+        cx,
+        "get_state",
+        json!({"type": "response", "command": "get_state", "success": true, "data": {}}),
+    );
+    assert!(renames(&played).is_empty(), "{:?}", renames(&played));
+    assert_ne!(named(&view, cx).as_deref(), Some("Plan"));
+}
