@@ -191,6 +191,8 @@ pub(super) struct Machines {
     /// The Make host sent and not answered yet.
     making: Option<Making>,
     first_host: Option<FirstHostAttempt>,
+    /// Wait for the local host's ordinary list before sharing local changes.
+    first_host_awaiting_publication: bool,
     /// Numbers `open` requests.
     opens: u64,
     _adding: Task<()>,
@@ -204,6 +206,7 @@ struct FirstHostAttempt {
     connection: Weak<Connection>,
     phase: FirstHostPhase,
     observed_host_publication: bool,
+    stopped: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -237,6 +240,7 @@ impl Machines {
             host: None,
             making: None,
             first_host: None,
+            first_host_awaiting_publication: false,
             opens: 0,
             _adding: Task::ready(()),
         };
@@ -2137,6 +2141,16 @@ pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
     route_from(fingerprint, message, None, cx);
 }
 
+#[cfg(test)]
+pub(super) fn test_route_from(
+    fingerprint: &str,
+    message: &Value,
+    source: &Arc<Connection>,
+    cx: &mut App,
+) {
+    route_from(fingerprint, message, Some(&Arc::downgrade(source)), cx);
+}
+
 fn route_from(fingerprint: &str, message: &Value, source: Option<&Weak<Connection>>, cx: &mut App) {
     // What this machine's server says of its host.
     if fingerprint == remote_machines::THIS_MACHINE && super::heard_from_this_machine(message, cx) {
@@ -2163,6 +2177,25 @@ fn route_from(fingerprint: &str, message: &Value, source: Option<&Weak<Connectio
             .try_global::<Remote>()
             .is_some_and(|remote| remote.machines.host.as_deref() == Some(fingerprint));
         if from_host && let Some(list) = wire::parse_machine_list(message) {
+            if source.is_some_and(|source| !is_current_connection(fingerprint, source, cx)) {
+                return;
+            }
+            let release = list.host
+                && fingerprint == remote_machines::THIS_MACHINE
+                && source.is_some_and(|source| is_current_connection(fingerprint, source, cx));
+            let deferred = cx
+                .global::<Remote>()
+                .machines
+                .first_host_awaiting_publication;
+            if deferred
+                && release
+                && !list
+                    .machines
+                    .iter()
+                    .all(|entry| serde_json::from_value::<Saved>(entry.clone()).is_ok())
+            {
+                return;
+            }
             if list.host
                 && fingerprint == remote_machines::THIS_MACHINE
                 && let Some(source) = source
@@ -2174,7 +2207,7 @@ fn route_from(fingerprint: &str, message: &Value, source: Option<&Weak<Connectio
                 // even if writing this publication to disk fails.
                 attempt.observed_host_publication = true;
             }
-            heard_list(fingerprint, list, cx);
+            heard_list(fingerprint, list, release, cx);
         }
         return;
     }
@@ -2302,6 +2335,9 @@ fn receive_first_host_result(
         == Some(wire::FirstHostOutcome::Cancelled)
     {
         machines.first_host = None;
+        if machines.host.as_deref() != Some(fingerprint) {
+            machines.first_host_awaiting_publication = false;
+        }
         cx.refresh_windows();
         return;
     }
@@ -2316,6 +2352,7 @@ fn receive_first_host_result(
         return;
     }
     let observed_host_publication = attempt.observed_host_publication;
+    let stopped = attempt.stopped;
     // A snapshot supersedes this machine's earlier hello, but must not
     // overwrite a different host discovered while the attempt was pending.
     if role.host {
@@ -2337,10 +2374,13 @@ fn receive_first_host_result(
     let was_host = role.host;
     // A receipt may predate an observed publication; don't replace it with the
     // receipt. Non-host snapshots still carry a role change that must be applied.
-    if !was_host || !observed_host_publication {
-        heard_list(fingerprint, role, cx);
+    if !was_host || (!stopped && !observed_host_publication) {
+        heard_list(fingerprint, role, false, cx);
     }
     let machines = &mut cx.global_mut::<Remote>().machines;
+    if !was_host {
+        machines.first_host_awaiting_publication = false;
+    }
     machines.first_host = None;
     if was_host
         && machines.host.as_deref() == Some(fingerprint)
@@ -2433,7 +2473,7 @@ fn this_machine_at(cx: &App) -> Option<String> {
 /// The host's machine list `list` came from `from`: this computer's list
 /// becomes it; or, from a host that stepped down, the machine it names is
 /// the host now (none when it isn't one of this computer's).
-fn heard_list(from: &str, list: MachineList, cx: &mut App) {
+fn heard_list(from: &str, list: MachineList, release: bool, cx: &mut App) {
     if list.host {
         let machines = list
             .machines
@@ -2441,7 +2481,7 @@ fn heard_list(from: &str, list: MachineList, cx: &mut App) {
             .filter_map(|machine| serde_json::from_value::<Saved>(machine).ok())
             .filter(|machine| !machine.is_this_machine())
             .collect();
-        adopt(machines, cx);
+        adopt(machines, release, cx);
         return;
     }
     let this_machine = this_machine_at(cx);
@@ -2465,7 +2505,7 @@ fn heard_list(from: &str, list: MachineList, cx: &mut App) {
 /// copy read at start, the machines gone from it forgotten, the new ones
 /// connected, and sent to the host when it differs from `heard`. The host
 /// itself stays, whatever its list says.
-fn adopt(heard: Vec<Saved>, cx: &mut App) {
+fn adopt(heard: Vec<Saved>, release: bool, cx: &mut App) {
     let machines = &mut cx.global_mut::<Remote>().machines;
     let host = machines.host.clone();
     let (local, mut base) = match machines.dir.as_deref() {
@@ -2504,10 +2544,19 @@ fn adopt(heard: Vec<Saved>, cx: &mut App) {
     {
         list.push(kept.saved.clone());
     }
-    if let Some(dir) = machines.dir.as_deref()
-        && let Err(error) = write(dir, FILE, &list).and_then(|()| write(dir, SHARED_FILE, &heard))
-    {
-        machines.error = Some(error);
+    let saved = if let Some(dir) = machines.dir.as_deref() {
+        match write(dir, FILE, &list).and_then(|()| write(dir, SHARED_FILE, &heard)) {
+            Ok(()) => true,
+            Err(error) => {
+                machines.error = Some(error);
+                false
+            }
+        }
+    } else {
+        false
+    };
+    if release && saved {
+        machines.first_host_awaiting_publication = false;
     }
     if shared != heard {
         share(&shared, cx);
@@ -2574,9 +2623,12 @@ fn entries(list: &[Saved]) -> Vec<Value> {
 /// A change to the list made here, `list` now, goes to the host, which
 /// every computer reads it from. Unreachable, the host misses it.
 fn share(list: &[Saved], cx: &App) {
-    let connection = cx
-        .try_global::<Remote>()
-        .and_then(|remote| remote.machines.host_connection());
+    let connection = cx.try_global::<Remote>().and_then(|remote| {
+        (!(remote.machines.first_host_awaiting_publication
+            && remote.machines.host.as_deref() == Some(remote_machines::THIS_MACHINE)))
+        .then(|| remote.machines.host_connection())
+        .flatten()
+    });
     if let Some(connection) = connection {
         let _ = connection.send(&wire::put_machines(&entries(list)));
     }
@@ -2708,6 +2760,7 @@ pub fn make_host(fingerprint: &str, cx: &mut App) -> Result<(), String> {
             connection: Arc::downgrade(&connection),
             phase: FirstHostPhase::Apply,
             observed_host_publication: false,
+            stopped: false,
         });
         // A send failure can still mean the server received the request.
         let result = send_first_host_apply(
@@ -3595,10 +3648,37 @@ fn pair(link: &str, device: &str, cx: &mut App) {
     cx.refresh_windows();
 }
 
+/// Whether Settings can stop blocking server additions for a pending attempt.
+pub(crate) fn can_stop_waiting_first_host(cx: &App) -> bool {
+    cx.try_global::<Remote>()
+        .and_then(|remote| remote.machines.first_host.as_ref())
+        .is_some_and(|attempt| !attempt.stopped)
+}
+
+pub(crate) fn stop_waiting_first_host(cx: &mut App) {
+    if !can_stop_waiting_first_host(cx) {
+        return;
+    }
+    let pending_error = language::text(cx, "settings.remote.machines.host_promotion_pending");
+    let machines = &mut cx.global_mut::<Remote>().machines;
+    machines.first_host.as_mut().unwrap().stopped = true;
+    machines.first_host_awaiting_publication = true;
+    if machines.host.as_deref() == Some(remote_machines::THIS_MACHINE)
+        && let Some(connection) = machines.host_connection()
+    {
+        let _ = connection.send(&wire::machines());
+    }
+    if matches!(&machines.add_error, Some(AddMachineError::Other(error)) if *error == pending_error)
+    {
+        machines.add_error = None;
+    }
+    cx.refresh_windows();
+}
+
 /// Add the machine at `address` (SSH, or `tailscale://`), which runs
 /// `gentle-shell-server`, once this computer reaches it.
 fn add_server(address: &ServerAddress, cx: &mut App) {
-    if cx.global::<Remote>().machines.first_host.is_some() {
+    if can_stop_waiting_first_host(cx) {
         let error = language::text(cx, "settings.remote.machines.host_promotion_pending");
         cx.global_mut::<Remote>().machines.add_error = Some(AddMachineError::Other(error));
         cx.refresh_windows();
@@ -3648,7 +3728,7 @@ fn add_server(address: &ServerAddress, cx: &mut App) {
 
 /// Reaching `new` to add it ended: save the machine and keep it connected,
 /// or say why not.
-fn added(
+pub(super) fn added(
     new: Saved,
     identity: Identity,
     reached: anyhow::Result<(Connection, Value)>,

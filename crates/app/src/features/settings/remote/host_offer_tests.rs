@@ -109,6 +109,30 @@ fn host_offer_pending_retry_click_resolves_same_attempt(cx: &mut TestAppContext)
         cx.run_until_parked();
         std::thread::sleep(Duration::from_millis(5));
     };
+    {
+        use gpui_kit::{px, size};
+        let (_, cx) = cx.add_window_view(|_, _| {
+            HostRow(HostPart {
+                offer: HostOffer::Windows,
+                blocked_reason: Some(PENDING),
+                is_host: false,
+            })
+        });
+        for width in [320., 960.] {
+            for rem in [12.8, 16., 24.] {
+                cx.simulate_resize(size(px(width), px(900.)));
+                cx.update(|window, _| window.set_rem_size(px(rem)));
+                cx.run_until_parked();
+                for selector in ["remote-stop-waiting-first-host", "remote-retry-first-host"] {
+                    let bounds = cx.debug_bounds(selector).expect("pending action rendered");
+                    assert!(bounds.size.width > px(0.) && bounds.size.height > px(0.));
+                    assert!(bounds.origin.x >= px(0.) && bounds.origin.y >= px(0.));
+                    assert!(bounds.origin.x + bounds.size.width <= px(width));
+                    assert!(bounds.origin.y + bounds.size.height <= px(900.));
+                }
+            }
+        }
+    }
     let (_, cx) = cx.add_window_view(|_, _| {
         HostRow(HostPart {
             offer: HostOffer::Windows,
@@ -120,6 +144,8 @@ fn host_offer_pending_retry_click_resolves_same_attempt(cx: &mut TestAppContext)
     let button = cx
         .debug_bounds("remote-retry-first-host")
         .expect("retry button");
+    cx.simulate_mouse_move(button.center(), None, Modifiers::none());
+    cx.run_until_parked();
     cx.simulate_click(button.center(), Modifiers::none());
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut resolves = Vec::new();
@@ -136,6 +162,33 @@ fn host_offer_pending_retry_click_resolves_same_attempt(cx: &mut TestAppContext)
     assert_eq!(resolves.len(), 1);
     assert_eq!(resolves[0]["key"], apply["key"]);
     assert_ne!(resolves[0]["id"], apply["id"]);
+
+    let pending = cx.update(|_, cx| language::text(cx, PENDING));
+    let pending_selector: &'static str = format!("remote-host-guidance:{pending}").leak();
+    assert!(cx.debug_bounds(pending_selector).is_some());
+    assert!(cx.update(|_, cx| remote::can_stop_waiting_first_host(cx)));
+    let stop = cx.debug_bounds("remote-stop-waiting-first-host").unwrap();
+    let retry = cx.debug_bounds("remote-retry-first-host").unwrap();
+    assert!(
+        !retry.contains(&stop.center()),
+        "stop center overlaps retry: stop={stop:?}, retry={retry:?}"
+    );
+    cx.simulate_mouse_move(stop.center(), None, Modifiers::none());
+    cx.run_until_parked();
+    cx.simulate_click(stop.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert!(!cx.update(|_, cx| remote::can_stop_waiting_first_host(cx)));
+    let stopped = cx.update(|_, cx| {
+        language::text(
+            cx,
+            "settings.remote.machines.windows_host_confirmation_stopped",
+        )
+    });
+    let stopped_selector = format!("remote-host-guidance:{stopped}").leak();
+    assert!(cx.debug_bounds(stopped_selector).is_some());
+    assert!(cx.debug_bounds(pending_selector).is_none());
+    assert!(cx.debug_bounds("remote-stop-waiting-first-host").is_none());
+    assert!(cx.debug_bounds("remote-retry-first-host").is_some());
 }
 
 #[gpui::test]

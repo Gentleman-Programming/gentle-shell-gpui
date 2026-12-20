@@ -1788,7 +1788,11 @@ impl HostPart {
             {
                 language::text(
                     cx,
-                    "settings.remote.machines.windows_host_confirmation_pending",
+                    if remote::get(cx).is_none() || remote::can_stop_waiting_first_host(cx) {
+                        "settings.remote.machines.windows_host_confirmation_pending"
+                    } else {
+                        "settings.remote.machines.windows_host_confirmation_stopped"
+                    },
                 )
             } else if self.is_host {
                 language::text(cx, "settings.remote.machines.windows_host_active")
@@ -1811,18 +1815,33 @@ impl HostPart {
                         == Some("settings.remote.machines.windows_host_confirmation_pending"),
                     |row| {
                         row.child(
-                            h_flex().flex_wrap().child(
-                                Button::new(("remote-retry-first-host", ix))
-                                    .debug_selector(|| "remote-retry-first-host".into())
-                                    .ghost()
-                                    .xsmall()
-                                    .disabled(!connected)
-                                    .label(language::text(
-                                        cx,
-                                        "settings.remote.machines.windows_host_retry",
-                                    ))
-                                    .on_click(|_, _, cx| remote::retry_first_host(cx)),
-                            ),
+                            h_flex()
+                                .flex_wrap()
+                                .when(remote::can_stop_waiting_first_host(cx), |row| {
+                                    row.child(
+                                        Button::new(("remote-stop-waiting-first-host", ix))
+                                            .debug_selector(|| "remote-stop-waiting-first-host".into())
+                                            .ghost()
+                                            .xsmall()
+                                            .label(language::text(
+                                                cx,
+                                                "settings.remote.machines.windows_host_stop_waiting",
+                                            ))
+                                            .on_click(|_, _, cx| remote::stop_waiting_first_host(cx)),
+                                    )
+                                })
+                                .child(
+                                    Button::new(("remote-retry-first-host", ix))
+                                        .debug_selector(|| "remote-retry-first-host".into())
+                                        .ghost()
+                                        .xsmall()
+                                        .disabled(!connected)
+                                        .label(language::text(
+                                            cx,
+                                            "settings.remote.machines.windows_host_retry",
+                                        ))
+                                        .on_click(|_, _, cx| remote::retry_first_host(cx)),
+                                ),
                         )
                     },
                 )

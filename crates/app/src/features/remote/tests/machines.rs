@@ -1101,6 +1101,237 @@ mod host_role {
     }
 
     #[gpui_kit::test]
+    fn windows_first_host_stop_waiting_allows_add_but_keeps_promotion_guarded(
+        cx: &mut TestAppContext,
+    ) {
+        let scratch = Scratch::new("windows-stop-waiting");
+        start(&scratch, cx);
+        let key = remote_machines::THIS_MACHINE;
+        let hello = json!({"type":"hello", "version":1, "os":"windows", "firstHostRecovery":true});
+        let (initial, requests) = recorded();
+        cx.update(|cx| {
+            super::super::super::serve_machine(
+                Saved::this_machine(),
+                initial,
+                &hello,
+                Vec::new(),
+                cx,
+            )
+        });
+        save_machines(&scratch, &[]);
+        cx.update(|cx| make_host(key, cx)).unwrap();
+        let apply = sent(&requests, "first_host_apply").expect("first request");
+        let (connection, peer) = recovery_peer();
+        cx.update(|cx| super::super::super::machines::reconnect(key, Some(connection), &hello, cx));
+        let resolve = recovery_message(&peer, "first_host_resolve", cx);
+        peer.send(&json!({"type":"first_host_result", "id":resolve["id"], "key":resolve["key"], "outcome":"unknown"})).unwrap();
+        for _ in 0..20 {
+            tick(cx);
+        }
+        let (known, _) = server("known", "linux", cx);
+        let before = cx.update(|cx| get(cx).unwrap().adds());
+        recovery_guarded(cx, before);
+        cx.update(super::super::super::machines::stop_waiting_first_host);
+        cx.update(|cx| add_machine("me@known", "laptop", cx));
+        cx.update(|cx| {
+            let remote = get(cx).unwrap();
+            assert_eq!(remote.add_machine_error(), None);
+            assert_eq!(
+                remote.added_machine(),
+                Some("known is already in your machines.")
+            );
+            assert_eq!(remote.adds(), before + 1);
+        });
+        assert!(saved(&scratch).is_empty());
+        assert!(cx.update(|cx| make_host(key, cx)).is_err());
+        cx.update(super::super::super::retry_first_host);
+        let retry = recovery_message(&peer, "first_host_resolve", cx);
+        assert_eq!(retry["key"], apply["key"]);
+        assert_ne!(retry["id"], resolve["id"]);
+        peer.send(&json!({"type":"first_host_result", "id":retry["id"], "key":retry["key"], "outcome":"cancelled"})).unwrap();
+        for _ in 0..20 {
+            tick(cx);
+        }
+        peer.send(&json!({"type":"first_host_result", "id":retry["id"], "key":retry["key"], "outcome":"applied", "role":{"type":"machines", "host":true, "hostMoved":null, "machines":[]}})).unwrap();
+        for _ in 0..20 {
+            tick(cx);
+        }
+        assert_eq!(host(cx), None);
+        assert!(saved(&scratch).is_empty());
+        cx.update(|cx| make_host(key, cx)).unwrap();
+        let incoming = peer.incoming();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(message) = incoming.try_recv() {
+                if message["type"] == "first_host_apply" {
+                    assert_ne!(message["key"], apply["key"]);
+                    break;
+                }
+                assert_ne!(message["type"], "machines");
+            }
+            assert!(Instant::now() < deadline, "no new promotion");
+            tick(cx);
+        }
+        assert_eq!(known.name, "known");
+    }
+
+    #[gpui_kit::test]
+    fn windows_first_host_stopped_add_waits_for_current_publication(cx: &mut TestAppContext) {
+        let scratch = Scratch::new("windows-stopped-publication");
+        start(&scratch, cx);
+        let key = remote_machines::THIS_MACHINE;
+        let hello = json!({"type":"hello", "version":1, "os":"windows", "firstHostRecovery":true});
+        let (initial, requests) = recorded();
+        cx.update(|cx| {
+            super::super::super::serve_machine(
+                Saved::this_machine(),
+                initial,
+                &hello,
+                Vec::new(),
+                cx,
+            )
+        });
+        save_machines(&scratch, &[]);
+        cx.update(|cx| make_host(key, cx)).unwrap();
+        sent(&requests, "first_host_apply").unwrap();
+        let retired = cx.update(|cx| super::super::super::machines::test_connection(key, cx));
+        let (connection, peer) = recovery_peer();
+        let host_hello = json!({"type":"hello", "version":1, "os":"windows", "host":true, "firstHostRecovery":true});
+        cx.update(|cx| {
+            super::super::super::machines::reconnect(key, Some(connection), &host_hello, cx)
+        });
+        let resolve = recovery_message(&peer, "first_host_resolve", cx);
+        recovery_message(&peer, "machines", cx);
+        let source = cx.update(|cx| super::super::super::machines::test_connection(key, cx));
+        cx.update(|cx| {
+            super::super::super::machines::test_route_from(key, &json!({"type":"machines", "host":true, "hostMoved":null, "machines":[]}), &source, cx);
+            super::super::super::machines::test_route_from(key, &json!({"type":"first_host_result", "id":resolve["id"], "key":resolve["key"], "outcome":"unknown"}), &source, cx);
+        });
+        cx.update(super::super::super::machines::stop_waiting_first_host);
+        recovery_message(&peer, "machines", cx);
+        let added = remote_machines::SshAddress::parse("me@new").unwrap();
+        let added = Saved::over_ssh(&added);
+        let identity = Identity::load_or_create(&scratch.0.join("remote")).unwrap();
+        let (connection, _peer) = recovery_peer();
+        cx.update(|cx| {
+            super::super::super::machines::added(
+                added.clone(),
+                identity,
+                Ok((connection, json!({"type":"hello", "version":1}))),
+                cx,
+            )
+        });
+        assert_eq!(saved(&scratch), vec![added.clone()]);
+        let source = cx.update(|cx| super::super::super::machines::test_connection(key, cx));
+        let marker = json!({"type":"test_marker"});
+        source.send(&marker).unwrap();
+        let incoming = peer.incoming();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(message) = incoming.try_recv() {
+                if message == marker {
+                    break;
+                }
+                assert_ne!(message["type"], "put_machines", "premature put");
+            }
+            assert!(Instant::now() < deadline);
+            tick(cx);
+        }
+        peer.send(&json!({"type":"first_host_result", "id":resolve["id"], "key":resolve["key"], "outcome":"applied", "role":{"type":"machines", "host":true, "hostMoved":null, "machines":[]}})).unwrap();
+        recovery_message(&peer, "machines", cx);
+        assert_eq!(saved(&scratch), vec![added.clone()]);
+        let far = Saved::over_ssh(&remote_machines::SshAddress::parse("me@far").unwrap());
+        cx.update(|cx| {
+            super::super::super::machines::test_route_from(
+                key,
+                &json!({"type":"machines", "host":true, "hostMoved":null, "machines":[far, {}]}),
+                &source,
+                cx,
+            )
+        });
+        assert_eq!(
+            saved(&scratch),
+            vec![added.clone()],
+            "malformed publication changed the list"
+        );
+        cx.update(|cx| rename_machine(&added.fingerprint, "renamed", cx))
+            .unwrap();
+        let mut added = added;
+        added.name = "renamed".into();
+        source.send(&marker).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(message) = incoming.try_recv() {
+                if message == marker {
+                    break;
+                }
+                assert_ne!(
+                    message["type"], "put_machines",
+                    "malformed publication released sharing"
+                );
+            }
+            assert!(Instant::now() < deadline);
+            tick(cx);
+        }
+        let publication =
+            json!({"type":"machines", "host":true, "hostMoved":null, "machines":[far]});
+        cx.update(|cx| {
+            super::super::super::machines::test_route_from(key, &publication, &retired, cx)
+        });
+        assert_eq!(
+            saved(&scratch),
+            vec![added.clone()],
+            "retired publication changed the list"
+        );
+        source.send(&marker).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(message) = incoming.try_recv() {
+                if message == marker {
+                    break;
+                }
+                assert_ne!(
+                    message["type"], "put_machines",
+                    "retired publication released sharing"
+                );
+            }
+            assert!(Instant::now() < deadline);
+            tick(cx);
+        }
+
+        // A failed shared-baseline write must not release sharing either.
+        let shared = scratch.0.join("remote/machines-shared.json");
+        let baseline = std::fs::read(&shared).unwrap();
+        std::fs::remove_file(&shared).unwrap();
+        std::fs::create_dir(&shared).unwrap();
+        cx.update(|cx| {
+            super::super::super::machines::test_route_from(key, &publication, &source, cx)
+        });
+        assert!(cx.update(|cx| get(cx).unwrap().machines_error().is_some()));
+        source.send(&marker).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(message) = incoming.try_recv() {
+                if message == marker {
+                    break;
+                }
+                assert_ne!(
+                    message["type"], "put_machines",
+                    "failed adoption released sharing"
+                );
+            }
+            assert!(Instant::now() < deadline);
+            tick(cx);
+        }
+        std::fs::remove_dir(&shared).unwrap();
+        std::fs::write(&shared, baseline).unwrap();
+        peer.send(&publication).unwrap();
+        let put = recovery_message(&peer, "put_machines", cx);
+        assert_eq!(put["machines"], json!([far, added]));
+        assert_eq!(saved(&scratch), vec![far, added]);
+    }
+
+    #[gpui_kit::test]
     fn windows_first_host_send_failure_resolves_same_key_while_connected(cx: &mut TestAppContext) {
         let scratch = Scratch::new("windows-send-failure");
         start(&scratch, cx);
