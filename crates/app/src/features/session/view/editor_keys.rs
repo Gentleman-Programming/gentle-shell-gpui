@@ -2,7 +2,27 @@
 
 use gpui_kit::*;
 
-use crate::features::session::{ClearComposer, DeleteToLineEnd, DeleteToLineStart, SessionView};
+use crate::features::session::{
+    ClearComposer, DeleteToLineEnd, DeleteToLineStart, EditQueued, NextPrompt, PreviousPrompt,
+    ScrollToEnd, ScrollToStart, SessionView, ToggleThinking,
+};
+
+/// The session's chords that act on the conversation, not on the
+/// composer's text: they go on as actions, and win over the text field's
+/// own keys for the same chord (it moves its caret on ctrl-home and
+/// ctrl-end).
+macro_rules! conversation_chords {
+    () => {
+        [
+            ScrollToStart.name(),
+            ScrollToEnd.name(),
+            PreviousPrompt.name(),
+            NextPrompt.name(),
+            ToggleThinking.name(),
+            EditQueued.name(),
+        ]
+    };
+}
 
 impl SessionView {
     /// Resolve against the live keymap before the interrupt and input intercept
@@ -16,6 +36,7 @@ impl SessionView {
         if !self.composer.focus_handle(cx).is_focused(window) || window.has_pending_keystrokes() {
             return false;
         }
+        let conversation = conversation_chords!();
         let action = {
             let map = cx.key_bindings();
             let map = map.borrow();
@@ -49,12 +70,27 @@ impl SessionView {
                                 DeleteToLineEnd.name(),
                                 ClearComposer.name(),
                             ]
-                            .contains(&binding.action().name())
+                            .iter()
+                            .chain(conversation.iter())
+                            .any(|name| *name == binding.action().name())
                         })
                         .map(|binding| (binding.action().boxed_clone(), false))
                 }
             } else {
-                first_binding.map(|binding| (binding.action().boxed_clone(), false))
+                // A conversation chord wins over a window-wide one on the same keys
+                // (ctrl-t would open a tab), unless the user bound these keys himself.
+                let user = bindings
+                    .iter()
+                    .find(|binding| crate::app::is_user_binding(binding, cx));
+                user.or_else(|| {
+                    bindings.iter().find(|binding| {
+                        conversation
+                            .iter()
+                            .any(|name| *name == binding.action().name())
+                    })
+                })
+                .or(first_binding)
+                .map(|binding| (binding.action().boxed_clone(), false))
             }
         };
         let Some((action, dispatch)) = action else {
@@ -76,7 +112,7 @@ impl SessionView {
             Some(name) if name == DeleteToLineStart.name() => self.edit_composer("u", window, cx),
             Some(name) if name == DeleteToLineEnd.name() => self.edit_composer("k", window, cx),
             Some(name) if name == ClearComposer.name() => self.edit_composer("c", window, cx),
-            _ if dispatch => {
+            _ if dispatch || conversation.contains(&name) => {
                 window.dispatch_action(action, cx);
                 true
             }
@@ -114,6 +150,116 @@ impl SessionView {
     ) {
         if !self.edit_composer("c", window, cx) {
             cx.propagate();
+        }
+    }
+
+    /// Ctrl+Home: the first line of the conversation.
+    pub(in crate::features::session) fn scroll_to_start(
+        &mut self,
+        _: &ScrollToStart,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.composer.focus_handle(cx).is_focused(window) {
+            cx.propagate();
+            return;
+        }
+        // Row 0 is the list's header, above the first line.
+        self.list.state().scroll_to(ListOffset {
+            item_ix: 0,
+            offset_in_item: px(0.),
+        });
+    }
+
+    /// Ctrl+End: the latest output.
+    pub(in crate::features::session) fn scroll_to_end(
+        &mut self,
+        _: &ScrollToEnd,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.composer.focus_handle(cx).is_focused(window) {
+            cx.propagate();
+            return;
+        }
+        self.list.scroll_to_end();
+        // As a glide to the end lands: a newer page of history may follow.
+        self.history_scroll(false, true, cx);
+    }
+
+    /// Your next message up (or down) the conversation from the top of
+    /// the pane: the list row a press goes to.
+    fn prompt_row(&self, up: bool) -> Option<usize> {
+        let top = self.list.state().logical_scroll_top().item_ix;
+        let prompts = self
+            .transcript
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| matches!(item, gentle_core::transcript::Item::User { .. }))
+            .map(|(ix, _)| ix + 1);
+        if up {
+            prompts.filter(|row| *row < top).max()
+        } else {
+            prompts.filter(|row| *row > top).min()
+        }
+    }
+
+    fn scroll_to_prompt(&mut self, up: bool) {
+        if let Some(row) = self.prompt_row(up) {
+            self.list.state().scroll_to(ListOffset {
+                item_ix: row,
+                offset_in_item: px(0.),
+            });
+        }
+    }
+
+    /// Ctrl+Shift+Up: the previous message of yours, one per press.
+    pub(in crate::features::session) fn previous_prompt(
+        &mut self,
+        _: &PreviousPrompt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.composer.focus_handle(cx).is_focused(window) {
+            cx.propagate();
+            return;
+        }
+        self.scroll_to_prompt(true);
+    }
+
+    /// Ctrl+Shift+Down: the next message of yours, one per press.
+    pub(in crate::features::session) fn next_prompt(
+        &mut self,
+        _: &NextPrompt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.composer.focus_handle(cx).is_focused(window) {
+            cx.propagate();
+            return;
+        }
+        self.scroll_to_prompt(false);
+    }
+
+    /// Alt+Up: edit the message queued first, as clicking its row does.
+    pub(in crate::features::session) fn edit_queued_first(
+        &mut self,
+        _: &EditQueued,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use gentle_core::message_queue::EditTarget;
+        if !self.composer.focus_handle(cx).is_focused(window) {
+            cx.propagate();
+            return;
+        }
+        // As for its row: a stop takes the queue out already.
+        let since = self.turn_since();
+        let stopping = since.is_some() && self.live.stopping == since;
+        let target = EditTarget::at(&self.activity.queue, 0);
+        if let (Some(target), false) = (target, stopping) {
+            self.edit_queued(target, cx);
         }
     }
 
@@ -167,7 +313,8 @@ mod tests {
     use std::path::PathBuf;
 
     use gpui_kit::{
-        AppContext as _, Entity, Focusable, Keystroke, TestAppContext, VisualTestContext,
+        AppContext as _, Entity, Focusable, KeyBinding, Keystroke, TestAppContext,
+        VisualTestContext,
     };
 
     use crate::features::session::SessionView;
@@ -667,5 +814,225 @@ mod tests {
         });
         press(cx, "ctrl-u");
         assert_eq!(composer_text(&view, cx), "kept");
+    }
+
+    /// Show `items` in the transcript, laid out.
+    fn conversation(
+        view: &Entity<SessionView>,
+        cx: &mut VisualTestContext,
+        items: Vec<gentle_core::transcript::Item>,
+    ) {
+        view.update(cx, |view, cx| {
+            view.transcript.items = items;
+            view.sync_view(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    fn user(text: &str) -> gentle_core::transcript::Item {
+        gentle_core::transcript::Item::User {
+            text: text.into(),
+            images: Vec::new(),
+        }
+    }
+
+    /// An answer long enough that its row is taller than the pane.
+    fn answer(text: &str) -> gentle_core::transcript::Item {
+        gentle_core::transcript::Item::Assistant {
+            blocks: vec![gentle_core::transcript::Block::Text(text.repeat(200))],
+            streaming: false,
+            error: None,
+        }
+    }
+
+    /// A finished answer that thought first.
+    fn thought(text: &str, answer: &str) -> gentle_core::transcript::Item {
+        gentle_core::transcript::Item::Assistant {
+            blocks: vec![
+                gentle_core::transcript::Block::Thinking(text.into()),
+                gentle_core::transcript::Block::Text(answer.into()),
+            ],
+            streaming: false,
+            error: None,
+        }
+    }
+
+    /// The transcript row at the top of the pane.
+    fn top_row(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> usize {
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| view.list.state().logical_scroll_top().item_ix)
+    }
+
+    fn at_end(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> bool {
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| view.list.at_bottom())
+    }
+
+    /// The dialog's field has the keyboard, not the composer.
+    fn unfocus_composer(view: &Entity<SessionView>, cx: &mut VisualTestContext) {
+        view.update_in(cx, |view, window, cx| {
+            view.composer
+                .update(cx, |state, cx| state.set_value("kept", window, cx));
+            view.dialog_input
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
+        });
+    }
+
+    #[gpui::test]
+    fn ctrl_home_and_ctrl_end_jump_to_the_transcript_edges(cx: &mut TestAppContext) {
+        let dir = folder("edges");
+        let (view, cx) = tab(cx, dir);
+        let items: Vec<_> = (0..6)
+            .flat_map(|n| {
+                [
+                    user(&format!("prompt {n}")),
+                    answer("a line of the answer\n"),
+                ]
+            })
+            .collect();
+        conversation(&view, cx, items);
+        type_now(&view, cx, "draft", 5);
+
+        press(cx, "ctrl-end");
+        assert!(at_end(&view, cx), "the last line");
+        press(cx, "ctrl-home");
+        assert_eq!(top_row(&view, cx), 0, "the first line");
+        assert_eq!(composer_text(&view, cx), "draft");
+        assert_eq!(
+            caret(&view, cx),
+            5,
+            "the composer's own ctrl-home stays unused"
+        );
+        press(cx, "ctrl-end");
+        assert!(at_end(&view, cx), "back to the last line");
+    }
+
+    #[gpui::test]
+    fn ctrl_shift_arrows_step_from_prompt_to_prompt(cx: &mut TestAppContext) {
+        let dir = folder("prompts");
+        let (view, cx) = tab(cx, dir);
+        conversation(
+            &view,
+            cx,
+            vec![
+                user("one"),
+                answer("first answer\n"),
+                user("two"),
+                answer("second answer\n"),
+                user("three"),
+                answer("third answer\n"),
+            ],
+        );
+        type_now(&view, cx, "", 0);
+        press(cx, "ctrl-end");
+
+        let mut up = Vec::new();
+        for _ in 0..4 {
+            press(cx, "ctrl-shift-up");
+            up.push(top_row(&view, cx));
+        }
+        assert_eq!(
+            up,
+            [5, 3, 1, 1],
+            "each press goes one prompt up, then stays"
+        );
+
+        press(cx, "ctrl-shift-down");
+        assert_eq!(top_row(&view, cx), 3);
+        press(cx, "ctrl-shift-down");
+        assert_eq!(top_row(&view, cx), 5);
+        press(cx, "ctrl-shift-down");
+        assert_eq!(top_row(&view, cx), 5, "no prompt past the last one");
+    }
+
+    #[gpui::test]
+    fn ctrl_t_expands_then_folds_every_thinking_block(cx: &mut TestAppContext) {
+        let dir = folder("thinking");
+        let (view, cx) = tab(cx, dir);
+        conversation(
+            &view,
+            cx,
+            vec![thought("plan", "first"), thought("more", "second")],
+        );
+        type_now(&view, cx, "draft", 5);
+        let folded = |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.expanded.len());
+        assert_eq!(folded(cx), 0, "finished thoughts start folded");
+
+        press(cx, "ctrl-t");
+        assert_eq!(folded(cx), 2, "one press expands them all");
+        press(cx, "ctrl-t");
+        assert_eq!(folded(cx), 0, "the next press folds them all");
+    }
+
+    #[gpui::test]
+    fn the_transcript_chords_need_the_composer_focused(cx: &mut TestAppContext) {
+        let dir = folder("transcript-unfocused");
+        let (view, cx) = tab(cx, dir);
+        let mut items: Vec<_> = (0..5)
+            .map(|n| {
+                answer(&format!(
+                    "answer {n}
+"
+                ))
+            })
+            .collect();
+        items.push(thought("plan", "first"));
+        items.push(user("later"));
+        conversation(&view, cx, items);
+        unfocus_composer(&view, cx);
+        let before = top_row(&view, cx);
+        assert!(before > 0, "the tab follows its tall tail");
+        press(cx, "ctrl-home");
+        assert_eq!(
+            top_row(&view, cx),
+            before,
+            "ctrl-home stayed with the other field"
+        );
+        assert_eq!(composer_text(&view, cx), "kept");
+        press(cx, "ctrl-t");
+        assert_eq!(
+            view.read_with(cx, |view, _| view.expanded.len()),
+            0,
+            "ctrl-t stayed with the other field"
+        );
+    }
+
+    /// Where ctrl-t also opens a tab (off macOS, or with Ctrl as the
+    /// command key), the composer's chord still folds thinking; any other
+    /// focus keeps the tab.
+    #[gpui::test]
+    fn ctrl_t_in_the_composer_wins_over_a_new_tab(cx: &mut TestAppContext) {
+        let dir = folder("ctrl-t-tab");
+        let (view, cx) = tab(cx, dir);
+        cx.update(|_, cx| {
+            cx.bind_keys([KeyBinding::new(
+                "ctrl-t",
+                crate::features::workspace::NewTab,
+                None,
+            )]);
+        });
+        let tabs = std::rc::Rc::new(std::cell::Cell::new(0));
+        let opened = tabs.clone();
+        cx.update(|_, cx| {
+            cx.on_action(move |_: &crate::features::workspace::NewTab, _| {
+                opened.set(opened.get() + 1)
+            });
+        });
+        conversation(&view, cx, vec![thought("plan", "first")]);
+        type_now(&view, cx, "draft", 5);
+
+        press(cx, "ctrl-t");
+        assert_eq!(
+            view.read_with(cx, |view, _| view.expanded.len()),
+            1,
+            "thinking expands"
+        );
+        assert_eq!(tabs.get(), 0, "no tab from the composer");
+
+        unfocus_composer(&view, cx);
+        press(cx, "ctrl-t");
+        assert_eq!(tabs.get(), 1, "the keys go on to the tab");
     }
 }
