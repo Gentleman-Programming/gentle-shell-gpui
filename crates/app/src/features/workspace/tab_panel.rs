@@ -2130,4 +2130,78 @@ pub(super) mod tests {
             assert!(rows.iter().all(|row| row.kind == PaneKind::Agent));
         });
     }
+
+    /// Workspace A with tab 11 shown, B with tab 21: agent tabs restored and
+    /// not built yet, vertical tabs, both groups open; agents start nothing.
+    fn restored_agents(
+        cx: &mut TestAppContext,
+    ) -> (Entity<Workspace>, gpui_kit::VisualTestContext) {
+        use super::super::view::tests::workspace_window;
+        use crate::features::workspaces::{SavedPane, SavedTab};
+        use crate::shared::pane::PaneTree;
+
+        let agent = |id| Tab {
+            id,
+            pinned: false,
+            state: TabState::Unbuilt(SavedTab {
+                stamps: Default::default(),
+                layout: PaneTree::Leaf(SavedPane {
+                    kind: PaneKind::Agent,
+                    cwd: std::env::temp_dir(),
+                    path: None,
+                    session: None,
+                    title: None,
+                    served: None,
+                }),
+                pinned: false,
+                focused: 0,
+            }),
+        };
+        let (workspace, mut cx) = workspace_window(cx);
+        cx.update(|window, cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+            workspace.update(cx, |ws, cx| {
+                for (space, id) in [(0, 11), (1, 21)] {
+                    ws.spaces[space].sidebar_expanded = true;
+                    ws.spaces[space].tabs = vec![agent(id)];
+                }
+                ws.next_id = 100;
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+                ws.activate(0, window, cx);
+            });
+        });
+        draw(&mut cx);
+        (workspace, cx)
+    }
+
+    /// Types a name into the field Rename opened and confirms it with Enter;
+    /// it must be on screen to get the keys.
+    fn type_new_name(name: &str, cx: &mut gpui_kit::VisualTestContext) {
+        draw(cx);
+        cx.simulate_input(name);
+        cx.simulate_keystrokes("enter");
+        draw(cx);
+    }
+
+    /// Rename from the menu of an agent tab of another workspace, not loaded
+    /// yet: that workspace is shown, the tab is built, and the typed name is
+    /// its title.
+    #[gpui::test]
+    fn renaming_an_unloaded_tab_of_another_workspace_shows_and_builds_it(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = restored_agents(cx);
+        workspace.read_with(&cx, |ws, _| assert!(!ws.spaces[1].tabs[0].is_built()));
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.rename_tab_from_menu(1, 21, window, cx))
+        });
+        type_new_name("Plan del sprint", &mut cx);
+        workspace.read_with(&cx, |ws, cx| {
+            assert_eq!(ws.current, 1, "its workspace is shown");
+            assert!(ws.spaces[1].tabs[0].is_built(), "the tab is loaded");
+            assert!(ws.renaming.is_none(), "Enter closes the field");
+            let rows = ws.sidebar_tabs(1, cx);
+            assert_eq!(rows[0].title.as_ref(), "Plan del sprint");
+        });
+    }
 }
