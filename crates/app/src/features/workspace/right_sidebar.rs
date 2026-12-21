@@ -169,13 +169,23 @@ impl Workspace {
     /// that view (#1246): switching away from it, saving the workspaces,
     /// replacing the view, or changing the shown workspace's root. The
     /// owner is the Space recorded when the view was created, so capture
-    /// still resolves after the root (or the shown workspace) has moved
-    /// on, and a view showing another workspace's repository writes to
-    /// that workspace, never to the shown one. An ownerless view stays
-    /// unowned (#1430 T4): it is never re-resolved to whatever workspace
-    /// exists (or is shown) by capture time.
+    /// still resolves after the shown workspace has moved on, and a view
+    /// showing another workspace's repository writes to that workspace,
+    /// never to the shown one. An ownerless view stays unowned (#1430
+    /// T4): it is never re-resolved to whatever workspace exists (or is
+    /// shown) by capture time.
+    ///
+    /// The binding is revalidated against the owner's current root: the
+    /// workspace set-root command can move an inactive workspace in
+    /// place without remounting this view, which then still shows the
+    /// old repository. Writing its later selections into the moved
+    /// workspace by Space ID would plant the old repository's scope
+    /// (All, or a same-named branch) as the moved workspace's preference,
+    /// so a root that no longer matches the folder the view shows
+    /// retires the write binding instead: the preference captured before
+    /// (or at) the move stands, and this view writes nowhere further.
     pub(super) fn capture_history_scope(&mut self, cx: &App) {
-        let Some((_, view, owner)) = self.sidebar_history.clone() else {
+        let Some((folder, view, owner)) = self.sidebar_history.clone() else {
             return;
         };
         let Some(id) = owner else {
@@ -184,6 +194,14 @@ impl Workspace {
         let Some(index) = self.spaces.iter().position(|space| space.id == id) else {
             return;
         };
+        if workspaces::root_key(self.spaces[index].root.clone())
+            != workspaces::root_key(folder.path().to_path_buf())
+        {
+            if let Some((_, _, bound)) = &mut self.sidebar_history {
+                *bound = None;
+            }
+            return;
+        }
         self.spaces[index].history_scope = view.read(cx).scope().clone();
     }
 
@@ -1575,6 +1593,106 @@ mod history_refresh_tests {
                 .iter()
                 .any(|s| s == "on moved side"),
             "the just-picked all-branches scope survives the root change"
+        );
+    }
+
+    /// #1430 CodeRabbit (body finding, 2026-12-21): moving an inactive
+    /// workspace with the workspace set-root command replaces its root
+    /// without remounting the docked history that still shows its old
+    /// repository. A filter picked in that still-open old view afterwards
+    /// must not be captured into the moved workspace's preference by Space
+    /// ID at save/switch time; the preference captured before the move
+    /// stands, and the moved workspace reopens with it at its new root.
+    #[gpui_kit::test]
+    fn moved_workspace_preference_is_not_written_by_the_still_open_old_view(
+        cx: &mut TestAppContext,
+    ) {
+        let scratch = crate::TestDir::new();
+        let (root, other, moved) = (
+            scratch.0.join("app"),
+            scratch.0.join("other"),
+            scratch.0.join("moved"),
+        );
+        if !repository(&root, "first")
+            || !repository(&other, "bee first")
+            || !repository(&moved, "moved first")
+        {
+            return;
+        }
+        with_side_branch(&other, "bee on side");
+        with_side_branch(&moved, "on moved side");
+        // A main-only commit after `moved`'s `side` forked: Branch(side)
+        // reads [on moved side, moved first] there, All reads all three.
+        commit(&moved, "main.txt", "moved later");
+        let (workspace, mut cx) = super::super::render::tests::drawn_workspaces(
+            cx,
+            vec![
+                Space::new("A".into(), root.clone()),
+                Space::new("B".into(), other.clone()),
+            ],
+            0,
+            1280.,
+            1.,
+        );
+        cx.update(|window, cx| {
+            crate::features::files::init(cx);
+            crate::app::integration::attach_sidebar(&workspace, window, cx);
+        });
+        // In A, open B's repository and pick its side branch; switching
+        // away and back captures Branch(side) as B's preference.
+        show_history_at(&workspace, &mut cx, &other);
+        set_docked_scope(
+            &workspace,
+            &mut cx,
+            crate::features::git::Scope::Branch("side".into()),
+        );
+        cx.run_until_parked();
+        assert_eq!(docked(&workspace, &mut cx), ["bee on side", "bee first"]);
+        switch_to(&workspace, &mut cx, 1);
+        switch_to(&workspace, &mut cx, 0);
+        show_history_at(&workspace, &mut cx, &other);
+        cx.run_until_parked();
+        assert_eq!(
+            docked(&workspace, &mut cx),
+            ["bee on side", "bee first"],
+            "B's repository reopens at its captured side-branch scope"
+        );
+        // Move the inactive B with the supported set-root command: its
+        // root changes in place, the docked view still shows the old
+        // repository under B's recorded owner id.
+        let target = moved.clone();
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let reply = ws.workspace_command(
+                    gentle_core::workspace_commands::Command::SetRoot {
+                        name: "B".into(),
+                        root: target,
+                    },
+                    window,
+                    cx,
+                );
+                assert!(reply.is_ok(), "{reply:?}");
+            })
+        });
+        cx.run_until_parked();
+        // A later filter selection in the still-open old view...
+        set_docked_scope(&workspace, &mut cx, crate::features::git::Scope::All);
+        cx.run_until_parked();
+        assert_eq!(docked(&workspace, &mut cx), ["bee on side", "bee first"]);
+        // ...captured by the switch must not become B's preference: the
+        // moved workspace keeps Branch(side) and reopens with it at its
+        // new root, not All.
+        switch_to(&workspace, &mut cx, 1);
+        let stored = cx.update(|_, cx| workspace.read(cx).spaces[1].history_scope.clone());
+        assert_eq!(
+            stored,
+            crate::features::git::Scope::Branch("side".into()),
+            "the moved workspace keeps the preference captured before the move"
+        );
+        assert_eq!(
+            docked(&workspace, &mut cx),
+            ["on moved side", "moved first"],
+            "the moved workspace reopens at its kept side-branch scope, not the old view's All"
         );
     }
 
