@@ -1854,7 +1854,7 @@ pub(super) mod launcher_tests {
     }
 
     /// A machine with terminals and its follower, plus `sessions` listed.
-    fn studio_with_terminals(
+    pub(super) fn studio_with_terminals(
         cx: &mut VisualTestContext,
         dir: &Scratch,
         sessions: Vec<pi_rpc::remote::relay::SessionInfo>,
@@ -1876,7 +1876,10 @@ pub(super) mod launcher_tests {
     }
 
     /// A terminal connection the next terminal request takes, and its relay end.
-    fn queue_terminal(cx: &mut VisualTestContext, hello: &serde_json::Value) -> Connection {
+    pub(super) fn queue_terminal(
+        cx: &mut VisualTestContext,
+        hello: &serde_json::Value,
+    ) -> Connection {
         let (desktop, relay) = relay_pair();
         cx.update(|_, cx| {
             cx.global_mut::<remote::TestTerminalConnections>()
@@ -2959,9 +2962,11 @@ mod tests {
     use super::super::super::remote_close;
     use super::super::super::render::tests::{drawn_workspace, drawn_workspaces};
     use super::super::super::{Space, Tab, TabState, Workspace};
-    use super::launcher_tests::relay_pair;
-    use super::{Placement, SavedMachine, SessionRef, remote};
-    use crate::features::workspaces::{SavedPane, SavedTab};
+    use super::launcher_tests::{
+        next_record, queue_terminal, redraw_until, relay_pair, studio_with_terminals,
+    };
+    use super::{Placement, SavedMachine, SessionRef, TerminalInfo, remote};
+    use crate::features::workspaces::{MachineItem, SavedPane, SavedRemotePane, SavedTab};
     use crate::shared::pane::{PaneKind, PaneTree};
     use gentle_core::remote_machines::SshAddress;
 
@@ -3018,6 +3023,29 @@ mod tests {
             }
         });
         (connection, received)
+    }
+
+    /// Read `received` while driving the app until `done` holds.
+    fn records_until(
+        cx: &mut VisualTestContext,
+        received: &std::sync::mpsc::Receiver<serde_json::Value>,
+        what: &str,
+        mut done: impl FnMut(&[serde_json::Value]) -> bool,
+    ) -> Vec<serde_json::Value> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut seen = Vec::new();
+        while !done(&seen) {
+            cx.run_until_parked();
+            while let Ok(message) = received.try_recv() {
+                seen.push(message);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}: {seen:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        seen
     }
 
     /// Nothing that lets go of a session (`close` or `detach`) was sent.
@@ -5783,6 +5811,390 @@ mod tests {
             workspace.read_with(&cx, |ws, _| ws.current),
             0,
             "and its workspace stays shown"
+        );
+    }
+
+    /// A saved split of two remote agent panes is rebuilt as the same split,
+    /// each pane attaching to its existing host session id and never opening
+    /// a new session.
+    #[gpui_kit::test]
+    fn restoring_a_saved_remote_split_reattaches_both_panes_side_by_side(cx: &mut TestAppContext) {
+        use crate::shared::pane::SplitAxis;
+
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-restore-remote-split-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let root = scratch.0.join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        let saved = SavedMachine::over_ssh(&SshAddress::parse("me@box").unwrap());
+        let machine = saved.fingerprint.clone();
+        let leaf = |id: &str| SavedPane {
+            kind: PaneKind::Agent,
+            cwd: root.clone(),
+            path: None,
+            session: None,
+            title: Some(id.into()),
+            served: None,
+            remote: Some(Box::new(SavedRemotePane {
+                machine: machine.clone(),
+                target: MachineItem::Session(id.into()),
+                machine_name: Some(saved.name.clone()),
+            })),
+        };
+        let mut space = Space::new("app".into(), root.clone());
+        space.tabs.push(Tab {
+            id: 1,
+            pinned: true,
+            state: TabState::Unbuilt(SavedTab {
+                layout: PaneTree::Split {
+                    axis: SplitAxis::Vertical,
+                    ratio: 0.35,
+                    first: Box::new(PaneTree::Leaf(leaf("s1"))),
+                    second: Box::new(PaneTree::Leaf(leaf("s2"))),
+                },
+                pinned: true,
+                focused: 1,
+                stamps: Default::default(),
+            }),
+        });
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        let (connection, received) = recorded();
+        let hello = serde_json::json!({"type": "hello", "version": 1});
+        let sessions = vec![listed("s1", &root), listed("s2", &root)];
+        cx.update(|_, cx| {
+            remote::load(
+                Some(scratch.0.join("s")),
+                Some(scratch.0.join("r")),
+                false,
+                cx,
+            );
+            remote::serve_machine(saved.clone(), connection, &hello, sessions, cx);
+        });
+        let (first, second, focused) = cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.ensure_tab_built(0, 0, window, cx);
+                assert_eq!(ws.spaces[0].tabs.len(), 1, "no extra tab");
+                let tab = &ws.spaces[0].tabs[0];
+                let Some(PaneTree::Split {
+                    axis,
+                    ratio,
+                    first,
+                    second,
+                }) = tab.built_tree()
+                else {
+                    panic!("the saved split is built, got {:?}", tab.built_tree());
+                };
+                assert_eq!(*axis, SplitAxis::Vertical);
+                assert_eq!(*ratio, 0.35);
+                let PaneTree::Leaf(first) = first.as_ref() else {
+                    panic!("first leaf")
+                };
+                let PaneTree::Leaf(second) = second.as_ref() else {
+                    panic!("second leaf")
+                };
+                (*first, *second, tab.focused())
+            })
+        });
+        assert_eq!(focused, Some(second), "the saved focused pane");
+        workspace.read_with(&cx, |ws, cx| {
+            assert_eq!(ws.panes.len(), 2);
+            for (pane, id) in [(&first, "s1"), (&second, "s2")] {
+                let at = ws.panes[pane]
+                    .session
+                    .as_ref()
+                    .expect("an agent pane")
+                    .read(cx)
+                    .remote_session()
+                    .expect("a remote session");
+                assert_eq!(at.machine, machine);
+                assert_eq!(at.session, id);
+            }
+        });
+        // Shown, the restored agents attach by id; neither opens a session.
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.activate(0, window, cx)));
+        let seen = records_until(&mut cx, &received, "both attaches", |seen| {
+            seen.iter().filter(|m| m["type"] == "attach").count() == 2
+        });
+        assert!(
+            seen.iter().all(|m| m["type"] != "open"),
+            "a restored remote pane never opens a session: {seen:?}"
+        );
+        let mut attached: Vec<_> = seen
+            .iter()
+            .filter(|m| m["type"] == "attach")
+            .map(|m| m["session"].as_str().unwrap().to_string())
+            .collect();
+        attached.sort();
+        assert_eq!(attached, ["s1".to_string(), "s2".to_string()]);
+        assert_eq!(workspace.read_with(&cx, |ws, _| ws.spaces[0].tabs.len()), 1);
+    }
+
+    /// A saved remote relay terminal leaf reattaches by id, never opening a
+    /// new shell or adding a tab, and keeps its place in the saved split.
+    #[gpui_kit::test]
+    fn restoring_a_saved_remote_terminal_attaches_it_in_the_saved_split(cx: &mut TestAppContext) {
+        use crate::shared::pane::SplitAxis;
+
+        cx.executor().allow_parking();
+        let dir = Scratch(std::env::temp_dir().join(format!(
+            "gentle-restore-remote-terminal-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let machine = "SHA256:studio";
+        let agent = SavedPane {
+            kind: PaneKind::Agent,
+            cwd: dir.0.clone(),
+            path: None,
+            session: None,
+            title: Some("s1".into()),
+            served: None,
+            remote: Some(Box::new(SavedRemotePane {
+                machine: machine.into(),
+                target: MachineItem::Session("s1".into()),
+                machine_name: Some("studio".into()),
+            })),
+        };
+        let terminal = SavedPane {
+            kind: PaneKind::Terminal,
+            cwd: dir.0.clone(),
+            path: None,
+            session: None,
+            title: None,
+            served: None,
+            remote: Some(Box::new(SavedRemotePane {
+                machine: machine.into(),
+                target: MachineItem::Terminal("shell".into()),
+                machine_name: None,
+            })),
+        };
+        let mut space = Space::new("app".into(), dir.0.clone());
+        space.tabs.push(Tab {
+            id: 1,
+            pinned: false,
+            state: TabState::Unbuilt(SavedTab {
+                layout: PaneTree::Split {
+                    axis: SplitAxis::Horizontal,
+                    ratio: 0.6,
+                    first: Box::new(PaneTree::Leaf(agent)),
+                    second: Box::new(PaneTree::Leaf(terminal)),
+                },
+                pinned: false,
+                focused: 1,
+                stamps: Default::default(),
+            }),
+        });
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        let (studio, hello, follower_peer) =
+            studio_with_terminals(&mut cx, &dir, vec![listed("s1", &dir.0)]);
+        cx.update(|_, cx| {
+            remote::set_terminal_list(
+                &studio.fingerprint,
+                vec![TerminalInfo {
+                    terminal: "shell".into(),
+                    cwd: "/home/me".into(),
+                }],
+                cx,
+            );
+        });
+        let relay = queue_terminal(&mut cx, &hello);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.ensure_tab_built(0, 0, window, cx));
+        });
+        workspace.read_with(&cx, |ws, _| {
+            assert!(
+                ws.spaces[0].tabs[0].state.unbuilt().is_some(),
+                "the saved terminal waits for its attach"
+            );
+        });
+        assert_eq!(
+            next_record(&mut cx, &relay),
+            serde_json::json!({"type":"terminal_attach", "id":"attach", "terminal":"shell"})
+        );
+        relay
+            .send(
+                &serde_json::json!({"type":"terminal_attached", "id":"attach", "terminal":"shell"}),
+            )
+            .unwrap();
+        redraw_until(&mut cx, |cx| {
+            workspace.read_with(cx, |ws, _| ws.spaces[0].tabs[0].state.is_built())
+        });
+        workspace.read_with(&cx, |ws, cx| {
+            assert_eq!(ws.spaces[0].tabs.len(), 1, "no extra tab");
+            let tab = &ws.spaces[0].tabs[0];
+            let Some(PaneTree::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            }) = tab.built_tree()
+            else {
+                panic!("the saved split is built, got {:?}", tab.built_tree());
+            };
+            assert_eq!(*axis, SplitAxis::Horizontal);
+            assert_eq!(*ratio, 0.6);
+            let PaneTree::Leaf(first) = first.as_ref() else {
+                panic!("first leaf")
+            };
+            let PaneTree::Leaf(second) = second.as_ref() else {
+                panic!("second leaf")
+            };
+            let (first, second) = (*first, *second);
+            assert_eq!(tab.focused(), Some(second));
+            let at = ws.panes[&first]
+                .session
+                .as_ref()
+                .expect("an agent pane")
+                .read(cx)
+                .remote_session()
+                .expect("a remote session");
+            assert_eq!(
+                (at.machine.as_str(), at.session.as_str()),
+                (studio.fingerprint.as_str(), "s1")
+            );
+            let terminal = ws.panes[&second]
+                .terminal_view()
+                .expect("a relay terminal pane");
+            assert_eq!(
+                terminal.read(cx).relay_terminal(),
+                Some((studio.fingerprint.as_str(), "shell"))
+            );
+        });
+        let attach = next_record(&mut cx, &follower_peer);
+        assert_eq!(
+            (attach["type"].as_str(), attach["session"].as_str()),
+            (Some("attach"), Some("s1"))
+        );
+        assert!(
+            cx.update(|_, cx| cx.global::<remote::TestTerminalConnections>().0.is_empty()),
+            "the saved terminal attach used its one queued connection"
+        );
+    }
+
+    /// A saved split with a local pane and a remote pane restores both in
+    /// their saved places, the local one unchanged and the remote one
+    /// attached by id.
+    #[gpui_kit::test]
+    fn restoring_a_mixed_local_and_remote_split_keeps_both_panes_in_place(cx: &mut TestAppContext) {
+        use crate::shared::pane::SplitAxis;
+
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-restore-mixed-split-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let root = scratch.0.join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        let saved = SavedMachine::over_ssh(&SshAddress::parse("me@box").unwrap());
+        let machine = saved.fingerprint.clone();
+        let local = SavedPane {
+            kind: PaneKind::Terminal,
+            cwd: root.clone(),
+            path: None,
+            session: None,
+            title: Some("local".into()),
+            served: None,
+            remote: None,
+        };
+        let remote_pane = SavedPane {
+            kind: PaneKind::Agent,
+            cwd: root.clone(),
+            path: None,
+            session: None,
+            title: Some("far".into()),
+            served: None,
+            remote: Some(Box::new(SavedRemotePane {
+                machine: machine.clone(),
+                target: MachineItem::Session("far".into()),
+                machine_name: Some(saved.name.clone()),
+            })),
+        };
+        let mut space = Space::new("app".into(), root.clone());
+        space.tabs.push(Tab {
+            id: 1,
+            pinned: false,
+            state: TabState::Unbuilt(SavedTab {
+                layout: PaneTree::Split {
+                    axis: SplitAxis::Horizontal,
+                    ratio: 0.25,
+                    first: Box::new(PaneTree::Leaf(local)),
+                    second: Box::new(PaneTree::Leaf(remote_pane)),
+                },
+                pinned: false,
+                focused: 0,
+                stamps: Default::default(),
+            }),
+        });
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        let (connection, received) = recorded();
+        let hello = serde_json::json!({"type": "hello", "version": 1});
+        cx.update(|_, cx| {
+            remote::load(
+                Some(scratch.0.join("s")),
+                Some(scratch.0.join("r")),
+                false,
+                cx,
+            );
+            remote::serve_machine(
+                saved.clone(),
+                connection,
+                &hello,
+                vec![listed("far", &root)],
+                cx,
+            );
+        });
+        let (local_pane, remote_pane) = cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.ensure_tab_built(0, 0, window, cx);
+                assert_eq!(ws.spaces[0].tabs.len(), 1, "no extra tab");
+                let tab = &ws.spaces[0].tabs[0];
+                let Some(PaneTree::Split {
+                    axis,
+                    ratio,
+                    first,
+                    second,
+                }) = tab.built_tree()
+                else {
+                    panic!("the saved split is built, got {:?}", tab.built_tree());
+                };
+                assert_eq!(*axis, SplitAxis::Horizontal);
+                assert_eq!(*ratio, 0.25);
+                let PaneTree::Leaf(first) = first.as_ref() else {
+                    panic!("first leaf")
+                };
+                let PaneTree::Leaf(second) = second.as_ref() else {
+                    panic!("second leaf")
+                };
+                assert_eq!(tab.focused(), Some(*first));
+                (*first, *second)
+            })
+        });
+        workspace.read_with(&cx, |ws, cx| {
+            assert_eq!(ws.panes[&local_pane].item.kind, PaneKind::Terminal);
+            assert!(ws.panes[&local_pane].session.is_none());
+            let at = ws.panes[&remote_pane]
+                .session
+                .as_ref()
+                .expect("an agent pane")
+                .read(cx)
+                .remote_session()
+                .expect("a remote session");
+            assert_eq!(
+                (at.machine.as_str(), at.session.as_str()),
+                (machine.as_str(), "far")
+            );
+        });
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.activate(0, window, cx)));
+        let seen = records_until(&mut cx, &received, "the remote pane attach", |seen| {
+            seen.iter()
+                .any(|m| m["type"] == "attach" && m["session"] == "far")
+        });
+        assert!(
+            seen.iter().all(|m| m["type"] != "open"),
+            "a restored remote pane never opens a session: {seen:?}"
         );
     }
 }

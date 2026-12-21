@@ -3162,6 +3162,40 @@ pub fn session_cwd(at: &SessionRef, cx: &App) -> Option<std::path::PathBuf> {
     listed_folder(at, |_| true, cx).map(|folder| folder.path().to_path_buf())
 }
 
+/// The tab for `session` on the machine whose key is `fingerprint` when the
+/// machine is in the list and its last session listing includes it; `None`
+/// while the machine or its listing doesn't show the id.
+pub(crate) fn listed_session(fingerprint: &str, session: &str, cx: &App) -> Option<SessionRef> {
+    let machine = cx
+        .try_global::<Remote>()?
+        .machines
+        .list
+        .iter()
+        .find(|machine| machine.saved.fingerprint == fingerprint)?;
+    machine
+        .sessions
+        .iter()
+        .any(|listed| listed.id == session)
+        .then(|| machine.session_ref(session))
+}
+
+/// The machine's name when its last terminal listing includes `terminal`;
+/// `None` while the machine or its listing doesn't show the id.
+pub(crate) fn listed_terminal(fingerprint: &str, terminal: &str, cx: &App) -> Option<String> {
+    let machine = cx
+        .try_global::<Remote>()?
+        .machines
+        .list
+        .iter()
+        .find(|machine| machine.saved.fingerprint == fingerprint)?;
+    machine
+        .terminals
+        .as_ref()?
+        .iter()
+        .any(|info| info.terminal == terminal)
+        .then(|| machine.saved.name.clone())
+}
+
 /// The tab for the session `session` of the machine whose key is
 /// `fingerprint`, as that machine last listed it. Why not, when the machine
 /// is gone.
