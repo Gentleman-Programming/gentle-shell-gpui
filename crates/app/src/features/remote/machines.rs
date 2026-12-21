@@ -2335,6 +2335,7 @@ fn receive_first_host_result(
         == Some(wire::FirstHostOutcome::Cancelled)
     {
         machines.first_host = None;
+        machines.clear_pending_add_notice();
         if machines.host.as_deref() != Some(fingerprint) {
             machines.first_host_awaiting_publication = false;
         }
@@ -2382,6 +2383,7 @@ fn receive_first_host_result(
         machines.first_host_awaiting_publication = false;
     }
     machines.first_host = None;
+    machines.clear_pending_add_notice();
     if was_host
         && machines.host.as_deref() == Some(fingerprint)
         && let Some(connection) = machines.host_connection()
@@ -3531,6 +3533,7 @@ pub(crate) enum AddMachineError {
         message: &'static str,
         key: &'static str,
     },
+    PendingFirstHost(String),
     Other(String),
 }
 
@@ -3538,14 +3541,23 @@ impl AddMachineError {
     pub(crate) fn message(&self) -> &str {
         match self {
             Self::Validation { message, .. } => message,
-            Self::Other(message) => message,
+            Self::PendingFirstHost(message) | Self::Other(message) => message,
         }
     }
 
     pub(crate) fn key(&self) -> Option<&'static str> {
         match self {
             Self::Validation { key, .. } => Some(key),
+            Self::PendingFirstHost(_) => Some("settings.remote.machines.host_promotion_pending"),
             Self::Other(_) => None,
+        }
+    }
+}
+
+impl Machines {
+    fn clear_pending_add_notice(&mut self) {
+        if matches!(self.add_error, Some(AddMachineError::PendingFirstHost(_))) {
+            self.add_error = None;
         }
     }
 }
@@ -3661,7 +3673,6 @@ pub(crate) fn stop_waiting_first_host(cx: &mut App) {
     if !can_stop_waiting_first_host(cx) {
         return;
     }
-    let pending_error = language::text(cx, "settings.remote.machines.host_promotion_pending");
     let machines = &mut cx.global_mut::<Remote>().machines;
     machines.first_host.as_mut().unwrap().stopped = true;
     machines.first_host_awaiting_publication = true;
@@ -3670,10 +3681,7 @@ pub(crate) fn stop_waiting_first_host(cx: &mut App) {
     {
         let _ = connection.send(&wire::machines());
     }
-    if matches!(&machines.add_error, Some(AddMachineError::Other(error)) if *error == pending_error)
-    {
-        machines.add_error = None;
-    }
+    machines.clear_pending_add_notice();
     cx.refresh_windows();
 }
 
@@ -3682,7 +3690,8 @@ pub(crate) fn stop_waiting_first_host(cx: &mut App) {
 fn add_server(address: &ServerAddress, cx: &mut App) {
     if can_stop_waiting_first_host(cx) {
         let error = language::text(cx, "settings.remote.machines.host_promotion_pending");
-        cx.global_mut::<Remote>().machines.add_error = Some(AddMachineError::Other(error));
+        cx.global_mut::<Remote>().machines.add_error =
+            Some(AddMachineError::PendingFirstHost(error));
         cx.refresh_windows();
         return;
     }

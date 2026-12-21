@@ -379,6 +379,129 @@ fn invalid_device_name_is_typed_and_visible_in_the_current_language(cx: &mut Tes
     });
 }
 
+struct MachineOutcome;
+
+impl Render for MachineOutcome {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div().children(super::machine_add_outcome(
+            crate::features::remote::get(cx).unwrap(),
+            cx,
+        ))
+    }
+}
+
+#[gpui::test]
+fn machine_add_pending_notice_disappears_after_settlement(cx: &mut TestAppContext) {
+    use crate::features::remote;
+    use gentle_core::remote_machines::{Machine, THIS_MACHINE};
+    use pi_rpc::remote::{Connection, Stream};
+    use serde_json::json;
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+    use std::time::{Duration, Instant};
+
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let scratch = Scratch(std::env::temp_dir().join(format!(
+        "gentle-machine-outcome-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    )));
+    std::fs::create_dir(&scratch.0).unwrap();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (app, _) = listener.accept().unwrap();
+    let app = Connection::plain(Stream::Tcp(app), "here".into()).unwrap();
+    let _initial_peer = Connection::plain(Stream::Tcp(peer), "server".into()).unwrap();
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        remote::load(None, Some(scratch.0.clone()), false, cx);
+        remote::serve_machine(
+            Machine::this_machine(),
+            app,
+            &json!({"type":"hello", "version":1, "os":"windows", "firstHostRecovery":true}),
+            Vec::new(),
+            cx,
+        );
+    });
+    let next_peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (next_app, _) = listener.accept().unwrap();
+    let next_app = Connection::plain(Stream::Tcp(next_app), "here".into()).unwrap();
+    let next_peer = Connection::plain(Stream::Tcp(next_peer), "server".into()).unwrap();
+    cx.update(|cx| {
+        remote::reconnect(
+            THIS_MACHINE,
+            Some(next_app),
+            &json!({"type":"hello", "version":1, "os":"windows", "firstHostRecovery":true}),
+            cx,
+        );
+    });
+    let peer = next_peer;
+    cx.run_until_parked();
+    cx.update(|cx| remote::make_host(THIS_MACHINE, cx)).unwrap();
+    let incoming = peer.incoming();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let apply = loop {
+        if let Ok(message) = incoming.try_recv()
+            && message["type"] == "first_host_apply"
+        {
+            break message;
+        }
+        assert!(Instant::now() < deadline, "no first host apply");
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    cx.update(|cx| {
+        remote::add_machine("me@known", "laptop", cx);
+        assert!(
+            remote::get(cx)
+                .unwrap()
+                .add_machine_error_detail()
+                .is_some()
+        );
+        crate::shared::language::use_for_test("en", cx);
+    });
+    let (view, cx) = cx.add_window_view(|_, _| MachineOutcome);
+    cx.run_until_parked();
+    let english = cx.update(|_, cx| {
+        crate::shared::language::text(cx, "settings.remote.machines.host_promotion_pending")
+    });
+    let en_selector: &'static str = format!("remote-error-detail:{english}").leak();
+    assert!(cx.debug_bounds(en_selector).is_some());
+    cx.update(|_, cx| crate::shared::language::use_for_test("es", cx));
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    let spanish = cx.update(|_, cx| {
+        crate::shared::language::text(cx, "settings.remote.machines.host_promotion_pending")
+    });
+    assert_ne!(english, spanish);
+    let es_selector: &'static str = format!("remote-error-detail:{spanish}").leak();
+    assert!(cx.debug_bounds(en_selector).is_none());
+    assert!(cx.debug_bounds(es_selector).is_some());
+    peer.send(&json!({"type":"first_host_result", "id":apply["id"], "key":apply["key"], "outcome":"cancelled"})).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        cx.run_until_parked();
+        if cx.update(|_, cx| {
+            remote::get(cx)
+                .unwrap()
+                .add_machine_error_detail()
+                .is_none()
+        }) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "settlement did not clear notice");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds(es_selector).is_none());
+}
+
 #[test]
 fn app_owned_validation_errors_have_catalog_keys() {
     for (field, text) in [

@@ -171,6 +171,17 @@ fn machine_add_error_text(cx: &App, error: &remote::AddMachineError) -> String {
     )
 }
 
+fn machine_add_outcome(state: &remote::Remote, cx: &App) -> Option<Div> {
+    state
+        .add_machine_error_detail()
+        .map(|error| error_notice(machine_add_error_text(cx, error)))
+        .or_else(|| {
+            state
+                .added_machine()
+                .map(|added| status_line(IconName::CircleCheck, ui::success(), added.to_string()))
+        })
+}
+
 /// The catalog key of a choice's label.
 fn close_choice_label(choice: RemoteTabClose) -> &'static str {
     match choice {
@@ -1374,14 +1385,7 @@ impl SettingsView {
             )
         });
         // The last add's outcome, under the field.
-        let outcome = state
-            .add_machine_error_detail()
-            .map(|error| error_notice(machine_add_error_text(cx, error)))
-            .or_else(|| {
-                state.added_machine().map(|added| {
-                    status_line(IconName::CircleCheck, ui::success(), added.to_string())
-                })
-            });
+        let outcome = machine_add_outcome(state, cx);
         let list_error = state.machines_error().map(str::to_string);
         // This machine's sessions list under Workspaces in the sidebar,
         // where new ones start too.

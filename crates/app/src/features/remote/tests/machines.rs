@@ -1625,7 +1625,15 @@ mod host_role {
         cx.update(|cx| {
             super::super::super::machines::test_first_host_result(key, &retired_source, &valid, cx)
         });
+        assert_eq!(
+            add_error(cx).as_deref(),
+            Some("Wait for Windows host setup to finish before adding another server.")
+        );
         cx.update(|cx| super::super::super::machines::test_first_host_result(key, &current_source, &json!({"type":"first_host_result", "id":resolve["id"], "key":resolve["key"], "outcome":"unknown"}), cx));
+        assert_eq!(
+            add_error(cx).as_deref(),
+            Some("Wait for Windows host setup to finish before adding another server.")
+        );
         recovery_guarded(cx, before);
         assert!(saved(&scratch).is_empty());
         assert_no_recovery_requests(&current_source, &current, cx);
@@ -1654,7 +1662,16 @@ mod host_role {
 
         // A local change made before synchronization must survive the snapshot.
         save_machines(&scratch, std::slice::from_ref(&known));
-        current.send(&json!({"type":"first_host_result", "id":resolve["id"], "key":resolve["key"], "outcome":"applied", "role":{"type":"machines","host":true,"hostMoved":null,"machines":[]}})).unwrap();
+        cx.update(|cx| {
+            super::super::super::machines::test_first_host_result(key, &current_source, &valid, cx)
+        });
+        recovery_message(&current, "machines", cx);
+        assert_eq!(host(cx).as_deref(), Some(key));
+        assert_eq!(
+            add_error(cx),
+            None,
+            "applied settlement must clear the wait notice"
+        );
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             tick(cx);
@@ -1974,21 +1991,17 @@ mod host_role {
         let resolve = recovery_message(&peer, "first_host_resolve", cx);
         assert_eq!(resolve["key"], apply["key"]);
         assert_eq!(host(cx).as_deref(), Some(key));
+        recovery_guarded(cx, cx.update(|cx| get(cx).unwrap().adds()));
         recovery_message(&peer, "machines", cx); // Host hello's initial list request.
-        peer.send(&json!({"type":"machines", "host":true, "hostMoved":null, "machines":[]}))
-            .unwrap();
-        peer.send(&json!({"type":"first_host_result", "id":resolve["id"], "key":resolve["key"], "outcome":"applied", "role":{"type":"machines", "host":false, "hostMoved":null, "machines":[]}})).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            tick(cx);
-            if host(cx).is_none() && cx.update(|cx| make_host(key, cx)).is_ok() {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "non-host snapshot did not settle attempt"
-            );
-        }
+        let source = cx.update(|cx| super::super::super::machines::test_connection(key, cx));
+        cx.update(|cx| {
+            super::super::super::machines::test_route_from(key, &json!({"type":"machines", "host":true, "hostMoved":null, "machines":[]}), &source, cx);
+            super::super::super::machines::test_first_host_result(key, &source, &json!({"type":"first_host_result", "id":resolve["id"], "key":resolve["key"], "outcome":"applied", "role":{"type":"machines", "host":false, "hostMoved":null, "machines":[]}}), cx);
+        });
+        assert_eq!(host(cx), None);
+        assert_eq!(add_error(cx), None);
+        cx.update(|cx| make_host(key, cx))
+            .expect("non-host snapshot must settle attempt");
         let incoming = peer.incoming();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -2007,6 +2020,52 @@ mod host_role {
         }
         assert_eq!(host(cx), None);
         assert!(saved(&scratch).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn windows_first_host_unrelated_error_survives_settlement_and_stop(cx: &mut TestAppContext) {
+        for stop in [false, true] {
+            for identical in [false, true] {
+                let scratch = Scratch::new("windows-first-host-unrelated-error");
+                start(&scratch, cx);
+                let key = remote_machines::THIS_MACHINE;
+                let hello =
+                    json!({"type":"hello", "version":1, "os":"windows", "firstHostRecovery":true});
+                let (connection, requests) = recorded();
+                cx.update(|cx| {
+                    super::super::super::serve_machine(
+                        Saved::this_machine(),
+                        connection,
+                        &hello,
+                        Vec::new(),
+                        cx,
+                    )
+                });
+                save_machines(&scratch, &[]);
+                cx.update(|cx| make_host(key, cx)).unwrap();
+                let apply = sent(&requests, "first_host_apply").unwrap();
+                let source =
+                    cx.update(|cx| super::super::super::machines::test_connection(key, cx));
+                let error = if identical {
+                    "Wait for Windows host setup to finish before adding another server."
+                } else {
+                    "An unrelated error"
+                };
+                cx.update(|cx| {
+                    cx.global_mut::<Remote>().machines.add_error = Some(super::super::super::machines::AddMachineError::Other(error.into()));
+                    if stop {
+                        super::super::super::machines::stop_waiting_first_host(cx);
+                    } else {
+                        super::super::super::machines::test_first_host_result(key, &source, &json!({"type":"first_host_result", "id":apply["id"], "key":apply["key"], "outcome":"cancelled"}), cx);
+                    }
+                });
+                assert_eq!(add_error(cx).as_deref(), Some(error));
+                if !stop {
+                    cx.update(|cx| make_host(key, cx))
+                        .expect("cancellation must settle");
+                }
+            }
+        }
     }
 
     #[gpui_kit::test]
@@ -2081,18 +2140,12 @@ mod host_role {
         cx.update(|cx| super::super::super::machines::reconnect(key, Some(connection), &hello, cx));
         let resolve = recovery_message(&peer, "first_host_resolve", cx);
         assert_eq!(resolve["key"], apply["key"]);
-        peer.send(&json!({"type":"first_host_result", "id":resolve["id"], "key":resolve["key"], "outcome":"cancelled"})).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            tick(cx);
-            if cx.update(|cx| make_host(key, cx)).is_ok() {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "cancellation did not allow retry"
-            );
-        }
+        recovery_guarded(cx, cx.update(|cx| get(cx).unwrap().adds()));
+        let source = cx.update(|cx| super::super::super::machines::test_connection(key, cx));
+        cx.update(|cx| super::super::super::machines::test_first_host_result(key, &source, &json!({"type":"first_host_result", "id":resolve["id"], "key":resolve["key"], "outcome":"cancelled"}), cx));
+        assert_eq!(add_error(cx), None, "settlement must clear the wait notice");
+        cx.update(|cx| make_host(key, cx))
+            .expect("cancellation must allow retry");
         let incoming = peer.incoming();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
