@@ -583,6 +583,44 @@ fn recover_binary(dir: &Path, target: &Path) -> io::Result<()> {
     Ok(())
 }
 
+pub(super) fn upgrade_binary(
+    found: &Path,
+    target: &Path,
+    words: &Words,
+    mut valid: impl FnMut(&Path) -> bool,
+) -> Result<(), String> {
+    let path = target.display();
+    let error = format!("{} Engram: {path}", words.install_cant_replace);
+    let failure = |e| format!("{error}: {e}");
+    let dir = target.parent().ok_or_else(|| error.clone())?;
+    let scratch = Staging(binary_staging(dir).map_err(failure)?);
+    let name = if cfg!(windows) { "next.exe" } else { "next" };
+    let next = scratch.0.join(name);
+    let backup = scratch.0.join("previous");
+    fs::copy(found, &next).map_err(failure)?;
+    if !valid(&next) {
+        return Err(error);
+    }
+    // Keep the original reachable even if the process dies during publication.
+    fs::hard_link(target, &backup)
+        .and_then(|()| fs::rename(&next, target))
+        .map_err(|e| {
+            if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33 | 1224)) {
+                format!("{error}: {e}. {}", words.engram_close)
+            } else {
+                failure(e)
+            }
+        })?;
+    if valid(target) {
+        return Ok(());
+    }
+    if let Err(e) = fs::rename(&backup, target) {
+        std::mem::forget(scratch);
+        return Err(format!("{error} ({}: {e})", backup.display()));
+    }
+    Err(error)
+}
+
 /// Copy the download once per target and publish the complete file by rename.
 pub(super) fn place_binary(found: &Path, target: &Path, words: &Words) -> Result<(), String> {
     let dir = target
@@ -1146,6 +1184,43 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("gs-place-{tag}-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         Staging(dir)
+    }
+
+    #[test]
+    fn upgrades_validate_both_paths_and_restore_the_original() {
+        let dir = binary_test_dir("upgrade");
+        let target = dir.0.join("engram.exe");
+        let found = dir.0.join("download");
+        fs::write(&target, b"old").unwrap();
+        fs::write(&found, b"new").unwrap();
+        let words = Words::english();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            let mut options = fs::File::options();
+            let _lock = options.read(true).share_mode(1).open(&target).unwrap();
+            let error = upgrade_binary(&found, &target, &words, |_| true).unwrap_err();
+            assert!(error.contains("Close Engram"), "{error}");
+            assert_eq!(fs::read(&target).unwrap(), b"old");
+        }
+        for reject in [1, 2, 3] {
+            let mut checks = 0;
+            let result = upgrade_binary(&found, &target, &words, |path| {
+                checks += 1;
+                assert_eq!(fs::read(path).unwrap(), b"new");
+                assert_eq!(path == target, checks == 2);
+                if checks == 1 {
+                    assert_eq!(fs::read(&target).unwrap(), b"old");
+                    #[cfg(windows)]
+                    assert!(path.ends_with("next.exe"));
+                }
+                checks != reject
+            });
+            assert_eq!(checks, reject.min(2));
+            assert_eq!(result.is_ok(), reject == 3);
+            let expected = if reject == 3 { b"new" } else { b"old" };
+            assert_eq!(fs::read(&target).unwrap(), expected);
+        }
     }
 
     #[test]

@@ -524,22 +524,29 @@ pub(super) fn engram_version_of(text: &str) -> Option<String> {
 /// file named `engram` that is Engram's own build
 /// (`gentle_core::engram::is_engram_binary`) and answers `version` counts, so
 /// a shim, wrapper script or launcher in front of Engram is never replaced.
-fn existing_engram_path(path: Option<PathBuf>) -> Option<PathBuf> {
-    let path = path?;
-    let resolved = pi_rpc::find_program(&path.to_string_lossy()).unwrap_or(path);
-    let real = dunce::canonicalize(&resolved).unwrap_or(resolved);
+fn upgrade_target(path: Option<PathBuf>, words: &Words) -> Result<(PathBuf, PathBuf), String> {
+    let path = path.ok_or_else(|| words.engram_not_installed.clone())?;
+    let invalid = || format!("{} Engram: {}", words.install_cant_replace, path.display());
+    let resolved = pi_rpc::find_program(&path.to_string_lossy()).ok_or_else(invalid)?;
+    let real = dunce::canonicalize(&resolved).map_err(|_| invalid())?;
+    if gentle_core::engram::bundled_runtime_engram(&real) {
+        return Err(words.engram_managed_by_shell.clone());
+    }
     let named_engram = real.file_stem().is_some_and(|stem| stem == "engram");
     (real.is_file()
         && named_engram
         && std::fs::read(&real).is_ok_and(|bytes| gentle_core::engram::is_engram_binary(&bytes))
-        && output_of(&real, &["version"]).is_some_and(|text| engram_version_of(&text).is_some()))
-    .then_some(real)
+        && version_at(&real).is_some())
+    .then_some((resolved, real))
+    .ok_or_else(invalid)
+}
+
+fn version_at(path: &Path) -> Option<String> {
+    engram_version_of(&output_of(path, &["version"])?)
 }
 
 /// Update Engram where it is installed: `brew upgrade` for Homebrew's, else
-/// the latest release binary replaces every existing Engram binary in place
-/// (`engram()` and the one on the base PATH outside the app), never a copy
-/// Gentle Shell itself manages. The version that runs afterwards.
+/// replace only the active standalone binary. Return the version it runs.
 pub fn upgrade_engram(log: &Log, words: &Words) -> Result<String, String> {
     if let Some(choice) = super::remote::backend() {
         return super::remote::install_engram(&choice, log, words);
@@ -547,25 +554,9 @@ pub fn upgrade_engram(log: &Log, words: &Words) -> Result<String, String> {
     if let Some(why) = engram_bin_problem(words) {
         return Err(why);
     }
-    let app_path = existing_engram_path(engram());
-    let system_path = existing_engram_path(pi_rpc::find_program_outside_app("engram"));
-    let bundled = [app_path.as_deref(), system_path.as_deref()]
-        .into_iter()
-        .flatten()
-        .any(gentle_core::engram::bundled_runtime_engram);
-    let targets = gentle_core::engram::update_targets(app_path.as_deref(), system_path.as_deref());
-    if targets.is_empty() {
-        return Err(if bundled {
-            words.engram_managed_by_shell.clone()
-        } else {
-            words.engram_not_installed.clone()
-        });
-    }
+    let (active, target) = upgrade_target(engram(), words)?;
     // Homebrew's copy is only ever updated by `brew`, never replaced in place.
-    let (cellar, replace): (Vec<PathBuf>, Vec<PathBuf>) = targets
-        .into_iter()
-        .partition(|target| !cfg!(windows) && gentle_core::engram::homebrew_cellar(target));
-    if let Some(target) = cellar.first() {
+    let version = if !cfg!(windows) && gentle_core::engram::homebrew_cellar(&target) {
         let brew =
             brew().ok_or_else(|| format!("{} {}", words.engram_brew_missing, target.display()))?;
         let _ = output_of(&brew, &["trust", "gentleman-programming/tap"]);
@@ -573,26 +564,22 @@ pub fn upgrade_engram(log: &Log, words: &Words) -> Result<String, String> {
         command.args(["upgrade", "gentleman-programming/tap/engram"]);
         log(words.engram_brew_updating.clone());
         run_logged(command, "brew upgrade", log, words)?;
-    }
-    if !replace.is_empty() {
+        version_at(&active).ok_or_else(|| words.engram_updated_but_no_run.clone())?
+    } else {
         let (_staging, found, version) =
             fetch::download_engram(std::env::consts::OS, std::env::consts::ARCH, log, words)?;
-        for target in &replace {
-            if let Err(error) = fetch::place_binary(&found, target, words) {
-                // An earlier target may already run the new version.
-                refresh_paths();
-                return Err(error);
-            }
-            log(format!(
-                "Engram {version} {} {}.",
-                words.installed_in,
-                target.display()
-            ));
-        }
-    }
+        fetch::upgrade_binary(&found, &target, words, |path| {
+            version_at(path).as_ref() == Some(&version)
+        })?;
+        log(format!(
+            "Engram {version} {} {}.",
+            words.installed_in,
+            target.display()
+        ));
+        version
+    };
     refresh_paths();
-    let version = engram_version().ok_or_else(|| words.engram_updated_but_no_run.clone())?;
-    restart_engram_server(&version, log, words);
+    restart_engram_server(&active, &version, log, words);
     Ok(version)
 }
 
@@ -609,10 +596,12 @@ fn engram_base_url() -> String {
 
 /// The version the local Engram server serves, from `/health`; `None` when
 /// nothing answers, or it isn't Engram's answer with a version. The same
-/// endpoint, token and no-proxy rule as the Memory screen's reads
-/// (`features::memory::client`), with a shorter timeout.
+/// endpoint as the Memory screen, without credentials or a proxy.
 fn engram_health_version() -> Option<String> {
     let base = engram_base_url();
+    if base.split_once("://")?.1.split('/').next()?.contains('@') {
+        return None; // URL userinfo can also produce an Authorization header.
+    }
     let agent: ureq::Agent = crate::shared::http::config()
         .proxy(None)
         .max_redirects(0)
@@ -620,13 +609,10 @@ fn engram_health_version() -> Option<String> {
         .timeout_global(Some(ENGRAM_HEALTH_TIMEOUT))
         .build()
         .into();
-    let mut request = agent.get(format!("{base}/health"));
-    if let Ok(token) = std::env::var("ENGRAM_HTTP_TOKEN")
-        && !token.is_empty()
-    {
-        request = request.header("Authorization", format!("Bearer {token}"));
+    let mut response = agent.get(format!("{base}/health")).call().ok()?;
+    if !response.status().is_success() {
+        return None;
     }
-    let mut response = request.call().ok()?;
     let body = response.body_mut().read_to_string().ok()?;
     let json: Value = serde_json::from_str(&body).ok()?;
     gentle_core::engram::health_version(&json)
@@ -635,17 +621,14 @@ fn engram_health_version() -> Option<String> {
 /// After the binary was updated, a server already running may still serve the
 /// old version: restart it when `engram ps` reports a daemon `engram run -d`
 /// manages, and leave — only report — any other listener.
-fn restart_engram_server(installed: &str, log: &Log, words: &Words) {
+fn restart_engram_server(engram: &Path, installed: &str, log: &Log, words: &Words) {
     let Some(served) = engram_health_version() else {
         return;
     };
     if !gentle_core::engram::server_version_older(&served, installed) {
         return;
     }
-    let Some(engram) = engram() else {
-        return;
-    };
-    let ps = output_of(&engram, &["ps"]).unwrap_or_default();
+    let ps = output_of(engram, &["ps"]).unwrap_or_default();
     let managed_port = gentle_core::engram::managed_daemon_port(&ps);
     let health_port = gentle_core::engram::loopback_port(&engram_base_url());
     match gentle_core::engram::server_update(Some(&served), installed, managed_port, health_port) {
@@ -654,7 +637,7 @@ fn restart_engram_server(installed: &str, log: &Log, words: &Words) {
             log(words.engram_server_unmanaged.clone());
         }
         gentle_core::engram::ServerUpdate::Restart { port } => {
-            let mut command = pi_rpc::command(&engram);
+            let mut command = pi_rpc::command(engram);
             // The port `ps` named, never one `ENGRAM_PORT` would pick.
             command.args(["restart", "-p", &port.to_string()]);
             log(words.engram_restarting.replace("{version}", installed));
@@ -844,6 +827,17 @@ mod tests {
         );
         // A development build has no version to compare.
         assert_eq!(version("engram dev"), None);
+    }
+
+    #[test]
+    fn a_wrapper_is_not_a_missing_engram() {
+        let words = Words::english();
+        let dir = fetch::Staging::new(&std::env::temp_dir(), "engram-wrapper", &words).unwrap();
+        let wrapper = dir.0.join("engram.exe");
+        std::fs::write(&wrapper, b"wrapper").unwrap();
+        let missing = upgrade_target(None, &words).unwrap_err();
+        assert_eq!(missing, words.engram_not_installed);
+        assert_ne!(upgrade_target(Some(wrapper), &words).unwrap_err(), missing);
     }
 
     #[test]

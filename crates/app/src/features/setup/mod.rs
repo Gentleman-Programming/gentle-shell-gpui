@@ -178,6 +178,7 @@ pub struct Words {
     engram_not_installed: String,
     engram_brew_updating: String,
     engram_updated_but_no_run: String,
+    engram_close: String,
     engram_managed_by_shell: String,
     engram_brew_missing: String,
     engram_restarting: String,
@@ -419,6 +420,7 @@ impl Words {
             engram_not_installed: text("setup.engram.not_installed"),
             engram_brew_updating: text("setup.engram.brew_updating"),
             engram_updated_but_no_run: text("setup.engram.updated_but_no_run"),
+            engram_close: text("setup.engram.close"),
             engram_managed_by_shell: text("setup.engram.managed_by_shell"),
             engram_brew_missing: text("setup.engram.brew_missing"),
             engram_restarting: text("setup.engram.restarting"),
@@ -826,7 +828,7 @@ pub fn engram_latest() -> Result<String, String> {
 }
 
 /// Blocking: update Engram where it is installed (Homebrew, or replacing
-/// each existing Engram binary in place); the version it runs afterwards.
+/// the active Engram binary in place); the version it runs afterwards.
 pub fn upgrade_engram(
     log: &(dyn Fn(String) + Send + Sync),
     words: &Words,
