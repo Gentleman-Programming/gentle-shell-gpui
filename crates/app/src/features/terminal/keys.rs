@@ -345,6 +345,55 @@ fn csi_u(ks: &Keystroke, codepoint: u32, event: Option<KeyPress>, alternates: bo
     format!("\x1b[{key};{}{event}u", modifier_param(ks)).into_bytes()
 }
 
+/// ⌘ alone with Backspace, Delete, ← or →: the shell's own line editing
+/// (kill to the start or end of the line, start and end of line) on macOS,
+/// with no Kitty flag on.
+pub(crate) fn mac_chord(ks: &Keystroke, keyboard: KeyboardModes) -> Option<Vec<u8>> {
+    let m = &ks.modifiers;
+    if !cfg!(target_os = "macos")
+        || !keyboard.is_empty()
+        || !m.platform
+        || m.control
+        || m.alt
+        || m.shift
+        || m.function
+    {
+        return None;
+    }
+    Some(match ks.key.as_str() {
+        "backspace" => vec![0x15],
+        "delete" => vec![0x0b],
+        "left" => vec![0x01],
+        "right" => vec![0x05],
+        _ => return None,
+    })
+}
+
+/// Where a key scrolls the scrollback instead of reaching the shell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScrollKey {
+    Top,
+    Bottom,
+    PageUp,
+    PageDown,
+}
+
+/// ⌘ alone with ↑ / ↓ on macOS, and Shift+Page Up / Page Down everywhere:
+/// a scroll of the scrollback, with no Kitty flag on and no Ctrl or Alt.
+pub(crate) fn scroll_key(ks: &Keystroke, keyboard: KeyboardModes) -> Option<ScrollKey> {
+    let m = &ks.modifiers;
+    if !keyboard.is_empty() || m.control || m.alt {
+        return None;
+    }
+    match (ks.key.as_str(), m.platform, m.shift) {
+        ("up", true, false) if cfg!(target_os = "macos") => Some(ScrollKey::Top),
+        ("down", true, false) if cfg!(target_os = "macos") => Some(ScrollKey::Bottom),
+        ("pageup", false, true) => Some(ScrollKey::PageUp),
+        ("pagedown", false, true) => Some(ScrollKey::PageDown),
+        _ => None,
+    }
+}
+
 /// The bytes for `ks` as `press`, given the keyboard modes the program asked
 /// for: never a key dropped, empty only for what nothing can carry (a bare
 /// modifier, or an unknown key, while the program asked for nothing).
@@ -366,6 +415,9 @@ pub(crate) fn encode(
         } else {
             Vec::new()
         };
+    }
+    if let Some(bytes) = mac_chord(ks, keyboard) {
+        return bytes;
     }
     // The arrows, Home, End and F1–F4 keep their letter form, and Insert,
     // Delete, PageUp, PageDown, F3 and F5–F12 their tilde form, whatever was
@@ -544,8 +596,8 @@ pub(crate) fn key_to_bytes_with(
 #[cfg(test)]
 mod tests {
     use super::{
-        KeyPress, altgr_composes, encode, is_interrupt, is_text_input, key_to_bytes,
-        key_to_bytes_with,
+        KeyPress, ScrollKey, altgr_composes, encode, is_interrupt, is_text_input, key_to_bytes,
+        key_to_bytes_with, scroll_key,
     };
     use gpui_kit::{KeyBinding, KeyContext, Keystroke, Modifiers, TestAppContext};
     use rio_vt::ansi::KeyboardModes;
@@ -1173,7 +1225,7 @@ mod tests {
         );
     }
 
-    /// A ⌘ (Super) chord with the arrows, Home, End, F1, F2 and F4 keeps its
+    /// A ⌘ (Super) chord with Home, End, F1, F2 and F4 keeps its
     /// letter form with the super bit: never dropped, never `CSI u`.
     #[test]
     fn super_chords_with_letter_keys_keep_their_letter_form() {
@@ -1183,8 +1235,8 @@ mod tests {
         };
         let no_flags = KeyboardModes::empty();
         assert_eq!(
-            encode(&ks("left", None, cmd), false, no_flags, KeyPress::Down),
-            b"\x1b[1;9D"
+            encode(&ks("end", None, cmd), false, no_flags, KeyPress::Down),
+            b"\x1b[1;9F"
         );
         assert_eq!(
             encode(&ks("home", None, cmd), false, no_flags, KeyPress::Down),
@@ -1195,8 +1247,8 @@ mod tests {
             b"\x1b[1;9Q"
         );
         assert_eq!(
-            encode(&ks("up", None, cmd), true, no_flags, KeyPress::Down),
-            b"\x1b[1;9A"
+            encode(&ks("home", None, cmd), true, no_flags, KeyPress::Down),
+            b"\x1b[1;9H"
         );
     }
 
@@ -1523,6 +1575,122 @@ mod tests {
                 assert!(is_text_input(&empty), "{empty:?}");
                 assert_eq!(key_to_bytes(&empty, false), None);
             }
+        }
+    }
+
+    fn cmd() -> Modifiers {
+        Modifiers {
+            platform: true,
+            ..Default::default()
+        }
+    }
+
+    /// ⌘ alone with Backspace, Delete, ← and → is the shell's own line
+    /// editing on macOS, and ⌘ alone with ↑ / ↓ a scroll of the scrollback,
+    /// with no Kitty flag on; elsewhere, and with a flag on, the chords keep
+    /// their encoding.
+    #[test]
+    fn cmd_chords_alone_are_the_shells_own_on_macos() {
+        let macos = cfg!(target_os = "macos");
+        let all = KeyboardModes::REPORT_ALL_KEYS_AS_ESC;
+        for (key, own, chord) in [
+            ("backspace", vec![0x15], b"\x1b[127;9u".to_vec()),
+            ("delete", vec![0x0b], b"\x1b[3;9~".to_vec()),
+            ("left", vec![0x01], b"\x1b[1;9D".to_vec()),
+            ("right", vec![0x05], b"\x1b[1;9C".to_vec()),
+            ("up", b"\x1b[1;9A".to_vec(), b"\x1b[1;9A".to_vec()),
+            ("down", b"\x1b[1;9B".to_vec(), b"\x1b[1;9B".to_vec()),
+        ] {
+            let key_stroke = ks(key, None, cmd());
+            let scroll = match (key, macos) {
+                ("up", true) => Some(ScrollKey::Top),
+                ("down", true) => Some(ScrollKey::Bottom),
+                _ => None,
+            };
+            assert_eq!(
+                encode(&key_stroke, false, KeyboardModes::empty(), KeyPress::Down),
+                if macos { own } else { chord.clone() },
+                "{key}"
+            );
+            assert_eq!(
+                scroll_key(&key_stroke, KeyboardModes::empty()),
+                scroll,
+                "{key}"
+            );
+            assert_eq!(
+                encode(&key_stroke, false, all, KeyPress::Down),
+                chord,
+                "{key} with every key as escape codes"
+            );
+            assert_eq!(scroll_key(&key_stroke, all), None, "{key}");
+        }
+    }
+
+    /// Shift+Page Up / Page Down scroll the scrollback on every platform
+    /// instead of reaching the shell, with no Kitty flag on; the page keys'
+    /// other chords keep their bytes, and only ⌘ alone with ↑ / ↓ scrolls.
+    #[test]
+    fn shift_page_keys_scroll_instead_of_reaching_the_shell() {
+        let no_flags = KeyboardModes::empty();
+        let all = KeyboardModes::REPORT_ALL_KEYS_AS_ESC;
+        for (key, scroll, chord) in [
+            ("pageup", ScrollKey::PageUp, b"\x1b[5;2~".to_vec()),
+            ("pagedown", ScrollKey::PageDown, b"\x1b[6;2~".to_vec()),
+        ] {
+            let key_stroke = ks(key, None, shift());
+            assert_eq!(scroll_key(&key_stroke, no_flags), Some(scroll), "{key}");
+            assert_eq!(
+                encode(&key_stroke, false, no_flags, KeyPress::Down),
+                chord,
+                "a scroll key keeps its bytes; the pane decides whether to scroll"
+            );
+            assert_eq!(bytes(&key_stroke), chord, "{key}");
+            assert_eq!(
+                encode(&key_stroke, false, all, KeyPress::Down),
+                chord,
+                "{key} with every key as escape codes"
+            );
+            assert_eq!(scroll_key(&key_stroke, all), None, "{key}");
+        }
+        for (key_stroke, chord) in [
+            (
+                ks(
+                    "left",
+                    None,
+                    Modifiers {
+                        platform: true,
+                        shift: true,
+                        ..Default::default()
+                    },
+                ),
+                b"\x1b[1;10D".to_vec(),
+            ),
+            (ks("pageup", None, ctrl()), b"\x1b[5;5~".to_vec()),
+        ] {
+            assert_eq!(scroll_key(&key_stroke, no_flags), None);
+            assert_eq!(encode(&key_stroke, false, no_flags, KeyPress::Down), chord);
+        }
+        let cmd_shift = Modifiers {
+            platform: true,
+            shift: true,
+            ..Default::default()
+        };
+        for key_stroke in [
+            ks("up", None, cmd_shift),
+            ks(
+                "up",
+                None,
+                Modifiers {
+                    platform: true,
+                    control: true,
+                    ..Default::default()
+                },
+            ),
+            ks("pageup", None, alt()),
+            ks("pageup", None, none()),
+            ks("up", None, none()),
+        ] {
+            assert_eq!(scroll_key(&key_stroke, no_flags), None, "{key_stroke:?}");
         }
     }
 

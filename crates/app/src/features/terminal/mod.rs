@@ -1685,6 +1685,9 @@ impl TerminalView {
             return;
         }
         let (app_cursor, keyboard) = self.key_modes();
+        if self.scroll_key(ks, keyboard, cx) {
+            return;
+        }
         // Plain text, unless the program asked for every key as escape codes:
         // the input handler delivers it (and composes dead keys and IMEs).
         let all_keys = keyboard.contains(rio_vt::ansi::KeyboardModes::REPORT_ALL_KEYS_AS_ESC);
@@ -1707,6 +1710,35 @@ impl TerminalView {
         );
     }
 
+    /// A scroll key (Shift+Page Up / Page Down, ⌘↑ / ⌘↓) scrolls the
+    /// scrollback while the shell owns the screen; on the alternate screen
+    /// it keeps going to the program, as the wheel sends arrows there.
+    fn scroll_key(
+        &mut self,
+        ks: &Keystroke,
+        keyboard: rio_vt::ansi::KeyboardModes,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(scroll) = keys::scroll_key(ks, keyboard) else {
+            return false;
+        };
+        let scroll = match scroll {
+            keys::ScrollKey::Top => Scroll::Top,
+            keys::ScrollKey::Bottom => Scroll::Bottom,
+            keys::ScrollKey::PageUp => Scroll::PageUp,
+            keys::ScrollKey::PageDown => Scroll::PageDown,
+        };
+        let mut term = self.term.lock();
+        if term.mode().contains(Mode::ALT_SCREEN) {
+            return false;
+        }
+        term.scroll_display(scroll);
+        drop(term);
+        cx.notify();
+        cx.stop_propagation();
+        true
+    }
+
     /// A key pressed while the pane owns the keyboard with the workspace's
     /// frame focused, so neither [`Self::on_key_down`] nor the input handler
     /// sees it: encoded like one pressed here and sent, plain text included.
@@ -1722,6 +1754,9 @@ impl TerminalView {
             self.drop_first_interrupt(cx);
         }
         let (app_cursor, keyboard) = self.key_modes();
+        if self.scroll_key(ks, keyboard, cx) {
+            return;
+        }
         let press = if held {
             keys::KeyPress::Repeat
         } else {
@@ -4977,6 +5012,27 @@ mod tests {
         typed
     }
 
+    /// Shift+Page Up / Page Down scroll the scrollback: nothing reaches the
+    /// shell, where the wheel scrolls too.
+    #[gpui::test]
+    fn shift_page_keys_scroll_the_scrollback(cx: &mut gpui::TestAppContext) {
+        let (host, cx, rx) = captured_pane(cx, Some(waiting_argv()), vec![]);
+        cx.update(|window, cx| {
+            let focus = host.read_with(cx, |host, cx| host.terminal.read(cx).focus_handle.clone());
+            focus.focus(window, cx);
+            let _ = window.draw(cx);
+        });
+        let _ = typed_bytes(&rx);
+        for keys in ["shift-pageup", "shift-pagedown"] {
+            cx.simulate_keystrokes(keys);
+            assert_eq!(
+                typed_bytes(&rx),
+                b"",
+                "{keys} must scroll, not reach the shell"
+            );
+        }
+    }
+
     /// Every chord reaches the shell, none dropped: Alt is Meta, ⌘ and the
     /// keys legacy encoding cannot say (F13, Ctrl with a digit) take the
     /// `CSI u` form.
@@ -7055,6 +7111,42 @@ bind '"\C-v": "handed\n"'
         });
         wait_for("cmd-v-text-pasted", "plain words");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// On the alternate screen the scroll keys keep going to the program,
+    /// as the wheel sends arrows there.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn scroll_keys_reach_the_program_on_the_alternate_screen(cx: &mut gpui::TestAppContext) {
+        let (view, mut cx, rx) = reporting_pane(cx);
+        program_wrote(&view, &mut cx, b"\x1b[?1049h");
+        assert!(
+            view.read_with(&cx, |view, _| view.modes())
+                .contains(super::Mode::ALT_SCREEN)
+        );
+        cx.update(|window, cx| {
+            let focus = view.read_with(cx, |view, _| view.focus_handle.clone());
+            focus.focus(window, cx);
+            let _ = window.draw(cx);
+        });
+        let mut expected = vec![
+            ("shift-pageup", b"\x1b[5;2~".to_vec()),
+            ("shift-pagedown", b"\x1b[6;2~".to_vec()),
+        ];
+        if cfg!(target_os = "macos") {
+            expected.extend([
+                ("cmd-up", b"\x1b[1;9A".to_vec()),
+                ("cmd-down", b"\x1b[1;9B".to_vec()),
+            ]);
+        }
+        for (keys, bytes) in expected {
+            cx.simulate_keystrokes(keys);
+            assert_eq!(
+                super::tests::typed_bytes(&rx),
+                bytes,
+                "{keys} on the alternate screen"
+            );
+        }
     }
 
     /// A pane whose PTY is a channel the test reads: the exact bytes of the
