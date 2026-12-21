@@ -1,0 +1,214 @@
+{
+  "bindings": [
+    {
+      "keys": "cmd-t",
+      "action": "gentle::NewTab",
+      "context": "Terminal || terminal_pane"
+    },
+    {
+      "keys": "cmd-shift-t",
+      "action": "gentle::NewTerminalTab",
+      "context": "Terminal || terminal_pane"
+    },
+    {
+      "keys": "cmd-alt-t",
+      "action": "gentle::ReopenClosed",
+      "context": "Terminal || terminal_pane"
+    },
+    {
+      "keys": "cmd-w",
+      "action": "gentle::ClosePane",
+      "context": "Terminal || terminal_pane"
+    },
+    {
+      "keys": "cmd-shift-w",
+      "action": "gentle::CloseTab",
+      "context": "Terminal || terminal_pane"
+    },
+    {
+      "keys": "ctrl-tab",
+      "action": "gentle::NextTab",
+      "context": "Terminal || terminal_pane"
+    },
+    {
+      "keys": "ctrl-shift-tab",
+      "action": "gentle::PrevTab",
+      "context": "Terminal || terminal_pane"
+    },
+    {
+      "keys": "cmd-1",
+      "action": "gentle::ActivateTab1",
+      "context": "Terminal || terminal_pane"
+    },
+    {
+      "keys": "cmd-2",
+      "action": "gentle::ActivateTab2",
+      "context": "Terminal || terminal_pane"
+    },
+    {
+      "keys": "cmd-3",
+      "action": "gentle::ActivateTab3",
+      "context": "Terminal || terminal_pane"
+    },
+    {
+      "keys": "cmd-4",
+      "action": "gentle::ActivateTab4",
+      "context": "Terminal || terminal_pane"
+    },
+    {
+      "keys": "cmd-5",
+      "action": "gentle::ActivateTab5",
+      "context": "Terminal || terminal_pane"
+    },
+    {
+      "keys": "cmd-6",
+      "action": "gentle::ActivateTab6",
+      "context": "Terminal || terminal_pane"
+    },
+    {
+      "keys": "cmd-7",
+      "action": "gentle::ActivateTab7",
+      "context": "Terminal || terminal_pane"
+    },
+    {
+      "keys": "cmd-8",
+      "action": "gentle::ActivateTab8",
+      "context": "Terminal || terminal_pane"
+    },
+    {
+      "keys": "cmd-9",
+      "action": "gentle::ActivateTab9",
+      "context": "Terminal || terminal_pane"
+    },
+    {
+      "keys": "cmd-d",
+      "action": "gentle::TilePane",
+      "context": "Terminal || terminal_pane"
+    },
+    {
+      "keys": "cmd-shift-d",
+      "action": "gentle::SplitDown",
+      "context": "Terminal || terminal_pane"
+    },
+    {
+      "keys": "cmd-]",
+      "action": "gentle::FocusNextPane",
+      "context": "Terminal || terminal_pane"
+    },
+    {
+      "keys": "cmd-[",
+      "action": "gentle::FocusPrevPane",
+      "context": "Terminal || terminal_pane"
+    },
+    {
+      "keys": "ctrl-cmd-]",
+      "action": "gentle::NextWorkspace",
+      "context": "Terminal || terminal_pane"
+    },
+    {
+      "keys": "ctrl-cmd-[",
+      "action": "gentle::PrevWorkspace",
+      "context": "Terminal || terminal_pane"
+    },
+    {
+      "keys": "alt-cmd-]",
+      "action": "gentle::NextAgent",
+      "context": "Terminal || terminal_pane"
+    },
+    {
+      "keys": "alt-cmd-[",
+      "action": "gentle::PrevAgent",
+      "context": "Terminal || terminal_pane"
+    },
+    {
+      "keys": "ctrl-cmd-1",
+      "action": "gentle::GoToWorkspace1",
+      "context": "Terminal || terminal_pane"
+    },
+    {
+      "keys": "ctrl-cmd-2",
+      "action": "gentle::GoToWorkspace2",
+      "context": "Terminal || terminal_pane"
+    },
+    {
+      "keys": "ctrl-cmd-3",
+      "action": "gentle::GoToWorkspace3",
+      "context": "Terminal || terminal_pane"
+    },
+    {
+      "keys": "ctrl-cmd-4",
+      "action": "gentle::GoToWorkspace4",
+      "context": "Terminal || terminal_pane"
+    },
+    {
+      "keys": "ctrl-cmd-5",
+      "action": "gentle::GoToWorkspace5",
+      "context": "Terminal || terminal_pane"
+    },
+    {
+      "keys": "ctrl-cmd-6",
+      "action": "gentle::GoToWorkspace6",
+      "context": "Terminal || terminal_pane"
+    },
+    {
+      "keys": "ctrl-cmd-7",
+      "action": "gentle::GoToWorkspace7",
+      "context": "Terminal || terminal_pane"
+    },
+    {
+      "keys": "ctrl-cmd-8",
+      "action": "gentle::GoToWorkspace8",
+      "context": "Terminal || terminal_pane"
+    },
+    {
+      "keys": "ctrl-cmd-9",
+      "action": "gentle::GoToWorkspace9",
+      "context": "Terminal || terminal_pane"
+    },
+    {
+      "keys": "cmd-b",
+      "action": "gentle::ToggleSidebar",
+      "context": "Terminal || terminal_pane"
+    },
+    {
+      "keys": "cmd-shift-b",
+      "action": "gentle::FocusFiles",
+      "context": "Terminal || terminal_pane"
+    },
+    {
+      "keys": "cmd-shift-g",
+      "action": "gentle::FocusChanges",
+      "context": "Terminal || terminal_pane"
+    },
+    {
+      "keys": "cmd-k",
+      "action": "gentle::OpenPalette",
+      "context": "Terminal || terminal_pane"
+    },
+    {
+      "keys": "cmd-,",
+      "action": "gentle::OpenSettings",
+      "context": "Terminal || terminal_pane"
+    },
+    {
+      "keys": "cmd-=",
+      "action": "gentle::ZoomIn",
+      "context": "Terminal || terminal_pane"
+    },
+    {
+      "keys": "cmd--",
+      "action": "gentle::ZoomOut",
+      "context": "Terminal || terminal_pane"
+    },
+    {
+      "keys": "cmd-0",
+      "action": "gentle::ActualSize",
+      "context": "Terminal || terminal_pane"
+    },
+    {
+      "keys": "ctrl-`",
+      "action": "gentle::ToggleFloatingTerminal",
+      "context": "Terminal || terminal_pane"
+    }
+  ]
+}

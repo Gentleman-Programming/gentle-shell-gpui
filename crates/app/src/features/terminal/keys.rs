@@ -922,6 +922,81 @@ mod tests {
         );
     }
 
+    /// The Shift chords of the app (new terminal tab, close tab) are covered
+    /// like every other context-less binding in a focused terminal: the shell
+    /// gets them on every platform, with the key of the platform.
+    #[gpui::test]
+    fn shift_chords_in_a_focused_terminal_are_the_shells(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(crate::app::bind_app_shortcuts);
+        cx.update(crate::features::terminal::bind_keys);
+        let (new_terminal_tab, close_tab) = if cfg!(target_os = "macos") {
+            ("cmd-shift-t", "cmd-shift-w")
+        } else {
+            ("ctrl-shift-t", "ctrl-shift-w")
+        };
+        let terminal = ["GentleWorkspace", "Terminal"];
+        let pane = ["GentleWorkspace", "terminal_pane"];
+        let workspace = ["GentleWorkspace"];
+        for contexts in [&terminal, &pane] {
+            for key in [new_terminal_tab, close_tab] {
+                assert_eq!(
+                    route(cx, key, contexts),
+                    None,
+                    "{key} must reach the shell with contexts {contexts:?}"
+                );
+            }
+        }
+        assert_eq!(
+            routed_action(cx, new_terminal_tab, &workspace),
+            "gentle::NewTerminalTab"
+        );
+        assert_eq!(routed_action(cx, close_tab, &workspace), "gentle::CloseTab");
+    }
+
+    /// `docs/keymap-orca.json` keeps the app commands Orca keeps inside a
+    /// terminal bound there too, with the existing keymap entries: every
+    /// entry parses without a message and runs its action in a focused
+    /// terminal and in a terminal pane that owns the keys.
+    #[gpui::test]
+    fn the_orca_keymap_keeps_its_commands_inside_a_terminal(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let user =
+            gentle_core::keymap::parse(include_str!("../../../../../docs/keymap-orca.json",));
+        assert!(user.errors.is_empty(), "{:?}", user.errors);
+        let entries: Vec<(&'static str, &'static str)> = user
+            .bindings
+            .iter()
+            .map(|entry| {
+                let action = entry.action.clone().expect("every entry binds an action");
+                (
+                    &*Box::leak(entry.keys.clone().into_boxed_str()),
+                    &*Box::leak(action.into_boxed_str()),
+                )
+            })
+            .collect();
+        let messages = cx.update(|cx| crate::app::bind_keys_from(user, cx));
+        // The context is what keeps the canvas and text inputs their keys, so
+        // every entry gets the reload's notice about a global default.
+        let other: Vec<String> = messages
+            .iter()
+            .filter(|message| !message.contains("is bound globally by default"))
+            .cloned()
+            .collect();
+        assert!(other.is_empty(), "{other:?}");
+        let terminal = ["GentleWorkspace", "Terminal"];
+        let pane = ["GentleWorkspace", "terminal_pane"];
+        for (keys, action) in entries {
+            for contexts in [&terminal, &pane] {
+                assert_eq!(
+                    route(cx, keys, contexts),
+                    Some(action),
+                    "{keys} must keep its action with contexts {contexts:?}"
+                );
+            }
+        }
+    }
+
     /// A program that asked for nothing gets xterm's legacy forms; what they
     /// cannot say (F13 and up, ⌘ chords, Ctrl with a digit) goes out as the
     /// kitty `CSI u` form instead of being dropped, and a bare modifier is

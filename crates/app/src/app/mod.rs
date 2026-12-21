@@ -1805,10 +1805,11 @@ mod tests {
             assert_eq!(resolve(cx, keys, &in_terminal), [action], "{keys}");
             assert_eq!(resolve(cx, keys, &elsewhere), [action], "{keys}");
         }
-        // Chords with shift stay app commands inside a terminal.
+        // Chords with shift are covered like every other context-less
+        // binding: inside a terminal they reach the shell.
         assert_eq!(
             resolve(cx, "ctrl-shift-t", &in_terminal),
-            [NewTerminalTab.name()]
+            Vec::<String>::new()
         );
         // Ctrl+1…9 are tab chords everywhere, and terminal control codes off
         // macOS, so a focused terminal receives them; Ctrl+2…8 are control
