@@ -11,7 +11,7 @@ use gpui_kit::*;
 
 use super::layout::{Tone, actions, note, row, section, section_described, setting, switch};
 use super::{SettingsEvent, SettingsView};
-use crate::shared::{command_key, keymap, language, ui, vim_keys};
+use crate::shared::{command_key, keymap, keymap_toasts, language, ui, vim_keys};
 use gentle_core::command_key::{CommandKey, Desktop};
 
 /// The shortcuts list: its search, the key capture and the last save's
@@ -227,6 +227,15 @@ impl SettingsView {
                 "vim-keys",
                 enabled,
                 cx.listener(|_, on: &bool, _, cx| vim_keys::set_enabled(*on, cx)),
+            ),
+        ))
+        .child(setting(
+            language::text(cx, "settings.keyboard.keymap_toasts"),
+            Some(language::text(cx, "settings.keyboard.keymap_toasts.hint").into()),
+            switch(
+                "keymap-toasts",
+                keymap_toasts::enabled(cx),
+                cx.listener(|_, on: &bool, _, cx| keymap_toasts::set_enabled(*on, cx)),
             ),
         ))
         .child(row(

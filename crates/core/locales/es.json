@@ -324,6 +324,8 @@
   "settings.keyboard.search": "Buscar atajos…",
   "settings.keyboard.vim_keys": "Teclas de Vim",
   "settings.keyboard.vim_hint": "j/k recorren las listas, h/l colapsan y expanden, gg/G saltan a la primera/última, o abre en Files, s/u preparan y sacan cambios y d abre el diff en Changes. Las flechas siguen funcionando.",
+  "settings.keyboard.keymap_toasts": "Ventana de atajos",
+  "settings.keyboard.keymap_toasts.hint": "Muestra los problemas de keymap.json en una ventana que queda hasta cerrarla. Apagada, igual llegan al centro de notificaciones.",
   "settings.keyboard.keymap_file": "Archivo de atajos",
   "settings.keyboard.no_data_folder": "No hay carpeta de datos en este sistema",
   "settings.keyboard.open_keymap": "Abrir el archivo de atajos",

@@ -145,6 +145,10 @@ impl Workspace {
             }
             cx.notify();
         });
+        if !crate::shared::keymap_toasts::enabled(cx) {
+            cx.notify();
+            return;
+        }
         let text = messages.join("\n");
         let note = match level {
             NoticeLevel::Info => Notification::success(text),
@@ -1851,6 +1855,36 @@ mod tests {
             assert_eq!(shown.read(cx).session_file(), None);
         });
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Keymap messages always reach the notification center; the pop-up that
+    /// stays until closed follows the `keymapToasts` setting.
+    #[gpui::test]
+    fn keymap_popups_follow_the_setting(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        let warning = "keymap.json: leader \"ctrl-a\" now starts the leader keys instead of input::SelectAll (in input); press ctrl-a twice to run it";
+        cx.update(|cx| crate::shared::keymap_toasts::set_for_test(true, cx));
+        with_workspace(cx, vec![], 0, |ws, window, cx| {
+            let before = window.notifications(cx).len();
+            ws.report_keymap(&[warning.into()], window, cx);
+            assert_eq!(window.notifications(cx).len(), before + 1);
+            assert_eq!(ws.notices.read(cx).iter().count(), 1);
+        });
+        cx.update(|cx| crate::shared::keymap_toasts::set_for_test(false, cx));
+        with_workspace(cx, vec![], 0, |ws, window, cx| {
+            let before = window.notifications(cx).len();
+            ws.report_keymap(&[warning.into()], window, cx);
+            assert_eq!(
+                window.notifications(cx).len(),
+                before,
+                "no pop-up with the setting off"
+            );
+            assert_eq!(
+                ws.notices.read(cx).iter().count(),
+                1,
+                "the notification center still gets it"
+            );
+        });
     }
 
     mod sign_in_on_a_machine {
