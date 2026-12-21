@@ -76,3 +76,9 @@ test('known server-made messages read in the phone\'s language; any other is sho
   useTexts(english);
   assert.equal(serverError('mac did not send the session'), 'mac didn’t send the session.');
 });
+
+test('a value that looks like a replacement pattern is shown as typed', () => {
+  useTexts(english);
+  assert.equal(serverError('echo "$&" is not reachable'), 'echo "$&" is not reachable.');
+  assert.equal(serverError("it's $' is not reachable"), "it's $' is not reachable.");
+});

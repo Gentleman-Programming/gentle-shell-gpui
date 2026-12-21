@@ -26,7 +26,7 @@ export function useTexts(catalog) {
 }
 function ui(name, vars = {}) {
   const text = (words || botTexts)?.[`phone.ui.${name}`] ?? name;
-  return Object.entries(vars).reduce((out, [k, v]) => out.replaceAll(`{${k}}`, String(v)), text);
+  return Object.entries(vars).reduce((out, [k, v]) => out.replaceAll(`{${k}}`, () => String(v)), text);
 }
 // A count's words: the catalog's `<name>_one` for one, `<name>_many` for any
 // other, as `need_one` and `need_many`; `{n}` is the count.
