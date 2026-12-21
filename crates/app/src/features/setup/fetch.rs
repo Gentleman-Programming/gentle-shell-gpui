@@ -4,7 +4,7 @@
 //! publishes.
 
 use std::fs;
-use std::io::{Read as _, Seek as _, Write as _};
+use std::io::{self, Read as _, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -487,74 +487,108 @@ pub fn download_engram(
     Ok((staging, found, release.version))
 }
 
-/// Copy `found` over the file at `target`: staged as a hidden sibling in the
-/// target's folder, then renamed into place (executable on Unix). On Windows
-/// a running program can't be overwritten but can be renamed: when the rename
-/// fails, the old file moves aside to `.<exe>.old`, the new one takes its
-/// place and the old one is removed when it is no longer locked. A `.old`
-/// left with no target (a replacement cut short) is put back first.
+/// Unlike the download directory, this may be in a user's bin directory.
+/// Claim a fresh directory on the destination volume; never reuse a sibling.
+fn binary_staging(dir: &Path) -> io::Result<PathBuf> {
+    #[cfg(unix)]
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    let mut index = 0u64;
+    loop {
+        let path = dir.join(format!(".gentle-install-{}-{index}", std::process::id()));
+        #[cfg(unix)]
+        let created = fs::DirBuilder::new().mode(0o700).create(&path);
+        #[cfg(not(unix))]
+        let created = fs::create_dir(&path);
+        match created {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => index += 1,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Copy the download once per target and publish the complete file by rename.
 pub(super) fn place_binary(found: &Path, target: &Path, words: &Words) -> Result<(), String> {
     let dir = target
         .parent()
-        .ok_or_else(|| format!("{} {}", words.error_install, target.display()))?;
-    let name = target
-        .file_name()
+        .filter(|_| target.file_name().is_some())
         .ok_or_else(|| format!("{} {}", words.error_install, target.display()))?;
     fs::create_dir_all(dir)
         .map_err(|e| format!("{} {}: {e}", words.error_create, dir.display()))?;
-    let staged = dir.join(format!(".{}.new", name.to_string_lossy()));
-    #[cfg(windows)]
-    let old = dir.join(format!(".{}.old", name.to_string_lossy()));
-    #[cfg(windows)]
-    if old.is_file() {
-        if target.exists() {
-            let _ = fs::remove_file(&old);
-        } else {
-            let _ = fs::rename(&old, target);
+    let install_error = |e| format!("{} {}: {e}", words.error_install, target.display());
+    let scratch = binary_staging(dir).map_err(install_error)?;
+    let staged = scratch.join("next");
+    let mut output = fs::File::create_new(&staged).map_err(|e| {
+        let _ = fs::remove_dir(&scratch);
+        install_error(e)
+    })?;
+    let copied = fs::File::open(found).and_then(|mut source| {
+        io::copy(&mut source, &mut output)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            output.set_permissions(fs::Permissions::from_mode(0o755))?;
         }
-    }
-    fs::copy(found, &staged)
-        .map_err(|e| format!("{} {}: {e}", words.error_install, target.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(&staged, fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("{} {}: {e}", words.error_install, target.display()))?;
-    }
-    match fs::rename(&staged, target) {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            #[cfg(windows)]
-            if fs::rename(target, &old).is_ok() {
-                return match fs::rename(&staged, target) {
-                    Ok(()) => {
-                        let _ = fs::remove_file(&old);
-                        Ok(())
-                    }
-                    Err(retry) => {
-                        let _ = fs::remove_file(&staged);
-                        // The old file stays at `.old` when it can't go back:
-                        // named, and put back on the next run.
-                        let restore = fs::rename(&old, target)
-                            .err()
-                            .map(|e| format!(" ({}: {e})", old.display()))
-                            .unwrap_or_default();
-                        Err(format!(
-                            "{} {}: {retry}{restore}",
-                            words.error_install,
-                            target.display()
-                        ))
-                    }
-                };
-            }
-            let _ = fs::remove_file(&staged);
-            Err(format!(
-                "{} {}: {error}",
-                words.error_install,
-                target.display()
-            ))
+        Ok(())
+    });
+    drop(output);
+    let result = copied.and_then(|()| {
+        let result = fs::rename(&staged, target);
+        #[cfg(windows)]
+        if result.is_err() && fs::symlink_metadata(target).is_ok_and(|m| m.is_file()) {
+            // A running executable may allow moving but not replacement.
+            let backup = scratch.join("previous");
+            move_without_replacing(target, &backup)?;
+            return finish_replacement(&staged, target, &backup);
         }
+        result
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&staged);
     }
+    // Never recursively remove a backup that could not be restored or is locked.
+    let _ = fs::remove_dir(&scratch);
+    result.map_err(install_error)
+}
+
+#[cfg(windows)]
+fn finish_replacement(staged: &Path, target: &Path, backup: &Path) -> io::Result<()> {
+    if let Err(error) = move_without_replacing(staged, target) {
+        if let Err(restore) = move_without_replacing(backup, target) {
+            return Err(io::Error::other(format!(
+                "{error} ({}: {restore})",
+                backup.display()
+            )));
+        }
+        return Err(error);
+    }
+    let _ = fs::remove_file(backup);
+    Ok(())
+}
+
+/// Unlike `fs::rename`, never displace a file that appeared during the swap.
+#[cfg(windows)]
+fn move_without_replacing(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileW(from: *const u16, to: *const u16) -> i32;
+    }
+    let wide = |path: &Path| -> io::Result<Vec<u16>> {
+        let mut units: Vec<_> = path.as_os_str().encode_wide().collect();
+        if units.contains(&0) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        units.push(0);
+        Ok(units)
+    };
+    let (from, to) = (wide(from)?, wide(to)?);
+    // SAFETY: both buffers contain live, NUL-terminated Windows paths.
+    if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 // ── Mermaid diagram renderer ───────────────────────────────────────────────
@@ -1003,6 +1037,115 @@ mod tests {
             .is_err()
         );
         assert!(verify("missing.zip", &"c".repeat(64), &sums, &Words::english()).is_err());
+    }
+
+    fn binary_test_dir(tag: &str) -> Staging {
+        let dir = std::env::temp_dir().join(format!("gs-place-{tag}-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        Staging(dir)
+    }
+
+    #[test]
+    fn replacing_a_binary_leaves_unrelated_siblings_untouched() {
+        let dir = binary_test_dir("siblings");
+        let found = dir.0.join("download");
+        let target = dir.0.join("engram.exe");
+        let new = dir.0.join(".engram.exe.new");
+        let old = dir.0.join(".engram.exe.old");
+        let other = dir.0.join("other");
+        fs::write(&found, b"update").unwrap();
+        fs::write(&target, b"installed").unwrap();
+        fs::write(&old, b"unrelated backup").unwrap();
+        fs::write(&other, b"unrelated data").unwrap();
+        fs::hard_link(&other, &new).unwrap();
+
+        place_binary(&found, &target, &Words::english()).unwrap();
+
+        assert_eq!(fs::read(&target).unwrap(), b"update");
+        assert_eq!(fs::read(&found).unwrap(), b"update");
+        assert_eq!(fs::read(&other).unwrap(), b"unrelated data");
+        assert_eq!(fs::read(&new).unwrap(), b"unrelated data");
+        assert_eq!(fs::read(&old).unwrap(), b"unrelated backup");
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 5);
+    }
+
+    #[test]
+    fn failed_install_does_not_adopt_an_unrelated_backup() {
+        let dir = binary_test_dir("missing");
+        let target = dir.0.join("engram.exe");
+        let old = dir.0.join(".engram.exe.old");
+        fs::write(&old, b"unrelated backup").unwrap();
+
+        let error = place_binary(&dir.0.join("missing"), &target, &Words::english()).unwrap_err();
+
+        assert!(error.contains(&target.display().to_string()));
+        assert!(!target.exists());
+        assert_eq!(fs::read(&old).unwrap(), b"unrelated backup");
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn replacement_never_moves_a_directory_aside_as_a_binary() {
+        let dir = binary_test_dir("directory");
+        let found = dir.0.join("download");
+        let target = dir.0.join("engram.exe");
+        fs::write(&found, b"update").unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("data"), b"unrelated").unwrap();
+
+        assert!(place_binary(&found, &target, &Words::english()).is_err());
+        assert_eq!(fs::read(target.join("data")).unwrap(), b"unrelated");
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn first_install_skips_an_existing_staging_directory() {
+        let dir = binary_test_dir("first");
+        let found = dir.0.join("download");
+        let target = dir.0.join("engram");
+        let existing = dir
+            .0
+            .join(format!(".gentle-install-{}-0", std::process::id()));
+        fs::create_dir(&existing).unwrap();
+        fs::write(existing.join("next"), b"unrelated").unwrap();
+        fs::write(&found, b"download").unwrap();
+
+        place_binary(&found, &target, &Words::english()).unwrap();
+
+        assert_eq!(fs::read(&target).unwrap(), b"download");
+        assert_eq!(fs::read(existing.join("next")).unwrap(), b"unrelated");
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 3);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(target).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_swap_restores_the_original_or_reports_its_location_on_conflict() {
+        let dir = binary_test_dir("rollback");
+        let target = dir.0.join("engram.exe");
+        let backup = dir.0.join("previous");
+        let staged = dir.0.join("next");
+        fs::write(&backup, b"installed").unwrap();
+
+        assert!(finish_replacement(&staged, &target, &backup).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"installed");
+        assert!(!backup.exists());
+
+        fs::rename(&target, &backup).unwrap();
+        fs::write(&staged, b"update").unwrap();
+        fs::write(&target, b"unrelated").unwrap();
+        let error = finish_replacement(&staged, &target, &backup).unwrap_err();
+        assert!(error.to_string().contains(&backup.display().to_string()));
+        assert_eq!(fs::read(&target).unwrap(), b"unrelated");
+        assert_eq!(fs::read(&backup).unwrap(), b"installed");
     }
 
     #[test]
