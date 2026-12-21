@@ -10,6 +10,7 @@ use super::{SavedState, TabLayout};
 pub enum LayoutTool {
     Files,
     Git,
+    Github,
     History,
     Engram,
     Agents,
@@ -24,9 +25,10 @@ pub enum LayoutTool {
 }
 
 impl LayoutTool {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Files,
         Self::Git,
+        Self::Github,
         Self::History,
         Self::Engram,
         Self::Agents,
@@ -44,6 +46,7 @@ impl LayoutTool {
         match self {
             Self::Files => "settings.appearance.layout.tool.files",
             Self::Git => "settings.appearance.layout.tool.git",
+            Self::Github => "settings.appearance.layout.tool.github",
             Self::History => "settings.appearance.layout.tool.history",
             Self::Engram => "settings.appearance.layout.tool.engram",
             Self::Agents => "settings.appearance.layout.tool.agents",
@@ -61,6 +64,7 @@ impl LayoutTool {
         match self {
             Self::Files => IconName::Files,
             Self::Git => IconName::GitBranch,
+            Self::Github => IconName::Github,
             Self::History => IconName::GitGraph,
             Self::Engram => IconName::Brain,
             Self::Agents => IconName::Users,
@@ -77,7 +81,7 @@ impl LayoutTool {
     pub fn docked(self) -> bool {
         matches!(
             self,
-            Self::Files | Self::Git | Self::History | Self::Engram | Self::Agents
+            Self::Files | Self::Git | Self::Github | Self::History | Self::Engram | Self::Agents
         )
     }
 
@@ -544,6 +548,7 @@ mod tests {
             [
                 LayoutTool::Files,
                 LayoutTool::Git,
+                LayoutTool::Github,
                 LayoutTool::History,
                 LayoutTool::Engram,
                 LayoutTool::Agents,
@@ -595,6 +600,21 @@ mod tests {
             .map(|preset| text("es", preset.label_key()))
             .collect();
         assert_eq!(spanish, ["Mínimo", "Ampliado"]);
+    }
+
+    #[test]
+    fn github_is_a_docked_tool_that_names_itself_in_both_languages() {
+        assert_eq!(LayoutTool::ALL[1], LayoutTool::Git);
+        assert_eq!(LayoutTool::ALL[2], LayoutTool::Github);
+        assert!(LayoutTool::Github.docked());
+        assert_eq!(
+            LayoutTool::Github.label_key(),
+            "settings.appearance.layout.tool.github"
+        );
+        let catalog = gentle_core::locale::Catalog::builtin();
+        let text = |locale, key| catalog.lookup(locale, key).unwrap_or_default().to_string();
+        assert_eq!(text("en", LayoutTool::Github.label_key()), "GitHub");
+        assert_eq!(text("es", LayoutTool::Github.label_key()), "GitHub");
     }
 
     /// The tool placement screen names tools and places in the interface

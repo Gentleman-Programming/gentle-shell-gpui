@@ -2,8 +2,9 @@ use std::path::PathBuf;
 
 use super::store::{load_from, save_to};
 use super::{
-    Badge, BadgeColor, BadgeIcon, ProjectGroupStyle, SavedPane, SavedState, SavedTab,
-    SavedWorkspace, TabLayout, TabStamps, VERSION,
+    Badge, BadgeColor, BadgeIcon, MachineItem, ProjectGroupStyle, SavedMachinePin,
+    SavedMachineWorkspace, SavedPane, SavedState, SavedTab, SavedWorkspace, TabLayout, TabStamps,
+    VERSION,
 };
 use crate::shared::pane::{PaneKind, PaneTree, SplitAxis};
 
@@ -15,6 +16,7 @@ fn sample() -> SavedState {
         session: Some(PathBuf::from("/tmp/sessions/a.jsonl")),
         title: None,
         served: None,
+        remote: None,
     };
     let terminal = SavedPane {
         kind: PaneKind::Terminal,
@@ -23,6 +25,7 @@ fn sample() -> SavedState {
         session: None,
         title: None,
         served: None,
+        remote: None,
     };
     let file = SavedPane {
         kind: PaneKind::File,
@@ -31,6 +34,7 @@ fn sample() -> SavedState {
         session: None,
         title: None,
         served: None,
+        remote: None,
     };
     SavedState {
         version: VERSION,
@@ -90,6 +94,8 @@ fn sample() -> SavedState {
         recent_folders: vec![PathBuf::from("/tmp/deleted"), PathBuf::from("/tmp/project")],
         collapsed_project_groups: Vec::new(),
         project_groups: Vec::new(),
+        machine_workspaces: Vec::new(),
+        machine_pins: Vec::new(),
     }
 }
 
@@ -112,6 +118,115 @@ fn recent_folders_are_optional() {
     assert_eq!(old.workspaces, state.workspaces);
     let empty = serde_json::to_value(SavedState::default()).unwrap();
     assert!(empty.get("recent_folders").is_none());
+}
+
+/// Workspaces on another machine round-trip in order, each with its machine,
+/// name, folder as that machine spells it, fold and badge; a file from before them
+/// loads with none and keeps its workspaces, and an empty list stays out of
+/// the file.
+#[test]
+fn machine_workspaces_are_optional() {
+    let mut state = sample();
+    state.machine_workspaces = vec![
+        SavedMachineWorkspace {
+            machine: "SHA256:wsl".into(),
+            name: "app".into(),
+            root: "/home/me/code/app".into(),
+            sidebar_expanded: true,
+            badge: Badge {
+                icon: Some(BadgeIcon::Rocket),
+                color: Some(BadgeColor::Teal),
+            },
+        },
+        SavedMachineWorkspace {
+            machine: "SHA256:box".into(),
+            name: "site".into(),
+            root: "C:/Work/Site".into(),
+            sidebar_expanded: false,
+            badge: Badge::default(),
+        },
+    ];
+    let json = serde_json::to_value(&state).unwrap();
+    // A badge left as its name picks it stays out of the file.
+    assert_eq!(
+        json["machine_workspaces"],
+        serde_json::json!([
+            {"machine": "SHA256:wsl", "name": "app", "root": "/home/me/code/app", "sidebar_expanded": true,
+             "badge": {"icon": "rocket", "color": "teal"}},
+            {"machine": "SHA256:box", "name": "site", "root": "C:/Work/Site", "sidebar_expanded": false},
+        ])
+    );
+    let back: SavedState = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(back, state);
+    // A machine workspace saved without its fold shows expanded.
+    let unfolded: SavedMachineWorkspace = serde_json::from_value(
+        serde_json::json!({"machine": "SHA256:wsl", "name": "app", "root": "/a"}),
+    )
+    .unwrap();
+    assert!(unfolded.sidebar_expanded);
+    // One saved before badges reads with the badge its name picks.
+    assert!(unfolded.badge.is_default());
+    let mut legacy = json;
+    legacy.as_object_mut().unwrap().remove("machine_workspaces");
+    let old: SavedState = serde_json::from_value(legacy).unwrap();
+    assert!(old.machine_workspaces.is_empty());
+    assert_eq!(old.workspaces, state.workspaces);
+    let empty = serde_json::to_value(sample()).unwrap();
+    assert!(empty.get("machine_workspaces").is_none());
+    assert!(SavedState::default().machine_workspaces.is_empty());
+}
+
+/// Where a machine's sessions and shells were dragged round-trips in
+/// order: each with its machine, kind and id, and the workspace root it
+/// lists under (none: the machine's own list). A file from before them
+/// loads with none, an empty list stays out of the file, and one of a kind
+/// this build doesn't know is skipped, keeping the rest of the file.
+#[test]
+fn machine_pins_are_optional() {
+    let mut state = sample();
+    state.machine_pins = vec![
+        SavedMachinePin {
+            machine: "SHA256:wsl".into(),
+            item: MachineItem::Terminal("t1".into()),
+            root: Some("/srv/app".into()),
+        },
+        SavedMachinePin {
+            machine: "SHA256:wsl".into(),
+            item: MachineItem::Session("s1".into()),
+            root: None,
+        },
+    ];
+    let json = serde_json::to_value(&state).unwrap();
+    assert_eq!(
+        json["machine_pins"],
+        serde_json::json!([
+            {"machine": "SHA256:wsl", "terminal": "t1", "root": "/srv/app"},
+            {"machine": "SHA256:wsl", "session": "s1"},
+        ])
+    );
+    let back: SavedState = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(back, state);
+    let mut newer = json.clone();
+    newer["machine_pins"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"machine": "SHA256:wsl", "browser": "b1"}));
+    let read: SavedState = serde_json::from_value(newer).unwrap();
+    assert_eq!(read.machine_pins, state.machine_pins);
+    assert_eq!(read.workspaces, state.workspaces);
+    // A hand-edited null reads as none and keeps the rest of the file.
+    let mut nulled = json.clone();
+    nulled["machine_pins"] = serde_json::Value::Null;
+    let read: SavedState = serde_json::from_value(nulled).unwrap();
+    assert!(read.machine_pins.is_empty());
+    assert_eq!(read.workspaces, state.workspaces);
+    let mut legacy = json;
+    legacy.as_object_mut().unwrap().remove("machine_pins");
+    let old: SavedState = serde_json::from_value(legacy).unwrap();
+    assert!(old.machine_pins.is_empty());
+    assert_eq!(old.workspaces, state.workspaces);
+    let empty = serde_json::to_value(sample()).unwrap();
+    assert!(empty.get("machine_pins").is_none());
 }
 
 /// An icon or color saved by a newer build reads as unset, keeping the rest
@@ -421,8 +536,118 @@ fn folders_saved_inside_the_managed_install_come_back_at_the_profile() {
     assert_eq!(state.recent_folders, [gone]);
 }
 
-/// A tab's stamps round-trip; a tab without them (an older file, or never
-/// stamped) writes none and loads unset.
+/// A saved tab with a remote agent and a remote relay terminal in a split.
+fn remote_state() -> serde_json::Value {
+    serde_json::json!({
+        "workspaces": [{
+            "name": "app",
+            "root": "/srv/app",
+            "tabs": [{
+                "layout": {
+                    "split": {
+                        "axis": "horizontal",
+                        "ratio": 0.5,
+                        "first": {"leaf": {
+                            "kind": "agent",
+                            "cwd": "/srv/app",
+                            "title": "agent",
+                            "remote": {
+                                "machine": "SHA256:studio",
+                                "session": "7",
+                                "machine_name": "studio"
+                            }
+                        }},
+                        "second": {"leaf": {
+                            "kind": "terminal",
+                            "cwd": "/srv/app",
+                            "remote": {
+                                "machine": "SHA256:studio",
+                                "terminal": "shell",
+                                "machine_name": "studio"
+                            }
+                        }}
+                    }
+                },
+                "pinned": true,
+                "focused": 1
+            }],
+            "active_tab": 0
+        }]
+    })
+}
+
+/// A remote agent pane and a remote relay terminal pane keep their machine
+/// fingerprint and host session or terminal id through JSON, inside the same
+/// split tree local panes keep.
+#[test]
+fn remote_panes_round_trip() {
+    let input = remote_state();
+    let expected = input["workspaces"][0]["tabs"][0]["layout"].clone();
+    let state: SavedState = serde_json::from_value(input).unwrap();
+    let tab = &state.workspaces[0].tabs[0];
+    assert_eq!(tab.layout.leaves().len(), 2);
+    assert!(tab.pinned);
+    assert_eq!(tab.focused, 1);
+    let saved = serde_json::to_value(&state).unwrap();
+    assert_eq!(saved["workspaces"][0]["tabs"][0]["layout"], expected);
+}
+
+/// Remote panes survive writing and reading `workspaces.json`.
+#[test]
+fn remote_panes_file_round_trip() {
+    let dir = std::env::temp_dir().join(format!("gentle-ws-remote-file-{}", std::process::id()));
+    let path = dir.join("workspaces.json");
+    let input = remote_state();
+    let expected = input["workspaces"][0]["tabs"][0]["layout"].clone();
+    let state: SavedState = serde_json::from_value(input).unwrap();
+    save_to(&path, &state).unwrap();
+    let back = load_from(&path).expect("loads the saved remote panes");
+    assert_eq!(back, state);
+    let saved = serde_json::to_value(&back).unwrap();
+    assert_eq!(saved["workspaces"][0]["tabs"][0]["layout"], expected);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A file from before remote panes were saved loads unchanged, without a
+/// remote field written back for its local panes.
+#[test]
+fn old_files_without_remote_fields_load_unchanged() {
+    let state = sample();
+    let json = serde_json::to_value(&state).unwrap();
+    assert!(
+        json["workspaces"][0]["tabs"][0]["layout"]["leaf"]
+            .get("remote")
+            .is_none()
+    );
+    let back: SavedState = serde_json::from_value(json).unwrap();
+    assert_eq!(back, state);
+}
+
+/// An unknown pane kind beside a valid remote pane drops only that leaf:
+/// the remote pane and its identity stay.
+#[test]
+fn unknown_pane_kinds_drop_only_that_leaf_beside_remote_panes() {
+    let dir = std::env::temp_dir().join(format!("gentle-ws-remote-unknown-{}", std::process::id()));
+    let path = dir.join("workspaces.json");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut json = remote_state();
+    let expected = json["workspaces"][0]["tabs"][0]["layout"]["split"]["first"]["leaf"].clone();
+    json["workspaces"][0]["tabs"][0]["layout"]["split"]["second"]["leaf"]["kind"] =
+        "from_a_newer_build".into();
+    std::fs::write(&path, json.to_string()).unwrap();
+
+    let state = load_from(&path).expect("loads despite the unknown pane");
+    assert_eq!(state.workspaces.len(), 1);
+    assert_eq!(state.workspaces[0].tabs.len(), 1);
+    assert_eq!(state.workspaces[0].active_tab, 0);
+    let tab = &state.workspaces[0].tabs[0];
+    assert_eq!(tab.layout.leaves().len(), 1);
+    assert_eq!(tab.focused, 0);
+    let saved = serde_json::to_value(&tab.layout).unwrap();
+    assert_eq!(saved["leaf"], expected);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn tab_stamps_round_trip_and_are_optional() {
     let mut state = sample();

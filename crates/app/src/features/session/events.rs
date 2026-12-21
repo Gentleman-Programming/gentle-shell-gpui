@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use super::state::desktop;
 use super::state::{BackendStatus, Dialog, TurnActivity};
-use super::{SessionEvent, SessionView, view};
+use super::{GithubCommand, SessionEvent, SessionView, view};
 use crate::features::browser::CanvasNotice;
 use crate::features::genui::{DiagramEvent, Surface, TemplatesEvent, TemplatesView};
 use crate::features::git;
@@ -58,8 +58,11 @@ impl SessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mut closed = false;
         for incoming in batch {
+            let was_closed = matches!(self.backend.status, BackendStatus::Closed);
             self.handle(incoming, window, cx);
+            closed |= !was_closed && matches!(self.backend.status, BackendStatus::Closed);
             if self.backend.restart_pending
                 && !self.transcript.running
                 && self.extension.dialogs.is_empty()
@@ -71,6 +74,67 @@ impl SessionView {
         }
         self.sync_view(cx);
         self.sync_chrome(cx);
+        // Said once the batch is applied: the workspace lets this tab go,
+        // which drops the view still running this update.
+        if closed {
+            cx.emit(SessionEvent::Closed);
+        }
+    }
+
+    fn note_github_command(&self, command: &str, cx: &mut Context<Self>) {
+        if gentle_core::git::github::command_refreshes_github(command) {
+            cx.emit(GithubCommand(command.to_string()));
+        }
+    }
+
+    fn remember_shell_command(&mut self, event: &Value) {
+        if !matches!(
+            event["toolName"].as_str(),
+            Some("bash" | "bash_background" | "monitor")
+        ) {
+            return;
+        }
+        let Some(call_id) = event["toolCallId"].as_str().filter(|id| !id.is_empty()) else {
+            return;
+        };
+        let Some(command) = event["args"]["command"].as_str() else {
+            return;
+        };
+        self.shell_commands
+            .insert(call_id.to_string(), command.to_string());
+    }
+
+    /// A shell command finished: refresh the GitHub panel if it was a
+    /// `git push` or `gh` subcommand, whether it succeeded or failed (a
+    /// failed command changes nothing, so the extra reload is harmless).
+    fn finish_shell_command(&mut self, event: &Value, cx: &mut Context<Self>) {
+        let Some(call_id) = event["toolCallId"].as_str().filter(|id| !id.is_empty()) else {
+            return;
+        };
+        let Some(command) = self.shell_commands.remove(call_id) else {
+            return;
+        };
+        self.note_github_command(&command, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tool_started_for_test(&mut self, call_id: &str, command: &str) {
+        let event = serde_json::json!({
+            "toolName": "bash",
+            "toolCallId": call_id,
+            "args": {"command": command},
+        });
+        self.remember_shell_command(&event);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tool_finished_for_test(&mut self, call_id: &str, cx: &mut Context<Self>) {
+        let event = serde_json::json!({
+            "toolName": "bash",
+            "toolCallId": call_id,
+            "result": {},
+        });
+        self.finish_shell_command(&event, cx);
     }
 
     fn handle(&mut self, incoming: Incoming, window: &mut Window, cx: &mut Context<Self>) {
@@ -83,17 +147,23 @@ impl SessionView {
                 }
                 self.backend.stderr.push_back(line);
             }
-            Incoming::Exited(code) => {
-                self.backend.status = BackendStatus::Exited(code);
-                self.usage.compacting = false;
-                self.transcript.interrupt();
-                self.extension.dialogs.clear();
-                // Nothing the dead backend said or numbered applies any more.
-                self.desktop.reset();
-                self.permission.reset(self.desktop.session());
-                self.set_model_default(None, cx);
-            }
+            Incoming::Exited(code) => self.backend_gone(BackendStatus::Exited(code), cx),
         }
+    }
+
+    /// Its backend is gone for good: the tab stops what it was showing and
+    /// lets go of it, whatever ended it. A session a client closed reads as
+    /// closed; one whose agent exited, with its exit code.
+    fn backend_gone(&mut self, status: BackendStatus, cx: &mut Context<Self>) {
+        self.backend.status = status;
+        self.usage.compacting = false;
+        self.transcript.interrupt();
+        self.extension.dialogs.clear();
+        self.shell_commands.clear();
+        // Nothing the dead backend said or numbered applies any more.
+        self.desktop.reset();
+        self.permission.reset(self.desktop.session());
+        self.set_model_default(None, cx);
     }
 
     fn handle_event(&mut self, event: &Value, window: &mut Window, cx: &mut Context<Self>) {
@@ -181,6 +251,9 @@ impl SessionView {
                 self.waking = None;
                 self.wake_asked = false;
             }
+            // A session closed on purpose ends here: no failure card, and
+            // nothing to attach to again.
+            Some(pi_rpc::remote::CLOSED) => self.backend_gone(BackendStatus::Closed, cx),
             Some("session_info_changed") => {
                 self.session_name = event["name"].as_str().map(str::to_string);
             }
@@ -194,6 +267,7 @@ impl SessionView {
             }
             Some("tool_execution_start") => {
                 self.activity.tool_started(event);
+                self.remember_shell_command(event);
                 // An agent booting or driving a device from its shell shows up
                 // in the window's instance tray. Launching from the card
                 // itself does not pass through here.
@@ -221,6 +295,7 @@ impl SessionView {
                     self.apply_todo(tasks, cx);
                 }
                 self.activity.tool_ended(event);
+                self.finish_shell_command(event, cx);
                 if event["toolName"] == "gentle_design"
                     && let Some(canvas) =
                         tool_design_canvas(details, self.desktop.design_events_ready())

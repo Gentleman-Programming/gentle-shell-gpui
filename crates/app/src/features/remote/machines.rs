@@ -74,6 +74,9 @@ const BAD_CODE: &str = "The pairing code is wrong, expired or already used. Crea
 const NO_DIR: &str = "This system has no data folder for the machine list.";
 const GONE: &str = "This machine is no longer in the list of machines.";
 const OPEN: &str = "This session is already open in a tab.";
+/// Why nothing can be asked of a machine: it isn't connected right now, and
+/// what was asked of it is lost with its connection.
+pub const NOT_CONNECTED: &str = "That machine isn't connected right now.";
 
 /// What a machine's folder holds, from `browse`: its absolute path (`/`
 /// between parts) and entries; why not, otherwise.
@@ -192,6 +195,10 @@ pub(super) struct Machines {
     first_host: Option<FirstHostAttempt>,
     /// Numbers `open` requests.
     opens: u64,
+    /// The machines removed here while the app runs: what the app kept for
+    /// them goes too. One gone from the host's list isn't: it may come back,
+    /// and what was kept for it shows again then.
+    pub(super) forgotten: Vec<String>,
     _adding: Task<()>,
 }
 
@@ -236,6 +243,7 @@ impl Machines {
             making: None,
             first_host: None,
             opens: 0,
+            forgotten: Vec::new(),
             _adding: Task::ready(()),
         };
         machines.host = machines
@@ -599,6 +607,12 @@ impl Machine {
         self.sessions_listed
     }
 
+    /// Its sessions are as it listed them on this connection: connected,
+    /// and its list arrived (not one kept from before it was lost).
+    pub(crate) fn sessions_known(&self) -> bool {
+        self.state == State::Connected && self.listed
+    }
+
     pub(crate) fn assignment_runs_online(&self) -> bool {
         self.assignments_online() && self.runs_supported
     }
@@ -781,6 +795,22 @@ impl Machine {
             connection: None,
             followers: Vec::new(),
             _follow: follow,
+        }
+    }
+
+    /// The tab for the session `session`, as this machine last listed it:
+    /// its name and the title it listed (the id, when it listed none).
+    fn session_ref(&self, session: &str) -> SessionRef {
+        let title = self
+            .sessions
+            .iter()
+            .find(|listed| listed.id == session)
+            .map_or_else(|| session.to_string(), |listed| listed.title.clone());
+        SessionRef {
+            machine: self.saved.fingerprint.clone(),
+            machine_name: self.saved.name.clone(),
+            session: session.to_string(),
+            title,
         }
     }
 
@@ -1646,11 +1676,27 @@ pub(crate) fn terminal_machine<'a>(
 }
 
 pub(crate) fn set_terminal_list(fingerprint: &str, terminals: Vec<TerminalInfo>, cx: &mut App) {
-    if let Some(machine) = machine(fingerprint, cx) {
+    let listed = if let Some(machine) = machine(fingerprint, cx) {
         machine.terminals = Some(terminals);
         machine.terminals_error = None;
-        cx.refresh_windows();
+        true
+    } else {
+        false
+    };
+    if listed {
+        listing_arrived(cx);
     }
+}
+
+/// A machine reported its sessions or terminals: the `Remote` global's
+/// observers (a workspace waiting to restore a saved tab) retry, and its
+/// windows redraw.
+fn listing_arrived(cx: &mut App) {
+    if cx.has_global::<Remote>() {
+        // `global_mut` schedules its observers; the listing is already there.
+        let _ = cx.global_mut::<Remote>();
+    }
+    cx.refresh_windows();
 }
 
 /// Ask the machine whose key is `fingerprint` for its terminals, once: a
@@ -2172,23 +2218,13 @@ pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
     match message["type"].as_str() {
         Some("sessions") => {
             machine.list(pi_rpc::remote::relay::parse_sessions(message));
-            cx.refresh_windows();
+            listing_arrived(cx);
             return;
         }
         Some("opened") if machine.opening.is_some() && message["id"] == json!(machine.opening) => {
             machine.opening = None;
             let session = message["session"].as_str().unwrap_or_default();
-            let title = machine
-                .sessions
-                .iter()
-                .find(|listed| listed.id == session)
-                .map_or_else(|| session.to_string(), |listed| listed.title.clone());
-            let at = SessionRef {
-                machine: machine.saved.fingerprint.clone(),
-                machine_name: machine.saved.name.clone(),
-                session: session.to_string(),
-                title,
-            };
+            let at = machine.session_ref(session);
             // Where the person asked for it: the window in front.
             if let Some(window) = cx.active_window().or_else(|| cx.windows().first().copied()) {
                 let _ = window.update(cx, |_, window, cx| {
@@ -2700,10 +2736,7 @@ pub fn open_session(fingerprint: &str, folder: &str, cx: &mut App) -> Result<(),
         .iter_mut()
         .find(|machine| machine.saved.fingerprint == fingerprint)
         .ok_or(GONE)?;
-    let connection = machine
-        .connection
-        .as_ref()
-        .ok_or("That machine isn't connected right now.")?;
+    let connection = machine.connection.as_ref().ok_or(NOT_CONNECTED)?;
     connection
         .send(&pi_rpc::remote::relay::open(&id, folder))
         .map_err(|err| format!("{err:#}"))?;
@@ -2711,6 +2744,41 @@ pub fn open_session(fingerprint: &str, folder: &str, cx: &mut App) -> Result<(),
     machine.open_error = None;
     cx.refresh_windows();
     Ok(())
+}
+
+/// Start a session in `folder` on the machine whose key is `fingerprint`
+/// (one running `gentle-shell-server`) for a pane that opens beside another:
+/// its id comes on the receiver when its machine started it, or why it
+/// didn't; the receiver closes unanswered when its connection drops. Why
+/// not, when it can't be asked.
+pub fn start_session(
+    fingerprint: &str,
+    folder: &str,
+    cx: &mut App,
+) -> Result<async_channel::Receiver<Result<String, String>>, String> {
+    let folder = folder.trim();
+    if folder.is_empty() {
+        return Err("Enter a folder on that machine, like ~/code/app.".into());
+    }
+    if !cx.has_global::<Remote>() {
+        return Err(GONE.into());
+    }
+    let machines = &mut cx.global_mut::<Remote>().machines;
+    machines.opens += 1;
+    let id = format!("beside-{}", machines.opens);
+    let machine = machines
+        .list
+        .iter_mut()
+        .find(|machine| machine.saved.fingerprint == fingerprint)
+        .ok_or(GONE)?;
+    let connection = machine.connection.clone().ok_or(NOT_CONNECTED)?;
+    let (answer, answered) = async_channel::bounded(1);
+    machine.starting.insert(id.clone(), answer);
+    if let Err(err) = connection.send(&pi_rpc::remote::relay::open(&id, folder)) {
+        machine.starting.remove(&id);
+        return Err(format!("{err:#}"));
+    }
+    Ok(answered)
 }
 
 /// Whether the machine whose key is `fingerprint` last listed session
@@ -2765,10 +2833,7 @@ pub fn close(
     cx: &mut App,
 ) -> Result<(), String> {
     let machine = machine(fingerprint, cx).ok_or(GONE)?;
-    let connection = machine
-        .connection
-        .as_ref()
-        .ok_or("That machine isn't connected right now.")?;
+    let connection = machine.connection.as_ref().ok_or(NOT_CONNECTED)?;
     let Some(secs) = undo else {
         return connection
             .send(&pi_rpc::remote::relay::close(session))
@@ -2836,10 +2901,7 @@ pub fn browse(
         .iter_mut()
         .find(|machine| machine.saved.fingerprint == fingerprint)
         .ok_or(GONE)?;
-    let connection = machine
-        .connection
-        .as_ref()
-        .ok_or("That machine isn't connected right now.")?;
+    let connection = machine.connection.as_ref().ok_or(NOT_CONNECTED)?;
     connection
         .send(&pi_rpc::remote::relay::browse(&id, path))
         .map_err(|err| format!("{err:#}"))?;
@@ -3116,6 +3178,85 @@ pub fn session_cwd(at: &SessionRef, cx: &App) -> Option<std::path::PathBuf> {
     listed_folder(at, |_| true, cx).map(|folder| folder.path().to_path_buf())
 }
 
+/// Where a saved remote id stands in its machine's current listing.
+pub(crate) enum RemoteListing<T> {
+    /// Its machine hasn't attached and reported that listing yet.
+    Waiting,
+    /// The listing arrived and holds the id.
+    Found(T),
+    /// The listing arrived and doesn't hold the id.
+    Missing,
+}
+
+/// Where `session` of the machine whose key is `fingerprint` stands in its
+/// current session listing.
+pub(crate) fn session_listing(
+    fingerprint: &str,
+    session: &str,
+    cx: &App,
+) -> RemoteListing<SessionRef> {
+    let Some(machine) = cx.try_global::<Remote>().and_then(|remote| {
+        remote
+            .machines
+            .list
+            .iter()
+            .find(|machine| machine.saved.fingerprint == fingerprint)
+    }) else {
+        return RemoteListing::Waiting;
+    };
+    if !machine.sessions_known() {
+        return RemoteListing::Waiting;
+    }
+    if machine.sessions.iter().any(|listed| listed.id == session) {
+        RemoteListing::Found(machine.session_ref(session))
+    } else {
+        RemoteListing::Missing
+    }
+}
+
+/// Where `terminal` of the machine whose key is `fingerprint` stands in its
+/// current terminal listing.
+pub(crate) fn terminal_listing(
+    fingerprint: &str,
+    terminal: &str,
+    cx: &App,
+) -> RemoteListing<String> {
+    let Some(machine) = cx.try_global::<Remote>().and_then(|remote| {
+        remote
+            .machines
+            .list
+            .iter()
+            .find(|machine| machine.saved.fingerprint == fingerprint)
+    }) else {
+        return RemoteListing::Waiting;
+    };
+    if machine.state != State::Connected {
+        return RemoteListing::Waiting;
+    }
+    let Some(terminals) = machine.terminals.as_ref() else {
+        return RemoteListing::Waiting;
+    };
+    if terminals.iter().any(|info| info.terminal == terminal) {
+        RemoteListing::Found(machine.saved.name.clone())
+    } else {
+        RemoteListing::Missing
+    }
+}
+
+/// The tab for the session `session` of the machine whose key is
+/// `fingerprint`, as that machine last listed it. Why not, when the machine
+/// is gone.
+pub fn session_ref(fingerprint: &str, session: &str, cx: &App) -> Result<SessionRef, String> {
+    let remote = cx.try_global::<Remote>().ok_or(GONE)?;
+    let machine = remote
+        .machines
+        .list
+        .iter()
+        .find(|machine| machine.saved.fingerprint == fingerprint)
+        .ok_or(GONE)?;
+    Ok(machine.session_ref(session))
+}
+
 /// `at`'s folder on its machine, when the machine `can` and listed it.
 fn listed_folder(
     at: &SessionRef,
@@ -3176,6 +3317,7 @@ pub(crate) fn serve_this_machine(connection: Connection, sessions: Vec<SessionIn
     machine.connection = Some(Arc::new(connection));
     machine.close_undo = true;
     machine.list(sessions);
+    listing_arrived(cx);
 }
 
 /// Add `saved` to the list, connected over `connection` after its server's
@@ -3189,6 +3331,27 @@ pub(crate) fn serve_machine(
     sessions: Vec<SessionInfo>,
     cx: &mut App,
 ) {
+    let mut machine = served_machine(saved, connection, hello);
+    machine.list(sessions);
+    cx.global_mut::<Remote>().machines.list.push(machine);
+    listing_arrived(cx);
+}
+
+/// [`serve_machine`] before its server answers `list`: connected, with no
+/// session or terminal listing yet.
+#[cfg(test)]
+pub(crate) fn serve_machine_unlisted(
+    saved: Saved,
+    connection: Connection,
+    hello: &Value,
+    cx: &mut App,
+) {
+    let machine = served_machine(saved, connection, hello);
+    cx.global_mut::<Remote>().machines.list.push(machine);
+}
+
+#[cfg(test)]
+fn served_machine(saved: Saved, connection: Connection, hello: &Value) -> Machine {
     let mut machine = unreached(saved, State::Connected);
     machine.connection = Some(Arc::new(connection));
     machine.close_undo = plain::closes_with_undo(hello);
@@ -3199,8 +3362,31 @@ pub(crate) fn serve_machine(
     machine.engram = plain::runs_engram(hello);
     machine.files = plain::runs_files(hello);
     machine.login = plain::runs_login(hello);
-    machine.list(sessions);
-    cx.global_mut::<Remote>().machines.list.push(machine);
+    machine
+}
+
+/// Take `sessions` as `fingerprint`'s session listing, as its `sessions`
+/// message does.
+#[cfg(test)]
+pub(crate) fn set_session_list(fingerprint: &str, sessions: Vec<SessionInfo>, cx: &mut App) {
+    let listed = if let Some(machine) = machine(fingerprint, cx) {
+        machine.list(sessions);
+        true
+    } else {
+        false
+    };
+    if listed {
+        listing_arrived(cx);
+    }
+}
+
+/// The machine whose key is `fingerprint` shows as `state`, whatever its
+/// connection does.
+#[cfg(all(test, unix))]
+pub(crate) fn set_machine_state(fingerprint: &str, state: State, cx: &mut App) {
+    if let Some(machine) = machine(fingerprint, cx) {
+        machine.state = state;
+    }
 }
 
 /// The machine whose key is `fingerprint` loses its connection, and with
@@ -3653,6 +3839,7 @@ pub fn remove(fingerprint: &str, cx: &mut App) {
             machines
                 .list
                 .retain(|machine| machine.saved.fingerprint != fingerprint);
+            machines.forgotten.push(fingerprint.to_owned());
         }
         Err(error) => machines.error = Some(error),
     }

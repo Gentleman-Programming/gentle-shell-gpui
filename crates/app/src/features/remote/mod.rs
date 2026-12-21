@@ -52,23 +52,25 @@ pub(crate) use machines::attach_deferred;
 pub(crate) use machines::set_terminal_list;
 pub(crate) use machines::{
     AssignmentDelivery, AssignmentHistory, AssignmentRun, BotCreateError, IdleTimeout,
-    close_detached_terminal, create_bot, follow_shell_folders, login_target, refresh_assignments,
-    refresh_bots, refresh_idle_timeouts, refresh_terminals, refuse_bot_delete,
+    RemoteListing, close_detached_terminal, create_bot, follow_shell_folders, login_target,
+    refresh_assignments, refresh_bots, refresh_idle_timeouts, refresh_terminals, refuse_bot_delete,
     request_assignment_run, request_bot_daily, request_bot_delete, retry_first_host,
-    set_idle_timeout, shell_focused, shell_wrote, start_new_assignment, submit_assignment,
-    take_bot_delete_refusal, terminal_ended, terminal_machine, terminal_target,
+    session_listing, set_idle_timeout, shell_focused, shell_wrote, start_new_assignment,
+    submit_assignment, take_bot_delete_refusal, terminal_ended, terminal_listing, terminal_machine,
+    terminal_target,
 };
 pub use machines::{
-    Machine, State as MachineState, add as add_machine, asleep, browse, close as close_session,
-    engram_folder, engram_machines, files_folder, follow, is_server, make_host, offers_close_undo,
-    offers_engram, offers_exec, offers_files, open_session, opening as opening_session,
-    remove as remove_machine, rename as rename_machine, serves, session_cwd, session_folder,
-    start_here, terminal_folder, this_machine,
+    Machine, NOT_CONNECTED, State as MachineState, add as add_machine, asleep, browse,
+    close as close_session, engram_folder, engram_machines, files_folder, follow, is_server,
+    make_host, offers_close_undo, offers_engram, offers_exec, offers_files, open_session,
+    opening as opening_session, remove as remove_machine, rename as rename_machine, serves,
+    session_cwd, session_folder, session_ref, start_here, start_session, terminal_folder,
+    this_machine,
 };
 #[cfg(test)]
-pub(crate) use machines::{reconnect, serve_machine};
+pub(crate) use machines::{reconnect, serve_machine, serve_machine_unlisted, set_session_list};
 #[cfg(all(test, unix))]
-pub(crate) use machines::{run_over, serve_this_machine, set_this_machine};
+pub(crate) use machines::{run_over, serve_this_machine, set_machine_state, set_this_machine};
 pub use runner::Runner;
 #[cfg(test)]
 pub(crate) use terminals::TestTerminalConnections;
@@ -469,6 +471,21 @@ impl Remote {
     /// The machines this computer reaches, in the order they were added.
     pub fn machines(&self) -> &[Machine] {
         &self.machines.list
+    }
+
+    /// The machine whose key is `fingerprint` was removed here while the
+    /// app runs and isn't back in the list. One merely disconnected, not
+    /// read yet, or gone from the host's list wasn't.
+    pub fn forgot_machine(&self, fingerprint: &str) -> bool {
+        self.machines
+            .forgotten
+            .iter()
+            .any(|gone| gone == fingerprint)
+            && !self
+                .machines
+                .list
+                .iter()
+                .any(|machine| machine.saved.fingerprint == fingerprint)
     }
 
     /// Why the machine list could not be read or saved.

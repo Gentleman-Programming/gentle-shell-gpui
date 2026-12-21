@@ -108,6 +108,11 @@ pub enum SessionEvent {
     BugReport(String),
     /// Explicit music controls or mood text, handled by the window's player.
     MusicCommand(String),
+    /// The session ended on purpose: a client closed it (this window's
+    /// sidebar ×, or another like the phone). Nothing of it is left to show,
+    /// so the workspace lets its tab go and moves to the next open session,
+    /// or to its empty state when none is left.
+    Closed,
     /// Pi forked this process; restore the original in its old layout.
     ForkCreated {
         original: PathBuf,
@@ -304,6 +309,9 @@ pub struct SessionView {
     extension: state::ExtensionUi,
     dialog_input: Entity<TextareaState>,
     activity: state::TurnActivity,
+    /// Shell tool commands in flight, by tool call id, so a GitHub refresh is
+    /// emitted when the command finishes rather than when it starts.
+    shell_commands: HashMap<String, String>,
     agents_panel: AgentsPanel,
     agents_dock: agents::AgentsDockState,
     /// This session's live permission mode (Gentle Shell's `gentle:mode`
@@ -395,6 +403,14 @@ pub struct SessionView {
 }
 
 impl EventEmitter<SessionEvent> for SessionView {}
+
+/// A shell command the session started that may change GitHub state
+/// (`git push` or a `gh` subcommand), so a workspace's GitHub panel can
+/// refresh without the agent asking it to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GithubCommand(pub String);
+
+impl EventEmitter<GithubCommand> for SessionView {}
 
 /// Where a skill comes from, as the `/` menu and the palette word it:
 /// the package spec or folder with its scope, the package a launch option
@@ -618,6 +634,7 @@ impl SessionView {
             extension: state::ExtensionUi::default(),
             dialog_input,
             activity: state::TurnActivity::default(),
+            shell_commands: HashMap::new(),
             agents_panel: AgentsPanel::default(),
             agents_dock: agents::AgentsDockState::default(),
             mode: None,
@@ -783,7 +800,8 @@ impl SessionView {
     ///
     /// [`UNDO_CLOSE_SECS`]: pi_rpc::remote::relay::UNDO_CLOSE_SECS
     pub fn close_agent(&self, cx: &mut App) {
-        if self.keep_running {
+        // Already closed on purpose: its tab goes with nothing left to end.
+        if self.keep_running || matches!(self.backend.status, state::BackendStatus::Closed) {
             return;
         }
         let undo = Some(pi_rpc::remote::relay::UNDO_CLOSE_SECS);
@@ -935,6 +953,7 @@ impl SessionView {
             state::BackendStatus::Ready(_) => self.models.loaded,
             state::BackendStatus::Failed(_)
             | state::BackendStatus::Exited(_)
+            | state::BackendStatus::Closed
             | state::BackendStatus::FolderMissing => true,
         }
     }

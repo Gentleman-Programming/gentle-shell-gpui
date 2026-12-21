@@ -600,6 +600,40 @@ fn session_stop_details(via: Option<Via>, session: &Session) -> (Option<i32>, Ve
     stop_details(via, &session.stderr_tail, session.exit_code)
 }
 
+/// Take every client's attachment to session `id` out, closing its
+/// forwarder's gate so nothing it sends follows the message the caller is
+/// about to send: it returns the clients to tell why, once the state is
+/// unlocked.
+fn let_go_of(state: &mut State, id: &str) -> Vec<(Arc<Connection>, Via)> {
+    let mut told = Vec::new();
+    for client in &mut state.clients {
+        let connection = client.connection.clone();
+        let via = client.via;
+        let before = client.attached.len();
+        client.attached.retain(|attachment| {
+            if attachment.session != id {
+                return true;
+            }
+            if let Some(forwarding) = &attachment.forwarding {
+                forwarding.gate.close();
+            }
+            false
+        });
+        if client.attached.len() < before {
+            told.push((connection, via));
+        }
+    }
+    told
+}
+
+/// Tell the clients `told` that session `id` was closed on purpose: an
+/// expected end, with nothing of it left to attach to.
+fn said_closed(id: &str, told: Vec<(Arc<Connection>, Via)>) {
+    for (connection, _) in told {
+        let _ = connection.send(&wire::detached(id, wire::SESSION_CLOSED));
+    }
+}
+
 /// A refused client message: why, and for a stopped agent's attach refusal
 /// its exit code and last stderr lines, already passed through
 /// [`stop_details`], from the same state snapshot as the reason.
@@ -2510,7 +2544,13 @@ impl Server {
                     if let Some(found) = state.session(&session) {
                         found.closing = true;
                     }
+                    // Closed on purpose: every follower is told so and let
+                    // go of now, with nothing left for it to attach again
+                    // to.
+                    let told = let_go_of(&mut state, &session);
+                    drop(state);
                     process.shutdown(STOP_GRACE);
+                    said_closed(&session, told);
                 } else {
                     // Asleep, with no window: there is no agent to stop, and
                     // nothing that would end it, so it is unlisted now.
@@ -3446,30 +3486,20 @@ impl Server {
         state.sessions.retain(|session| session.id != id);
         state.persist(&self.saved_path());
         state.announce();
-        let mut told = Vec::new();
-        for client in &mut state.clients {
-            let connection = client.connection.clone();
-            let via = client.via;
-            let before = client.attached.len();
-            client
-                .attached
-                .retain(|attachment| attachment.session != id);
-            if client.attached.len() < before {
-                told.push((connection, via));
-            }
-        }
+        let told = let_go_of(&mut state, id);
         drop(state);
+        // An agent that had stopped on its own is said to have stopped;
+        // one that never stopped because it slept was closed on purpose.
+        let reason = match stopped {
+            Some(_) => wire::AGENT_STOPPED,
+            None => wire::SESSION_CLOSED,
+        };
         for (connection, via) in told {
             let (code, stderr) = stopped
                 .as_ref()
                 .map(|(tail, code)| stop_details(Some(via), tail, *code))
                 .unwrap_or((None, Vec::new()));
-            let _ = connection.send(&wire::detached_with_details(
-                id,
-                "the session's agent stopped",
-                code,
-                &stderr,
-            ));
+            let _ = connection.send(&wire::detached_with_details(id, reason, code, &stderr));
         }
     }
 
@@ -3886,19 +3916,7 @@ impl Server {
                 launch.or_else(|| session.launch.clone())
             };
             let old = session.process.clone();
-            let mut attached = Vec::new();
-            for client in &mut state.clients {
-                client.attached.retain(|attachment| {
-                    if attachment.session != id {
-                        return true;
-                    }
-                    if let Some(forwarding) = &attachment.forwarding {
-                        forwarding.gate.close();
-                    }
-                    attached.push(client.connection.clone());
-                    false
-                });
-            }
+            let attached = let_go_of(&mut state, id);
             (old, launch, bot, resume, attached)
         };
         // The conversation file is written by one agent at a time.
@@ -3953,7 +3971,7 @@ impl Server {
         state.refresh(id);
         state.persist(&self.saved_path());
         state.announce();
-        for connection in attached {
+        for (connection, _) in attached {
             let _ = connection.send(&wire::detached(id, "the session's agent restarted"));
         }
         drop(state);
@@ -4154,11 +4172,16 @@ impl Server {
                 return;
             };
             eprintln!("session {id}: closed");
-            drop(state);
             if asleep {
+                drop(state);
                 server.unlist(&id);
             } else if let Some(process) = process {
+                // The window ended: its followers are told the session was
+                // closed, as one closed at once is.
+                let told = let_go_of(&mut state, &id);
+                drop(state);
                 process.shutdown(STOP_GRACE);
+                said_closed(&id, told);
             }
         });
     }
@@ -4323,7 +4346,7 @@ impl Server {
                     .unwrap_or((None, Vec::new()));
                 let _ = connection.send(&wire::detached_with_details(
                     &attachment.session,
-                    "the session's agent stopped",
+                    wire::AGENT_STOPPED,
                     code,
                     &stderr,
                 ));
@@ -4877,6 +4900,86 @@ mod tests {
             serde_json::to_vec(&details).unwrap(),
             serde_json::to_vec(&plain_error).unwrap()
         );
+    }
+
+    /// The client of `server` that `join` admitted, followed as attached to
+    /// `session`: the attachment a hibernated session's follower keeps, with
+    /// nothing forwarding while it sleeps.
+    fn follow_asleep(server: &Arc<Server>, session: &str) {
+        let mut state = server.state.lock().unwrap();
+        let number = state.clients[0].number;
+        let client = state.client(number).unwrap();
+        client.attached.push(Attachment {
+            session: session.to_string(),
+            number: 1,
+            pending: Pending::default(),
+            paging: None,
+            forwarding: None,
+        });
+    }
+
+    /// The `detached` a client is sent for `session`, skipping the session
+    /// lists that announcing sends.
+    fn detached_for(client: &Connection, session: &str) -> Value {
+        let deadline = Instant::now() + HELLO_DEADLINE;
+        while Instant::now() < deadline {
+            let message = plain::first_message(client, HELLO_DEADLINE)
+                .unwrap_or_else(|| panic!("no detached for {session}"));
+            if message["type"] == "detached" && message["session"] == session {
+                return message;
+            }
+        }
+        panic!("no detached for {session}");
+    }
+
+    /// Closing a session that only slept ends it on purpose: its followers
+    /// are told that, not that some agent stopped failing, so a tab takes it
+    /// as the expected end it is.
+    #[test]
+    fn closing_a_sleeping_session_tells_its_followers_it_was_closed() {
+        let server = test_server("close-sleeping", None);
+        server.restore_hibernated(
+            &Saved {
+                id: "work".into(),
+                title: "work".into(),
+                cwd: String::new(),
+                session_file: None,
+                launch: None,
+                bot_id: None,
+                hibernated: true,
+            },
+            PathBuf::new(),
+            None,
+        );
+        let (client, _, task) = join(&server, Via::Local);
+        follow_asleep(&server, "work");
+        client.send(&wire::close("work")).unwrap();
+        let detached = detached_for(&client, "work");
+        assert_eq!(detached["reason"], wire::SESSION_CLOSED);
+        assert!(detached.get("exitCode").is_none(), "{detached}");
+        assert!(detached.get("stderr").is_none(), "{detached}");
+        assert!(server.state.lock().unwrap().sessions.is_empty());
+        assert!(server.state.lock().unwrap().clients[0].attached.is_empty());
+        drop(client);
+        task.join().unwrap();
+    }
+
+    /// Closing a session whose agent had already stopped on its own keeps
+    /// telling its followers that it stopped, with what it left: only a
+    /// session closed on purpose is said to be closed.
+    #[test]
+    fn closing_a_session_whose_agent_stopped_still_says_the_agent_stopped() {
+        let lines = vec!["first line".to_string()];
+        let server = stopped_agent_server("close-stopped", "work", &lines, 3);
+        let (client, _, task) = join(&server, Via::Local);
+        follow_asleep(&server, "work");
+        client.send(&wire::close("work")).unwrap();
+        let detached = detached_for(&client, "work");
+        assert_eq!(detached["reason"], wire::AGENT_STOPPED);
+        assert_eq!(detached["exitCode"], 3);
+        assert_eq!(detached["stderr"], json!(lines));
+        drop(client);
+        task.join().unwrap();
     }
 
     #[test]

@@ -263,44 +263,90 @@ impl Workspace {
     // ── Persistence ─────────────────────────────────────────────────────────
 
     pub(super) fn saved_pane(&self, id: PaneId, cx: &App) -> Option<SavedPane> {
+        self.saved_pane_inner(id, cx, false)
+    }
+
+    /// A pane as `workspaces.json` keeps it, including another machine's
+    /// session or relay terminal. Close/undo keeps using [`Self::saved_pane`]
+    /// until restoring a saved remote pane reattaches it.
+    fn saved_pane_for_snapshot(&self, id: PaneId, cx: &App) -> Option<SavedPane> {
+        self.saved_pane_inner(id, cx, true)
+    }
+
+    fn saved_pane_inner(&self, id: PaneId, cx: &App, include_remote: bool) -> Option<SavedPane> {
         let pane = self.panes.get(&id)?;
-        // A browser stage lives only here; a relay shell is the relay's
-        // to keep, and another machine's diff that machine's to read. None
-        // becomes a saved pane (including close/undo).
-        if pane.item.kind == PaneKind::Browser
-            || pane
-                .terminal_view()
-                .is_some_and(|view| view.read(cx).is_remote())
-            || pane.machine_folder(cx).is_some()
+        // A browser stage lives only here; another machine's diff or file
+        // is that machine's to read. None becomes a saved pane (including
+        // close/undo).
+        if pane.item.kind == PaneKind::Browser {
+            return None;
+        }
+        let session = pane.session.as_ref().map(|session| session.read(cx));
+        let remote_session = session.and_then(|session| session.remote_session());
+        let remote_terminal = pane.terminal_view().and_then(|view| {
+            let (machine, id) = view.read(cx).relay_terminal()?;
+            Some((machine.to_owned(), id.to_owned()))
+        });
+        if !include_remote && (remote_session.is_some() || remote_terminal.is_some()) {
+            return None;
+        }
+        if remote_session.is_none()
+            && remote_terminal.is_none()
+            && pane.machine_folder(cx).is_some()
         {
             return None;
         }
-        // Another machine's session is that machine's to keep.
-        if pane
-            .session
-            .as_ref()
-            .is_some_and(|s| s.read(cx).is_remote())
-        {
-            return None;
-        }
+        let remote = match (remote_session, remote_terminal) {
+            (Some(at), _) => Some(Box::new(SavedRemotePane {
+                machine: at.machine.clone(),
+                target: MachineItem::Session(at.session.clone()),
+                machine_name: Some(at.machine_name.clone()),
+            })),
+            (None, Some((fingerprint, terminal))) => {
+                let machine_name = crate::features::remote::get(cx).and_then(|state| {
+                    state
+                        .machines()
+                        .iter()
+                        .find(|machine| machine.saved.fingerprint == fingerprint)
+                        .map(|machine| machine.saved.name.clone())
+                });
+                Some(Box::new(SavedRemotePane {
+                    machine: fingerprint,
+                    target: MachineItem::Terminal(terminal),
+                    machine_name,
+                }))
+            }
+            (None, None) => None,
+        };
+        let is_remote = remote.is_some();
+        let remote_title = remote_session.map(|at| at.title.clone());
         Some(SavedPane {
             kind: pane.item.kind,
             cwd: self.pane_cwd(pane, cx),
             path: pane.path.clone(),
             // A canvas keeps its floating agent's conversation.
-            session: match &pane.session {
-                Some(session) => session.read(cx).session_file(),
-                None if pane.item.kind == PaneKind::Canvas => pane.session_file.clone(),
-                None => None,
+            session: if is_remote {
+                None
+            } else {
+                match session {
+                    Some(session) => session.session_file(),
+                    None if pane.item.kind == PaneKind::Canvas => pane.session_file.clone(),
+                    None => None,
+                }
             },
-            title: pane
-                .session
-                .as_ref()
-                .and_then(|session| session.read(cx).named_title()),
-            served: pane
-                .session
-                .as_ref()
-                .and_then(|session| session.read(cx).served().map(str::to_string)),
+            title: if is_remote {
+                session
+                    .and_then(|session| session.named_title())
+                    .or(remote_title)
+            } else {
+                session.and_then(|session| session.named_title())
+            },
+            served: if is_remote {
+                None
+            } else {
+                session.and_then(|session| session.served().map(str::to_string))
+            },
+            remote,
         })
     }
 
@@ -312,9 +358,9 @@ impl Workspace {
                 let mut tabs = Vec::new();
                 let mut active_tab = 0;
                 for (i, tab) in space.tabs.iter().enumerate() {
-                    if let Some(saved) =
-                        saved_tab(tab, self.tab_stamps(tab.id), |id| self.saved_pane(id, cx))
-                    {
+                    if let Some(saved) = saved_tab(tab, self.tab_stamps(tab.id), |id| {
+                        self.saved_pane_for_snapshot(id, cx)
+                    }) {
                         if i <= space.active {
                             active_tab = tabs.len();
                         }
@@ -357,6 +403,8 @@ impl Workspace {
                 .filter(|style| !style.is_default() && self.project_group_exists(&style.name))
                 .cloned()
                 .collect(),
+            machine_workspaces: self.machine_spaces.list.clone(),
+            machine_pins: self.machine_spaces.pins.clone(),
         }
     }
 
@@ -479,6 +527,7 @@ mod tests {
             session: None,
             title: None,
             served: None,
+            remote: None,
         }
     }
 

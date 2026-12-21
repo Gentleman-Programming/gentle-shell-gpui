@@ -512,13 +512,14 @@ impl SessionView {
     }
     /// Whether the Profiles screen edits this tab's config over Desktop RPC,
     /// waits for the probe, or keeps its direct-file path. No backend to ask
-    /// (it failed or exited) is the direct-file path too: there is no writer
-    /// to race.
+    /// (it failed, exited or was closed) is the direct-file path too: there
+    /// is no writer to race.
     pub(crate) fn config_support(&self) -> ConfigSupport {
         match self.backend.status {
-            BackendStatus::Failed(_) | BackendStatus::FolderMissing | BackendStatus::Exited(_) => {
-                ConfigSupport::Legacy
-            }
+            BackendStatus::Failed(_)
+            | BackendStatus::FolderMissing
+            | BackendStatus::Exited(_)
+            | BackendStatus::Closed => ConfigSupport::Legacy,
             BackendStatus::Starting | BackendStatus::Ready(_) => self.desktop.config_support(),
         }
     }

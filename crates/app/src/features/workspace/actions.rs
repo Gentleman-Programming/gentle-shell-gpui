@@ -630,6 +630,7 @@ impl Workspace {
             && !self.sidebar_memory_active
             && !self.sidebar_history_active
             && !self.sidebar_agents_active
+            && !self.sidebar_github_active
     }
 
     pub(super) fn on_open_providers(
@@ -1205,6 +1206,7 @@ mod tests {
             session: None,
             title: None,
             served: None,
+            remote: None,
         };
         let space = Space::new("A".into(), std::env::temp_dir());
         let (workspace, mut cx) = drawn_workspaces(cx, vec![space], 0, 1000., 1.);

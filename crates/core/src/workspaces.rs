@@ -385,6 +385,17 @@ pub fn tab_display_order(tabs: &[(bool, TabStamps)], order: TabOrder) -> Vec<usi
     indices
 }
 
+/// The open session to show once tab `closed` leaves, given the workspace's
+/// tabs in the sidebar's order (their ids, as the sidebar draws them): the
+/// one that follows `closed`, else the one just above it when it was last,
+/// else `None` — nothing is left open and the workspace shows its empty
+/// state.
+pub fn tab_after_close(order: &[usize], closed: usize) -> Option<usize> {
+    let at = order.iter().position(|id| *id == closed)?;
+    let remaining: Vec<usize> = order.iter().copied().filter(|id| *id != closed).collect();
+    remaining.get(at).or_else(|| remaining.last()).copied()
+}
+
 /// How many folders opened or closed as workspaces are remembered.
 pub const RECENT_FOLDERS: usize = 10;
 
@@ -1202,6 +1213,21 @@ mod tab_order_tests {
         assert_eq!(next_stamp(0, 500), 500);
         assert_eq!(next_stamp(500, 500), 501);
         assert_eq!(next_stamp(900, 100), 901);
+    }
+
+    /// A session closing on purpose leaves the workspace on the next open
+    /// one in the sidebar's order; when it was the last, the one above it;
+    /// when it was alone, none at all (the empty workspace).
+    #[test]
+    fn tab_after_close_is_the_next_open_one_in_sidebar_order() {
+        // Sidebar order: newest first, as `tab_display_order` gives it.
+        let order = [30, 20, 10];
+        assert_eq!(tab_after_close(&order, 30), Some(20), "the one right below");
+        assert_eq!(tab_after_close(&order, 20), Some(10), "the next open one");
+        assert_eq!(tab_after_close(&order, 10), Some(20), "last: the one above");
+        assert_eq!(tab_after_close(&[7], 7), None, "alone: nothing is left");
+        assert_eq!(tab_after_close(&[], 7), None);
+        assert_eq!(tab_after_close(&order, 99), None, "not in the order");
     }
 
     #[test]

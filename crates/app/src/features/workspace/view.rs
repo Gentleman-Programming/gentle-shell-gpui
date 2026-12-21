@@ -1135,6 +1135,7 @@ impl Workspace {
                 .gap_3()
                 .text_sm()
                 .text_color(ui::muted())
+                .debug_selector(|| "workspace-empty".into())
                 .child(language::text(cx, "workspace.empty.no_agents"))
                 .child(
                     ActionButton::new("empty-new-tab")
@@ -1142,6 +1143,7 @@ impl Workspace {
                         .small()
                         .icon(Icon::new(IconName::Plus))
                         .label(language::text(cx, "workspace.empty.open_agent"))
+                        .debug_selector(|| "empty-open-agent".into())
                         .on_click(
                             cx.listener(|this, _, window, cx| this.on_new_tab(&NewTab, window, cx)),
                         ),
@@ -1350,6 +1352,8 @@ pub(super) mod tests {
                     sidebar_memory: None,
                     sidebar_agents_active: false,
                     sidebar_agents: None,
+                    sidebar_github_active: false,
+                    sidebar_github: None,
                     sidebar_history_active: false,
                     sidebar_history: None,
                     layout_profiles: {
@@ -1370,6 +1374,7 @@ pub(super) mod tests {
                     open_menu: None,
                     workspace_rename: None,
                     tab_selection: None,
+                    pending_close: None,
                     tab_search: cx.new(|cx| InputState::new(window, cx)),
                     save_task: Some(gpui_kit::Task::ready(())),
                     _title_poll: gpui_kit::Task::ready(()),
@@ -1401,6 +1406,7 @@ pub(super) mod tests {
                     project_group_styles: Vec::new(),
                     group_logos: Default::default(),
                     group_rename: None,
+                    machine_spaces: Default::default(),
                     music: cx.new(|cx| Music::new(window, cx)),
                     devices: cx.new(DevicePanel::new),
                     focus: cx.focus_handle(),
@@ -1620,6 +1626,7 @@ exec /bin/cat >/dev/null
                             session: None,
                             title: None,
                             served: None,
+                            remote: None,
                         }),
                         pinned: false,
                         focused: 0,
@@ -2549,6 +2556,8 @@ exec /bin/cat >/dev/null
                         sidebar_memory: None,
                         sidebar_agents_active: false,
                         sidebar_agents: None,
+                        sidebar_github_active: false,
+                        sidebar_github: None,
                         sidebar_history_active: false,
                         sidebar_history: None,
                         sidebar_visible: true,
@@ -2565,6 +2574,7 @@ exec /bin/cat >/dev/null
                         open_menu: None,
                         workspace_rename: None,
                         tab_selection: None,
+                        pending_close: None,
                         tab_search: cx.new(|cx| InputState::new(window, cx)),
                         save_task: Some(gpui_kit::Task::ready(())),
                         _title_poll: gpui_kit::Task::ready(()),
@@ -2600,6 +2610,7 @@ exec /bin/cat >/dev/null
                         project_group_styles: Vec::new(),
                         group_logos: Default::default(),
                         group_rename: None,
+                        machine_spaces: Default::default(),
                     };
                     ws.panes.insert(
                         1,
@@ -2958,13 +2969,84 @@ exec /bin/cat >/dev/null
     }
 
     #[gpui::test]
-    fn a_remote_tab_is_shown_but_never_saved(cx: &mut TestAppContext) {
-        let (workspace, cx) = with_remote_tab(cx);
+    fn a_remote_tab_is_shown_and_saved_with_its_remote_identity(cx: &mut TestAppContext) {
+        use std::net::{TcpListener, TcpStream};
+
+        use pi_rpc::remote::{Connection, Stream};
+
+        use super::super::TabState;
+        use crate::features::remote::RelayTerminal;
+        use crate::shared::pane::{PaneTree, SplitAxis};
+
+        let (workspace, mut cx) = with_remote_tab(cx);
+        let (root, agent_title) = cx.update(|window, cx| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let desktop = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (_peer, _) = listener.accept().unwrap();
+            let connection = Connection::plain(Stream::Tcp(desktop), "relay".into()).unwrap();
+            workspace.update(cx, |ws, cx| {
+                let root = ws.root();
+                let agent = ws.focused_pane().unwrap();
+                let agent_title = ws.panes[&agent].title.to_string();
+                ws.spaces[0].tabs[0].pinned = true;
+                ws.show_relay_terminal(
+                    "SHA256:unknown".into(),
+                    "studio · Terminal".into(),
+                    RelayTerminal::for_test(connection, "shell"),
+                    Some(agent),
+                    window,
+                    cx,
+                );
+                let terminal = ws.focused_pane().unwrap();
+                ws.spaces[0].tabs[0].state = TabState::Built {
+                    zoomed: false,
+                    tree: PaneTree::Split {
+                        axis: SplitAxis::Vertical,
+                        ratio: 0.5,
+                        first: Box::new(PaneTree::Leaf(agent)),
+                        second: Box::new(PaneTree::Leaf(terminal)),
+                    },
+                    focused: terminal,
+                };
+                (root, agent_title)
+            })
+        });
+        assert_eq!(agent_title, "agent · studio");
         workspace.read_with(&cx, |ws, cx| {
-            assert_eq!(ws.spaces[0].tabs.len(), 1);
-            let pane = &ws.panes[&ws.focused_pane().unwrap()];
-            assert_eq!(pane.title.as_ref(), "agent · studio");
-            assert!(ws.snapshot(cx).workspaces[0].tabs.is_empty());
+            let saved = ws.snapshot(cx);
+            let tabs = &saved.workspaces[0].tabs;
+            assert_eq!(tabs.len(), 1, "a remote tab is saved");
+            let tab = &tabs[0];
+            assert!(tab.pinned);
+            assert_eq!(tab.focused, 1);
+            let saved = serde_json::to_value(&tab.layout).unwrap();
+            assert_eq!(
+                saved,
+                serde_json::json!({
+                    "split": {
+                        "axis": "vertical",
+                        "ratio": 0.5,
+                        "first": {"leaf": {
+                            "kind": "agent",
+                            "cwd": root.to_string_lossy().into_owned(),
+                            "title": "agent",
+                            "remote": {
+                                "machine": "SHA256:unknown",
+                                "session": "7",
+                                "machine_name": "studio"
+                            }
+                        }},
+                        "second": {"leaf": {
+                            "kind": "terminal",
+                            "cwd": root.to_string_lossy().into_owned(),
+                            "remote": {
+                                "machine": "SHA256:unknown",
+                                "terminal": "shell"
+                            }
+                        }}
+                    }
+                })
+            );
         });
     }
 
