@@ -541,8 +541,14 @@ fn upgrade_target(path: Option<PathBuf>, words: &Words) -> Result<(PathBuf, Path
     .ok_or_else(invalid)
 }
 
+// Only the external calls are substituted in the isolated update tests.
+#[cfg(not(test))]
+use super::{fetch::download_engram, probe::output_of as engram_output};
+#[cfg(test)]
+use tests::{download_engram, engram_output};
+
 fn version_at(path: &Path) -> Option<String> {
-    engram_version_of(&output_of(path, &["version"])?)
+    engram_version_of(&engram_output(path, &["version"])?)
 }
 
 /// Update Engram where it is installed: `brew upgrade` for Homebrew's, else
@@ -567,7 +573,7 @@ pub fn upgrade_engram(log: &Log, words: &Words) -> Result<String, String> {
         version_at(&active).ok_or_else(|| words.engram_updated_but_no_run.clone())?
     } else {
         let (_staging, found, version) =
-            fetch::download_engram(std::env::consts::OS, std::env::consts::ARCH, log, words)?;
+            download_engram(std::env::consts::OS, std::env::consts::ARCH, log, words)?;
         fetch::upgrade_binary(&found, &target, words, |path| {
             version_at(path).as_ref() == Some(&version)
         })?;
@@ -598,6 +604,10 @@ fn engram_base_url() -> String {
 /// nothing answers, or it isn't Engram's answer with a version. The same
 /// endpoint as the Memory screen, without credentials or a proxy.
 fn engram_health_version() -> Option<String> {
+    #[cfg(test)]
+    if tests::isolated_update() {
+        return Some("3.6.2".into());
+    }
     let base = engram_base_url();
     if base.split_once("://")?.1.split('/').next()?.contains('@') {
         return None; // URL userinfo can also produce an Authorization header.
@@ -628,7 +638,7 @@ fn restart_engram_server(engram: &Path, installed: &str, log: &Log, words: &Word
     if !gentle_core::engram::server_version_older(&served, installed) {
         return;
     }
-    let ps = output_of(engram, &["ps"]).unwrap_or_default();
+    let ps = engram_output(engram, &["ps"]).unwrap_or_default();
     let managed_port = gentle_core::engram::managed_daemon_port(&ps);
     let health_port = gentle_core::engram::loopback_port(&engram_base_url());
     match gentle_core::engram::server_update(Some(&served), installed, managed_port, health_port) {
@@ -706,6 +716,8 @@ pub fn check_provider(agent: &Path, claude_login: Option<bool>, words: &Words) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::io::Write as _;
 
     #[test]
     fn engram_version_cache_keeps_versions_and_misses_briefly() {
@@ -827,6 +839,184 @@ mod tests {
         );
         // A development build has no version to compare.
         assert_eq!(version("engram dev"), None);
+    }
+
+    const UPDATE_CHILD: &str = "GS_SETUP_ENGRAM_TEST";
+    static PROBES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    const OLD: &str = "engram 3.6.2\npath\tgithub.com/Gentleman-Programming/engram/v3/cmd/engram";
+    const NEW: &str = "engram 3.7.2\npath\tgithub.com/Gentleman-Programming/engram/v3/cmd/engram";
+    const NOTICE: &str = "The Engram server is still running an older version. We couldn't confirm that it's safe to restart it automatically. Restart it manually.";
+
+    pub(super) fn isolated_update() -> bool {
+        std::env::var_os(UPDATE_CHILD).is_some()
+    }
+
+    pub(super) fn engram_output(path: &Path, args: &[&str]) -> Option<String> {
+        assert!(isolated_update());
+        PROBES.lock().unwrap().push(path.to_owned());
+        match args {
+            ["version"] => fs::read_to_string(path).ok(),
+            ["ps"] => fs::read_to_string(path.with_extension("ps")).ok(),
+            _ => panic!("unexpected Engram command: {args:?}"),
+        }
+    }
+
+    pub(super) fn download_engram(
+        _os: &str,
+        _arch: &str,
+        _log: &Log,
+        words: &Words,
+    ) -> Result<(fetch::Staging, PathBuf, String), String> {
+        assert!(isolated_update());
+        let dir = super::super::toolchain_dir().unwrap();
+        let staging = fetch::Staging::new(&dir, "engram-download", words)?;
+        let found = staging.0.join("engram.exe");
+        fs::write(&found, NEW).unwrap();
+        Ok((staging, found, "3.7.2".into()))
+    }
+
+    // PATH, ENGRAM_BIN, the app data directory and pi-rpc's caches are process-wide.
+    fn run_update_apart(test: &str, url: &str) {
+        let dir = fetch::Staging(fetch::binary_staging(&std::env::temp_dir()).unwrap());
+        let root = &dir.0;
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([test, "--exact", "--nocapture"])
+            .current_dir(root)
+            .env_clear()
+            .env(UPDATE_CHILD, "1")
+            .env("HOME", root)
+            .env("USERPROFILE", root)
+            .env("SHELL", root.join("no-shell"))
+            .env("GENTLE_SHELL_GPUI_DATA_DIR", root)
+            .env("PATH", root.join("other"))
+            .env("PATHEXT", ".EXE")
+            .env("ENGRAM_BIN", root.join("engram.exe"))
+            .env("ENGRAM_URL", url)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && said.contains("1 passed"),
+            "{said}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn fixture(path: &Path, contents: &str) {
+        let mut file = fs::File::create_new(path).unwrap();
+        file.write_all(contents.as_bytes()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn setup_never_probes_another_engram_when_the_active_one_is_ineligible() {
+        if !isolated_update() {
+            return run_update_apart(
+                "features::setup::extras::tests::setup_never_probes_another_engram_when_the_active_one_is_ineligible",
+                "http://127.0.0.1:7437",
+            );
+        }
+        let words = Words::english();
+        let active = engram_bin().unwrap();
+        let other_dir = active.parent().unwrap().join("other");
+        fs::create_dir(&other_dir).unwrap();
+        let other = other_dir.join(if cfg!(windows) {
+            "engram.exe"
+        } else {
+            "engram"
+        });
+        fixture(&active, "wrapper");
+        fixture(&other, OLD);
+        // The Windows login PATH can precede the inherited one.
+        pi_rpc::set_extra_path(vec![other_dir]);
+        assert_eq!(pi_rpc::find_program("engram").as_ref(), Some(&other));
+        let result = super::super::upgrade_engram(&|line| panic!("{line}"), &words);
+        assert_eq!(
+            result,
+            Err(format!(
+                "{} Engram: {}",
+                words.install_cant_replace,
+                active.display()
+            ))
+        );
+        assert_eq!(fs::read_to_string(&active).unwrap(), "wrapper");
+        assert_eq!(fs::read_to_string(&other).unwrap(), OLD);
+        assert!(PROBES.lock().unwrap().is_empty());
+        assert!(!super::super::toolchain_dir().unwrap().exists());
+        // Control: the other copy really is eligible and the probe is observable.
+        let (_, target) = upgrade_target(Some(other), &words).unwrap();
+        assert_eq!(*PROBES.lock().unwrap(), [target]);
+    }
+
+    #[test]
+    fn setup_requests_a_manual_restart_for_a_remote_endpoint_or_failed_ps() {
+        const REMOTE: &str = "http://other-host:7437";
+        if !isolated_update() {
+            for url in [REMOTE, "http://127.0.0.1:7437"] {
+                run_update_apart(
+                    "features::setup::extras::tests::setup_requests_a_manual_restart_for_a_remote_endpoint_or_failed_ps",
+                    url,
+                );
+            }
+            return;
+        }
+        let active = engram_bin().unwrap();
+        // A matching local daemon cannot speak for a remote endpoint. For
+        // loopback leave the ps response absent to simulate a failed command.
+        let url = std::env::var("ENGRAM_URL").unwrap();
+        assert_eq!(engram_base_url(), url);
+        if url == REMOTE {
+            fixture(
+                &active.with_extension("ps"),
+                "running (pid 42) on port 7437",
+            );
+        }
+        let lines = Mutex::new(Vec::new());
+        let log = |line| lines.lock().unwrap().push(line);
+        restart_engram_server(&active, "3.7.2", &log, &Words::english());
+        assert_eq!(*PROBES.lock().unwrap(), [active]);
+        assert_eq!(lines.into_inner().unwrap(), [NOTICE]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn setup_retries_a_blocked_engram_update_in_place() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        if !isolated_update() {
+            return run_update_apart(
+                "features::setup::extras::tests::setup_retries_a_blocked_engram_update_in_place",
+                "http://127.0.0.1:7437",
+            );
+        }
+        let words = Words::english();
+        let active = engram_bin().unwrap();
+        let toolchain = super::super::toolchain_dir().unwrap();
+        fixture(&active, OLD);
+        let lines = Mutex::new(Vec::new());
+        let log = |line| lines.lock().unwrap().push(line);
+        let lock = fs::File::options()
+            .read(true)
+            .share_mode(1)
+            .open(&active)
+            .unwrap();
+        let error = super::super::upgrade_engram(&log, &words).unwrap_err();
+        assert!(error.ends_with(&words.engram_close), "{error}");
+        assert_eq!(fs::read_to_string(&active).unwrap(), OLD);
+        assert_eq!(fs::read_dir(&toolchain).unwrap().count(), 0);
+        assert!(lines.lock().unwrap().is_empty());
+        drop(lock);
+
+        assert_eq!(super::super::upgrade_engram(&log, &words).unwrap(), "3.7.2");
+        assert_eq!(fs::read_to_string(&active).unwrap(), NEW);
+        assert_eq!(fs::read_dir(&toolchain).unwrap().count(), 0);
+        // No ps response: do not claim the listener is unmanaged.
+        let installed = format!("Engram 3.7.2 {} {}.", words.installed_in, active.display());
+        assert_eq!(lines.into_inner().unwrap(), [installed, NOTICE.to_string()]);
     }
 
     #[test]

@@ -489,7 +489,7 @@ pub fn download_engram(
 
 /// Unlike the download directory, this may be in a user's bin directory.
 /// Claim a fresh directory on the destination volume; never reuse a sibling.
-fn binary_staging(dir: &Path) -> io::Result<PathBuf> {
+pub(super) fn binary_staging(dir: &Path) -> io::Result<PathBuf> {
     #[cfg(unix)]
     use std::os::unix::fs::DirBuilderExt as _;
 
@@ -583,6 +583,37 @@ fn recover_binary(dir: &Path, target: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Keep the installed name in place until publication, even on volumes without
+/// hard links. Never follow or truncate an existing backup entry.
+fn backup_binary(target: &Path, backup: &Path) -> io::Result<()> {
+    let mut original = fs::File::open(target)?;
+    let metadata = original.metadata()?;
+    let mut copy = fs::File::create_new(backup)?;
+    if io::copy(&mut original, &mut copy)? != metadata.len() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    copy.set_permissions(metadata.permissions())?;
+    copy.sync_all()?;
+
+    original.rewind()?;
+    copy.rewind()?;
+    let mut expected = [0u8; 16 * 1024];
+    let mut actual = [0u8; 16 * 1024];
+    loop {
+        let n = original.read(&mut expected)?;
+        if n == 0 {
+            if copy.read(&mut actual)? != 0 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            return Ok(());
+        }
+        copy.read_exact(&mut actual[..n])?;
+        if expected[..n] != actual[..n] {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+    }
+}
+
 pub(super) fn upgrade_binary(
     found: &Path,
     target: &Path,
@@ -601,16 +632,14 @@ pub(super) fn upgrade_binary(
     if !valid(&next) {
         return Err(error);
     }
-    // Keep the original reachable even if the process dies during publication.
-    fs::hard_link(target, &backup)
-        .and_then(|()| fs::rename(&next, target))
-        .map_err(|e| {
-            if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33 | 1224)) {
-                format!("{error}: {e}. {}", words.engram_close)
-            } else {
-                failure(e)
-            }
-        })?;
+    backup_binary(target, &backup).map_err(failure)?;
+    fs::rename(&next, target).map_err(|e| {
+        if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33 | 1224)) {
+            format!("{error}: {e}. {}", words.engram_close)
+        } else {
+            failure(e)
+        }
+    })?;
     if valid(target) {
         return Ok(());
     }
@@ -1184,6 +1213,49 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("gs-place-{tag}-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         Staging(dir)
+    }
+
+    #[test]
+    fn rollback_uses_an_independent_snapshot_of_the_original() {
+        let dir = binary_test_dir("snapshot");
+        let target = dir.0.join("engram.exe");
+        let found = dir.0.join("download");
+        fs::write(&target, b"old").unwrap();
+        fs::write(&found, b"new").unwrap();
+        let mut original = fs::File::options().write(true).open(&target).unwrap();
+        let mut published = false;
+        let result = upgrade_binary(&found, &target, &Words::english(), |path| {
+            if path != target {
+                return true;
+            }
+            published = true;
+            // A writer holding the old file must not be able to change the backup.
+            original.write_all(b"bad").unwrap();
+            false
+        });
+        assert!(published, "{result:?}");
+        assert!(result.is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+    }
+
+    #[test]
+    fn backup_failure_leaves_the_original_in_place_without_a_close_prompt() {
+        let dir = binary_test_dir("backup");
+        let target = dir.0.join("engram.exe");
+        let found = dir.0.join("download");
+        fs::write(&target, b"old").unwrap();
+        fs::write(&found, b"new").unwrap();
+        let words = Words::english();
+        let error = upgrade_binary(&found, &target, &words, |path| {
+            assert_ne!(path, target);
+            fs::write(path.with_file_name("previous"), b"occupied").unwrap();
+            true
+        })
+        .unwrap_err();
+        assert!(error.contains(&target.display().to_string()), "{error}");
+        assert!(!error.contains(&words.engram_close), "{error}");
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
     }
 
     #[test]
