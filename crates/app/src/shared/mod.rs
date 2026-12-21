@@ -20,6 +20,7 @@ pub mod pane;
 pub mod panel_borders;
 pub mod qr;
 pub mod surge;
+pub mod terminal_shortcuts;
 pub mod themes;
 pub mod ui;
 pub mod vim_keys;

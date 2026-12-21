@@ -625,7 +625,11 @@ pub(crate) fn bind_keys(cx: &mut App) -> Vec<String> {
 /// after these and keeps its action. Bound keys come from the keymap itself,
 /// so a later reload covers whatever it holds then. A bound key that cannot
 /// be written back as a binding string is left the app's and reported, never
-/// a crash at launch.
+/// a crash at launch. With Shortcuts in terminal set to App first
+/// (`shared::terminal_shortcuts`) the cover is made for the chords of
+/// `gentle_core::terminal_shortcuts::TERMINAL_KEEPS` only, off macOS, and
+/// for the leader's sequences always, so every other app shortcut runs in a
+/// focused terminal while the leader still never starts there.
 fn take_app_shortcuts(cx: &mut App) -> Vec<String> {
     use std::rc::Rc;
 
@@ -664,6 +668,19 @@ fn take_app_shortcuts(cx: &mut App) -> Vec<String> {
                 .map(crate::app::keystroke_string)
                 .collect::<Vec<_>>()
                 .join(" ")
+        })
+        .collect();
+    let policy = crate::shared::terminal_shortcuts::current(cx);
+    let leader = crate::app::leader(cx);
+    let covered: Vec<String> = covered
+        .into_iter()
+        .filter(|keys| {
+            gentle_core::terminal_shortcuts::covers(
+                keys,
+                policy,
+                cfg!(target_os = "macos"),
+                leader.as_deref(),
+            )
         })
         .collect();
     let mut uncovered = Vec::new();
@@ -4999,6 +5016,29 @@ mod tests {
             view
         });
         (host, cx, rx)
+    }
+
+    /// Escape reaches the shell of a focused terminal with either policy:
+    /// the app's binding for it (`gentle::CloseOverlay`) never makes the
+    /// terminal withhold the key.
+    #[gpui::test]
+    fn escape_reaches_the_shell_whatever_the_policy(cx: &mut gpui::TestAppContext) {
+        use gentle_core::terminal_shortcuts::Policy;
+        cx.update(gpui_kit::init);
+        cx.update(crate::app::bind_app_shortcuts);
+        let (host, cx, rx) = captured_pane(cx, Some(waiting_argv()), vec![]);
+        cx.update(|window, cx| {
+            let focus = host.read_with(cx, |host, cx| host.terminal.read(cx).focus_handle.clone());
+            focus.focus(window, cx);
+            let _ = window.draw(cx);
+        });
+        let _ = typed_bytes(&rx);
+        for policy in Policy::ALL {
+            cx.update(|_, cx| crate::shared::terminal_shortcuts::set_for_test(policy, cx));
+            cx.simulate_keystrokes("escape");
+            let typed = typed_bytes(&rx);
+            assert_eq!(typed.first(), Some(&0x1b), "{policy:?}: {typed:?}");
+        }
     }
 
     /// Every byte the pane typed into its PTY.

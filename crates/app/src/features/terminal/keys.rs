@@ -1006,6 +1006,145 @@ mod tests {
         assert_eq!(routed_action(cx, close_tab, &workspace), "gentle::CloseTab");
     }
 
+    /// "Shortcuts in terminal" set to App first: a focused terminal no longer
+    /// covers the app's shortcuts, so they run there and in a terminal pane
+    /// that owns the keys.
+    #[gpui::test]
+    fn app_first_leaves_the_app_shortcuts_bound_in_a_terminal(cx: &mut TestAppContext) {
+        use gentle_core::terminal_shortcuts::Policy;
+        cx.update(gpui_kit::init);
+        cx.update(|cx| crate::shared::terminal_shortcuts::set_for_test(Policy::AppFirst, cx));
+        let (new_terminal_tab, close_tab) = if cfg!(target_os = "macos") {
+            ("cmd-shift-t", "cmd-shift-w")
+        } else {
+            ("ctrl-shift-t", "ctrl-shift-w")
+        };
+        for contexts in [
+            &["GentleWorkspace", "Terminal"][..],
+            &["GentleWorkspace", "terminal_pane"][..],
+        ] {
+            assert_eq!(
+                route(cx, new_terminal_tab, contexts),
+                Some("gentle::NewTerminalTab"),
+                "{contexts:?}"
+            );
+            assert_eq!(
+                route(cx, close_tab, contexts),
+                Some("gentle::CloseTab"),
+                "{contexts:?}"
+            );
+        }
+    }
+
+    /// The action a sequence routes to with `contexts` applying, if any.
+    fn route_sequence(
+        cx: &mut TestAppContext,
+        keys: &'static [&'static str],
+        contexts: &[&str],
+    ) -> Option<&'static str> {
+        let contexts: Vec<KeyContext> = contexts
+            .iter()
+            .map(|context| KeyContext::parse(context).unwrap())
+            .collect();
+        let input: Vec<Keystroke> = keys.iter().map(|k| Keystroke::parse(k).unwrap()).collect();
+        let keymap = cx.update(|cx| cx.key_bindings());
+        let (route, pending) = keymap.borrow().bindings_for_input(&input, &contexts);
+        assert!(!pending);
+        route.first().map(|binding| binding.action().name())
+    }
+
+    /// The leader never starts in a terminal, whatever the policy: a binding
+    /// that starts with the leader prefix is covered there under App first
+    /// too, so its keys reach the shell.
+    #[gpui::test]
+    fn the_leader_never_starts_in_a_terminal_whatever_the_policy(cx: &mut TestAppContext) {
+        use gentle_core::terminal_shortcuts::Policy;
+        cx.update(gpui_kit::init);
+        for policy in Policy::ALL {
+            cx.update(|cx| crate::shared::terminal_shortcuts::set_for_test(policy, cx));
+            for contexts in [
+                &["GentleWorkspace", "Terminal"][..],
+                &["GentleWorkspace", "terminal_pane"][..],
+            ] {
+                assert_eq!(
+                    route_sequence(cx, &["ctrl-space", "h"], contexts),
+                    None,
+                    "{policy:?} {contexts:?}"
+                );
+            }
+            assert_eq!(
+                route_sequence(cx, &["ctrl-space", "h"], &["GentleWorkspace"]),
+                Some("gentle::FocusPaneLeft"),
+                "{policy:?}"
+            );
+        }
+    }
+
+    /// With App first, off macOS the chords of the TUI-conflict list still
+    /// reach the shell and the others run their action; on macOS the app's
+    /// chords are ⌘ chords and all of them run.
+    #[gpui::test]
+    fn app_first_keeps_the_shell_its_control_chords_off_macos(cx: &mut TestAppContext) {
+        use gentle_core::terminal_shortcuts::Policy;
+        cx.update(gpui_kit::init);
+        cx.update(|cx| crate::shared::terminal_shortcuts::set_for_test(Policy::AppFirst, cx));
+        let terminal = &["GentleWorkspace", "Terminal"][..];
+        if cfg!(target_os = "macos") {
+            for (key, action) in [
+                ("cmd-k", "gentle::OpenPalette"),
+                ("cmd-t", "gentle::NewTab"),
+                ("cmd-1", "gentle::ActivateTab1"),
+            ] {
+                assert_eq!(
+                    route(cx, key, terminal),
+                    Some(action),
+                    "a ⌘ chord is the app's in a terminal on macOS"
+                );
+            }
+        } else {
+            for key in ["ctrl-k", "alt-1"] {
+                assert_eq!(route(cx, key, terminal), None, "{key} must reach the shell");
+            }
+            for (key, action) in [
+                ("ctrl-shift-t", "gentle::NewTerminalTab"),
+                ("ctrl-shift-w", "gentle::CloseTab"),
+            ] {
+                assert_eq!(route(cx, key, terminal), Some(action), "{key}");
+            }
+        }
+    }
+
+    /// The terminal's own keys run the same with either policy.
+    #[gpui::test]
+    fn the_terminals_own_keys_run_under_both_policies(cx: &mut TestAppContext) {
+        use gentle_core::terminal_shortcuts::Policy;
+        cx.update(gpui_kit::init);
+        for policy in Policy::ALL {
+            cx.update(|cx| crate::shared::terminal_shortcuts::set_for_test(policy, cx));
+            let (copy, paste) = if cfg!(target_os = "macos") {
+                ("cmd-c", "cmd-v")
+            } else {
+                ("ctrl-shift-c", "ctrl-shift-v")
+            };
+            let terminal = &["Root", "Terminal"][..];
+            assert_eq!(
+                routed_action(cx, copy, terminal),
+                "terminal::Copy",
+                "{policy:?}"
+            );
+            assert_eq!(
+                routed_action(cx, paste, terminal),
+                "terminal::Paste",
+                "{policy:?}"
+            );
+            assert_eq!(
+                routed_action(cx, "tab", terminal),
+                "terminal::Complete",
+                "{policy:?}"
+            );
+        }
+    }
+
     /// `docs/keymap-orca.json` keeps the app commands Orca keeps inside a
     /// terminal bound there too, with the existing keymap entries: every
     /// entry parses without a message and runs its action in a focused

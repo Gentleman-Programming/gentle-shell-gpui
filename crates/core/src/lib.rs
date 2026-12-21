@@ -78,6 +78,7 @@ pub mod skill_source;
 pub mod system_open;
 pub mod tab_attention;
 pub mod terminal_drop;
+pub mod terminal_shortcuts;
 pub mod text;
 pub mod theme;
 pub mod theme_decorations;

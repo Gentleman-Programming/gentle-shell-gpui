@@ -30,10 +30,13 @@ pub(super) enum Choice {
 /// The window's keystroke interceptor: a leader pressed with no overlay open
 /// and outside pane mode starts the guide, whatever has focus. An Esc pressed
 /// while a screen is open is the screen's, whichever part of it handles it.
+/// A chord the app takes in a terminal is noted here too
+/// ([`Workspace::app_chord_in_terminal`]), where GPUI looks first.
 pub(super) fn watch_leader_keys(weak: WeakEntity<Workspace>, cx: &mut App) -> Subscription {
     cx.intercept_keystrokes(move |event, window, cx| {
         let _ = weak.update(cx, |this, cx| {
             this.escape_over_screen(&event.keystroke, cx);
+            this.app_chord_in_terminal(&event.keystroke, window, cx);
             this.leader_key(&event.keystroke, window, cx)
         });
     })
@@ -93,6 +96,75 @@ impl LeaderSelection {
 }
 
 impl Workspace {
+    /// With Shortcuts in terminal set to App first, a key pressed while a
+    /// terminal has the keyboard (the active pane's shell, or the floating
+    /// shell shown) that is the first of an app binding the terminal does
+    /// not cover: noted once a run, before GPUI runs the binding. Observing
+    /// only: whether the action then runs (one that propagates, like Esc
+    /// with no screen open, reaches the shell) is not this's to know.
+    pub(super) fn app_chord_in_terminal(
+        &mut self,
+        key: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use gpui_kit::NoAction;
+
+        use gentle_core::terminal_shortcuts::{Policy, covers};
+
+        if crate::shared::terminal_shortcuts::current(cx) != Policy::AppFirst
+            || self.overlay.is_some()
+            || !(self.terminal_owns_keys() || self.floating_terminal_visible())
+            || key.key == "escape"
+        {
+            return;
+        }
+        let stroke = keystroke_string(key);
+        let prefix = leader(cx);
+        if covers(
+            &stroke,
+            Policy::AppFirst,
+            cfg!(target_os = "macos"),
+            prefix.as_deref(),
+        ) {
+            return;
+        }
+        let workspace = KeyBindingContextPredicate::parse("GentleWorkspace")
+            .expect("the workspace's context parses");
+        let keymap = cx.key_bindings();
+        let bound = keymap.borrow();
+        let binding = bound.bindings().rfind(|binding| {
+            binding
+                .predicate()
+                .is_none_or(|predicate| *predicate == workspace)
+                && binding
+                    .keystrokes()
+                    .first()
+                    .is_some_and(|first| keystroke_string(first.inner()) == stroke)
+        });
+        let binding = binding.filter(|binding| !binding.action().as_any().is::<NoAction>());
+        let Some(binding) = binding else {
+            return;
+        };
+        if !crate::shared::terminal_shortcuts::note_capture() {
+            return;
+        }
+        let keys = binding
+            .keystrokes()
+            .iter()
+            .map(|stroke| keystroke_string(stroke.inner()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let (_, desktop) = crate::shared::command_key::current(cx);
+        let action = binding.action().name().to_string();
+        self.shortcut_captured(
+            &gentle_core::command_key::display(&keys, desktop),
+            &action,
+            window,
+            cx,
+        );
+    }
+
     /// Ends the guide. Esc and a choice both call this: `origin` (where focus
     /// was when the leader was pressed) takes it back, with no other change to
     /// that view, or the active pane when nothing was focused.

@@ -155,6 +155,7 @@ pub fn run(
         crate::features::session::thinking_view::init(cx);
         crate::shared::vim_keys::init(cx);
         crate::shared::command_key::init(cx);
+        crate::shared::terminal_shortcuts::init(cx);
         crate::features::backend::init(cx);
         crate::features::terminal::init(cx);
         workspace::last_tab::init(cx);
@@ -772,22 +773,11 @@ fn bind_defaults(cx: &mut App) {
     // keymap so a user binding for the same keys still wins.
     #[cfg(not(target_os = "macos"))]
     cx.bind_keys(
-        TERMINAL_KEEPS
+        gentle_core::terminal_shortcuts::TERMINAL_KEEPS
             .iter()
             .map(|keys| KeyBinding::new(keys, NoAction, Some("Terminal"))),
     );
 }
-
-/// Global chords off macOS that a focused terminal receives instead.
-/// Ctrl+2…8 are terminal control codes and Ctrl+6 is Vim's alternate buffer,
-/// so the tab chords stay with the shell; Alt+1…9 are a shell's digit
-/// argument (readline, Emacs), so the workspace N chords stay with it too.
-#[cfg(not(target_os = "macos"))]
-const TERMINAL_KEEPS: [&str; 26] = [
-    "ctrl-t", "ctrl-w", "ctrl-b", "ctrl-k", "ctrl-o", "ctrl-q", "ctrl-[", "ctrl-]", "ctrl-1",
-    "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5", "ctrl-6", "ctrl-7", "ctrl-8", "ctrl-9", "alt-1",
-    "alt-2", "alt-3", "alt-4", "alt-5", "alt-6", "alt-7", "alt-8", "alt-9",
-];
 
 /// The application's menu bar, in the interface language.
 ///
