@@ -506,6 +506,54 @@ mod tests {
     }
 
     #[test]
+    fn a_last_line_without_its_newline_is_deleted_like_any_other() {
+        let cwd = folder("a_last_line_without_its_newline_is_deleted_like_any_other");
+        let (terminated, _) = one_store("no-lf-a", &cwd, &[("gone", 1.0)]);
+        let (unterminated, _) = one_store("no-lf-b", &cwd, &[("gone", 1.0)]);
+        let file = store::project_dir(&unterminated, &cwd).join("no-lf-b.jsonl");
+        let mut bytes = std::fs::read(&file).unwrap();
+        assert_eq!(bytes.last(), Some(&10));
+        bytes.pop();
+        std::fs::write(&file, bytes).unwrap();
+
+        assert_eq!(
+            texts(&drain_from(
+                &unterminated,
+                &terminated,
+                Scope::Project,
+                &cwd
+            )),
+            ["gone"],
+            "the line without its newline is listed"
+        );
+        assert_eq!(
+            delete_stores(&[&terminated, &unterminated], Scope::Project, &cwd, "gone"),
+            Deleted::Removed {
+                failed: 0,
+                hidden: true
+            }
+        );
+        assert!(
+            texts(&drain_from(
+                &unterminated,
+                &terminated,
+                Scope::Project,
+                &cwd
+            ))
+            .is_empty(),
+            "nothing left to list"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "",
+            "the text leaves the file, not only the listing"
+        );
+        for dir in [terminated, unterminated] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
     fn a_prompt_in_no_store_is_absent_and_hidden_nowhere() {
         let cwd = folder("a_prompt_in_no_store_is_absent_and_hidden_nowhere");
         let (a, _) = one_store("hide-none-a", &cwd, &[("kept", 1.0)]);
