@@ -1256,7 +1256,8 @@ fn desktop_answer(record: &Value) -> Option<(String, Value)> {
 /// This machine's name: its Tailscale machine name, else what `hostname`
 /// says, without its domain.
 fn host_name() -> String {
-    let status = crate::tailnet::Tailscale::find().and_then(|tailscale| tailscale.status());
+    let status =
+        crate::tailnet::Tailscale::find().and_then(|tailscale| tailscale.status_for_name());
     named(
         status.as_ref().ok().and_then(|status| status.machine()),
         || {

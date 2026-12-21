@@ -153,6 +153,16 @@ impl Tailscale {
         self.status_with_login_lookup(true)
     }
 
+    /// This machine's `status` for a caller that reads only its machine
+    /// name ([`Status::machine`]): the name-only path skips the
+    /// owner-login `whois` fallback entirely, so an untagged machine
+    /// whose login `status` omits cannot delay it by the rest of
+    /// `CLI_DEADLINE`. Callers that need `owner_login` (phone
+    /// admission) keep using [`Tailscale::status`].
+    pub fn status_for_name(&self) -> Result<Status> {
+        self.status_with_login_lookup(false)
+    }
+
     /// This machine's `status`, with the owner-login `whois` fallback
     /// only when `login_lookup` holds. The tailnet listener's policy is
     /// keyed on the numeric owner id alone, so tailnet initialization
@@ -510,5 +520,51 @@ mod tests {
         assert_eq!(status.owner, Some(7));
         assert_eq!(status.owner_login, "");
         assert!(elapsed < Duration::from_secs(13), "{elapsed:?}");
+    }
+
+    /// The name-only status path (what `hub::host_name` reads, through
+    /// `status_for_name`) must not call `whois` at all for an untagged
+    /// machine whose login `status` omits: it reads only the machine
+    /// name, so it cannot wait on the login fallback. The full `status()`
+    /// still resolves the login through `whois` (phone admission).
+    #[test]
+    fn the_name_only_status_path_never_calls_whois_for_an_untagged_machine() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir =
+                std::env::temp_dir().join(format!("gss-tailnet-nameonly-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let marker = dir.join("whois-called");
+            let program = dir.join("tailscale");
+            std::fs::write(
+                &program,
+                format!(
+                    "#!/bin/sh\ncase \"$1\" in\nstatus) printf '%s' '{\"BackendState\":\"Running\",\"Self\":{{\"UserID\":7,\"Tags\":null,\"TailscaleIPs\":[\"100.101.1.2\"],\"DNSName\":\"box.tail1234.ts.net.\"},\"User\":{{}}}' ;;\nwhois) printf x > '{}'; printf '%s' '{\"UserProfile\":{{\"ID\":7,\"LoginName\":\"me@example.com\"}},\"Node\":{{}}}' ;;\nesac\n",
+                    marker.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let tailscale = Tailscale { program };
+            let named = tailscale.status_for_name().unwrap();
+            assert_eq!(named.machine(), Some("box"));
+            assert_eq!(named.owner_login, "");
+            assert!(!marker.exists(), "name-only path called whois");
+            let full = tailscale.status().unwrap();
+            assert_eq!(full.owner_login, "me@example.com");
+            assert!(marker.exists(), "status() no longer calls whois");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            // The fake-CLI marker proof runs on unix (as the sibling
+            // fallback tests do); here the path at least exists and a
+            // missing CLI fails fast instead of waiting on `whois`.
+            let missing = Tailscale {
+                program: PathBuf::from("definitely-missing-tailscale-cli"),
+            };
+            assert!(missing.status_for_name().is_err());
+        }
     }
 }
