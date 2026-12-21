@@ -74,7 +74,7 @@ const OUTPUT: usize = 0;
 const INPUT: usize = 1;
 /// Where a keyboard jump waits for a page of the conversation: the page's
 /// rows are laid out again with the viewport kept in place, then the jump
-/// lands. One page a press: the rest is another press.
+/// lands, then continues until the requested end of history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 
 pub(in crate::features::session) enum Jump {

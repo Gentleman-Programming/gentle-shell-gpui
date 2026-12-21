@@ -164,15 +164,17 @@ impl SessionView {
             cx.propagate();
             return;
         }
-        // A glide in progress would pull the list back to its own target.
+        // A later jump retargets the page already in flight.
         self.live.glide = None;
+        let waiting = self.history_page_pending();
+        self.live.jump = None;
         // Row 0 is the list's header, above the first line.
         self.list.state().scroll_to(ListOffset {
             item_ix: 0,
             offset_in_item: px(0.),
         });
         // The start may lie in a page not loaded yet: the jump waits for it.
-        if self.history_scroll(true, false, cx) {
+        if waiting || self.history_scroll(true, false, cx) {
             self.live.jump = Some(super::Jump::Start);
         }
     }
@@ -188,11 +190,13 @@ impl SessionView {
             cx.propagate();
             return;
         }
-        // A glide in progress would pull the list back to its own target.
+        // A later jump retargets the page already in flight.
         self.live.glide = None;
+        let waiting = self.history_page_pending();
+        self.live.jump = None;
         self.list.scroll_to_end();
         // As a glide to the end lands: a newer page of history may follow.
-        if self.history_scroll(false, true, cx) {
+        if waiting || self.history_scroll(false, true, cx) {
             self.live.jump = Some(super::Jump::End);
         }
     }
