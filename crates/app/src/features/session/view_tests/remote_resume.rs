@@ -744,6 +744,78 @@ fn paged_history_rejected_shell_is_local(cx: &mut TestAppContext) {
     view.read_with(cx,|v,_|assert!(matches!(&v.transcript.items[..],[Item::Shell{exit_code:Some(1),..},Item::CommandOutput{command,notices}] if command=="blocked" && notices[0].1.contains("rejected"))));
 }
 
+fn history_jump_during_initial_fragment(cx: &mut TestAppContext, key: &str) {
+    cx.update(|cx| crate::app::bind_keys_from(gentle_core::keymap::Keymap::default(), cx));
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let pending = RefCell::new(None);
+    let answer = |message: &Value| {
+        let mut replies = studio(message);
+        if message["type"] == "attach" {
+            replies[0]["messages"] = json!([{"role":"user","content":"…","historyRef":"r","historyBytes":6,"historyLast":4}]);
+            replies[0]["historyPage"] =
+                json!({"generation":"a","total":1,"start":0,"before":null,"after":null});
+        } else if message["command"]["type"] == "get_history_chunk" {
+            replies[0]["record"]["data"] = match message["command"]["offset"].as_u64().unwrap() {
+                0 => json!({"start":0,"text":"ab","previous":null,"next":2}),
+                2 => json!({"start":2,"text":"cd","previous":0,"next":4}),
+                4 => json!({"start":4,"text":"ef","previous":2,"next":null}),
+                _ => panic!("unexpected offset"),
+            };
+        }
+        replies
+    };
+    played.play(
+        &view,
+        cx,
+        &|message| {
+            if message["command"]["type"] == "get_history_chunk" {
+                *pending.borrow_mut() = Some(answer(message).remove(0));
+                Vec::new()
+            } else {
+                answer(message)
+            }
+        },
+        |_| pending.borrow().is_some(),
+    );
+    history_key(&view, cx, key);
+    played
+        .session
+        .deliver(&pending.borrow_mut().take().unwrap());
+    played.play(&view, cx, &answer, |cx| {
+        view.read_with(cx, |v, _| v.history_status().is_none())
+    });
+    let offsets: Vec<_> = played
+        .sent
+        .iter()
+        .filter(|m| m["command"]["type"] == "get_history_chunk")
+        .map(|m| m["command"]["offset"].as_u64().unwrap())
+        .collect();
+    if key == "ctrl-home" {
+        assert_eq!(offsets, [4, 2, 0]);
+        view.read_with(cx, |v, _| {
+            assert!(matches!(v.transcript.items.first(), Some(gentle_core::transcript::Item::User { text, .. }) if text == "ab"));
+            assert_eq!(v.list.state().logical_scroll_top().item_ix, 0);
+        });
+    } else {
+        assert_eq!(offsets, [4]);
+        view.read_with(cx, |v, _| {
+            assert!(matches!(v.transcript.items.last(), Some(gentle_core::transcript::Item::User { text, .. }) if text == "ef"));
+            assert!(v.list.state().is_following_tail());
+        });
+    }
+}
+
+#[gpui::test]
+fn history_jump_initial_fragment_home(cx: &mut TestAppContext) {
+    history_jump_during_initial_fragment(cx, "ctrl-home");
+}
+
+#[gpui::test]
+fn history_jump_initial_fragment_end(cx: &mut TestAppContext) {
+    history_jump_during_initial_fragment(cx, "ctrl-end");
+}
+
 fn history_key(view: &Entity<SessionView>, cx: &mut VisualTestContext, key: &str) {
     view.update_in(cx, |view, window, cx| view.focus_composer(window, cx));
     let key = cx
@@ -1419,6 +1491,53 @@ fn checkpoint_waits_for_fragment(cx: &mut TestAppContext) {
 #[gpui::test]
 fn checkpoint_keeps_late_agent_notices(cx: &mut TestAppContext) {
     checkpoint_fragment(cx, 2);
+}
+
+#[gpui::test]
+fn checkpoint_fragment_cancels_jump(cx: &mut TestAppContext) {
+    cx.update(|cx| crate::app::bind_keys_from(gentle_core::keymap::Keymap::default(), cx));
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    played.play(&view, cx, &studio, |cx| probed(&view, cx));
+    view.update_in(cx, |v, window, cx| {
+        let rows = (0..53).map(|i| {
+            Incoming::Event(
+                json!({"type":"message_start","message":{"role":"user","content":i.to_string()}}),
+            )
+        });
+        v.handle_batch(rows, window, cx);
+        v.bound_live_history(cx);
+    });
+    let pending = RefCell::new(None);
+    let answer = |message: &Value| {
+        let mut replies = studio(message);
+        if message["command"]["type"] == "get_messages" {
+            replies[0]["record"]["command"] = json!("get_messages");
+            replies[0]["record"]["data"] = json!({"messages":[{"role":"user","content":"…","historyRef":"r","historyBytes":2,"historyLast":0}],"historyPage":{"generation":"a","total":53,"start":52,"before":"older","after":null}});
+        } else if message["command"]["type"] == "get_history_chunk" {
+            replies[0]["record"]["data"] =
+                json!({"text":"52","start":0,"previous":null,"next":null});
+            *pending.borrow_mut() = Some(replies.remove(0));
+        }
+        replies
+    };
+    played.play(&view, cx, &answer, |_| pending.borrow().is_some());
+    history_key(&view, cx, "ctrl-home");
+    played
+        .session
+        .deliver(&pending.borrow_mut().take().unwrap());
+    played.play(&view, cx, &studio, |cx| {
+        view.read_with(cx, |v, _| v.history_status().is_none())
+    });
+    assert!(
+        !played
+            .sent
+            .iter()
+            .any(|m| m["command"]["type"] == "get_history_page")
+    );
+    view.read_with(cx, |v, _| {
+        assert!(matches!(v.transcript.items.as_slice(), [gentle_core::transcript::Item::User { text, .. }] if text == "52"));
+    });
 }
 
 fn checkpoint_fragment(cx: &mut TestAppContext, first: usize) {

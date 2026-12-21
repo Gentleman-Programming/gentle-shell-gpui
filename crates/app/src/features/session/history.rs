@@ -680,7 +680,7 @@ impl SessionView {
         } else {
             self.history.invalidate()
         };
-        self.history.pending_edge = side != Side::Initial;
+        self.history.pending_edge = !checkpoint;
         self.history.status = Some(language::text(cx, "session.history.loading").into());
         cx.notify();
         self.request(command, cx, move |this, result, cx| {
