@@ -234,6 +234,7 @@ pub(super) struct History {
     marks: Vec<Mark>,
     status: Option<SharedString>,
     retry: Option<(Side, Fetch)>,
+    pending_edge: bool,
 }
 
 impl History {
@@ -302,6 +303,7 @@ impl History {
         self.epoch = self.epoch.wrapping_add(1);
         self.status = None;
         self.retry = None;
+        self.pending_edge = false;
         self.epoch
     }
 
@@ -814,6 +816,10 @@ impl SessionView {
         }
     }
 
+    pub(super) fn history_page_pending(&self) -> bool {
+        self.history.pending_edge && !self.reconnecting && self.active_shell.is_none()
+    }
+
     /// Scroll at an edge: ask for the page beyond it. Whether one was asked
     /// for (a keyboard jump then waits for it).
     pub(super) fn history_scroll(
@@ -860,12 +866,14 @@ impl SessionView {
         } else {
             self.history.invalidate()
         };
+        self.history.pending_edge = side != Side::Initial;
         self.history.status = Some(language::text(cx, "session.history.loading").into());
         cx.notify();
         self.request(command, cx, move |this, result, cx| {
             if !this.history.current(epoch) {
                 return;
             }
+            this.history.pending_edge = false;
             this.history.status = None;
             let page = result
                 .ok()
@@ -914,7 +922,18 @@ impl SessionView {
             }
             this.history_capture_anchor();
             let delta = this.history.project(side, page, &mut this.transcript);
+            let jump = this.live.jump;
             this.history_restore_anchor(delta, cx);
+            if let Some(jump) = jump
+                && this.history_scroll(
+                    jump == super::view::Jump::Start,
+                    jump == super::view::Jump::End,
+                    cx,
+                )
+            {
+                this.live.jump = Some(jump);
+                return;
+            }
             if this.history.refresh_on_return
                 && this.history.detached.is_none()
                 && !this.transcript.running

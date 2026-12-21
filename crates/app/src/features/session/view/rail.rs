@@ -86,6 +86,7 @@ impl SessionView {
     }
 
     pub(super) fn start_glide(&mut self, target: Target, cx: &mut Context<Self>) {
+        self.live.jump = None;
         self.live.glide = Some(Glide {
             target,
             started: Instant::now(),
@@ -192,6 +193,7 @@ impl SessionView {
 
     /// The thumb was grabbed at `mouse_y`.
     fn start_rail_drag(&mut self, mouse_y: f32, thumb_top: f32, cx: &mut Context<Self>) {
+        self.live.jump = None;
         self.live.glide = None;
         self.live.rail_hide = None;
         self.live.rail_scrolling = true;
