@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, RwLock};
 
+use gentle_core::theme_appearance::{ThemeAppearance, ThemeMode};
 use gentle_core::{fonts, interface_size};
 use gpui_kit::{App, Global, SharedString};
 use serde_json::Value;
@@ -661,6 +662,34 @@ pub fn read_persisted(path: &Path) -> Option<String> {
     read_theme_key(path)
 }
 
+/// The persisted Auto choice (`themeMode`, `themeLight`, `themeDark`); a
+/// missing or unreadable file is Manual with the default pair.
+pub fn read_appearance(path: &Path) -> ThemeAppearance {
+    read_settings(path)
+        .map(|settings| ThemeAppearance::from_settings(&settings))
+        .unwrap_or_default()
+}
+
+/// Set `themeMode`, `themeLight` and `themeDark` in the app's settings file,
+/// keeping every other key.
+pub fn write_appearance(path: &Path, appearance: &ThemeAppearance) -> std::io::Result<()> {
+    let entries = appearance.to_entries();
+    write_keys(
+        path,
+        entries
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.clone())),
+    )
+}
+
+/// Whether the system (or the window) is in its dark appearance.
+pub fn is_dark(appearance: gpui_kit::WindowAppearance) -> bool {
+    matches!(
+        appearance,
+        gpui_kit::WindowAppearance::Dark | gpui_kit::WindowAppearance::VibrantDark
+    )
+}
+
 /// The persisted Appearance sliders. Each key is read on its own and
 /// clamped to 0–1; a missing or unreadable one (a settings file from
 /// before the slider existed) takes its default.
@@ -1022,6 +1051,10 @@ pub struct Themes {
     pub interface_size: u16,
     /// The fonts in use: only families that are installed.
     pub fonts: Fonts,
+    /// Manual or Auto, and the light and dark themes Auto switches between.
+    pub appearance: ThemeAppearance,
+    /// Whether the system was dark when last seen.
+    pub system_dark: bool,
 }
 
 /// The effective font choices; `None` is the default of each surface.
@@ -1128,6 +1161,12 @@ pub fn init(cx: &mut App) {
         }
     }
     let pi = read_pi_setting(&agent);
+    let appearance = store.as_deref().map(read_appearance).unwrap_or_default();
+    let system_dark = is_dark(cx.window_appearance());
+    // In Auto the theme for the system's appearance stands in for the pick.
+    let persisted = appearance
+        .wanted(persisted.as_deref(), system_dark)
+        .map(str::to_string);
     let catalog = load_catalog(Vec::new(), read_user_themes(&agent));
     let active = pick_default(&catalog, persisted.as_deref(), pi.as_deref());
     install(&catalog[active], glass);
@@ -1137,6 +1176,8 @@ pub fn init(cx: &mut App) {
         glass,
         interface_size,
         fonts: chosen,
+        appearance,
+        system_dark,
     });
     ui::apply_theme(cx);
     backdrop::init(cx);
@@ -1230,6 +1271,7 @@ fn replace_user_themes(user: Vec<Theme>, cx: &mut App) {
     let before = themes.active_theme().clone();
     let (glass, interface_size) = (themes.glass, themes.interface_size);
     let chosen = themes.fonts.clone();
+    let (appearance, system_dark) = (themes.appearance.clone(), themes.system_dark);
     let gentle: Vec<Theme> = themes
         .catalog
         .iter()
@@ -1251,6 +1293,8 @@ fn replace_user_themes(user: Vec<Theme>, cx: &mut App) {
         glass,
         interface_size,
         fonts: chosen,
+        appearance,
+        system_dark,
     });
     if changed {
         ui::apply_theme(cx);
@@ -1314,6 +1358,7 @@ fn merge_gentle(gentle: Vec<Theme>, persisted: Option<String>, pi: Option<String
     let before = themes.active_theme().clone();
     let (glass, interface_size) = (themes.glass, themes.interface_size);
     let chosen = themes.fonts.clone();
+    let (appearance, system_dark) = (themes.appearance.clone(), themes.system_dark);
     let explicit =
         themes.active != pick_default(&themes.catalog, persisted.as_deref(), pi.as_deref());
     let user: Vec<Theme> = themes
@@ -1343,6 +1388,8 @@ fn merge_gentle(gentle: Vec<Theme>, persisted: Option<String>, pi: Option<String
         glass,
         interface_size,
         fonts: chosen,
+        appearance,
+        system_dark,
     });
     if changed {
         ui::apply_theme(cx);
@@ -1350,8 +1397,8 @@ fn merge_gentle(gentle: Vec<Theme>, persisted: Option<String>, pi: Option<String
     cx.refresh_windows();
 }
 
-/// Apply the catalog theme at `index` everywhere and persist the choice.
-pub fn select(index: usize, cx: &mut App) {
+/// Apply the catalog theme at `index` everywhere, without persisting it.
+fn show(index: usize, cx: &mut App) {
     let themes = cx.global_mut::<Themes>();
     let Some(theme) = themes.catalog.get(index).cloned() else {
         return;
@@ -1361,6 +1408,52 @@ pub fn select(index: usize, cx: &mut App) {
     install(&theme, glass);
     ui::apply_theme(cx);
     cx.refresh_windows();
+}
+
+/// Show the catalog theme called `name`, if there is one and it isn't
+/// already showing.
+fn show_named(name: &str, cx: &mut App) {
+    let themes = cx.global::<Themes>();
+    let Some(index) = themes.catalog.iter().position(|t| same_name(&t.name, name)) else {
+        return;
+    };
+    if index != themes.active {
+        show(index, cx);
+    }
+}
+
+/// Persist the Auto choice in the background.
+fn persist_appearance(appearance: ThemeAppearance, cx: &mut App) {
+    if let Some(path) = store_path() {
+        cx.background_executor()
+            .spawn(async move {
+                let _ = write_appearance(&path, &appearance);
+            })
+            .detach();
+    }
+}
+
+/// The user picked the catalog theme at `index`. In Manual it applies and
+/// becomes the saved `theme`. In Auto it becomes the light or dark theme (by
+/// its own brightness) and applies only when that matches the system now.
+pub fn select(index: usize, cx: &mut App) {
+    let themes = cx.global_mut::<Themes>();
+    let Some(theme) = themes.catalog.get(index).cloned() else {
+        return;
+    };
+    if themes.appearance.mode == ThemeMode::Auto {
+        themes.appearance.assign(&theme.name, theme.light);
+        let appearance = themes.appearance.clone();
+        let shows_now = theme.light != themes.system_dark;
+        if shows_now {
+            show(index, cx);
+        } else {
+            cx.refresh_windows();
+        }
+        persist_appearance(appearance, cx);
+        return;
+    }
+    show(index, cx);
     if let Some(path) = store_path() {
         let name = theme.name.clone();
         cx.background_executor()
@@ -1368,6 +1461,48 @@ pub fn select(index: usize, cx: &mut App) {
                 let _ = write_persisted(&path, &name);
             })
             .detach();
+    }
+}
+
+/// Switch between Manual and Auto. Auto shows the theme for the system's
+/// appearance; Manual keeps the theme showing and saves it as the pick.
+pub fn set_mode(mode: ThemeMode, cx: &mut App) {
+    let themes = cx.global_mut::<Themes>();
+    if themes.appearance.mode == mode {
+        return;
+    }
+    themes.appearance.mode = mode;
+    let appearance = themes.appearance.clone();
+    let system_dark = themes.system_dark;
+    let current = themes.active_theme().name.clone();
+    match mode {
+        ThemeMode::Auto => show_named(appearance.for_appearance(system_dark), cx),
+        ThemeMode::Manual => {
+            if let Some(path) = store_path() {
+                cx.background_executor()
+                    .spawn(async move {
+                        let _ = write_persisted(&path, &current);
+                    })
+                    .detach();
+            }
+        }
+    }
+    cx.refresh_windows();
+    persist_appearance(appearance, cx);
+}
+
+/// The system's light/dark appearance changed (or was read again): in Auto,
+/// show the theme for it. Nothing is written, so the saved pick stays.
+pub fn follow_system(appearance: gpui_kit::WindowAppearance, cx: &mut App) {
+    let dark = is_dark(appearance);
+    let themes = cx.global_mut::<Themes>();
+    if themes.system_dark == dark {
+        return;
+    }
+    themes.system_dark = dark;
+    if themes.appearance.mode == ThemeMode::Auto {
+        let name = themes.appearance.for_appearance(dark).to_string();
+        show_named(&name, cx);
     }
 }
 
@@ -1700,6 +1835,53 @@ mod tests {
             19
         );
         assert!(catalog.iter().filter(|t| t.light).count() >= 2);
+    }
+
+    #[test]
+    fn auto_choice_persists_beside_the_manual_pick() {
+        let dir = scratch("appearance");
+        let path = dir.join("settings.json");
+        // No file: Manual with the default pair.
+        assert_eq!(read_appearance(&path), ThemeAppearance::default());
+        std::fs::write(&path, r#"{"keep": 1, "theme": "Nord"}"#).unwrap();
+        let auto = ThemeAppearance {
+            mode: ThemeMode::Auto,
+            light: "Catppuccin Latte".into(),
+            dark: "Dracula".into(),
+        };
+        write_appearance(&path, &auto).unwrap();
+        assert_eq!(read_appearance(&path), auto);
+        // The manual pick and other keys survive.
+        assert_eq!(read_persisted(&path).as_deref(), Some("Nord"));
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["keep"], 1);
+        // An unreadable file is left alone rather than replaced.
+        std::fs::write(&path, "{not json").unwrap();
+        assert!(write_appearance(&path, &auto).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not json");
+        assert_eq!(read_appearance(&path), ThemeAppearance::default());
+    }
+
+    #[test]
+    fn auto_picks_the_theme_for_the_system_at_startup() {
+        let catalog = load_catalog(Vec::new(), Vec::new());
+        let auto = ThemeAppearance {
+            mode: ThemeMode::Auto,
+            ..ThemeAppearance::default()
+        };
+        let name = |dark: bool| {
+            let wanted = auto.wanted(Some("Nord"), dark);
+            catalog[pick_default(&catalog, wanted, None)].name.clone()
+        };
+        assert_eq!(name(true), "Gentleman-Sexy");
+        assert_eq!(name(false), "GitHub Light");
+        // Both defaults exist in the built-in catalog with the right brightness.
+        for (theme, light) in [("GitHub Light", true), ("Gentleman-Sexy", false)] {
+            let found = catalog.iter().find(|t| t.name == theme).unwrap();
+            assert_eq!(found.light, light, "{theme}");
+        }
+        assert!(is_dark(gpui_kit::WindowAppearance::VibrantDark));
+        assert!(!is_dark(gpui_kit::WindowAppearance::VibrantLight));
     }
 
     #[test]
