@@ -33,7 +33,8 @@ static SAVED: RwLock<Option<Backend>> = RwLock::new(None);
 ///
 /// Lock order, never the reverse: [`SYNCING`] → an [`engram`] plan's probe
 /// → a [`SHELLS`] key's probe → a [`PATHS`] key's probe (`own_shell` reads
-/// `login_path` before its probe, which then asks with that PATH). [`SYNCED`], [`HOMES_OF`], each
+/// `login_path` inside its probe, so a forget meanwhile leaves its answer
+/// unkept). [`SYNCED`], [`HOMES_OF`], each
 /// cache's kept answers and its map of per-key probe locks are only held
 /// briefly, with nothing taken inside them but `pi_rpc`'s homes inside
 /// [`HOMES_OF`].
@@ -156,26 +157,30 @@ static SHELLS: LazyLock<Probed<Backend, Option<String>>> = LazyLock::new(Probed:
 /// Where `gentle-shell` is in `choice`, asked once per backend for tab
 /// starts and Settings ([`forget_paths`] asks again) ([`own_shell_in`]).
 pub fn own_shell(choice: &Backend) -> Option<String> {
-    own_shell_in(&SHELLS, choice, login_path(choice), |path| {
-        shell_path_with(choice, path)
-    })
+    own_shell_in(
+        &SHELLS,
+        choice,
+        || login_path(choice),
+        |path| shell_path_with(choice, path),
+    )
 }
 
-/// [`own_shell`] through `cache`, with `choice`'s login PATH `path` and
-/// `lookup` finding `gentle-shell` with a PATH (`None`: the backend's
+/// [`own_shell`] through `cache`, with `path` asking `choice`'s login PATH
+/// and `lookup` finding `gentle-shell` with a PATH (`None`: the backend's
 /// default one). Only the login PATH's answer is kept: with that PATH
 /// unknown (a distro still booting, a probe that timed out) the default
-/// PATH's answer, which may differ, serves this call alone.
+/// PATH's answer, which may differ, serves this call alone. The PATH is
+/// asked inside `cache`'s probe, so a forget after it was read (an
+/// installation recheck, [`forget_paths`]) leaves that answer unkept.
 fn own_shell_in(
     cache: &Probed<Backend, Option<String>>,
     choice: &Backend,
-    path: Option<String>,
-    lookup: impl FnOnce(Option<&str>) -> Option<String>,
+    path: impl FnOnce() -> Option<String>,
+    lookup: impl Fn(Option<&str>) -> Option<String>,
 ) -> Option<String> {
-    match path {
-        Some(path) => cache.get_or_probe(choice, || lookup(Some(&path))),
-        None => lookup(None),
-    }
+    cache
+        .get_or_probe_or(choice, || path().map(|path| lookup(Some(&path))).ok_or(()))
+        .unwrap_or_else(|()| lookup(None))
 }
 
 /// A file the app gives every agent (its instructions, its extensions),
@@ -1026,8 +1031,15 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> Probed<K, V> {
     /// `key`'s kept answer, else `probe`'s (kept). Blocking only while
     /// another caller probes the same key.
     fn get_or_probe(&self, key: &K, probe: impl FnOnce() -> V) -> V {
+        self.get_or_probe_or(key, || Ok::<V, std::convert::Infallible>(probe()))
+            .unwrap_or_else(|never| match never {})
+    }
+
+    /// [`Probed::get_or_probe`] for a probe that may decline (`Err`): that
+    /// outcome is passed on and nothing is kept.
+    fn get_or_probe_or<E>(&self, key: &K, probe: impl FnOnce() -> Result<V, E>) -> Result<V, E> {
         if let Some(known) = self.known().get(key) {
-            return known.clone();
+            return Ok(known.clone());
         }
         let slot = self
             .probing
@@ -1038,15 +1050,15 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> Probed<K, V> {
             .clone();
         let _one = slot.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(known) = self.known().get(key) {
-            return known.clone();
+            return Ok(known.clone());
         }
         let generation = self.generation.load(Ordering::SeqCst);
-        let found = probe();
+        let found = probe()?;
         let mut known = self.known();
         if self.generation.load(Ordering::SeqCst) == generation {
             known.insert(key.clone(), found.clone());
         }
-        found
+        Ok(found)
     }
 
     /// [`Probed::get_or_probe`] for a probe that may not know (`None`: it
@@ -1341,21 +1353,84 @@ mod tests {
         };
         let windows = "/mnt/c/npm/gentle-shell".to_string();
         let own = "/home/me/.local/bin/gentle-shell".to_string();
-        let found = own_shell_in(&cache, &wsl, None, |path| {
-            assert_eq!(path, None);
-            Some(windows.clone())
-        });
+        let found = own_shell_in(
+            &cache,
+            &wsl,
+            || None,
+            |path| {
+                assert_eq!(path, None);
+                Some(windows.clone())
+            },
+        );
         assert_eq!(found.as_deref(), Some(windows.as_str()));
-        let found = own_shell_in(&cache, &wsl, Some("/usr/bin".into()), |path| {
-            assert_eq!(path, Some("/usr/bin"));
-            Some(own.clone())
-        });
+        let found = own_shell_in(
+            &cache,
+            &wsl,
+            || Some("/usr/bin".into()),
+            |path| {
+                assert_eq!(path, Some("/usr/bin"));
+                Some(own.clone())
+            },
+        );
         assert_eq!(found.as_deref(), Some(own.as_str()));
         // The login PATH's answer is kept.
-        let found = own_shell_in(&cache, &wsl, Some("/usr/bin".into()), |_| {
-            panic!("asked again")
-        });
+        let found = own_shell_in(
+            &cache,
+            &wsl,
+            || Some("/usr/bin".into()),
+            |_| panic!("asked again"),
+        );
         assert_eq!(found.as_deref(), Some(own.as_str()));
+    }
+
+    /// S29: a lookup made with a login PATH read before the cache was
+    /// forgotten (an installation recheck, [`forget_paths`]) is returned to
+    /// its caller but never kept: the next call looks `gentle-shell` up again.
+    #[test]
+    fn a_shell_found_with_a_path_read_before_a_forget_is_not_kept() {
+        let cache: Probed<Backend, Option<String>> = Probed::new();
+        let wsl = Backend::Wsl {
+            distro: "Ubuntu".into(),
+        };
+        let stale = "/mnt/c/npm/gentle-shell".to_string();
+        let fresh = "/home/me/.local/bin/gentle-shell".to_string();
+        // The login PATH is read, then an installation recheck forgets the
+        // cache before the lookup with that PATH comes back.
+        let found = own_shell_in(
+            &cache,
+            &wsl,
+            || {
+                let path = Some("/old".to_string());
+                cache.forget();
+                path
+            },
+            |path| {
+                assert_eq!(path, Some("/old"));
+                Some(stale.clone())
+            },
+        );
+        assert_eq!(found.as_deref(), Some(stale.as_str()));
+        let asked = AtomicUsize::new(0);
+        let found = own_shell_in(
+            &cache,
+            &wsl,
+            || Some("/new".into()),
+            |path| {
+                asked.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(path, Some("/new"));
+                Some(fresh.clone())
+            },
+        );
+        assert_eq!(found.as_deref(), Some(fresh.as_str()));
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        // The fresh answer is kept.
+        let found = own_shell_in(
+            &cache,
+            &wsl,
+            || Some("/new".into()),
+            |_| panic!("asked again"),
+        );
+        assert_eq!(found.as_deref(), Some(fresh.as_str()));
     }
 
     /// A folder without a home of its own lists from the app's home with that
