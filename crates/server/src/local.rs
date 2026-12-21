@@ -488,15 +488,27 @@ mod tests {
         });
 
         started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let probes_before_binds = probes.load(Ordering::Relaxed);
         for _ in 0..10 {
             let listener =
                 Listener::bind(&paths).expect("transient lock_held probes must not abort bind");
+            if probes.load(Ordering::Relaxed) == probes_before_binds {
+                let wait_until = std::time::Instant::now() + Duration::from_secs(2);
+                while probes.load(Ordering::Relaxed) == probes_before_binds
+                    && std::time::Instant::now() < wait_until
+                {
+                    std::thread::yield_now();
+                }
+            }
             drop(listener);
         }
 
         stop.store(true, Ordering::Relaxed);
         poller.join().unwrap();
-        assert!(probes.load(Ordering::Relaxed) > 0);
+        assert!(
+            probes.load(Ordering::Relaxed) > probes_before_binds,
+            "poller must advance during the bind phase"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
