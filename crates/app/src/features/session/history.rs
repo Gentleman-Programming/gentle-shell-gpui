@@ -628,7 +628,14 @@ impl SessionView {
         }
     }
 
-    pub(super) fn history_scroll(&mut self, top: bool, bottom: bool, cx: &mut Context<Self>) {
+    /// Scroll at an edge: ask for the page beyond it. Whether one was asked
+    /// for (a keyboard jump then waits for it).
+    pub(super) fn history_scroll(
+        &mut self,
+        top: bool,
+        bottom: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let failed = self.history.retry.as_ref().map(|(side, _)| *side);
         if self.history.refreshing
             || (self.history.status.is_some() && failed.is_none())
@@ -636,27 +643,24 @@ impl SessionView {
             || self.reconnecting
             || self.active_shell.is_some()
         {
-            return;
+            return false;
         }
         if top && failed != Some(Side::Before) && self.fetch_edge(Side::Before, cx) {
-            return;
+            return true;
         }
-        if bottom && failed != Some(Side::After) {
-            self.fetch_edge(Side::After, cx);
-        }
+        bottom && failed != Some(Side::After) && self.fetch_edge(Side::After, cx)
     }
 
     fn fetch_edge(&mut self, side: Side, cx: &mut Context<Self>) -> bool {
         let Some(fetch) = self.history.edge(side).and_then(|page| page.request(side)) else {
             return false;
         };
-        self.fetch_history(side, fetch, cx);
-        true
+        self.fetch_history(side, fetch, cx)
     }
 
-    fn fetch_history(&mut self, side: Side, fetch: Fetch, cx: &mut Context<Self>) {
+    fn fetch_history(&mut self, side: Side, fetch: Fetch, cx: &mut Context<Self>) -> bool {
         if !matches!(self.link(), Some(Link::Remote(_))) {
-            return;
+            return false;
         }
         let command = match &fetch {
             Fetch::Page(cursor) => json!({"type":"get_history_page","cursor":cursor}),
@@ -689,6 +693,7 @@ impl SessionView {
                     Fetch::Chunk(page, offset) => page.clone().fill(&data, *offset),
                 });
             if checkpoint {
+                this.live.jump = None;
                 this.history.finish_refresh(epoch);
                 if let Fetch::Chunk(candidate, _) = &fetch
                     && !this.history.stale_checkpoint(Some(candidate))
@@ -706,6 +711,7 @@ impl SessionView {
             let Some(page) = page else {
                 this.history.status = Some(language::text(cx, "session.history.retry").into());
                 this.history.retry = Some((side, fetch));
+                this.live.jump = None;
                 return;
             };
             if matches!(fetch, Fetch::Page(_))
@@ -730,5 +736,6 @@ impl SessionView {
                 this.bound_live_history(cx);
             }
         });
+        true
     }
 }

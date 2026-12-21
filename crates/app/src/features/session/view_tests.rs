@@ -8765,6 +8765,60 @@ fn a_path_keeps_its_menu_over_an_answer_selection(cx: &mut TestAppContext) {
 /// Paging replaces the projection, not the list. Keep the same message at
 /// the same pixel through a prepend and a front eviction, including when
 /// the reader moved after the request was sent.
+/// A keyboard jump that waited for a page of the conversation lands once
+/// the page is in: the start at the first row, the end at the latest output,
+/// where the viewport would otherwise keep the row it showed.
+#[gpui::test]
+fn a_pending_keyboard_jump_lands_when_its_page_is_in(cx: &mut TestAppContext) {
+    use super::view::Jump;
+    let (view, cx) = tab(cx);
+    let item = |text: String| gentle_core::transcript::Item::User {
+        text,
+        images: Vec::new(),
+    };
+    let page = |name: &str| {
+        (0..40)
+            .map(|n| item(format!("{name} {n}\n\n\n\n")))
+            .collect::<Vec<_>>()
+    };
+    view.update(cx, |view, cx| {
+        view.transcript.items = page("shown");
+        view.sync_view(cx);
+    });
+    cx.run_until_parked();
+
+    view.update(cx, |view, cx| {
+        view.live.jump = Some(Jump::Start);
+        view.history_capture_anchor();
+        let mut items = page("older");
+        items.append(&mut view.transcript.items);
+        view.transcript.items = items;
+        view.history_restore_anchor(40, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |view, _| view.list.state().logical_scroll_top().item_ix),
+        0,
+        "the start lands at the first row of the older page"
+    );
+    assert!(
+        view.read_with(cx, |view, _| view.live.jump.is_none()),
+        "the jump is spent"
+    );
+
+    view.update(cx, |view, cx| {
+        view.live.jump = Some(Jump::End);
+        view.history_capture_anchor();
+        view.transcript.items.extend(page("newer"));
+        view.history_restore_anchor(0, cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        view.read_with(cx, |view, _| view.list.at_bottom()),
+        "the end lands at the latest output"
+    );
+}
+
 #[gpui::test]
 fn history_viewport_keeps_the_scrolled_message_across_pages(cx: &mut TestAppContext) {
     let (view, cx) = tab(cx);

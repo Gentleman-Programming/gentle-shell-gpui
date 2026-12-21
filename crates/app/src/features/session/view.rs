@@ -72,6 +72,16 @@ thread_local! {
 // Keys into `SessionView::expanded`: one per foldable region.
 const OUTPUT: usize = 0;
 const INPUT: usize = 1;
+/// Where a keyboard jump waits for a page of the conversation: the page's
+/// rows are laid out again with the viewport kept in place, then the jump
+/// lands. One page a press: the rest is another press.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+
+pub(in crate::features::session) enum Jump {
+    Start,
+    End,
+}
+
 const THINKING: usize = 2;
 /// The whole step: a finished tool (or helper) row folds to its quiet line.
 const STEP: usize = 3;
@@ -270,7 +280,14 @@ impl SessionView {
             .into_iter()
             .filter_map(|(ix, block, part)| retained(ix).map(|ix| (ix, block, part)))
             .collect();
-        if let Some(mut top) = self.list.history_anchor.take() {
+        // A keyboard jump that waited for this page lands here; otherwise
+        // the viewport keeps the row it showed. The anchor goes either way,
+        // or the next render would reset the list to it.
+        let anchor = self.list.history_anchor.take();
+        let jump = self.live.jump.take();
+        if let Some(mut top) = anchor
+            && jump.is_none()
+        {
             if let Some(ix) = retained(top.item_ix - 1) {
                 top.item_ix = ix + 1;
             } else {
@@ -278,6 +295,15 @@ impl SessionView {
                 top.offset_in_item = px(0.);
             }
             self.list.state().scroll_to(top);
+        }
+        // Row 0 is the list's header, above the first line.
+        if jump == Some(Jump::Start) {
+            self.list.state().scroll_to(ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            });
+        } else if jump == Some(Jump::End) {
+            self.list.scroll_to_end();
         }
         cx.notify();
     }
@@ -1057,32 +1083,31 @@ impl SessionView {
             cx.propagate();
             return;
         }
-        // Each block with whether it is live: a live thought reads along and
-        // a finished one folds, so one is open when its liveness and its
-        // key disagree (see the block's row).
+        // Each thought with whether it is live, as its row decides: shown
+        // when it has text, live while it streams at the end of a streaming
+        // answer. A live thought reads along and a finished one folds, so one
+        // is open when its liveness and its key disagree (see the block's row).
         let blocks: Vec<(usize, usize, bool)> = self
             .transcript
             .items
             .iter()
             .enumerate()
             .filter_map(|(ix, item)| match item {
-                Item::Assistant { blocks, .. } => Some((ix, blocks)),
+                Item::Assistant {
+                    blocks, streaming, ..
+                } => Some((ix, blocks, *streaming)),
                 _ => None,
             })
-            .flat_map(|(ix, blocks)| {
+            .flat_map(|(ix, blocks, streaming)| {
                 blocks
                     .iter()
                     .enumerate()
-                    .filter_map(move |(block_ix, block)| {
-                        matches!(block, Block::Thinking(_)).then_some((ix, block_ix))
+                    .filter_map(move |(block_ix, block)| match block {
+                        Block::Thinking(text) if !text.trim().is_empty() => {
+                            Some((ix, block_ix, streaming && block_ix + 1 == blocks.len()))
+                        }
+                        _ => None,
                     })
-            })
-            .map(|(ix, block_ix)| {
-                (
-                    ix,
-                    block_ix,
-                    self.live.thinking.contains_key(&(ix, block_ix)),
-                )
             })
             .collect();
         let Some(&(first, _, _)) = blocks.first() else {
