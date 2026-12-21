@@ -416,6 +416,12 @@ struct MachineState {
     generation: u64,
     /// The last completed flight's result, by generation.
     flight: Option<(u64, Result<Machine, String>)>,
+    /// Callers that entered the wait for a flight, this build only:
+    /// incremented under the lock at wait entry so tests can confirm
+    /// callers are waiting (not merely started) before releasing a
+    /// blocked provider. Unused outside `cfg(test)`.
+    #[cfg(test)]
+    waiters: usize,
 }
 
 /// Completes the in-flight machine read on drop if the reader panics
@@ -484,7 +490,14 @@ impl Auth {
             }
             if state.in_flight {
                 let generation = state.generation;
+                #[cfg(test)]
+                let mut counted = false;
                 while state.in_flight && state.generation == generation {
+                    #[cfg(test)]
+                    if !counted {
+                        state.waiters += 1;
+                        counted = true;
+                    }
                     state = self.machine_done.wait(state).unwrap();
                 }
                 if let Some((flight_generation, result)) = &state.flight
@@ -1629,28 +1642,24 @@ mod tests {
         assert_eq!(reads.get(), 3);
     }
 
-    /// Latch for the flight tests: each caller counts itself in just
-    /// before calling `machine_at`; the flight's provider blocks until
-    /// the test has seen every expected caller join the flight, then
-    /// opens — no elapsed-time confirmation.
-    struct FlightLatch {
-        joined: std::sync::atomic::AtomicUsize,
+    /// Release latch for the flight tests: the flight's provider blocks
+    /// on it until the test has observed (inside `machine_at`, via the
+    /// `waiters` count taken under the machine lock at wait entry)
+    /// that every expected caller is waiting on the flight, then opens
+    /// it. A caller descheduled before entering `machine_at` is never
+    /// counted, so the provider cannot complete before all expected
+    /// callers are waiting — no residual pre-entry window, no sleeps.
+    struct ReleaseLatch {
         open: Mutex<bool>,
         cv: Condvar,
     }
 
-    impl FlightLatch {
+    impl ReleaseLatch {
         fn new() -> Arc<Self> {
             Arc::new(Self {
-                joined: std::sync::atomic::AtomicUsize::new(0),
                 open: Mutex::new(false),
                 cv: Condvar::new(),
             })
-        }
-
-        fn join(&self) {
-            self.joined
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
 
         fn wait_open(&self) {
@@ -1660,15 +1669,22 @@ mod tests {
             }
         }
 
-        fn await_joined(&self, count: usize) {
-            while self.joined.load(std::sync::atomic::Ordering::SeqCst) < count {
-                std::thread::yield_now();
-            }
-        }
-
         fn release(&self) {
             *self.open.lock().unwrap() = true;
             self.cv.notify_all();
+        }
+    }
+
+    /// Until `expected` callers are counted waiting on `auth`'s flight
+    /// (bounded: fails the test instead of hanging it).
+    fn await_waiting(auth: &Auth, expected: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while auth.machine.lock().unwrap().waiters < expected {
+            assert!(
+                Instant::now() < deadline,
+                "callers never joined the flight wait"
+            );
+            std::thread::yield_now();
         }
     }
 
@@ -1683,14 +1699,13 @@ mod tests {
         });
         let start = Instant::now();
         let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let latch = FlightLatch::new();
+        let latch = ReleaseLatch::new();
         let handles: Vec<_> = (0..8)
             .map(|_| {
                 let auth = Arc::clone(&auth);
                 let reads = Arc::clone(&reads);
                 let latch = Arc::clone(&latch);
                 std::thread::spawn(move || {
-                    latch.join();
                     auth.machine_at(start, move || {
                         reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         latch.wait_open();
@@ -1701,7 +1716,7 @@ mod tests {
                 })
             })
             .collect();
-        latch.await_joined(8);
+        await_waiting(&auth, 7);
         latch.release();
         for handle in handles {
             assert_eq!(handle.join().unwrap(), "a@x");
@@ -1720,14 +1735,13 @@ mod tests {
         });
         let start = Instant::now();
         let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let latch = FlightLatch::new();
+        let latch = ReleaseLatch::new();
         let handles: Vec<_> = (0..8)
             .map(|_| {
                 let auth = Arc::clone(&auth);
                 let reads = Arc::clone(&reads);
                 let latch = Arc::clone(&latch);
                 std::thread::spawn(move || {
-                    latch.join();
                     auth.machine_at(start, move || {
                         reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         latch.wait_open();
@@ -1738,7 +1752,7 @@ mod tests {
                 })
             })
             .collect();
-        latch.await_joined(8);
+        await_waiting(&auth, 7);
         latch.release();
         // Every waiter of the flight shares its unresolved result; the
         // provider ran once, not once per waiter (each holding a slot).
@@ -1768,14 +1782,13 @@ mod tests {
         });
         let start = Instant::now();
         let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let latch = FlightLatch::new();
+        let latch = ReleaseLatch::new();
         let handles: Vec<_> = (0..8)
             .map(|_| {
                 let auth = Arc::clone(&auth);
                 let reads = Arc::clone(&reads);
                 let latch = Arc::clone(&latch);
                 std::thread::spawn(move || {
-                    latch.join();
                     auth.machine_at(start, move || {
                         reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         latch.wait_open();
@@ -1784,7 +1797,7 @@ mod tests {
                 })
             })
             .collect();
-        latch.await_joined(8);
+        await_waiting(&auth, 7);
         latch.release();
         for handle in handles {
             assert!(handle.join().unwrap().is_err());
@@ -1808,7 +1821,7 @@ mod tests {
             push: None,
         });
         let start = Instant::now();
-        let latch = FlightLatch::new();
+        let latch = ReleaseLatch::new();
         let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let leader = {
             let auth = Arc::clone(&auth);
@@ -1825,10 +1838,8 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         for _ in 0..3 {
             let auth = Arc::clone(&auth);
-            let latch = Arc::clone(&latch);
             let tx = tx.clone();
             std::thread::spawn(move || {
-                latch.join();
                 let _ = tx.send(auth.machine_at(start, || machine("a@x", true)));
             });
         }
@@ -1836,7 +1847,7 @@ mod tests {
         while entered.load(std::sync::atomic::Ordering::SeqCst) == 0 {
             std::thread::yield_now();
         }
-        latch.await_joined(3);
+        await_waiting(&auth, 3);
         latch.release();
         for _ in 0..3 {
             let result = rx
