@@ -468,6 +468,20 @@ pub fn rebind_keys(cx: &mut App) {
     bind_keys_from(user, cx);
 }
 
+/// The default keymap with the floating terminal's toggle kept inside a
+/// terminal pane, which otherwise sends every app shortcut to its shell. A
+/// `keymap.json` entry does this for the user; tests that toggle the floating
+/// terminal from a terminal bind the same entry.
+#[cfg(test)]
+pub(crate) fn bind_keys_keeping_the_floating_terminal(cx: &mut App) {
+    bind_keys_from(
+        keymap::parse(
+            r#"{"bindings":[{"keys":"ctrl-`","action":"gentle::ToggleFloatingTerminal"}]}"#,
+        ),
+        cx,
+    );
+}
+
 /// [`bind_keys`] with the user's keymap given, so tests don't need the file.
 pub(crate) fn bind_keys_from(user: keymap::Keymap, cx: &mut App) -> Vec<String> {
     if cx.has_global::<Foreign>() {
@@ -495,7 +509,7 @@ pub(crate) fn bind_keys_from(user: keymap::Keymap, cx: &mut App) -> Vec<String> 
     files::bind_keys(cx);
     workspace::sidebars::bind_keys(cx);
     crate::features::canvas::bind_keys(cx);
-    crate::features::terminal::bind_keys(cx);
+    messages.extend(crate::features::terminal::bind_keys(cx));
     // Defaults with no context: a user entry in a context never beats these.
     let globals: Vec<String> = cx
         .key_bindings()
@@ -630,7 +644,7 @@ fn user_binding(entry: &keymap::Binding, cx: &App) -> Result<KeyBinding, String>
 
 /// A `KeybindingKeystroke` as the binding string the keymap file is written
 /// in (modifiers in the keymap's order, then the key).
-fn keystroke_string(stroke: &gpui_kit::KeybindingKeystroke) -> String {
+pub(crate) fn keystroke_string(stroke: &gpui_kit::KeybindingKeystroke) -> String {
     stroke_string(stroke.inner())
 }
 
@@ -1428,6 +1442,8 @@ mod tests {
                         .collect::<Vec<_>>()
                         == ["ctrl-space", "shift-b"]
                 })
+                // The terminal covers it with a no-op of the same keys.
+                .filter(|b| !b.action().as_any().is::<gpui_kit::NoAction>())
                 .count();
             let (route, pending) = keymap.bindings_for_input(
                 &compact,
@@ -1439,10 +1455,9 @@ mod tests {
             let runs: Vec<String> = route.iter().map(|b| b.action().name().into()).collect();
             (bound, runs, pending)
         });
-        assert_eq!(
-            (bound, runs, pending),
-            (1, vec!["gentle::ToggleCompactSidebar".to_string()], false)
-        );
+        // One binding; in a focused terminal the pane's no-op of the same keys
+        // takes it, so nothing runs there.
+        assert_eq!((bound, runs, pending), (1, Vec::<String>::new(), false));
 
         let user = keymap::parse(
             r#"{"bindings":[{"keys":"ctrl-alt-b","action":"gentle::ToggleCompactSidebar"}]}"#,
@@ -1600,8 +1615,9 @@ mod tests {
                     (names, pending)
                 });
                 assert!(!pending, "{keys} waits for more keys");
-                let kept = in_terminal && !mac && keys.starts_with("alt-");
-                let want: &[String] = if kept {
+                // A focused terminal sends every app shortcut, sequences
+                // included, to its shell.
+                let want: &[String] = if in_terminal {
                     &[]
                 } else {
                     std::slice::from_ref(action)

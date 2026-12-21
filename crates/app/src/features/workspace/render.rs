@@ -466,10 +466,13 @@ impl Render for Workspace {
             // of its own (`show_overlay`) need the root to own the keyboard: a
             // pane's own focusable elements take it in every other state, and
             // an unconditional grab here would steal focus from a pane when
-            // the pointer hits blank chrome.
-            .when(self.tab().is_none() || self.overlay.is_some(), |root| {
-                root.track_focus(&self.focus)
-            })
+            // the pointer hits blank chrome. The handle is also tracked while
+            // it already has the keyboard (a key must reach this element and
+            // its key context then), without taking the keyboard anew.
+            .when(
+                self.tab().is_none() || self.overlay.is_some() || self.focus.is_focused(window),
+                |root| root.track_focus(&self.focus),
+            )
             // A click in a web page (a device, the browser card) takes the
             // keyboard away from GPUI; any click that reaches GPUI takes it back.
             .capture_any_mouse_down(|_, window, _| {
@@ -589,9 +592,16 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::behind_screen(Self::on_exit_pane_mode)))
             .key_context(if self.pane_mode {
                 "GentleWorkspace pane_mode"
+            } else if self.terminal_owns_keys() {
+                // The active pane's shell owns every key, here too: the
+                // terminal's cover of the app's shortcuts is true in it.
+                "GentleWorkspace terminal_pane"
             } else {
                 "GentleWorkspace"
             })
+            // ...and a key that reaches this frame goes to that shell.
+            .on_key_down(cx.listener(Self::on_root_key_down))
+            .on_key_up(cx.listener(Self::on_root_key_up))
             // The guide parks the keyboard on its own handle. An empty
             // workspace's root keeps tracking the workspace's handle instead:
             // the choice gives the keyboard back to it and dispatches before

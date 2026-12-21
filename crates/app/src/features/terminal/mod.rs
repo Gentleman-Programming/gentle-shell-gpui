@@ -274,6 +274,9 @@ pub struct TerminalView {
     shell_due: bool,
     osc_title: Option<String>,
     exited: bool,
+    /// Every byte written to the shell, for the workspace's tests.
+    #[cfg(test)]
+    typed: RefCell<Vec<u8>>,
     geometry: Rc<RefCell<Geometry>>,
     images: Rc<RefCell<ImageStore>>,
     /// The images pasted in this pane, for the card while the pointer rests
@@ -604,9 +607,87 @@ fn mono_font() -> Font {
 
 /// Registers the terminal's key bindings from the app's defaults (like every
 /// other feature's `bind_keys`), so a keymap reload rebinds them instead of
-/// the first terminal installing them once.
-pub(crate) fn bind_keys(cx: &mut App) {
+/// the first terminal installing them once. Returns what could not be
+/// covered, one line each (see [`take_app_shortcuts`]).
+pub(crate) fn bind_keys(cx: &mut App) -> Vec<String> {
     keys::bind_keys(cx);
+    take_app_shortcuts(cx)
+}
+
+/// The program inside owns every app shortcut while a terminal has the
+/// keyboard, as in any other terminal: each binding made without a context
+/// (the leader's sequences and the floating terminal's toggle included) or
+/// for the workspace's own context is covered, for the focused terminal and
+/// for a terminal pane that owns the keys (the workspace frame has focus:
+/// `terminal_pane`), by one that runs nothing, so the key falls to
+/// [`TerminalView::on_key_down`] or to [`TerminalView::forward_key`] and goes
+/// to the shell. A `keymap.json` entry that binds those keys again is bound
+/// after these and keeps its action. Bound keys come from the keymap itself,
+/// so a later reload covers whatever it holds then. A bound key that cannot
+/// be written back as a binding string is left the app's and reported, never
+/// a crash at launch.
+fn take_app_shortcuts(cx: &mut App) -> Vec<String> {
+    use std::rc::Rc;
+
+    use gpui_kit::{KeyBinding, KeyBindingContextPredicate, NoAction};
+
+    // A binding without a context ranks at the deepest depth of the context
+    // stack, above one bound to the terminal's context alone; one bound to the
+    // workspace's context ranks where the terminal is too (the deepest
+    // context carries both). `Terminal || terminal_pane` is true only where
+    // the terminal is the deepest context, and ranks there at that same
+    // depth; bound later, it outranks them. `&& !AnyContext` is a
+    // tautology on purpose: a compound predicate is what ranks at that depth
+    // (a bare name would rank one level up).
+    let context = Rc::new(
+        KeyBindingContextPredicate::parse(&format!(
+            "({KEY_CONTEXT} || terminal_pane) && !AnyContext"
+        ))
+        .expect("the terminal's context parses"),
+    );
+    let workspace = KeyBindingContextPredicate::parse("GentleWorkspace")
+        .expect("the workspace's context parses");
+    let covered: Vec<String> = cx
+        .key_bindings()
+        .borrow()
+        .bindings()
+        .filter(|binding| {
+            binding
+                .predicate()
+                .is_none_or(|predicate| *predicate == workspace)
+        })
+        .filter(|binding| !binding.action().as_any().is::<NoAction>())
+        .map(|binding| {
+            binding
+                .keystrokes()
+                .iter()
+                .map(crate::app::keystroke_string)
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect();
+    let mut uncovered = Vec::new();
+    let nothing: Vec<KeyBinding> = covered
+        .iter()
+        .filter_map(|keys| {
+            KeyBinding::load(
+                keys,
+                Box::new(NoAction),
+                Some(context.clone()),
+                false,
+                None,
+                cx,
+            )
+            .inspect_err(|e| {
+                uncovered.push(format!(
+                    "terminal keeps the app shortcut {keys:?}: its keys could not be bound again ({e:?})"
+                ));
+            })
+            .ok()
+        })
+        .collect();
+    cx.bind_keys(nothing);
+    uncovered
 }
 
 /// Starts background maintenance for terminal panes (sweeping leftover
@@ -798,6 +879,8 @@ impl TerminalView {
             shell_due: false,
             osc_title: None,
             exited: false,
+            #[cfg(test)]
+            typed: RefCell::new(Vec::new()),
             geometry: Rc::new(RefCell::new(geometry)),
             images: Rc::new(RefCell::new(ImageStore::default())),
             pasted: Rc::new(RefCell::new(Vec::new())),
@@ -1206,6 +1289,8 @@ impl TerminalView {
         if bytes.is_empty() {
             return;
         }
+        #[cfg(test)]
+        self.typed.borrow_mut().extend_from_slice(&bytes);
         if let Some(pty) = &self.pty {
             let _ = pty.send(Msg::Input(bytes));
         } else if let Some(connection) = self
@@ -1559,22 +1644,24 @@ impl TerminalView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let app_cursor = self.term.lock().mode().contains(Mode::APP_CURSOR);
-        let bytes = keys::key_to_bytes_with(&action.0, app_cursor, self.keys_disambiguated());
-        if let Some(bytes) = bytes {
+        let (app_cursor, keyboard) = self.key_modes();
+        let bytes = keys::encode(&action.0, app_cursor, keyboard, keys::KeyPress::Down);
+        if !bytes.is_empty() {
             self.shell_key(&bytes, cx);
         }
     }
 
-    /// PR #1310, round 5: whether the program asked for its keys told apart
-    /// (`modifyOtherKeys`, or the kitty keyboard protocol's disambiguate
-    /// flag): then a Ctrl+Shift key is not its Ctrl key's control byte.
-    fn keys_disambiguated(&self) -> bool {
+    /// The modes a key is encoded for: the cursor mode, and the keyboard
+    /// flags the program asked for. PR #1310, round 5: `modifyOtherKeys`
+    /// counts as the kitty protocol's disambiguate flag, so a Ctrl+Shift or
+    /// Alt key is not its Ctrl key's control byte.
+    fn key_modes(&self) -> (bool, rio_vt::ansi::KeyboardModes) {
         let term = self.term.lock();
-        term.modify_other_keys().is_some()
-            || term
-                .keyboard_mode()
-                .contains(rio_vt::ansi::KeyboardModes::DISAMBIGUATE_ESC_CODES)
+        let mut keyboard = term.keyboard_mode();
+        if term.modify_other_keys().is_some() {
+            keyboard |= rio_vt::ansi::KeyboardModes::DISAMBIGUATE_ESC_CODES;
+        }
+        (term.mode().contains(Mode::APP_CURSOR), keyboard)
     }
 
     /// A key the shell owns, sent once. A composition in progress keeps it,
@@ -1593,27 +1680,83 @@ impl TerminalView {
         if !interrupt {
             self.drop_first_interrupt(cx);
         }
-        // Composition in progress or plain text: the input handler delivers it.
-        if self.marked.is_some()
-            || keys::is_text_input(ks)
-            || (cfg!(windows) && keys::altgr_composes(ks, event.prefer_character_input))
+        // Composition in progress: the input handler delivers it.
+        if self.marked.is_some() {
+            return;
+        }
+        let (app_cursor, keyboard) = self.key_modes();
+        // Plain text, unless the program asked for every key as escape codes:
+        // the input handler delivers it (and composes dead keys and IMEs).
+        let all_keys = keyboard.contains(rio_vt::ansi::KeyboardModes::REPORT_ALL_KEYS_AS_ESC);
+        if !all_keys
+            && (keys::is_text_input(ks)
+                || (cfg!(windows) && keys::altgr_composes(ks, event.prefer_character_input)))
         {
             return;
         }
-        let app_cursor = self.term.lock().mode().contains(Mode::APP_CURSOR);
-        let modified = self.keys_disambiguated();
-        if let Some(bytes) = keys::key_to_bytes_with(ks, app_cursor, modified) {
-            // The interrupt always reaches the shell, the closing press too.
-            let outcome = if interrupt {
-                self.press_interrupt(event.is_held, cx)
-            } else {
-                Outcome::Interrupt
-            };
-            self.input(bytes, cx);
-            cx.stop_propagation();
-            if outcome == Outcome::Close {
-                cx.emit(TerminalEvent::CloseRequested);
-            }
+        let press = if event.is_held {
+            keys::KeyPress::Repeat
+        } else {
+            keys::KeyPress::Down
+        };
+        self.send_key(
+            keys::encode(ks, app_cursor, keyboard, press),
+            interrupt,
+            event.is_held,
+            cx,
+        );
+    }
+
+    /// A key pressed while the pane owns the keyboard with the workspace's
+    /// frame focused, so neither [`Self::on_key_down`] nor the input handler
+    /// sees it: encoded like one pressed here and sent, plain text included.
+    /// Dead keys and IMEs do not compose this way (the key's character as the
+    /// platform reports it goes out), and a composition in progress or an
+    /// ended shell takes nothing.
+    pub(crate) fn forward_key(&mut self, ks: &Keystroke, held: bool, cx: &mut Context<Self>) {
+        if self.exited || self.marked.is_some() {
+            return;
+        }
+        let interrupt = keys::is_interrupt(ks);
+        if !interrupt {
+            self.drop_first_interrupt(cx);
+        }
+        let (app_cursor, keyboard) = self.key_modes();
+        let press = if held {
+            keys::KeyPress::Repeat
+        } else {
+            keys::KeyPress::Down
+        };
+        self.send_key(
+            keys::encode(ks, app_cursor, keyboard, press),
+            interrupt,
+            held,
+            cx,
+        );
+    }
+
+    /// Every byte written to the shell so far, for the workspace's tests.
+    #[cfg(test)]
+    pub(crate) fn typed(&self) -> Vec<u8> {
+        self.typed.borrow().clone()
+    }
+
+    /// Sends a key's encoded bytes to the shell. The interrupt always reaches
+    /// it, a closing press too; a key with no bytes (a bare modifier) sends
+    /// nothing and keeps the event going.
+    fn send_key(&mut self, bytes: Vec<u8>, interrupt: bool, held: bool, cx: &mut Context<Self>) {
+        if bytes.is_empty() {
+            return;
+        }
+        let outcome = if interrupt {
+            self.press_interrupt(held, cx)
+        } else {
+            Outcome::Interrupt
+        };
+        self.input(bytes, cx);
+        cx.stop_propagation();
+        if outcome == Outcome::Close {
+            cx.emit(TerminalEvent::CloseRequested);
         }
     }
 
@@ -1642,6 +1785,37 @@ impl TerminalView {
         }
         cx.notify();
         outcome
+    }
+
+    /// A release, and with event types a repeat too: told only to a program
+    /// that asked for them, in the `CSI u` form whatever the press was.
+    fn on_key_up(&mut self, event: &gpui_kit::KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.marked.is_some() || self.exited {
+            return;
+        }
+        self.release_key(&event.keystroke, cx);
+    }
+
+    /// A release: told only to a program that asked for event types, in the
+    /// `CSI u` form whatever the press was.
+    fn release_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) {
+        let (app_cursor, keyboard) = self.key_modes();
+        if !keyboard.contains(rio_vt::ansi::KeyboardModes::REPORT_EVENT_TYPES) {
+            return;
+        }
+        let bytes = keys::encode(ks, app_cursor, keyboard, keys::KeyPress::Release);
+        if !bytes.is_empty() {
+            self.input(bytes, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    /// A release forwarded from the workspace frame ([`forward_key`]).
+    pub(crate) fn forward_key_up(&mut self, ks: &Keystroke, cx: &mut Context<Self>) {
+        if self.marked.is_some() || self.exited {
+            return;
+        }
+        self.release_key(ks, cx);
     }
 
     fn grid_point(&self, position: Point<Pixels>) -> (Pos, Side) {
@@ -3232,6 +3406,7 @@ impl Render for TerminalView {
                 this.drop_paths(paths.paths(), window, cx);
             }))
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_key_up(cx.listener(Self::on_key_up))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
@@ -4800,6 +4975,37 @@ mod tests {
             }
         }
         typed
+    }
+
+    /// Every chord reaches the shell, none dropped: Alt is Meta, ⌘ and the
+    /// keys legacy encoding cannot say (F13, Ctrl with a digit) take the
+    /// `CSI u` form.
+    #[gpui::test]
+    fn every_key_reaches_the_shell(cx: &mut gpui::TestAppContext) {
+        let (host, cx, rx) = captured_pane(cx, Some(waiting_argv()), vec![]);
+        cx.update(|window, cx| {
+            let focus = host.read_with(cx, |host, cx| host.terminal.read(cx).focus_handle.clone());
+            focus.focus(window, cx);
+            let _ = window.draw(cx);
+        });
+        let _ = typed_bytes(&rx);
+        let mut wrong = Vec::new();
+        for (keys, bytes) in [
+            ("alt-b", b"\x1bb".to_vec()),
+            ("shift-alt-b", b"\x1bB".to_vec()),
+            ("ctrl-up", b"\x1b[1;5A".to_vec()),
+            ("cmd-r", b"\x1b[114;9u".to_vec()),
+            ("f13", b"\x1b[57376;1u".to_vec()),
+            ("ctrl-1", b"\x1b[49;5u".to_vec()),
+        ] {
+            let typed = typed_bytes(&rx);
+            cx.simulate_keystrokes(keys);
+            let typed = [typed, typed_bytes(&rx)].concat();
+            if typed != bytes {
+                wrong.push(format!("{keys}: {typed:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// A row dragged from the Files panel onto a local pane types its path

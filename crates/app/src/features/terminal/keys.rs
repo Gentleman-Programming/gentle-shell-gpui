@@ -1,10 +1,16 @@
-//! Keystroke → PTY byte mapping (xterm conventions).
+//! Keystroke → PTY byte mapping (xterm conventions, and the kitty keyboard
+//! protocol when the program inside asks for it).
 //!
-//! Plain printable text is delivered through the platform input handler (so
-//! dead keys and IMEs compose); everything else — named keys, Ctrl chords and
-//! Alt-as-Meta — is encoded here.
+//! Every key reaches [`encode`], which never drops one: plain printable text
+//! is delivered through the platform input handler (so dead keys and IMEs
+//! compose) unless the program asked for all keys as escape codes; named
+//! keys, Ctrl chords and Alt-as-Meta are encoded here in xterm's legacy
+//! forms; what legacy encoding cannot say (⌘ / Super chords, F13 and up,
+//! Ctrl with a digit or a non-ASCII key) and everything a program that
+//! enabled the kitty flags asked for goes out as `CSI u`.
 
 use gpui_kit::{Action, Keystroke, actions};
+use rio_vt::ansi::KeyboardModes;
 
 const ESC: u8 = 0x1b;
 
@@ -59,6 +65,16 @@ crate::app::shortcuts::define_shortcuts! {
     ("Terminal", "", "ctrl-c", gpui_kit::NoAction, Some(CONTEXT)),
 }
 
+/// A key event the terminal encodes: the press, the platform's repeat of a
+/// held key, or its release (sent only when the program asked for event
+/// types).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyPress {
+    Down,
+    Repeat,
+    Release,
+}
+
 /// Whether this keystroke is ordinary text that the platform input handler
 /// will deliver (and compose) for us.
 pub(crate) fn is_text_input(ks: &Keystroke) -> bool {
@@ -76,11 +92,16 @@ pub(crate) fn is_text_input(ks: &Keystroke) -> bool {
 }
 
 /// On macOS, Option is also the layout's compose key: Option+2 types `@` and
-/// Option+Ñ composes `~` on Spanish layouts. Treat Option as Meta only when
-/// the base key is ASCII and does not compose an ASCII character (Option+B →
-/// `∫` stays Meta-b).
+/// Option+Ñ composes `~` on Spanish layouts. Treat Option as Meta for every
+/// letter (Option+B, Option+E, Shift+Option+N go to the shell as Meta, never
+/// to a dead key), and let it compose only for the other keys, when the base
+/// key is ASCII and does not compose an ASCII character.
 fn alt_composes(ks: &Keystroke) -> bool {
     if !cfg!(target_os = "macos") || !ks.modifiers.alt {
+        return false;
+    }
+    // Every ASCII letter is Meta, dead key or not.
+    if ks.key.len() == 1 && ks.key.starts_with(|c: char| c.is_ascii_alphabetic()) {
         return false;
     }
     if ks
@@ -128,10 +149,11 @@ pub(crate) fn altgr_composes(ks: &Keystroke, prefer_character_input: bool) -> bo
             .is_some_and(|text| !text.is_empty() && !text.chars().any(char::is_control))
 }
 
-/// xterm modifier parameter: 1 + shift + 2·alt + 4·ctrl.
-fn modifier_param(ks: &Keystroke) -> u8 {
+/// The xterm modifier parameter: 1 + shift + 2·alt + 4·ctrl. The kitty
+/// protocol reads the same bits, and 8 more for super (⌘ on macOS).
+fn modifier_param(ks: &Keystroke) -> u32 {
     let m = &ks.modifiers;
-    1 + m.shift as u8 + 2 * m.alt as u8 + 4 * m.control as u8
+    1 + m.shift as u32 + 2 * m.alt as u32 + 4 * m.control as u32 + 8 * m.platform as u32
 }
 
 fn csi_letter(letter: char, ks: &Keystroke, app_cursor: bool) -> Vec<u8> {
@@ -143,6 +165,40 @@ fn csi_letter(letter: char, ks: &Keystroke, app_cursor: bool) -> Vec<u8> {
     } else {
         format!("\x1b[{letter}").into_bytes()
     }
+}
+
+/// The event-type sub-field of the modifiers parameter, when asked for.
+fn event_param(event: Option<KeyPress>) -> &'static str {
+    match event {
+        Some(KeyPress::Release) => ":3",
+        Some(KeyPress::Repeat) => ":2",
+        _ => "",
+    }
+}
+
+/// The arrows, Home, End and F1–F4 in the kitty protocol: never `CSI u`,
+/// always their letter form `CSI 1;modifiers[:event] X`.
+fn legacy_letter_key(ks: &Keystroke, event: Option<KeyPress>) -> Option<Vec<u8>> {
+    let letter = match ks.key.as_str() {
+        "up" => 'A',
+        "down" => 'B',
+        "right" => 'C',
+        "left" => 'D',
+        "home" => 'H',
+        "end" => 'F',
+        "f1" => 'P',
+        "f2" => 'Q',
+        "f3" => 'R',
+        "f4" => 'S',
+        _ => return None,
+    };
+    let param = modifier_param(ks);
+    let event = event_param(event);
+    Some(if param > 1 || !event.is_empty() {
+        format!("\x1b[1;{param}{event}{letter}").into_bytes()
+    } else {
+        format!("\x1b[{letter}").into_bytes()
+    })
 }
 
 fn csi_tilde(code: u8, ks: &Keystroke) -> Vec<u8> {
@@ -193,9 +249,165 @@ fn single_char(key: &str) -> Option<char> {
     }
 }
 
-/// Bytes to send to the PTY for a keystroke, or `None` when the terminal does
-/// not handle it (unknown keys, and ⌘ / Super chords: the app's own, also
-/// with Super as the command key on Linux, while its Ctrl chords come here).
+/// Insert, Delete, PageUp, PageDown, F3 and F5–F12 in the kitty protocol:
+/// never `CSI u` (their numbers are not key codes), always `CSI n[;mods[:event]]~`.
+fn legacy_tilde_key(ks: &Keystroke, event: Option<KeyPress>) -> Option<Vec<u8>> {
+    let code = match ks.key.as_str() {
+        "insert" => 2,
+        "delete" => 3,
+        "pageup" => 5,
+        "pagedown" => 6,
+        "f3" => 13,
+        "f5" => 15,
+        "f6" => 17,
+        "f7" => 18,
+        "f8" => 19,
+        "f9" => 20,
+        "f10" => 21,
+        "f11" => 23,
+        "f12" => 24,
+        _ => return None,
+    };
+    let param = modifier_param(ks);
+    let event = event_param(event);
+    Some(if param > 1 || !event.is_empty() {
+        format!("\x1b[{code};{param}{event}~").into_bytes()
+    } else {
+        format!("\x1b[{code}~").into_bytes()
+    })
+}
+
+/// The kitty protocol's number for a functional key, by GPUI's name for it.
+/// F13 and up have no legacy encoding: this is the only way they travel.
+fn functional_codepoint(key: &str) -> Option<u32> {
+    Some(match key {
+        "escape" => 27,
+        "enter" => 13,
+        "tab" => 9,
+        "backspace" => 127,
+        "insert" => 2,
+        "delete" => 3,
+        "pageup" => 5,
+        "pagedown" => 6,
+        "home" => 7,
+        "end" => 8,
+        "capslock" => 57358,
+        "scrolllock" => 57359,
+        "numlock" => 57360,
+        "printscreen" => 57361,
+        "pause" => 57362,
+        "menu" => 57363,
+        other => {
+            let number = other.strip_prefix('f')?;
+            let number: u32 = number.parse().ok()?;
+            (1..=35).contains(&number).then_some(57363 + number)?
+        }
+    })
+}
+
+/// A modifier pressed alone, by GPUI's name for the key.
+fn bare_modifier(key: &str) -> Option<u32> {
+    Some(match key {
+        "shift" => 57441,
+        "control" | "ctrl" => 57442,
+        "alt" | "option" => 57443,
+        "platform" | "cmd" | "command" | "super" | "meta" | "win" => 57444,
+        _ => return None,
+    })
+}
+
+/// The key the program is told was pressed: a text key's own character
+/// (lowercase, before modifiers), else its functional number.
+fn key_codepoint(ks: &Keystroke) -> Option<u32> {
+    functional_codepoint(&ks.key).or_else(|| single_char(&ks.key).map(|c| c as u32))
+}
+
+/// The character Shift would type on this key, when it is one character.
+fn shifted_char(ks: &Keystroke) -> Option<char> {
+    let text = ks.key_char.as_deref()?;
+    let mut chars = text.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) if !c.is_control() => Some(c),
+        _ => None,
+    }
+}
+
+/// The kitty `CSI u` form: `ESC [ key[:shifted[:base]] ; modifiers[:event] u`.
+fn csi_u(ks: &Keystroke, codepoint: u32, event: Option<KeyPress>, alternates: bool) -> Vec<u8> {
+    let mut key = codepoint.to_string();
+    if alternates
+        && let (Some(shifted), Some(base)) = (shifted_char(ks), single_char(&ks.key))
+        && shifted != base
+    {
+        key.push_str(&format!(":{}:{}", shifted as u32, base as u32));
+    }
+    let event = event_param(event);
+    format!("\x1b[{key};{}{event}u", modifier_param(ks)).into_bytes()
+}
+
+/// The bytes for `ks` as `press`, given the keyboard modes the program asked
+/// for: never a key dropped, empty only for what nothing can carry (a bare
+/// modifier, or an unknown key, while the program asked for nothing).
+pub(crate) fn encode(
+    ks: &Keystroke,
+    app_cursor: bool,
+    keyboard: KeyboardModes,
+    press: KeyPress,
+) -> Vec<u8> {
+    let events = keyboard.contains(KeyboardModes::REPORT_EVENT_TYPES);
+    let all = keyboard.contains(KeyboardModes::REPORT_ALL_KEYS_AS_ESC);
+    let alternates = keyboard.contains(KeyboardModes::REPORT_ALTERNATE_KEYS);
+    let disambiguate = keyboard.contains(KeyboardModes::DISAMBIGUATE_ESC_CODES);
+    // Releases exist only as `CSI u`, and only when asked for.
+    let event = events.then_some(press);
+    if let Some(code) = bare_modifier(&ks.key) {
+        return if events || all {
+            csi_u(ks, code, Some(press), false)
+        } else {
+            Vec::new()
+        };
+    }
+    // The arrows, Home, End and F1–F4 keep their letter form, and Insert,
+    // Delete, PageUp, PageDown, F3 and F5–F12 their tilde form, whatever was
+    // asked (a ⌘ chord of them too: no legacy encoding says it otherwise).
+    if events || all || ks.modifiers.platform {
+        if let Some(bytes) = legacy_letter_key(ks, event) {
+            return bytes;
+        }
+        if let Some(bytes) = legacy_tilde_key(ks, event) {
+            return bytes;
+        }
+    }
+    // Enter, Tab and Backspace release only with every key as escape codes,
+    // so a shell prompt stays usable after a program that asked for events
+    // ends without resetting the mode.
+    if press == KeyPress::Release
+        && events
+        && !all
+        && matches!(ks.key.as_str(), "enter" | "tab" | "backspace")
+    {
+        return Vec::new();
+    }
+    if press == KeyPress::Release || (events && press == KeyPress::Repeat) {
+        return if events {
+            key_codepoint(ks).map_or_else(Vec::new, |cp| csi_u(ks, cp, Some(press), false))
+        } else {
+            Vec::new()
+        };
+    }
+    // Everything as escape codes, or what legacy encoding cannot say.
+    if all || ks.modifiers.platform {
+        return key_codepoint(ks).map_or_else(Vec::new, |cp| csi_u(ks, cp, event, alternates));
+    }
+    match key_to_bytes_with(ks, app_cursor, disambiguate) {
+        Some(bytes) => bytes,
+        None => key_codepoint(ks).map_or_else(Vec::new, |cp| csi_u(ks, cp, event, alternates)),
+    }
+}
+
+/// Bytes to send to the PTY for a keystroke in xterm's legacy forms, or
+/// `None` when they cannot say it: unknown keys, and ⌘ / Super chords (the
+/// app's own on macOS and Linux, where its Ctrl chords come here).
 pub(crate) fn key_to_bytes(ks: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
     let m = &ks.modifiers;
     if m.platform {
@@ -290,11 +502,11 @@ pub(crate) fn is_interrupt(ks: &Keystroke) -> bool {
     key_to_bytes(ks, false).as_deref() == Some(&[0x03])
 }
 
-/// PR #1310, round 5: [`key_to_bytes`] for a program that asked for its
-/// keys disambiguated (`modifyOtherKeys` or the kitty keyboard protocol).
-/// A Ctrl+Shift key is then the `CSI u` form (`ESC[114;6u` for Ctrl+Shift+R):
-/// its control byte (0x12) is Ctrl+R's, so the Shift would be lost, as it
-/// is to a program that asked for nothing.
+/// [`key_to_bytes`] for a program that asked for its keys disambiguated
+/// (`modifyOtherKeys` or the kitty keyboard protocol). A Ctrl+Shift key is
+/// then the `CSI u` form (`ESC[114;6u` for Ctrl+Shift+R): its control byte
+/// (0x12) is Ctrl+R's, so the Shift would be lost, as it is to a program
+/// that asked for nothing.
 pub(crate) fn key_to_bytes_with(
     ks: &Keystroke,
     app_cursor: bool,
@@ -310,13 +522,23 @@ pub(crate) fn key_to_bytes_with(
         let param = modifier_param(ks);
         return Some(format!("\x1b[{};{param}u", c as u32).into_bytes());
     }
+    // An Alt (Option) chord too: told apart from the key without it, Shift
+    // included, as Ctrl+Shift is.
+    if let (true, Some(c)) = (modified && m.alt && !m.platform, key) {
+        let param = modifier_param(ks);
+        return Some(format!("\x1b[{};{param}u", c as u32).into_bytes());
+    }
     key_to_bytes(ks, app_cursor)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{altgr_composes, is_interrupt, is_text_input, key_to_bytes, key_to_bytes_with};
-    use gpui_kit::{KeyContext, Keystroke, Modifiers, TestAppContext};
+    use super::{
+        KeyPress, altgr_composes, encode, is_interrupt, is_text_input, key_to_bytes,
+        key_to_bytes_with,
+    };
+    use gpui_kit::{KeyBinding, KeyContext, Keystroke, Modifiers, TestAppContext};
+    use rio_vt::ansi::KeyboardModes;
 
     /// The action the app's key map routes `key` to while `contexts` (the
     /// window's Root, then the focused view's) apply, if any.
@@ -585,6 +807,373 @@ mod tests {
         assert!(!is_interrupt(&ks("c", None, cmd)));
         assert!(!is_interrupt(&ks("d", None, ctrl())));
         assert!(!is_interrupt(&ks("c", Some("c"), none())));
+    }
+
+    /// An app shortcut is the shell's inside a focused terminal: the pane
+    /// covers every context-less binding with a no-op that outranks it there.
+    /// The pane's own keys still run, and a `keymap.json` entry binding the
+    /// keys again (bound later) keeps its action.
+    #[gpui::test]
+    fn an_app_shortcut_in_a_focused_terminal_is_the_shells(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(|cx| cx.bind_keys([KeyBinding::new("cmd-shift-j", super::Copy, None)]));
+        cx.update(crate::features::terminal::bind_keys);
+        assert_eq!(route(cx, "cmd-shift-j", &["Root"]), Some("terminal::Copy"));
+        assert_eq!(
+            route(cx, "cmd-shift-j", &["Root", "Terminal"]),
+            None,
+            "an app shortcut must reach the shell in a terminal, not run"
+        );
+        assert_eq!(
+            routed_action(cx, "tab", &["Root", "Terminal"]),
+            "terminal::Complete"
+        );
+        assert_eq!(
+            routed_action(
+                cx,
+                if cfg!(target_os = "macos") {
+                    "cmd-v"
+                } else {
+                    "ctrl-shift-v"
+                },
+                &["Root", "Terminal"]
+            ),
+            "terminal::Paste"
+        );
+        cx.update(|cx| cx.bind_keys([KeyBinding::new("cmd-shift-j", super::Paste, None)]));
+        assert_eq!(
+            route(cx, "cmd-shift-j", &["Root", "Terminal"]),
+            Some("terminal::Paste"),
+            "a keymap entry binding the keys again keeps its action"
+        );
+    }
+
+    /// The cover of the app's shortcuts leaves the terminal's own keys
+    /// alone: ⌘C and ⌘V in a focused terminal still copy and paste there.
+    #[gpui::test]
+    fn the_cover_leaves_the_terminals_clipboard_keys_alone(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(crate::app::bind_app_shortcuts);
+        cx.update(crate::features::terminal::bind_keys);
+        let (copy, paste) = if cfg!(target_os = "macos") {
+            ("cmd-c", "cmd-v")
+        } else {
+            ("ctrl-shift-c", "ctrl-shift-v")
+        };
+        assert_eq!(
+            routed_action(cx, copy, &["Root", "Terminal"]),
+            "terminal::Copy"
+        );
+        assert_eq!(
+            routed_action(cx, paste, &["Root", "Terminal"]),
+            "terminal::Paste"
+        );
+    }
+
+    /// A binding made for the workspace's own context is covered like a
+    /// context-less one, where a terminal owns the keys: in a focused
+    /// terminal, and in a terminal pane whose workspace frame has the keyboard
+    /// (`terminal_pane`). Alone in the workspace both still run.
+    #[gpui::test]
+    fn a_workspace_shortcut_is_covered_where_a_terminal_owns_the_keys(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            cx.bind_keys([
+                KeyBinding::new("cmd-shift-u", super::Copy, Some("GentleWorkspace")),
+                KeyBinding::new("cmd-shift-j", super::Copy, None),
+            ])
+        });
+        cx.update(crate::app::bind_app_shortcuts);
+        cx.update(crate::features::terminal::bind_keys);
+        let pane = ["GentleWorkspace", "terminal_pane"];
+        let terminal = ["GentleWorkspace", "Terminal"];
+        let workspace = ["GentleWorkspace"];
+        for contexts in [&pane, &terminal] {
+            for key in ["escape", "cmd-shift-u", "cmd-shift-j"] {
+                assert_eq!(
+                    route(cx, key, contexts),
+                    None,
+                    "{key} must reach the shell with contexts {contexts:?}"
+                );
+            }
+        }
+        assert_eq!(
+            routed_action(cx, "escape", &workspace),
+            "gentle::CloseOverlay",
+            "Esc still closes a screen in the workspace"
+        );
+        assert_eq!(
+            routed_action(cx, "cmd-shift-u", &workspace),
+            "terminal::Copy"
+        );
+        assert_eq!(
+            routed_action(cx, "cmd-shift-j", &workspace),
+            "terminal::Copy"
+        );
+    }
+
+    /// A program that asked for nothing gets xterm's legacy forms; what they
+    /// cannot say (F13 and up, ⌘ chords, Ctrl with a digit) goes out as the
+    /// kitty `CSI u` form instead of being dropped, and a bare modifier is
+    /// nothing.
+    #[test]
+    fn encode_without_flags_is_legacy_and_never_drops() {
+        let no_flags = KeyboardModes::empty();
+        assert_eq!(
+            encode(&ks("a", Some("a"), none()), false, no_flags, KeyPress::Down),
+            b"a"
+        );
+        assert_eq!(
+            encode(&ks("c", None, ctrl()), false, no_flags, KeyPress::Down),
+            [0x03]
+        );
+        assert_eq!(
+            encode(&ks("up", None, ctrl()), true, no_flags, KeyPress::Down),
+            b"\x1b[1;5A"
+        );
+        assert_eq!(
+            encode(&ks("f13", None, none()), false, no_flags, KeyPress::Down),
+            b"\x1b[57376;1u"
+        );
+        let cmd = Modifiers {
+            platform: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            encode(&ks("r", None, cmd), false, no_flags, KeyPress::Down),
+            b"\x1b[114;9u"
+        );
+        assert_eq!(
+            encode(&ks("1", None, ctrl()), false, no_flags, KeyPress::Down),
+            b"\x1b[49;5u"
+        );
+        assert_eq!(
+            encode(
+                &ks("control", None, ctrl()),
+                false,
+                no_flags,
+                KeyPress::Down
+            ),
+            b""
+        );
+        assert_eq!(
+            encode(&ks("a", None, none()), false, no_flags, KeyPress::Release),
+            b""
+        );
+    }
+
+    /// `REPORT_ALL_KEYS_AS_ESC`: text keys too take the `CSI u` form, with
+    /// the base key and the modifier bits; `REPORT_ALTERNATE_KEYS` adds the
+    /// shifted and base characters.
+    #[test]
+    fn encode_with_all_keys_reports_text_as_escape_codes() {
+        let all = KeyboardModes::REPORT_ALL_KEYS_AS_ESC;
+        assert_eq!(
+            encode(&ks("a", Some("a"), none()), false, all, KeyPress::Down),
+            b"\x1b[97;1u"
+        );
+        assert_eq!(
+            encode(&ks("a", Some("A"), shift()), false, all, KeyPress::Down),
+            b"\x1b[97;2u"
+        );
+        assert_eq!(
+            encode(
+                &ks("a", Some("A"), shift()),
+                false,
+                all | KeyboardModes::REPORT_ALTERNATE_KEYS,
+                KeyPress::Down
+            ),
+            b"\x1b[97:65:97;2u"
+        );
+        assert_eq!(
+            encode(&ks("enter", None, none()), false, all, KeyPress::Down),
+            b"\x1b[13;1u"
+        );
+        assert_eq!(
+            encode(&ks("f24", None, alt()), false, all, KeyPress::Down),
+            b"\x1b[57387;3u"
+        );
+    }
+
+    /// Alt (Option) chords are told apart the same way when asked: Alt+B and
+    /// Shift+Alt+B are two keys, where the legacy Meta prefix differs only in
+    /// the letter's case.
+    #[test]
+    fn alt_chords_are_told_apart_from_the_key_when_asked() {
+        let alt_shift = Modifiers {
+            alt: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            key_to_bytes_with(&ks("b", None, alt()), false, true).unwrap(),
+            b"\x1b[98;3u"
+        );
+        assert_eq!(
+            key_to_bytes_with(&ks("b", None, alt_shift), false, true).unwrap(),
+            b"\x1b[98;4u"
+        );
+        assert_eq!(
+            key_to_bytes_with(&ks("b", None, alt()), false, false).unwrap(),
+            b"\x1bb"
+        );
+        assert_eq!(
+            encode(
+                &ks("b", None, alt()),
+                false,
+                KeyboardModes::DISAMBIGUATE_ESC_CODES,
+                KeyPress::Down
+            ),
+            b"\x1b[98;3u"
+        );
+    }
+
+    /// The kitty protocol's numbers and forms for the functional keys
+    /// (its "Functional key definitions"): the arrows, Home, End and F1–F4
+    /// keep their letter form, never `CSI u`; PageUp, PageDown, Home and End
+    /// are 5, 6, 7 and 8.
+    #[test]
+    fn functional_keys_follow_the_kitty_definitions() {
+        let all = KeyboardModes::REPORT_ALL_KEYS_AS_ESC;
+        let events = all | KeyboardModes::REPORT_EVENT_TYPES;
+        assert_eq!(
+            encode(&ks("up", None, none()), false, all, KeyPress::Down),
+            b"\x1b[A"
+        );
+        assert_eq!(
+            encode(&ks("left", None, ctrl()), true, all, KeyPress::Down),
+            b"\x1b[1;5D"
+        );
+        assert_eq!(
+            encode(&ks("home", None, none()), false, events, KeyPress::Release),
+            b"\x1b[1;1:3H"
+        );
+        assert_eq!(
+            encode(&ks("f4", None, none()), false, all, KeyPress::Down),
+            b"\x1b[S"
+        );
+        assert_eq!(
+            encode(&ks("pageup", None, none()), false, all, KeyPress::Down),
+            b"\x1b[5~"
+        );
+        assert_eq!(
+            encode(&ks("end", None, none()), false, all, KeyPress::Down),
+            b"\x1b[F"
+        );
+        // Without the flags, the legacy forms.
+        assert_eq!(
+            encode(
+                &ks("up", None, none()),
+                true,
+                KeyboardModes::empty(),
+                KeyPress::Down
+            ),
+            b"\x1bOA"
+        );
+    }
+
+    /// A ⌘ (Super) chord with the arrows, Home, End and F1–F4 keeps its
+    /// letter form with the super bit: never dropped, never `CSI u`.
+    #[test]
+    fn super_chords_with_letter_keys_keep_their_letter_form() {
+        let cmd = Modifiers {
+            platform: true,
+            ..Default::default()
+        };
+        let no_flags = KeyboardModes::empty();
+        assert_eq!(
+            encode(&ks("left", None, cmd), false, no_flags, KeyPress::Down),
+            b"\x1b[1;9D"
+        );
+        assert_eq!(
+            encode(&ks("home", None, cmd), false, no_flags, KeyPress::Down),
+            b"\x1b[1;9H"
+        );
+        assert_eq!(
+            encode(&ks("f2", None, cmd), false, no_flags, KeyPress::Down),
+            b"\x1b[1;9Q"
+        );
+        assert_eq!(
+            encode(&ks("up", None, cmd), true, no_flags, KeyPress::Down),
+            b"\x1b[1;9A"
+        );
+    }
+
+    /// Insert, Delete, PageUp, PageDown and F5–F12 keep their tilde form
+    /// whatever the program asked for: their number is not a `CSI u` key
+    /// code (5 would read as Ctrl+E).
+    #[test]
+    fn tilde_keys_keep_their_tilde_form_when_asked() {
+        let all = KeyboardModes::REPORT_ALL_KEYS_AS_ESC;
+        let events = KeyboardModes::REPORT_EVENT_TYPES;
+        assert_eq!(
+            encode(&ks("pageup", None, none()), false, all, KeyPress::Down),
+            b"\x1b[5~"
+        );
+        assert_eq!(
+            encode(&ks("delete", None, shift()), false, all, KeyPress::Down),
+            b"\x1b[3;2~"
+        );
+        assert_eq!(
+            encode(&ks("f5", None, none()), false, all, KeyPress::Down),
+            b"\x1b[15~"
+        );
+        assert_eq!(
+            encode(
+                &ks("pageup", None, none()),
+                false,
+                events,
+                KeyPress::Release
+            ),
+            b"\x1b[5;1:3~"
+        );
+    }
+
+    /// Enter, Tab and Backspace have no release events unless the program
+    /// asked for every key as escape codes.
+    #[test]
+    fn enter_tab_and_backspace_release_only_with_all_keys() {
+        let events = KeyboardModes::REPORT_EVENT_TYPES;
+        let all = events | KeyboardModes::REPORT_ALL_KEYS_AS_ESC;
+        for key in ["enter", "tab", "backspace"] {
+            assert_eq!(
+                encode(&ks(key, None, none()), false, events, KeyPress::Release),
+                b"",
+                "{key}"
+            );
+        }
+        assert_eq!(
+            encode(&ks("enter", None, none()), false, all, KeyPress::Release),
+            b"\x1b[13;1:3u"
+        );
+    }
+
+    /// `REPORT_EVENT_TYPES`: repeats and releases carry the event type, a
+    /// release takes the `CSI u` form even for a key the press sent in a
+    /// legacy form, and a bare modifier travels.
+    #[test]
+    fn encode_with_event_types_reports_repeats_and_releases() {
+        let events = KeyboardModes::REPORT_EVENT_TYPES;
+        assert_eq!(
+            encode(&ks("a", None, none()), false, events, KeyPress::Repeat),
+            b"\x1b[97;1:2u"
+        );
+        assert_eq!(
+            encode(&ks("a", None, none()), false, events, KeyPress::Release),
+            b"\x1b[97;1:3u"
+        );
+        assert_eq!(
+            encode(&ks("c", None, ctrl()), false, events, KeyPress::Down),
+            [0x03]
+        );
+        assert_eq!(
+            encode(&ks("control", None, ctrl()), false, events, KeyPress::Down),
+            b"\x1b[57442;5u"
+        );
+        assert_eq!(
+            encode(&ks("shift", None, none()), false, events, KeyPress::Release),
+            b"\x1b[57441;1:3u"
+        );
     }
 
     #[test]

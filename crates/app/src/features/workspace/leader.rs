@@ -1,9 +1,12 @@
 //! The ⌃Space leader: once the prefix is pressed it owns the sequence,
-//! whatever view had focus (terminal, composer, Files, Changes, the canvas),
-//! so a lone ⌃Space waits for the next key instead of timing out into that
-//! view. The leader wins over a key of the focused view with the same keys
-//! (text fields bind `ctrl-a`); pressing it twice runs that key's action, or
-//! in a terminal sends the leader keystroke to the shell.
+//! whatever view had focus (composer, Files, Changes, the canvas), so a lone
+//! ⌃Space waits for the next key instead of timing out into that view. The
+//! leader wins over a key of the focused view with the same keys (text
+//! fields bind `ctrl-a`); pressing it twice runs that key's action. It does
+//! not start while the active pane is a terminal: every key there, the
+//! leader's and the app's shortcuts with it, goes to the shell, until a
+//! `keymap.json` entry binds those keys again (that keymap is what
+//! `leader_twice_in_a_terminal_sends_the_leader_keystroke` describes).
 //! Esc cancels and gives focus back exactly as it was.
 
 use super::*;
@@ -172,6 +175,8 @@ impl Workspace {
             || self.pane_mode
             || self.overlay.is_some()
             || self.floating_terminal_visible()
+            // The shell of the active pane takes the leader keystroke itself.
+            || self.terminal_owns_keys()
             || window.has_pending_keystrokes()
         {
             return false;
@@ -218,6 +223,53 @@ mod tests {
             panic!("the choice must dispatch");
         };
         assert_eq!(action.name(), crate::features::workspace::FocusFiles.name());
+    }
+
+    /// With the default keymap the leader does not start from a focused
+    /// terminal: the cover the terminal puts over the app's shortcuts covers
+    /// its sequences too, so the prefix alone is neither pending nor routed,
+    /// and the keystroke goes to the shell. Alone in the workspace it still
+    /// starts.
+    #[gpui::test]
+    fn the_leader_does_not_start_in_a_focused_terminal_with_the_default_keymap(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::features::terminal::KEY_CONTEXT;
+        use gpui_kit::KeyContext;
+
+        cx.update(gpui_kit::init);
+        let messages =
+            cx.update(|cx| crate::app::bind_keys_from(gentle_core::keymap::Keymap::default(), cx));
+        assert!(messages.is_empty(), "{messages:?}");
+        let workspace = KeyContext::parse("GentleWorkspace").unwrap();
+        let terminal = vec![workspace.clone(), KeyContext::parse(KEY_CONTEXT).unwrap()];
+        let prefix = Keystroke::parse(DEFAULT_LEADER).unwrap();
+        cx.update(|cx| {
+            let keymap = cx.key_bindings();
+            let map = keymap.borrow();
+            let (bindings, pending) =
+                map.bindings_for_input(std::slice::from_ref(&prefix), &terminal);
+            assert!(
+                bindings.is_empty() && !pending,
+                "the leader alone must reach the shell in a terminal, not wait or run"
+            );
+            assert!(
+                LeaderSelection::start(&prefix, DEFAULT_LEADER, terminal, &map).is_none(),
+                "the leader must not start in a focused terminal"
+            );
+
+            let alone = vec![workspace];
+            let (bindings, pending) = map.bindings_for_input(std::slice::from_ref(&prefix), &alone);
+            assert!(bindings.is_empty(), "the leader alone runs nothing yet");
+            assert!(
+                pending,
+                "the leader alone waits for the next key in the workspace"
+            );
+            assert!(
+                LeaderSelection::start(&prefix, DEFAULT_LEADER, alone, &map).is_some(),
+                "the leader starts in the workspace"
+            );
+        });
     }
 
     /// Esc cancels, and an unknown key neither leaks nor dispatches.
@@ -309,10 +361,12 @@ mod tests {
         assert_eq!(action.name(), FocusComposer.name());
     }
 
-    /// A terminal encodes its keys itself (no binding for the leader there):
-    /// the leader pressed twice sends the terminal the leader keystroke, so
-    /// ⌃Space ⌃Space is NUL and a `ctrl-a` leader still reaches the shell as
-    /// ⌃A. Another view with no key of its own keeps the guide waiting.
+    /// A keymap that re-binds the leader for terminals (the app's cover of
+    /// its shortcuts leaves it): a terminal encodes its keys itself (no
+    /// binding for the leader there), so the leader pressed twice sends the
+    /// terminal the leader keystroke, so ⌃Space ⌃Space is NUL and a `ctrl-a`
+    /// leader still reaches the shell as ⌃A. Another view with no key of its
+    /// own keeps the guide waiting.
     #[gpui::test]
     fn leader_twice_in_a_terminal_sends_the_leader_keystroke(_cx: &mut TestAppContext) {
         use crate::features::terminal::{KEY_CONTEXT, SendKeystroke};

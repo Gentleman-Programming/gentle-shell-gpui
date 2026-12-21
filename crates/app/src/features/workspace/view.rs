@@ -3173,7 +3173,7 @@ exec /bin/cat >/dev/null
         cx.executor().allow_parking();
         let (ws, mut cx) = workspace_window(cx);
         cx.update(|window, cx| {
-            crate::app::bind_keys(cx);
+            crate::app::bind_keys_keeping_the_floating_terminal(cx);
             ws.update(cx, |ws, cx| ws.focus_active(window, cx));
             let _ = window.draw(cx);
         });
@@ -3222,7 +3222,7 @@ exec /bin/cat >/dev/null
         cx.executor().allow_parking();
         let (ws, mut cx) = workspace_window(cx);
         cx.update(|window, cx| {
-            crate::app::bind_keys(cx);
+            crate::app::bind_keys_keeping_the_floating_terminal(cx);
             ws.update(cx, |ws, cx| ws.open_docs(window, cx));
             let _ = window.draw(cx);
         });
@@ -3307,7 +3307,7 @@ exec /bin/cat >/dev/null
         let root = std::env::temp_dir();
         cx.update(|window, cx| {
             crate::app::integration::register(cx);
-            crate::app::bind_keys(cx);
+            crate::app::bind_keys_keeping_the_floating_terminal(cx);
             ws.update(cx, |ws, cx| {
                 ws.open_tab(PaneKind::Terminal, root.clone(), None, None, window, cx);
             });
@@ -3462,6 +3462,107 @@ exec /bin/cat >/dev/null
                 )
             });
         });
+    }
+
+    /// A terminal pane owns every key, with the workspace's own frame
+    /// focused too: ⌥B, ⌘T and a lone ⌃Space reach its shell (Meta-b, the
+    /// `CSI u` form, NUL) and no tab or leader opens.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_terminal_pane_takes_every_key_from_the_workspace_frame(cx: &mut TestAppContext) {
+        if isolated_with_shell(
+            "features::workspace::view::tests::a_terminal_pane_takes_every_key_from_the_workspace_frame",
+            true,
+        ) {
+            return;
+        }
+        cx.executor().allow_parking();
+        let (ws, mut cx) = workspace_window(cx);
+        cx.update(|window, cx| {
+            crate::platform::shims::install();
+            crate::app::integration::register(cx);
+            crate::app::bind_keys(cx);
+            ws.update(cx, |ws, cx| {
+                ws.open_tab(PaneKind::Terminal, ws.root(), None, None, window, cx)
+            });
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        let typed = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|_, cx| {
+                ws.read(cx).panes[&ws.read(cx).focused_pane().unwrap()]
+                    .terminal_view()
+                    .unwrap()
+                    .read(cx)
+                    .typed()
+            })
+        };
+        let start = typed(&mut cx);
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| ws.focus.focus(window, cx));
+            let _ = window.draw(cx);
+            let contexts = window.context_stack();
+            assert!(
+                contexts.iter().any(|c| c.contains("terminal_pane")),
+                "the frame must say the terminal owns the keys: {contexts:?}"
+            );
+            let workspace = ws.read(cx);
+            assert!(workspace.terminal_owns_keys());
+            assert!(workspace.focus.is_focused(window));
+        });
+        cx.simulate_keystrokes("alt-b");
+        cx.simulate_keystrokes("cmd-t");
+        // A lone leader: the guide must not start (the window's keystroke
+        // interceptor is not installed here, so its step is called too).
+        cx.simulate_keystrokes("ctrl-space");
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.leader_key(
+                    &gpui_kit::Keystroke::parse("ctrl-space").unwrap(),
+                    window,
+                    cx,
+                );
+                assert!(ws.leader.is_none(), "the leader must not start");
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            typed(&mut cx)[start.len()..],
+            [b"\x1bb".to_vec(), b"\x1b[116;9u".to_vec(), b"\0".to_vec()].concat()
+        );
+        cx.update(|_, cx| {
+            let ws = ws.read(cx);
+            assert_eq!(ws.spaces[ws.current].tabs.len(), 1, "⌘T opened a tab");
+            assert!(ws.leader.is_none());
+        });
+    }
+
+    /// An agent pane keeps the app's keys with the workspace's frame focused:
+    /// ⌘T opens a tab there (the session wins over the shell).
+    #[gpui::test]
+    fn an_agent_pane_keeps_the_shortcuts_from_the_workspace_frame(cx: &mut TestAppContext) {
+        let (ws, mut cx) = workspace_window(cx);
+        cx.update(|window, cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+            crate::app::bind_keys(cx);
+            ws.update(cx, |ws, cx| ws.open_agent_tab(ws.root(), window, cx));
+            let _ = window.draw(cx);
+            ws.update(cx, |ws, cx| ws.focus.focus(window, cx));
+            let _ = window.draw(cx);
+            let contexts = window.context_stack();
+            assert!(
+                !contexts.iter().any(|c| c.contains("terminal_pane")),
+                "{contexts:?}"
+            );
+            assert!(!ws.read(cx).terminal_owns_keys());
+            assert!(ws.read(cx).focus.is_focused(window));
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("cmd-t");
+        cx.run_until_parked();
+        cx.update(|_, cx| assert_eq!(ws.read(cx).spaces[0].tabs.len(), 2));
     }
 
     #[cfg(unix)]

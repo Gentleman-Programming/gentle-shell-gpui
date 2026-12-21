@@ -300,6 +300,78 @@ impl Pane {
     }
 }
 
+impl Workspace {
+    /// The active pane is a terminal, and it owns every key as the shell of
+    /// any terminal does: the app's shortcuts and the leader are covered
+    /// (`terminal::take_app_shortcuts`) and a key reaching the workspace's
+    /// own frame goes to its shell ([`Self::on_root_key_down`]). Not in pane
+    /// mode, under a screen, or with the floating terminal shown; a pane that
+    /// also shows an agent session keeps the app's keys (the session wins).
+    pub(super) fn terminal_owns_keys(&self) -> bool {
+        self.tab().is_some()
+            && self
+                .focused_pane()
+                .and_then(|id| self.panes.get(&id))
+                .is_some_and(|pane| pane.terminal_view().is_some() && pane.session.is_none())
+            && !self.pane_mode
+            && self.overlay.is_none()
+            && !self.floating_terminal_visible()
+    }
+
+    /// A key pressed while the workspace's frame itself has the keyboard (no
+    /// sidebar, input, pane or terminal is focused) and the active pane is a
+    /// terminal that owns the keys: the pane's shell takes it, as it would
+    /// with the pane focused.
+    pub(super) fn on_root_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.terminal_owns_keys() {
+            return;
+        }
+        let frame = (self.focus.is_focused(window) || self.pane_mode_focus.is_focused(window))
+            .then(|| {
+                self.focused_pane()
+                    .and_then(|id| self.panes.get(&id))
+                    .and_then(|pane| pane.terminal_view())
+            })
+            .flatten();
+        let Some(terminal) = frame else {
+            return;
+        };
+        terminal.update(cx, |terminal, cx| {
+            terminal.forward_key(&event.keystroke, event.is_held, cx)
+        });
+    }
+
+    /// The release of a key forwarded from the frame goes on to the terminal
+    /// too, for a program that asked for event types.
+    pub(super) fn on_root_key_up(
+        &mut self,
+        event: &KeyUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.terminal_owns_keys() {
+            return;
+        }
+        if !(self.focus.is_focused(window) || self.pane_mode_focus.is_focused(window)) {
+            return;
+        }
+        let terminal = self
+            .focused_pane()
+            .and_then(|id| self.panes.get(&id))
+            .and_then(|pane| pane.terminal_view());
+        if let Some(terminal) = terminal {
+            terminal.update(cx, |terminal, cx| {
+                terminal.forward_key_up(&event.keystroke, cx)
+            });
+        }
+    }
+}
+
 /// A tab is either restored but not yet built (it holds its saved layout
 /// until first shown), or has live panes.
 pub(super) enum TabState {

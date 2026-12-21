@@ -1107,6 +1107,8 @@ mod capture_tests {
             return;
         }
         let (settings, mut cx) = settings_capture_window(cx);
+        // Its terminal keeps the toggle, as a `keymap.json` entry would.
+        cx.update(|_, cx| crate::app::bind_keys_keeping_the_floating_terminal(cx));
         cx.update(|window, cx| {
             settings.update(cx, |s, cx| {
                 s.navigate_to(
