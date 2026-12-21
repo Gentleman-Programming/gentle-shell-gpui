@@ -175,6 +175,18 @@ fn open_lock_file(path: &Path) -> Result<std::fs::File> {
         .with_context(|| format!("could not open {}", path.display()))
 }
 
+/// Yield briefly on the first retries so `try_lock` catches the gap between
+/// transient shared probes without waiting on OS sleep timer slack, then fall
+/// back to 1 ms sleeps until `LOCK_RETRY_DEADLINE`.
+fn lock_retry_backoff(attempts: &mut u32) {
+    if *attempts < 16 {
+        *attempts += 1;
+        std::thread::yield_now();
+    } else {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// Acquire the state-directory ownership lock (`server.lock`), retrying
 /// briefly so a transient shared probe from [`bind_in_progress`] never aborts
 /// a legitimate startup.
@@ -182,11 +194,12 @@ pub fn acquire_state_lock(paths: &Paths) -> Result<std::fs::File> {
     let lock_path = paths.state_lock();
     let file = open_lock_file(&lock_path)?;
     let until = std::time::Instant::now() + LOCK_RETRY_DEADLINE;
+    let mut attempts = 0;
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(file),
             Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
-                std::thread::sleep(Duration::from_millis(1));
+                lock_retry_backoff(&mut attempts);
             }
             Err(error) => {
                 return Err(error)
@@ -200,11 +213,12 @@ pub fn acquire_state_lock(paths: &Paths) -> Result<std::fs::File> {
 /// probe in [`lock_held`] or [`bind_in_progress`] never aborts a real startup.
 fn acquire_exclusive_lock(file: &std::fs::File, lock_path: &Path, paths: &Paths) -> Result<()> {
     let until = std::time::Instant::now() + LOCK_RETRY_DEADLINE;
+    let mut attempts = 0;
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(()),
             Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
-                std::thread::sleep(Duration::from_millis(1));
+                lock_retry_backoff(&mut attempts);
             }
             Err(std::fs::TryLockError::WouldBlock) => {
                 bail!("a server already listens at {}", paths.endpoint.display());
@@ -441,24 +455,39 @@ mod tests {
     #[test]
     fn bind_succeeds_during_concurrent_lock_held_polling() {
         use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::mpsc;
 
         let dir = std::env::temp_dir().join(format!("gss-lock-poll-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let paths = Paths::in_dir(&dir);
-        // Pre-create server.lock as left behind by a previous run.
+        // Pre-create the endpoint lock file as left behind by a previous run.
         std::fs::File::create(paths.lock()).unwrap();
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_poller = stop.clone();
+        let probes = Arc::new(AtomicUsize::new(0));
+        let poller_probes = probes.clone();
+        let (started_tx, started_rx) = mpsc::channel();
         let poll_paths = paths.clone();
         let poller = std::thread::spawn(move || {
+            let mut signalled = false;
             while !stop_poller.load(Ordering::Relaxed) {
                 let _ = lock_held(&poll_paths);
+                poller_probes.fetch_add(1, Ordering::Relaxed);
+                if !signalled {
+                    let _ = started_tx.send(());
+                    signalled = true;
+                }
+                // Still 50x faster than real 50 ms callers (`service.rs` /
+                // `bridge.rs`), without starving macOS `flock(LOCK_EX)` in a
+                // zero-sleep tight loop.
+                std::thread::sleep(Duration::from_millis(1));
             }
         });
 
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         for _ in 0..10 {
             let listener =
                 Listener::bind(&paths).expect("transient lock_held probes must not abort bind");
@@ -467,6 +496,7 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         poller.join().unwrap();
+        assert!(probes.load(Ordering::Relaxed) > 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
