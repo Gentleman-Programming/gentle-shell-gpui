@@ -480,14 +480,20 @@ fn sweep_unlocked(paths: Vec<PathBuf>, key: &str) -> Sweep {
 /// was. Nothing is written when nothing is removed. What was appended to
 /// the old file after the snapshot is carried into the new one through
 /// the handle that still reads the old inode.
+/// A last line without its newline counts as a line when it parses.
 fn sweep_file(path: &Path, key: &str) -> io::Result<usize> {
     let mut old = fs::File::open(path)?;
     let mut snapshot = Vec::new();
     old.read_to_end(&mut snapshot)?;
-    let complete = snapshot
+    let mut complete = snapshot
         .iter()
         .rposition(|byte| *byte == b'\n')
         .map_or(0, |at| at + 1);
+    // The listing parses a last line without its newline, so it is swept
+    // like any other; only a tail that does not parse stays a torn line.
+    if record::parse_line(&String::from_utf8_lossy(&snapshot[complete..])).is_some() {
+        complete = snapshot.len();
+    }
     let mut kept = Vec::new();
     let mut removed = 0;
     let head = String::from_utf8_lossy(&snapshot[..complete]);
