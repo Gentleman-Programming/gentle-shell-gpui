@@ -537,12 +537,13 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let marker = dir.join("whois-called");
             let program = dir.join("tailscale");
+            // The marker path travels by environment, never inside the
+            // script text: a temp dir containing an apostrophe cannot
+            // break the single-quoted shell strings.
+            std::env::set_var("GSS_TAILNET_NAMEONLY_MARKER", &marker);
             std::fs::write(
                 &program,
-                format!(
-                    "#!/bin/sh\ncase \"$1\" in\nstatus) printf '%s' '{{\"BackendState\":\"Running\",\"Self\":{{\"UserID\":7,\"Tags\":null,\"TailscaleIPs\":[\"100.101.1.2\"],\"DNSName\":\"box.tail1234.ts.net.\"}},\"User\":{{}}}}' ;;\nwhois) printf x > '{}'; printf '%s' '{{\"UserProfile\":{{\"ID\":7,\"LoginName\":\"me@example.com\"}},\"Node\":{{}}}}' ;;\nesac\n",
-                    marker.display()
-                ),
+                "#!/bin/sh\ncase \"$1\" in\nstatus) printf '%s' '{\"BackendState\":\"Running\",\"Self\":{\"UserID\":7,\"Tags\":null,\"TailscaleIPs\":[\"100.101.1.2\"],\"DNSName\":\"box.tail1234.ts.net.\"},\"User\":{}}' ;;\nwhois) printf x > \"$GSS_TAILNET_NAMEONLY_MARKER\"; printf '%s' '{\"UserProfile\":{\"ID\":7,\"LoginName\":\"me@example.com\"},\"Node\":{}}' ;;\nesac\n",
             )
             .unwrap();
             std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();

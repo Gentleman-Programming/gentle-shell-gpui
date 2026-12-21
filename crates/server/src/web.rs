@@ -414,18 +414,27 @@ impl Auth {
     }
 
     /// What was read within [`MACHINE_FOR`] of `now`, else what `read` says.
+    /// Concurrent misses coalesce: the lock is held across the read, so
+    /// waiters re-check the cache the first reader filled instead of
+    /// each running `status` (and its `whois` fallback) at once. A read
+    /// that names an owner id but no login is returned for this request
+    /// (admission still refuses) but not kept: the next request retries
+    /// instead of serving the unresolved login for [`MACHINE_FOR`].
     fn machine_at(
         &self,
         now: Instant,
         read: impl FnOnce() -> Result<Machine, String>,
     ) -> Result<Machine, String> {
-        if let Some((at, machine)) = self.machine.lock().unwrap().as_ref()
+        let mut cached = self.machine.lock().unwrap();
+        if let Some((at, machine)) = cached.as_ref()
             && now.saturating_duration_since(*at) < MACHINE_FOR
         {
             return Ok(machine.clone());
         }
         let machine = read()?;
-        *self.machine.lock().unwrap() = Some((now, machine.clone()));
+        if !(machine.has_owner && machine.owner.is_empty()) {
+            *cached = Some((now, machine.clone()));
+        }
         Ok(machine)
     }
 }
@@ -1499,6 +1508,69 @@ mod tests {
         let failed = stale + MACHINE_FOR;
         assert!(auth.machine_at(failed, || Err("down".to_string())).is_err());
         assert_eq!(auth.machine_at(failed, read("c@x")).unwrap().owner, "c@x");
+    }
+
+    #[test]
+    fn an_unresolved_owner_login_is_read_again_next_time_not_kept() {
+        let auth = Auth {
+            local: false,
+            prefix: String::new(),
+            machine: Mutex::default(),
+            push: None,
+        };
+        let start = Instant::now();
+        let reads = std::cell::Cell::new(0);
+        // Untagged (has_owner) but the login was not resolved: returned
+        // for this request (admission still refuses, fail-closed) but
+        // not kept, so the next request retries within the deadline.
+        let unresolved = || {
+            reads.set(reads.get() + 1);
+            machine("", true)
+        };
+        assert_eq!(auth.machine_at(start, unresolved).unwrap().owner, "");
+        assert_eq!(auth.machine_at(start, unresolved).unwrap().owner, "");
+        assert_eq!(reads.get(), 2);
+        let resolved = || {
+            reads.set(reads.get() + 1);
+            machine("a@x", true)
+        };
+        assert_eq!(auth.machine_at(start, resolved).unwrap().owner, "a@x");
+        assert_eq!(auth.machine_at(start, resolved).unwrap().owner, "a@x");
+        assert_eq!(reads.get(), 3);
+    }
+
+    #[test]
+    fn concurrent_machine_reads_run_the_read_once() {
+        let auth = Arc::new(Auth {
+            local: false,
+            prefix: String::new(),
+            machine: Mutex::default(),
+            push: None,
+        });
+        let start = Instant::now();
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let auth = Arc::clone(&auth);
+                let reads = Arc::clone(&reads);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    auth.machine_at(start, move || {
+                        reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(250));
+                        machine("a@x", true)
+                    })
+                    .unwrap()
+                    .owner
+                })
+            })
+            .collect();
+        for handle in handles {
+            assert_eq!(handle.join().unwrap(), "a@x");
+        }
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     fn request(headers: &[(&str, &str)]) -> Request {
