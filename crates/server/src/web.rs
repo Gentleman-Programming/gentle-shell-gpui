@@ -441,12 +441,16 @@ pub fn read_settings(
 }
 
 /// Keep `switch` and `proxy` in `file`, owner only: `{"enabled","port"}`,
-/// and the proxy's fields when it isn't the default.
+/// and the proxy's fields when it isn't the default; `socket` only when
+/// there is one, so the file is the same for anyone not using a socket.
 pub fn write_settings(file: &Path, switch: crate::tailnet::Switch, proxy: &WebProxy) -> Result<()> {
     let mut text = json!({"enabled": switch.enabled, "port": switch.port});
     if *proxy != WebProxy::default()
-        && let (Some(text), Value::Object(fields)) = (text.as_object_mut(), proxy.to_json())
+        && let (Some(text), Value::Object(mut fields)) = (text.as_object_mut(), proxy.to_json())
     {
+        if proxy.socket.is_none() {
+            fields.remove("socket");
+        }
         text.extend(fields);
     }
     crate::saved::write_private(file, &text.to_string())
@@ -2282,6 +2286,9 @@ mod tests {
         assert_eq!(saved["identityHeader"], HEADER);
         assert_eq!(saved["owner"], "me@example.com");
         assert_eq!(saved["host"], "phone.example.com");
+        // No socket, no `socket` field: the file stays as it was before
+        // the option existed.
+        assert!(saved.get("socket").is_none(), "{saved}");
         assert_eq!(read_settings(&file, 47472), (on, Ok(behind_proxy())));
         #[cfg(unix)]
         {
@@ -2318,6 +2325,29 @@ mod tests {
         // As a file of an older server: the default.
         std::fs::write(&file, r#"{"enabled":true,"port":8080}"#).unwrap();
         assert_eq!(read_settings(&file, 47472), (on, Ok(WebProxy::default())));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_is_kept_in_the_settings_and_read_back() {
+        use crate::tailnet::Switch;
+        let dir = scratch("socket-settings");
+        let file = dir.join("web.json");
+        let on = Switch {
+            enabled: true,
+            port: 8080,
+        };
+        let proxy = WebProxy {
+            bind: None,
+            trusted: Vec::new(),
+            socket: Some("/run/gentle/phone.sock".into()),
+            ..behind_proxy()
+        };
+        write_settings(&file, on, &proxy).unwrap();
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(saved["socket"], "/run/gentle/phone.sock");
+        assert_eq!(read_settings(&file, 47472), (on, Ok(proxy)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
