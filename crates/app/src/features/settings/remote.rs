@@ -1818,6 +1818,7 @@ impl HostPart {
                     self.blocked_reason
                         == Some("settings.remote.machines.windows_host_confirmation_pending"),
                     |row| {
+                        let disabled = !connected || !remote::can_retry_first_host(cx);
                         row.child(
                             h_flex()
                                 .flex_wrap()
@@ -1835,16 +1836,26 @@ impl HostPart {
                                     )
                                 })
                                 .child(
-                                    Button::new(("remote-retry-first-host", ix))
-                                        .debug_selector(|| "remote-retry-first-host".into())
-                                        .ghost()
-                                        .xsmall()
-                                        .disabled(!connected)
-                                        .label(language::text(
-                                            cx,
-                                            "settings.remote.machines.windows_host_retry",
-                                        ))
-                                        .on_click(|_, _, cx| remote::retry_first_host(cx)),
+                                    div()
+                                        .debug_selector(move || {
+                                            if disabled {
+                                                "remote-retry-first-host-disabled".into()
+                                            } else {
+                                                "remote-retry-first-host-enabled".into()
+                                            }
+                                        })
+                                        .child(
+                                            Button::new(("remote-retry-first-host", ix))
+                                                .debug_selector(|| "remote-retry-first-host".into())
+                                                .ghost()
+                                                .xsmall()
+                                                .disabled(disabled)
+                                                .label(language::text(
+                                                    cx,
+                                                    "settings.remote.machines.windows_host_retry",
+                                                ))
+                                                .on_click(|_, _, cx| remote::retry_first_host(cx)),
+                                        ),
                                 ),
                         )
                     },

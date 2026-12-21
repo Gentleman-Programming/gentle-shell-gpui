@@ -2793,21 +2793,23 @@ pub fn make_host(fingerprint: &str, cx: &mut App) -> Result<(), String> {
     Ok(())
 }
 
-/// Retry confirmation of the pending attempt, never its promotion.
-pub(crate) fn retry_first_host(cx: &mut App) {
-    let Some(remote) = cx.try_global::<Remote>() else {
-        return;
-    };
-    if remote.machines.first_host.is_none() {
-        return;
-    }
-    let connection = remote
-        .machines
+fn first_host_retry_connection(cx: &App) -> Option<Arc<Connection>> {
+    let machines = &cx.try_global::<Remote>()?.machines;
+    machines.first_host.as_ref()?;
+    machines
         .list
         .iter()
-        .find(|m| m.saved.is_this_machine() && m.first_host_recovery)
-        .and_then(|m| m.connection.clone());
-    if let Some(connection) = connection {
+        .find(|m| m.saved.is_this_machine() && m.state == State::Connected && m.first_host_recovery)
+        .and_then(|m| m.connection.clone())
+}
+
+pub(crate) fn can_retry_first_host(cx: &App) -> bool {
+    first_host_retry_connection(cx).is_some()
+}
+
+/// Retry confirmation of the pending attempt, never its promotion.
+pub(crate) fn retry_first_host(cx: &mut App) {
+    if let Some(connection) = first_host_retry_connection(cx) {
         cx.global_mut::<Remote>()
             .machines
             .resolve_first_host(&connection);

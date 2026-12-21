@@ -189,6 +189,101 @@ fn host_offer_pending_retry_click_resolves_same_attempt(cx: &mut TestAppContext)
     assert!(cx.debug_bounds(pending_selector).is_none());
     assert!(cx.debug_bounds("remote-stop-waiting-first-host").is_none());
     assert!(cx.debug_bounds("remote-retry-first-host").is_some());
+
+    let next_peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (next_app, _) = listener.accept().unwrap();
+    let next_app = Connection::plain(Stream::Tcp(next_app), "here".into()).unwrap();
+    let _next_peer = Connection::plain(Stream::Tcp(next_peer), "server".into()).unwrap();
+    cx.update(|_, cx| {
+        remote::reconnect(
+            THIS_MACHINE,
+            Some(next_app),
+            &json!({"type":"hello", "version":1, "os":"windows"}),
+            cx,
+        );
+    });
+    let (_, cx) = cx.add_window_view(|_, _| {
+        HostRow(HostPart {
+            offer: HostOffer::Windows,
+            blocked_reason: Some(PENDING),
+            is_host: false,
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("remote-retry-first-host").is_some());
+    assert!(
+        cx.debug_bounds("remote-retry-first-host-disabled")
+            .is_some(),
+        "retry must be disabled for a connected server without firstHostRecovery"
+    );
+    for capability in [json!(false), json!("true")] {
+        let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (app, _) = listener.accept().unwrap();
+        let app = Connection::plain(Stream::Tcp(app), "here".into()).unwrap();
+        let _peer = Connection::plain(Stream::Tcp(peer), "server".into()).unwrap();
+        cx.update(|_, cx| remote::reconnect(THIS_MACHINE, Some(app),
+            &json!({"type":"hello", "version":1, "os":"windows", "firstHostRecovery":capability}), cx));
+        cx.run_until_parked();
+        assert!(!cx.update(|_, cx| remote::can_retry_first_host(cx)));
+        assert!(
+            cx.debug_bounds("remote-retry-first-host-disabled")
+                .is_some()
+        );
+    }
+    cx.update(|_, cx| remote::reconnect(THIS_MACHINE, None, &json!({}), cx));
+    cx.run_until_parked();
+    assert!(!cx.update(|_, cx| remote::can_retry_first_host(cx)));
+    assert!(
+        cx.debug_bounds("remote-retry-first-host-disabled")
+            .is_some()
+    );
+
+    let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (app, _) = listener.accept().unwrap();
+    let app = Connection::plain(Stream::Tcp(app), "here".into()).unwrap();
+    let peer = Connection::plain(Stream::Tcp(peer), "server".into()).unwrap();
+    cx.update(|_, cx| {
+        remote::reconnect(
+            THIS_MACHINE,
+            Some(app),
+            &json!({"type":"hello", "version":1, "os":"windows", "firstHostRecovery":true}),
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| remote::can_retry_first_host(cx)));
+    assert!(cx.debug_bounds("remote-retry-first-host-enabled").is_some());
+    let incoming = peer.incoming();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let automatic = loop {
+        if let Ok(message) = incoming.try_recv() {
+            assert_ne!(message["type"], "first_host_apply");
+            if message["type"] == "first_host_resolve" {
+                break message;
+            }
+        }
+        assert!(Instant::now() < deadline);
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let button = cx.debug_bounds("remote-retry-first-host").unwrap();
+    cx.simulate_mouse_move(button.center(), None, Modifiers::none());
+    cx.run_until_parked();
+    cx.simulate_click(button.center(), Modifiers::none());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(message) = incoming.try_recv() {
+            assert_ne!(message["type"], "first_host_apply");
+            if message["type"] == "first_host_resolve" {
+                assert_eq!(message["key"], apply["key"]);
+                assert_ne!(message["id"], automatic["id"]);
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline);
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[gpui::test]
