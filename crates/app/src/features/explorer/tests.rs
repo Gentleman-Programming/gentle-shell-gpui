@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
-use gpui_kit::{Bounds, Entity, Pixels, TestAppContext, VisualTestContext, point, px, rems, size};
+use gpui_kit::{
+    Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext, point, px, rems, size,
+};
 
 use gentle_core::backend::Backend;
 
@@ -390,6 +392,189 @@ fn without_recent_folders_no_header_shows(cx: &mut TestAppContext) {
     let (_view, cx) = open(cx, root.0.clone());
     assert!(!drawn("explorer-recent-header", cx));
     assert!(drawn("explorer-row-0", cx));
+}
+
+fn click(selector: &'static str, cx: &mut VisualTestContext) {
+    let at = bounds(selector, cx).center();
+    cx.simulate_click(at, Modifiers::none());
+    cx.run_until_parked();
+}
+
+fn folder_name(name: &str, cx: &mut VisualTestContext) {
+    click("explorer-folder-name", cx);
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-a"
+    } else {
+        "ctrl-a"
+    });
+    cx.simulate_keystrokes("backspace");
+    cx.simulate_input(name);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+}
+
+/// Create beside the selected child, then use Open here from the new directory.
+#[gpui_kit::test]
+fn new_folder_creates_in_the_browsed_directory_and_selects_it(cx: &mut TestAppContext) {
+    let root = temp("new-folder-current");
+    std::fs::create_dir(root.0.join("selected")).unwrap();
+    let elsewhere = temp("new-folder-recent");
+    let (view, cx) = open_with(cx, root.0.clone(), vec![elsewhere.0.clone()]);
+    let opened = Rc::new(RefCell::new(Vec::new()));
+    let seen = opened.clone();
+    let _subscription = cx.update(|_, cx| {
+        cx.subscribe(&view, move |_, event: &ExplorerEvent, _| {
+            if let ExplorerEvent::OpenAgent(folder) = event {
+                seen.borrow_mut().push(folder.clone());
+            }
+        })
+    });
+    cx.simulate_input("sel");
+    click("explorer-new-folder", cx);
+    folder_name("created", cx);
+    assert!(root.0.join("created").is_dir());
+    assert!(!root.0.join("selected/created").exists());
+    assert!(!elsewhere.0.join("created").exists());
+    assert!(!drawn("explorer-folder-name", cx));
+    assert_eq!(dir(&view, cx), root.0.join("created"));
+    assert!(opened.borrow().is_empty());
+    click("explorer-open-agent", cx);
+    assert_eq!(opened.take(), [root.0.join("created")]);
+}
+
+/// Rejected names never mutate the tree; a collision keeps the name so
+/// adding a suffix succeeds without retyping it.
+#[gpui_kit::test]
+fn new_folder_rejects_invalid_names_and_preserves_collision_input(cx: &mut TestAppContext) {
+    let root = temp("new-folder-errors");
+    std::fs::create_dir(root.0.join("taken")).unwrap();
+    std::fs::write(root.0.join("taken/keep.txt"), "unchanged").unwrap();
+    std::fs::write(root.0.join("file.txt"), "file").unwrap();
+    let (view, cx) = open(cx, root.0.clone());
+    click("explorer-new-folder", cx);
+    let mut names = vec!["", ".", "..", "bad/name", "bad\\name", "file.txt"];
+    if cfg!(windows) {
+        names.extend(["CON", "LPT1.txt", "bad:name", "trailing.", "trailing "]);
+    }
+    for name in names.into_iter().chain(["taken"]) {
+        folder_name(name, cx);
+        assert!(drawn("explorer-folder-name", cx), "dismissed for {name:?}");
+        assert!(drawn("explorer-folder-error", cx), "no error for {name:?}");
+        let mut children: Vec<_> = std::fs::read_dir(&root.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        children.sort();
+        assert_eq!(children, ["file.txt", "taken"]);
+        assert_eq!(
+            std::fs::read_to_string(root.0.join("taken/keep.txt")).unwrap(),
+            "unchanged"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.0.join("file.txt")).unwrap(),
+            "file"
+        );
+        assert_eq!(dir(&view, cx), root.0);
+    }
+    cx.simulate_keystrokes("end");
+    cx.simulate_input("-new");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(root.0.join("taken-new").is_dir());
+    assert!(!drawn("explorer-folder-error", cx));
+    assert_eq!(opens(&view, cx), [root.0.join("taken-new")]);
+}
+
+/// A parent disappearing during editing is an error, not an invitation
+/// to recreate the parent chain. Retry uses the unchanged entered name.
+#[gpui_kit::test]
+fn new_folder_filesystem_error_keeps_the_name_for_retry(cx: &mut TestAppContext) {
+    let root = temp("new-folder-missing-parent");
+    let parent = root.0.join("parent");
+    std::fs::create_dir(&parent).unwrap();
+    let (view, cx) = open(cx, parent.clone());
+    click("explorer-new-folder", cx);
+    std::fs::remove_dir(&parent).unwrap();
+    folder_name("child", cx);
+    assert!(drawn("explorer-folder-error", cx));
+    assert!(drawn("explorer-folder-name", cx));
+    assert!(!parent.exists());
+    assert_eq!(dir(&view, cx), parent);
+    std::fs::create_dir(&parent).unwrap();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(parent.join("child").is_dir());
+    assert!(!drawn("explorer-folder-name", cx));
+    assert_eq!(opens(&view, cx), [parent.join("child")]);
+}
+
+/// Escape unwinds the modal before clearing the filter or closing the picker.
+#[gpui_kit::test]
+fn new_folder_escape_restores_the_filter_without_creating(cx: &mut TestAppContext) {
+    let root = temp("new-folder-cancel");
+    std::fs::create_dir(root.0.join("source")).unwrap();
+    let (view, cx) = open(cx, root.0.clone());
+    cx.simulate_input("so");
+    click("explorer-new-folder", cx);
+    cx.simulate_input("cancelled");
+    cx.simulate_keystrokes("escape");
+    assert!(!drawn("explorer-folder-name", cx));
+    assert!(drawn("explorer", cx));
+    assert!(!root.0.join("cancelled").exists());
+    assert_eq!(shown(&view, cx), ["source/"]);
+    cx.simulate_input("u");
+    view.read_with(cx, |this, cx| {
+        assert_eq!(this.filter.read(cx).value(), "sou")
+    });
+    cx.simulate_keystrokes("escape");
+    view.read_with(cx, |this, cx| assert_eq!(this.filter.read(cx).value(), ""));
+}
+
+#[gpui_kit::test]
+fn new_folder_entry_and_editor_fit_at_narrow_and_wide_zoom(cx: &mut TestAppContext) {
+    let root = temp("new-folder-layout");
+    let (view, cx) = open(cx, root.0.clone());
+    for (rem, width) in [(12.8, 1920.), (16., 560.), (24., 800.), (24., 1920.)] {
+        zoom(&view, rem, width, cx);
+        assert!(inside(
+            bounds("explorer-new-folder", cx),
+            bounds("explorer", cx)
+        ));
+        click("explorer-new-folder", cx);
+        for selector in [
+            "explorer-folder-name",
+            "explorer-folder-cancel",
+            "explorer-folder-save",
+        ] {
+            assert!(inside(bounds(selector, cx), bounds("explorer", cx)));
+        }
+        cx.simulate_keystrokes("escape");
+    }
+    assert!(std::fs::read_dir(&root.0).unwrap().next().is_none());
+}
+
+#[gpui_kit::test]
+fn new_folder_is_unavailable_when_picking_a_bot_folder(cx: &mut TestAppContext) {
+    let root = temp("new-folder-bot");
+    init(cx);
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        ExplorerView::new(root.0.clone(), Vec::new(), Backend::Local, window, cx).picking()
+    });
+    assert!(!drawn("explorer-new-folder", cx));
+    assert!(drawn("explorer-pick", cx));
+    assert_eq!(dir(&view, cx), root.0);
+    assert!(std::fs::read_dir(&root.0).unwrap().next().is_none());
+}
+
+#[gpui_kit::test]
+fn new_folder_is_unavailable_on_remote_machines(cx: &mut TestAppContext) {
+    init(cx);
+    let (_view, cx) = cx.add_window_view(|window, cx| {
+        ExplorerView::remote("test-machine".into(), "Remote".into(), None, window, cx)
+    });
+    assert!(!drawn("explorer-new-folder", cx));
+    assert!(!drawn("explorer-folder-name", cx));
+    assert!(drawn("explorer-open-agent", cx));
 }
 
 /// How wide `text` draws in the crumbs' type at the window's zoom.

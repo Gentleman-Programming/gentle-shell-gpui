@@ -37,6 +37,8 @@ use gentle_core::explorer::{
 
 use crate::shared::ui;
 
+mod mutation;
+
 #[cfg(test)]
 mod tests;
 
@@ -103,6 +105,8 @@ pub struct ExplorerView {
     /// The folder being read off the UI thread; a newer navigation replaces
     /// it, which drops the older read.
     listing: Task<()>,
+    editor: Option<mutation::FolderEditor>,
+    mutation: Task<()>,
     _subscription: Subscription,
 }
 
@@ -218,6 +222,8 @@ impl ExplorerView {
             error: None,
             scroll: UniformListScrollHandle::new(),
             listing: Task::ready(()),
+            editor: None,
+            mutation: Task::ready(()),
             _subscription: subscription,
         }
     }
@@ -588,6 +594,15 @@ impl ExplorerView {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
+        if self.editor.is_some() {
+            match keystroke.key.as_str() {
+                "escape" => self.dismiss(window, cx),
+                "enter" => self.submit_folder(window, cx),
+                _ => return,
+            }
+            cx.stop_propagation();
+            return;
+        }
         let m = keystroke.modifiers;
         let secondary = if cfg!(target_os = "macos") {
             m.platform
@@ -1093,6 +1108,7 @@ impl Render for ExplorerView {
 
         let panel = v_flex()
             .id("explorer")
+            .relative()
             .debug_selector(|| "explorer".into())
             .w(rems(680. / 16.))
             .h(rems(560. / 16.))
@@ -1160,9 +1176,25 @@ impl Render for ExplorerView {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .text_size(px(14.))
                             .child(Input::new(&self.filter).appearance(false)),
-                    ),
+                    )
+                    .when(remote.is_none() && !pick, |d| {
+                        d.child(
+                            ActionButton::new("explorer-new-folder")
+                                .ghost()
+                                .xsmall()
+                                .flex_none()
+                                .debug_selector(|| "explorer-new-folder".into())
+                                .icon(Icon::new(IconName::FolderPlus))
+                                .tooltip(crate::shared::language::text(cx, "explorer.new_folder"))
+                                .disabled(self.dir.as_os_str().is_empty())
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.new_folder(window, cx)),
+                                ),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -1213,7 +1245,7 @@ impl Render for ExplorerView {
                     .child(ui::hint(
                         [ui::key_button("explorer-close", "esc")
                             .debug_selector(|| "explorer-close".into())
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(ExplorerEvent::Close)))],
+                            .on_click(cx.listener(|this, _, window, cx| this.dismiss(window, cx)))],
                         hint_close,
                     )),
             );
@@ -1228,10 +1260,34 @@ impl Render for ExplorerView {
             .p(px(32.))
             .occlude()
             .capture_key_down(cx.listener(Self::on_key_down))
-            .on_click(cx.listener(|_, _, _, cx| cx.emit(ExplorerEvent::Close)))
+            .capture_action(cx.listener(
+                |this, _: &crate::features::workspace::CloseOverlay, window, cx| {
+                    if this.editor.is_some() {
+                        this.dismiss(window, cx);
+                        cx.stop_propagation();
+                    } else {
+                        cx.propagate();
+                    }
+                },
+            ))
+            .capture_action(cx.listener(
+                |this, _: &crate::features::workspace::ClosePane, window, cx| {
+                    if this.editor.is_some() {
+                        this.dismiss(window, cx);
+                        cx.stop_propagation();
+                    } else {
+                        cx.propagate();
+                    }
+                },
+            ))
+            .on_click(cx.listener(|this, _, window, cx| this.dismiss(window, cx)))
             .child(ui::pop_in(
                 "explorer-in",
-                div().flex().max_w_full().max_h_full().child(panel),
+                div()
+                    .flex()
+                    .max_w_full()
+                    .max_h_full()
+                    .child(panel.children(self.render_folder_editor(cx))),
             ))
     }
 }
