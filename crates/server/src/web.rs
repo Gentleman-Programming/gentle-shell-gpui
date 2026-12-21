@@ -66,7 +66,7 @@ use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
@@ -304,6 +304,7 @@ impl Bound {
             local,
             prefix: self.prefix.clone(),
             machine: Mutex::default(),
+            machine_done: Condvar::new(),
             push,
         });
         let open = Arc::new(AtomicUsize::new(0));
@@ -380,8 +381,10 @@ struct Auth {
     /// `--web-local`: requests without `Tailscale-User-Login` too.
     local: bool,
     prefix: String,
-    /// What Tailscale says of this machine, and when it was read.
-    machine: Mutex<Option<(Instant, Machine)>>,
+    /// What Tailscale says of this machine, and reads of it in flight.
+    machine: Mutex<MachineState>,
+    /// Signalled when the in-flight machine read completes.
+    machine_done: Condvar,
     /// Web Push, when its key could be read or made.
     push: Option<Arc<crate::push::Sender>>,
 }
@@ -399,6 +402,22 @@ struct Machine {
     name: Option<String>,
 }
 
+/// The machine cache under its lock: the last resolved read, the read
+/// in flight (if any), and the most recently completed flight's result.
+#[derive(Default)]
+struct MachineState {
+    /// A resolved read within [`MACHINE_FOR`]; unresolved-login reads
+    /// are never kept here (see `machine_at`).
+    cached: Option<(Instant, Machine)>,
+    /// A read is running outside the lock right now.
+    in_flight: bool,
+    /// Completed flights so far; waiters share the first flight that
+    /// completes after they start waiting.
+    generation: u64,
+    /// The last completed flight's result, by generation.
+    flight: Option<(u64, Result<Machine, String>)>,
+}
+
 impl Auth {
     fn machine(&self) -> Result<Machine, String> {
         self.machine_at(Instant::now(), || {
@@ -414,28 +433,54 @@ impl Auth {
     }
 
     /// What was read within [`MACHINE_FOR`] of `now`, else what `read` says.
-    /// Concurrent misses coalesce: the lock is held across the read, so
-    /// waiters re-check the cache the first reader filled instead of
-    /// each running `status` (and its `whois` fallback) at once. A read
+    /// Concurrent misses share one flight: the first caller runs `read`
+    /// outside the lock while later callers wait for that flight and
+    /// take its result — resolved, unresolved, or failed — instead of
+    /// each running `status` (and its `whois` fallback) in turn. A read
     /// that names an owner id but no login is returned for this request
-    /// (admission still refuses) but not kept: the next request retries
-    /// instead of serving the unresolved login for [`MACHINE_FOR`].
+    /// (admission still refuses) but not kept in the cache: a later,
+    /// independent request retries instead of serving the unresolved
+    /// login for [`MACHINE_FOR`].
     fn machine_at(
         &self,
         now: Instant,
         read: impl FnOnce() -> Result<Machine, String>,
     ) -> Result<Machine, String> {
-        let mut cached = self.machine.lock().unwrap();
-        if let Some((at, machine)) = cached.as_ref()
-            && now.saturating_duration_since(*at) < MACHINE_FOR
+        let mut state = self.machine.lock().unwrap();
+        loop {
+            if let Some((at, machine)) = state.cached.as_ref()
+                && now.saturating_duration_since(*at) < MACHINE_FOR
+            {
+                return Ok(machine.clone());
+            }
+            if state.in_flight {
+                let generation = state.generation;
+                while state.in_flight && state.generation == generation {
+                    state = self.machine_done.wait(state).unwrap();
+                }
+                if let Some((flight_generation, result)) = &state.flight
+                    && *flight_generation > generation
+                {
+                    return result.clone();
+                }
+                continue;
+            }
+            break;
+        }
+        state.in_flight = true;
+        drop(state);
+        let result = read();
+        let mut state = self.machine.lock().unwrap();
+        state.in_flight = false;
+        state.generation += 1;
+        if let Ok(machine) = &result
+            && !(machine.has_owner && machine.owner.is_empty())
         {
-            return Ok(machine.clone());
+            state.cached = Some((now, machine.clone()));
         }
-        let machine = read()?;
-        if !(machine.has_owner && machine.owner.is_empty()) {
-            *cached = Some((now, machine.clone()));
-        }
-        Ok(machine)
+        state.flight = Some((state.generation, result.clone()));
+        self.machine_done.notify_all();
+        result
     }
 }
 
@@ -1486,6 +1531,7 @@ mod tests {
             local: false,
             prefix: String::new(),
             machine: Mutex::default(),
+            machine_done: Condvar::new(),
             push: None,
         };
         let start = Instant::now();
@@ -1516,6 +1562,7 @@ mod tests {
             local: false,
             prefix: String::new(),
             machine: Mutex::default(),
+            machine_done: Condvar::new(),
             push: None,
         };
         let start = Instant::now();
@@ -1545,6 +1592,7 @@ mod tests {
             local: false,
             prefix: String::new(),
             machine: Mutex::default(),
+            machine_done: Condvar::new(),
             push: None,
         });
         let start = Instant::now();
@@ -1571,6 +1619,91 @@ mod tests {
             assert_eq!(handle.join().unwrap(), "a@x");
         }
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn concurrent_unresolved_machine_reads_run_once_then_a_later_call_retries() {
+        let auth = Arc::new(Auth {
+            local: false,
+            prefix: String::new(),
+            machine: Mutex::default(),
+            machine_done: Condvar::new(),
+            push: None,
+        });
+        let start = Instant::now();
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let auth = Arc::clone(&auth);
+                let reads = Arc::clone(&reads);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    auth.machine_at(start, move || {
+                        reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(250));
+                        machine("", true)
+                    })
+                    .unwrap()
+                    .owner
+                })
+            })
+            .collect();
+        // Every waiter of the flight shares its unresolved result; the
+        // provider ran once, not once per waiter (each holding a slot).
+        for handle in handles {
+            assert_eq!(handle.join().unwrap(), "");
+        }
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // A later, independent call still retries (no 5-minute keeping
+        // of the unresolved login) and its resolved result then caches.
+        let later = || {
+            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            machine("a@x", true)
+        };
+        assert_eq!(auth.machine_at(start, later).unwrap().owner, "a@x");
+        assert_eq!(auth.machine_at(start, later).unwrap().owner, "a@x");
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn concurrent_failed_machine_reads_run_once_then_a_later_call_retries() {
+        let auth = Arc::new(Auth {
+            local: false,
+            prefix: String::new(),
+            machine: Mutex::default(),
+            machine_done: Condvar::new(),
+            push: None,
+        });
+        let start = Instant::now();
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let auth = Arc::clone(&auth);
+                let reads = Arc::clone(&reads);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    auth.machine_at(start, move || {
+                        reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(250));
+                        Err("down".to_string())
+                    })
+                })
+            })
+            .collect();
+        for handle in handles {
+            assert!(handle.join().unwrap().is_err());
+        }
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let later = || {
+            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            machine("a@x", true)
+        };
+        assert_eq!(auth.machine_at(start, later).unwrap().owner, "a@x");
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     fn request(headers: &[(&str, &str)]) -> Request {
