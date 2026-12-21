@@ -39,8 +39,8 @@ use crate::features::tower::TowerView;
 use crate::features::usage::{UsageEvent, UsageView};
 use crate::features::welcome::{WelcomeEvent, WelcomeView};
 use crate::features::workspaces::{
-    self, Badge, LayoutPreset, LayoutProfiles, LayoutTool, SavedPane, SavedState, SavedTab,
-    SavedWorkspace, TabLayout, ToolPlacement,
+    self, Badge, LayoutPreset, LayoutProfiles, LayoutTool, MachineItem, SavedPane, SavedRemotePane,
+    SavedState, SavedTab, SavedWorkspace, TabLayout, ToolPlacement,
 };
 use crate::shared::language;
 use crate::shared::pane::{

@@ -42,6 +42,24 @@ pub struct SavedPane {
     /// pane follows it again when it still runs there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub served: Option<String>,
+    /// The other machine's session or relay terminal this pane follows;
+    /// `None` for a pane of this computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<Box<SavedRemotePane>>,
+}
+
+/// Another machine's pane as saved: the machine's fingerprint and the
+/// host session or relay terminal it follows there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedRemotePane {
+    /// The machine's key (its fingerprint).
+    pub machine: String,
+    /// The host session or relay terminal id on that machine.
+    #[serde(flatten)]
+    pub target: MachineItem,
+    /// The machine's name, shown until its list arrives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_name: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

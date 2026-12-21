@@ -16,6 +16,7 @@ fn sample() -> SavedState {
         session: Some(PathBuf::from("/tmp/sessions/a.jsonl")),
         title: None,
         served: None,
+        remote: None,
     };
     let terminal = SavedPane {
         kind: PaneKind::Terminal,
@@ -24,6 +25,7 @@ fn sample() -> SavedState {
         session: None,
         title: None,
         served: None,
+        remote: None,
     };
     let file = SavedPane {
         kind: PaneKind::File,
@@ -32,6 +34,7 @@ fn sample() -> SavedState {
         session: None,
         title: None,
         served: None,
+        remote: None,
     };
     SavedState {
         version: VERSION,
@@ -533,8 +536,118 @@ fn folders_saved_inside_the_managed_install_come_back_at_the_profile() {
     assert_eq!(state.recent_folders, [gone]);
 }
 
-/// A tab's stamps round-trip; a tab without them (an older file, or never
-/// stamped) writes none and loads unset.
+/// A saved tab with a remote agent and a remote relay terminal in a split.
+fn remote_state() -> serde_json::Value {
+    serde_json::json!({
+        "workspaces": [{
+            "name": "app",
+            "root": "/srv/app",
+            "tabs": [{
+                "layout": {
+                    "split": {
+                        "axis": "horizontal",
+                        "ratio": 0.5,
+                        "first": {"leaf": {
+                            "kind": "agent",
+                            "cwd": "/srv/app",
+                            "title": "agent",
+                            "remote": {
+                                "machine": "SHA256:studio",
+                                "session": "7",
+                                "machine_name": "studio"
+                            }
+                        }},
+                        "second": {"leaf": {
+                            "kind": "terminal",
+                            "cwd": "/srv/app",
+                            "remote": {
+                                "machine": "SHA256:studio",
+                                "terminal": "shell",
+                                "machine_name": "studio"
+                            }
+                        }}
+                    }
+                },
+                "pinned": true,
+                "focused": 1
+            }],
+            "active_tab": 0
+        }]
+    })
+}
+
+/// A remote agent pane and a remote relay terminal pane keep their machine
+/// fingerprint and host session or terminal id through JSON, inside the same
+/// split tree local panes keep.
+#[test]
+fn remote_panes_round_trip() {
+    let input = remote_state();
+    let expected = input["workspaces"][0]["tabs"][0]["layout"].clone();
+    let state: SavedState = serde_json::from_value(input).unwrap();
+    let tab = &state.workspaces[0].tabs[0];
+    assert_eq!(tab.layout.leaves().len(), 2);
+    assert!(tab.pinned);
+    assert_eq!(tab.focused, 1);
+    let saved = serde_json::to_value(&state).unwrap();
+    assert_eq!(saved["workspaces"][0]["tabs"][0]["layout"], expected);
+}
+
+/// Remote panes survive writing and reading `workspaces.json`.
+#[test]
+fn remote_panes_file_round_trip() {
+    let dir = std::env::temp_dir().join(format!("gentle-ws-remote-file-{}", std::process::id()));
+    let path = dir.join("workspaces.json");
+    let input = remote_state();
+    let expected = input["workspaces"][0]["tabs"][0]["layout"].clone();
+    let state: SavedState = serde_json::from_value(input).unwrap();
+    save_to(&path, &state).unwrap();
+    let back = load_from(&path).expect("loads the saved remote panes");
+    assert_eq!(back, state);
+    let saved = serde_json::to_value(&back).unwrap();
+    assert_eq!(saved["workspaces"][0]["tabs"][0]["layout"], expected);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A file from before remote panes were saved loads unchanged, without a
+/// remote field written back for its local panes.
+#[test]
+fn old_files_without_remote_fields_load_unchanged() {
+    let state = sample();
+    let json = serde_json::to_value(&state).unwrap();
+    assert!(
+        json["workspaces"][0]["tabs"][0]["layout"]["leaf"]
+            .get("remote")
+            .is_none()
+    );
+    let back: SavedState = serde_json::from_value(json).unwrap();
+    assert_eq!(back, state);
+}
+
+/// An unknown pane kind beside a valid remote pane drops only that leaf:
+/// the remote pane and its identity stay.
+#[test]
+fn unknown_pane_kinds_drop_only_that_leaf_beside_remote_panes() {
+    let dir = std::env::temp_dir().join(format!("gentle-ws-remote-unknown-{}", std::process::id()));
+    let path = dir.join("workspaces.json");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut json = remote_state();
+    let expected = json["workspaces"][0]["tabs"][0]["layout"]["split"]["first"]["leaf"].clone();
+    json["workspaces"][0]["tabs"][0]["layout"]["split"]["second"]["leaf"]["kind"] =
+        "from_a_newer_build".into();
+    std::fs::write(&path, json.to_string()).unwrap();
+
+    let state = load_from(&path).expect("loads despite the unknown pane");
+    assert_eq!(state.workspaces.len(), 1);
+    assert_eq!(state.workspaces[0].tabs.len(), 1);
+    assert_eq!(state.workspaces[0].active_tab, 0);
+    let tab = &state.workspaces[0].tabs[0];
+    assert_eq!(tab.layout.leaves().len(), 1);
+    assert_eq!(tab.focused, 0);
+    let saved = serde_json::to_value(&tab.layout).unwrap();
+    assert_eq!(saved["leaf"], expected);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn tab_stamps_round_trip_and_are_optional() {
     let mut state = sample();

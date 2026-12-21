@@ -2834,6 +2834,7 @@ mod tests {
                     session: None,
                     title: None,
                     served: None,
+                    remote: None,
                 }),
                 pinned: false,
                 focused: 0,
@@ -3097,6 +3098,7 @@ mod tests {
             session: Some(conversation),
             title: Some("Saved conversation".into()),
             served: None,
+            remote: None,
         };
         let space = Space::new("shop".into(), std::env::temp_dir());
         with_workspace(cx, vec![space], 0, move |workspace, window, cx| {
@@ -3124,6 +3126,7 @@ mod tests {
             session: Some(conversation),
             served: None,
             title: None,
+            remote: None,
         };
         let space = Space::new("shop".into(), root.clone());
         with_workspace(cx, vec![space], 0, move |workspace, window, cx| {

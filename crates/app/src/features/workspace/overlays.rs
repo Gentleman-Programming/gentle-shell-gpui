@@ -1843,6 +1843,7 @@ mod tests {
             session: None,
             title: None,
             served: None,
+            remote: None,
         };
         let space = Space::new("A".into(), root.clone());
         with_workspace(cx, vec![space], 0, move |ws, window, cx| {
@@ -2072,6 +2073,7 @@ mod tests {
                         session: None,
                         title: None,
                         served: None,
+                        remote: None,
                     };
                     let pane = ws.restore_pane_in_space(0, &saved, window, cx).unwrap();
                     ws.push_pane_tab(pane, window, cx);

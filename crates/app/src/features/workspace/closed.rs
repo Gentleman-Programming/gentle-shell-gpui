@@ -440,6 +440,7 @@ mod tests {
                 session: None,
                 title: None,
                 served: None,
+                remote: None,
             }),
             pinned: false,
             focused: 0,
@@ -681,6 +682,7 @@ mod tests {
                 session: None,
                 served: None,
                 title: None,
+                remote: None,
             };
             ws.closed.push(Closed {
                 space: 0,
@@ -806,6 +808,7 @@ mod tests {
             served: None,
             session: None,
             title: None,
+            remote: None,
         }
     }
 
