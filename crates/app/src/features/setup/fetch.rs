@@ -508,6 +508,81 @@ fn binary_staging(dir: &Path) -> io::Result<PathBuf> {
     }
 }
 
+#[cfg(windows)]
+fn plain_entry(path: &Path) -> io::Result<fs::Metadata> {
+    use std::os::windows::fs::MetadataExt as _;
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_attributes() & 0x400 != 0 {
+        // FILE_ATTRIBUTE_REPARSE_POINT includes junctions as well as symlinks.
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(metadata)
+}
+
+/// Bind the recovery record to the destination and both files. No stored paths.
+#[cfg(windows)]
+fn recovery_record(target: &Path, previous: &Path, next: &Path) -> io::Result<[u8; 32]> {
+    use sha2::{Digest as _, Sha256};
+    let mut record = Sha256::new();
+    record.update(target.as_os_str().as_encoded_bytes());
+    const MAX_BINARY: u64 = 512 * 1024 * 1024;
+    for path in [previous, next] {
+        let metadata = plain_entry(path)?;
+        if !metadata.is_file() || metadata.len() > MAX_BINARY {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut file = fs::File::open(path)?.take(MAX_BINARY + 1);
+        let mut hash = Sha256::new();
+        let mut buffer = [0u8; 16 * 1024];
+        loop {
+            let n = file.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&buffer[..n]);
+        }
+        if file.limit() == 0 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        record.update(hash.finalize());
+    }
+    Ok(record.finalize().into())
+}
+
+#[cfg(windows)]
+fn recover_binary(dir: &Path, target: &Path) -> io::Result<()> {
+    if target.try_exists()? {
+        return Ok(());
+    }
+    plain_entry(dir)?;
+    let names = regex::Regex::new(r"^\.gentle-install-[0-9]+-[0-9]+$").expect("staging name");
+    for entry in fs::read_dir(dir)?.flatten() {
+        let scratch = entry.path();
+        if !names.is_match(&entry.file_name().to_string_lossy())
+            || !plain_entry(&scratch).is_ok_and(|m| m.is_dir())
+        {
+            continue;
+        }
+        let marker = scratch.join("restore");
+        let backup = scratch.join("previous");
+        let staged = scratch.join("next");
+        let mut record = [0u8; 32];
+        if plain_entry(&marker).is_ok_and(|m| m.is_file() && m.len() == 32)
+            && fs::File::open(&marker)
+                .and_then(|mut f| f.read_exact(&mut record))
+                .is_ok()
+            && recovery_record(target, &backup, &staged).is_ok_and(|hash| hash == record)
+        {
+            move_without_replacing(&backup, target)?;
+            let _ = fs::remove_file(marker);
+            let _ = fs::remove_file(staged);
+            let _ = fs::remove_dir(scratch);
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Copy the download once per target and publish the complete file by rename.
 pub(super) fn place_binary(found: &Path, target: &Path, words: &Words) -> Result<(), String> {
     let dir = target
@@ -517,6 +592,8 @@ pub(super) fn place_binary(found: &Path, target: &Path, words: &Words) -> Result
     fs::create_dir_all(dir)
         .map_err(|e| format!("{} {}: {e}", words.error_create, dir.display()))?;
     let install_error = |e| format!("{} {}: {e}", words.error_install, target.display());
+    #[cfg(windows)]
+    recover_binary(dir, target).map_err(install_error)?;
     let scratch = binary_staging(dir).map_err(install_error)?;
     let staged = scratch.join("next");
     let mut output = fs::File::create_new(&staged).map_err(|e| {
@@ -539,8 +616,17 @@ pub(super) fn place_binary(found: &Path, target: &Path, words: &Words) -> Result
         if result.is_err() && fs::symlink_metadata(target).is_ok_and(|m| m.is_file()) {
             // A running executable may allow moving but not replacement.
             let backup = scratch.join("previous");
-            move_without_replacing(target, &backup)?;
-            return finish_replacement(&staged, target, &backup);
+            plain_entry(dir)?;
+            let marker = scratch.join("restore");
+            let record = recovery_record(target, target, &staged)?;
+            let mut file = fs::File::create_new(&marker)?;
+            let written = file.write_all(&record).and_then(|()| file.sync_all());
+            drop(file);
+            let result = written
+                .and_then(|()| move_without_replacing(target, &backup))
+                .and_then(|()| finish_replacement(&staged, target, &backup));
+            let _ = fs::remove_file(marker);
+            return result;
         }
         result
     });
@@ -1124,6 +1210,41 @@ mod tests {
                 0o755
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn interrupted_swap_recovers_only_its_original_before_a_failed_copy() {
+        use sha2::{Digest as _, Sha256};
+        let dir = binary_test_dir("interrupted");
+        let target = dir.0.join("engram.exe");
+        let missing = dir.0.join("missing");
+        let scratch = binary_staging(&dir.0).unwrap();
+        let backup = scratch.join("previous");
+        let marker = scratch.join("restore");
+        fs::write(scratch.join("next"), b"update").unwrap();
+        fs::write(&backup, b"unrelated").unwrap();
+        fs::write(&marker, b"../unrelated").unwrap();
+        let retry = |path: &Path| place_binary(&missing, path, &Words::english()).unwrap_err();
+        retry(&target);
+        assert!(!target.exists());
+
+        let mut record = Sha256::new();
+        record.update(target.as_os_str().as_encoded_bytes());
+        record.update(Sha256::digest(b"installed"));
+        record.update(Sha256::digest(b"update"));
+        fs::write(&marker, record.finalize()).unwrap();
+        retry(&target);
+        assert!(!target.exists());
+        assert_eq!(fs::read(&backup).unwrap(), b"unrelated");
+
+        fs::write(&backup, b"installed").unwrap();
+        let other = dir.0.join("merman-cli.exe");
+        retry(&other);
+        assert!(!other.exists());
+        retry(&target);
+        assert_eq!(fs::read(&target).unwrap(), b"installed");
+        assert!(!scratch.exists());
     }
 
     #[cfg(windows)]
