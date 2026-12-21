@@ -807,7 +807,9 @@ function actionLine(machine, session) {
 // ---------------------------------------------------------------------------
 // 3 · Conversation
 
-const TOOL_TITLES = { bash: 'Bash', edit: 'Edit', write: 'Write', read: 'Read', grep: 'Grep', find: 'Find', ls: 'List', todo: 'Todo' };
+const TOOL_TITLES = { bash: 'tool_name_bash', edit: 'tool_name_edit', write: 'tool_name_write', read: 'tool_name_read', grep: 'tool_name_grep', find: 'tool_name_find', ls: 'tool_name_ls', todo: 'tool_name_todo' };
+const AGENT_STATES = { queued: 'agent_state_queued', waiting: 'agent_state_waiting', completed: 'agent_state_completed', cancelled: 'agent_state_cancelled', running: 'helper_working' };
+const USAGE_WINDOWS = { week: 'usage_window_week', '7d': 'usage_window_week', '5h': 'usage_window_five_hours' };
 const TOOL_VERBS = { bash: 'verb_bash', edit: 'verb_edit', write: 'verb_write', read: 'verb_read', grep: 'verb_grep', find: 'verb_find', ls: 'verb_ls' };
 const TOOL_STATUS = { running: 'status_running', done: 'status_done', failed: 'status_failed' };
 const DIALOGS = new Set(['confirm', 'select', 'input', 'editor']);
@@ -817,7 +819,7 @@ const OUTPUT_LINES = 400;
 const GONE_AFTER = 3; // refused session streams before asking whether it still exists
 
 function toolTitle(name) {
-  if (TOOL_TITLES[name]) return TOOL_TITLES[name];
+  if (Object.hasOwn(TOOL_TITLES, name)) return ui(TOOL_TITLES[name]);
   const words = String(name || 'tool').replace(/_/g, ' ');
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
@@ -2392,7 +2394,7 @@ export function conversation(machineId, sessionId) {
         refill(sheet.body, agents.length ? h('ul', { class: 'runs' }, agents.map((a) => {
           const live = isLiveAgent(a);
           return h('li', { class: live ? 'live' : '' },
-            h('div', { class: 'rh' }, h('b', {}, a.agent || a.id), h('span', { class: `st ${live ? 'working' : a.status === 'failed' ? 'error' : 'on'}` }, a.status)),
+            h('div', { class: 'rh' }, h('b', {}, a.agent || a.id), h('span', { class: `st ${live ? 'working' : a.status === 'failed' ? 'error' : 'on'}` }, Object.hasOwn(AGENT_STATES, a.status) ? ui(AGENT_STATES[a.status]) : a.status)),
             h('p', { class: 'd' }, [a.lastStep?.label || a.lastStep?.text || a.label, a.activeTool ? ui('agent_running', { tool: a.activeTool }) : ''].filter(Boolean).join(' · ')),
             h('p', { class: 'meta' }, [a.model, a.thinking, a.turns != null ? uiCount('agent_turns', a.turns) : '', a.toolCalls != null ? uiCount('agent_tools', a.toolCalls) : '', money(a.usage?.cost)].filter(Boolean).join(' · ')),
             live ? h('button', { class: 'btn sec small warn', type: 'button', onclick: async (e) => {
@@ -3792,7 +3794,7 @@ export function usageRows(data) {
       name: String(l.name || ''),
       reached: l.limitReached === true,
       windows: (Array.isArray(l.windows) ? l.windows : []).map((w) => ({
-        label: String(w.label || ''),
+        label: Object.hasOwn(USAGE_WINDOWS, w.label) ? ui(USAGE_WINDOWS[w.label]) : String(w.label || ''),
         percent: Math.max(0, Math.min(100, Number(w.usedPercent) || 0)),
         reset: resetText(w.resetAt),
       })),
