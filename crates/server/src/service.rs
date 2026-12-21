@@ -1121,6 +1121,25 @@ mod tests {
         );
     }
 
+    fn service_test_dir(case: &str) -> std::path::PathBuf {
+        let name = format!("gss-svc-{case}-{}", std::process::id());
+        let dir = std::env::temp_dir().join(&name);
+        #[cfg(unix)]
+        {
+            // macOS runners can have a long TMPDIR. Check the full socket path,
+            // including the filename, and leave room for the trailing NUL.
+            let fits = |dir: &Path| {
+                std::os::unix::net::SocketAddr::from_pathname(Paths::in_dir(dir).endpoint).is_ok()
+            };
+            if !fits(&dir) {
+                let short = Path::new("/tmp").join(name);
+                assert!(fits(&short), "socket path too long: {}", short.display());
+                return short;
+            }
+        }
+        dir
+    }
+
     fn bind_raw_endpoint(paths: &Paths) -> Box<dyn std::any::Any + Send> {
         let _ = std::fs::remove_file(&paths.endpoint);
         #[cfg(unix)]
@@ -1141,7 +1160,7 @@ mod tests {
 
     #[test]
     fn wait_for_existing_rejects_hung_reachable_listener_without_hello() {
-        let dir = std::env::temp_dir().join(format!("gss-svc-hang-{}", std::process::id()));
+        let dir = service_test_dir("hang");
         let _ = std::fs::remove_dir_all(&dir);
         let paths = Paths::in_dir(&dir);
         paths.create().unwrap();
@@ -1160,7 +1179,7 @@ mod tests {
 
     #[test]
     fn wait_for_stop_waits_for_both_lock_release_and_endpoint_close() {
-        let dir = std::env::temp_dir().join(format!("gss-svc-stop-{}", std::process::id()));
+        let dir = service_test_dir("stop");
         let _ = std::fs::remove_dir_all(&dir);
         let paths = Paths::in_dir(&dir);
         paths.create().unwrap();
@@ -1244,7 +1263,7 @@ mod tests {
     fn stop_within_handles_absent_stopping_stuck_and_starting_locked_servers() {
         use std::io::{BufRead as _, BufReader, Write as _};
 
-        let dir = std::env::temp_dir().join(format!("gss-svc-stop-lock-{}", std::process::id()));
+        let dir = service_test_dir("stop-lock");
         let _ = std::fs::remove_dir_all(&dir);
         let paths = Paths::in_dir(&dir);
         paths.create().unwrap();
@@ -1369,8 +1388,7 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        let dir =
-            std::env::temp_dir().join(format!("gss-svc-stop-successor-{}", std::process::id()));
+        let dir = service_test_dir("stop-successor");
         let _ = std::fs::remove_dir_all(&dir);
         let paths = Paths::in_dir(&dir);
         paths.create().unwrap();
@@ -1610,8 +1628,7 @@ mod tests {
 
     #[test]
     fn stop_within_does_not_adopt_a_successor_greeting_when_the_owner_was_unknown() {
-        let dir =
-            std::env::temp_dir().join(format!("gss-svc-unknown-hello-{}", std::process::id()));
+        let dir = service_test_dir("unknown-hello");
         let _ = std::fs::remove_dir_all(&dir);
         let paths = Paths::in_dir(&dir);
         paths.create().unwrap();
@@ -1623,16 +1640,15 @@ mod tests {
 
         let stopper = spawn_stop(&paths);
 
-        // A connection (if stop connects at all) proves the owner was sampled
-        // while unknown. A exits and successor B takes the lock and publishes
-        // its identity before the greeting is answered, as B.
-        let in_flight = accept_within(&raw_a, Duration::from_millis(500));
+        // Wait for the connection before handing off the lock: starting the
+        // worker thread alone doesn't prove it sampled the unknown owner.
+        let in_flight = accept_within(&raw_a, Duration::from_secs(2))
+            .expect("stop must connect before the lock handoff");
         drop(lock_a);
         let lock_b = local::InstanceLock::acquire(&paths).unwrap();
         let instance_b = lock_b.instance().to_string();
-        let successor_received_stop = in_flight.is_some_and(|stream| {
-            answer_hello_and_see_stop(stream, Some(&instance_b), Duration::from_secs(1))
-        });
+        let successor_received_stop =
+            answer_hello_and_see_stop(in_flight, Some(&instance_b), Duration::from_secs(1));
 
         let result = stopper.join().unwrap();
         drop(raw_a);
@@ -1654,8 +1670,7 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        let dir =
-            std::env::temp_dir().join(format!("gss-svc-unknown-retry-{}", std::process::id()));
+        let dir = service_test_dir("unknown-retry");
         let _ = std::fs::remove_dir_all(&dir);
         let paths = Paths::in_dir(&dir);
         paths.create().unwrap();
@@ -1711,8 +1726,7 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        let dir =
-            std::env::temp_dir().join(format!("gss-svc-lockless-retry-{}", std::process::id()));
+        let dir = service_test_dir("lockless-retry");
         let _ = std::fs::remove_dir_all(&dir);
         let paths = Paths::in_dir(&dir);
         paths.create().unwrap();
@@ -1759,7 +1773,7 @@ mod tests {
 
     #[test]
     fn stop_within_still_stops_a_reachable_lockless_legacy_server() {
-        let dir = std::env::temp_dir().join(format!("gss-svc-legacy-stop-{}", std::process::id()));
+        let dir = service_test_dir("legacy-stop");
         let _ = std::fs::remove_dir_all(&dir);
         let paths = Paths::in_dir(&dir);
         paths.create().unwrap();
@@ -1787,7 +1801,7 @@ mod tests {
 
     #[test]
     fn stop_within_waits_out_a_lock_holder_that_never_published_an_owner() {
-        let dir = std::env::temp_dir().join(format!("gss-svc-unknown-exit-{}", std::process::id()));
+        let dir = service_test_dir("unknown-exit");
         let _ = std::fs::remove_dir_all(&dir);
         let paths = Paths::in_dir(&dir);
         paths.create().unwrap();
@@ -1826,8 +1840,7 @@ mod tests {
 
     #[test]
     fn stop_within_does_not_stop_a_server_that_locked_after_a_lockless_greeting_began() {
-        let dir =
-            std::env::temp_dir().join(format!("gss-svc-unlocked-hello-{}", std::process::id()));
+        let dir = service_test_dir("unlocked-hello");
         let _ = std::fs::remove_dir_all(&dir);
         let paths = Paths::in_dir(&dir);
         paths.create().unwrap();
@@ -1862,8 +1875,7 @@ mod tests {
     fn stop_within_does_not_stop_a_server_that_locked_during_a_lockless_retry_greeting() {
         use std::io::Write as _;
 
-        let dir =
-            std::env::temp_dir().join(format!("gss-svc-unlocked-retry-{}", std::process::id()));
+        let dir = service_test_dir("unlocked-retry");
         let _ = std::fs::remove_dir_all(&dir);
         let paths = Paths::in_dir(&dir);
         paths.create().unwrap();
@@ -1907,8 +1919,7 @@ mod tests {
 
     #[test]
     fn stop_within_fails_when_an_unknown_owner_is_replaced_after_releasing_the_lock() {
-        let dir =
-            std::env::temp_dir().join(format!("gss-svc-unknown-relock-{}", std::process::id()));
+        let dir = service_test_dir("unknown-relock");
         let _ = std::fs::remove_dir_all(&dir);
         let paths = Paths::in_dir(&dir);
         paths.create().unwrap();
@@ -1950,7 +1961,7 @@ mod tests {
 
     #[test]
     fn stop_within_stops_a_lock_holder_that_never_publishes_an_owner_record() {
-        let dir = std::env::temp_dir().join(format!("gss-svc-pidless-lock-{}", std::process::id()));
+        let dir = service_test_dir("pidless-lock");
         let _ = std::fs::remove_dir_all(&dir);
         let paths = Paths::in_dir(&dir);
         paths.create().unwrap();
@@ -1982,7 +1993,7 @@ mod tests {
 
     #[test]
     fn stop_within_explains_an_owner_record_left_by_a_server_that_crashed() {
-        let dir = std::env::temp_dir().join(format!("gss-svc-stale-record-{}", std::process::id()));
+        let dir = service_test_dir("stale-record");
         let _ = std::fs::remove_dir_all(&dir);
         let paths = Paths::in_dir(&dir);
         paths.create().unwrap();
@@ -2019,7 +2030,7 @@ mod tests {
 
     #[test]
     fn stop_within_still_stops_a_lockless_server_that_reports_an_instance() {
-        let dir = std::env::temp_dir().join(format!("gss-svc-legacy-inst-{}", std::process::id()));
+        let dir = service_test_dir("legacy-inst");
         let _ = std::fs::remove_dir_all(&dir);
         let paths = Paths::in_dir(&dir);
         paths.create().unwrap();
@@ -2050,8 +2061,7 @@ mod tests {
         use std::io::{BufRead as _, BufReader, Write as _};
         use std::sync::Arc;
 
-        let dir =
-            std::env::temp_dir().join(format!("gss-svc-install-verify-{}", std::process::id()));
+        let dir = service_test_dir("install-verify");
         let _ = std::fs::remove_dir_all(&dir);
         let paths = Paths::in_dir(&dir);
         paths.create().unwrap();
