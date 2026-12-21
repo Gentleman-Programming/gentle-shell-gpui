@@ -455,7 +455,7 @@ mod tests {
     #[test]
     fn bind_succeeds_during_concurrent_lock_held_polling() {
         use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::mpsc;
 
         let dir = std::env::temp_dir().join(format!("gss-lock-poll-{}", std::process::id()));
@@ -465,50 +465,56 @@ mod tests {
         // Pre-create the endpoint lock file as left behind by a previous run.
         std::fs::File::create(paths.lock()).unwrap();
 
+        // 1. Deterministically exercise exclusive-lock retry against a transient
+        //    shared lock held across `acquire_exclusive_lock`.
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let holder_lock = paths.lock();
+        let holder = std::thread::spawn(move || {
+            let file = open_lock_file(&holder_lock).unwrap();
+            file.try_lock_shared().unwrap();
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            drop(file);
+        });
+        locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let listener = Listener::bind_with_hook(&paths, || {
+            release_tx.send(()).unwrap();
+        })
+        .expect("bind must retry until the transient shared lock is released");
+        holder.join().unwrap();
+        assert!(lock_held(&paths));
+        drop(listener);
+
+        // 2. Repeated binds under concurrent `lock_held` polling (50x faster
+        //    than the 50 ms loops in `service.rs` / `bridge.rs`, without
+        //    starving macOS `flock(LOCK_EX)` in a zero-sleep tight loop).
         let stop = Arc::new(AtomicBool::new(false));
         let stop_poller = stop.clone();
-        let probes = Arc::new(AtomicUsize::new(0));
-        let poller_probes = probes.clone();
         let (started_tx, started_rx) = mpsc::channel();
         let poll_paths = paths.clone();
         let poller = std::thread::spawn(move || {
             let mut signalled = false;
             while !stop_poller.load(Ordering::Relaxed) {
                 let _ = lock_held(&poll_paths);
-                poller_probes.fetch_add(1, Ordering::Relaxed);
                 if !signalled {
                     let _ = started_tx.send(());
                     signalled = true;
                 }
-                // Still 50x faster than real 50 ms callers (`service.rs` /
-                // `bridge.rs`), without starving macOS `flock(LOCK_EX)` in a
-                // zero-sleep tight loop.
                 std::thread::sleep(Duration::from_millis(1));
             }
         });
 
         started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        let probes_before_binds = probes.load(Ordering::Relaxed);
         for _ in 0..10 {
             let listener =
                 Listener::bind(&paths).expect("transient lock_held probes must not abort bind");
-            if probes.load(Ordering::Relaxed) == probes_before_binds {
-                let wait_until = std::time::Instant::now() + Duration::from_secs(2);
-                while probes.load(Ordering::Relaxed) == probes_before_binds
-                    && std::time::Instant::now() < wait_until
-                {
-                    std::thread::yield_now();
-                }
-            }
             drop(listener);
         }
 
         stop.store(true, Ordering::Relaxed);
         poller.join().unwrap();
-        assert!(
-            probes.load(Ordering::Relaxed) > probes_before_binds,
-            "poller must advance during the bind phase"
-        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
