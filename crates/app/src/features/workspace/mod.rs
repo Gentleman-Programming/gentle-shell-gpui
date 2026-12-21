@@ -459,6 +459,13 @@ struct Space {
     /// Tabs whose saved remote terminals are attaching, by tab id: they stay
     /// unbuilt until the attach answers ([`Workspace::ensure_tab_built`]).
     pending_restores: std::collections::HashSet<usize>,
+    /// Tabs whose saved remote panes wait for a machine's session or
+    /// terminal listing before they can build, by tab id; retried when
+    /// `Remote` changes ([`Workspace::retry_waiting_restores`]).
+    waiting_restores: std::collections::HashSet<usize>,
+    /// Keeps the `Remote` observer that retries `waiting_restores` alive
+    /// while this space has its first waiting tab.
+    restore_watch: Option<Subscription>,
     /// The badge's chosen icon and color.
     badge: Badge,
     /// Whether this workspace's sessions are visible in the sidebar.
@@ -477,6 +484,8 @@ impl Space {
             active: 0,
             previous: None,
             pending_restores: std::collections::HashSet::new(),
+            waiting_restores: std::collections::HashSet::new(),
+            restore_watch: None,
             badge: Badge::default(),
             sidebar_expanded: true,
             project_group: None,
@@ -792,6 +801,8 @@ impl Workspace {
                     active: 0,
                     previous: None,
                     pending_restores: std::collections::HashSet::new(),
+                    waiting_restores: std::collections::HashSet::new(),
+                    restore_watch: None,
                     badge: w.badge,
                     sidebar_expanded: w.sidebar_expanded,
                     project_group: w.project_group,

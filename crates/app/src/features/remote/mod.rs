@@ -52,11 +52,12 @@ pub(crate) use machines::attach_deferred;
 pub(crate) use machines::set_terminal_list;
 pub(crate) use machines::{
     AssignmentDelivery, AssignmentHistory, AssignmentRun, BotCreateError, IdleTimeout,
-    close_detached_terminal, create_bot, follow_shell_folders, listed_session, listed_terminal,
-    login_target, refresh_assignments, refresh_bots, refresh_idle_timeouts, refresh_terminals,
-    refuse_bot_delete, request_assignment_run, request_bot_daily, request_bot_delete,
-    retry_first_host, set_idle_timeout, shell_focused, shell_wrote, start_new_assignment,
-    submit_assignment, take_bot_delete_refusal, terminal_ended, terminal_machine, terminal_target,
+    RemoteListing, close_detached_terminal, create_bot, follow_shell_folders, login_target,
+    refresh_assignments, refresh_bots, refresh_idle_timeouts, refresh_terminals, refuse_bot_delete,
+    request_assignment_run, request_bot_daily, request_bot_delete, retry_first_host,
+    session_listing, set_idle_timeout, shell_focused, shell_wrote, start_new_assignment,
+    submit_assignment, take_bot_delete_refusal, terminal_ended, terminal_listing, terminal_machine,
+    terminal_target,
 };
 pub use machines::{
     Machine, NOT_CONNECTED, State as MachineState, add as add_machine, asleep, browse,
@@ -67,7 +68,7 @@ pub use machines::{
     this_machine,
 };
 #[cfg(test)]
-pub(crate) use machines::{reconnect, serve_machine};
+pub(crate) use machines::{reconnect, serve_machine, serve_machine_unlisted, set_session_list};
 #[cfg(all(test, unix))]
 pub(crate) use machines::{run_over, serve_this_machine, set_machine_state, set_this_machine};
 pub use runner::Runner;
