@@ -39,8 +39,8 @@ use crate::features::usage::{UsageEvent, UsageView};
 use crate::features::welcome::{WelcomeEvent, WelcomeView};
 use crate::features::workspaces::{
     self, Badge, LayoutPreset, LayoutProfiles, LayoutTool, MachineItem, SavedMessage, SavedPane,
-    SavedRecipient, SavedRemotePane,
-    SavedState, SavedTab, SavedWorkspace, TabLayout, ToolPlacement,
+    SavedRecipient, SavedRemotePane, SavedState, SavedTab, SavedWorkspace, TabLayout,
+    ToolPlacement,
 };
 use crate::shared::language;
 use crate::shared::pane::{
@@ -492,6 +492,9 @@ struct Space {
     /// The id of the tab shown before the active one: closing the active tab
     /// goes back to it. Not saved; it only lives while the app runs.
     previous: Option<usize>,
+    /// Tabs whose saved remote terminals are attaching, by tab id: they stay
+    /// unbuilt until the attach answers ([`Workspace::ensure_tab_built`]).
+    pending_restores: std::collections::HashSet<usize>,
     /// The badge's chosen icon and color.
     badge: Badge,
     /// Whether this workspace's sessions are visible in the sidebar.
@@ -509,6 +512,7 @@ impl Space {
             tabs: Vec::new(),
             active: 0,
             previous: None,
+            pending_restores: std::collections::HashSet::new(),
             badge: Badge::default(),
             sidebar_expanded: true,
             project_group: None,
@@ -841,6 +845,7 @@ impl Workspace {
                     tabs: Vec::new(),
                     active: 0,
                     previous: None,
+                    pending_restores: std::collections::HashSet::new(),
                     badge: w.badge,
                     sidebar_expanded: w.sidebar_expanded,
                     project_group: w.project_group,
