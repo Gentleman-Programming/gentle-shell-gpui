@@ -53,7 +53,7 @@ impl SessionView {
                     .text_size(rems(14. / 16.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(ui::fg())
-                    .child(title),
+                    .child(title.clone()),
             );
 
         let rows = review.rows.iter().enumerate().map(|(i, row)| {
@@ -103,6 +103,8 @@ impl SessionView {
                 "review-content-{}",
                 review.dialog_id
             )))
+            .role(Role::Group)
+            .aria_label(title.clone())
             .min_h_0()
             .scroll_y()
             .gap_2()
@@ -170,11 +172,13 @@ impl SessionView {
             let id = ("review-key", action as usize);
             let cap = ui::key_button(id, key)
                 .debug_selector(move || format!("review-key-{action}"))
+                .aria_label(label.clone())
                 .on_click(cx.listener(move |this, _, window, cx| match action {
                     0 => this.send_review(window, cx),
                     1 => this.change_last_answer(window, cx),
                     _ => this.answer_dialog(UiAnswer::Cancelled, window, cx),
                 }))
+                .test_support()
                 .into_any_element();
             h_flex().gap_1().child(cap).child(
                 div()

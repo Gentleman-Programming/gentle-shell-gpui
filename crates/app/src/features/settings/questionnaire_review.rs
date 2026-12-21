@@ -11,23 +11,27 @@ use crate::shared::language;
 
 impl SettingsView {
     pub(super) fn questionnaire_review_section(&self, cx: &mut Context<Self>) -> Div {
+        let review = language::text(cx, "settings.appearance.questionnaire_review.review");
         section(
             IconName::ListTodo,
             language::text(cx, "settings.appearance.questionnaire_review.section"),
         )
         .child(setting(
-            language::text(cx, "settings.appearance.questionnaire_review.review"),
+            review.clone(),
             Some(language::text(cx, "settings.appearance.questionnaire_review.review_hint").into()),
             div()
                 .debug_selector(|| "questionnaire-review-switch".into())
-                .child(switch(
-                    "questionnaire-review",
-                    questionnaire_review::enabled(cx),
-                    cx.listener(|_, on: &bool, _, cx| {
-                        questionnaire_review::set_enabled(*on, cx);
-                        cx.notify();
-                    }),
-                )),
+                .child(
+                    switch(
+                        "questionnaire-review",
+                        questionnaire_review::enabled(cx),
+                        cx.listener(|_, on: &bool, _, cx| {
+                            questionnaire_review::set_enabled(*on, cx);
+                            cx.notify();
+                        }),
+                    )
+                    .accessibility_label(review),
+                ),
         ))
     }
 }
@@ -105,5 +109,28 @@ mod tests {
         let saved = crate::shared::themes::read_key(&path, "reviewQuestionnaires")
             .expect("reviewQuestionnaires saved");
         assert_eq!(saved.as_bool(), Some(false));
+
+        // The switch is named for screen readers and takes a click.
+        cx.simulate_accessibility_activation();
+        draw(&mut cx);
+        let tree: serde_json::Value = cx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .expect("an accessibility tree");
+        let label = cx.update(|_, cx| {
+            crate::shared::language::text(cx, "settings.appearance.questionnaire_review.review")
+        });
+        let switch = tree["nodes"]
+            .as_object()
+            .expect("nodes")
+            .values()
+            .find(|node| node["aria"]["role"] == "Switch" && node["aria"]["label"] == label)
+            .unwrap_or_else(|| panic!("no named review switch: {tree}"));
+        assert!(
+            switch["aria"]["on_action"]
+                .as_array()
+                .is_some_and(|actions| actions.iter().any(|action| action == "Click")),
+            "the review switch takes a screen reader's click"
+        );
     }
 }
