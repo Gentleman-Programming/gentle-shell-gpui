@@ -32,8 +32,8 @@ static SAVED: RwLock<Option<Backend>> = RwLock::new(None);
 /// flight ([`Probed`]) instead of asking again.
 ///
 /// Lock order, never the reverse: [`SYNCING`] → an [`engram`] plan's probe
-/// → a [`SHELLS`] key's probe → a [`PATHS`] key's probe (`own_shell` asks
-/// through `run`, which reads `login_path`). [`SYNCED`], [`HOMES_OF`], each
+/// → a [`SHELLS`] key's probe → a [`PATHS`] key's probe (`own_shell` reads
+/// `login_path` before its probe, which then asks with that PATH). [`SYNCED`], [`HOMES_OF`], each
 /// cache's kept answers and its map of per-key probe locks are only held
 /// briefly, with nothing taken inside them but `pi_rpc`'s homes inside
 /// [`HOMES_OF`].
@@ -154,9 +154,28 @@ pub fn launch_spec(
 static SHELLS: LazyLock<Probed<Backend, Option<String>>> = LazyLock::new(Probed::new);
 
 /// Where `gentle-shell` is in `choice`, asked once per backend for tab
-/// starts and Settings ([`forget_paths`] asks again).
+/// starts and Settings ([`forget_paths`] asks again) ([`own_shell_in`]).
 pub fn own_shell(choice: &Backend) -> Option<String> {
-    SHELLS.get_or_probe(choice, || gentle_shell_path(choice))
+    own_shell_in(&SHELLS, choice, login_path(choice), |path| {
+        shell_path_with(choice, path)
+    })
+}
+
+/// [`own_shell`] through `cache`, with `choice`'s login PATH `path` and
+/// `lookup` finding `gentle-shell` with a PATH (`None`: the backend's
+/// default one). Only the login PATH's answer is kept: with that PATH
+/// unknown (a distro still booting, a probe that timed out) the default
+/// PATH's answer, which may differ, serves this call alone.
+fn own_shell_in(
+    cache: &Probed<Backend, Option<String>>,
+    choice: &Backend,
+    path: Option<String>,
+    lookup: impl FnOnce(Option<&str>) -> Option<String>,
+) -> Option<String> {
+    match path {
+        Some(path) => cache.get_or_probe(choice, || lookup(Some(&path))),
+        None => lookup(None),
+    }
 }
 
 /// A file the app gives every agent (its instructions, its extensions),
@@ -519,8 +538,18 @@ pub fn read(choice: &Backend, path: &str) -> Option<String> {
 /// Run `program` with `args` on `choice` with its login PATH: whether it
 /// succeeded, and its output (stdout). Blocking, within the probe timeout.
 pub fn run(choice: &Backend, program: &str, args: &[&str]) -> Option<(bool, String)> {
+    run_with(choice, login_path(choice).as_deref(), program, args)
+}
+
+/// [`run`] with the PATH `path` (`None`: the backend's default one).
+fn run_with(
+    choice: &Backend,
+    path: Option<&str>,
+    program: &str,
+    args: &[&str],
+) -> Option<(bool, String)> {
     let mut argv = vec!["env".to_string()];
-    argv.extend(login_path(choice).map(|path| format!("PATH={path}")));
+    argv.extend(path.map(|path| format!("PATH={path}")));
     argv.push(program.to_string());
     argv.extend(args.iter().map(|arg| arg.to_string()));
     run_in(choice, &argv)
@@ -752,19 +781,23 @@ fn reported_home(choice: &Backend) -> Option<Option<String>> {
         return Some(None);
     };
     let path = login_path(choice);
-    reported_home_with(own_shell(choice).as_deref(), path.as_deref(), |path| {
-        let argv = version_probe(launch, path);
-        let (program, args) = argv.split_first()?;
-        let mut command = pi_rpc::command(program);
-        // This computer's PATH finds the launcher (wsl.exe); the backend's
-        // travels as an argument.
-        command
-            .args(args)
-            .env("PATH", pi_rpc::child_path())
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        pi_rpc::output_within(&mut command, Duration::from_secs(30))
-    })
+    reported_home_with(
+        || own_shell(choice),
+        path.as_deref(),
+        |path| {
+            let argv = version_probe(launch, path);
+            let (program, args) = argv.split_first()?;
+            let mut command = pi_rpc::command(program);
+            // This computer's PATH finds the launcher (wsl.exe); the backend's
+            // travels as an argument.
+            command
+                .args(args)
+                .env("PATH", pi_rpc::child_path())
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            pi_rpc::output_within(&mut command, Duration::from_secs(30))
+        },
+    )
 }
 
 /// The argv of `gentle-shell --version` through `launch` (a backend's, from
@@ -779,23 +812,25 @@ fn version_probe(launch: Vec<String>, path: &str) -> Vec<String> {
     argv
 }
 
-/// [`reported_home`]'s rule, from where `gentle-shell` is on the backend's
-/// login PATH (`found`), that login PATH (`path`) and its `--version` with it
-/// (`run`: whether it succeeded, and its output): `Some(None)` when only
-/// Windows' install is visible there (not run: agents don't start it) or it
-/// ran and exited without one (a non-zero exit, no `home` line); `None` when
-/// the login PATH is unknown (not run: the backend's default PATH isn't the
-/// one agents get), or it couldn't start or didn't finish within the timeout
-/// (a distro still booting): unknown.
+/// [`reported_home`]'s rule, from the backend's login PATH (`path`), where
+/// `gentle-shell` is on it (`found`, asked only with that PATH known) and
+/// its `--version` with it (`run`: whether it succeeded, and its output):
+/// `None` when the login PATH is unknown (neither asked: the backend's
+/// default PATH isn't the one agents get), or it couldn't start or didn't
+/// finish within the timeout (a distro still booting): unknown;
+/// `Some(None)` when only Windows' install is visible there (not run: agents
+/// don't start it) or it ran and exited without one (a non-zero exit, no
+/// `home` line).
 fn reported_home_with(
-    found: Option<&str>,
+    found: impl FnOnce() -> Option<String>,
     path: Option<&str>,
     run: impl FnOnce(&str) -> Option<(bool, String)>,
 ) -> Option<Option<String>> {
-    if found.is_some_and(backend::is_windows_file) {
+    let path = path?;
+    if found().is_some_and(|found| backend::is_windows_file(&found)) {
         return Some(None);
     }
-    let (ok, out) = run(path?)?;
+    let (ok, out) = run(path)?;
     Some(ok.then(|| backend::reported_agent_home(&out)).flatten())
 }
 
@@ -923,7 +958,13 @@ fn run_in(choice: &Backend, argv: &[String]) -> Option<(bool, String)> {
 /// Where `gentle-shell` is on `choice`'s login PATH; in WSL it may be a
 /// Windows install seen through interop ([`backend::is_windows_file`]).
 pub fn gentle_shell_path(choice: &Backend) -> Option<String> {
-    run(choice, "sh", &["-c", "command -v gentle-shell"])
+    shell_path_with(choice, login_path(choice).as_deref())
+}
+
+/// [`gentle_shell_path`] with the PATH `path` (`None`: the backend's
+/// default one).
+fn shell_path_with(choice: &Backend, path: Option<&str>) -> Option<String> {
+    run_with(choice, path, "sh", &["-c", "command -v gentle-shell"])
         .filter(|(ok, _)| *ok)
         .map(|(_, out)| out.trim().to_string())
         .filter(|path| !path.is_empty())
@@ -1243,15 +1284,15 @@ mod tests {
     /// finish is unknown, asked again after the cooldown.
     #[test]
     fn only_a_completed_probe_says_a_distro_has_no_agent_home() {
-        let windows = Some("/mnt/c/Users/me/AppData/Roaming/npm/gentle-shell");
+        let windows = || Some("/mnt/c/Users/me/AppData/Roaming/npm/gentle-shell".to_string());
         let path = Some("/usr/bin:/bin");
         assert_eq!(
             reported_home_with(windows, path, |_| panic!("ran Windows' gentle-shell")),
             Some(None)
         );
-        let own = Some("/home/me/.local/bin/gentle-shell");
+        let own = || Some("/home/me/.local/bin/gentle-shell".to_string());
         assert_eq!(reported_home_with(own, path, |_| None), None);
-        assert_eq!(reported_home_with(None, path, |_| None), None);
+        assert_eq!(reported_home_with(|| None, path, |_| None), None);
         assert_eq!(
             reported_home_with(own, path, |_| Some((false, String::new()))),
             Some(None)
@@ -1278,15 +1319,43 @@ mod tests {
     /// cooldown, never cached as none.
     #[test]
     fn an_unknown_login_path_leaves_a_distros_agent_home_unknown() {
-        let own = Some("/home/me/.local/bin/gentle-shell");
+        // S25: where `gentle-shell` is isn't asked either: with the default
+        // PATH it may find another one (Windows' through interop) and refuse
+        // a home the login PATH would find.
+        let unasked =
+            || -> Option<String> { panic!("looked gentle-shell up with the default PATH") };
         assert_eq!(
-            reported_home_with(own, None, |_| panic!("ran with the default PATH")),
+            reported_home_with(unasked, None, |_| panic!("ran with the default PATH")),
             None
         );
-        assert_eq!(
-            reported_home_with(None, None, |_| panic!("ran with the default PATH")),
-            None
-        );
+    }
+
+    /// S25: where `gentle-shell` is in a backend is kept only when it was
+    /// looked up on the backend's login PATH; with that PATH unknown the
+    /// default PATH's answer is used once, never kept as the login PATH's.
+    #[test]
+    fn a_shell_found_with_the_default_path_is_never_kept() {
+        let cache: Probed<Backend, Option<String>> = Probed::new();
+        let wsl = Backend::Wsl {
+            distro: "Ubuntu".into(),
+        };
+        let windows = "/mnt/c/npm/gentle-shell".to_string();
+        let own = "/home/me/.local/bin/gentle-shell".to_string();
+        let found = own_shell_in(&cache, &wsl, None, |path| {
+            assert_eq!(path, None);
+            Some(windows.clone())
+        });
+        assert_eq!(found.as_deref(), Some(windows.as_str()));
+        let found = own_shell_in(&cache, &wsl, Some("/usr/bin".into()), |path| {
+            assert_eq!(path, Some("/usr/bin"));
+            Some(own.clone())
+        });
+        assert_eq!(found.as_deref(), Some(own.as_str()));
+        // The login PATH's answer is kept.
+        let found = own_shell_in(&cache, &wsl, Some("/usr/bin".into()), |_| {
+            panic!("asked again")
+        });
+        assert_eq!(found.as_deref(), Some(own.as_str()));
     }
 
     /// A folder without a home of its own lists from the app's home with that

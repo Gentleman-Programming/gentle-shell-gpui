@@ -20,7 +20,7 @@ pub(crate) struct SessionStore {
     agent: PathBuf,
     session_dir: Option<PathBuf>,
     /// A `sessionDir` is set but couldn't be placed (`~` while the owner's
-    /// home didn't answer): where the sessions are is unknown, so none are
+    /// home didn't answer, a relative path in a WSL distro): where the sessions are is unknown, so none are
     /// listed, never the default store's in their place.
     unresolved: bool,
     /// The backend this home belongs to: its sessions' folders read back

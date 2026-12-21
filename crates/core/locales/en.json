@@ -3752,6 +3752,7 @@
   "sessions.delete.ok": "Move to Trash",
   "sessions.delete.open_in_tab": "is open in a tab. Close that tab to delete it.",
   "sessions.delete.running": "is running in another Gentle Shell (a terminal or another app). Quit it there to delete it.",
+  "sessions.delete.unverified": "wasn't deleted: couldn't check whether a Gentle Shell is still using this conversation. Try again in a moment.",
   "sessions.delete.failed_prefix": "Couldn't move",
   "sessions.delete.failed_suffix": "to the Trash",
   "review.title": "Review",

@@ -117,13 +117,14 @@ fn process_exists(pid: u32) -> bool {
 /// `id` under the agent home: one per Gentle Shell that runs it, in a
 /// terminal or in an app (`<agent>/desktop/sessions/*.json`). No snapshot
 /// folder is no publisher. A check that can't complete (the folder or an
-/// entry can't be listed, a snapshot that may be this session's can't be
-/// read or parsed) counts as a publisher nothing proves gone
+/// entry can't be listed, a snapshot that may be this session's is too
+/// large to read, or can't be read or parsed) counts as a publisher nothing proves gone
 /// ([`Publisher::Unknown`]), so the delete waits; a snapshot removed
 /// meanwhile (its Gentle Shell exited) is none. Gentle Shell names a
 /// snapshot after its session (`<sessionId>.json`, an id that isn't a plain
-/// `[A-Za-z0-9_-]{1,128}` name gets a hashed one), so an unreadable snapshot
-/// under another plain id's name is that session's and is skipped.
+/// `[A-Za-z0-9_-]{1,128}` name gets a hashed one), so an unreadable or
+/// oversized snapshot under another plain id's name is that session's and
+/// is skipped.
 fn publishers(agent: &Path, id: &str) -> Vec<Publisher> {
     /// Gentle Shell's own bound for a snapshot it would sweep.
     const MAX_SNAPSHOT_BYTES: u64 = 2 * 1024 * 1024;
@@ -153,7 +154,11 @@ fn publishers(agent: &Path, id: &str) -> Vec<Publisher> {
             continue;
         }
         let text = match std::fs::metadata(&path) {
-            Ok(m) if !m.is_file() || m.len() > MAX_SNAPSHOT_BYTES => continue,
+            Ok(m) if !m.is_file() => continue,
+            Ok(m) if m.len() > MAX_SNAPSHOT_BYTES => {
+                found.extend(may_be_ours(&path).then_some(Publisher::Unknown));
+                continue;
+            }
             Ok(_) => std::fs::read_to_string(&path),
             Err(error) => Err(error),
         };
@@ -618,10 +623,11 @@ pub(super) fn tabs_showing(open: Vec<(PathBuf, PathBuf)>, path: &Path) -> Vec<Pa
 }
 
 /// What a blocked delete says.
-fn blocked(blocker: DeleteBlocker, title: &str, cx: &App) -> String {
+pub(super) fn blocked(blocker: DeleteBlocker, title: &str, cx: &App) -> String {
     let suffix = match blocker {
         DeleteBlocker::OpenInTab => "sessions.delete.open_in_tab",
         DeleteBlocker::Running => "sessions.delete.running",
+        DeleteBlocker::Unverified => "sessions.delete.unverified",
     };
     format!("\u{201c}{title}\u{201d} {}", language::text(cx, suffix))
 }

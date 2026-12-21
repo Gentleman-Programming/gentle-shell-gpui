@@ -22,8 +22,8 @@ use super::discovery::{
     list_sessions,
 };
 use super::manage::{
-    DeleteError, RenameError, SessionHome, append_name, delete_blocker, locate_with, tabs_showing,
-    trash_session,
+    DeleteError, RenameError, SessionHome, append_name, blocked, delete_blocker, locate_with,
+    tabs_showing, trash_session,
 };
 use super::render::first_message_line;
 use super::summary::{cached_summary_in, summarize};
@@ -470,6 +470,38 @@ fn an_unresolved_session_dir_lists_nothing_from_the_default_store() {
     std::fs::remove_file(agent.join("settings.json")).unwrap();
     let store = SessionStore::read(agent, &wsl, || panic!("asked"));
     assert_eq!(store.files().len(), project.dir_names().len());
+}
+
+/// S26: a relative `sessionDir` in a WSL distro's home is relative to where
+/// Pi runs there, which this computer doesn't know: unresolved like a `~`
+/// that couldn't be placed, so nothing is listed from it nor from the
+/// default store.
+#[test]
+fn a_relative_wsl_session_dir_lists_nothing() {
+    use gentle_core::backend::Backend;
+    use gentle_core::sessions::ProjectCwds;
+
+    let tmp = TempDir::new("relative");
+    let agent = tmp.0.join("agent");
+    std::fs::create_dir_all(&agent).unwrap();
+    std::fs::write(agent.join("settings.json"), r#"{"sessionDir": "sessions"}"#).unwrap();
+    let wsl = Backend::Wsl {
+        distro: "Ubuntu".into(),
+    };
+    let project = ProjectCwds::new(Path::new("/home/me/w"), &wsl);
+    for name in project.dir_names() {
+        write_session(
+            &agent.join("sessions").join(name),
+            "2024-12-03T14-00-00-000Z_abc.jsonl",
+            &[header("abc", "/home/me/w", "2024-12-03T14:00:00.000Z")],
+        );
+    }
+    let store = SessionStore::read(agent, &wsl, || panic!("asked"));
+    assert_eq!(store.session_dir(), None);
+    assert!(store.files().is_empty());
+    for scope in [Scope::Project, Scope::All] {
+        assert!(list_project_sessions(&store, &project, scope).is_empty());
+    }
 }
 
 /// A WSL folder whose distro's own home couldn't be found (no
@@ -1390,11 +1422,11 @@ fn an_unreadable_snapshot_blocks_the_delete() {
         std::fs::write(feeds.join(name), bytes).unwrap();
         assert_eq!(
             delete_blocker(&session, &[], &home, &HERE),
-            Some(DeleteBlocker::Running)
+            Some(DeleteBlocker::Unverified)
         );
         assert!(matches!(
             trash_session(&session, &[], &home, &HERE),
-            Err(DeleteError::Blocked(DeleteBlocker::Running))
+            Err(DeleteError::Blocked(DeleteBlocker::Unverified))
         ));
     }
     // A snapshot folder that can't be listed (a file stands there).
@@ -1402,7 +1434,7 @@ fn an_unreadable_snapshot_blocks_the_delete() {
     std::fs::write(&feeds, "not a folder").unwrap();
     assert_eq!(
         delete_blocker(&session, &[], &home, &HERE),
-        Some(DeleteBlocker::Running)
+        Some(DeleteBlocker::Unverified)
     );
     assert!(path.exists());
 }
@@ -1430,6 +1462,59 @@ fn another_sessions_unreadable_snapshot_does_not_block_the_delete() {
         assert_eq!(delete_blocker(&session, &[], &home, &HERE), None);
     }
     assert!(path.exists());
+}
+
+/// S27: a snapshot too large to read (over Gentle Shell's 2 MiB bound) that
+/// may be the session's own (`<id>.json`) can't prove its publisher gone,
+/// so it blocks the delete as unchecked; another plain id's is skipped.
+#[test]
+fn an_oversized_snapshot_that_may_be_the_sessions_own_blocks_the_delete() {
+    let tmp = TempDir::new("delete-oversized");
+    let agent = tmp.0.join("agent");
+    let path = write_session(
+        &agent.join("sessions").join("--w--"),
+        "2024-12-03T14-00-00-000Z_abc.jsonl",
+        &[header("abc", "/w", "2024-12-03T14:00:00.000Z")],
+    );
+    let session = read_summary(&path).unwrap();
+    let home = guarded(local(&agent));
+    let feeds = agent.join("desktop").join("sessions");
+    std::fs::create_dir_all(&feeds).unwrap();
+    let oversized = vec![b' '; 2 * 1024 * 1024 + 1];
+    std::fs::write(feeds.join("other.json"), &oversized).unwrap();
+    assert_eq!(delete_blocker(&session, &[], &home, &HERE), None);
+    std::fs::write(feeds.join("abc.json"), &oversized).unwrap();
+    assert_eq!(
+        delete_blocker(&session, &[], &home, &HERE),
+        Some(DeleteBlocker::Unverified)
+    );
+    assert!(matches!(
+        trash_session(&session, &[], &home, &HERE),
+        Err(DeleteError::Blocked(DeleteBlocker::Unverified))
+    ));
+    assert!(path.exists());
+}
+
+/// S28: a delete stopped because the publisher check couldn't complete
+/// says so, in its own words, not that the session is running.
+#[gpui::test]
+fn an_unchecked_publisher_says_the_check_failed(cx: &mut TestAppContext) {
+    use crate::shared::language;
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        let unverified = language::text_or(cx, "sessions.delete.unverified", "");
+        let running = language::text(cx, "sessions.delete.running");
+        assert!(!unverified.is_empty());
+        assert_ne!(unverified, running);
+        assert_eq!(
+            blocked(DeleteBlocker::Unverified, "Fix", cx),
+            format!("\u{201c}Fix\u{201d} {unverified}")
+        );
+        assert_eq!(
+            blocked(DeleteBlocker::Running, "Fix", cx),
+            format!("\u{201c}Fix\u{201d} {running}")
+        );
+    });
 }
 
 /// A file row from a WSL distro's share opened in the agent tab of its
@@ -1707,7 +1792,7 @@ fn a_delete_also_waits_for_the_gentle_shell_in_the_apps_own_home() {
     std::fs::write(feeds.join("abc.json"), r#"{"schema":"gentle-shell.desk"#).unwrap();
     assert_eq!(
         delete_blocker(&session, &[], &home, &HERE),
-        Some(DeleteBlocker::Running)
+        Some(DeleteBlocker::Unverified)
     );
     assert!(path.exists());
 }
@@ -1870,17 +1955,17 @@ fn the_corrupt_snapshot_name_gate_stays_conservative() {
         assert_eq!(session.id, id);
         delete_blocker(&session, &[], &guarded(local(&agent)), &HERE)
     };
-    let running = Some(DeleteBlocker::Running);
+    let unverified = Some(DeleteBlocker::Unverified);
     // Hashed names: any unreadable snapshot may be this session's.
-    assert_eq!(check("not plain.id", "0123abcd.json"), running);
-    assert_eq!(check("with space", "other.json"), running);
+    assert_eq!(check("not plain.id", "0123abcd.json"), unverified);
+    assert_eq!(check("with space", "other.json"), unverified);
     let plain = "a".repeat(128);
     let long = "a".repeat(129);
     assert_eq!(check(&plain, "other.json"), None);
-    assert_eq!(check(&plain, &format!("{plain}.json")), running);
-    assert_eq!(check(&long, "other.json"), running);
+    assert_eq!(check(&plain, &format!("{plain}.json")), unverified);
+    assert_eq!(check(&long, "other.json"), unverified);
     // This session's own unreadable snapshot blocks; another plain id's doesn't.
-    assert_eq!(check("abc", "abc.json"), running);
+    assert_eq!(check("abc", "abc.json"), unverified);
     assert_eq!(check("abc", "abd.json"), None);
-    assert_eq!(check("A-b_9", "A-b_9.json"), running);
+    assert_eq!(check("A-b_9", "A-b_9.json"), unverified);
 }

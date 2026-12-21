@@ -142,9 +142,9 @@ impl ProjectCwds {
 /// expanded like Pi's `normalizePath`. Pi reads it where it runs: in a WSL
 /// distro, `/…` is a path there (reached through the distro's share) and `~`
 /// is the distro user's home, `backend_home` (asked only for `~`, spelled as
-/// the distro does); without it `~` can't be placed. On this computer or
-/// through a command it reads as written, `~` being `host_home`. `None` for a
-/// blank value.
+/// the distro does); without it `~` can't be placed, nor can a relative path
+/// (relative to where Pi runs there). On this computer or through a command
+/// it reads as written, `~` being `host_home`. `None` for a blank value.
 pub fn session_dir_on_host(
     dir: &str,
     backend: &crate::backend::Backend,
@@ -160,8 +160,10 @@ pub fn session_dir_on_host(
             backend_home()?
         } else if let Some(rest) = dir.strip_prefix("~/") {
             format!("{}/{rest}", backend_home()?.trim_end_matches('/'))
-        } else {
+        } else if dir.starts_with('/') {
             dir.to_string()
+        } else {
+            return None;
         };
         return Some(PathBuf::from(backend.host_path(&there)));
     }
@@ -559,7 +561,8 @@ mod tests {
     /// `sessionDir` as Pi inside a WSL distro reads it, reached from this
     /// computer: a Linux path through the distro's share, `~` with the distro
     /// user's home (asked only when needed). Without that home `~` can't be
-    /// placed; a path that isn't absolute there is kept as written.
+    /// placed, and neither can a relative path (S26: relative to where Pi
+    /// runs, which this computer doesn't know).
     #[test]
     fn a_wsl_session_dir_is_read_through_the_distro() {
         let wsl = Backend::Wsl {
@@ -580,7 +583,8 @@ mod tests {
             on_host(" ~ "),
             Some(PathBuf::from(r"\\wsl.localhost\Ubuntu\home\me"))
         );
-        assert_eq!(on_host("sessions"), Some(PathBuf::from("sessions")));
+        assert_eq!(on_host("sessions"), None);
+        assert_eq!(on_host("./sessions"), None);
         assert_eq!(on_host("  "), None);
         assert_eq!(
             session_dir_on_host("~/s", &wsl, || None, Some(host_home)),
