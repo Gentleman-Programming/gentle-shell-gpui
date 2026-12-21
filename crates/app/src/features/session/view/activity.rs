@@ -1110,6 +1110,9 @@ pub(super) struct ChipPopoverOptions {
     /// and what a click on it does.
     row_click: Option<(Vec<SharedString>, ChipRowClick)>,
     mono: bool,
+    /// What hovering the chip says (and a screen reader reads), when its
+    /// label alone is not enough.
+    tooltip: Option<SharedString>,
     /// The card's width and its list's height when not the default
     /// 360×380 (see [`ChipPopoverOptions::wide`]).
     wide: Option<(Pixels, Rems)>,
@@ -1145,6 +1148,7 @@ impl ChipPopoverOptions {
             footer_action: None,
             row_click: None,
             mono: false,
+            tooltip: None,
             wide: None,
             spanning: false,
             ring: None,
@@ -1211,6 +1215,11 @@ impl ChipPopoverOptions {
     }
 
     /// The trigger's label in `ui::mono()`, for figures.
+    pub(super) fn tooltip(mut self, tooltip: impl Into<SharedString>) -> Self {
+        self.tooltip = Some(tooltip.into());
+        self
+    }
+
     pub(super) fn mono(mut self) -> Self {
         self.mono = true;
         self
@@ -1295,6 +1304,7 @@ pub(super) fn chip_popover(
         footer_action,
         row_click,
         mono,
+        tooltip,
         wide,
         spanning,
         ring,
@@ -1361,7 +1371,10 @@ pub(super) fn chip_popover(
                 ),
         )
     } else {
-        popover.trigger(chip_button(&id, icon, color, label, mono))
+        popover.trigger(
+            chip_button(&id, icon, color, label, mono)
+                .when_some(tooltip, |button, tooltip| button.tooltip(tooltip)),
+        )
     };
     popover
         .w(width)
