@@ -554,7 +554,7 @@ fn recover_binary(dir: &Path, target: &Path) -> io::Result<()> {
     if target.try_exists()? {
         return Ok(());
     }
-    plain_entry(dir)?;
+    // The install directory may be a junction; only trust plain recovery entries inside it.
     let names = regex::Regex::new(r"^\.gentle-install-[0-9]+-[0-9]+$").expect("staging name");
     for entry in fs::read_dir(dir)?.flatten() {
         let scratch = entry.path();
@@ -616,7 +616,6 @@ pub(super) fn place_binary(found: &Path, target: &Path, words: &Words) -> Result
         if result.is_err() && fs::symlink_metadata(target).is_ok_and(|m| m.is_file()) {
             // A running executable may allow moving but not replacement.
             let backup = scratch.join("previous");
-            plain_entry(dir)?;
             let marker = scratch.join("restore");
             let record = recovery_record(target, target, &staged)?;
             let mut file = fs::File::create_new(&marker)?;
@@ -1168,6 +1167,34 @@ mod tests {
         assert!(!target.exists());
         assert_eq!(fs::read(&old).unwrap(), b"unrelated backup");
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn installs_and_replaces_an_open_binary_through_a_directory_junction() {
+        let dir = binary_test_dir("junction");
+        let bin = dir.0.join("bin");
+        fs::create_dir(&bin).unwrap();
+        let junction = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J", "link", "bin"])
+            .current_dir(&dir.0)
+            .output()
+            .unwrap();
+        assert!(junction.status.success(), "{junction:?}");
+        let found = dir.0.join("download");
+        let target = dir.0.join("link").join("engram.exe");
+        let installed = bin.join("engram.exe");
+        fs::write(&found, b"first").unwrap();
+        place_binary(&found, &target, &Words::english()).unwrap();
+        assert_eq!(fs::read(&installed).unwrap(), b"first");
+
+        let mut original = fs::File::open(&installed).unwrap();
+        fs::write(&found, b"update").unwrap();
+        place_binary(&found, &target, &Words::english()).unwrap();
+        assert_eq!(fs::read(&installed).unwrap(), b"update");
+        let mut bytes = Vec::new();
+        original.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"first");
     }
 
     #[cfg(windows)]
