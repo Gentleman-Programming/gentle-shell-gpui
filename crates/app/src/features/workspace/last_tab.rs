@@ -349,6 +349,10 @@ pub(super) mod tests {
                 ws.close_tab_by_id(ws.tab().unwrap().id, window, cx);
             });
         });
+        // The X asks first: confirming it closes the tab, and the workspace
+        // kept open asks nothing more.
+        answer_dialog(&mut cx, "enter");
+        cx.update(|window, cx| assert!(!window.has_active_dialog(cx)));
         focus_name_field(&workspace, &mut cx);
         choose_tab(&workspace, &mut cx, "c", PaneKind::Agent);
     }
@@ -373,6 +377,23 @@ pub(super) mod tests {
             before + 1,
             "the leader's choice must open its tab in the shown workspace"
         );
+    }
+
+    /// Answers the dialog on screen with `key` and waits out its exit, so
+    /// whatever answers it brings about has happened and the focus it gave
+    /// back is in place.
+    fn answer_dialog(cx: &mut VisualTestContext, key: &str) {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.simulate_keystrokes(key);
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
     }
 
     /// The handle that should hold the keyboard: the shown tab's focused
@@ -405,18 +426,19 @@ pub(super) mod tests {
         cx.update(|window, cx| {
             let _ = window.draw(cx);
             workspace.update(cx, |ws, cx| ws.close_tab_by_id(1, window, cx));
-            assert!(window.has_active_dialog(cx));
+            assert!(window.has_active_dialog(cx), "the X asks first");
         });
-        cx.run_until_parked();
+        // Confirm the X's own question, so the tab closes; the question about
+        // the workspace it emptied follows it.
+        answer_dialog(&mut cx, "enter");
         cx.update(|window, cx| {
-            let _ = window.draw(cx);
+            assert!(
+                window.has_active_dialog(cx),
+                "the last-tab question follows the X's"
+            );
         });
-        cx.simulate_keystrokes(key);
-        cx.run_until_parked();
-        cx.executor().advance_clock(Duration::from_millis(500));
-        cx.run_until_parked();
+        answer_dialog(&mut cx, key);
         cx.update(|window, cx| {
-            let _ = window.draw(cx);
             assert!(!window.has_active_dialog(cx));
         });
         (workspace, cx)
@@ -536,11 +558,15 @@ pub(super) mod tests {
         cx.update(|window, cx| {
             let _ = window.draw(cx);
             workspace.update(cx, |ws, cx| ws.close_tab_by_id(1, window, cx));
-            assert!(
-                workspace.read(cx).space().unwrap().tabs.is_empty(),
-                "the only tab is gone"
-            );
-            assert!(!window.has_active_dialog(cx), "the only workspace stays");
+            assert!(window.has_active_dialog(cx), "the X asks first");
+        });
+        // Confirming the X closes the only tab, and the only workspace stays.
+        answer_dialog(&mut cx, "enter");
+        cx.update(|window, cx| {
+            let asking = window.has_active_dialog(cx);
+            let ws = workspace.read(cx);
+            assert!(ws.space().unwrap().tabs.is_empty(), "the only tab is gone");
+            assert!(!asking, "the only workspace stays");
         });
         cx.run_until_parked();
         leader_opens_a_tab(&workspace, &mut cx);

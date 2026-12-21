@@ -400,7 +400,7 @@ impl Workspace {
             return;
         }
         if let Some(pane) = self.focused_pane() {
-            self.close_pane(pane, window, cx);
+            self.request_pane_close(pane, window, cx);
         }
     }
 
@@ -656,7 +656,7 @@ impl Workspace {
         else {
             return;
         };
-        self.close_pane(id, window, cx);
+        self.request_pane_close(id, window, cx);
     }
 
     /// The Git pane's file row: what a commit changed in that file, placed
@@ -914,6 +914,7 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::component::WindowExt as _;
     use gpui_kit::{
         Action, Entity, FocusHandle, KeyBinding, Keystroke, TestAppContext, VisualTestContext,
     };
@@ -1143,9 +1144,25 @@ mod tests {
             assert!(ws.panes[&focused].item.focus.is_focused(window));
         });
 
+        // ⌘W asks first now: the pane closes once the modal is confirmed.
         cx.simulate_keystrokes("cmd-w");
         draw(&mut cx);
-        cx.update(|_, cx| {
+        cx.update(|window, cx| {
+            assert!(window.has_active_dialog(cx), "⌘W asks first");
+            let ws = workspace.read(cx);
+            assert_eq!(
+                ws.tab().unwrap().leaves().len(),
+                2,
+                "nothing closes before the answer"
+            );
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(500));
+        draw(&mut cx);
+        cx.update(|window, cx| {
+            assert!(!window.has_active_dialog(cx), "one answer is enough");
             let ws = workspace.read(cx);
             assert_eq!(ws.tab().unwrap().leaves().len(), 1, "⌘W closed the pane");
             assert!(!ws.panes.contains_key(&focused));

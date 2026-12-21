@@ -225,7 +225,7 @@ impl Workspace {
                         ("open-relay-terminal", pane).into(),
                         title,
                         self.focused_pane() == Some(pane),
-                        move |this, window, cx| this.close_pane(pane, window, cx),
+                        move |this, window, cx| this.request_pane_close(pane, window, cx),
                         cx,
                     )
                     .debug_selector(|| "open-relay-terminal".into())
@@ -2852,12 +2852,121 @@ mod tests {
         panic!("the tab sent neither close nor detach");
     }
 
+    /// The "Close “…”?" modal the × opens: drawn, answered with Enter and
+    /// waited out, so the close it confirmed went through.
+    fn confirm_close(cx: &mut gpui_kit::VisualTestContext) {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(window.has_active_dialog(cx), "the × asks first");
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(500));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(!window.has_active_dialog(cx), "one answer is enough");
+        });
+    }
+
+    /// The same modal, cancelled with `key` (Escape): it closes nothing.
+    fn cancel_close(cx: &mut gpui_kit::VisualTestContext, key: &str) {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(window.has_active_dialog(cx), "the × asks first");
+        });
+        cx.simulate_keystrokes(key);
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(500));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(!window.has_active_dialog(cx), "{key} closed the modal");
+        });
+    }
+
     /// A `close` of a session no tab follows: whatever was sent before it
     /// on `machine`'s connection came first.
     fn mark(machine: &str, cx: &mut gpui_kit::VisualTestContext) -> serde_json::Value {
         cx.update(|_, cx| remote::close_session(machine, "mark", None, cx))
             .unwrap();
         serde_json::json!({"type": "close", "session": "mark"})
+    }
+
+    /// The × of a relay terminal row in the sidebar asks first: Esc ends
+    /// nothing, and Enter sends the close the × sends today.
+    #[gpui_kit::test]
+    fn the_relay_terminals_x_asks_before_ending_it(cx: &mut TestAppContext) {
+        use gentle_core::remote_machines::TailnetAddress;
+        use serde_json::json;
+
+        cx.executor().allow_parking();
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-relay-x-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let (workspace, mut cx) =
+            drawn_workspace(cx, Space::new("app".into(), scratch.0.clone()), 1280., 1.);
+        let (desktop, relay) = super::launcher_tests::relay_pair();
+        let (follower, _peer) = super::launcher_tests::relay_pair();
+        let saved =
+            SavedMachine::over_tailnet(&TailnetAddress::parse("tailscale://127.0.0.1").unwrap());
+        let machine = saved.fingerprint.clone();
+        let pane = cx.update(|window, cx| {
+            remote::load(
+                Some(scratch.0.join("settings.json")),
+                Some(scratch.0.join("remote")),
+                false,
+                cx,
+            );
+            remote::serve_machine(
+                saved,
+                follower,
+                &json!({"type":"hello", "version":1, "terminalSessions":true}),
+                vec![],
+                cx,
+            );
+            workspace.update(cx, |ws, cx| {
+                ws.show_relay_terminal(
+                    machine,
+                    "Relay shell".into(),
+                    remote::RelayTerminal::for_test(desktop, "shell"),
+                    None,
+                    window,
+                    cx,
+                );
+                let pane = ws.focused_pane().unwrap();
+                ws.request_pane_close(pane, window, cx);
+                pane
+            })
+        });
+        cancel_close(&mut cx, "escape");
+        assert!(
+            workspace.read_with(&cx, |ws, _| ws.panes.contains_key(&pane)),
+            "Esc kept the relay terminal"
+        );
+        let incoming = relay.incoming();
+        while let Ok(record) = incoming.try_recv() {
+            assert_ne!(record["type"], "terminal_close", "Esc ended it: {record}");
+        }
+
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.request_pane_close(pane, window, cx))
+        });
+        confirm_close(&mut cx);
+        let request = super::launcher_tests::next_record(&mut cx, &relay);
+        assert_eq!(request["type"], "terminal_close");
+        assert_eq!(request["terminal"], "shell");
+        assert!(
+            workspace.read_with(&cx, |ws, _| ws.panes.contains_key(&pane)),
+            "the pane closes once the relay acks it"
+        );
     }
 
     /// Closing a tab ends its agent in this machine's server, which keeps it
@@ -2909,6 +3018,7 @@ mod tests {
         };
         // ×: the agent ends with an undo window, and lists nowhere.
         cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.close_tab(0, window, cx)));
+        confirm_close(&mut cx);
         assert_eq!(
             let_go(&received),
             serde_json::json!({"type": "close", "session": "closed", "undo": 300})
@@ -2990,10 +3100,10 @@ mod tests {
                 ws.close_tab(index, window, cx);
             })
         });
-        assert!(
-            !cx.update(|window, cx| window.has_active_dialog(cx)),
-            "a server that offers undo is never asked about"
-        );
+        // A server that offers undo is never asked how to close its agent:
+        // the modal is the plain "Close “…”?", and nothing is sent yet.
+        lets_go_nothing(&received);
+        confirm_close(&mut cx);
         assert_eq!(
             let_go(&received),
             serde_json::json!({"type": "close", "session": "far", "undo": 300})
@@ -3223,10 +3333,9 @@ mod tests {
                 ws.close_tab(index, window, cx);
             })
         });
-        assert!(
-            !cx.update(|window, cx| window.has_active_dialog(cx)),
-            "a remembered answer asks nothing"
-        );
+        // The remembered answer skips the question about the agent; the X
+        // still asks the plain "Close “…”?".
+        confirm_close(&mut cx);
         assert_eq!(
             let_go(&received),
             serde_json::json!({"type": "close", "session": "far"})
@@ -3247,7 +3356,7 @@ mod tests {
                 ws.close_tab(index, window, cx);
             })
         });
-        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+        confirm_close(&mut cx);
         assert_eq!(
             let_go(&received),
             serde_json::json!({"type": "detach", "session": "far"})
@@ -3283,9 +3392,9 @@ mod tests {
     }
 
     /// A tab of this app's own server keeps its undoable close and is never
-    /// asked about.
+    /// asked how to close its agent; the × still asks before ending it.
     #[gpui_kit::test]
-    fn closing_a_served_tabs_tab_never_asks(cx: &mut TestAppContext) {
+    fn closing_a_served_tabs_tab_ends_it_undoably_asking_only_the_x(cx: &mut TestAppContext) {
         let scratch = Scratch(std::env::temp_dir().join(format!(
             "gentle-served-no-ask-{}-{:?}",
             std::process::id(),
@@ -3312,7 +3421,10 @@ mod tests {
                 ws.close_tab(0, window, cx);
             })
         });
-        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+        // How it closes is never asked about (the agent runs in this
+        // machine's server, so it ends undoably); the X still asks.
+        lets_go_nothing(&received);
+        confirm_close(&mut cx);
         assert_eq!(
             let_go(&received),
             serde_json::json!({"type": "close", "session": "closed", "undo": 300})
@@ -4101,8 +4213,11 @@ mod tests {
             cx.set_global(remote_close::Choice(RemoteTabClose::Leave));
         });
         cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.close_tab_by_id(remote_tab, window, cx))
+        });
+        confirm_close(&mut cx);
+        cx.update(|window, cx| {
             workspace.update(cx, |ws, cx| {
-                ws.close_tab_by_id(remote_tab, window, cx);
                 ws.on_open_remote_session(&remote::OpenSession(at.clone()), window, cx)
             })
         });
