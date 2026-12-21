@@ -171,36 +171,52 @@ fn publishers(agent: &Path, id: &str) -> Vec<Publisher> {
 }
 
 /// The agent home of the store that keeps a session, where a Gentle Shell
-/// running it publishes its snapshot, and the backend that home belongs to.
+/// running it publishes its snapshot, and the backend that home belongs to;
+/// with the app's own agent home when it is another one (a Gentle Shell
+/// there may run the same transcript, through a session folder both share).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SessionHome {
     agent: PathBuf,
     owner: Backend,
+    app: Option<(PathBuf, Backend)>,
 }
 
 impl SessionHome {
-    /// `home`: an agent home and the backend it belongs to.
-    pub(super) fn new(home: (PathBuf, Backend)) -> Self {
+    /// `home`: an agent home and the backend it belongs to; `app`: the home
+    /// the app reads and its owner (one `backend::app_agent_home`
+    /// snapshot), also checked when it isn't `home`.
+    pub(super) fn new(home: (PathBuf, Backend), app: &(PathBuf, Backend)) -> Self {
         let (agent, owner) = home;
-        Self { agent, owner }
+        let app = (app.0 != agent).then(|| app.clone());
+        Self { agent, owner, app }
     }
 
-    /// Whether a snapshot's pid in this home is a process of this computer,
-    /// with `saved` the backend saved now: only when the home is this
-    /// computer's and so is the saved backend. A home that fell back to this
-    /// computer's while a WSL distro is saved (the distro's home wasn't
-    /// found) may hold that distro's Gentle Shells, whose pids aren't this
-    /// computer's.
-    fn local_pids(&self, saved: &Backend) -> bool {
-        self.owner == Backend::Local && *saved == Backend::Local
+    /// Every agent home whose snapshots guard the session, with its owner:
+    /// the store's, then the app's when it differs.
+    fn homes(&self) -> impl Iterator<Item = (&Path, &Backend)> {
+        std::iter::once((self.agent.as_path(), &self.owner)).chain(
+            self.app
+                .iter()
+                .map(|(agent, owner)| (agent.as_path(), owner)),
+        )
     }
+}
+
+/// Whether a snapshot's pid in a home owned by `owner` is a process of this
+/// computer, with `saved` the backend saved now: only when the home is this
+/// computer's and so is the saved backend. A home that fell back to this
+/// computer's while a WSL distro is saved (the distro's home wasn't found)
+/// may hold that distro's Gentle Shells, whose pids aren't this computer's.
+fn local_pids(owner: &Backend, saved: &Backend) -> bool {
+    *owner == Backend::Local && *saved == Backend::Local
 }
 
 /// What stops `session` from being deleted now: a tab of this window that
 /// shows it (`open`, the tabs' conversation files), or a Gentle Shell that
 /// runs it, publishing its snapshot in `home`, the agent home whose store
-/// keeps the session. A snapshot's pid proves its Gentle Shell gone only
-/// when it is this computer's ([`SessionHome::local_pids`], with `saved`,
+/// keeps the session (or in the app's own, when that is another:
+/// [`SessionHome::homes`]). A snapshot's pid proves its Gentle Shell gone
+/// only when it is this computer's ([`local_pids`], per home, with `saved`,
 /// the backend saved as the check runs): a WSL distro's or a VM's pids are
 /// not. Blocking: call off the UI thread.
 pub(super) fn delete_blocker(
@@ -209,10 +225,14 @@ pub(super) fn delete_blocker(
     home: &SessionHome,
     saved: &Backend,
 ) -> Option<DeleteBlocker> {
-    let open_in_tab = open.iter().any(|file| same_file(file, &session.path));
-    let local_pids = home.local_pids(saved);
-    manage::delete_blocker(open_in_tab, &publishers(&home.agent, &session.id), |pid| {
-        local_pids && !process_exists(pid)
+    if open.iter().any(|file| same_file(file, &session.path)) {
+        return Some(DeleteBlocker::OpenInTab);
+    }
+    home.homes().find_map(|(agent, owner)| {
+        let local = local_pids(owner, saved);
+        manage::delete_blocker(false, &publishers(agent, &session.id), |pid| {
+            local && !process_exists(pid)
+        })
     })
 }
 
@@ -241,10 +261,14 @@ fn locate(target: Target, cwd: &Path) -> Option<(SessionSummary, SessionHome)> {
     locate_with(
         target,
         |id| {
-            let (session, home) = find_session(&app_agent_home(), cwd, id)?;
-            Some((session, SessionHome::new(home)))
+            let app = app_agent_home();
+            let (session, home) = find_session(&app, cwd, id)?;
+            Some((session, SessionHome::new(home, &app)))
         },
-        || SessionHome::new(listing_home(&for_tab(cwd), &app_agent_home())),
+        || {
+            let app = app_agent_home();
+            SessionHome::new(listing_home(&for_tab(cwd), &app), &app)
+        },
     )
 }
 
@@ -274,8 +298,13 @@ impl SessionsView {
         true
     }
 
-    fn open_files(&self) -> Vec<PathBuf> {
-        self.open_tabs.iter().map(|tab| tab.file.clone()).collect()
+    /// The open tabs' files, each as its tab reports it and as this computer
+    /// spells it ([`super::OpenTab::host_file`]).
+    fn open_files(&self, cx: &App) -> Vec<(PathBuf, PathBuf)> {
+        self.open_tabs
+            .iter()
+            .map(|tab| (tab.file.clone(), tab.host_file(cx)))
+            .collect()
     }
 
     /// The name field of `row`, when its name is being edited.
@@ -368,7 +397,7 @@ impl SessionsView {
     fn rename(&mut self, target: Target, name: String, cx: &mut Context<Self>) {
         let key = target.key();
         let cwd = self.cwd.clone();
-        let open = self.open_files();
+        let open = self.open_files(cx);
         self._manage = cx.spawn(async move |this, cx| {
             let found = cx
                 .background_executor()
@@ -381,10 +410,7 @@ impl SessionsView {
                             find_session(&app, &cwd, &entry.id)?.0
                         }
                     };
-                    let shown: Vec<PathBuf> = open
-                        .into_iter()
-                        .filter(|file| same_file(file, &session.path))
-                        .collect();
+                    let shown = tabs_showing(open, &session.path);
                     Some((session.path, shown))
                 })
                 .await;
@@ -469,7 +495,7 @@ impl SessionsView {
         self.error = None;
         let target = target.clone();
         let cwd = self.cwd.clone();
-        let open = self.open_files();
+        let open = on_host(self.open_files(cx));
         self._manage = cx.spawn_in(window, async move |this, cx| {
             let checked = cx
                 .background_executor()
@@ -533,7 +559,7 @@ impl SessionsView {
         title: String,
         cx: &mut Context<Self>,
     ) {
-        let open = self.open_files();
+        let open = on_host(self.open_files(cx));
         self._manage = cx.spawn(async move |this, cx| {
             let path = session.path.clone();
             let id = session.id.clone();
@@ -572,6 +598,23 @@ impl SessionsView {
             }
         }
     }
+}
+
+/// The open tabs' files ([`SessionsView::open_files`]) as this computer
+/// spells them, the way a delete compares them with the session's.
+fn on_host(open: Vec<(PathBuf, PathBuf)>) -> Vec<PathBuf> {
+    open.into_iter().map(|(_, host)| host).collect()
+}
+
+/// The files of the open tabs (`open`, each as its tab reports it and as
+/// this computer spells it) that show the session at `path`, as those tabs
+/// report them: the spelling a rename through a tab and its title look for.
+/// Blocking when spellings differ ([`same_file`]): call off the UI thread.
+pub(super) fn tabs_showing(open: Vec<(PathBuf, PathBuf)>, path: &Path) -> Vec<PathBuf> {
+    open.into_iter()
+        .filter(|(_, host)| same_file(host, path))
+        .map(|(file, _)| file)
+        .collect()
 }
 
 /// What a blocked delete says.

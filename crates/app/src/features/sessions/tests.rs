@@ -22,7 +22,8 @@ use super::discovery::{
     list_sessions,
 };
 use super::manage::{
-    DeleteError, RenameError, SessionHome, append_name, delete_blocker, locate_with, trash_session,
+    DeleteError, RenameError, SessionHome, append_name, delete_blocker, locate_with, tabs_showing,
+    trash_session,
 };
 use super::render::first_message_line;
 use super::summary::{cached_summary_in, summarize};
@@ -30,7 +31,7 @@ use super::view::{
     Row, Target, choose_source, current_rows, opens_elsewhere, session_path_for_tab, switch_scope,
 };
 use super::{Scope, SessionsEvent, SessionsView, Source};
-use super::{newest_unopened, project_sessions, resolved_open_paths};
+use super::{newest_unopened, project_sessions, resolved_open_paths, tab_file_on_host};
 use crate::features::session::{ReadFailure, ReadSupport};
 
 /// `agent` as the home the app reads, this computer's own.
@@ -52,9 +53,10 @@ type Listed = (
     (PathBuf, gentle_core::backend::Backend),
 );
 
-/// `home` as a listed row carries it, whatever backend is saved then.
+/// `home` as a listed row carries it, whatever backend is saved then, with
+/// the app reading that same home.
 fn guarded(home: (PathBuf, gentle_core::backend::Backend)) -> SessionHome {
-    SessionHome::new(home)
+    SessionHome::new(home.clone(), &home)
 }
 
 /// This computer as the saved backend when a delete is checked.
@@ -1590,7 +1592,8 @@ fn a_file_rows_delete_waits_for_the_gentle_shell_in_the_home_it_was_listed_from(
     let (view, cx) = listed_view(&tmp.0.join("none.jsonl"), listed, cx);
     cx.update(|window, cx| {
         view.update(cx, |view, cx| {
-            view.files_home = Some(SessionHome::new((distro, wsl)));
+            let home = (distro, wsl);
+            view.files_home = Some(SessionHome::new(home.clone(), &home));
             let target = view.target(Row::File(&view.sessions[0]));
             view.ask_delete(&target, "Fix".into(), window, cx);
         })
@@ -1634,4 +1637,250 @@ fn a_session_file_names_a_restored_tab() {
     let empty = write_session(&tmp.0, "c.jsonl", &[head]);
     assert_eq!(super::file_title(&empty), None);
     assert_eq!(super::file_title(&tmp.0.join("missing.jsonl")), None);
+}
+
+/// A desktop snapshot of session `id` published by `pid`.
+fn snapshot_of(id: &str, pid: u32) -> String {
+    format!(
+        r#"{{"schema":"gentle-shell.desktop-feed/v1","identity":{{"sessionId":"{id}","pid":{pid},"mode":"interactive"}}}}"#
+    )
+}
+
+/// S22: a session kept by a WSL distro's store is also guarded by the
+/// Gentle Shells publishing in the app's own agent home (this computer's),
+/// which may run the same transcript through a shared session folder: a
+/// live or unprovable publisher there blocks the delete; a pid is trusted
+/// as this computer's per home, by that home's owner and the saved backend.
+#[test]
+fn a_delete_also_waits_for_the_gentle_shell_in_the_apps_own_home() {
+    use gentle_core::backend::Backend;
+
+    let tmp = TempDir::new("delete-app-home");
+    let distro = tmp.0.join("distro");
+    let path = write_session(
+        &distro.join("sessions").join("--home-me-w--"),
+        "a.jsonl",
+        &[header("abc", "/home/me/w", "2024-12-03T14:00:00.000Z")],
+    );
+    std::fs::create_dir_all(distro.join("desktop").join("sessions")).unwrap();
+    let app = tmp.0.join("app");
+    let feeds = app.join("desktop").join("sessions");
+    std::fs::create_dir_all(&feeds).unwrap();
+    let wsl = Backend::Wsl {
+        distro: "Ubuntu".into(),
+    };
+    let session = read_summary(&path).unwrap();
+    let store = (distro, wsl.clone());
+    let home = SessionHome::new(store.clone(), &local(&app));
+    assert_eq!(delete_blocker(&session, &[], &home, &HERE), None);
+    assert_eq!(delete_blocker(&session, &[], &guarded(store), &HERE), None);
+
+    // A live Gentle Shell in the app's home (this test process stands for it).
+    std::fs::write(
+        feeds.join("abc.json"),
+        snapshot_of("abc", std::process::id()),
+    )
+    .unwrap();
+    assert_eq!(
+        delete_blocker(&session, &[], &home, &HERE),
+        Some(DeleteBlocker::Running)
+    );
+    assert!(matches!(
+        trash_session(&session, &[], &home, &HERE),
+        Err(DeleteError::Blocked(DeleteBlocker::Running))
+    ));
+
+    // A pid not running here: gone, provably, only while this computer is
+    // saved; with a WSL distro saved it can't be proven.
+    std::fs::write(feeds.join("abc.json"), snapshot_of("abc", exited_pid())).unwrap();
+    assert_eq!(delete_blocker(&session, &[], &home, &HERE), None);
+    assert_eq!(
+        delete_blocker(&session, &[], &home, &wsl),
+        Some(DeleteBlocker::Running)
+    );
+    assert!(matches!(
+        trash_session(&session, &[], &home, &wsl),
+        Err(DeleteError::Blocked(DeleteBlocker::Running))
+    ));
+
+    // A snapshot there that can't be parsed may be the session's own.
+    std::fs::write(feeds.join("abc.json"), r#"{"schema":"gentle-shell.desk"#).unwrap();
+    assert_eq!(
+        delete_blocker(&session, &[], &home, &HERE),
+        Some(DeleteBlocker::Running)
+    );
+    assert!(path.exists());
+}
+
+/// S23: an open tab's file as this computer spells it, through the backend
+/// of the tab's own folder: a tab in a WSL distro's folder names it as the
+/// distro does; a tab elsewhere, or not built yet, keeps it as it is.
+#[test]
+fn an_open_tabs_file_reads_back_through_its_folders_distro() {
+    let tab = Path::new(r"\\wsl.localhost\NoSuchGsDistro\home\me\proj");
+    assert_eq!(
+        tab_file_on_host(Path::new("/home/me/sessions/a.jsonl"), Some(tab)),
+        PathBuf::from(r"\\wsl.localhost\NoSuchGsDistro\home\me\sessions\a.jsonl")
+    );
+    assert_eq!(
+        tab_file_on_host(Path::new("/mnt/c/Users/me/s/a.jsonl"), Some(tab)),
+        PathBuf::from(r"C:\Users\me\s\a.jsonl")
+    );
+    for (file, cwd) in [
+        ("/home/me/sessions/a.jsonl", Some(Path::new(r"C:\w"))),
+        ("/home/me/sessions/a.jsonl", None),
+        (
+            r"\\wsl.localhost\NoSuchGsDistro\home\me\s\a.jsonl",
+            Some(tab),
+        ),
+        (r"C:\Users\me\s\a.jsonl", Some(tab)),
+    ] {
+        assert_eq!(tab_file_on_host(Path::new(file), cwd), PathBuf::from(file));
+    }
+}
+
+/// S23: a rename finds the open WSL tab that shows the session listed by
+/// its share path through the Linux path the tab reports, and names it as
+/// the tab does (the spelling the tab's rename and title look for).
+#[test]
+fn a_rename_finds_the_wsl_tab_showing_its_session_by_its_linux_path() {
+    let tab = Path::new(r"\\wsl.localhost\NoSuchGsDistro\home\me\proj");
+    let listed = Path::new(r"\\wsl.localhost\NoSuchGsDistro\home\me\sessions\a.jsonl");
+    let linux = PathBuf::from("/home/me/sessions/a.jsonl");
+    let open = vec![(linux.clone(), tab_file_on_host(&linux, Some(tab)))];
+    assert_eq!(tabs_showing(open, listed), vec![linux]);
+}
+
+/// S23: Continue last session skips a session an open WSL tab shows, which
+/// it reports by its Linux path, also when the workspace's own folder is
+/// this computer's: the tab's folder maps the path.
+#[test]
+fn continue_last_session_maps_a_tab_through_its_own_folder() {
+    use gentle_core::backend::Backend;
+
+    let summary = |path: &str, id: &str| SessionSummary {
+        path: PathBuf::from(path),
+        id: id.into(),
+        cwd: PathBuf::from(r"\\wsl.localhost\NoSuchGsDistro\home\me\proj"),
+        name: None,
+        first_message: Some(id.into()),
+        modified_ms: 0,
+        message_count: 1,
+        truncated: false,
+        model: None,
+    };
+    let sessions = vec![
+        summary(r"\\wsl.localhost\NoSuchGsDistro\home\me\s\new.jsonl", "new"),
+        summary(r"\\wsl.localhost\NoSuchGsDistro\home\me\s\old.jsonl", "old"),
+    ];
+    let tab = Path::new(r"\\wsl.localhost\NoSuchGsDistro\home\me\proj");
+    let open = vec![tab_file_on_host(
+        Path::new("/home/me/s/new.jsonl"),
+        Some(tab),
+    )];
+    let resolved = resolved_open_paths(&open, &Backend::Local);
+    assert_eq!(
+        newest_unopened(&sessions, &open, &resolved, &Backend::Local).map(|s| s.id),
+        Some("old".to_string())
+    );
+    assert_eq!(
+        newest_unopened(&sessions, &open, &Default::default(), &Backend::Local).map(|s| s.id),
+        Some("old".to_string())
+    );
+}
+
+/// S23: deleting a session listed by its WSL share path waits for the open
+/// tab in that distro's folder that reports it by its Linux path.
+#[gpui::test]
+fn an_open_wsl_tab_blocks_deleting_its_session_listed_by_share_path(cx: &mut TestAppContext) {
+    let tmp = TempDir::new("delete-wsl-tab");
+    let agent = tmp.0.join("agent");
+    std::fs::create_dir_all(&agent).unwrap();
+    let session = SessionSummary {
+        path: PathBuf::from(r"\\wsl.localhost\NoSuchGsDistro\home\me\sessions\a.jsonl"),
+        id: "abc".into(),
+        cwd: PathBuf::from(r"\\wsl.localhost\NoSuchGsDistro\home\me\proj"),
+        name: None,
+        first_message: Some("Fix".into()),
+        modified_ms: 0,
+        message_count: 1,
+        truncated: false,
+        model: None,
+    };
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut view = SessionsView::empty(PathBuf::from("/w"), None, None, window, cx);
+        let tab = cx.new(|cx| {
+            crate::features::session::SessionView::new(
+                PathBuf::from(r"\\wsl.localhost\NoSuchGsDistro\home\me\proj"),
+                None,
+                window,
+                cx,
+                false,
+            )
+        });
+        view.open_tabs = vec![super::OpenTab {
+            file: PathBuf::from("/home/me/sessions/a.jsonl"),
+            session: Some(tab),
+        }];
+        view.sessions = vec![session];
+        let home = local(&agent);
+        view.files_home = Some(SessionHome::new(home.clone(), &home));
+        view
+    });
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            let target = view.target(Row::File(&view.sessions[0]));
+            view.ask_delete(&target, "Fix".into(), window, cx);
+        })
+    });
+    cx.run_until_parked();
+    let (error, open_in_tab) = cx.update(|_, cx| {
+        (
+            view.read(cx).error_text().map(str::to_string),
+            crate::shared::language::text(cx, "sessions.delete.open_in_tab"),
+        )
+    });
+    assert_eq!(error, Some(format!("\u{201c}Fix\u{201d} {open_in_tab}")));
+}
+
+/// S24: the corrupt-snapshot name gate stays conservative. An id that isn't
+/// a plain `[A-Za-z0-9_-]{1,128}` name gets a hashed snapshot name, so any
+/// unreadable snapshot may be its own and blocks; 128 plain characters is
+/// still a plain name (another's unreadable snapshot doesn't block, its own
+/// does), 129 is not; the session's own unreadable `<id>.json` always blocks.
+#[test]
+fn the_corrupt_snapshot_name_gate_stays_conservative() {
+    let tmp = TempDir::new("delete-ids");
+    let agent = tmp.0.join("agent");
+    let feeds = agent.join("desktop").join("sessions");
+    let check = |id: &str, snapshot: &str| {
+        let _ = std::fs::remove_dir_all(&feeds);
+        std::fs::create_dir_all(&feeds).unwrap();
+        std::fs::write(feeds.join(snapshot), r#"{"schema":"gentle-shell.desk"#).unwrap();
+        let path = write_session(
+            &agent.join("sessions").join("--w--"),
+            "a.jsonl",
+            &[header(id, "/w", "2024-12-03T14:00:00.000Z")],
+        );
+        let session = read_summary(&path).unwrap();
+        assert_eq!(session.id, id);
+        delete_blocker(&session, &[], &guarded(local(&agent)), &HERE)
+    };
+    let running = Some(DeleteBlocker::Running);
+    // Hashed names: any unreadable snapshot may be this session's.
+    assert_eq!(check("not plain.id", "0123abcd.json"), running);
+    assert_eq!(check("with space", "other.json"), running);
+    let plain = "a".repeat(128);
+    let long = "a".repeat(129);
+    assert_eq!(check(&plain, "other.json"), None);
+    assert_eq!(check(&plain, &format!("{plain}.json")), running);
+    assert_eq!(check(&long, "other.json"), running);
+    // This session's own unreadable snapshot blocks; another plain id's doesn't.
+    assert_eq!(check("abc", "abc.json"), running);
+    assert_eq!(check("abc", "abd.json"), None);
+    assert_eq!(check("A-b_9", "A-b_9.json"), running);
 }

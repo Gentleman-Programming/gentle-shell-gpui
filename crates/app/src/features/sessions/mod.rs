@@ -185,6 +185,27 @@ pub struct OpenTab {
     pub session: Option<Entity<SessionView>>,
 }
 
+impl OpenTab {
+    /// The tab's file as this computer spells it ([`tab_file_on_host`]),
+    /// through the folder its agent works in when the tab is built; a saved
+    /// tab not built yet keeps its file as it is.
+    pub(crate) fn host_file(&self, cx: &App) -> PathBuf {
+        let cwd = self.session.as_ref().map(|s| s.read(cx).cwd().clone());
+        tab_file_on_host(&self.file, cwd.as_deref())
+    }
+}
+
+/// `file`, a session file as the agent tab in `tab_cwd` reports it, as this
+/// computer spells it: a tab in a WSL distro's folder (where its agent
+/// runs, as `session_path_for_tab` approximates it) names it as that distro
+/// does (`/home/me/sessions/a.jsonl` is
+/// `\\wsl.localhost\<distro>\home\me\sessions\a.jsonl`); any other as it is.
+pub(crate) fn tab_file_on_host(file: &Path, tab_cwd: Option<&Path>) -> PathBuf {
+    tab_cwd
+        .and_then(|cwd| gentle_core::backend::Backend::for_folder(&cwd.to_string_lossy()))
+        .map_or_else(|| file.to_path_buf(), |distro| on_host(file, &distro))
+}
+
 /// Which row an action is about, from either source.
 #[derive(Clone, PartialEq, Eq)]
 enum RowKey {

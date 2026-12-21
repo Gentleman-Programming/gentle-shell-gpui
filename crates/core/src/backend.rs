@@ -323,6 +323,37 @@ pub fn reported_agent_home(version_output: &str) -> Option<String> {
     })
 }
 
+/// The agent home `backend`'s launcher reported (`reported`, as the distro
+/// spells it; [`reported_agent_home`]) as this computer reaches it, only when
+/// it stays inside that WSL distro's own share (`\\wsl.localhost\<distro>\`):
+/// an absolute POSIX path (`/…`, no backslash, no drive, no `..`), mapped
+/// with [`Backend::host_path`]. `None` for anything else (a share of another
+/// host or distro, a drive, a relative path, a Windows drive under `/mnt`,
+/// any backend but WSL): the launcher's output never picks a path outside
+/// the distro for this computer to touch.
+pub fn confined_agent_home(backend: &Backend, reported: &str) -> Option<String> {
+    let Backend::Wsl { distro } = backend else {
+        return None;
+    };
+    if !reported.starts_with('/') || reported.starts_with("//") || reported.contains('\\') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for part in reported.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => return None,
+            // A drive (`/C:/…`) or a control character is no Linux folder
+            // this computer should reach through the share.
+            part if part.contains(':') || part.chars().any(char::is_control) => return None,
+            part => parts.push(part),
+        }
+    }
+    let host = backend.host_path(&format!("/{}", parts.join("/")));
+    let (share, _) = wsl_share(&host)?;
+    share.eq_ignore_ascii_case(distro).then_some(host)
+}
+
 /// The argv that runs a program (appended after it) inside a backend and
 /// kills it once `deadline` passes, rounded up to whole seconds, through the
 /// backend's `timeout -s KILL <s>` (coreutils' also signals the program's
@@ -665,6 +696,54 @@ mod tests {
         );
         assert_eq!(reported_agent_home("gentle-shell 5.3.0\nhome link\n"), None);
         assert_eq!(reported_agent_home("gentle-shell 5.3.0\npi 1.10.0\n"), None);
+    }
+
+    /// S21: a distro's reported agent home is used only inside that distro's
+    /// own share: an absolute POSIX path maps into it; a share of another
+    /// host or distro, a drive, a relative path or a `..` escape is none.
+    #[test]
+    fn a_reported_agent_home_stays_inside_its_distro() {
+        let ubuntu = wsl();
+        assert_eq!(
+            confined_agent_home(&ubuntu, "/home/me/.gentle-shell/agent").as_deref(),
+            Some(r"\\wsl.localhost\Ubuntu\home\me\.gentle-shell\agent")
+        );
+        // Redundant separators and `.` normalise away, still inside.
+        assert_eq!(
+            confined_agent_home(&ubuntu, "/home//me/./.gentle-shell/agent/").as_deref(),
+            Some(r"\\wsl.localhost\Ubuntu\home\me\.gentle-shell\agent")
+        );
+        for escape in [
+            r"\\evil\share",
+            r"\\server\share\agent",
+            "//host/x",
+            r"C:\Users\me\.gentle-shell\agent",
+            "C:/Users/me/agent",
+            "/C:/Users/me/agent",
+            "home/me/.gentle-shell/agent",
+            "./agent",
+            "/home/me/../../..//evil",
+            "/home/me/..",
+            r"/home/me\..\..\x",
+            r"\\wsl.localhost\Debian\home\me\.gentle-shell\agent",
+            r"\\wsl$\Debian\home\me\agent",
+            "//wsl.localhost/Debian/home/me/agent",
+            "/mnt/c/Users/me/.gentle-shell/agent",
+            "",
+        ] {
+            assert_eq!(confined_agent_home(&ubuntu, escape), None, "{escape:?}");
+        }
+        for other in [
+            Backend::Local,
+            Backend::Command {
+                prefix: vec!["orb".into()],
+            },
+        ] {
+            assert_eq!(
+                confined_agent_home(&other, "/home/me/.gentle-shell/agent"),
+                None
+            );
+        }
     }
 
     /// The argv really runs the program in the folder, spaces and all.

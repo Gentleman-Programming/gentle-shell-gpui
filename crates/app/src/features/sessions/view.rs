@@ -357,7 +357,7 @@ impl SessionsView {
                     let app = crate::features::backend::app_agent_home();
                     let (sessions, home) = list_sessions(&app, &cwd, scope);
                     let current_rows = current_rows(current.as_deref(), &sessions);
-                    (sessions, SessionHome::new(home), current_rows)
+                    (sessions, SessionHome::new(home, &app), current_rows)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {

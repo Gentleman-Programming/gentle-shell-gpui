@@ -600,12 +600,14 @@ pub fn agent_settings(choice: &Backend) -> Option<String> {
 /// Use `home`, the agent dir `gentle-shell --version` names in `choice`, as
 /// the app's Gentle Shell home when this computer reaches it (a WSL
 /// distro's, through `\\wsl.localhost`), so Configuration, sessions and
-/// usage read the files the agents use; this computer's own otherwise.
+/// usage read the files the agents use; this computer's own otherwise. The
+/// launcher's answer is confined to that distro's own share first
+/// ([`backend::confined_agent_home`]), so it never picks a path elsewhere
+/// for this computer to touch.
 pub fn use_home(choice: &Backend, home: Option<&str>) {
-    let homes = matches!(choice, Backend::Wsl { .. })
-        .then_some(home)
-        .flatten()
-        .map(|dir| PathBuf::from(choice.host_path(dir)))
+    let homes = home
+        .and_then(|dir| backend::confined_agent_home(choice, dir))
+        .map(PathBuf::from)
         .filter(|dir| dir.is_dir())
         .map(pi_rpc::backend_homes);
     let mut homes_of = HOMES_OF.lock().unwrap_or_else(PoisonError::into_inner);
@@ -712,8 +714,10 @@ pub fn sessions_owner(choice: &Backend, own_home: bool, homes_of: Option<&Backen
 
 /// [`agent_home_for`]'s rule: only a WSL distro the app isn't pointed at
 /// (`homes_of`) has a home of its own to find, the one its launcher names
-/// (`named`, as the distro spells it), when this computer reaches it.
-/// `Some(None)` when there is definitely none; `None` when the launcher's
+/// (`named`, as the distro spells it), when this computer reaches it inside
+/// that distro's own share ([`backend::confined_agent_home`]): anything else
+/// it names is never checked on disk. `Some(None)` when there is definitely
+/// none (also a home outside the distro); `None` when the launcher's
 /// answer is unknown (`named` gave none: it couldn't run or finish) or the
 /// folder it names couldn't be checked (`exists` failed).
 fn agent_home_with(
@@ -728,7 +732,10 @@ fn agent_home_with(
     let Some(dir) = named()? else {
         return Some(None);
     };
-    let host = PathBuf::from(choice.host_path(&dir));
+    let Some(host) = backend::confined_agent_home(choice, &dir) else {
+        return Some(None);
+    };
+    let host = PathBuf::from(host);
     let found = exists(&host).ok()?;
     Some(found.then_some(host))
 }
@@ -1158,6 +1165,39 @@ mod tests {
             assert_eq!(
                 agent_home_with(&other, None, || panic!("asked"), exists),
                 Some(None)
+            );
+        }
+    }
+
+    /// S21: a home the distro's launcher reports outside that distro's own
+    /// share (another host's share, a drive, a relative path, another
+    /// distro's share, a `..` escape) is no home from a completed probe, and
+    /// this computer never checks it on disk.
+    #[test]
+    fn a_reported_home_outside_its_distro_is_never_touched() {
+        let ubuntu = Backend::Wsl {
+            distro: "Ubuntu".into(),
+        };
+        for reported in [
+            r"\\evil\share",
+            "//host/x",
+            r"C:\Users\me\.gentle-shell\agent",
+            "home/me/.gentle-shell/agent",
+            "/home/me/../../evil",
+            r"\\wsl.localhost\Debian\home\me\.gentle-shell\agent",
+        ] {
+            let named = || Some(Some(reported.to_string()));
+            assert_eq!(
+                agent_home_with(
+                    &ubuntu,
+                    None,
+                    named,
+                    |path: &Path| -> std::io::Result<bool> {
+                        panic!("checked {} on disk", path.display())
+                    }
+                ),
+                Some(None),
+                "{reported}"
             );
         }
     }

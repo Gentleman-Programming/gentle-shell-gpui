@@ -37,10 +37,12 @@ impl Workspace {
             window.push_notification(Notification::info(reason), cx);
             return;
         }
+        // Each tab's file as this computer spells it, mapped through its own
+        // folder's backend (a WSL tab reports the distro's Linux path).
         let open_snapshot: Vec<PathBuf> = self
             .open_conversations(cx)
-            .into_iter()
-            .map(|tab| tab.file)
+            .iter()
+            .map(|tab| tab.host_file(cx))
             .collect();
         cx.spawn_in(window, async move |this, cx| {
             let (sessions, resolved, backend) = cx
@@ -71,8 +73,8 @@ impl Workspace {
                 // rather than resolving that path on the UI thread.
                 let open: Vec<PathBuf> = this
                     .open_conversations(cx)
-                    .into_iter()
-                    .map(|tab| tab.file)
+                    .iter()
+                    .map(|tab| tab.host_file(cx))
                     .collect();
                 match newest_unopened(&sessions, &open, &resolved, &backend) {
                     Some(session) => this.open_continued_session(index, session, window, cx),
