@@ -1162,6 +1162,7 @@ pub(super) mod tests {
         point, px, size,
     };
 
+    use super::super::render::tests::drawn_workspaces;
     use super::super::{
         DevicePanel, Invisible, Music, Notices, Pane, PaneFactories, PaneItem, TabLayout,
         TabSelection, Workspace,
@@ -1184,6 +1185,17 @@ pub(super) mod tests {
         cx.update(|window, cx| {
             _ = window.draw(cx);
         });
+    }
+
+    /// Answers the dialog on screen with `key` and waits out its exit, so
+    /// the focus it gave back is in place.
+    fn answer_dialog(cx: &mut VisualTestContext, key: &str) {
+        draw(cx);
+        cx.simulate_keystrokes(key);
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(500));
+        draw(cx);
     }
 
     /// The Configuration body shows the window's scrollbar: a press near the
@@ -1560,29 +1572,61 @@ pub(super) mod tests {
         ];
         spaces[1].last_active = 1;
         spaces[2].last_active = 2;
-        with_workspace(cx, spaces, 0, |ws, window, cx| {
-            choose_last_tab_close(LastTabClose::CloseWorkspace, cx);
-            ws.close_tab_by_id(1, window, cx);
-            let names: Vec<_> = ws.spaces.iter().map(|s| s.name.as_str()).collect();
-            assert_eq!(names, ["B", "C"]);
-            assert_eq!(
-                ws.space().unwrap().name,
-                "C",
-                "the one shown last, not the neighbour"
-            );
-            assert!(!window.has_active_dialog(cx));
+        let (workspace, mut cx) = drawn_workspaces(cx, spaces, 0, 1000., 1.);
+        cx.update(|_, cx| choose_last_tab_close(LastTabClose::CloseWorkspace, cx));
+        let names = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                workspace
+                    .read(cx)
+                    .spaces
+                    .iter()
+                    .map(|s| s.name.clone())
+                    .collect::<Vec<_>>()
+            })
+        };
+        let shown = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| workspace.read(cx).space().unwrap().name.clone())
+        };
 
-            // A workspace that isn't shown closes too; the shown one stays shown.
-            ws.close_tab_by_id(2, window, cx);
-            let names: Vec<_> = ws.spaces.iter().map(|s| s.name.as_str()).collect();
-            assert_eq!(names, ["C"]);
-            assert_eq!(ws.space().unwrap().name, "C");
+        // A's tab was never built: its X asks nothing, and the workspace it
+        // emptied closes too, showing the one shown last.
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.close_tab_by_id(1, window, cx)));
+        cx.update(|window, cx| {
+            assert!(!window.has_active_dialog(cx), "an unbuilt tab asks nothing")
+        });
+        assert_eq!(names(&mut cx), ["B", "C"]);
+        assert_eq!(shown(&mut cx), "C", "the one shown last, not the neighbour");
+        cx.update(|window, cx| assert!(!window.has_active_dialog(cx)));
 
-            // The only workspace always stays.
-            ws.close_tab_by_id(3, window, cx);
+        // A workspace that isn't shown closes too; the shown one stays shown.
+        // Its tab was never built here, so its X asks nothing.
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.close_tab_by_id(2, window, cx)));
+        cx.update(|window, cx| {
+            assert!(!window.has_active_dialog(cx), "an unbuilt tab asks nothing")
+        });
+        assert_eq!(names(&mut cx), ["C"]);
+        assert_eq!(shown(&mut cx), "C");
+
+        // The only workspace always stays. Its tab was built when the
+        // workspace was shown, so its X asks before closing it.
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.close_tab_by_id(3, window, cx)));
+        cx.update(|window, cx| {
+            let asking = window.has_active_dialog(cx);
+            let ws = workspace.read(cx);
+            assert!(asking, "the X of a built tab asks first");
             assert_eq!(ws.spaces.len(), 1);
-            assert!(ws.space().unwrap().tabs.is_empty());
-            assert!(!window.has_active_dialog(cx));
+            assert!(
+                !ws.space().unwrap().tabs.is_empty(),
+                "nothing closes before the answer"
+            );
+        });
+        answer_dialog(&mut cx, "enter");
+        cx.update(|window, cx| {
+            let asking = window.has_active_dialog(cx);
+            let ws = workspace.read(cx);
+            assert!(!asking, "one answer is enough");
+            assert_eq!(ws.spaces.len(), 1, "the only workspace stays");
+            assert!(ws.space().unwrap().tabs.is_empty(), "the answer closed it");
         });
     }
 
@@ -1978,8 +2022,20 @@ pub(super) mod tests {
             held(ws, window, "move");
             ws.on_split_right(&SplitRight, window, cx);
             held(ws, window, "split");
+            // Closing asks in a modal, which holds the keyboard while it is
+            // open: the close itself takes nothing from the panes.
             ws.on_close_pane(&ClosePane, window, cx);
-            held(ws, window, "close");
+            assert!(ws.pane_mode, "close: the modal alone ended nothing");
+            assert!(
+                window.has_active_dialog(cx),
+                "close: the close asks before closing"
+            );
+            assert!(
+                !ws.pane_mode_focus.is_focused(window),
+                "close: the modal owns the keyboard while it asks"
+            );
+            window.close_dialog(cx);
+            assert!(!window.has_active_dialog(cx), "close: the modal went");
 
             ws.on_exit_pane_mode(&ExitPaneMode, window, cx);
             assert!(!ws.pane_mode);

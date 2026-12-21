@@ -2720,6 +2720,23 @@ mod tests {
         cx.dispatch_action(SplitRight);
         assert_eq!(leaves(&mut cx), 3, "split works again");
         cx.dispatch_action(ClosePane);
+        // The close asks first: confirming it closes the pane.
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            use gpui_kit::component::WindowExt as _;
+            let _ = window.draw(cx);
+            assert!(window.has_active_dialog(cx), "close asks first");
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(500));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            use gpui_kit::component::WindowExt as _;
+            let _ = window.draw(cx);
+            assert!(!window.has_active_dialog(cx), "one answer is enough");
+        });
         assert_eq!(leaves(&mut cx), 2, "close works again");
 
         // A mark is only pane mode's: outside it, it never blocks a pane key.

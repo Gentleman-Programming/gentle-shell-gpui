@@ -1659,8 +1659,34 @@ impl Workspace {
         self.activate(index + shown.unwrap_or(0), window, cx);
     }
 
+    /// Close `pane` because a person pressed its X or ran a close action:
+    /// ask first, then close it exactly as [`Self::close_pane`] does. A pane
+    /// with nothing to lose is asked about too, since the X is easy to hit
+    /// by mistake; unsaved edits and a working agent answer in the
+    /// "Close anyway?" modal instead.
+    pub(super) fn request_pane_close(
+        &mut self,
+        pane: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let unsaved = self.unsaved_titles([pane], cx);
+        let busy = self.busy_titles([pane], cx);
+        if !unsaved.is_empty() || !busy.is_empty() {
+            self.confirm_close(unsaved, busy, window, cx, move |this, window, cx| {
+                this.close_pane_now(pane, window, cx)
+            });
+            return;
+        }
+        let title = self.pane_title(pane);
+        self.confirm_plain_close(title, window, cx, move |this, window, cx| {
+            this.close_pane(pane, window, cx)
+        });
+    }
+
     /// Close `pane`, asking first when it holds unsaved edits or its agent
-    /// is working or waiting on you.
+    /// is working or waiting on you. A session or terminal asking to close
+    /// comes through here, and is not asked anything it did not ask for.
     pub(super) fn close_pane(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
         if self.end_relay_pane(pane, window, cx) {
             return;
@@ -1724,6 +1750,60 @@ impl Workspace {
             .collect()
     }
 
+    /// The confirmation modal every close shares: `then` runs only when the
+    /// person accepts; Cancel and Esc close just the modal.
+    fn alert_close(
+        &mut self,
+        title: String,
+        description: String,
+        ok: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        // The alert's build closure is `Fn`: the title and buttons are cloned.
+        let cancel = language::text(cx, "workspace.close.cancel");
+        let this = cx.entity().downgrade();
+        let then = Rc::new(then);
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (this, then) = (this.clone(), then.clone());
+            alert
+                .title(title.clone())
+                .description(description.clone())
+                .ok_text(ok.clone())
+                .cancel_text(cancel.clone())
+                .ok_variant(ButtonVariant::Danger)
+                .show_cancel(true)
+                .on_ok(move |_, window, cx| {
+                    let (then, this) = (then.clone(), this.clone());
+                    // Run once this modal has closed: a dialog opened from
+                    // here (the last-tab question) would still be the newest
+                    // one when this modal's own close ran, and that close
+                    // dismisses the newest.
+                    window.defer(cx, move |window, cx| {
+                        let _ = this.update(cx, |this, cx| then(this, window, cx));
+                    });
+                    true
+                })
+        });
+    }
+
+    /// "Close “<name>”?" for a close a person asked for with nothing to
+    /// lose: the modal names what would go, and `then` runs only on confirm.
+    pub(super) fn confirm_plain_close(
+        &mut self,
+        target: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let title =
+            language::text(cx, "workspace.close.confirm_title").replace("{}", &quoted(&target));
+        let description = language::text(cx, "workspace.close.confirm_body");
+        let ok = language::text(cx, "workspace.close.ok_plain");
+        self.alert_close(title, description, ok, window, cx, then);
+    }
+
     /// "Close anyway?" for files with unsaved edits and agents at work;
     /// `then` runs only on confirm.
     pub(super) fn confirm_close(
@@ -1737,7 +1817,7 @@ impl Workspace {
         let names = |titles: &[SharedString]| {
             titles
                 .iter()
-                .map(|t| format!("\u{201c}{}\u{201d}", t.trim_end_matches(" •")))
+                .map(|t| quoted(t))
                 .collect::<Vec<_>>()
                 .join(", ")
         };
@@ -1810,22 +1890,7 @@ impl Workspace {
         } else {
             language::text(cx, "workspace.close.ok_busy")
         };
-        let this = cx.entity().downgrade();
-        let then = Rc::new(then);
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let (this, then) = (this.clone(), then.clone());
-            alert
-                .title(title.clone())
-                .description(description.clone())
-                .ok_text(ok.clone())
-                .ok_variant(ButtonVariant::Danger)
-                .show_cancel(true)
-                .on_ok(move |_, window, cx| {
-                    let then = then.clone();
-                    let _ = this.update(cx, |this, cx| then(this, window, cx));
-                    true
-                })
-        });
+        self.alert_close(title, description, ok, window, cx, then);
     }
 
     pub(super) fn close_pane_now(
@@ -1922,7 +1987,30 @@ impl Workspace {
         let leaves = self.spaces[space].tabs[index].leaves();
         let unsaved = self.unsaved_titles(leaves.clone(), cx);
         let busy = self.busy_titles(leaves, cx);
-        self.close_tab_after_checks(space, index, unsaved, busy, window, cx);
+        if !unsaved.is_empty() || !busy.is_empty() {
+            self.close_tab_after_checks(space, index, unsaved, busy, window, cx);
+            return;
+        }
+        // Nothing to lose: the X still asks, since it is easy to hit by
+        // mistake. The modal names the tab as its row does.
+        let tab = &self.spaces[space].tabs[index];
+        let (id, title) = (
+            tab.id,
+            tab.state
+                .focused()
+                .map_or_else(SharedString::default, |pane| self.pane_title(pane)),
+        );
+        let then = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            // The tab may have moved while the dialog was open.
+            let index = this
+                .spaces
+                .get(space)
+                .and_then(|s| s.tabs.iter().position(|t| t.id == id));
+            if let Some(index) = index {
+                this.request_tab_close(space, index, window, cx);
+            }
+        };
+        self.confirm_plain_close(title, window, cx, then);
     }
 
     /// Close tab `index` once its unsaved files and busy agents were settled:
@@ -2123,6 +2211,11 @@ impl Workspace {
     }
 }
 
+/// A title in curly quotes, without the bullet an unsaved file carries.
+fn quoted(title: &str) -> String {
+    format!("\u{201c}{}\u{201d}", title.trim_end_matches(" •"))
+}
+
 /// The agents of a tab closed before it was built, never attached, end in
 /// this machine's server as a built tab's would (`SessionView::close_agent`).
 pub(super) fn close_unbuilt_agents(saved: &SavedTab, cx: &mut App) {
@@ -2142,12 +2235,18 @@ pub(super) fn close_unbuilt_agents(saved: &SavedTab, cx: &mut App) {
 mod tests {
     use std::path::PathBuf;
     use std::rc::Rc;
+    use std::time::Duration;
 
     use gpui_kit::component::WindowExt as _;
-    use gpui_kit::{AppContext as _, Context, EntityId, TestAppContext, Window};
+    use gpui_kit::{
+        AppContext as _, Context, Entity, EntityId, TestAppContext, VisualTestContext, Window,
+    };
 
     use super::super::Invisible;
+    use super::super::last_tab::tests::tracked_panes;
+    use super::super::render::tests::drawn_workspaces;
     use super::super::tab_panel::tests::with_workspace;
+    use super::super::{ClosePane, Pane};
     use super::{
         DropZone, PaneId, PaneKind, PaneTree, SavedPane, SavedTab, Space, SplitAxis, Tab, TabState,
         Workspace,
@@ -2871,5 +2970,413 @@ mod tests {
             assert_eq!(window.notifications(cx).len(), 0);
         });
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A workspace drawn as its window's root, so a dialog shows and the
+    /// keyboard reaches it. Its panes take the keyboard, as real ones do.
+    fn drawn_space(cx: &mut TestAppContext) -> (Entity<Workspace>, VisualTestContext) {
+        let space = Space::new("A".into(), std::env::temp_dir());
+        let (workspace, mut cx) = drawn_workspaces(cx, vec![space], 0, 1000., 1.);
+        tracked_panes(&mut cx);
+        cx.update(|window, cx| {
+            window.activate_window();
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+        });
+        draw(&mut cx);
+        (workspace, cx)
+    }
+
+    fn draw(cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    /// Answers the dialog on screen with `key` and waits out its exit, so
+    /// the focus it remembered is back.
+    fn answer(cx: &mut VisualTestContext, key: &str) {
+        draw(cx);
+        cx.simulate_keystrokes(key);
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(500));
+        draw(cx);
+    }
+
+    fn tab_ids(ws: &Workspace) -> Vec<usize> {
+        ws.spaces[0].tabs.iter().map(|t| t.id).collect()
+    }
+
+    /// Opens a quiet agent tab: its session is inert, so it is neither
+    /// running nor waiting on you.
+    fn agent_tab(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) -> PaneId {
+        let saved = SavedPane {
+            kind: PaneKind::Agent,
+            cwd: std::env::temp_dir(),
+            path: None,
+            session: None,
+            title: Some("Quiet agent".into()),
+            served: None,
+        };
+        let pane = ws.restore_pane_in_space(0, &saved, window, cx).unwrap();
+        ws.push_pane_tab(pane, window, cx);
+        pane
+    }
+
+    /// A pane of an agent in the middle of a turn, in no tab yet.
+    fn busy_agent_pane(ws: &mut Workspace, cx: &mut Context<Workspace>) -> PaneId {
+        let item = PaneItem {
+            kind: PaneKind::Agent,
+            view: cx.new(|_| Invisible).into(),
+            focus: cx.focus_handle(),
+            title: Rc::new(|_| "Busy agent".into()),
+            unsaved: None,
+        };
+        let id = ws.alloc_id();
+        ws.panes.insert(
+            id,
+            Pane {
+                item,
+                session: None,
+                cwd: std::env::temp_dir(),
+                path: None,
+                session_file: None,
+                conversation: 0,
+                title: "Busy agent".into(),
+                running: true,
+                needs_you: false,
+                todo: None,
+                _subscriptions: Vec::new(),
+            },
+        );
+        id
+    }
+
+    /// The X of a sidebar row on a quiet agent tab asks first: Esc closes
+    /// only the modal and leaves everything as it was; Enter closes that tab
+    /// and no second dialog follows.
+    #[gpui::test]
+    fn closing_an_agent_tab_asks_first(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = drawn_space(cx);
+        let (agent_tab_id, agent, other) = cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let agent = agent_tab(ws, window, cx);
+                let agent_tab_id = ws.tab().unwrap().id;
+                let (other, _) = open_terminal_tab(ws, window, cx);
+                (agent_tab_id, agent, other)
+            })
+        });
+        draw(&mut cx);
+        let before = cx.update(|window, cx| {
+            let ws = workspace.read(cx);
+            assert_eq!(
+                ws.pane_title(agent).as_ref(),
+                "Quiet agent",
+                "the row names the pane"
+            );
+            (ws.snapshot(cx), window.focused(cx))
+        });
+
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.close_tab_by_id(agent_tab_id, window, cx))
+        });
+        draw(&mut cx);
+        cx.update(|window, cx| {
+            let asking = window.has_active_dialog(cx);
+            let ws = workspace.read(cx);
+            assert!(asking, "the X asks first");
+            assert_eq!(tab_ids(ws), [agent_tab_id, other], "nothing closed yet");
+            assert!(ws.panes.contains_key(&agent));
+        });
+
+        answer(&mut cx, "escape");
+        cx.update(|window, cx| {
+            let asking = window.has_active_dialog(cx);
+            let ws = workspace.read(cx);
+            assert!(!asking, "Esc closed the modal");
+            assert_eq!(tab_ids(ws), [agent_tab_id, other]);
+            assert!(ws.panes.contains_key(&agent), "its session stays");
+            assert_eq!(ws.snapshot(cx), before.0, "the layout is as it was");
+            assert_eq!(window.focused(cx), before.1, "and so is the keyboard");
+        });
+
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.close_tab_by_id(agent_tab_id, window, cx))
+        });
+        draw(&mut cx);
+        cx.update(|window, cx| assert!(window.has_active_dialog(cx), "the X asks again"));
+        answer(&mut cx, "enter");
+        cx.update(|window, cx| {
+            let asking = window.has_active_dialog(cx);
+            let ws = workspace.read(cx);
+            assert!(!asking, "one press, one modal");
+            assert_eq!(tab_ids(ws), [other], "only that tab closed");
+            assert!(!ws.panes.contains_key(&agent), "and its session ended");
+        });
+    }
+
+    /// The horizontal strip's X on a terminal tab asks the same way, and
+    /// resolves the tab even though the index could have moved.
+    #[gpui::test]
+    fn closing_a_terminal_tab_asks_first(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = drawn_space(cx);
+        let (first, first_pane, second) = cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let (first, first_pane) = open_terminal_tab(ws, window, cx);
+                let (second, _) = open_terminal_tab(ws, window, cx);
+                (first, first_pane, second)
+            })
+        });
+        draw(&mut cx);
+
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.close_tab(0, window, cx)));
+        draw(&mut cx);
+        cx.update(|window, cx| {
+            let asking = window.has_active_dialog(cx);
+            let ws = workspace.read(cx);
+            assert!(asking, "the X asks first");
+            assert_eq!(tab_ids(ws), [first, second], "nothing closed yet");
+        });
+
+        answer(&mut cx, "escape");
+        cx.update(|window, cx| {
+            let asking = window.has_active_dialog(cx);
+            let ws = workspace.read(cx);
+            assert!(!asking, "Esc closed the modal");
+            assert_eq!(tab_ids(ws), [first, second]);
+            assert!(ws.panes.contains_key(&first_pane), "the terminal stays");
+        });
+
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.close_tab(0, window, cx)));
+        answer(&mut cx, "enter");
+        cx.update(|window, cx| {
+            let asking = window.has_active_dialog(cx);
+            let ws = workspace.read(cx);
+            assert!(!asking, "one press, one modal");
+            assert_eq!(tab_ids(ws), [second], "only that tab closed");
+            assert!(!ws.panes.contains_key(&first_pane));
+        });
+    }
+
+    /// Closing a split pane asks: Esc keeps both panes and the layout, Enter
+    /// removes only that pane.
+    #[gpui::test]
+    fn closing_a_split_pane_asks_first(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = drawn_space(cx);
+        let (left, right) = cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                open_terminal_tab(ws, window, cx);
+                ws.split(SplitAxis::Horizontal, None, false, window, cx);
+                let right = ws.focused_pane().unwrap();
+                let left = ws
+                    .tab()
+                    .unwrap()
+                    .leaves()
+                    .into_iter()
+                    .find(|pane| *pane != right)
+                    .unwrap();
+                (left, right)
+            })
+        });
+        draw(&mut cx);
+        let before = cx.update(|window, cx| (workspace.read(cx).snapshot(cx), window.focused(cx)));
+
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.on_close_pane(&ClosePane, window, cx))
+        });
+        draw(&mut cx);
+        cx.update(|window, cx| {
+            let asking = window.has_active_dialog(cx);
+            let ws = workspace.read(cx);
+            assert!(asking, "the pane's close asks first");
+            assert_eq!(
+                ws.tab().unwrap().leaves(),
+                [left, right],
+                "nothing closed yet"
+            );
+        });
+
+        answer(&mut cx, "escape");
+        cx.update(|window, cx| {
+            let asking = window.has_active_dialog(cx);
+            let ws = workspace.read(cx);
+            assert!(!asking, "Esc closed the modal");
+            assert_eq!(ws.tab().unwrap().leaves(), [left, right], "both panes stay");
+            assert!(ws.panes.contains_key(&left) && ws.panes.contains_key(&right));
+            assert_eq!(ws.snapshot(cx), before.0, "the layout is as it was");
+            assert_eq!(window.focused(cx), before.1, "and so is the keyboard");
+        });
+
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.on_close_pane(&ClosePane, window, cx))
+        });
+        answer(&mut cx, "enter");
+        cx.update(|window, cx| {
+            let asking = window.has_active_dialog(cx);
+            let ws = workspace.read(cx);
+            assert!(!asking, "one press, one modal");
+            assert_eq!(
+                ws.tab().unwrap().leaves(),
+                [left],
+                "only the asked pane closed"
+            );
+            assert!(ws.panes.contains_key(&left));
+            assert!(!ws.panes.contains_key(&right));
+        });
+    }
+
+    /// S8: closes that are not the X stay as they are. A session or terminal
+    /// asking to close (the events call `close_pane`), a terminal that exited
+    /// (`close_pane_now`) and a tab never built close with no modal.
+    #[gpui::test]
+    fn a_close_that_is_not_the_x_still_closes_without_asking(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = drawn_space(cx);
+        let (left, right, unbuilt) = cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                open_terminal_tab(ws, window, cx);
+                ws.split(SplitAxis::Horizontal, None, false, window, cx);
+                let right = ws.focused_pane().unwrap();
+                let left = ws
+                    .tab()
+                    .unwrap()
+                    .leaves()
+                    .into_iter()
+                    .find(|pane| *pane != right)
+                    .unwrap();
+                // A tab that has not been built yet, after the one shown.
+                let unbuilt = ws.alloc_id();
+                ws.spaces[0].tabs.push(Tab {
+                    id: unbuilt,
+                    pinned: false,
+                    state: TabState::Unbuilt(SavedTab {
+                        stamps: Default::default(),
+                        layout: PaneTree::Leaf(SavedPane {
+                            kind: PaneKind::Terminal,
+                            cwd: std::env::temp_dir(),
+                            path: None,
+                            session: None,
+                            title: None,
+                            served: None,
+                        }),
+                        pinned: false,
+                        focused: 0,
+                    }),
+                });
+                (left, right, unbuilt)
+            })
+        });
+        draw(&mut cx);
+
+        // An unbuilt tab closes with no modal.
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.close_tab_by_id(unbuilt, window, cx);
+                assert!(!window.has_active_dialog(cx), "an unbuilt tab asks nothing");
+                assert_eq!(ws.spaces[0].tabs.len(), 1, "and it closed");
+            })
+        });
+
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                assert!(!window.has_active_dialog(cx));
+                // `SessionEvent::CloseRequested` and `TerminalEvent::CloseRequested`.
+                ws.close_pane(right, window, cx);
+                assert!(
+                    !window.has_active_dialog(cx),
+                    "a session or terminal that asks to close is not asked again"
+                );
+                assert_eq!(ws.tab().unwrap().leaves(), [left]);
+                // `TerminalEvent::Exited`.
+                ws.close_pane_now(left, window, cx);
+                assert!(!window.has_active_dialog(cx), "an exit asks nothing");
+                assert!(!ws.panes.contains_key(&left));
+            })
+        });
+        assert!(
+            cx.update(|_, cx| workspace.read(cx).spaces[0].tabs.is_empty()),
+            "the pane and its tab closed with no modal"
+        );
+    }
+
+    /// S6: unsaved edits and a busy agent answer in the same modal, as they
+    /// did: Esc keeps everything, Enter closes once with no dialog left.
+    #[gpui::test]
+    fn unsaved_edits_and_busy_agents_keep_the_existing_close_dialog(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = drawn_space(cx);
+        let (dirty_tab, dirty) = cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let dirty = file_preview(ws, "notes.md", true, cx);
+                ws.push_pane_tab(dirty, window, cx);
+                let dirty_tab = ws.tab().unwrap().id;
+                open_terminal_tab(ws, window, cx);
+                let busy = busy_agent_pane(ws, cx);
+                ws.push_pane_tab(busy, window, cx);
+                (dirty_tab, dirty)
+            })
+        });
+        draw(&mut cx);
+
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.close_tab_by_id(dirty_tab, window, cx))
+        });
+        draw(&mut cx);
+        cx.update(|window, cx| {
+            let asking = window.has_active_dialog(cx);
+            let ws = workspace.read(cx);
+            assert!(asking, "an unsaved file still asks");
+            assert!(tab_ids(ws).contains(&dirty_tab));
+        });
+        answer(&mut cx, "escape");
+        cx.update(|window, cx| {
+            let asking = window.has_active_dialog(cx);
+            let ws = workspace.read(cx);
+            assert!(!asking);
+            assert!(tab_ids(ws).contains(&dirty_tab));
+            assert!(ws.panes.contains_key(&dirty), "Esc keeps the file");
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.close_tab_by_id(dirty_tab, window, cx))
+        });
+        answer(&mut cx, "enter");
+        cx.update(|window, cx| {
+            let asking = window.has_active_dialog(cx);
+            let ws = workspace.read(cx);
+            assert!(!asking, "no other dialog follows");
+            assert!(!tab_ids(ws).contains(&dirty_tab));
+            assert!(!ws.panes.contains_key(&dirty));
+        });
+
+        // The busy agent tab now has the keyboard: its pane close uses the
+        // same "Close anyway?" modal, and one Enter is enough.
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.on_close_pane(&ClosePane, window, cx))
+        });
+        draw(&mut cx);
+        cx.update(|window, cx| {
+            let asking = window.has_active_dialog(cx);
+            let ws = workspace.read(cx);
+            assert!(asking, "a working agent still asks");
+            assert!(ws.panes.values().any(|pane| pane.running));
+        });
+        answer(&mut cx, "escape");
+        cx.update(|window, cx| {
+            let asking = window.has_active_dialog(cx);
+            let ws = workspace.read(cx);
+            assert!(!asking);
+            assert!(ws.panes.values().any(|pane| pane.running), "Esc keeps it");
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.on_close_pane(&ClosePane, window, cx))
+        });
+        answer(&mut cx, "enter");
+        cx.update(|window, cx| {
+            let asking = window.has_active_dialog(cx);
+            let ws = workspace.read(cx);
+            assert!(!asking, "one answer closes it: no second dialog");
+            assert!(!ws.panes.values().any(|pane| pane.running));
+        });
     }
 }
