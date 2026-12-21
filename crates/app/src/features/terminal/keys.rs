@@ -176,8 +176,8 @@ fn event_param(event: Option<KeyPress>) -> &'static str {
     }
 }
 
-/// The arrows, Home, End and F1–F4 in the kitty protocol: never `CSI u`,
-/// always their letter form `CSI 1;modifiers[:event] X`.
+/// The arrows, Home, End and F1, F2, F4 in the kitty protocol: never
+/// `CSI u`, always their letter form `CSI 1;modifiers[:event] X`.
 fn legacy_letter_key(ks: &Keystroke, event: Option<KeyPress>) -> Option<Vec<u8>> {
     let letter = match ks.key.as_str() {
         "up" => 'A',
@@ -188,7 +188,6 @@ fn legacy_letter_key(ks: &Keystroke, event: Option<KeyPress>) -> Option<Vec<u8>>
         "end" => 'F',
         "f1" => 'P',
         "f2" => 'Q',
-        "f3" => 'R',
         "f4" => 'S',
         _ => return None,
     };
@@ -285,6 +284,7 @@ fn functional_codepoint(key: &str) -> Option<u32> {
         "enter" => 13,
         "tab" => 9,
         "backspace" => 127,
+        "space" => 32,
         "insert" => 2,
         "delete" => 3,
         "pageup" => 5,
@@ -381,12 +381,22 @@ pub(crate) fn encode(
     // Enter, Tab and Backspace release only with every key as escape codes,
     // so a shell prompt stays usable after a program that asked for events
     // ends without resetting the mode.
-    if press == KeyPress::Release
-        && events
-        && !all
-        && matches!(ks.key.as_str(), "enter" | "tab" | "backspace")
-    {
-        return Vec::new();
+    // Under event types alone a key that produces text repeats as its bytes
+    // and has no release: those need every key as escape codes, so a shell
+    // prompt stays usable when a program leaves the mode set.
+    let plain = !(ks.modifiers.control
+        || ks.modifiers.alt
+        || ks.modifiers.platform
+        || ks.modifiers.function);
+    let text_key = plain
+        && (single_char(&ks.key).is_some()
+            || matches!(ks.key.as_str(), "enter" | "tab" | "backspace" | "space"));
+    if events && !all && text_key && press != KeyPress::Down {
+        return if press == KeyPress::Repeat {
+            key_to_bytes_with(ks, app_cursor, disambiguate).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
     }
     if press == KeyPress::Release || (events && press == KeyPress::Repeat) {
         return if events {
@@ -962,6 +972,22 @@ mod tests {
         );
     }
 
+    /// The space bar is a text key too: it repeats as its byte and has no
+    /// release under event types alone, and is codepoint 32 with all keys.
+    #[test]
+    fn space_is_a_text_key() {
+        let events = KeyboardModes::REPORT_EVENT_TYPES;
+        let all = events | KeyboardModes::REPORT_ALL_KEYS_AS_ESC;
+        let space = ks("space", Some(" "), none());
+        assert_eq!(encode(&space, false, events, KeyPress::Down), b" ");
+        assert_eq!(encode(&space, false, events, KeyPress::Repeat), b" ");
+        assert_eq!(encode(&space, false, events, KeyPress::Release), b"");
+        assert_eq!(
+            encode(&ks("space", None, none()), false, all, KeyPress::Down),
+            b"\x1b[32;1u"
+        );
+    }
+
     /// `REPORT_ALL_KEYS_AS_ESC`: text keys too take the `CSI u` form, with
     /// the base key and the modifier bits; `REPORT_ALTERNATE_KEYS` adds the
     /// shifted and base characters.
@@ -1029,7 +1055,7 @@ mod tests {
     }
 
     /// The kitty protocol's numbers and forms for the functional keys
-    /// (its "Functional key definitions"): the arrows, Home, End and F1–F4
+    /// (its "Functional key definitions"): the arrows, Home, End, F1, F2 and F4
     /// keep their letter form, never `CSI u`; PageUp, PageDown, Home and End
     /// are 5, 6, 7 and 8.
     #[test]
@@ -1072,7 +1098,7 @@ mod tests {
         );
     }
 
-    /// A ⌘ (Super) chord with the arrows, Home, End and F1–F4 keeps its
+    /// A ⌘ (Super) chord with the arrows, Home, End, F1, F2 and F4 keeps its
     /// letter form with the super bit: never dropped, never `CSI u`.
     #[test]
     fn super_chords_with_letter_keys_keep_their_letter_form() {
@@ -1148,19 +1174,111 @@ mod tests {
         );
     }
 
-    /// `REPORT_EVENT_TYPES`: repeats and releases carry the event type, a
-    /// release takes the `CSI u` form even for a key the press sent in a
-    /// legacy form, and a bare modifier travels.
+    /// F3 has no letter form in the kitty protocol (`CSI R` is the cursor
+    /// position report), so there F3 is `CSI 13~`; legacy mode keeps
+    /// terminfo's `SS3 R`.
+    #[test]
+    fn f3_keeps_its_tilde_form_when_asked() {
+        let cmd = Modifiers {
+            platform: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            encode(
+                &ks("f3", None, none()),
+                false,
+                KeyboardModes::empty(),
+                KeyPress::Down
+            ),
+            b"\x1bOR"
+        );
+        assert_eq!(
+            encode(
+                &ks("f3", None, none()),
+                false,
+                KeyboardModes::REPORT_ALL_KEYS_AS_ESC,
+                KeyPress::Down
+            ),
+            b"\x1b[13~"
+        );
+        assert_eq!(
+            encode(
+                &ks("f3", None, ctrl()),
+                false,
+                KeyboardModes::REPORT_ALL_KEYS_AS_ESC,
+                KeyPress::Down
+            ),
+            b"\x1b[13;5~"
+        );
+        assert_eq!(
+            encode(
+                &ks("f3", None, none()),
+                false,
+                KeyboardModes::REPORT_EVENT_TYPES,
+                KeyPress::Release
+            ),
+            b"\x1b[13;1:3~"
+        );
+        assert_eq!(
+            encode(
+                &ks("f3", None, cmd),
+                false,
+                KeyboardModes::empty(),
+                KeyPress::Down
+            ),
+            b"\x1b[13;9~"
+        );
+    }
+
+    /// With event types alone, a key that produces text repeats as its
+    /// bytes and has no release.
+    #[test]
+    fn text_keys_repeat_as_text_and_release_nothing_with_event_types_alone() {
+        let events = KeyboardModes::REPORT_EVENT_TYPES;
+        for (key, key_char) in [
+            ("a", Some("a")),
+            ("1", Some("1")),
+            ("enter", None),
+            ("tab", None),
+            ("backspace", None),
+        ] {
+            let press = bytes(&ks(key, key_char, none()));
+            assert_eq!(
+                encode(&ks(key, key_char, none()), false, events, KeyPress::Repeat),
+                press,
+                "{key} repeat"
+            );
+            assert_eq!(
+                encode(&ks(key, key_char, none()), false, events, KeyPress::Release),
+                b"",
+                "{key} release"
+            );
+        }
+        let all = events | KeyboardModes::REPORT_ALL_KEYS_AS_ESC;
+        assert_eq!(
+            encode(&ks("a", Some("a"), none()), false, all, KeyPress::Repeat),
+            b"\x1b[97;1:2u"
+        );
+        // A chord is not text: it reports its events.
+        assert_eq!(
+            encode(&ks("c", None, ctrl()), false, events, KeyPress::Release),
+            b"\x1b[99;5:3u"
+        );
+    }
+
+    /// `REPORT_EVENT_TYPES`: repeats and releases carry the event type for a
+    /// chord, in the `CSI u` form even when its press was a legacy byte, and
+    /// a bare modifier travels.
     #[test]
     fn encode_with_event_types_reports_repeats_and_releases() {
         let events = KeyboardModes::REPORT_EVENT_TYPES;
         assert_eq!(
-            encode(&ks("a", None, none()), false, events, KeyPress::Repeat),
-            b"\x1b[97;1:2u"
+            encode(&ks("b", None, ctrl()), false, events, KeyPress::Repeat),
+            b"\x1b[98;5:2u"
         );
         assert_eq!(
-            encode(&ks("a", None, none()), false, events, KeyPress::Release),
-            b"\x1b[97;1:3u"
+            encode(&ks("b", None, ctrl()), false, events, KeyPress::Release),
+            b"\x1b[98;5:3u"
         );
         assert_eq!(
             encode(&ks("c", None, ctrl()), false, events, KeyPress::Down),
