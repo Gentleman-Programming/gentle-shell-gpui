@@ -164,11 +164,17 @@ impl SessionView {
             cx.propagate();
             return;
         }
+        // A glide in progress would pull the list back to its own target.
+        self.live.glide = None;
         // Row 0 is the list's header, above the first line.
         self.list.state().scroll_to(ListOffset {
             item_ix: 0,
             offset_in_item: px(0.),
         });
+        // The start may lie in a page not loaded yet: the jump waits for it.
+        if self.history_scroll(true, false, cx) {
+            self.live.jump = Some(super::Jump::Start);
+        }
     }
 
     /// Ctrl+End: the latest output.
@@ -182,9 +188,13 @@ impl SessionView {
             cx.propagate();
             return;
         }
+        // A glide in progress would pull the list back to its own target.
+        self.live.glide = None;
         self.list.scroll_to_end();
         // As a glide to the end lands: a newer page of history may follow.
-        self.history_scroll(false, true, cx);
+        if self.history_scroll(false, true, cx) {
+            self.live.jump = Some(super::Jump::End);
+        }
     }
 
     /// Your next message up (or down) the conversation from the top of
@@ -206,6 +216,10 @@ impl SessionView {
     }
 
     fn scroll_to_prompt(&mut self, up: bool) {
+        // A glide in progress would pull the list back to its own target,
+        // and a jump waiting for a page would land somewhere else.
+        self.live.glide = None;
+        self.live.jump = None;
         if let Some(row) = self.prompt_row(up) {
             self.list.state().scroll_to(ListOffset {
                 item_ix: row,
@@ -1034,5 +1048,97 @@ mod tests {
         unfocus_composer(&view, cx);
         press(cx, "ctrl-t");
         assert_eq!(tabs.get(), 1, "the keys go on to the tab");
+    }
+
+    #[gpui::test]
+    fn ctrl_t_skips_empty_thoughts_and_reads_only_streaming_ones_as_live(cx: &mut TestAppContext) {
+        use gentle_core::transcript::Block;
+        let dir = folder("thinking-live");
+        let (view, cx) = tab(cx, dir);
+        let assistant = |blocks: Vec<Block>, streaming| gentle_core::transcript::Item::Assistant {
+            blocks,
+            streaming,
+            error: None,
+        };
+        conversation(
+            &view,
+            cx,
+            vec![
+                // The empty thought shows nothing: it counts for nothing.
+                assistant(
+                    vec![
+                        Block::Thinking(String::new()),
+                        Block::Thinking("plan".into()),
+                        Block::Text("first".into()),
+                    ],
+                    false,
+                ),
+                thought("second", "still here"),
+                // Streaming: its thought reads along, so it is open.
+                assistant(vec![Block::Thinking("live".into())], true),
+            ],
+        );
+        type_now(&view, cx, "draft", 5);
+        let folded = |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.expanded.len());
+
+        press(cx, "ctrl-t");
+        assert_eq!(
+            folded(cx),
+            2,
+            "the two finished thoughts open; the live one and the empty one stay as they are"
+        );
+        press(cx, "ctrl-t");
+        assert_eq!(
+            folded(cx),
+            1,
+            "they fold again, and the live one folds with them"
+        );
+    }
+
+    /// A click on the rail starts a glide that a keyboard jump cancels:
+    /// otherwise the next frames would pull the list back to its target.
+    #[gpui::test]
+    fn the_keyboard_jumps_cancel_a_glide_in_progress(cx: &mut TestAppContext) {
+        use crate::features::session::view::rail::Target;
+        let dir = folder("glide");
+        let (view, cx) = tab(cx, dir);
+        let items: Vec<_> = (0..6)
+            .flat_map(|n| [user(&format!("prompt {n}")), answer("line\n")])
+            .collect();
+        conversation(&view, cx, items);
+        type_now(&view, cx, "draft", 5);
+        let gliding =
+            |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.live.glide.is_some());
+
+        view.update(cx, |view, cx| {
+            view.list.state().scroll_to(gpui_kit::ListOffset {
+                item_ix: 6,
+                offset_in_item: gpui_kit::px(0.),
+            });
+            view.start_glide(Target::End, cx);
+        });
+        assert!(gliding(cx));
+        press(cx, "ctrl-home");
+        assert!(!gliding(cx), "ctrl-home cancels the glide");
+
+        view.update(cx, |view, cx| {
+            view.list.state().scroll_to(gpui_kit::ListOffset {
+                item_ix: 6,
+                offset_in_item: gpui_kit::px(0.),
+            });
+            view.start_glide(Target::End, cx);
+        });
+        press(cx, "ctrl-shift-up");
+        assert!(!gliding(cx), "the prompt chords cancel the glide");
+
+        view.update(cx, |view, cx| {
+            view.list.state().scroll_to(gpui_kit::ListOffset {
+                item_ix: 6,
+                offset_in_item: gpui_kit::px(0.),
+            });
+            view.start_glide(Target::Row(1), cx);
+        });
+        press(cx, "ctrl-end");
+        assert!(!gliding(cx), "ctrl-end cancels the glide");
     }
 }
