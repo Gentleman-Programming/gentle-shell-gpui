@@ -193,6 +193,8 @@ impl SessionView {
             }
             Some(pi_rpc::remote::RECONNECTING) => {
                 self.history.invalidate();
+                // The page a keyboard jump waits for is discarded with it.
+                self.live.jump = None;
                 self.reconnecting = true;
                 self.waking = None;
                 self.wake_asked = false;

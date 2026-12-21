@@ -8819,6 +8819,37 @@ fn a_pending_keyboard_jump_lands_when_its_page_is_in(cx: &mut TestAppContext) {
     );
 }
 
+/// A reconnect discards the page a keyboard jump waits for: the jump goes
+/// with it, or it would land at the start on the next page that arrives.
+/// A jump asked for after the reconnect is that page's, and stays.
+#[gpui::test]
+fn a_reconnect_drops_the_keyboard_jump_waiting_for_a_page(cx: &mut TestAppContext) {
+    use super::view::Jump;
+    let (view, cx) = tab(cx);
+    view.update_in(cx, |view, window, cx| {
+        view.live.jump = Some(Jump::Start);
+        view.handle_batch(
+            [pi_rpc::Incoming::Event(
+                json!({"type": pi_rpc::remote::RECONNECTING}),
+            )],
+            window,
+            cx,
+        );
+        assert!(view.reconnecting);
+        assert!(
+            view.live.jump.is_none(),
+            "the jump to the page the reconnect discarded is dropped"
+        );
+        view.live.jump = Some(Jump::End);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |view, _| view.live.jump),
+        Some(Jump::End),
+        "a jump asked for after the reconnect stays"
+    );
+}
+
 #[gpui::test]
 fn history_viewport_keeps_the_scrolled_message_across_pages(cx: &mut TestAppContext) {
     let (view, cx) = tab(cx);
