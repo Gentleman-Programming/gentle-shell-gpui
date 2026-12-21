@@ -418,6 +418,34 @@ struct MachineState {
     flight: Option<(u64, Result<Machine, String>)>,
 }
 
+/// Completes the in-flight machine read on drop if the reader panics
+/// (unwinding past `machine_at`): clears `in_flight`, advances the
+/// generation, records a failed flight, and wakes the waiters, so no
+/// admission waits forever on a flight that will never finish.
+struct FlightGuard<'a> {
+    auth: &'a Auth,
+    now: Instant,
+    done: bool,
+}
+
+impl FlightGuard<'_> {
+    fn complete(&mut self, result: Result<Machine, String>) {
+        self.done = true;
+        self.auth.finish_flight(self.now, result);
+    }
+}
+
+impl Drop for FlightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.auth.finish_flight(
+                self.now,
+                Err("reading this machine from Tailscale panicked".to_string()),
+            );
+        }
+    }
+}
+
 impl Auth {
     fn machine(&self) -> Result<Machine, String> {
         self.machine_at(Instant::now(), || {
@@ -440,7 +468,8 @@ impl Auth {
     /// that names an owner id but no login is returned for this request
     /// (admission still refuses) but not kept in the cache: a later,
     /// independent request retries instead of serving the unresolved
-    /// login for [`MACHINE_FOR`].
+    /// login for [`MACHINE_FOR`]. A panicking read completes its flight
+    /// as a failure (`FlightGuard`) instead of stranding its waiters.
     fn machine_at(
         &self,
         now: Instant,
@@ -469,8 +498,23 @@ impl Auth {
         }
         state.in_flight = true;
         drop(state);
+        let mut flight = FlightGuard {
+            auth: self,
+            now,
+            done: false,
+        };
         let result = read();
-        let mut state = self.machine.lock().unwrap();
+        flight.complete(result.clone());
+        result
+    }
+
+    /// Record a finished flight and wake its waiters. Poison-tolerant:
+    /// a panicking reader must never leave `in_flight` set.
+    fn finish_flight(&self, now: Instant, result: Result<Machine, String>) {
+        let mut state = self
+            .machine
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.in_flight = false;
         state.generation += 1;
         if let Ok(machine) = &result
@@ -478,9 +522,8 @@ impl Auth {
         {
             state.cached = Some((now, machine.clone()));
         }
-        state.flight = Some((state.generation, result.clone()));
+        state.flight = Some((state.generation, result));
         self.machine_done.notify_all();
-        result
     }
 }
 
@@ -1586,6 +1629,49 @@ mod tests {
         assert_eq!(reads.get(), 3);
     }
 
+    /// Latch for the flight tests: each caller counts itself in just
+    /// before calling `machine_at`; the flight's provider blocks until
+    /// the test has seen every expected caller join the flight, then
+    /// opens — no elapsed-time confirmation.
+    struct FlightLatch {
+        joined: std::sync::atomic::AtomicUsize,
+        open: Mutex<bool>,
+        cv: Condvar,
+    }
+
+    impl FlightLatch {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                joined: std::sync::atomic::AtomicUsize::new(0),
+                open: Mutex::new(false),
+                cv: Condvar::new(),
+            })
+        }
+
+        fn join(&self) {
+            self.joined
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn wait_open(&self) {
+            let mut open = self.open.lock().unwrap();
+            while !*open {
+                open = self.cv.wait(open).unwrap();
+            }
+        }
+
+        fn await_joined(&self, count: usize) {
+            while self.joined.load(std::sync::atomic::Ordering::SeqCst) < count {
+                std::thread::yield_now();
+            }
+        }
+
+        fn release(&self) {
+            *self.open.lock().unwrap() = true;
+            self.cv.notify_all();
+        }
+    }
+
     #[test]
     fn concurrent_machine_reads_run_the_read_once() {
         let auth = Arc::new(Auth {
@@ -1597,17 +1683,17 @@ mod tests {
         });
         let start = Instant::now();
         let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let latch = FlightLatch::new();
         let handles: Vec<_> = (0..8)
             .map(|_| {
                 let auth = Arc::clone(&auth);
                 let reads = Arc::clone(&reads);
-                let barrier = Arc::clone(&barrier);
+                let latch = Arc::clone(&latch);
                 std::thread::spawn(move || {
-                    barrier.wait();
+                    latch.join();
                     auth.machine_at(start, move || {
                         reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        std::thread::sleep(Duration::from_millis(250));
+                        latch.wait_open();
                         machine("a@x", true)
                     })
                     .unwrap()
@@ -1615,6 +1701,8 @@ mod tests {
                 })
             })
             .collect();
+        latch.await_joined(8);
+        latch.release();
         for handle in handles {
             assert_eq!(handle.join().unwrap(), "a@x");
         }
@@ -1632,17 +1720,17 @@ mod tests {
         });
         let start = Instant::now();
         let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let latch = FlightLatch::new();
         let handles: Vec<_> = (0..8)
             .map(|_| {
                 let auth = Arc::clone(&auth);
                 let reads = Arc::clone(&reads);
-                let barrier = Arc::clone(&barrier);
+                let latch = Arc::clone(&latch);
                 std::thread::spawn(move || {
-                    barrier.wait();
+                    latch.join();
                     auth.machine_at(start, move || {
                         reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        std::thread::sleep(Duration::from_millis(250));
+                        latch.wait_open();
                         machine("", true)
                     })
                     .unwrap()
@@ -1650,6 +1738,8 @@ mod tests {
                 })
             })
             .collect();
+        latch.await_joined(8);
+        latch.release();
         // Every waiter of the flight shares its unresolved result; the
         // provider ran once, not once per waiter (each holding a slot).
         for handle in handles {
@@ -1678,22 +1768,24 @@ mod tests {
         });
         let start = Instant::now();
         let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let latch = FlightLatch::new();
         let handles: Vec<_> = (0..8)
             .map(|_| {
                 let auth = Arc::clone(&auth);
                 let reads = Arc::clone(&reads);
-                let barrier = Arc::clone(&barrier);
+                let latch = Arc::clone(&latch);
                 std::thread::spawn(move || {
-                    barrier.wait();
+                    latch.join();
                     auth.machine_at(start, move || {
                         reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        std::thread::sleep(Duration::from_millis(250));
+                        latch.wait_open();
                         Err("down".to_string())
                     })
                 })
             })
             .collect();
+        latch.await_joined(8);
+        latch.release();
         for handle in handles {
             assert!(handle.join().unwrap().is_err());
         }
@@ -1704,6 +1796,61 @@ mod tests {
         };
         assert_eq!(auth.machine_at(start, later).unwrap().owner, "a@x");
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_panicking_machine_read_fails_its_waiters_instead_of_hanging_them() {
+        let auth = Arc::new(Auth {
+            local: false,
+            prefix: String::new(),
+            machine: Mutex::default(),
+            machine_done: Condvar::new(),
+            push: None,
+        });
+        let start = Instant::now();
+        let latch = FlightLatch::new();
+        let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let leader = {
+            let auth = Arc::clone(&auth);
+            let latch = Arc::clone(&latch);
+            let entered = Arc::clone(&entered);
+            std::thread::spawn(move || {
+                auth.machine_at(start, move || -> Result<Machine, String> {
+                    entered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    latch.wait_open();
+                    panic!("the provider exploded");
+                })
+            })
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        for _ in 0..3 {
+            let auth = Arc::clone(&auth);
+            let latch = Arc::clone(&latch);
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                latch.join();
+                let _ = tx.send(auth.machine_at(start, || machine("a@x", true)));
+            });
+        }
+        drop(tx);
+        while entered.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            std::thread::yield_now();
+        }
+        latch.await_joined(3);
+        latch.release();
+        for _ in 0..3 {
+            let result = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("a waiter hung past the panicked flight");
+            assert!(
+                result.is_err(),
+                "waiter got {result:?}, not the flight failure"
+            );
+        }
+        assert!(leader.join().is_err());
+        // The flight was cleared on unwind: a later call retries.
+        let retry = || machine("a@x", true);
+        assert_eq!(auth.machine_at(start, retry).unwrap().owner, "a@x");
     }
 
     fn request(headers: &[(&str, &str)]) -> Request {
