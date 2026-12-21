@@ -187,10 +187,12 @@ impl Workspace {
         self.spaces[index].history_scope = view.read(cx).scope().clone();
     }
 
-    /// The scope a new docked history at `cwd` opens with: its owning
-    /// workspace's remembered scope (#1246), else HEAD's.
-    fn history_scope_for(&self, cwd: &crate::features::git::Folder) -> crate::features::git::Scope {
-        self.history_owner(cwd)
+    /// The scope a new docked history opens with: its owning workspace's
+    /// remembered scope (#1246), else HEAD's. The caller passes the owner
+    /// it already resolved (canonicalizing root keys), so seeding and the
+    /// recorded owner id always come from one lookup.
+    fn history_scope_for(&self, owner: Option<usize>) -> crate::features::git::Scope {
+        owner
             .and_then(|index| self.spaces.get(index))
             .map_or(crate::features::git::Scope::Head, |space| {
                 space.history_scope.clone()
@@ -211,8 +213,9 @@ impl Workspace {
             return;
         }
         self.capture_history_scope(cx);
-        let owner = self.history_owner(&cwd).map(|index| self.spaces[index].id);
-        let scope = self.history_scope_for(&cwd);
+        let owner_index = self.history_owner(&cwd);
+        let owner = owner_index.map(|index| self.spaces[index].id);
+        let scope = self.history_scope_for(owner_index);
         let view = cx.new(|cx| {
             let mut view = crate::features::history::HistoryView::new_docked_scoped(
                 cwd.clone(),
@@ -1585,6 +1588,13 @@ mod history_refresh_tests {
             return;
         }
         with_side_branch(&root, "on side");
+        // A main-only commit after `side` forked: HEAD reads
+        // [main later, first], All reads [main later, on side, first] and
+        // Branch(side) reads [on side, first] \u{2014} three distinguishable
+        // subject lists, so a forgotten specific-branch scope cannot pass
+        // as either HEAD (the checked-out `main` normalizes Branch(main)
+        // to HEAD in git/log.rs) or All.
+        commit(&root, "main.txt", "main later");
         let (workspace, mut cx) = super::super::render::tests::drawn_workspaces(
             cx,
             vec![
@@ -1606,27 +1616,34 @@ mod history_refresh_tests {
         switch_to(&workspace, &mut cx, 1);
         assert_eq!(
             docked(&workspace, &mut cx),
-            ["first"],
+            ["main later", "first"],
             "the second Space at the same root starts at its own HEAD, not A's All"
         );
         set_docked_scope(
             &workspace,
             &mut cx,
-            crate::features::git::Scope::Branch("main".into()),
+            crate::features::git::Scope::Branch("side".into()),
         );
         cx.run_until_parked();
-        assert_eq!(docked(&workspace, &mut cx), ["first"]);
+        assert_eq!(
+            docked(&workspace, &mut cx),
+            ["on side", "first"],
+            "the second Space shows its picked side branch, not HEAD or All"
+        );
         switch_to(&workspace, &mut cx, 0);
         assert!(
             docked(&workspace, &mut cx).iter().any(|s| s == "on side")
+                && docked(&workspace, &mut cx)
+                    .iter()
+                    .any(|s| s == "main later")
                 && docked(&workspace, &mut cx).iter().any(|s| s == "first"),
             "A still shows all branches after B chose a branch scope"
         );
         switch_to(&workspace, &mut cx, 1);
         assert_eq!(
             docked(&workspace, &mut cx),
-            ["first"],
-            "the second Space keeps its own branch scope, not A's All"
+            ["on side", "first"],
+            "the second Space keeps its own side-branch scope, distinguishable from HEAD and A's All"
         );
     }
 
