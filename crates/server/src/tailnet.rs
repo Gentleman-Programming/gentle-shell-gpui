@@ -540,7 +540,7 @@ mod tests {
             std::fs::write(
                 &program,
                 format!(
-                    "#!/bin/sh\ncase \"$1\" in\nstatus) printf '%s' '{\"BackendState\":\"Running\",\"Self\":{{\"UserID\":7,\"Tags\":null,\"TailscaleIPs\":[\"100.101.1.2\"],\"DNSName\":\"box.tail1234.ts.net.\"},\"User\":{{}}}' ;;\nwhois) printf x > '{}'; printf '%s' '{\"UserProfile\":{{\"ID\":7,\"LoginName\":\"me@example.com\"}},\"Node\":{{}}}' ;;\nesac\n",
+                    "#!/bin/sh\ncase \"$1\" in\nstatus) printf '%s' '{{\"BackendState\":\"Running\",\"Self\":{{\"UserID\":7,\"Tags\":null,\"TailscaleIPs\":[\"100.101.1.2\"],\"DNSName\":\"box.tail1234.ts.net.\"}},\"User\":{{}}}}' ;;\nwhois) printf x > '{}'; printf '%s' '{{\"UserProfile\":{{\"ID\":7,\"LoginName\":\"me@example.com\"}},\"Node\":{{}}}}' ;;\nesac\n",
                     marker.display()
                 ),
             )
