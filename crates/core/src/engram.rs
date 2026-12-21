@@ -49,15 +49,17 @@ pub fn homebrew_cellar(path: &Path) -> bool {
 }
 
 /// The existing Engram binaries an update replaces, in order: the app's copy
-/// first, then the one on the system PATH, deduplicated and without the
-/// self-contained Gentle Shell runtime copies it must not replace.
+/// first, then the one on the system PATH, deduplicated. If Gentle Shell
+/// pins the app's copy, updating PATH alone would leave the app unchanged.
 pub fn update_targets(app: Option<&Path>, system: Option<&Path>) -> Vec<PathBuf> {
     let mut targets: Vec<PathBuf> = Vec::new();
     for path in [app, system].into_iter().flatten() {
-        if bundled_runtime_engram(path) || targets.iter().any(|target| target == path) {
-            continue;
+        if bundled_runtime_engram(path) {
+            break;
         }
-        targets.push(path.to_path_buf());
+        if !targets.iter().any(|target| target == path) {
+            targets.push(path.to_path_buf());
+        }
     }
     targets
 }
@@ -742,22 +744,28 @@ Learned: preload() avoids the N+1.";
     }
 
     /// The update targets are the app's Engram first, then the system one,
-    /// deduplicated, and a Gentle Shell runtime copy is never one of them.
+    /// deduplicated.
     #[test]
     fn update_targets_keeps_distinct_real_engrams_app_first() {
         let app = Path::new("/app/toolchain/bin/engram");
         let system = Path::new("/home/me/.local/bin/engram");
-        let bundled = Path::new("/opt/gentle-shell/runtime/engram-3.7.2/engram");
         assert!(update_targets(None, None).is_empty());
         assert_eq!(update_targets(Some(app), Some(app)), [app.to_path_buf()]);
         assert_eq!(
             update_targets(Some(app), Some(system)),
             [app.to_path_buf(), system.to_path_buf()]
         );
+    }
+
+    #[test]
+    fn update_targets_stops_when_the_app_uses_bundled_engram() {
+        let bundled = Path::new("/opt/gentle-shell/runtime/engram-3.7.2/engram");
+        let standalone = Path::new("/home/me/.local/bin/engram");
         assert_eq!(
-            update_targets(Some(bundled), Some(system)),
-            [system.to_path_buf()]
+            update_targets(Some(standalone), Some(bundled)),
+            [standalone.to_path_buf()]
         );
+        assert!(update_targets(Some(bundled), Some(standalone)).is_empty());
         assert!(update_targets(Some(bundled), None).is_empty());
         assert!(update_targets(Some(bundled), Some(bundled)).is_empty());
     }
