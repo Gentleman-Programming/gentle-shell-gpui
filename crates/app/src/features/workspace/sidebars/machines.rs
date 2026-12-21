@@ -2947,16 +2947,19 @@ pub(super) mod launcher_tests {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use gpui_kit::TestAppContext;
     use gpui_kit::component::WindowExt as _;
+    use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+    use pi_rpc::remote::Connection;
     use pi_rpc::remote::relay::SessionInfo;
+    use std::time::{Duration, Instant};
 
     // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
     use gentle_core::remote_tab_close::RemoteTabClose;
 
     use super::super::super::remote_close;
-    use super::super::super::render::tests::drawn_workspace;
-    use super::super::super::{Space, Tab, TabState};
+    use super::super::super::render::tests::{drawn_workspace, drawn_workspaces};
+    use super::super::super::{Space, Tab, TabState, Workspace};
+    use super::launcher_tests::relay_pair;
     use super::{Placement, SavedMachine, SessionRef, remote};
     use crate::features::workspaces::{SavedPane, SavedTab};
     use crate::shared::pane::{PaneKind, PaneTree};
@@ -5277,5 +5280,503 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         back_on_a_local_tab(cx, false);
+    }
+
+    /// The other machine's server, played by the test over a connection the
+    /// app reads: it answers `list` with `sessions` and every `attach` with a
+    /// snapshot of one prompt ("hello"), and the test sends the rest on the
+    /// returned end, as the machine would.
+    fn playing_studio(
+        cx: &mut VisualTestContext,
+        dir: &Scratch,
+        sessions: Vec<pi_rpc::remote::relay::SessionInfo>,
+    ) -> (
+        SavedMachine,
+        std::sync::Arc<Connection>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let saved = SavedMachine {
+            name: "studio".into(),
+            host: "127.0.0.1".into(),
+            port: 1,
+            fingerprint: "SHA256:studio".into(),
+        };
+        let hello = serde_json::json!({"type": "hello", "version": 1});
+        let (first, _first_peer) = relay_pair();
+        let listed = sessions.clone();
+        cx.update(|_, cx| {
+            remote::load(Some(dir.0.join("s")), Some(dir.0.join("r")), false, cx);
+            remote::serve_machine(saved.clone(), first, &hello, sessions, cx);
+        });
+        let (ours, theirs) = relay_pair();
+        cx.update(|_, cx| remote::reconnect(&saved.fingerprint, Some(ours), &hello, cx));
+        let theirs = std::sync::Arc::new(theirs);
+        let answering = theirs.clone();
+        let incoming = theirs.incoming();
+        let attached = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = attached.clone();
+        std::thread::spawn(move || {
+            while let Ok(message) = incoming.recv_blocking() {
+                let reply = match message["type"].as_str() {
+                    Some("list") => Some(pi_rpc::remote::relay::sessions(&listed)),
+                    Some("attach") => {
+                        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Some(pi_rpc::remote::relay::snapshot(
+                            message["session"].as_str().unwrap_or_default(),
+                            serde_json::json!([{"role": "user", "content": "hello"}]),
+                            serde_json::json!({"isStreaming": false}),
+                            Vec::new(),
+                        ))
+                    }
+                    _ => None,
+                };
+                if let Some(reply) = reply {
+                    let _ = answering.send(&reply);
+                }
+            }
+        });
+        (saved, theirs, attached)
+    }
+
+    /// What the app lists for the machine whose key is `fingerprint`.
+    fn listed_sessions(cx: &mut VisualTestContext, fingerprint: &str) -> Vec<String> {
+        cx.update(|_, cx| {
+            remote::get(cx)
+                .and_then(|state| {
+                    state
+                        .machines()
+                        .iter()
+                        .find(|machine| machine.saved.fingerprint == fingerprint)
+                        .map(|machine| machine.sessions.iter().map(|s| s.id.clone()).collect())
+                })
+                .unwrap_or_default()
+        })
+    }
+
+    /// Run the app until `done` holds, while the machine's thread works.
+    fn until_shot(
+        cx: &mut VisualTestContext,
+        what: &str,
+        mut done: impl FnMut(&mut VisualTestContext) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done(cx) {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            cx.executor().advance_clock(Duration::from_millis(20));
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A workspace with a tab for each of the studio's sessions, opened in
+    /// order and stamped so the sidebar draws them newest first.
+    fn studio_tabs(
+        cx: &mut TestAppContext,
+        dir: &Scratch,
+        sessions: &[&str],
+    ) -> (
+        Entity<Workspace>,
+        VisualTestContext,
+        SavedMachine,
+        std::sync::Arc<Connection>,
+    ) {
+        cx.executor().allow_parking();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let (workspace, mut cx) =
+            drawn_workspace(cx, Space::new("app".into(), dir.0.clone()), 1280., 1.);
+        let infos: Vec<_> = sessions
+            .iter()
+            .map(|id| SessionInfo::named(*id, *id))
+            .collect();
+        let (studio, host, attached) = playing_studio(&mut cx, dir, infos);
+        until_shot(&mut cx, "the machine's list", |cx| {
+            !listed_sessions(cx, &studio.fingerprint).is_empty()
+        });
+        for (n, id) in sessions.iter().enumerate() {
+            let at = SessionRef {
+                machine: studio.fingerprint.clone(),
+                machine_name: studio.name.clone(),
+                session: (*id).into(),
+                title: (*id).into(),
+            };
+            cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    ws.on_open_remote_session(&remote::OpenSession(at), window, cx)
+                })
+            });
+            // Each tab attaches: the machine has its session's follow.
+            until_shot(&mut cx, "the tab to attach", |_| {
+                attached.load(std::sync::atomic::Ordering::SeqCst) > n
+            });
+        }
+        // Opened in order, so the sidebar draws them newest first.
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                for (n, tab) in ws.spaces[0].tabs.iter().enumerate() {
+                    ws.tab_stamps.insert(
+                        tab.id,
+                        gentle_core::workspaces::TabStamps {
+                            opened: (n + 1) as u64,
+                            active: 0,
+                        },
+                    );
+                }
+                cx.notify();
+            });
+        });
+        (workspace, cx, studio, host)
+    }
+
+    /// The remote session the tab on screen follows closed on purpose — the
+    /// sidebar ×, or the phone — leaves the workspace on the next open
+    /// session in the sidebar's order; the tab goes with the session.
+    #[gpui_kit::test]
+    fn a_closed_remote_session_leaves_the_workspace_on_the_next_session(cx: &mut TestAppContext) {
+        let dir = Scratch(std::env::temp_dir().join(format!(
+            "gentle-closed-next-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let (workspace, mut cx, studio, host) = studio_tabs(cx, &dir, &["s1", "s2", "s3"]);
+        let pane = |session: &str, cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |ws, cx| {
+                ws.remote_session_pane(&studio.fingerprint, session, cx)
+            })
+        };
+        let tabs: Vec<usize> = workspace.read_with(&cx, |ws, _| {
+            ws.spaces[0].tabs.iter().map(|tab| tab.id).collect()
+        });
+        // Show s2 (index 1); the tab shown before it is s3, the one above it
+        // in the sidebar, so "the next open session" is s1 and not s3.
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.activate(1, window, cx));
+        });
+        assert_eq!(
+            workspace.read_with(&cx, |ws, _| ws.tab().map(|tab| tab.id)),
+            Some(tabs[1])
+        );
+        assert_eq!(
+            workspace.read_with(&cx, |ws, _| ws.spaces[0].previous),
+            Some(tabs[2])
+        );
+
+        host.send(&pi_rpc::remote::relay::detached(
+            "s2",
+            pi_rpc::remote::relay::SESSION_CLOSED,
+        ))
+        .unwrap();
+        host.send(&pi_rpc::remote::relay::sessions(&[
+            pi_rpc::remote::relay::SessionInfo::named("s1", "s1"),
+            pi_rpc::remote::relay::SessionInfo::named("s3", "s3"),
+        ]))
+        .unwrap();
+        until_shot(&mut cx, "the closed session's tab to go", |cx| {
+            workspace.read_with(cx, |ws, _| ws.spaces[0].tabs.len()) == 2
+        });
+
+        let remaining: Vec<usize> = workspace.read_with(&cx, |ws, _| {
+            ws.spaces[0].tabs.iter().map(|tab| tab.id).collect()
+        });
+        assert_eq!(remaining, vec![tabs[0], tabs[2]], "its tab is gone");
+        assert_eq!(
+            workspace.read_with(&cx, |ws, _| ws.tab().map(|tab| tab.id)),
+            Some(tabs[0]),
+            "the next open session in the sidebar's order, not the one shown before"
+        );
+        assert_eq!(
+            workspace.read_with(&cx, |ws, _| ws.focused_pane()),
+            pane("s1", &mut cx),
+            "the shown session holds the keyboard"
+        );
+        assert!(
+            workspace.read_with(&cx, |ws, _| ws.closed.is_empty()),
+            "a session closed elsewhere has nothing to reopen"
+        );
+    }
+
+    /// With no open session left, the workspace returns to its empty state
+    /// ("No agents in this workspace yet" and its Open agent button) rather
+    /// than a new tab or the closed card, and stays open.
+    #[gpui_kit::test]
+    fn closing_the_only_remote_session_shows_the_empty_workspace(cx: &mut TestAppContext) {
+        let dir = Scratch(std::env::temp_dir().join(format!(
+            "gentle-closed-empty-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let (workspace, mut cx, _studio, host) = studio_tabs(cx, &dir, &["s1"]);
+
+        host.send(&pi_rpc::remote::relay::detached(
+            "s1",
+            pi_rpc::remote::relay::SESSION_CLOSED,
+        ))
+        .unwrap();
+        host.send(&pi_rpc::remote::relay::sessions(&[])).unwrap();
+        until_shot(&mut cx, "the workspace to empty", |cx| {
+            workspace.read_with(cx, |ws, _| ws.space().unwrap().tabs.is_empty())
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+
+        assert!(
+            workspace.read_with(&cx, |ws, _| ws.tab().is_none()),
+            "no tab is left to show the closed session"
+        );
+        assert!(
+            cx.debug_bounds("workspace-empty").is_some(),
+            "the workspace's empty state (\"No agents in this workspace yet\")"
+        );
+        assert!(
+            cx.debug_bounds("empty-open-agent").is_some(),
+            "with its Open agent button"
+        );
+        assert!(
+            cx.debug_bounds("session-closed").is_none(),
+            "not the closed card"
+        );
+        assert_eq!(
+            workspace.read_with(&cx, |ws, _| ws.spaces.len()),
+            1,
+            "the workspace stays, its empty state shown"
+        );
+        assert!(workspace.read_with(&cx, |ws, _| ws.closed.is_empty()));
+        cx.update(|window, cx| {
+            let ws = workspace.read(cx);
+            assert_eq!(
+                window.focused(cx),
+                Some(ws.focus.clone()),
+                "the emptied workspace's own root holds the keyboard"
+            );
+        });
+    }
+
+    /// A session closing in a workspace that is not on screen — even when
+    /// its tab is that workspace's last — leaves the keyboard where the
+    /// person is looking.
+    #[gpui_kit::test]
+    fn a_closed_session_in_a_background_workspace_leaves_the_keyboard_alone(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = Scratch(std::env::temp_dir().join(format!(
+            "gentle-closed-background-space-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        cx.executor().allow_parking();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let (workspace, mut cx) = drawn_workspaces(
+            cx,
+            vec![
+                Space::new("here".into(), dir.0.clone()),
+                Space::new("other".into(), dir.0.clone()),
+            ],
+            0,
+            1280.,
+            1.,
+        );
+        let (studio, host, attached) =
+            playing_studio(&mut cx, &dir, vec![SessionInfo::named("far", "far")]);
+        // The shown workspace has a terminal of its own, holding the
+        // keyboard.
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.open_workspace_tab(0, PaneKind::Terminal, window, cx)
+            })
+        });
+        let shown = workspace.read_with(&cx, |ws, _| ws.focused_pane()).unwrap();
+        let keyboard = workspace.read_with(&cx, |ws, _| ws.panes[&shown].item.focus.clone());
+        // The other workspace holds the machine's session, its only tab.
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.switch_workspace(1, window, cx));
+        });
+        let at = SessionRef {
+            machine: studio.fingerprint.clone(),
+            machine_name: studio.name.clone(),
+            session: "far".into(),
+            title: "far".into(),
+        };
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.on_open_remote_session(&remote::OpenSession(at), window, cx)
+            })
+        });
+        until_shot(&mut cx, "the tab to attach", |_| {
+            attached.load(std::sync::atomic::Ordering::SeqCst) > 0
+        });
+        // Back on the first workspace: its terminal has the keyboard.
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.switch_workspace(0, window, cx));
+        });
+        cx.update(|window, cx| {
+            assert_eq!(window.focused(cx), Some(keyboard.clone()));
+        });
+
+        host.send(&pi_rpc::remote::relay::detached(
+            "far",
+            pi_rpc::remote::relay::SESSION_CLOSED,
+        ))
+        .unwrap();
+        until_shot(&mut cx, "the background tab to go", |cx| {
+            workspace.read_with(cx, |ws, _| ws.spaces[1].tabs.is_empty())
+        });
+
+        cx.update(|window, cx| {
+            let ws = workspace.read(cx);
+            assert_eq!(ws.current, 0, "the shown workspace stays shown");
+            assert_eq!(ws.spaces[0].tabs.len(), 1, "its own tab stays");
+            assert_eq!(
+                window.focused(cx),
+                Some(keyboard.clone()),
+                "the keyboard stays on the shown workspace"
+            );
+            assert!(
+                !ws.focus.is_focused(window),
+                "the emptied background workspace did not take the keyboard"
+            );
+        });
+    }
+
+    /// The sidebar row's × on a paired machine's tab asks first, and the
+    /// answer still lands on the next open session in the sidebar's order
+    /// rather than on the tab read before it.
+    #[gpui_kit::test]
+    fn a_sidebar_close_through_the_remote_prompt_lands_on_the_next_session(
+        cx: &mut TestAppContext,
+    ) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-close-prompt-sidebar-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let hello = serde_json::json!({"type": "hello", "version": 1});
+        let (workspace, mut cx, at, _received) = paired_session(cx, &scratch, &hello);
+        // A terminal, the machine's session, another terminal: opened in
+        // that order, so the sidebar draws [third, machine, first].
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.open_workspace_tab(0, PaneKind::Terminal, window, cx);
+                ws.on_open_remote_session(&remote::OpenSession(at), window, cx);
+                ws.open_workspace_tab(0, PaneKind::Terminal, window, cx);
+            })
+        });
+        let ids: Vec<usize> = workspace.read_with(&cx, |ws, _| {
+            ws.spaces[0].tabs.iter().map(|tab| tab.id).collect()
+        });
+        assert_eq!(ids.len(), 3);
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                for (n, id) in ids.iter().enumerate() {
+                    ws.tab_stamps.insert(
+                        *id,
+                        gentle_core::workspaces::TabStamps {
+                            opened: (n + 1) as u64,
+                            active: 0,
+                        },
+                    );
+                }
+                cx.notify();
+            })
+        });
+        // Show the machine's tab (index 1); the tab read before it is the
+        // last one opened, the one above it in the sidebar.
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.activate(1, window, cx));
+        });
+        assert_eq!(
+            workspace.read_with(&cx, |ws, _| ws.spaces[0].previous),
+            Some(ids[2])
+        );
+
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.close_tab_by_id(ids[1], window, cx));
+        });
+        assert!(
+            cx.update(|window, cx| window.has_active_dialog(cx)),
+            "a paired machine's tab asks before closing"
+        );
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.answer_remote_tab_close(0, ids[1], RemoteTabClose::End, false, window, cx);
+            })
+        });
+
+        workspace.read_with(&cx, |ws, _| {
+            assert_eq!(
+                ws.spaces[0].tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+                vec![ids[0], ids[2]]
+            );
+            assert_eq!(
+                ws.tab().map(|tab| tab.id),
+                Some(ids[0]),
+                "the next open session in the sidebar's order, not the one read before"
+            );
+        });
+    }
+
+    /// A closed session whose tab is not the one on screen loses its tab
+    /// without taking the focus from what the person is looking at.
+    #[gpui_kit::test]
+    fn a_closed_remote_session_that_is_not_shown_leaves_the_focus_alone(cx: &mut TestAppContext) {
+        let dir = Scratch(std::env::temp_dir().join(format!(
+            "gentle-closed-background-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let (workspace, mut cx, studio, host) = studio_tabs(cx, &dir, &["s1", "s2"]);
+        // s2, opened last, is the one on screen.
+        let shown = workspace.read_with(&cx, |ws, _| ws.tab().unwrap().id);
+        let focused = workspace.read_with(&cx, |ws, _| ws.focused_pane());
+        assert_eq!(
+            focused,
+            workspace.read_with(&cx, |ws, cx| {
+                ws.remote_session_pane(&studio.fingerprint, "s2", cx)
+            })
+        );
+
+        // The keyboard is on the workspace's own root (the sidebar has it,
+        // say), not on a pane.
+        cx.update(|window, cx| {
+            let root = workspace.read(cx).focus.clone();
+            root.focus(window, cx);
+            assert_eq!(window.focused(cx), Some(root));
+        });
+        host.send(&pi_rpc::remote::relay::detached(
+            "s1",
+            pi_rpc::remote::relay::SESSION_CLOSED,
+        ))
+        .unwrap();
+        host.send(&pi_rpc::remote::relay::sessions(&[
+            pi_rpc::remote::relay::SessionInfo::named("s2", "s2"),
+        ]))
+        .unwrap();
+        until_shot(&mut cx, "the background tab to go", |cx| {
+            workspace.read_with(cx, |ws, _| ws.spaces[0].tabs.len()) == 1
+        });
+        cx.update(|window, cx| {
+            let ws = workspace.read(cx);
+            assert_eq!(
+                window.focused(cx),
+                Some(ws.focus.clone()),
+                "the tab on screen was not touched, so the keyboard stays put"
+            );
+        });
+
+        assert_eq!(
+            workspace.read_with(&cx, |ws, _| ws.tab().map(|tab| tab.id)),
+            Some(shown),
+            "the tab on screen stays"
+        );
+        assert_eq!(
+            workspace.read_with(&cx, |ws, _| ws.focused_pane()),
+            focused,
+            "and keeps the keyboard"
+        );
+        assert_eq!(
+            workspace.read_with(&cx, |ws, _| ws.current),
+            0,
+            "and its workspace stays shown"
+        );
     }
 }

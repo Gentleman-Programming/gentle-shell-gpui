@@ -1,10 +1,10 @@
 //! The device side of the session relay: one of a host's sessions followed
 //! through this computer's [`Connection`] to it, as a tab follows its own
 //! backend. What the host sends for the session comes out as the
-//! [`Incoming`] items a [`crate::PiProcess`] gives, plus four events of
+//! [`Incoming`] items a [`crate::PiProcess`] gives, plus five events of
 //! the relay's own ([`SNAPSHOT`], [`RESOLVED`], [`RECONNECTING`],
-//! [`RECORD_DROPPED`]); requests go out as `request` messages and come
-//! back by id, answers as `answer`.
+//! [`RECORD_DROPPED`], [`CLOSED`]); requests go out as `request` messages and
+//! come back by id, answers as `answer`.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,10 +29,9 @@ pub const RECONNECTING: &str = "remote_reconnecting";
 /// limit; the session goes on, and the [`SNAPSHOT`] just before this
 /// brought the tab up to date without it.
 pub const RECORD_DROPPED: &str = "remote_record_dropped";
-
-/// The `detached` reason a host gives when a session's agent stopped on its
-/// own.
-const AGENT_STOPPED: &str = "the session's agent stopped";
+/// The session was closed on purpose, by this client or another: it ended
+/// as an expected end, and nothing more comes. No snapshot, no exit.
+pub const CLOSED: &str = "remote_closed";
 
 /// How many items a tab can have queued: many UI updates' worth (an update
 /// applies what arrived within a time budget), so a long turn's burst of
@@ -193,6 +192,13 @@ impl RemoteSession {
                 }
             }
             Some("error") => self.refused(&mut link, message),
+            // A session a client closed: an expected end, so the tab says it
+            // was closed instead of attaching again to a session that is
+            // gone and taking that refusal as a failure. Whether or not a
+            // snapshot came first: there is nothing to follow.
+            Some("detached") if message["reason"].as_str() == Some(wire::SESSION_CLOSED) => {
+                self.end_closed_locked(&mut link);
+            }
             Some("detached") if link.stale => link.stale = false,
             // An agent that stops before answering get_messages never sends
             // a snapshot; its detach still explains the stop. After a
@@ -201,7 +207,7 @@ impl RemoteSession {
             Some("detached")
                 if !link.snapshot
                     && !link.snapshotted
-                    && message["reason"].as_str() == Some(AGENT_STOPPED) =>
+                    && message["reason"].as_str() == Some(wire::AGENT_STOPPED) =>
             {
                 let (exit_code, stderr) = stop_details(message);
                 let why = match exit_code {
@@ -287,6 +293,28 @@ impl RemoteSession {
                 error: Some(reason),
             });
         }
+    }
+
+    /// The session is closed on purpose: the tab ends as closed, with no
+    /// exit code and no reason line, which would read as a failure.
+    fn end_closed_locked(&self, link: &mut Link) {
+        if !link.following {
+            return;
+        }
+        link.following = false;
+        link.disconnect();
+        // A full backlog must not cost the tab its closed end: make room by
+        // dropping the oldest item the tab can no longer use, then say so.
+        let closed = Incoming::Event(json!({"type": CLOSED}));
+        if self.incoming.try_send(closed).is_err()
+            && let Some(queued) = self.queued.upgrade()
+        {
+            let _ = queued.try_recv();
+            let _ = self
+                .incoming
+                .try_send(Incoming::Event(json!({"type": CLOSED})));
+        }
+        self.incoming.close();
     }
 
     /// The session is no longer followed: the tab shows it stopped, with why.
