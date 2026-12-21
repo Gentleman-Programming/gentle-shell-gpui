@@ -610,6 +610,8 @@ pub(super) fn place_binary(found: &Path, target: &Path, words: &Words) -> Result
         Ok(())
     });
     drop(output);
+    #[cfg(windows)]
+    let mut replacement = None;
     let result = copied.and_then(|()| {
         let result = fs::rename(&staged, target);
         #[cfg(windows)]
@@ -621,10 +623,12 @@ pub(super) fn place_binary(found: &Path, target: &Path, words: &Words) -> Result
             let mut file = fs::File::create_new(&marker)?;
             let written = file.write_all(&record).and_then(|()| file.sync_all());
             drop(file);
-            let result = written
-                .and_then(|()| move_without_replacing(target, &backup))
-                .and_then(|()| finish_replacement(&staged, target, &backup));
-            let _ = fs::remove_file(marker);
+            let result = written.and_then(|()| move_without_replacing(target, &backup));
+            if result.is_ok() {
+                replacement = Some((backup, marker));
+            } else {
+                let _ = fs::remove_file(marker);
+            }
             return result;
         }
         result
@@ -632,23 +636,37 @@ pub(super) fn place_binary(found: &Path, target: &Path, words: &Words) -> Result
     if result.is_err() {
         let _ = fs::remove_file(&staged);
     }
+    #[cfg(windows)]
+    let result = match replacement {
+        Some((backup, marker)) => finish_replacement(&staged, target, &backup, &marker),
+        None => result,
+    };
     // Never recursively remove a backup that could not be restored or is locked.
     let _ = fs::remove_dir(&scratch);
     result.map_err(install_error)
 }
 
 #[cfg(windows)]
-fn finish_replacement(staged: &Path, target: &Path, backup: &Path) -> io::Result<()> {
+fn finish_replacement(
+    staged: &Path,
+    target: &Path,
+    backup: &Path,
+    marker: &Path,
+) -> io::Result<()> {
     if let Err(error) = move_without_replacing(staged, target) {
         if let Err(restore) = move_without_replacing(backup, target) {
+            // Recovery needs both the marker and the staged binary to verify the backup.
             return Err(io::Error::other(format!(
                 "{error} ({}: {restore})",
                 backup.display()
             )));
         }
+        let _ = fs::remove_file(marker);
+        let _ = fs::remove_file(staged);
         return Err(error);
     }
     let _ = fs::remove_file(backup);
+    let _ = fs::remove_file(marker);
     Ok(())
 }
 
@@ -1279,21 +1297,34 @@ mod tests {
     fn failed_swap_restores_the_original_or_reports_its_location_on_conflict() {
         let dir = binary_test_dir("rollback");
         let target = dir.0.join("engram.exe");
-        let backup = dir.0.join("previous");
-        let staged = dir.0.join("next");
+        let scratch = binary_staging(&dir.0).unwrap();
+        let backup = scratch.join("previous");
+        let staged = scratch.join("next");
+        let marker = scratch.join("restore");
         fs::write(&backup, b"installed").unwrap();
+        fs::write(&marker, b"record").unwrap();
 
-        assert!(finish_replacement(&staged, &target, &backup).is_err());
+        assert!(finish_replacement(&staged, &target, &backup, &marker).is_err());
         assert_eq!(fs::read(&target).unwrap(), b"installed");
         assert!(!backup.exists());
+        assert!(!marker.exists());
 
         fs::rename(&target, &backup).unwrap();
         fs::write(&staged, b"update").unwrap();
+        let record = recovery_record(&target, &backup, &staged).unwrap();
+        fs::write(&marker, record).unwrap();
         fs::write(&target, b"unrelated").unwrap();
-        let error = finish_replacement(&staged, &target, &backup).unwrap_err();
+        let error = finish_replacement(&staged, &target, &backup, &marker).unwrap_err();
         assert!(error.to_string().contains(&backup.display().to_string()));
         assert_eq!(fs::read(&target).unwrap(), b"unrelated");
         assert_eq!(fs::read(&backup).unwrap(), b"installed");
+        assert_eq!(fs::read(&marker).unwrap(), record);
+        assert_eq!(fs::read(&staged).unwrap(), b"update");
+
+        fs::rename(&target, dir.0.join("other")).unwrap();
+        place_binary(&dir.0.join("missing"), &target, &Words::english()).unwrap_err();
+        assert_eq!(fs::read(&target).unwrap(), b"installed");
+        assert!(!scratch.exists());
     }
 
     #[test]
