@@ -4355,6 +4355,7 @@
   "shortcut.paste_alternative": "Paste (alternative)",
   "shortcut.paste_windows": "Paste (Windows)",
   "keymap.earlier_global": "An earlier global entry also sets \"{keys}\".",
+  "keymap.terminal_kept": "The terminal keeps the app shortcut \"{keys}\": its keys could not be bound again.{error}",
   "keymap.action.browser::RestoreCard": "Restore card",
   "keymap.action.canvas::Cancel": "Cancel",
   "keymap.action.canvas::Copy": "Copy",

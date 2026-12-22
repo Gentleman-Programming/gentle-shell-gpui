@@ -699,7 +699,9 @@ fn take_app_shortcuts(cx: &mut App) -> Vec<String> {
             )
             .inspect_err(|e| {
                 uncovered.push(format!(
-                    "terminal keeps the app shortcut {keys:?}: its keys could not be bound again ({e:?})"
+                    "{} ({e:?})",
+                    crate::shared::language::text(cx, "keymap.terminal_kept")
+                        .replace("{keys}", keys)
                 ));
             })
             .ok()

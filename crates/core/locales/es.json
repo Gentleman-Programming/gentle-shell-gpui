@@ -4355,6 +4355,7 @@
   "shortcut.paste_alternative": "Pegar (alternativa)",
   "shortcut.paste_windows": "Pegar (Windows)",
   "keymap.earlier_global": "Una entrada global anterior también configura \"{keys}\".",
+  "keymap.terminal_kept": "La terminal conserva el atajo de la app \"{keys}\": sus teclas no se pudieron vincular de nuevo.{error}",
   "keymap.action.browser::RestoreCard": "Restaurar la tarjeta de navegador maximizada",
   "keymap.action.canvas::Cancel": "Cancelar",
   "keymap.action.canvas::Copy": "Copiar",
