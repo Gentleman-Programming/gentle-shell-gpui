@@ -298,6 +298,22 @@ impl Target {
     }
 }
 
+// ── User agent ──────────────────────────────────────────────────────────────
+
+/// The user agent `url` needs instead of WebKitGTK's `own`: Safari's on a
+/// Mac, the same engine. outlook.live.com answers WebKitGTK's with
+/// `OwaBasicUnsupportedException`. WebKit does this itself for Outlook's work
+/// addresses, not for this one (https://bugs.webkit.org/show_bug.cgi?id=336888).
+pub fn safari_user_agent(url: &str, own: &str) -> Option<String> {
+    let url = url::Url::parse(url).ok()?;
+    if url.host_str() != Some("outlook.live.com") {
+        return None;
+    }
+    let (before, rest) = own.split_once('(')?;
+    let (_, after) = rest.split_once(')')?;
+    Some(format!("{before}(Macintosh; Intel Mac OS X 10_15){after}"))
+}
+
 // ── Profiles ────────────────────────────────────────────────────────────────
 
 /// Where a page keeps its cookies, storage and caches.
@@ -792,6 +808,25 @@ mod tests {
         let json = r#"{"op":"act","tab":"t","action":"press","text":"Meta+a"}"#;
         let via_flag = parse_args(&["--json".to_string(), json.to_string()]).unwrap();
         assert_eq!(via_flag, serde_json::from_str::<Op>(json).unwrap());
+    }
+
+    #[test]
+    fn only_outlook_com_sees_safari_on_a_mac() {
+        let own = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/60.5 Safari/605.1.15";
+        let mac = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/60.5 Safari/605.1.15";
+        assert_eq!(
+            safari_user_agent("https://outlook.live.com/mail/0/", own).as_deref(),
+            Some(mac)
+        );
+        for url in [
+            "https://login.live.com/",
+            "https://outlook.live.com.example.com/",
+            "https://example.com/?to=outlook.live.com",
+            "about:blank",
+            "",
+        ] {
+            assert_eq!(safari_user_agent(url, own), None, "{url}");
+        }
     }
 
     #[test]

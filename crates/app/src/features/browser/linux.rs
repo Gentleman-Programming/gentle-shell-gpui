@@ -155,6 +155,55 @@ impl Drop for FlushDisplay {
     }
 }
 
+/// Name the page as Safari on a Mac on the sites that turn WebKitGTK's own
+/// user agent away ([`gentle_core::browser::safari_user_agent`]), and as
+/// itself on every other.
+fn name_as_safari_where_needed(webview: &wry::WebView, url: &str) {
+    use webkit2gtk::{
+        LoadEvent, NavigationPolicyDecision, NavigationPolicyDecisionExt as _, PolicyDecisionType,
+        SettingsExt as _, URIRequestExt as _, WebViewExt as _, glib::object::Cast as _,
+    };
+    use wry::WebViewExtUnix as _;
+    let page = webview.webview();
+    let Some(own) = page.settings().and_then(|settings| settings.user_agent()) else {
+        return;
+    };
+    let safari = move |url: &str| gentle_core::browser::safari_user_agent(url, &own);
+    let name = |page: &webkit2gtk::WebView, agent: Option<&str>| {
+        if let Some(settings) = page.settings() {
+            settings.set_user_agent(agent);
+        }
+    };
+    if let Some(agent) = safari(url) {
+        name(&page, Some(&agent));
+    }
+    // Before the request leaves, redirects included. Frames ask here too, so
+    // only the page's own load, below, goes back to WebKitGTK's name.
+    page.connect_decide_policy({
+        let safari = safari.clone();
+        move |page, decision, kind| {
+            if kind == PolicyDecisionType::NavigationAction
+                && let Some(agent) = decision
+                    .downcast_ref::<NavigationPolicyDecision>()
+                    .and_then(|decision| decision.navigation_action())
+                    .and_then(|action| action.request())
+                    .and_then(|request| request.uri())
+                    .and_then(|url| safari(&url))
+            {
+                name(page, Some(&agent));
+            }
+            false
+        }
+    });
+    page.connect_load_changed(move |page, event| {
+        if matches!(event, LoadEvent::Started | LoadEvent::Redirected)
+            && page.uri().is_none_or(|url| safari(&url).is_none())
+        {
+            name(page, None);
+        }
+    });
+}
+
 pub(super) struct NativeView {
     webview: wry::WebView,
     // Wry queues destruction on GTK's display; flush after the view drops.
@@ -203,6 +252,7 @@ impl NativeView {
         .map_err(|error| {
             format!("The browser could not start: {error}. It needs WebKitGTK 4.1.")
         })?;
+        name_as_safari_where_needed(&webview, url);
         Ok(Self {
             webview,
             _flush_display: FlushDisplay(display),
