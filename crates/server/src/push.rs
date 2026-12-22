@@ -297,7 +297,7 @@ pub type States = std::collections::HashMap<(String, String), (String, String, S
 /// Whether `machine` says nothing of its sessions as they are now: out of
 /// reach, or back and yet to list them (the hub shows its last known ones).
 fn silent(machine: &Value) -> bool {
-    machine["status"] != "connected" || machine["current"] == false
+    machine["status"] != "connected" || machine["sessionsKnown"] == false
 }
 
 pub fn states(machines: &Value) -> States {
@@ -817,7 +817,7 @@ mod tests {
         let at = |state, status, current: bool| {
             let mut list = machines(state);
             list[0]["status"] = json!(status);
-            list[0]["current"] = json!(current);
+            list[0]["sessionsKnown"] = json!(current);
             list
         };
         let listed = |state| at(state, "connected", true);
