@@ -109,7 +109,7 @@ pub(super) struct GroupRename {
 pub(super) struct WorkspaceRename {
     pub index: usize,
     pub source: WorkspaceMenuSource,
-    project_group: bool,
+    pub project_group: bool,
     pub input: Entity<InputState>,
     pub _subscription: Subscription,
 }
