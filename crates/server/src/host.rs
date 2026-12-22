@@ -4997,6 +4997,73 @@ mod tests {
         })
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn legacy_role_notifications_in_write_only_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        struct Scratch(PathBuf, std::fs::Permissions);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                std::fs::set_permissions(&self.0, self.1.clone()).unwrap();
+                std::fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+
+        let name = format!("role-notify-{}", saved::new_id());
+        let server = test_server(&name, None);
+        std::fs::create_dir(&server.paths.dir).unwrap();
+        let dir = &server.paths.dir;
+        let scratch = Scratch(dir.clone(), std::fs::metadata(dir).unwrap().permissions());
+        let mut peers = Vec::new();
+        for number in 1..=2 {
+            let (peer, accepted) = std::os::unix::net::UnixStream::pair().unwrap();
+            peers.push(Connection::plain(Stream::Unix(peer), "test".into()).unwrap());
+            let accepted = Connection::plain(Stream::Unix(accepted), "test".into()).unwrap();
+            server.state.lock().unwrap().clients.push(Client {
+                number,
+                connection: Arc::new(accepted),
+                attached: Vec::new(),
+                via: Via::Local,
+                exec_turn: Arc::default(),
+                image_asks: None,
+            });
+        }
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        match std::fs::File::open(dir) {
+            Ok(_) => {
+                eprintln!(
+                    "skipping write-only directory test: directory read permission is bypassed"
+                );
+                return;
+            }
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied),
+        }
+        let machine =
+            json!({"name":"studio", "host":"studio", "port":22, "fingerprint":"ssh://studio"});
+        let expected =
+            json!({"type":"machines", "host":true, "hostMoved":null, "machines":[machine]});
+        assert!(server.handle(1, &json!({"type":"make_host", "machines":[machine]})));
+        for peer in &peers {
+            loop {
+                let event = plain::first_message(peer, HELLO_DEADLINE).expect("role notification");
+                if event["type"] == "machines" {
+                    assert_eq!(event, expected);
+                    break;
+                }
+                assert_eq!(event["type"], "hosting");
+            }
+        }
+        let disk: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("machines.json")).unwrap()).unwrap();
+        assert_eq!(disk["host"], expected["host"]);
+        assert_eq!(disk["hostMoved"], expected["hostMoved"]);
+        assert_eq!(disk["machines"], expected["machines"]);
+        drop(peers);
+        drop(server);
+        drop(scratch);
+    }
+
     const NOTIFY_CHILD_DIR: &str = "GSS_TEST_NOTIFY_CHILD_DIR";
     const NOTIFY_CHILD_MODE: &str = "GSS_TEST_NOTIFY_CHILD_MODE";
     const NOTIFY_TEST: &str = "host::tests::ownership_covers_notify_writer_after_shutdown";

@@ -232,11 +232,21 @@ impl Role {
                 Err(error) => return Err(format!("could not read machine list: {error}")),
             };
             let marker = serde_json::json!({"state":"initializing", "generation":generation, "original":original}).to_string();
+            #[cfg(unix)]
+            let directory = open_parent(&self.sentinel, false)
+                .map_err(|error| format!("could not prepare first-host state: {error:#}"))?;
             if let Err(error) = saved::write_private(&self.sentinel, &marker) {
                 self.publication_ambiguous = rename_may_be_ambiguous(&self.sentinel, &error);
                 return Err(format!("could not prepare first-host state: {error:#}"));
             }
-            if let Err(error) = saved::sync_parent(&self.sentinel) {
+            #[cfg(unix)]
+            let sync = directory
+                .expect("required parent")
+                .sync_all()
+                .map_err(anyhow::Error::from);
+            #[cfg(not(unix))]
+            let sync = saved::sync_parent(&self.sentinel);
+            if let Err(error) = sync {
                 self.publication_ambiguous = true;
                 return Err(format!("could not prepare first-host state: {error:#}"));
             }
@@ -317,17 +327,30 @@ impl Role {
                 );
             }
         }
+        #[cfg(unix)]
+        let directory = open_parent(
+            &self.file,
+            self.generation.is_none()
+                && !self.receipts_unknown
+                && self.recovery_epoch.is_none()
+                && receipts.is_empty(),
+        )
+        .map_err(|error| format!("could not save the machine list: {error:#}"))?;
         if let Err(error) = saved::write_private(&self.file, &text.to_string()) {
             self.publication_ambiguous = rename_may_be_ambiguous(&self.file, &error);
             return Err(format!("could not save the machine list: {error:#}"));
         }
-        #[cfg(not(test))]
+        #[cfg(unix)]
+        let result = directory.map_or(Ok(()), |directory| {
+            directory.sync_all().map_err(anyhow::Error::from)
+        });
+        #[cfg(not(unix))]
         let result = saved::sync_parent(&self.file);
         #[cfg(test)]
         let result = if self.fail_after_publication {
             Err(anyhow::anyhow!("simulated error after publication"))
         } else {
-            saved::sync_parent(&self.file)
+            result
         };
         if let Err(error) = result {
             // Publication may have happened despite a later failure. Do not
@@ -356,10 +379,37 @@ fn read_sentinel(path: &Path) -> std::io::Result<String> {
     std::fs::read_to_string(path)
 }
 
+#[cfg(unix)]
+fn open_parent(
+    path: &Path,
+    allow_permission_denied: bool,
+) -> anyhow::Result<Option<std::fs::File>> {
+    use anyhow::Context as _;
+    match std::fs::File::open(path.parent().context("missing state directory")?) {
+        Ok(directory) => Ok(Some(directory)),
+        Err(error)
+            if allow_permission_denied && error.kind() == std::io::ErrorKind::PermissionDenied =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Publish and synchronize each preparation boundary before advancing.
 fn publish(path: &Path, text: &str) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    let directory = open_parent(path, false)?.expect("required parent");
     saved::write_private(path, text)?;
-    saved::sync_parent(path)
+    #[cfg(unix)]
+    {
+        directory.sync_all()?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        saved::sync_parent(path)
+    }
 }
 
 fn fingerprint(value: &Value) -> String {
@@ -1100,6 +1150,108 @@ mod tests {
             assert!(role.list().host);
             assert!(Role::load(&state).list().host);
         }
+    }
+
+    #[cfg(unix)]
+    struct RestorePermissions(PathBuf, std::fs::Permissions);
+
+    #[cfg(unix)]
+    impl Drop for RestorePermissions {
+        fn drop(&mut self) {
+            std::fs::set_permissions(&self.0, self.1.clone()).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_only_directory(dir: &Path) -> Option<RestorePermissions> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let restore = RestorePermissions(
+            dir.to_path_buf(),
+            std::fs::metadata(dir).unwrap().permissions(),
+        );
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        match std::fs::File::open(dir) {
+            Ok(_) => {
+                eprintln!(
+                    "skipping write-only directory test: directory read permission is bypassed"
+                );
+                None
+            }
+            Err(error) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+                Some(restore)
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_role_changes_in_write_only_directory() {
+        let dir = Scratch::new();
+        let mut role = Role::load(&dir.0);
+        let Some(_restore) = write_only_directory(&dir.0) else {
+            return;
+        };
+        let first = vec![serde_json::json!({"id":"first"})];
+        role.make_host(first.clone()).unwrap();
+        assert_eq!(role.list().machines, first);
+        assert_eq!(Role::load(&dir.0).list().machines, first);
+        let second = vec![serde_json::json!({"id":"second"})];
+        role.put(second.clone()).unwrap();
+        assert_eq!(role.list().machines, second);
+        assert_eq!(Role::load(&dir.0).list().machines, second);
+        role.step_down("other".into()).unwrap();
+        assert_eq!(role.list().moved.as_deref(), Some("other"));
+        assert_eq!(Role::load(&dir.0).list().moved.as_deref(), Some("other"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_parent_open_failure_preserves_state_and_allows_retry() {
+        let dir = Scratch::new();
+        let mut role = Role::load(&dir.0);
+        assert_eq!(
+            role.resolve_or_cancel("prior").unwrap(),
+            FirstHostOutcome::Cancelled
+        );
+        let file = dir.0.join("machines.json");
+        let marker = dir.0.join("first-host-format.json");
+        let before = std::fs::read(&file).unwrap();
+        let marker_before = std::fs::read(&marker).unwrap();
+        let Some(restore) = write_only_directory(&dir.0) else {
+            return;
+        };
+        assert!(
+            role.apply_first_host("new", vec![serde_json::json!({"id":"new"})])
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        assert_eq!(std::fs::read(&marker).unwrap(), marker_before);
+        assert!(!role.list().host);
+        assert!(role.list().machines.is_empty());
+        assert_eq!(
+            role.resolve_or_cancel("prior").unwrap(),
+            FirstHostOutcome::Cancelled
+        );
+        drop(restore);
+        assert_eq!(
+            role.apply_first_host("new", vec![serde_json::json!({"id":"new"})])
+                .unwrap(),
+            FirstHostOutcome::Applied
+        );
+        let mut reloaded = Role::load(&dir.0);
+        assert_eq!(
+            reloaded.resolve_or_cancel("prior").unwrap(),
+            FirstHostOutcome::Cancelled
+        );
+        assert_eq!(
+            reloaded.resolve_or_cancel("new").unwrap(),
+            FirstHostOutcome::Applied
+        );
+        assert_eq!(
+            reloaded.list().machines,
+            vec![serde_json::json!({"id":"new"})]
+        );
     }
 
     #[test]
