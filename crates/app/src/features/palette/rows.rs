@@ -637,7 +637,13 @@ mod tests {
                 .iter()
                 .position(|(_, action)| *action == PaletteAction::OpenFolder(folder.clone()))
                 .expect("the folder's row");
-            let selector: &'static str = format!("palette-forget-{row}").leak();
+            // Browse folders… is row 0; `debug_bounds` takes only statics.
+            let selector = [
+                "palette-forget-1",
+                "palette-forget-2",
+                "palette-forget-3",
+                "palette-forget-4",
+            ][row - 1];
             let x = cx.debug_bounds(selector).expect("the row's X").center();
             cx.simulate_mouse_move(x, None, gpui_kit::Modifiers::none());
             cx.simulate_click(x, gpui_kit::Modifiers::none());
