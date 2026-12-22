@@ -79,15 +79,13 @@ pub fn base_url(engram_url: Option<&str>, engram_port: Option<&str>) -> String {
     format!("http://127.0.0.1:{port}")
 }
 
-/// The port of a [`base_url`] on this computer (`http://` to `127.0.0.1`,
-/// `localhost` or `[::1]` with an explicit port); `None` for another host,
-/// scheme or no port: no local daemon is that endpoint.
+/// `engram ps` probes exactly this IPv4 address. `localhost` can resolve
+/// to a different listener on IPv6, even with the same installation ID.
 pub fn loopback_port(base: &str) -> Option<u16> {
-    let authority = base.strip_prefix("http://")?.split('/').next()?;
-    let (host, port) = authority.rsplit_once(':')?;
-    matches!(host, "127.0.0.1" | "localhost" | "[::1]")
-        .then(|| port.parse().ok())
-        .flatten()
+    base.strip_prefix("http://127.0.0.1:")?
+        .trim_end_matches('/')
+        .parse()
+        .ok()
 }
 
 /// The version a local Engram `/health` answer serves: `{"service":"engram",
@@ -108,14 +106,14 @@ pub fn health_version(value: &serde_json::Value) -> Option<String> {
 /// P" line. Anything else (nothing running, a listener `engram run -d` doesn't
 /// manage) is no managed daemon.
 pub fn managed_daemon_port(ps_output: &str) -> Option<u16> {
-    let rest = ps_output.split_once("running (pid ")?.1;
-    let (pid, rest) = rest.split_once(") on port ")?;
-    let pid = pid.trim();
-    if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+    let mut running = ps_output
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("running (pid "));
+    let (pid, port) = running.next()?.split_once(") on port ")?;
+    if running.next().is_some() || pid.parse::<u32>().ok()? == 0 {
         return None;
     }
-    let port: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    port.parse().ok()
+    port.parse::<u16>().ok().filter(|port| *port != 0)
 }
 
 /// Whether `served` is older than `installed`, both stable `X.Y.Z` (an
@@ -144,25 +142,61 @@ pub enum ServerUpdate {
     Report,
 }
 
-/// Decide from the version `/health` serves (`served`: `None` when nothing
-/// answered), `managed_port` (the port `engram ps` reports for a pidfile
-/// daemon, `None` when it reports none) and `health_port` (the
-/// [`loopback_port`] of the endpoint asked). Only the managed daemon that is
-/// the endpoint that answered is restarted.
+/// A version and the installation identity from the same /health response.
+#[derive(Debug)]
+pub struct ServerHealth {
+    pub version: String,
+    instance_id: Option<String>,
+}
+
+impl ServerHealth {
+    pub fn from_json(value: &serde_json::Value) -> Option<Self> {
+        let version = health_version(value)?;
+        let instance_id = value
+            .get("instance_id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|_| value["status"] == "ok")
+            .map(str::to_owned);
+        Some(Self {
+            version,
+            instance_id,
+        })
+    }
+
+    /// As in engram_port, `engram instance-id` is exactly 32 hex digits.
+    fn is_local(&self, local: Option<&str>) -> bool {
+        local.is_some_and(|id| {
+            id.len() == 32
+                && id.bytes().all(|b| b.is_ascii_hexdigit())
+                && self.instance_id.as_deref() == Some(id)
+        })
+    }
+
+    /// A restart succeeded only if this installation serves the new binary.
+    pub fn serves(&self, installed: &str, local: Option<&str>) -> bool {
+        self.is_local(local) && self.version.strip_prefix('v').unwrap_or(&self.version) == installed
+    }
+}
+
+/// `ps` tracks a pidfile, not who answered /health. Require the updated
+/// executable's installation ID as well as the managed loopback port.
 pub fn server_update(
-    served: Option<&str>,
+    health: Option<&ServerHealth>,
     installed: &str,
     managed_port: Option<u16>,
     health_port: Option<u16>,
+    local: Option<&str>,
 ) -> ServerUpdate {
-    let Some(served) = served else {
+    let Some(health) = health else {
         return ServerUpdate::Nothing;
     };
-    if !server_version_older(served, installed) {
+    if !server_version_older(&health.version, installed) {
         return ServerUpdate::Nothing;
     }
     match managed_port {
-        Some(port) if health_port == Some(port) => ServerUpdate::Restart { port },
+        Some(port) if health_port == Some(port) && health.is_local(local) => {
+            ServerUpdate::Restart { port }
+        }
         _ => ServerUpdate::Report,
     }
 }
@@ -835,27 +869,60 @@ Learned: preload() avoids the N+1.";
             "a listener answers on port 7437, not started by `engram run -d`\n",
             "running (pid x) on port 7437\n",
             "running (pid 12) on port 99999\n",
+            "not running (pid 12) on port 7437\n",
+            "running (pid 0) on port 7437\n",
+            "running (pid 12) on port 0\n",
+            "running (pid 12) on port 7437junk\n",
+            "running (pid 12) on port 7437\nrunning (pid 42) on port 7438\n",
             "running (pid 12) on port\n",
         ] {
             assert_eq!(managed_daemon_port(other), None, "{other:?}");
         }
     }
 
-    /// After updating the binary: nothing to do when no server answers or it
-    /// already serves the installed (or a newer) version, restart only an
-    /// older daemon `engram run -d` manages, and report any other older one.
+    const HERE: &str = "0123456789abcdef0123456789abcdef";
+    const OTHER: &str = "abcdef0123456789abcdef0123456789";
+
+    fn health(version: &str, id: Option<&str>) -> super::ServerHealth {
+        super::ServerHealth::from_json(&serde_json::json!({
+            "status": "ok", "service": "engram", "version": version, "instance_id": id
+        }))
+        .unwrap()
+    }
+
     #[test]
     fn server_update_restarts_only_the_daemon_that_answered() {
-        // The managed daemon listens elsewhere than the endpoint asked.
-        assert_eq!(
-            server_update(Some("3.6.2"), "3.7.2", Some(7437), Some(7500)),
-            ServerUpdate::Report
-        );
-        // The endpoint asked isn't this computer's.
-        assert_eq!(
-            server_update(Some("3.6.2"), "3.7.2", Some(7437), None),
-            ServerUpdate::Report
-        );
+        let older = health("3.6.2", Some(HERE));
+        let update =
+            |managed, endpoint| server_update(Some(&older), "3.7.2", managed, endpoint, Some(HERE));
+        let port = Some(7437);
+        assert_eq!(update(port, port), ServerUpdate::Restart { port: 7437 });
+        for (managed, endpoint) in [(None, port), (port, None), (port, Some(7500))] {
+            assert_eq!(update(managed, endpoint), ServerUpdate::Report);
+        }
+        // A loopback port can be shared between installations (e.g. WSL).
+        for (local, served) in [
+            (None, None),
+            (None, Some(HERE)),
+            (Some(HERE), None),
+            (Some(HERE), Some(OTHER)),
+            (Some("invalid"), Some("invalid")),
+        ] {
+            let server = health("3.6.2", served);
+            assert_eq!(
+                server_update(Some(&server), "3.7.2", port, port, local),
+                ServerUpdate::Report
+            );
+        }
+    }
+
+    #[test]
+    fn engram_restart_must_serve_the_installed_version_from_the_same_instance() {
+        let verified = |version, id| health(version, id).serves("3.7.2", Some(HERE));
+        assert!(verified("v3.7.2", Some(HERE)));
+        assert!(!verified("3.6.2", Some(HERE)));
+        assert!(!verified("3.7.2", Some(OTHER)));
+        assert!(!verified("3.7.2", None));
     }
 
     /// Only an endpoint on this computer names the port a local daemon
@@ -863,11 +930,13 @@ Learned: preload() avoids the N+1.";
     #[test]
     fn loopback_port_reads_only_a_local_endpoint() {
         assert_eq!(loopback_port("http://127.0.0.1:7437"), Some(7437));
-        assert_eq!(loopback_port("http://localhost:7500/"), Some(7500));
-        assert_eq!(loopback_port("http://[::1]:7437"), Some(7437));
+        // `engram ps` confirms the IPv4 listener, not a same-port IPv6 server.
+        assert_eq!(loopback_port("http://localhost:7500/"), None);
+        assert_eq!(loopback_port("http://[::1]:7437"), None);
         assert_eq!(loopback_port("http://other-host:7437"), None);
         assert_eq!(loopback_port("https://127.0.0.1:7437"), None);
         assert_eq!(loopback_port("http://127.0.0.1"), None);
+        assert_eq!(loopback_port("http://127.0.0.1:7437/proxy"), None);
     }
 
     /// Versions it can't compare are never older, so nothing restarts.
@@ -886,30 +955,13 @@ Learned: preload() avoids the N+1.";
         assert!(server_version_older("3.6.2", "3.7.2"));
         assert!(server_version_older("v3.6.2", "3.7.2"));
         assert!(server_version_older("3.9.0", "3.10.0"));
-        assert_eq!(
-            server_update(None, "3.7.2", Some(7437), Some(7437)),
-            ServerUpdate::Nothing
-        );
-        assert_eq!(
-            server_update(Some("3.7.2"), "3.7.2", Some(7437), Some(7437)),
-            ServerUpdate::Nothing
-        );
-        assert_eq!(
-            server_update(Some("3.7.3"), "3.7.2", None, Some(7437)),
-            ServerUpdate::Nothing
-        );
-        assert_eq!(
-            server_update(Some("dev"), "3.7.2", Some(7437), Some(7437)),
-            ServerUpdate::Nothing
-        );
-        assert_eq!(
-            server_update(Some("3.6.2"), "3.7.2", Some(7438), Some(7438)),
-            ServerUpdate::Restart { port: 7438 }
-        );
-        assert_eq!(
-            server_update(Some("3.6.2"), "3.7.2", None, Some(7437)),
-            ServerUpdate::Report
-        );
+        for server in [None, Some("3.7.2"), Some("3.7.3"), Some("dev")] {
+            let answer = server.map(|version| health(version, Some(HERE)));
+            assert_eq!(
+                server_update(answer.as_ref(), "3.7.2", Some(7437), Some(7437), Some(HERE)),
+                ServerUpdate::Nothing
+            );
+        }
     }
 
     /// The endpoint the app asks follows `ENGRAM_URL`, else `ENGRAM_PORT` on

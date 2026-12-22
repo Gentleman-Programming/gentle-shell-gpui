@@ -153,7 +153,7 @@ impl OnboardingView {
                 };
                 #[cfg(test)]
                 if let Some(fake) = fake {
-                    return fake(id);
+                    return fake(id).map(|()| None);
                 }
                 // `log` (and the sender) drops when this returns, which ends
                 // the stream below.
@@ -180,10 +180,18 @@ impl OnboardingView {
         cx.notify();
     }
 
-    fn finished(&mut self, id: CheckId, result: Result<(), String>, cx: &mut Context<Self>) {
+    fn finished(
+        &mut self,
+        id: CheckId,
+        result: Result<Option<String>, String>,
+        cx: &mut Context<Self>,
+    ) {
         self.installing = None;
         match result {
-            Ok(()) => {
+            Ok(warning) => {
+                // Keep a restart failure visible after the successful binary
+                // recheck, without cancelling the queue or suppressing Installed.
+                self.failure = warning.map(|message| (id, message));
                 self.announce = true;
                 self.rechecking = Some(id);
             }

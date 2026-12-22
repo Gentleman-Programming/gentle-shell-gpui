@@ -183,7 +183,8 @@ pub struct Words {
     engram_brew_missing: String,
     engram_restarting: String,
     engram_server_serves: String,
-    engram_server_no_answer: String,
+    engram_restart_failed: String,
+    engram_restart_unverified: String,
     engram_server_unmanaged: String,
     // The provider sign-in.
     provider_signed_in: String,
@@ -425,7 +426,8 @@ impl Words {
             engram_brew_missing: text("setup.engram.brew_missing"),
             engram_restarting: text("setup.engram.restarting"),
             engram_server_serves: text("setup.engram.server_serves"),
-            engram_server_no_answer: text("setup.engram.server_no_answer"),
+            engram_restart_failed: text("setup.engram.restart_failed"),
+            engram_restart_unverified: text("setup.engram.restart_unverified"),
             engram_server_unmanaged: text("setup.engram.server_unmanaged"),
             provider_signed_in: text("setup.provider.signed_in"),
             provider_key_set: text("setup.provider.key_set"),
@@ -827,24 +829,32 @@ pub fn engram_latest() -> Result<String, String> {
     fetch::engram_latest()
 }
 
-/// Blocking: update Engram where it is installed (Homebrew, or replacing
-/// the active Engram binary in place); the version it runs afterwards.
+/// The verified installation and any server action still needed.
+#[derive(Debug, PartialEq, Eq)]
+pub struct EngramUpgrade {
+    pub version: String,
+    pub restart_warning: Option<String>,
+}
+
+/// Blocking: update Engram where agents run.
 pub fn upgrade_engram(
     log: &(dyn Fn(String) + Send + Sync),
     words: &Words,
-) -> Result<String, String> {
+) -> Result<EngramUpgrade, String> {
     let result = extras::upgrade_engram(log, words);
     // A backend's upgrade doesn't refresh this computer's paths.
     extras::forget_engram_version();
     result
 }
 
-/// Blocking: installs `id` unattended, streaming progress lines to `log`.
+/// Blocking: install `id`, streaming progress lines to `log`. A successful
+/// install can still require a manual server restart.
 pub fn install(
     id: CheckId,
     log: &(dyn Fn(String) + Send + Sync),
     words: &Words,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
+    let mut warning = None;
     let result = match id {
         CheckId::Node => {
             fetch::install_node(log, words).and_then(|()| extras::verify_node(log, words))
@@ -855,11 +865,11 @@ pub fn install(
         CheckId::Setup => gentle::run_setup(log, words),
         CheckId::Provider => Err(words.sign_in.clone()),
         CheckId::Git => extras::install_git(log, words),
-        CheckId::Engram => extras::install_engram(log, words),
+        CheckId::Engram => extras::install_engram(log, words).map(|notice| warning = notice),
     };
     refresh_paths();
     crate::features::settings::forget_claude_auth();
-    result
+    result.map(|()| warning)
 }
 
 // ── Completion marker ──────────────────────────────────────────────────────
