@@ -89,8 +89,10 @@ export function saveLanguage(choice, storage) {
 
 // Reads in `choice` from now on: the catalog, `<html lang>`, the code block's
 // words and the language the service worker draws notifications in.
+let languageChoice = SYSTEM_LANGUAGE; // the one in use, kept on the phone or not
 function useLanguage(choice) {
   if (!catalogs) return;
+  languageChoice = choice;
   const phone = navigator.languages?.length ? navigator.languages : [navigator.language];
   botLang = pickLanguage(choice, phone, Object.keys(catalogs));
   botTexts = { ...catalogs.en, ...catalogs[botLang] };
@@ -5207,7 +5209,7 @@ function languageName(code) {
 // screen again in that language. Nothing to pick without the catalogs.
 function languageSection() {
   if (!catalogs) return null;
-  const chosen = savedLanguage();
+  const chosen = languageChoice;
   const options = [SYSTEM_LANGUAGE, ...Object.keys(catalogs)];
   return h('div', {},
     h('h2', { class: 'label eyebrow', id: 'language-h' }, ui('language')),
@@ -5216,6 +5218,7 @@ function languageSection() {
       onclick: () => {
         saveLanguage(code);
         useLanguage(code);
+        state.latest.clear(); // the Inbox's summaries are in the language before
         route();
       },
     }, h('b', {}, code === SYSTEM_LANGUAGE ? ui('language_system') : languageName(code)), code === chosen ? icon('check', 'go') : null))),

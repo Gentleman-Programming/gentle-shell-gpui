@@ -1900,6 +1900,38 @@ async function phoneViews(t, language, request = (path) => {
   } };
 }
 
+const languages = (root) => byTag(root, 'BUTTON').filter((b) => String(b.getAttribute('data-key')).startsWith('lang-'));
+const languageButton = (root, code) => languages(root).find((b) => b.getAttribute('data-key') === `lang-${code}`);
+const languageMarked = (root) => languages(root).filter((b) => b.getAttribute('aria-checked') === 'true').map((b) => b.getAttribute('data-key'));
+
+test('changing the language keeps no Inbox summary in the previous one', async (t) => {
+  const { root, sources, go, follow } = await phoneViews(t, 'en-x-latest', () => answer({}));
+  const row = () => linkByHref(root, '#/s/m/busy');
+  sources[0].fire('machines', [studio([{ id: 'busy', state: 'working', title: 'Review' }])]);
+  await follow(row());
+  sources[1].fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+  sources[1].fire('record', { type: 'tool_execution_start', toolCallId: 't1', toolName: 'bash', args: { command: 'cargo test' } });
+  await settle();
+  go('#/');
+  assert.deepEqual(ofClass(row(), 'ca').map(textOf), ['Running cargo test']);
+  go('#/settings');
+  await languageButton(root, 'es').click();
+  go('#/');
+  assert.equal(root.getAttribute('lang'), 'es');
+  assert.deepEqual(ofClass(row(), 'ca').map(textOf), []);
+});
+
+test('a language the phone could not keep is still the one marked while it is in use', async (t) => {
+  const { root, sources, go } = await phoneViews(t, 'en-x-unsaved', () => answer({}));
+  localStorage.setItem = () => { throw new Error('full'); };
+  sources[0].fire('machines', []);
+  go('#/settings');
+  assert.deepEqual(languageMarked(root), ['lang-system']);
+  await languageButton(root, 'es').click();
+  assert.equal(textOf(byTag(root, 'H1')[0]), 'Ajustes');
+  assert.deepEqual(languageMarked(root), ['lang-es']);
+});
+
 test('Inbox activity supersedes the restored hint and remains visible alongside last seen when offline', async (t) => {
   const { root, sources, follow } = await phoneViews(t, 'en-x-inbox-activity');
   const machine = studio([{ id: 'restored', state: 'idle', restored: true, title: 'Review' }]);

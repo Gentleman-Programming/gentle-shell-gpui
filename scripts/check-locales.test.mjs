@@ -286,6 +286,19 @@ test("the phone client asking for a phone.ui text nobody wrote fails; uiCount ne
   assert.doesNotMatch(err, /`phone\.ui\.a`/);
 });
 
+test("both texts of a condition are asked for", () => {
+  const root = project({ [WEB_APP]: "ui(n === 1 ? 'a' : 'b', { n }); word(ctx, c.id === card.column ? 'c' : 'd'); word(done ? 'e' : 'f');\n" });
+  const { code, err } = check(root);
+  assert.equal(code, 1);
+  for (const name of ["a", "b", "c", "d", "e", "f"]) assert.match(err, new RegExp(`asks for \`phone\\.ui\\.${name}\``));
+});
+
+test("a worker whose texts can't be found fails instead of passing unchecked", () => {
+  const { code, err } = check(project({ [WEB_SW]: "const TEXTS={ en: { deny: 'Deny' } };\n" }));
+  assert.equal(code, 1);
+  assert.match(err, /sw\.js: no `const TEXTS = \{…\};` table/);
+});
+
 test("the worker's notification texts must equal the catalogs' in every language", () => {
   const root = project({ [WEB_SW]: "const TEXTS = {\n  en: { deny: 'Deny' },\n  es: { deny: 'Rechazar' },\n};\n" });
   writeFileSync(join(root, "crates/core/locales/en.json"), JSON.stringify({ "a.b": "A", "phone.ui.deny": "Deny" }));

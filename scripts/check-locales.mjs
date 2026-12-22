@@ -480,8 +480,9 @@ const PHONE = "phone.ui.";
 
 /**
  * The `phone.ui.*` texts the phone client asks for by a literal name:
- * `ui('name')`, `word(ctx, 'name')` / `word('name')`, and `uiCount('name', n)`,
- * which reads `name_one` and `name_many`. A name built at run time is not seen.
+ * `ui('name')`, `word(ctx, 'name')` / `word('name')`, either name of a
+ * condition (`ui(many ? 'name' : 'other')`), and `uiCount('name', n)`, which
+ * reads `name_one` and `name_many`. A name built at run time is not seen.
  */
 function phoneKeys(root) {
   const asked = new Map();
@@ -492,6 +493,10 @@ function phoneKeys(root) {
     const path = `${WEB}/${name}`;
     const source = readFileSync(join(root, path), "utf8");
     for (const m of source.matchAll(/\b(?:ui|word)\(\s*(?:\w+\s*,\s*)?'([a-z0-9_]+)'/g)) asked.set(m[1], path);
+    for (const m of source.matchAll(/\b(?:ui|word)\([^'"`;()]*\?\s*'([a-z0-9_]+)'\s*:\s*'([a-z0-9_]+)'/g)) {
+      asked.set(m[1], path);
+      asked.set(m[2], path);
+    }
     for (const m of source.matchAll(/\buiCount\(\s*'([a-z0-9_]+)'/g)) {
       asked.set(`${m[1]}_one`, path);
       asked.set(`${m[1]}_many`, path);
@@ -515,13 +520,16 @@ function checkPhoneKeys(root, catalogs, problems) {
  * The service worker's notification texts (`const TEXTS = { en: {…}, … };` in
  * `sw.js`), a copy of `phone.ui.*` because a worker can't read the page's
  * catalog: every catalog language, each text equal to the catalog's. Skipped
- * when `sw.js` keeps no such table.
+ * when there is no `sw.js`.
  */
 function checkWorkerTexts(root, catalogs, problems) {
   const file = `${WEB}/sw.js`;
   if (!existsSync(join(root, file))) return 0;
   const table = /^const TEXTS = (\{[\s\S]*?^\});/m.exec(readFileSync(join(root, file), "utf8"));
-  if (!table) return 0;
+  if (!table) {
+    problems.push(`${file}: no \`const TEXTS = {…};\` table in the shape this check reads`);
+    return 0;
+  }
   let texts;
   try {
     texts = vm.runInNewContext(`(${table[1]})`, {}, { timeout: 1000 });
