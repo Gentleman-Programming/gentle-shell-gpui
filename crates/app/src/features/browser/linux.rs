@@ -196,9 +196,8 @@ fn name_as_safari_where_needed(webview: &wry::WebView, url: &str) {
         }
     });
     page.connect_load_changed(move |page, event| {
-        if matches!(event, LoadEvent::Started | LoadEvent::Redirected)
-            && page.uri().is_none_or(|url| safari(&url).is_none())
-        {
+        // Only now is the address the new page's when a page opened it itself.
+        if event == LoadEvent::Committed && page.uri().is_none_or(|url| safari(&url).is_none()) {
             name(page, None);
         }
     });
