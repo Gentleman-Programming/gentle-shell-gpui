@@ -286,6 +286,10 @@ pub struct FileTreeView {
     round: Option<usize>,
     /// Rounds started, to tell the one under way from one left behind.
     rounds: usize,
+    /// Listing reloads started so far; each listing carries the count at
+    /// its start, so a result begun before a refresh can be told from one
+    /// begun after it (see `apply_listings`).
+    listing_epoch: u64,
     _poll: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -310,6 +314,8 @@ struct Parked {
 struct Listed {
     show_ignored: bool,
     there: Option<Folder>,
+    /// The reload count when this listing was requested.
+    epoch: u64,
     listings: Vec<(PathBuf, Listing)>,
 }
 
@@ -411,6 +417,7 @@ impl FileTreeView {
             cut: HashSet::new(),
             round: None,
             rounds: 0,
+            listing_epoch: 0,
             _poll: Task::ready(()),
             _subscriptions: subscriptions,
         };
@@ -823,6 +830,7 @@ impl FileTreeView {
     /// `apply_listings` stays silent when the re-listed folders come back
     /// unchanged, and the highlight must still follow the selection.
     fn reload_listings(&mut self, cx: &mut Context<Self>) {
+        self.listing_epoch += 1;
         let selected_before = self.selected.clone();
         if let Some(selected) = self.selected.clone() {
             let mut candidate = selected;
@@ -835,7 +843,23 @@ impl FileTreeView {
                     self.selected = None;
                     break;
                 };
-                if parent == self.root || self.expanded.contains(&parent) {
+                // A row shows only when every folder between it and the
+                // root is expanded: collapsing `a` hides `a/b/f.txt` even
+                // though `a/b` itself is still in the expanded set.
+                let mut ancestor = parent.clone();
+                let visible = loop {
+                    if ancestor == self.root {
+                        break true;
+                    }
+                    if !self.expanded.contains(&ancestor) {
+                        break false;
+                    }
+                    match self.parent(&ancestor) {
+                        Some(at) => ancestor = at,
+                        None => break false,
+                    }
+                };
+                if visible {
                     self.selected = Some(candidate);
                     break;
                 }
@@ -902,6 +926,7 @@ impl FileTreeView {
     ) -> impl Future<Output = Listed> + Send + 'static + use<> {
         let show_ignored = self.show_ignored;
         let there = self.there.clone();
+        let epoch = self.listing_epoch;
         async move {
             let machine = there.as_ref().and_then(Folder::machine);
             let listings = dirs
@@ -932,6 +957,7 @@ impl FileTreeView {
             Listed {
                 show_ignored,
                 there,
+                epoch,
                 listings,
             }
         }
@@ -940,12 +966,23 @@ impl FileTreeView {
     /// Show what `listed` found. Listings from before the ignored toggle
     /// flipped, or of the other tree, are stale. A folder that couldn't be
     /// listed keeps the rows it showed and says why, until it is listed.
+    /// A listing begun before the last refresh, for a folder now closed,
+    /// is stale too: that refresh evicted its cache, and letting the
+    /// result land would repopulate it with pre-refresh contents that
+    /// reopening then serves without listing again. Over a plain
+    /// collapse, with no intervening refresh, it still fills the cache.
     fn apply_listings(&mut self, listed: Listed, cx: &mut Context<Self>) {
         if self.show_ignored != listed.show_ignored || self.there != listed.there {
             return;
         }
         let (mut changed, mut rebuild) = (false, false);
         for (dir, listing) in listed.listings {
+            if dir != self.root
+                && !self.expanded.contains(&dir)
+                && listed.epoch < self.listing_epoch
+            {
+                continue;
+            }
             match listing {
                 Err(why) => {
                     changed |= self.unlisted.get(&dir) != Some(&why);
@@ -3802,6 +3839,162 @@ mod remote_tests {
         cx.run_until_parked();
         assert_eq!(tree.read_with(cx, |tree, _| tree.selected.clone()), None);
         assert_eq!(notified.get(), 1, "clearing the selection notifies");
+        let _ = std::fs::remove_dir_all(&local);
+    }
+
+    /// Collapsing only `a` (leaving `a/b` in the expanded set) and
+    /// refreshing must move a selection on `a/b/f.txt` to `a`, the nearest
+    /// folder whose row still shows: checking only the immediate parent
+    /// keeps the hidden file selected, and New File would draft in the
+    /// hidden `a/b`.
+    #[gpui::test]
+    fn a_nested_collapse_moves_the_selection_to_the_shown_folder(cx: &mut TestAppContext) {
+        let local = scratch("stale-nested-selected");
+        std::fs::create_dir_all(local.join("a/b")).unwrap();
+        std::fs::write(local.join("a/b/f.txt"), "x").unwrap();
+        let (tree, cx) = open_tree(local.clone(), cx);
+        let a = local.join("a");
+        let b = a.join("b");
+        cx.update(|_, cx| tree.update(cx, |tree, cx| tree.toggle_dir(&a, cx)));
+        cx.update(|_, cx| tree.update(cx, |tree, cx| tree.toggle_dir(&b, cx)));
+        assert_eq!(rows(&tree, cx), vec![a.clone(), b.clone(), b.join("f.txt")]);
+        tree.update(cx, |tree, _| tree.selected = Some(b.join("f.txt")));
+        // Collapse only `a`; `a/b` stays in the expanded set, hidden under it.
+        cx.update(|_, cx| tree.update(cx, |tree, cx| tree.toggle_dir(&a, cx)));
+        tree.update(cx, |tree, cx| tree.refresh(cx));
+        assert_eq!(rows(&tree, cx), vec![a.clone()], "only a's row shows");
+        let (selected, target) =
+            tree.read_with(cx, |tree, _| (tree.selected.clone(), tree.target()));
+        assert_eq!(
+            selected,
+            Some(a.clone()),
+            "the selection stays on a shown row"
+        );
+        assert_eq!(target, (a.clone(), true), "actions apply to a, not a/b");
+        // New File drafts in the shown folder, not the hidden one.
+        cx.update(|window, cx| tree.update(cx, |tree, cx| tree.new_file(&NewFile, window, cx)));
+        let draft_dir = tree.read_with(cx, |tree, _| {
+            match tree.editing.as_ref().map(|e| &e.target) {
+                Some(super::EditTarget::New { dir, .. }) => Some(dir.clone()),
+                _ => None,
+            }
+        });
+        assert_eq!(draft_dir, Some(a.clone()), "the new file drafts in a");
+        let _ = std::fs::remove_dir_all(&local);
+    }
+
+    /// A listing requested before a folder was collapsed can complete
+    /// after a refresh evicted its cache: it must not repopulate the
+    /// cache, or reopening the folder would serve the pre-refresh
+    /// listing instead of listing it as it is now. The listing is
+    /// applied by hand with the entries and epoch it carried when it
+    /// was requested, as the in-flight result would arrive.
+    #[gpui::test]
+    fn a_listing_in_flight_over_a_refresh_does_not_repopulate_a_collapsed_folder(
+        cx: &mut TestAppContext,
+    ) {
+        let local = scratch("stale-inflight");
+        std::fs::create_dir_all(local.join("docs")).unwrap();
+        std::fs::write(local.join("docs/old.txt"), "x").unwrap();
+        std::fs::write(local.join("top.txt"), "x").unwrap();
+        let (tree, cx) = open_tree(local.clone(), cx);
+        let docs = local.join("docs");
+        cx.update(|_, cx| tree.update(cx, |tree, cx| tree.toggle_dir(&docs, cx)));
+        assert_eq!(
+            rows(&tree, cx),
+            vec![docs.clone(), docs.join("old.txt"), local.join("top.txt")]
+        );
+        let (stale_entries, stale_epoch) = tree.read_with(cx, |tree, _| {
+            (tree.children[&docs].clone(), tree.listing_epoch)
+        });
+        // Collapse it, add a file outside the app, then refresh: the
+        // refresh drops its cached listing.
+        cx.update(|_, cx| tree.update(cx, |tree, cx| tree.toggle_dir(&docs, cx)));
+        std::fs::write(docs.join("new.txt"), "x").unwrap();
+        tree.update(cx, |tree, cx| tree.refresh(cx));
+        assert_eq!(rows(&tree, cx), vec![docs.clone(), local.join("top.txt")]);
+        assert!(
+            !tree.read_with(cx, |tree, _| tree.children.contains_key(&docs)),
+            "the refresh evicted the collapsed folder's listing"
+        );
+        // The pre-refresh listing completes now, after the eviction.
+        tree.update(cx, |tree, cx| {
+            tree.apply_listings(
+                super::Listed {
+                    show_ignored: false,
+                    there: None,
+                    epoch: stale_epoch,
+                    listings: vec![(docs.clone(), Ok((stale_entries, false)))],
+                },
+                cx,
+            )
+        });
+        assert!(
+            !tree.read_with(cx, |tree, _| tree.children.contains_key(&docs)),
+            "a listing from before the refresh must not repopulate the cache"
+        );
+        // Opening it again lists the folder as it is now.
+        cx.update(|_, cx| tree.update(cx, |tree, cx| tree.toggle_dir(&docs, cx)));
+        assert_eq!(
+            rows(&tree, cx),
+            vec![
+                docs.clone(),
+                docs.join("new.txt"),
+                docs.join("old.txt"),
+                local.join("top.txt"),
+            ],
+            "the file added outside shows after refresh and expand"
+        );
+        let _ = std::fs::remove_dir_all(&local);
+    }
+
+    /// The same in-flight completion over a plain collapse, with no
+    /// intervening refresh, still fills the cache: reopening reuses it
+    /// rather than listing again.
+    #[gpui::test]
+    fn a_listing_in_flight_over_a_plain_collapse_still_fills_the_cache(cx: &mut TestAppContext) {
+        let local = scratch("stale-inflight-plain");
+        std::fs::create_dir_all(local.join("docs")).unwrap();
+        std::fs::write(local.join("docs/old.txt"), "x").unwrap();
+        std::fs::write(local.join("top.txt"), "x").unwrap();
+        let (tree, cx) = open_tree(local.clone(), cx);
+        let docs = local.join("docs");
+        cx.update(|_, cx| tree.update(cx, |tree, cx| tree.toggle_dir(&docs, cx)));
+        assert_eq!(
+            rows(&tree, cx),
+            vec![docs.clone(), docs.join("old.txt"), local.join("top.txt")]
+        );
+        let (entries, epoch) = tree.read_with(cx, |tree, _| {
+            (tree.children[&docs].clone(), tree.listing_epoch)
+        });
+        cx.update(|_, cx| tree.update(cx, |tree, cx| tree.toggle_dir(&docs, cx)));
+        // The in-flight result has not landed yet: no cache entry stands.
+        tree.update(cx, |tree, _| {
+            tree.children.remove(&docs);
+        });
+        tree.update(cx, |tree, cx| {
+            tree.apply_listings(
+                super::Listed {
+                    show_ignored: false,
+                    there: None,
+                    epoch,
+                    listings: vec![(docs.clone(), Ok((entries, false)))],
+                },
+                cx,
+            )
+        });
+        assert!(
+            tree.read_with(cx, |tree, _| tree.children.contains_key(&docs)),
+            "a listing over a plain collapse still fills the cache"
+        );
+        // Reopening reuses that cache instead of listing again.
+        std::fs::write(docs.join("new.txt"), "x").unwrap();
+        cx.update(|_, cx| tree.update(cx, |tree, cx| tree.toggle_dir(&docs, cx)));
+        assert_eq!(
+            rows(&tree, cx),
+            vec![docs.clone(), docs.join("old.txt"), local.join("top.txt")],
+            "without a refresh the cached listing is reused as it was"
+        );
         let _ = std::fs::remove_dir_all(&local);
     }
 }
