@@ -30,6 +30,8 @@ pub(super) enum RenameError {
     NotASession,
     /// Its Gentle Shell kept writing to it while the name was placed.
     Busy,
+    /// Another open tab reports the same raw path for a different file.
+    Ambiguous,
     Io(io::Error),
 }
 
@@ -230,27 +232,49 @@ pub(super) fn delete_blocker(
     home: &SessionHome,
     saved: &Backend,
 ) -> Option<DeleteBlocker> {
+    delete_blocker_in(session, open, home, None, saved)
+}
+
+/// [`delete_blocker`] also checking `current_app`, the app's agent home and
+/// its owner read now, when it is given: the final check before trashing
+/// keeps guarding the session when the app's home changed since the delete
+/// was first checked.
+fn delete_blocker_in(
+    session: &SessionSummary,
+    open: &[PathBuf],
+    home: &SessionHome,
+    current_app: Option<&(PathBuf, Backend)>,
+    saved: &Backend,
+) -> Option<DeleteBlocker> {
     if open.iter().any(|file| same_file(file, &session.path)) {
         return Some(DeleteBlocker::OpenInTab);
     }
-    home.homes().find_map(|(agent, owner)| {
-        let local = local_pids(owner, saved);
-        manage::delete_blocker(false, &publishers(agent, &session.id), |pid| {
-            local && !process_exists(pid)
+    home.homes()
+        .chain(
+            current_app
+                .into_iter()
+                .map(|(agent, owner)| (agent.as_path(), owner)),
+        )
+        .find_map(|(agent, owner)| {
+            let local = local_pids(owner, saved);
+            manage::delete_blocker(false, &publishers(agent, &session.id), |pid| {
+                local && !process_exists(pid)
+            })
         })
-    })
 }
 
 /// Move `session`'s file to the trash, checking the guard again right
-/// before, in `home` with `saved` read now ([`delete_blocker`]). Blocking:
-/// call off the UI thread.
+/// before in `home` and `current_app` (the app's agent home and its owner
+/// read now, when given) with `saved` read now ([`delete_blocker_in`]).
+/// Blocking: call off the UI thread.
 pub(super) fn trash_session(
     session: &SessionSummary,
     open: &[PathBuf],
     home: &SessionHome,
+    current_app: Option<&(PathBuf, Backend)>,
     saved: &Backend,
 ) -> Result<(), DeleteError> {
-    if let Some(blocker) = delete_blocker(session, open, home, saved) {
+    if let Some(blocker) = delete_blocker_in(session, open, home, current_app, saved) {
         return Err(DeleteError::Blocked(blocker));
     }
     crate::platform::trash::move_to_trash(&session.path).map_err(DeleteError::Trash)
@@ -415,17 +439,24 @@ impl SessionsView {
                             find_session(&app, &cwd, &entry.id)?.0
                         }
                     };
-                    let shown = tabs_showing(open, &session.path);
-                    Some((session.path, shown))
+                    let (shown, ambiguous) = shown_tabs(open, &session.path);
+                    Some((session.path, shown, ambiguous))
                 })
                 .await;
-            let Some((path, shown)) = found else {
+            let Some((path, shown, ambiguous)) = found else {
                 let _ = this.update(cx, |this, cx| {
                     this.error = Some(language::text(cx, "sessions.error.missing"));
                     cx.notify();
                 });
                 return;
             };
+            if ambiguous {
+                let _ = this.update(cx, |this, cx| {
+                    this.error = Some(rename_error(&RenameError::Ambiguous, cx));
+                    cx.notify();
+                });
+                return;
+            }
             let in_tab = this
                 .update(cx, |this, cx| this.rename_in_tab(&shown, &name, cx))
                 .unwrap_or(true);
@@ -572,7 +603,8 @@ impl SessionsView {
                 .background_executor()
                 .spawn(async move {
                     let saved = crate::features::backend::saved();
-                    trash_session(&session, &open, &home, &saved)
+                    let app_now = crate::features::backend::app_agent_home();
+                    trash_session(&session, &open, &home, Some(&app_now), &saved)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -622,6 +654,17 @@ pub(super) fn tabs_showing(open: Vec<(PathBuf, PathBuf)>, path: &Path) -> Vec<Pa
         .collect()
 }
 
+/// [`tabs_showing`] and whether one of those raw paths is also reported by
+/// another open tab that maps to a different host file: renaming by raw
+/// path would then name the wrong conversation.
+fn shown_tabs(open: Vec<(PathBuf, PathBuf)>, path: &Path) -> (Vec<PathBuf>, bool) {
+    let shown = tabs_showing(open.clone(), path);
+    let ambiguous = open
+        .iter()
+        .any(|(file, host)| shown.contains(file) && !same_file(host, path));
+    (shown, ambiguous)
+}
+
 /// What a blocked delete says.
 pub(super) fn blocked(blocker: DeleteBlocker, title: &str, cx: &App) -> String {
     let suffix = match blocker {
@@ -636,6 +679,7 @@ fn rename_error(error: &RenameError, cx: &App) -> String {
     let why = match error {
         RenameError::NotASession => language::text(cx, "sessions.rename.not_a_session"),
         RenameError::Busy => language::text(cx, "sessions.rename.busy"),
+        RenameError::Ambiguous => language::text(cx, "sessions.rename.ambiguous"),
         RenameError::Io(error) => error.to_string(),
     };
     format!("{}: {why}", language::text(cx, "sessions.rename.failed"))

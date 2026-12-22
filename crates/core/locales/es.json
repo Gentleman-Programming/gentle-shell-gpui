@@ -3746,6 +3746,7 @@
   "sessions.rename.failed": "No se pudo renombrar la sesión",
   "sessions.rename.not_a_session": "su archivo no es una sesión de Gentle Shell.",
   "sessions.rename.busy": "su Gentle Shell siguió escribiendo en ella. Inténtalo de nuevo.",
+  "sessions.rename.ambiguous": "otra pestaña abierta indica la misma ruta para una conversación distinta.",
   "sessions.delete.tooltip": "Mover a la papelera",
   "sessions.delete.title_prefix": "¿Eliminar la sesión",
   "sessions.delete.why": "Se mueve a la papelera, donde aún puedes recuperarla. Gentle Shell deja de listarla, aquí y en /resume de la terminal.",

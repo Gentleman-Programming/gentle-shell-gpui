@@ -1306,7 +1306,7 @@ fn a_delete_waits_for_every_tab_and_gentle_shell_running_the_session() {
         Some(DeleteBlocker::Running)
     );
     assert!(matches!(
-        trash_session(&session, &[], &guarded(local(&agent)), &wsl),
+        trash_session(&session, &[], &guarded(local(&agent)), None, &wsl),
         Err(DeleteError::Blocked(DeleteBlocker::Running))
     ));
 
@@ -1317,7 +1317,7 @@ fn a_delete_waits_for_every_tab_and_gentle_shell_running_the_session() {
         Some(DeleteBlocker::Running)
     );
     assert!(matches!(
-        trash_session(&session, &[], &guarded(local(&agent)), &HERE),
+        trash_session(&session, &[], &guarded(local(&agent)), None, &HERE),
         Err(DeleteError::Blocked(DeleteBlocker::Running))
     ));
     assert!(path.exists());
@@ -1363,7 +1363,7 @@ fn a_delete_compares_pids_with_the_backend_saved_when_it_is_checked() {
         Some(DeleteBlocker::Running)
     );
     assert!(matches!(
-        trash_session(&session, &[], &listed, &wsl),
+        trash_session(&session, &[], &listed, None, &wsl),
         Err(DeleteError::Blocked(DeleteBlocker::Running))
     ));
     assert!(session.path.exists());
@@ -1391,7 +1391,7 @@ fn a_file_row_without_a_home_is_guarded_in_its_listings_home() {
         Some(DeleteBlocker::Running)
     );
     assert!(matches!(
-        trash_session(&located, &[], &home, &HERE),
+        trash_session(&located, &[], &home, None, &HERE),
         Err(DeleteError::Blocked(DeleteBlocker::Running))
     ));
     assert!(session.path.exists());
@@ -1425,7 +1425,7 @@ fn an_unreadable_snapshot_blocks_the_delete() {
             Some(DeleteBlocker::Unverified)
         );
         assert!(matches!(
-            trash_session(&session, &[], &home, &HERE),
+            trash_session(&session, &[], &home, None, &HERE),
             Err(DeleteError::Blocked(DeleteBlocker::Unverified))
         ));
     }
@@ -1489,7 +1489,7 @@ fn an_oversized_snapshot_that_may_be_the_sessions_own_blocks_the_delete() {
         Some(DeleteBlocker::Unverified)
     );
     assert!(matches!(
-        trash_session(&session, &[], &home, &HERE),
+        trash_session(&session, &[], &home, None, &HERE),
         Err(DeleteError::Blocked(DeleteBlocker::Unverified))
     ));
     assert!(path.exists());
@@ -1594,7 +1594,7 @@ fn a_distro_sessions_delete_waits_for_the_gentle_shell_in_its_own_home() {
         Some(DeleteBlocker::Running)
     );
     assert!(matches!(
-        trash_session(&session, &[], &home, &HERE),
+        trash_session(&session, &[], &home, None, &HERE),
         Err(DeleteError::Blocked(DeleteBlocker::Running))
     ));
     assert!(path.exists());
@@ -1641,6 +1641,78 @@ fn a_row_renames_its_session_file(cx: &mut TestAppContext) {
     );
     let shown = cx.update(|_, cx| view.read(cx).sessions[0].name.clone());
     assert_eq!(shown.as_deref(), Some("Login fixes"));
+    assert!(cx.update(|_, cx| view.read(cx).renaming.is_none()));
+}
+
+/// S31: two open tabs in different distros can report the same Linux path
+/// for different conversations; renaming one listed by its share path is
+/// refused instead of renaming the wrong tab, and nothing changes.
+#[gpui::test]
+fn a_rename_refuses_an_ambiguous_raw_path_from_two_distros(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let ubuntu_cwd = PathBuf::from(r"\\wsl.localhost\NoSuchGsDistroUbuntu\home\me\proj");
+    let debian_cwd = PathBuf::from(r"\\wsl.localhost\NoSuchGsDistroDebian\home\me\proj");
+    let listed = PathBuf::from(r"\\wsl.localhost\NoSuchGsDistroUbuntu\home\me\sessions\a.jsonl");
+    let raw = PathBuf::from("/home/me/sessions/a.jsonl");
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let ubuntu = cx.new(|cx| {
+            crate::features::session::SessionView::new(ubuntu_cwd.clone(), None, window, cx, false)
+        });
+        let debian = cx.new(|cx| {
+            crate::features::session::SessionView::new(debian_cwd.clone(), None, window, cx, false)
+        });
+        let mut view = SessionsView::empty(PathBuf::from("/w"), None, None, window, cx);
+        view.open_tabs = vec![
+            super::OpenTab {
+                file: raw.clone(),
+                session: Some(ubuntu),
+            },
+            super::OpenTab {
+                file: raw.clone(),
+                session: Some(debian),
+            },
+        ];
+        view.sessions = vec![SessionSummary {
+            path: listed,
+            id: "abc".into(),
+            cwd: ubuntu_cwd,
+            name: None,
+            first_message: Some("Fix".into()),
+            modified_ms: 0,
+            message_count: 1,
+            truncated: false,
+            model: None,
+        }];
+        view
+    });
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            let target = view.target(Row::File(&view.sessions[0]));
+            view.start_rename(&target, "Fix".into(), window, cx);
+            let input = view.renaming.as_ref().unwrap().input.clone();
+            input.update(cx, |state, cx| state.set_value("Renamed", window, cx));
+            view.finish_rename(true, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    let (error, expected) = cx.update(|_, cx| {
+        (
+            view.read(cx).error_text().map(str::to_string),
+            format!(
+                "{}: {}",
+                crate::shared::language::text(cx, "sessions.rename.failed"),
+                crate::shared::language::text(cx, "sessions.rename.ambiguous")
+            ),
+        )
+    });
+    assert_eq!(error, Some(expected));
+    assert_eq!(
+        cx.update(|_, cx| view.read(cx).sessions[0].name.clone()),
+        None
+    );
     assert!(cx.update(|_, cx| view.read(cx).renaming.is_none()));
 }
 
@@ -1771,7 +1843,7 @@ fn a_delete_also_waits_for_the_gentle_shell_in_the_apps_own_home() {
         Some(DeleteBlocker::Running)
     );
     assert!(matches!(
-        trash_session(&session, &[], &home, &HERE),
+        trash_session(&session, &[], &home, None, &HERE),
         Err(DeleteError::Blocked(DeleteBlocker::Running))
     ));
 
@@ -1784,7 +1856,7 @@ fn a_delete_also_waits_for_the_gentle_shell_in_the_apps_own_home() {
         Some(DeleteBlocker::Running)
     );
     assert!(matches!(
-        trash_session(&session, &[], &home, &wsl),
+        trash_session(&session, &[], &home, None, &wsl),
         Err(DeleteError::Blocked(DeleteBlocker::Running))
     ));
 
@@ -1794,6 +1866,51 @@ fn a_delete_also_waits_for_the_gentle_shell_in_the_apps_own_home() {
         delete_blocker(&session, &[], &home, &HERE),
         Some(DeleteBlocker::Unverified)
     );
+    assert!(path.exists());
+}
+
+/// S30: the final delete check checks the app's agent home as it is now,
+/// in addition to the store's home and the app home captured when the check
+/// first ran: a Gentle Shell publishing there only after the app home
+/// changed still blocks the delete and keeps the file.
+#[test]
+fn a_delete_final_check_also_checks_the_app_home_it_has_now() {
+    let tmp = TempDir::new("delete-current-app-home");
+    let store = tmp.0.join("store");
+    let path = write_session(
+        &store.join("sessions").join("--w--"),
+        "a.jsonl",
+        &[header("abc", "/w", "2024-12-03T14:00:00.000Z")],
+    );
+    std::fs::create_dir_all(store.join("desktop").join("sessions")).unwrap();
+    let session = read_summary(&path).unwrap();
+    let app_a = tmp.0.join("app-a");
+    let app_b = tmp.0.join("app-b");
+    std::fs::create_dir_all(app_a.join("desktop").join("sessions")).unwrap();
+    let feeds_b = app_b.join("desktop").join("sessions");
+    std::fs::create_dir_all(&feeds_b).unwrap();
+    let home = SessionHome::new(local(&store), &local(&app_a));
+    assert_eq!(delete_blocker(&session, &[], &home, &HERE), None);
+
+    // A live Gentle Shell publishes for it only in the app home now.
+    std::fs::write(
+        feeds_b.join("abc.json"),
+        snapshot_of("abc", std::process::id()),
+    )
+    .unwrap();
+    let app_now = local(&app_b);
+    assert!(matches!(
+        trash_session(&session, &[], &home, Some(&app_now), &HERE),
+        Err(DeleteError::Blocked(DeleteBlocker::Running))
+    ));
+    assert!(path.exists());
+
+    // A snapshot there that can't be read or parsed keeps it too.
+    std::fs::write(feeds_b.join("abc.json"), r#"{"schema":"gentle-shell.desk"#).unwrap();
+    assert!(matches!(
+        trash_session(&session, &[], &home, Some(&app_now), &HERE),
+        Err(DeleteError::Blocked(DeleteBlocker::Unverified))
+    ));
     assert!(path.exists());
 }
 
