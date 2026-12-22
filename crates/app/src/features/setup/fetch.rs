@@ -583,16 +583,107 @@ fn recover_binary(dir: &Path, target: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn copy_acl(original: &fs::File, copy: &fs::File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
+    use windows::Win32::{Foundation::HANDLE, Security as sec};
+    let src = HANDLE(original.as_raw_handle());
+    let dst = HANDLE(copy.as_raw_handle());
+    let mut flags = 0;
+    // SAFETY: live file handles, writable flags and aligned descriptor storage.
+    unsafe {
+        GetVolumeInformationByHandleW(src, None, None, None, Some(&mut flags), None)?;
+        if flags & 8 != 0 {
+            // FILE_PERSISTENT_ACLS. A DACL fits in 64 KiB plus the descriptor header.
+            let mut buf = vec![0u32; 16384 + 5];
+            let sd = sec::PSECURITY_DESCRIPTOR(buf.as_mut_ptr().cast());
+            let size = (buf.len() * 4) as u32;
+            let dacl = sec::DACL_SECURITY_INFORMATION;
+            sec::GetKernelObjectSecurity(src, dacl.0, Some(sd), size, &mut 0)?;
+            sec::SetKernelObjectSecurity(dst, dacl, sd)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+use std::ffi::c_char;
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn fgetxattr(fd: i32, key: *const c_char, buf: *mut u8, len: usize) -> isize;
+    fn fsetxattr(fd: i32, key: *const c_char, buf: *const u8, n: usize, flags: i32) -> i32;
+    fn fremovexattr(fd: i32, key: *const c_char) -> i32;
+}
+
+#[cfg(target_os = "linux")]
+fn copy_acl(original: &fs::File, copy: &fs::File) -> io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    const ENODATA: i32 = 61;
+    let key = c"system.posix_acl_access".as_ptr();
+    let dst = copy.as_raw_fd();
+    let mut buf = vec![0u8; 65536]; // Linux XATTR_SIZE_MAX
+    // SAFETY: live descriptors, static C string and only the bytes returned by fgetxattr.
+    unsafe {
+        let n = fgetxattr(original.as_raw_fd(), key, buf.as_mut_ptr(), buf.len());
+        if n >= 0 {
+            if fsetxattr(dst, key, buf.as_ptr(), n as usize, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            return Ok(());
+        }
+        match io::Error::last_os_error() {
+            err if err.kind() == io::ErrorKind::Unsupported => return Ok(()),
+            err if err.raw_os_error() == Some(ENODATA) => (),
+            err => return Err(err),
+        }
+        // Remove any ACL inherited from the staging directory.
+        if fremovexattr(dst, key) != 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(ENODATA) {
+                return Err(err);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Keep the installed name in place until publication, even on volumes without
 /// hard links. Never follow or truncate an existing backup entry.
 fn backup_binary(target: &Path, backup: &Path) -> io::Result<()> {
     let mut original = fs::File::open(target)?;
     let metadata = original.metadata()?;
-    let mut copy = fs::File::create_new(backup)?;
+    let mut options = fs::File::options();
+    options.read(true).write(true).create_new(true);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::access_mode(&mut options, 0xc0040000); // + WRITE_DAC
+    let mut copy = options.open(backup)?;
     if io::copy(&mut original, &mut copy)? != metadata.len() {
         return Err(io::ErrorKind::InvalidData.into());
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, fchown};
+        let dst = copy.metadata()?;
+        if (dst.uid(), dst.gid()) != (metadata.uid(), metadata.gid()) {
+            fchown(&copy, Some(metadata.uid()), Some(metadata.gid()))?;
+        }
+    }
     copy.set_permissions(metadata.permissions())?;
+    #[cfg(any(windows, target_os = "linux"))]
+    copy_acl(&original, &copy)?;
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd as _;
+        unsafe extern "C" {
+            fn fcopyfile(src: i32, dst: i32, state: *mut std::ffi::c_void, flags: u32) -> i32;
+        }
+        let (src, dst) = (original.as_raw_fd(), copy.as_raw_fd());
+        // SAFETY: live descriptors, default state and COPYFILE_ACL only.
+        if unsafe { fcopyfile(src, dst, std::ptr::null_mut(), 1) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
     copy.sync_all()?;
 
     original.rewind()?;
@@ -1236,6 +1327,58 @@ mod tests {
         assert!(published, "{result:?}");
         assert!(result.is_err());
         assert_eq!(fs::read(&target).unwrap(), b"old");
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn rollback_preserves_explicit_access_grants() {
+        let dir = binary_test_dir("acl");
+        let target = dir.0.join("engram.exe");
+        let found = dir.0.join("download");
+        fs::write(&target, b"old").unwrap();
+        fs::write(&found, b"new").unwrap();
+        #[cfg(windows)]
+        let acl = |grant: bool| {
+            let mut cmd = std::process::Command::new("icacls.exe");
+            cmd.arg(&target);
+            if grant {
+                cmd.args(["/grant", "*S-1-1-0:RX"]);
+            }
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            out.stdout
+        };
+        #[cfg(target_os = "linux")]
+        let acl = |grant: bool| {
+            use std::os::{fd::AsRawFd as _, unix::fs::MetadataExt as _};
+            let file = fs::File::open(&target).unwrap();
+            let fd = file.as_raw_fd();
+            let key = c"system.posix_acl_access".as_ptr();
+            // Version 2: owner rwx, user 12345 rx, group none, mask rx, others none.
+            let entries = [2, 0x70001, !0, 0x50002, 12345, 4, !0, 0x50010, !0, 32, !0];
+            let mut buf = entries.map(u32::to_le_bytes);
+            let len = std::mem::size_of_val(&buf);
+            // SAFETY: live fixture fd, static key and buffer of exactly len bytes.
+            unsafe {
+                if grant {
+                    assert_eq!(fsetxattr(fd, key, buf.as_ptr().cast(), len, 0), 0);
+                }
+                let n = fgetxattr(fd, key, buf.as_mut_ptr().cast(), len);
+                assert_eq!(n, len as isize);
+            }
+            let meta = file.metadata().unwrap();
+            (meta.uid(), meta.gid(), meta.mode(), buf)
+        };
+        acl(true);
+        let before = acl(false);
+        let mut published = false;
+        let result = upgrade_binary(&found, &target, &Words::english(), |path| {
+            published = path == target;
+            !published
+        });
+        assert!(published && result.is_err(), "{result:?}");
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert_eq!(acl(false), before);
     }
 
     #[test]
