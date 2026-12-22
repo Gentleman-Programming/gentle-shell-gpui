@@ -608,6 +608,71 @@ mod host_role {
         cx.update(|cx| super::super::super::machines::route(&saved.fingerprint, &answer, cx));
     }
 
+    /// The host's shared list names this computer by the address the others
+    /// reach it at: here it is this computer again, not another machine
+    /// (#1503). It stays in the list, for the host to keep.
+    #[gpui_kit::test]
+    fn this_computer_in_the_shared_list_is_not_another_machine(cx: &mut TestAppContext) {
+        let scratch = Scratch::new("machines-itself");
+        start(&scratch, cx);
+        let mut links = Vec::new();
+        let mut serve = |saved: Saved, instance: Option<&str>, cx: &mut TestAppContext| {
+            let (connection, received) = recorded();
+            links.push(received);
+            let mut hello = json!({"type": "hello", "version": 1});
+            if let Some(instance) = instance {
+                hello["instance"] = json!(instance);
+            }
+            cx.update(|cx| {
+                super::super::super::serve_machine(saved, connection, &hello, Vec::new(), cx)
+            });
+        };
+        let over_ssh = |name: &str| {
+            Saved::over_ssh(&remote_machines::SshAddress::parse(&format!("me@{name}")).unwrap())
+        };
+        let others = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                let remote = get(cx).unwrap();
+                let names = remote.other_machines().map(|m| m.saved.name.clone());
+                names.collect::<Vec<_>>()
+            })
+        };
+        // Two servers too old to say which run they are aren't the same one.
+        serve(over_ssh("old"), None, cx);
+        serve(over_ssh("itself"), Some("run-1"), cx);
+        serve(over_ssh("studio"), Some("run-2"), cx);
+        assert_eq!(others(cx), ["old", "itself", "studio"]);
+
+        serve(Saved::this_machine(), Some("run-1"), cx);
+        assert_eq!(others(cx), ["old", "studio"]);
+        assert_eq!(cx.update(|cx| get(cx).unwrap().machines().len()), 4);
+    }
+
+    /// Its own tailnet address tells it apart even before that entry connects.
+    #[gpui_kit::test]
+    fn this_computers_tailnet_address_is_not_another_machine(cx: &mut TestAppContext) {
+        let scratch = Scratch::new("machines-own-address");
+        start(&scratch, cx);
+        let own = remote_machines::ServerAddress::parse("tailscale://laptop.net.ts.net:47471")
+            .unwrap()
+            .machine();
+        let (connection, _received) = recorded();
+        let hello = json!({"type": "hello", "version": 1});
+        cx.update(|cx| {
+            super::super::super::serve_machine(own.clone(), connection, &hello, Vec::new(), cx)
+        });
+        let shown =
+            |cx: &mut TestAppContext| cx.update(|cx| get(cx).unwrap().other_machines().count());
+        assert_eq!(shown(cx), 1);
+        let mut hosting = super::super::listening_as(&super::super::on(free_port()), None);
+        hosting.tailnet = Some(pi_rpc::remote::relay::TailnetStatus {
+            address: Some(own.fingerprint.clone()),
+            error: None,
+        });
+        super::super::hear(pi_rpc::remote::relay::hosting(&hosting), cx);
+        assert_eq!(shown(cx), 0);
+    }
+
     #[gpui_kit::test]
     fn windows_first_host_preserves_legacy_promotion_and_transfer(cx: &mut TestAppContext) {
         let scratch = Scratch::new("machines-make-host");

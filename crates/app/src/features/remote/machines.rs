@@ -126,6 +126,9 @@ pub struct Machine {
     /// When its shells' folders were last asked for, and whether one wrote
     /// since ([`follow_shell_folders`]).
     shell_folders: ShellFolders,
+    /// Which run of a server it is, as its last `hello` said: two machines
+    /// with the same one are one server, reached two ways.
+    pub(super) instance: Option<String>,
     /// The system its server runs on, as its `hello` said.
     os: Option<String>,
     first_host_recovery: bool,
@@ -765,6 +768,7 @@ impl Machine {
             terminals_error: None,
             terminal_refresh: 0,
             shell_folders: ShellFolders::default(),
+            instance: None,
             os: None,
             first_host_recovery: false,
             exec: false,
@@ -2033,6 +2037,7 @@ fn attached(
         return execs;
     };
     let close_undo = plain::closes_with_undo(hello);
+    machine.instance = hello["instance"].as_str().map(str::to_string);
     machine.first_host_recovery = plain::supports_first_host_recovery(hello);
     machine.os = plain::server_os(hello).map(str::to_string);
     machine.exec = plain::runs_exec(hello);
@@ -2963,6 +2968,7 @@ fn unreached(saved: Saved, state: State) -> Machine {
         terminals_error: None,
         terminal_refresh: 0,
         shell_folders: ShellFolders::default(),
+        instance: None,
         os: None,
         first_host_recovery: false,
         exec: false,
@@ -3192,6 +3198,7 @@ pub(crate) fn serve_machine(
     let mut machine = unreached(saved, State::Connected);
     machine.connection = Some(Arc::new(connection));
     machine.close_undo = plain::closes_with_undo(hello);
+    machine.instance = hello["instance"].as_str().map(str::to_string);
     machine.terminal_sessions = terminal_capability(&machine.saved, hello);
     machine.first_host_recovery = plain::supports_first_host_recovery(hello);
     machine.os = plain::server_os(hello).map(str::to_string);

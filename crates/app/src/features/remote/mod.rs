@@ -471,6 +471,24 @@ impl Remote {
         &self.machines.list
     }
 
+    /// The machines that list under Machines: every one but this computer,
+    /// whose sessions list under Workspaces. The host's shared list names
+    /// this computer too, by the address the others reach it at, so they and
+    /// the phone find it; here that entry is this computer again.
+    pub fn other_machines(&self) -> impl Iterator<Item = &Machine> {
+        let address = self.tailnet().map(|tailnet| tailnet.address.as_str());
+        let instance = self
+            .machines()
+            .iter()
+            .find(|machine| machine.saved.is_this_machine())
+            .and_then(|machine| machine.instance.as_deref());
+        self.machines().iter().filter(move |machine| {
+            let itself = address == Some(machine.saved.fingerprint.as_str())
+                || instance.is_some() && instance == machine.instance.as_deref();
+            gentle_core::remote_machines::in_machines(&machine.saved) && !itself
+        })
+    }
+
     /// Why the machine list could not be read or saved.
     pub fn machines_error(&self) -> Option<&str> {
         self.machines.error.as_deref()
