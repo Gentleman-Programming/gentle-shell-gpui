@@ -237,12 +237,24 @@ pub fn merge_shared(base: &[Machine], local: &[Machine], host: &[Machine]) -> Ve
     fn find<'a>(list: &'a [Machine], probe: &Machine) -> Option<&'a Machine> {
         list.iter().find(|machine| same_machine(machine, probe))
     }
+    // Whether this computer changed a machine since `before`: its
+    // name, host or port differs, or it is no longer the same machine.
+    // An equivalent fingerprint respelling alone is not a change, so
+    // a host rename is not overwritten by the unchanged local record.
+    fn locally_changed(before: &Machine, ours: &Machine) -> bool {
+        before.name != ours.name
+            || before.host != ours.host
+            || before.port != ours.port
+            || !same_machine(before, ours)
+    }
     let mut merged: Vec<Machine> = host
         .iter()
         .filter_map(|theirs| {
             let before = find(&base, theirs);
             match find(&local, theirs) {
-                Some(ours) if before != Some(ours) => Some(ours.clone()),
+                Some(ours) if before.is_none_or(|before| locally_changed(before, ours)) => {
+                    Some(ours.clone())
+                }
                 Some(_) => Some(theirs.clone()),
                 None if before.is_some() => None,
                 None => Some(theirs.clone()),
@@ -485,6 +497,13 @@ pub fn parse(text: &str) -> Result<Vec<Machine>, String> {
     Ok(deduped(list))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Identity {
+    Ssh(String),
+    Tailnet(String),
+    Opaque(String),
+}
+
 /// What tells the machine with `fingerprint` apart from every other:
 /// its fingerprint as an address parses, when it is one. An ssh
 /// destination is compared exactly as typed — ssh may read it as a
@@ -493,9 +512,12 @@ pub fn parse(text: &str) -> Result<Vec<Machine>, String> {
 /// ssh's config, not port 22) and an IPv6 host bracketed, so a bare
 /// `fd00::1:2222` is not the host-and-port `[fd00::1]:2222`. A tailnet
 /// address parses to one form (host lowercased, port always said).
-/// Anything else is its fingerprint exact. `None` when it has none, so
-/// such machines are never merged together.
-fn identity_of(fingerprint: &str) -> Option<String> {
+/// Anything else is its fingerprint exact. The parsed forms are tagged
+/// apart from the exact fallback, so a generated key (an omitted ssh
+/// port reads `ssh://box:-`) never collides with an unparseable
+/// fingerprint that spells it. `None` when it has none, so such
+/// machines are never merged together.
+fn identity_of(fingerprint: &str) -> Option<Identity> {
     if fingerprint.is_empty() {
         return None;
     }
@@ -511,15 +533,15 @@ fn identity_of(fingerprint: &str) -> Option<String> {
             let port = ssh
                 .port
                 .map_or_else(|| "-".to_string(), |port| port.to_string());
-            return Some(format!("{SSH_SCHEME}{user}{host}:{port}"));
+            return Some(Identity::Ssh(format!("{SSH_SCHEME}{user}{host}:{port}")));
         }
     }
     if fingerprint.starts_with(TAILNET_SCHEME) {
         if let Ok(tailnet) = TailnetAddress::parse(fingerprint) {
-            return Some(tailnet.to_url());
+            return Some(Identity::Tailnet(tailnet.to_url()));
         }
     }
-    Some(fingerprint.to_string())
+    Some(Identity::Opaque(fingerprint.to_string()))
 }
 
 /// Whether two fingerprint strings name the same machine: the same
@@ -542,7 +564,7 @@ pub fn same_machine(a: &Machine, b: &Machine) -> bool {
 /// spelled as saved — no fingerprint is rewritten, so references to it
 /// (the saved host above all) stay valid.
 fn deduped(list: Vec<Machine>) -> Vec<Machine> {
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: Vec<Identity> = Vec::new();
     let mut machines = Vec::new();
     for machine in list {
         match identity_of(&machine.fingerprint) {
@@ -1073,6 +1095,58 @@ mod tests {
             &local,
             &machine("x", "devbox", "tailscale://other")
         ));
+    }
+
+    #[test]
+    fn a_respelling_is_not_a_local_merge_edit() {
+        // Base and host spell the tailnet machine with its default
+        // port; local spells it without, changing nothing else. That
+        // respelling is not a local edit: the host's rename wins, it is
+        // not overwritten by the unchanged local name.
+        let base = machine("devbox", "devbox", "tailscale://devbox:47471");
+        let local = machine("devbox", "devbox", "tailscale://devbox");
+        let host = machine("renamed", "devbox", "tailscale://devbox:47471");
+        assert_eq!(
+            merge_shared(&[base.clone()], &[local.clone()], &[host.clone()]),
+            [host]
+        );
+        // A genuine local rename still wins over the host's, respelling
+        // or not.
+        let mine = machine("mine", "devbox", "tailscale://devbox");
+        let theirs = machine("theirs", "devbox", "tailscale://devbox:47471");
+        assert_eq!(merge_shared(&[base], &[mine.clone()], &[theirs]), [mine]);
+    }
+
+    #[test]
+    fn a_parsed_identity_never_matches_an_opaque_fingerprint_spelling_it() {
+        // `ssh://box` (no port) identities as `ssh://box:-`, but that
+        // string itself is an unparseable fingerprint (a `-` port): the
+        // two records are distinct machines, in either order.
+        assert!(!same_fingerprint("ssh://box", "ssh://box:-"));
+        for (text, names) in [
+            (
+                concat!(
+                    "[{\"name\":\"a\",\"host\":\"box\",\"port\":22,",
+                    "\"fingerprint\":\"ssh://box\"},",
+                    "{\"name\":\"b\",\"host\":\"box\",\"port\":22,",
+                    "\"fingerprint\":\"ssh://box:-\"}]"
+                ),
+                ["a", "b"],
+            ),
+            (
+                concat!(
+                    "[{\"name\":\"b\",\"host\":\"box\",\"port\":22,",
+                    "\"fingerprint\":\"ssh://box:-\"},",
+                    "{\"name\":\"a\",\"host\":\"box\",\"port\":22,",
+                    "\"fingerprint\":\"ssh://box\"}]"
+                ),
+                ["b", "a"],
+            ),
+        ] {
+            let list = parse(text).unwrap();
+            let loaded: Vec<_> = list.iter().map(|machine| machine.name.as_str()).collect();
+            assert_eq!(loaded, names, "{text}");
+        }
     }
 
     #[test]

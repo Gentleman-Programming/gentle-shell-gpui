@@ -12,7 +12,7 @@ use gpui_kit::TestAppContext;
 use pi_rpc::remote::{CODE_LIFETIME, Connection, Host, Identity, Listener, PairingLink};
 use serde_json::json;
 
-use super::super::{MachineState, Remote, add_machine, get, remove_machine, rename_machine};
+use super::super::{MachineState, Remote, add_machine, adopt, get, remove_machine, rename_machine};
 use super::{Scratch, free_port};
 
 /// Another machine hosting, with its own identity and devices.
@@ -428,6 +428,58 @@ fn renaming_a_machine_saves_its_new_name(cx: &mut TestAppContext) {
     );
     cx.update(|cx| assert_eq!(get(cx).unwrap().machines()[0].saved.name, "Studio"));
     assert_eq!(saved(&scratch)[0].name, "Studio");
+}
+
+#[gpui_kit::test]
+fn a_host_respelling_keeps_the_live_machine_editable(cx: &mut TestAppContext) {
+    // The host last heard spelled the machine with its default port
+    // (the shared base); this computer saved it without. The host now
+    // sends the port spelling again, renamed: the merge saves that
+    // spelling, while the live entry keeps the spelling its follow
+    // task captured for event routing. The host's rename shows live,
+    // and Rename/Remove called with the live spelling still find the
+    // saved record.
+    let scratch = Scratch::new("machines-respelled");
+    std::fs::create_dir_all(scratch.0.join("remote")).unwrap();
+    let ours = "tailscale://devbox";
+    let theirs = "tailscale://devbox:47471";
+    let saved_as = |fingerprint: &str, name: &str| {
+        format!(
+            "[{{\"name\":\"{name}\",\"host\":\"devbox\",\"port\":47471,\"fingerprint\":\"{fingerprint}\"}}]"
+        )
+    };
+    std::fs::write(
+        scratch.0.join("remote/machines.json"),
+        saved_as(ours, "devbox"),
+    )
+    .unwrap();
+    std::fs::write(
+        scratch.0.join("remote/machines-shared.json"),
+        saved_as(theirs, "devbox"),
+    )
+    .unwrap();
+    start(&scratch, cx);
+    let heard = remote_machines::parse(&saved_as(theirs, "renamed")).unwrap();
+    cx.update(|cx| adopt(heard, cx));
+    cx.update(|cx| {
+        let machines = get(cx).unwrap().machines();
+        assert_eq!(machines.len(), 1);
+        assert_eq!(machines[0].saved.name, "renamed");
+        assert_eq!(machines[0].saved.fingerprint, ours);
+    });
+    assert_eq!(saved(&scratch)[0].fingerprint, theirs);
+    assert_eq!(saved(&scratch)[0].name, "renamed");
+
+    cx.update(|cx| rename_machine(ours, "mine", cx)).unwrap();
+    assert_eq!(saved(&scratch)[0].name, "mine");
+    assert_eq!(
+        cx.update(|cx| get(cx).unwrap().machines()[0].saved.name.clone()),
+        "mine"
+    );
+
+    cx.update(|cx| remove_machine(ours, cx));
+    assert!(saved(&scratch).is_empty());
+    cx.update(|cx| assert!(get(cx).unwrap().machines().is_empty()));
 }
 
 #[gpui_kit::test]
