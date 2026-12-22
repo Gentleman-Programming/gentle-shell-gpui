@@ -9298,6 +9298,9 @@ fn hibernating_or_waking_cancels_the_pane_requests_of_the_agent_before() {
         json!({"type": "pane_cancel", "id": id})
     );
     assert_eq!(outcome(woken.wait_with_output().unwrap()), restarted);
+    // The cancel goes out as the wake begins; the new agent's answer
+    // proves it started before it is counted.
+    assert_eq!(next(&app, "response")["id"], "e2");
     assert_eq!(agents_started(&scratch).len(), 2);
 }
 
