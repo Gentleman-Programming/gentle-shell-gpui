@@ -237,7 +237,7 @@ impl Workspace {
         }
     }
 
-    fn start_leader(
+    pub(super) fn start_leader(
         &mut self,
         key: &Keystroke,
         window: &mut Window,
