@@ -99,7 +99,7 @@ Files can't enforce these; an admin of `Gentleman-Programming/gentle-shell-gpui`
 
 - Restrict deletions; block force pushes.
 - Require a pull request before merging: 1 approval, **Require review from Code Owners**, **Dismiss stale pull request approvals when new commits are pushed**, **Require approval of the most recent reviewable push**, require conversation resolution.
-- Require status checks to pass: `cargo-deny`, `dependency-review`, `workflows`, `risk-report`, and CI's `test (macos-latest)`, `test (ubuntu-latest)`, `test (windows-latest)`. CI skips PRs that only touch Markdown or `packaging/icons/` (`paths-ignore`), which leaves its required checks pending: such a PR needs a maintainer bypass, or drop the CI checks from the list.
+- Require status checks to pass: `cargo-deny`, `dependency-review`, `workflows`, `risk-report`, and CI's `test (macos-latest)`, `test (ubuntu-latest)`, `test (windows-latest)`. CI's three checks always report: a PR that affects no crate passes them without building anything.
 - Bypass list: empty, or only the release maintainers.
 
 **Settings → Rules → Rulesets → New tag ruleset** (target: `v*`): restrict creations, updates and deletions; bypass only the people who publish releases. A `v*` tag publishes binaries that every installed app updates to.
