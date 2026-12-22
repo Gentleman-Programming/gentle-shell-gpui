@@ -151,7 +151,15 @@ impl Workspace {
         let leaves = self.spaces[space].tabs[index].leaves();
         let unsaved = self.unsaved_titles(leaves.clone(), cx);
         let busy = self.busy_titles(leaves, cx);
-        self.close_tab_after_checks(space, index, unsaved, busy, window, cx);
+        let checks = super::panes::CloseChecks { unsaved, busy };
+        self.close_tab_after_checks(
+            space,
+            index,
+            super::panes::AfterClose::Person,
+            checks,
+            window,
+            cx,
+        );
     }
 
     /// "Close “<tab>”?" over the workspace: leave the agent running on its

@@ -34,9 +34,10 @@ impl SessionView {
             return ReadSupport::Legacy;
         }
         match self.backend.status {
-            BackendStatus::Failed(_) | BackendStatus::FolderMissing | BackendStatus::Exited(_) => {
-                ReadSupport::Legacy
-            }
+            BackendStatus::Failed(_)
+            | BackendStatus::FolderMissing
+            | BackendStatus::Exited(_)
+            | BackendStatus::Closed => ReadSupport::Legacy,
             BackendStatus::Starting | BackendStatus::Ready(_) => self.desktop.reads_support(method),
         }
     }

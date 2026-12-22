@@ -2112,6 +2112,69 @@ mod remote_session {
         assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == SNAPSHOT));
         assert!(rx.try_recv().is_err());
     }
+
+    /// A session a client closed on purpose (its own window's sidebar, or
+    /// another client like the phone) ends the tab as closed: no reattach,
+    /// whose refused answer is the "no such session" failure card, and no
+    /// exit code or stderr, which would be the stopped card.
+    #[test]
+    fn a_closed_detach_after_the_snapshot_ends_the_tab_as_closed() {
+        let temp = TempDir::new("session-closed-after-snapshot");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, rx) = RemoteSession::new("s");
+        tab.attach(Arc::new(client));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        snapshot(&tab);
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == SNAPSHOT));
+        tab.deliver(&relay::detached("s", "the session was closed"));
+        assert!(!tab.following());
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == "remote_closed"));
+        assert!(rx.try_recv().is_err());
+        // Nothing was asked of a session that is gone: no attach, no detach.
+        assert!(first_within(served.incoming(), Duration::from_millis(200)).is_none());
+        // The host's answer to an attach that never went out changes nothing.
+        tab.deliver(&relay::error(
+            &relay::attach("s"),
+            "there is no such session",
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// Closed before its first snapshot (the tab opened while the close was
+    /// in flight): it ends as closed too, rather than staying on the
+    /// reconnecting state forever.
+    #[test]
+    fn a_closed_detach_before_the_snapshot_ends_the_tab_as_closed() {
+        let temp = TempDir::new("session-closed-before-snapshot");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, rx) = RemoteSession::new("s");
+        tab.attach(Arc::new(client));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        tab.deliver(&relay::detached("s", "the session was closed"));
+        assert!(!tab.following());
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == "remote_closed"));
+        assert!(rx.try_recv().is_err());
+        assert!(first_within(served.incoming(), Duration::from_millis(200)).is_none());
+    }
+
+    /// A reason this version doesn't know still goes the old way: after a
+    /// snapshot it attaches again, and before one it waits for the next
+    /// snapshot, so an older client degrades instead of breaking.
+    #[test]
+    fn an_unknown_detach_reason_still_reattaches_after_the_snapshot() {
+        let temp = TempDir::new("session-unknown-detach");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, rx) = RemoteSession::new("s");
+        tab.attach(Arc::new(client));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        snapshot(&tab);
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == SNAPSHOT));
+        tab.deliver(&relay::detached("s", "the session's agent hibernated"));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        assert!(tab.following());
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == RECONNECTING));
+        assert!(rx.try_recv().is_err());
+    }
 }
 
 /// How long after `start` the wire stays alive, up to `cap`.

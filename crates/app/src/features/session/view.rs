@@ -370,6 +370,7 @@ impl SessionView {
                 BackendStatus::Failed(_) => 2,
                 BackendStatus::FolderMissing => 4,
                 BackendStatus::Exited(_) => 3,
+                BackendStatus::Closed => 6,
             },
         };
         self.list
@@ -1207,6 +1208,18 @@ impl SessionView {
         ))
     }
 
+    /// The closed card's title and body: the session ended because a client
+    /// closed it on purpose, so the tab says that rather than showing the
+    /// stopped card and a restart no one asked for.
+    pub(super) fn closed_card_text(&self, cx: &App) -> Option<(String, String)> {
+        matches!(self.backend.status, BackendStatus::Closed).then(|| {
+            (
+                language::text(cx, "session.view.closed"),
+                language::text(cx, "session.view.closed_body"),
+            )
+        })
+    }
+
     fn render_backend_state(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         // A backend that couldn't start is tried again; one that stopped is
         // restarted on the tab's conversation.
@@ -1253,6 +1266,7 @@ impl SessionView {
                 error.clone(),
             ),
             BackendStatus::Exited(_) => self.stopped_card_text(cx).expect("the backend is Exited"),
+            BackendStatus::Closed => return Some(self.render_closed(cx)),
         };
         Some(
             ui::card()
@@ -1297,6 +1311,45 @@ impl SessionView {
                 )
                 .into_any_element(),
         )
+    }
+
+    /// A session a client closed on purpose: a neutral card saying so, with
+    /// the failure tone and the restart of a stopped agent left out — it
+    /// ended as asked, and there is nothing of it left to start again.
+    fn render_closed(&self, cx: &App) -> AnyElement {
+        let (title, body) = self.closed_card_text(cx).expect("the backend is Closed");
+        ui::card()
+            .mt_6()
+            .mx_auto()
+            .w_full()
+            .max_w(rems(560. / 16.))
+            .p_4()
+            .gap_3()
+            .debug_selector(|| "session-closed".into())
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Icon::new(IconName::CircleStop)
+                            .small()
+                            .text_color(ui::muted()),
+                    )
+                    .child(
+                        div()
+                            .text_size(rems(14. / 16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ui::fg())
+                            .child(title),
+                    ),
+            )
+            .child(
+                ui::well_box()
+                    .p_3()
+                    .text_color(ui::muted())
+                    .whitespace_normal()
+                    .child(body),
+            )
+            .into_any_element()
     }
 
     /// The tab's folder is gone: says so, naming it, and offers what the
