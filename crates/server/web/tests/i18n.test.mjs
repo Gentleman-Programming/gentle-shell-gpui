@@ -70,6 +70,9 @@ test('known server-made messages read in the phone\'s language; any other is sho
   assert.equal(serverError('no such API'), 'El anfitrión no tiene nada ahí. Recarga la página.');
   assert.equal(serverError('mac is not reachable'), 'mac no está disponible.');
   assert.equal(serverError('get_config is not offered to the phone'), 'get_config no se ofrece al teléfono.');
+  assert.equal(serverError('that session is working or waiting for an answer; try again once it finishes'), 'Esta sesión sigue trabajando o espera tu respuesta. Inténtalo de nuevo cuando termine.');
+  assert.equal(serverError("that machine's server is too old to restart a session only while it is idle; update it"), 'El servidor de esa máquina es muy antiguo para esto. Actualízalo.');
+  assert.equal(serverError('its machine did not say its folder and conversation, so it was not restarted'), 'La máquina no indicó la carpeta y la conversación de la sesión, así que no se reinició.');
   assert.equal(serverError('the agent exited with code 137'), 'el agente terminó con el código 137');
   assert.equal(serverError('the provider is overloaded'), 'the provider is overloaded');
   assert.equal(serverError(undefined), '');
