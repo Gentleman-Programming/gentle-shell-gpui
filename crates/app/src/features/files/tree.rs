@@ -3781,7 +3781,7 @@ mod remote_tests {
         cx.run_until_parked();
         let notified = Rc::new(std::cell::Cell::new(0usize));
         let seen = notified.clone();
-        let _observer = cx.update(|cx| cx.observe(&tree, move |_, _| seen.set(seen.get() + 1)));
+        let _observer = cx.update(|_, cx| cx.observe(&tree, move |_, _| seen.set(seen.get() + 1)));
         // docs/old.txt -> docs, with the root listing unchanged.
         tree.update(cx, |tree, cx| tree.reload_listings(cx));
         cx.run_until_parked();
