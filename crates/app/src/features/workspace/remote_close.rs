@@ -113,6 +113,10 @@ impl Workspace {
     /// Apply `answer` to the agents of `panes` still in the tab: leave them
     /// running there, or end them there. Only for a close that goes ahead:
     /// the agent keeps what is set here.
+    ///
+    /// A pane that starts needing an answer while "Close anyway?" is open is
+    /// not in `panes`: nobody was asked about its agent, so it is left
+    /// running there, even when the answer was End.
     pub(super) fn settle_remote_close(
         &mut self,
         space: usize,
