@@ -323,7 +323,14 @@ A chip over the composer, with a Gentle Shell newer than 4.8.0: the files the ag
 
 ### Sounds — Gentle Shell's tones, when you want them
 
-App tabs follow Gentle Shell's `notifications.json` (the file `/gentle:customize` edits in the terminal; Configuration › Notifications). Off by default. When on, a finished turn, a question for you, or context ≥ 90% plays Gentle Shell's tones (macOS `afplay`, Windows PowerShell `SoundPlayer`, Linux `paplay` / `pw-play` / `aplay` when installed, otherwise silent) and bounces the Dock or flashes the taskbar while the app is in the background.
+App tabs follow Gentle Shell's `notifications.json` (the file `/gentle:customize` edits in the terminal; Configuration › Notifications). Off by default. When on, a finished turn (see below), a question for you, or context ≥ 90% plays Gentle Shell's tones (macOS `afplay`, Windows PowerShell `SoundPlayer`, Linux `paplay` / `pw-play` / `aplay` when installed, otherwise silent) and bounces the Dock or flashes the taskbar while the app is in the background.
+
+A finished turn is told once the session has stayed idle for 10 s, so an agent that a subagent, a background job or a reminder wakes right away isn't announced early:
+
+- **Tabs on a server's session** (every local tab, and tabs of other machines) go by what that server lists the session as doing, background work included. Working again, waiting, an error, closing or sleeping cancels it. If it was working or an end was waiting when the connection dropped, the list after reconnecting decides: idle, it is told 10 s later; still working, nothing.
+- **Tabs whose agent the app runs itself** (WSL, containers), or whose server doesn't list what sessions do, go by the tab's own events and its running background agents and jobs.
+- **Never told:** a turn the tab saw you stop, a run a server restart interrupted, and the end of a conversation you replaced from this tab.
+- **Known limits:** a turn that both starts and ends while disconnected may be missed when the server doesn't number its sessions' activity, or when it follows a turn you stopped; the latter also when it ends just as the connection returns. If the connection drops before the tab sees your stop take effect, the stopped turn may be told. On a server that doesn't list what sessions do, a turn that ends while disconnected may be missed.
 
 <p align="right"><a href="#top">Back to top ↑</a></p>
 

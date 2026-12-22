@@ -1213,6 +1213,12 @@ impl SessionView {
             }
         }
         self.transcript.running = snapshot["state"]["isStreaming"].as_bool() == Some(true);
+        if self.transcript.running {
+            self.activity.turn_end.cancel();
+            // Its start may have gone by unseen. A stop heard here was of an
+            // earlier turn: a stopped one had ended before this was read.
+            self.activity.remote_turn.started();
+        }
         self.refresh_models(cx);
         self.refresh_thinking_levels(cx);
         self.refresh_commands(cx);
@@ -1649,7 +1655,7 @@ impl SessionView {
             if let Some(data) = this.report(result)
                 && data["cancelled"] != true
             {
-                this.reset_conversation();
+                this.replace_conversation();
                 this.reset_desktop_channel();
                 this.refresh_state(cx);
                 this.refresh_git(cx);
@@ -1680,7 +1686,7 @@ impl SessionView {
                 this.backend.pending_session = None;
             }
             if switched {
-                this.reset_conversation();
+                this.replace_conversation();
                 this.session_file = Some(path);
                 this.reset_desktop_channel();
                 this.refresh_state(cx);
