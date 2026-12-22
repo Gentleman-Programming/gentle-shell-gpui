@@ -60,6 +60,8 @@ pub(crate) mod last_tab;
 mod layout;
 mod leader;
 mod menu;
+#[cfg(test)]
+mod menu_pin_tests;
 mod overlays;
 mod panes;
 mod persistence;
