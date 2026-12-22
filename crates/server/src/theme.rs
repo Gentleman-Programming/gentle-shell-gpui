@@ -23,15 +23,15 @@ use crate::scene::{self, Scene};
 
 type Theme = gentle_core::theme::Theme<Scene>;
 
-/// The app's data folder, as `crates/app/src/shared/data_dir.rs` resolves it:
-/// `GENTLE_SHELL_GPUI_DATA_DIR` when set (an isolated copy beside the
-/// installed one), else the system's `<data dir>/gentle-shell-gpui`.
+/// The app's data folder, as `crates/app/src/shared/data_dir.rs` resolves
+/// it: the one rule both share, `gentle_core::data_dir::resolve`
+/// (`GENTLE_SHELL_GPUI_DATA_DIR` when set, else the system's
+/// `<data dir>/gentle-shell-gpui`).
 fn app_data_dir() -> Option<PathBuf> {
-    const OVERRIDE: &str = "GENTLE_SHELL_GPUI_DATA_DIR";
-    match std::env::var_os(OVERRIDE) {
-        Some(dir) if !dir.is_empty() => Some(PathBuf::from(dir)),
-        _ => dirs::data_dir().map(|dir| dir.join("gentle-shell-gpui")),
-    }
+    gentle_core::data_dir::resolve(
+        std::env::var_os(gentle_core::data_dir::OVERRIDE).as_deref(),
+        dirs::data_dir(),
+    )
 }
 
 /// The `theme` choice in the settings file at `path`; every failure
