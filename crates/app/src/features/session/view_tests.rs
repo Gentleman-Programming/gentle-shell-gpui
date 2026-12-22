@@ -9,7 +9,7 @@ mod sleep;
 mod voice;
 
 // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gentle_core::commands::Screen;
@@ -8688,6 +8688,77 @@ fn restarting_a_tab_clears_the_previous_runs_stderr(cx: &mut TestAppContext) {
         .expect("the card is drawn");
     assert_eq!(body, "Exit code 3.\n");
     assert!(!body.contains("run line"), "{body}");
+}
+
+/// A session a client closed on purpose — this window's sidebar ×, or
+/// another client like the phone — ends the tab as closed and tells the
+/// workspace, so its tab goes and the workspace moves on; no stopped card,
+/// no "there is no such session" and nothing to restart. A genuine stop is
+/// not this: its stopped card and restart stay.
+#[gpui::test]
+fn a_closed_session_ends_the_tab_as_closed(cx: &mut TestAppContext) {
+    use pi_rpc::Incoming;
+
+    let (view, cx) = tab(cx);
+    cx.update(|_, cx| {
+        cx.set_global(super::InertTestBackend(Default::default()));
+    });
+    let told_closed = Rc::new(Cell::new(false));
+    let heard = told_closed.clone();
+    let _subscription = cx.update(|_, cx| {
+        cx.subscribe(&view, move |_, event: &super::SessionEvent, _| {
+            if matches!(event, super::SessionEvent::Closed) {
+                heard.set(true);
+            }
+        })
+    });
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            [
+                Incoming::Event(json!({ "type": "agent_start" })),
+                Incoming::Event(json!({ "type": pi_rpc::remote::CLOSED })),
+            ],
+            window,
+            cx,
+        );
+    });
+    assert!(
+        told_closed.get(),
+        "the workspace is told the session closed, so its tab can go"
+    );
+    view.read_with(cx, |view, cx| {
+        assert!(matches!(
+            view.backend.status,
+            super::state::BackendStatus::Closed
+        ));
+        assert!(
+            view.stopped_card_text(cx).is_none(),
+            "a closed session is not the stopped card"
+        );
+        assert!(
+            !view.transcript.running,
+            "the closed session's turn is over"
+        );
+    });
+    // Nothing is offered to restart a closed session: the action leaves it
+    // closed rather than starting an agent nobody asked for.
+    view.update_in(cx, |view, window, cx| view.restart_stopped(window, cx));
+    view.read_with(cx, |view, _| {
+        assert!(matches!(
+            view.backend.status,
+            super::state::BackendStatus::Closed
+        ));
+    });
+    // Its agent stopping on its own is not a close: the stopped card, its
+    // exit code and the restart stay as they were.
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch([Incoming::Exited(Some(7))], window, cx);
+    });
+    let (title, body) = view
+        .read_with(cx, |view, cx| view.stopped_card_text(cx))
+        .expect("a genuine stop still shows the stopped card");
+    assert_eq!(title, "gentle-shell stopped");
+    assert_eq!(body, "Exit code 7.\n");
 }
 
 /// A snapshot onto a tab that already shows its conversation (a remote tab

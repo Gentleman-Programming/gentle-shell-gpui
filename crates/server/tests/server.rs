@@ -5580,6 +5580,54 @@ fn a_session_closed_with_undo_runs_hidden_until_attached_again_or_its_time_ends(
     );
 }
 
+/// A client that closes a running session on purpose — the sidebar × in
+/// its own window, or another client like the phone — tells every follower
+/// the session was closed: an expected end, with no exit details, so a tab
+/// stops there instead of attaching again to a session that is gone and
+/// taking the refusal as a failed agent.
+#[test]
+fn closing_a_running_session_tells_its_followers_it_was_closed() {
+    let scratch = Scratch::new("closed-followers");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let cwd = project.to_str().unwrap();
+    let follower = scratch.client();
+    let closer = scratch.client();
+    // The closer watches it too, as the phone does while it closes.
+    let session = {
+        closer.send(&relay::open("o1", cwd)).unwrap();
+        let session = next(&closer, "opened")["session"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        for client in [&follower, &closer] {
+            client.send(&relay::attach(&session)).unwrap();
+            next(client, "snapshot");
+        }
+        session
+    };
+
+    // A close with no undo window: its agent stops now.
+    closer.send(&relay::close(&session)).unwrap();
+    for (who, client) in [("follower", &follower), ("closer", &closer)] {
+        let detached = next(client, "detached");
+        assert_eq!(detached["session"], session.as_str(), "{who}: {detached}");
+        assert_eq!(
+            detached["reason"],
+            relay::SESSION_CLOSED,
+            "{who}: {detached}"
+        );
+        assert!(detached.get("exitCode").is_none(), "{who}: {detached}");
+        assert!(detached.get("stderr").is_none(), "{who}: {detached}");
+    }
+
+    // It leaves the list, and what is gone is still refused as gone: the
+    // close itself never leaned on that refusal.
+    listed_where(&closer, |l| l["sessions"] == json!([]));
+    let later = scratch.client();
+    later.send(&relay::attach(&session)).unwrap();
+    assert_eq!(next(&later, "error")["message"], "there is no such session");
+}
+
 #[test]
 fn an_attach_or_a_restart_within_the_undo_window_keeps_the_agent_past_its_end() {
     let scratch = Scratch::new("kept");
@@ -6465,16 +6513,15 @@ fn rpc_speaks_pi_rpc_for_one_session_as_one_more_attachment() {
     let (status, said) = bridge.wait();
     assert!(status.success(), "{status}: {said}");
 
-    // A session that ends ends its bridge, which says so.
+    // A session a client closed on purpose ends its bridge, which says so:
+    // the session was closed, not that some agent stopped failing.
     let bridge = Bridge::start(&scratch, &session);
     assert_eq!(bridge.next()["id"], "q2");
     first.send(&relay::close(&session)).unwrap();
     let (status, said) = bridge.wait();
     assert!(!status.success());
     assert!(
-        said.contains(&format!(
-            "session {session} ended: the session's agent stopped"
-        )),
+        said.contains(&format!("session {session} ended: the session was closed")),
         "{said}"
     );
 }

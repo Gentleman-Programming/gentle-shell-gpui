@@ -1048,6 +1048,8 @@
   "session.view.click_to_collapse": "Click to collapse",
   "session.view.click_to_expand": "Click to expand",
   "session.view.close_tab": "Close tab",
+  "session.view.closed": "Session closed",
+  "session.view.closed_body": "This session was closed on purpose, so its agent isn't running any more.",
   "session.view.copied": "Copied to the clipboard.",
   "session.view.copy": "Copy",
   "session.view.copy_answer": "Copy answer",

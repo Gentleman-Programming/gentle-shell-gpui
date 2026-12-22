@@ -3,6 +3,28 @@
 use super::*;
 use crate::shared::language;
 
+/// What a tab close must settle first: edits not saved and agents at work.
+pub(super) struct CloseChecks {
+    pub(super) unsaved: Vec<SharedString>,
+    pub(super) busy: Vec<SharedString>,
+}
+
+/// Why a tab is closing, for where the shown workspace lands once it goes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AfterClose {
+    /// Any other close (⌘W, a menu, a pane's own ×): the tab shown before
+    /// it comes back, else its neighbour, and a last tab asks what the
+    /// setting says.
+    Person,
+    /// The × on a sidebar row: the next open session in the sidebar's
+    /// order, else the one just above it.
+    Sidebar,
+    /// The session the tab showed closed on purpose: as [`Self::Sidebar`],
+    /// with nothing to reopen and no question about the workspace — its
+    /// empty state is what is left.
+    Session,
+}
+
 impl Workspace {
     /// Puts a freshly built file, diff or history pane in the current tab: it
     /// replaces a pane of the same kind without unsaved changes, else splits
@@ -326,6 +348,7 @@ impl Workspace {
             SessionEvent::OpenProviders => self.open_providers(window, cx),
             // A double Ctrl+C on the idle agent closes its pane as ⌘W does.
             SessionEvent::CloseRequested => self.close_pane(id, window, cx),
+            SessionEvent::Closed => self.close_closed_session(id, window, cx),
             SessionEvent::Reveal => self.reveal_pane(id, window, cx),
             SessionEvent::NewInWorkspace => {
                 let root = self
@@ -666,7 +689,14 @@ impl Workspace {
                                     .map(|index| (space, index))
                             })
                         {
-                            this.close_panes_now_in_tab(space, index, &[id], window, cx);
+                            this.close_panes_now_in_tab(
+                                space,
+                                index,
+                                &[id],
+                                AfterClose::Person,
+                                window,
+                                cx,
+                            );
                         }
                     }
                     TerminalEvent::TitleChanged => {
@@ -1844,7 +1874,7 @@ impl Workspace {
         if self.spaces[space].tabs[index].state.len() == 1 {
             self.close_tab_now(index, window, cx);
         } else {
-            self.close_panes_now_in_tab(space, index, &[pane], window, cx);
+            self.close_panes_now_in_tab(space, index, &[pane], AfterClose::Person, window, cx);
         }
     }
 
@@ -1853,11 +1883,12 @@ impl Workspace {
         space: usize,
         index: usize,
         panes: &[PaneId],
+        after: AfterClose,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if panes.len() == self.spaces[space].tabs[index].state.len() {
-            self.close_tab_now_in_space(space, index, window, cx);
+            self.close_tab_now_in_space(space, index, after, window, cx);
             return;
         }
         self.remember_close(space, index, panes, cx);
@@ -1874,10 +1905,21 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The open session that follows tab `closed` in the workspace's sidebar
+    /// order, else the one just above it, else `None` (it was the only one).
+    fn sidebar_tab_after(&self, space: usize, closed: usize, cx: &App) -> Option<usize> {
+        let ids: Vec<usize> = self
+            .tab_display_order(space, cx)
+            .into_iter()
+            .filter_map(|i| self.spaces.get(space)?.tabs.get(i).map(|tab| tab.id))
+            .collect();
+        gentle_core::workspaces::tab_after_close(&ids, closed)
+    }
+
     /// Close tab `index`, asking first when any of its panes holds unsaved
     /// edits or an agent at work.
     pub(super) fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_tab_in_space(self.current, index, window, cx);
+        self.close_tab_in_space(self.current, index, AfterClose::Person, window, cx);
     }
 
     /// Close a tab from a sidebar row or menu, resolving its current index
@@ -1896,7 +1938,7 @@ impl Workspace {
                 .map(|index| (space, index))
         });
         if let Some((space, index)) = target {
-            self.close_tab_in_space(space, index, window, cx);
+            self.close_tab_in_space(space, index, AfterClose::Sidebar, window, cx);
         }
     }
 
@@ -1906,6 +1948,7 @@ impl Workspace {
         &mut self,
         space: usize,
         index: usize,
+        after: AfterClose,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1913,16 +1956,17 @@ impl Workspace {
             return;
         };
         if !tab.is_built() {
-            self.close_unbuilt_tab(space, index, window, cx);
+            self.close_unbuilt_tab(space, index, after, window, cx);
             return;
         }
-        if self.ask_remote_close(space, index, window, cx) {
+        if self.ask_remote_close(space, index, after, window, cx) {
             return;
         }
         let leaves = self.spaces[space].tabs[index].leaves();
         let unsaved = self.unsaved_titles(leaves.clone(), cx);
         let busy = self.busy_titles(leaves, cx);
-        self.close_tab_after_checks(space, index, unsaved, busy, window, cx);
+        let checks = CloseChecks { unsaved, busy };
+        self.close_tab_after_checks(space, index, after, checks, window, cx);
     }
 
     /// Close tab `index` once its unsaved files and busy agents were settled:
@@ -1931,13 +1975,13 @@ impl Workspace {
         &mut self,
         space: usize,
         index: usize,
-        unsaved: Vec<SharedString>,
-        busy: Vec<SharedString>,
+        after: AfterClose,
+        CloseChecks { unsaved, busy }: CloseChecks,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if unsaved.is_empty() && busy.is_empty() {
-            self.request_tab_close(space, index, window, cx);
+            self.request_tab_close(space, index, after, window, cx);
             return;
         }
         let Some(id) = self
@@ -1955,7 +1999,7 @@ impl Workspace {
                 .get(space)
                 .and_then(|s| s.tabs.iter().position(|t| t.id == id));
             if let Some(index) = index {
-                this.request_tab_close(space, index, window, cx);
+                this.request_tab_close(space, index, after, window, cx);
             }
         };
         self.confirm_close(unsaved, busy, window, cx, then);
@@ -1965,13 +2009,14 @@ impl Workspace {
         &mut self,
         space: usize,
         index: usize,
+        after: AfterClose,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let mut panes = self.spaces[space].tabs[index].leaves();
         panes.retain(|pane| !self.end_relay_pane(*pane, window, cx));
         if !panes.is_empty() {
-            self.close_panes_now_in_tab(space, index, &panes, window, cx);
+            self.close_panes_now_in_tab(space, index, &panes, after, window, cx);
         }
     }
 
@@ -2007,7 +2052,7 @@ impl Workspace {
                     agent.update(cx, |agent, _| agent.leave_running());
                 }
             }
-            this.close_tab_now_in_space(space, index, window, cx);
+            this.close_tab_now_in_space(space, index, AfterClose::Person, window, cx);
         };
         if unsaved.is_empty() {
             leave(self, window, cx);
@@ -2020,6 +2065,7 @@ impl Workspace {
         &mut self,
         space: usize,
         index: usize,
+        after: AfterClose,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2048,8 +2094,9 @@ impl Workspace {
             }
             self.closed.push(closed);
         }
+        let next = self.after_tab(space, tab_id, after, cx);
         self.spaces[space].tabs.remove(index);
-        self.finish_tab_close(space, index, window, cx);
+        self.finish_tab_close(space, index, after, next, window, cx);
     }
 
     pub(super) fn close_tab_now(
@@ -2058,53 +2105,142 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.close_tab_now_in_space(self.current, index, window, cx);
+        self.close_tab_now_in_space(self.current, index, AfterClose::Person, window, cx);
+    }
+
+    /// The tab the shown workspace goes to once tab `closing` leaves it:
+    /// `Some` its id for a sidebar close or a session closing on purpose,
+    /// `None` to keep the tab shown before it.
+    fn after_tab(
+        &self,
+        space: usize,
+        closing: usize,
+        after: AfterClose,
+        cx: &App,
+    ) -> Option<usize> {
+        match after {
+            AfterClose::Person => None,
+            AfterClose::Sidebar | AfterClose::Session => self.sidebar_tab_after(space, closing, cx),
+        }
     }
 
     fn close_tab_now_in_space(
         &mut self,
         space: usize,
         index: usize,
+        after: AfterClose,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if index >= self.spaces[space].tabs.len() {
             return;
         }
+        let tab_id = self.spaces[space].tabs[index].id;
+        let next = self.after_tab(space, tab_id, after, cx);
         let leaves = self.spaces[space].tabs[index].leaves();
-        self.remember_close(space, index, &leaves, cx);
+        if after != AfterClose::Session {
+            self.remember_close(space, index, &leaves, cx);
+        }
         let tab = self.spaces[space].tabs.remove(index);
         for pane in tab.leaves() {
             self.drop_pane(pane, cx);
         }
-        self.finish_tab_close(space, index, window, cx);
+        self.finish_tab_close(space, index, after, next, window, cx);
     }
 
     fn finish_tab_close(
         &mut self,
         space: usize,
         index: usize,
+        after: AfterClose,
+        next: Option<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let was_shown = self.spaces[space].active == index;
         tab_panel::after_removal(&mut self.spaces[space], index);
         self.prune_tab_selection(cx);
-        self.announce_close(window, cx);
+        if after != AfterClose::Session {
+            self.announce_close(window, cx);
+        }
         if space == self.current && !self.spaces[space].tabs.is_empty() {
-            self.activate(self.spaces[space].active, window, cx);
+            // A sidebar row's × or a session closed on purpose leaves the
+            // person on the next open session in the sidebar's order; any
+            // other close goes back to the tab shown before it.
+            let next = next
+                .filter(|_| was_shown)
+                .and_then(|id| self.spaces[space].tabs.iter().position(|t| t.id == id));
+            match (after, was_shown) {
+                // A session closed elsewhere, on a tab that wasn't the one on
+                // screen: nothing is shown in its place and the keyboard stays
+                // where the person left it.
+                (AfterClose::Session, false) => {
+                    self.schedule_save(cx);
+                    cx.notify();
+                }
+                _ => {
+                    self.activate(next.unwrap_or(self.spaces[space].active), window, cx);
+                }
+            }
         } else {
-            // Closing the last tab leaves an empty workspace with no pane to
-            // own the keyboard: keep the root handle focused so the
-            // window-level shortcuts stay reachable there.
+            // Only the workspace on screen owns the keyboard: emptying a
+            // background one leaves the focus where the person is looking.
+            // The shown workspace emptied leaves no pane to own it, so its
+            // root handle keeps it and the window-level shortcuts stay
+            // reachable there.
             if space == self.current {
                 self.focus_active(window, cx);
             }
             self.schedule_save(cx);
             cx.notify();
-            if self.spaces[space].tabs.is_empty() {
+            if self.spaces[space].tabs.is_empty() && after != AfterClose::Session {
                 self.after_last_tab(space, window, cx, |_, _, _, _| {});
             }
         }
+    }
+
+    /// The session of pane `pane` ended on purpose (this window's sidebar ×,
+    /// or another client like the phone): nothing of it is left to show, so
+    /// its tab goes with it — without asking, without a reopen notice, and
+    /// without stealing the focus when it wasn't the one on screen. The
+    /// shown workspace then shows the next open session in the sidebar's
+    /// order, or its empty state when none is left.
+    pub(super) fn close_closed_session(
+        &mut self,
+        pane: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(space) = self
+            .spaces
+            .iter()
+            .position(|s| s.tabs.iter().any(|t| t.state.contains(&pane)))
+        else {
+            return;
+        };
+        let Some(index) = self.spaces[space]
+            .tabs
+            .iter()
+            .position(|t| t.state.contains(&pane))
+        else {
+            return;
+        };
+        if self.spaces[space].tabs[index].state.len() > 1 {
+            // Beside other panes in a split: only the closed session goes.
+            self.spaces[space].tabs[index].state.remove_pane(&pane);
+            self.drop_pane(pane, cx);
+            if space == self.current && self.focused_pane() == Some(pane) {
+                self.focus_active(window, cx);
+            }
+            self.schedule_save(cx);
+            cx.notify();
+            return;
+        }
+        let tab_id = self.spaces[space].tabs[index].id;
+        let next = self.sidebar_tab_after(space, tab_id, cx);
+        self.spaces[space].tabs.remove(index);
+        self.drop_pane(pane, cx);
+        self.finish_tab_close(space, index, AfterClose::Session, next, window, cx);
     }
 
     pub(super) fn swap_panes(&mut self, a: PaneId, b: PaneId, cx: &mut Context<Self>) {
@@ -2147,7 +2283,7 @@ mod tests {
     use gpui_kit::{AppContext as _, Context, EntityId, TestAppContext, Window};
 
     use super::super::Invisible;
-    use super::super::tab_panel::tests::with_workspace;
+    use super::super::tab_panel::tests::{space_with, with_workspace};
     use super::{
         DropZone, PaneId, PaneKind, PaneTree, SavedPane, SavedTab, Space, SplitAxis, Tab, TabState,
         Workspace,
@@ -2871,5 +3007,55 @@ mod tests {
             assert_eq!(window.notifications(cx).len(), 0);
         });
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The × on a sidebar row of the shown workspace leaves the workspace on
+    /// the next open session in the sidebar's order, not on the tab read
+    /// before it: local sessions close from their sidebar row too.
+    #[gpui::test]
+    fn a_sidebars_close_focuses_the_next_open_session_in_sidebar_order(cx: &mut TestAppContext) {
+        use gentle_core::workspaces::TabStamps;
+
+        with_workspace(cx, vec![space_with("A", &[])], 0, |ws, window, cx| {
+            for _ in 0..3 {
+                ws.open_workspace_tab(0, PaneKind::Terminal, window, cx);
+            }
+            let ids: Vec<usize> = ws.spaces[0].tabs.iter().map(|tab| tab.id).collect();
+            // Opened in order, so the sidebar draws them newest first:
+            // [ids[2], ids[1], ids[0]].
+            for (n, id) in ids.iter().enumerate() {
+                ws.tab_stamps.insert(
+                    *id,
+                    TabStamps {
+                        opened: (n + 1) as u64,
+                        active: 0,
+                    },
+                );
+            }
+            ws.activate(1, window, cx);
+            assert_eq!(ws.tab().unwrap().id, ids[1]);
+            assert_eq!(
+                ws.spaces[0].previous,
+                Some(ids[2]),
+                "the tab read before it is the one above it in the sidebar"
+            );
+
+            ws.close_tab_by_id(ids[1], window, cx);
+
+            assert_eq!(
+                ws.spaces[0]
+                    .tabs
+                    .iter()
+                    .map(|tab| tab.id)
+                    .collect::<Vec<_>>(),
+                vec![ids[0], ids[2]],
+                "the closed session's tab is gone"
+            );
+            assert_eq!(
+                ws.tab().unwrap().id,
+                ids[0],
+                "the next open session in the sidebar's order, not the one shown before"
+            );
+        });
     }
 }

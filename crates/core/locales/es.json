@@ -1048,6 +1048,8 @@
   "session.view.click_to_collapse": "Clic para contraer",
   "session.view.click_to_expand": "Clic para expandir",
   "session.view.close_tab": "Cerrar pestaña",
+  "session.view.closed": "Sesión cerrada",
+  "session.view.closed_body": "Esta sesión se cerró a propósito, así que su agente ya no está en marcha.",
   "session.view.copied": "Copiado al portapapeles.",
   "session.view.copy": "Copiar",
   "session.view.copy_answer": "Copiar la respuesta",
