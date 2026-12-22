@@ -169,6 +169,7 @@ fn adding_a_machine_pairs_saves_it_and_reconnects_at_the_next_start(cx: &mut Tes
         host: "127.0.0.1".into(),
         port: other.port,
         fingerprint: fingerprint.clone(),
+        default_folder: None,
     };
     assert_eq!(saved(&scratch), std::slice::from_ref(&expected));
     // The other machine knows this computer by the name given and by the
@@ -288,6 +289,7 @@ fn a_protocol_error_reports_the_reply_not_an_unreachable_machine() {
         host: "studio.test".into(),
         port: 4321,
         fingerprint: String::new(),
+        default_folder: None,
     };
     for (pairing, reason) in [
         (false, "the host speaks protocol version 2"),
@@ -703,6 +705,7 @@ mod host_role {
             host: "127.0.0.1".into(),
             port: free_port(),
             fingerprint: "SHA256:mine".into(),
+            default_folder: None,
         };
         save_machines(&scratch, &[home.clone(), mine.clone()]);
         assert_eq!(host(cx), None);
@@ -724,6 +727,7 @@ mod host_role {
             host: "127.0.0.1".into(),
             port: free_port(),
             fingerprint: "SHA256:far".into(),
+            default_folder: None,
         };
         let theirs = serde_json::to_value([&home, &far]).unwrap();
         answer(
@@ -826,6 +830,7 @@ mod host_role {
             host: "127.0.0.1".into(),
             port: free_port(),
             fingerprint: "SHA256:far".into(),
+            default_folder: None,
         };
         let listed = |machines: &[&Saved]| {
             wire::machine_list(&MachineList {

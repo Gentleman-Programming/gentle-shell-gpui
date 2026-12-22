@@ -3509,6 +3509,7 @@ fn pair(link: &str, device: &str, cx: &mut App) {
             host: link.host,
             port: link.port,
             fingerprint: link.fingerprint,
+            default_folder: None,
         };
         cx.update(|cx| added(new, identity, paired, cx));
     });
@@ -3691,6 +3692,37 @@ pub fn rename(fingerprint: &str, name: &str, cx: &mut App) -> Result<(), &'stati
     Ok(())
 }
 
+/// Set, or with an empty `folder` clear, where new sessions on the machine
+/// whose key is `fingerprint` start: they then open there without asking
+/// for a folder. A save that fails is kept in the list's error.
+pub fn set_default_folder(fingerprint: &str, folder: &str, cx: &mut App) {
+    if !cx.has_global::<Remote>() || fingerprint == remote_machines::THIS_MACHINE {
+        return;
+    }
+    let folder = remote_machines::parse_default_folder(folder);
+    let machines = &mut cx.global_mut::<Remote>().machines;
+    let saved = machines.change(|list| {
+        if let Some(saved) = list.iter_mut().find(|s| s.fingerprint == fingerprint) {
+            saved.default_folder = folder.clone();
+        }
+    });
+    match saved {
+        Ok(list) => {
+            share(&list, cx);
+            let machines = &mut cx.global_mut::<Remote>().machines;
+            machines.error = None;
+            if let Some(machine) = machines
+                .list
+                .iter_mut()
+                .find(|machine| machine.saved.fingerprint == fingerprint)
+            {
+                machine.saved.default_folder = folder;
+            }
+        }
+        Err(error) => machines.error = Some(error),
+    }
+    cx.refresh_windows();
+}
 fn has_other_server(list: &[Saved]) -> bool {
     list.iter()
         .any(|machine| machine.is_server() && !machine.is_this_machine())
