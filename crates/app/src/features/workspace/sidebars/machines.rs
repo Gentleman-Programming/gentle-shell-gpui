@@ -61,9 +61,9 @@ impl Workspace {
             return false;
         };
         remote::get(cx).is_some_and(|state| {
-            state.machines().iter().any(|machine| {
-                machine.saved.fingerprint == owner && machines::in_machines(&machine.saved)
-            })
+            state
+                .other_machines()
+                .any(|machine| machine.saved.fingerprint == owner)
         })
     }
 
@@ -88,9 +88,7 @@ impl Workspace {
             }
         }
         let machines: Vec<Listed> = state
-            .machines()
-            .iter()
-            .filter(|machine| machines::in_machines(&machine.saved))
+            .other_machines()
             .filter_map(|machine| {
                 let named = found(&machine.saved.name);
                 let sessions: Vec<_> = machine
