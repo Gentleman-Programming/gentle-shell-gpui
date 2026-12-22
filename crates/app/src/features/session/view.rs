@@ -6,6 +6,7 @@ use crate::shared::button::ActionButton;
 use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::ops::Range;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -512,6 +513,8 @@ impl SessionView {
             entry.1.clone()
         };
         // A remote answer names the host's paths, never this computer's.
+        let local = !self.is_remote();
+        let cwd = self.cwd().clone();
         let local_paths = |view: TextView| {
             view.plugin(paths::AnswerPaths {
                 lookup: self.paths.clone(),
@@ -552,6 +555,7 @@ impl SessionView {
                     }
                     .unwrap_or_else(|| text[segment.range.clone()].to_string());
                     let diagrams = diagrams.clone();
+                    let cwd = cwd.clone();
                     let view = TextView::markdown(
                         SharedString::from(format!(
                             "answer-segment-{}-{}-{}-{}",
@@ -564,7 +568,9 @@ impl SessionView {
                     .style(ui::prose_style())
                     .list_style(ui::prose_list_style())
                     .image_source(move |uri| {
-                        diagrams.image(uri).unwrap_or_else(|| uri.clone().into())
+                        diagrams
+                            .image(uri)
+                            .unwrap_or_else(|| answer_image(local, &cwd, uri))
                     })
                     .when(!self.is_remote(), local_paths);
                     column = if code {
@@ -727,7 +733,9 @@ impl SessionView {
                         .list_style(ui::prose_list_style())
                         .code_block_actions(|block, _, cx| native_code_header(block, cx))
                         .image_source(move |uri| {
-                            diagrams.image(uri).unwrap_or_else(|| uri.clone().into())
+                            diagrams
+                                .image(uri)
+                                .unwrap_or_else(|| answer_image(local, &cwd, uri))
                         })
                         .when(!self.is_remote(), local_paths),
                 );
@@ -4215,14 +4223,55 @@ fn working_indicator(
         })
 }
 
+/// The image an answer names: a file on this computer when the session runs
+/// here (a local path, read off the UI thread), or the URL as it is.
+fn answer_image(local: bool, cwd: &Path, uri: &SharedUri) -> ImageSource {
+    if local && let Some(path) = crate::features::files::local_image_path(cwd, uri) {
+        return path.into();
+    }
+    uri.clone().into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        BubbleText, USER_LINES, USER_SLACK, command_language, extension_caps, follows_step,
-        head_slice, language_for_path, line_count, parse_diff_line, tail_slice,
+        BubbleText, USER_LINES, USER_SLACK, answer_image, command_language, extension_caps,
+        follows_step, head_slice, language_for_path, line_count, parse_diff_line, tail_slice,
     };
     use gentle_core::transcript::{Block, Item, ToolStatus};
     use gpui_kit::AppContext as _;
+    use gpui_kit::{ImageSource, Resource, SharedUri};
+    use std::path::Path;
+
+    /// S1/S2/S3: an answer's image is a file on this computer in a local
+    /// session, and stays a URL in a remote one.
+    #[test]
+    fn an_answer_image_is_a_local_file_only_in_a_local_session() {
+        let cwd = Path::new("/work");
+        let local = |url: &'static str| answer_image(true, cwd, &SharedUri::from(url));
+        assert!(matches!(
+            local("C:/Users/me/pic.png"),
+            ImageSource::Resource(Resource::Path(_))
+        ));
+        assert!(matches!(
+            local("file:///C:/Users/me/pic.png"),
+            ImageSource::Resource(Resource::Path(_))
+        ));
+        let ImageSource::Resource(Resource::Path(path)) = local("figures/pic.png") else {
+            panic!("a relative destination is a file under the session's folder");
+        };
+        assert_eq!(path.as_ref(), cwd.join("figures/pic.png"));
+        // A URL with another scheme stays a URL.
+        assert!(matches!(
+            local("https://example.com/pic.png"),
+            ImageSource::Resource(Resource::Uri(_))
+        ));
+        // A remote answer names the host's paths, never this computer's.
+        assert!(!matches!(
+            answer_image(false, cwd, &SharedUri::from("C:/Users/me/pic.png")),
+            ImageSource::Resource(Resource::Path(_))
+        ));
+    }
 
     /// S13: a tile names a file's kind in short caps, and shows only the glyph
     /// for a file whose name has no extension to name.
