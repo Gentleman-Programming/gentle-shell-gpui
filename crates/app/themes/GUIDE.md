@@ -526,11 +526,13 @@ lanterns small, dim and slow and near ones large, bright and faster.
   them isn't shown (the preview says so).
 - Draw the same shapes in the same order every frame: move them, and fade
   one out (alpha 0) rather than skip it, so the count never changes. Then
-  Smooth moves the shapes between frames itself and the scene computes at
-  most 8 frames a second: smooth motion at a fraction of the work (Aurora,
-  Panda and Fireflies do this). A frame with other shapes than the last one
-  shows as it is. Fluid draws the scene's own frames, up to 60 a second
-  with the script under half of one core, so its shapes may change freely.
+  Smooth and Fluid move the shapes between frames themselves and the scene
+  computes at most 8 frames a second (15 at Fluid): smooth motion at a
+  fraction of the work (Aurora, Panda and Fireflies do this). A frame with
+  other shapes than the last one shows as it is. On Windows nothing is
+  moved between frames: Smooth and Fluid both draw the scene's own frames,
+  up to 20 or 60 a second, so there every shape may change freely and
+  fewer frames are better.
 - In ASCII scenes, `cell` runs for every cell: skip shapes by their box
   first and compute per-frame values once, not per cell (`koi-pond` does
   both). What only the window size decides (a column's ground, a cell's
