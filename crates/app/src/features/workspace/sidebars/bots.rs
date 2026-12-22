@@ -67,6 +67,34 @@ const BOT_INDENT: f32 = 6. + INDENT - 14.;
 const ASSIGNMENT_INDENT: f32 = BOT_INDENT + 12.;
 
 impl Workspace {
+    /// "Bots · This machine", after the workspaces: the bots of the server
+    /// new agent tabs use ([`Self::bots_home`]). With a WSL distro's, this
+    /// computer's own follow while it has any.
+    pub(super) fn home_bots_sidebar(&self, query: &str, cx: &mut Context<Self>) -> Vec<Div> {
+        let home = Self::bots_home();
+        let own = home != THIS_MACHINE
+            && bots::machine(THIS_MACHINE, cx)
+                .and_then(|m| m.bots.listed.as_ref())
+                .is_some_and(|listed| !listed.is_empty());
+        let mut sections: Vec<Div> = self.bots_sidebar(&home, query, cx).into_iter().collect();
+        if own {
+            sections.extend(self.bots_sidebar(THIS_MACHINE, query, cx));
+        }
+        sections
+    }
+
+    /// The machine whose bots are "This machine"'s: with agents in a WSL
+    /// distro (the saved backend), that distro's server; else this
+    /// computer's.
+    fn bots_home() -> String {
+        match crate::features::backend::saved() {
+            gentle_core::backend::Backend::Wsl { distro } => {
+                remote::SavedMachine::in_wsl(&distro).fingerprint
+            }
+            _ => THIS_MACHINE.to_owned(),
+        }
+    }
+
     /// Machine `target`'s bots, while searching only those whose name has
     /// `query`; `None` when a search leaves none.
     pub(super) fn bots_sidebar(
@@ -87,17 +115,8 @@ impl Workspace {
         if searching && listed.is_empty() {
             return None;
         }
-        let place = machine.map_or_else(
-            || language::text(cx, "settings.remote.this_machine"),
-            |m| {
-                if m.saved.is_this_machine() {
-                    language::text(cx, "settings.remote.this_machine")
-                } else {
-                    m.saved.name.clone()
-                }
-            },
-        );
         let can_create = machine.is_some_and(|m| m.bots_online() && m.bots.listed.is_some());
+        let own_group = target == THIS_MACHINE || target == Self::bots_home();
         let note = match machine {
             None => Some("bots.connecting"),
             Some(m) if m.state == MachineState::Connecting => Some("bots.connecting"),
@@ -109,7 +128,7 @@ impl Workspace {
             Some(_) => None,
         };
         let mut order = Vec::new();
-        let header = self.bots_header(target, &place, can_create, &mut order, cx);
+        let header = self.bots_header(target, can_create, &mut order, cx);
         let mut rows = v_flex().flex_none().gap_px();
         if let Some(note) = note.filter(|_| !searching) {
             let retry = note == "bots.note.list_failed";
@@ -155,7 +174,7 @@ impl Workspace {
             .gap_px()
             .debug_selector(move || selector)
             .child(header);
-        Some(if target == THIS_MACHINE {
+        Some(if own_group {
             // A group of its own, after the workspaces: on a guide like theirs.
             group.child(
                 rows.ml(rems(10. / 16.))
@@ -173,7 +192,6 @@ impl Workspace {
     fn bots_header(
         &self,
         target: &str,
-        place: &str,
         can_create: bool,
         order: &mut Vec<String>,
         cx: &mut Context<Self>,
@@ -181,9 +199,7 @@ impl Workspace {
         let row = Row::Header(target.to_owned());
         let focus = self.bots.focus_handle(&row.focus_key(), cx);
         order.push(row.focus_key());
-        let label: SharedString = language::text(cx, "bots.on_machine")
-            .replace("{}", place)
-            .into();
+        let label: SharedString = Self::bots_title(target, cx).into();
         let tip = label.clone();
         let sheet = self
             .bots
@@ -1149,11 +1165,7 @@ impl Workspace {
             return;
         };
         let here = machine.saved.is_this_machine();
-        let place = if here {
-            language::text(cx, "settings.remote.this_machine")
-        } else {
-            machine.saved.name.clone()
-        };
+        let place = Self::machine_place(machine, cx);
         let recent: Vec<String> = if here {
             self.recent_folders()
                 .into_iter()
@@ -1284,10 +1296,23 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The machine as the owner reads it: "This machine" or its name.
+    /// Machine `target`'s bots heading: "Bots · <machine>".
+    fn bots_title(target: &str, cx: &App) -> String {
+        let place = bots::machine(target, cx).map_or_else(
+            || language::text(cx, "settings.remote.this_machine"),
+            |m| Self::machine_place(m, cx),
+        );
+        language::text(cx, "bots.on_machine").replace("{}", &place)
+    }
+
+    /// The machine as the owner reads it: "This machine" for the one whose
+    /// bots are this machine's ([`Self::bots_home`]), "This computer" for
+    /// this computer's own when that is a WSL distro's, or its name.
     fn machine_place(machine: &remote::Machine, cx: &App) -> String {
-        if machine.saved.is_this_machine() {
+        if machine.saved.fingerprint == Self::bots_home() {
             language::text(cx, "settings.remote.this_machine")
+        } else if machine.saved.is_this_machine() {
+            gentle_core::backend::Backend::Local.label_text(&|key| language::text(cx, key))
         } else {
             machine.saved.name.clone()
         }
@@ -1361,6 +1386,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let target = if target == THIS_MACHINE {
+            Self::bots_home()
+        } else {
+            target
+        };
         self.close_popups(window, cx);
         self.set_tab_layout(TabLayout::Vertical, cx);
         self.set_sidebar_compact(false, cx);
@@ -2141,6 +2171,114 @@ mod tests {
             cx.update(|window, cx| window.notifications(cx).len()),
             notices
         );
+    }
+
+    const WSL: &str = "wsl://Ubuntu";
+
+    fn title(cx: &mut VisualTestContext, target: &str) -> String {
+        cx.update(|_, cx| Workspace::bots_title(target, cx))
+    }
+
+    /// Agents run in WSL Ubuntu, in a process of its own.
+    fn wsl_backend(test: &str) -> bool {
+        let name = format!("features::workspace::sidebars::bots::tests::{test}");
+        if crate::features::workspace::isolate_test_homes(&name) {
+            return true;
+        }
+        crate::features::backend::save(&gentle_core::backend::Backend::Wsl {
+            distro: "Ubuntu".into(),
+        })
+        .unwrap();
+        false
+    }
+
+    #[gpui_kit::test]
+    fn with_a_wsl_backend_this_machine_s_bots_are_the_distro_s(cx: &mut TestAppContext) {
+        if wsl_backend("with_a_wsl_backend_this_machine_s_bots_are_the_distro_s") {
+            return;
+        }
+        let (_, mut cx) = window(cx, std::env::temp_dir(), 1280., 1.);
+        let defs = json!({"botDefinitions": true});
+        let local = attach(&mut cx, &SavedMachine::this_machine(), &defs);
+        let distro = attach(&mut cx, &SavedMachine::in_wsl("Ubuntu"), &defs);
+        listed(&mut cx, &local, LOCAL, &[]);
+        // Listed over the distro's connection, under "Bots · This machine".
+        listed(&mut cx, &distro, WSL, &[bot(BOT, "Notes", "/home/me")]);
+        assert!(drawn(&mut cx, &format!("bots-group-{WSL}")));
+        assert_eq!(title(&mut cx, WSL), "Bots · This machine");
+        // This computer's own server has none: no section of its own.
+        assert!(!drawn(&mut cx, &format!("bots-group-{LOCAL}")));
+
+        // Its ＋ makes the bot on the distro's server, in a folder it browses.
+        click(&mut cx, &format!("bots-new-{WSL}"));
+        cx.simulate_input("Distro notes");
+        click(&mut cx, "new-bot-browse");
+        let browse = next_of(&mut cx, &distro, "browse");
+        distro
+            .send(&wire::folder(id(&browse), "/home/me", &[]))
+            .unwrap();
+        redraw_until(&mut cx, |cx| drawn(cx, "explorer-pick"));
+        click(&mut cx, "explorer-pick");
+        redraw_until(&mut cx, |cx| drawn(cx, "new-bot-sheet"));
+        cx.simulate_input("Watch the notes");
+        click(&mut cx, "new-bot-create");
+        let create = next_of(&mut cx, &distro, "bot_create");
+        assert_eq!(
+            create["bot"],
+            json!({"name": "Distro notes", "cwd": "/home/me", "instructions": "Watch the notes"})
+        );
+        assert!(
+            drain(&mut cx, &local)
+                .iter()
+                .all(|request| request["type"] != "bot_create"),
+            "this computer's server got the bot"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn with_a_wsl_backend_this_computer_s_own_bots_follow_in_a_section_of_their_own(
+        cx: &mut TestAppContext,
+    ) {
+        if wsl_backend(
+            "with_a_wsl_backend_this_computer_s_own_bots_follow_in_a_section_of_their_own",
+        ) {
+            return;
+        }
+        let (_, mut cx) = window(cx, std::env::temp_dir(), 1280., 1.);
+        let defs = json!({"botDefinitions": true});
+        let local = attach(&mut cx, &SavedMachine::this_machine(), &defs);
+        let distro = attach(&mut cx, &SavedMachine::in_wsl("Ubuntu"), &defs);
+        listed(&mut cx, &distro, WSL, &[]);
+        listed(
+            &mut cx,
+            &local,
+            LOCAL,
+            &[bot(OTHER, "Windows notes", "C:/notes")],
+        );
+        assert_eq!(title(&mut cx, WSL), "Bots · This machine");
+        assert_eq!(title(&mut cx, LOCAL), "Bots · This computer");
+        let home = cx.debug_bounds(sel(format!("bots-group-{WSL}"))).unwrap();
+        let own = cx.debug_bounds(sel(format!("bots-group-{LOCAL}"))).unwrap();
+        assert!(own.top() >= home.bottom(), "{home:?} {own:?}");
+    }
+
+    #[gpui_kit::test]
+    fn with_this_computer_s_backend_this_machine_s_bots_stay_its_own(cx: &mut TestAppContext) {
+        let (_, mut cx) = window(cx, std::env::temp_dir(), 1280., 1.);
+        let defs = json!({"botDefinitions": true});
+        let local = attach(&mut cx, &SavedMachine::this_machine(), &defs);
+        let distro = attach(&mut cx, &SavedMachine::in_wsl("Ubuntu"), &defs);
+        listed(&mut cx, &local, LOCAL, &[bot(BOT, "Notes", "/srv")]);
+        let request = next_of(&mut cx, &distro, "bot_list");
+        distro
+            .send(&wire::bots(
+                id(&request),
+                &[bot(OTHER, "Distro notes", "/home/me")],
+            ))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(title(&mut cx, LOCAL), "Bots · This machine");
+        assert!(!drawn(&mut cx, &format!("bots-group-{WSL}")));
     }
 
     #[gpui_kit::test]
