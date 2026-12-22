@@ -411,11 +411,14 @@ struct MachineState {
     cached: Option<(Instant, Machine)>,
     /// A read is running outside the lock right now.
     in_flight: bool,
-    /// Completed flights so far; waiters share the first flight that
-    /// completes after they start waiting.
+    /// Completed flights so far; waiters wake when this advances past
+    /// the generation they joined.
     generation: u64,
-    /// The last completed flight's result, by generation.
-    flight: Option<(u64, Result<Machine, String>)>,
+    /// The in-flight flight's own result slot, replaced on every new
+    /// flight. Waiters clone it at join time and read it after waking,
+    /// so a later flight completing first can never substitute its
+    /// result for the flight they joined.
+    flight_slot: Option<FlightSlot>,
     /// Callers that entered the wait for a flight, this build only:
     /// incremented under the lock at wait entry so tests can confirm
     /// callers are waiting (not merely started) before releasing a
@@ -423,6 +426,10 @@ struct MachineState {
     #[cfg(test)]
     waiters: usize,
 }
+
+/// One flight's shared result: filled exactly once, by the flight's
+/// completion, and read by every waiter that joined that flight.
+type FlightSlot = Arc<Mutex<Option<Result<Machine, String>>>>;
 
 /// Completes the in-flight machine read on drop if the reader panics
 /// (unwinding past `machine_at`): clears `in_flight`, advances the
@@ -432,12 +439,13 @@ struct FlightGuard<'a> {
     auth: &'a Auth,
     now: Instant,
     done: bool,
+    slot: FlightSlot,
 }
 
 impl FlightGuard<'_> {
     fn complete(&mut self, result: Result<Machine, String>) {
         self.done = true;
-        self.auth.finish_flight(self.now, result);
+        self.auth.finish_flight(self.now, result, &self.slot);
     }
 }
 
@@ -447,6 +455,7 @@ impl Drop for FlightGuard<'_> {
             self.auth.finish_flight(
                 self.now,
                 Err("reading this machine from Tailscale panicked".to_string()),
+                &self.slot,
             );
         }
     }
@@ -490,6 +499,11 @@ impl Auth {
             }
             if state.in_flight {
                 let generation = state.generation;
+                // Retain the joined flight's own slot before waiting:
+                // a later flight replaces `state.flight_slot`, never
+                // this one, so the result read below is always the
+                // joined flight's.
+                let slot = state.flight_slot.clone();
                 #[cfg(test)]
                 let mut counted = false;
                 while state.in_flight && state.generation == generation {
@@ -500,21 +514,26 @@ impl Auth {
                     }
                     state = self.machine_done.wait(state).unwrap();
                 }
-                if let Some((flight_generation, result)) = &state.flight
-                    && *flight_generation > generation
-                {
-                    return result.clone();
+                if let Some(result) = slot.as_ref().and_then(|slot| {
+                    slot.lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .clone()
+                }) {
+                    return result;
                 }
                 continue;
             }
             break;
         }
+        let slot: FlightSlot = Arc::new(Mutex::new(None));
         state.in_flight = true;
+        state.flight_slot = Some(Arc::clone(&slot));
         drop(state);
         let mut flight = FlightGuard {
             auth: self,
             now,
             done: false,
+            slot,
         };
         let result = read();
         flight.complete(result.clone());
@@ -523,19 +542,27 @@ impl Auth {
 
     /// Record a finished flight and wake its waiters. Poison-tolerant:
     /// a panicking reader must never leave `in_flight` set.
-    fn finish_flight(&self, now: Instant, result: Result<Machine, String>) {
+    fn finish_flight(&self, now: Instant, result: Result<Machine, String>, slot: &FlightSlot) {
         let mut state = self
             .machine
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Fill this flight's slot before waking anyone (still under the
+        // machine lock, so no waiter can observe the generation advance
+        // before its result is in its own slot).
+        *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(result.clone());
         state.in_flight = false;
         state.generation += 1;
+        if let Some(current) = state.flight_slot.as_ref()
+            && Arc::ptr_eq(current, slot)
+        {
+            state.flight_slot = None;
+        }
         if let Ok(machine) = &result
             && !(machine.has_owner && machine.owner.is_empty())
         {
             state.cached = Some((now, machine.clone()));
         }
-        state.flight = Some((state.generation, result));
         self.machine_done.notify_all();
     }
 }
@@ -1812,6 +1839,71 @@ mod tests {
     }
 
     #[test]
+    fn a_waiter_gets_the_flight_it_joined_not_a_later_one() {
+        // Flight N fails (nothing cached); callers released at the same
+        // moment race the N waiters for the lock and may complete a
+        // later flight before a given N waiter reacquires it. Every N
+        // waiter must still receive flight N's failure, never the
+        // later flight's result.
+        for round in 0..50 {
+            let auth = Arc::new(Auth {
+                local: false,
+                prefix: String::new(),
+                machine: Mutex::default(),
+                machine_done: Condvar::new(),
+                push: None,
+            });
+            let start = Instant::now();
+            let latch = ReleaseLatch::new();
+            let go = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let provider = {
+                let auth = Arc::clone(&auth);
+                let latch = Arc::clone(&latch);
+                std::thread::spawn(move || {
+                    auth.machine_at(start, move || -> Result<Machine, String> {
+                        latch.wait_open();
+                        Err("flight-n".to_string())
+                    })
+                })
+            };
+            let waiters: Vec<_> = (0..8)
+                .map(|_| {
+                    let auth = Arc::clone(&auth);
+                    std::thread::spawn(move || {
+                        auth.machine_at(start, || machine("waiter-provider@x", true))
+                    })
+                })
+                .collect();
+            await_waiting(&auth, 8);
+            let later: Vec<_> = (0..6)
+                .map(|_| {
+                    let auth = Arc::clone(&auth);
+                    let go = Arc::clone(&go);
+                    std::thread::spawn(move || {
+                        while !go.load(std::sync::atomic::Ordering::SeqCst) {
+                            std::thread::yield_now();
+                        }
+                        auth.machine_at(start, || machine("later@x", true))
+                    })
+                })
+                .collect();
+            go.store(true, std::sync::atomic::Ordering::SeqCst);
+            latch.release();
+            assert_eq!(provider.join().unwrap(), Err("flight-n".to_string()));
+            for waiter in waiters {
+                assert_eq!(
+                    waiter.join().unwrap(),
+                    Err("flight-n".to_string()),
+                    "round {round}: waiter received a later flight's result"
+                );
+            }
+            for handle in later {
+                let _ = handle.join().unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn a_panicking_machine_read_fails_its_waiters_instead_of_hanging_them() {
         let auth = Arc::new(Auth {
             local: false,
@@ -1835,6 +1927,21 @@ mod tests {
                 })
             })
         };
+        // Confirm (bounded) that the designated thread entered the
+        // provider closure — only the flight's provider runs it, so
+        // `entered > 0` proves it owns the flight and is blocked on
+        // the latch — before spawning the callers. Spawning them first
+        // let one become the provider, cache `"a@x"`, and leave the
+        // designated thread returning the cache with `entered` at 0:
+        // the unbounded spin that used to follow then hung forever.
+        let entered_deadline = Instant::now() + Duration::from_secs(10);
+        while entered.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(
+                Instant::now() < entered_deadline,
+                "the panic provider never entered its read"
+            );
+            std::thread::yield_now();
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         for _ in 0..3 {
             let auth = Arc::clone(&auth);
@@ -1844,9 +1951,6 @@ mod tests {
             });
         }
         drop(tx);
-        while entered.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-            std::thread::yield_now();
-        }
         await_waiting(&auth, 3);
         latch.release();
         for _ in 0..3 {
