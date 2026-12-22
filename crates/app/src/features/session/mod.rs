@@ -322,6 +322,9 @@ pub struct SessionView {
     todo: state::TodoIsland,
     git: state::GitStatus,
     models: state::Models,
+    /// The provider and model of the assistant message that last had the
+    /// model read again ([`Self::follow_answering_model`]).
+    model_reread_for: Option<events::AnsweringModel>,
     usage: state::Usage,
     commands: Vec<(String, String)>,
     /// The prompts sent from this tab, for ↑/↓ in the composer.
@@ -638,6 +641,7 @@ impl SessionView {
             prompt_history: Default::default(),
             skill_dirs: Vec::new(),
             skill_sources: HashMap::new(),
+            model_reread_for: None,
             session_name: None,
             session_file: None,
             fork_pending: false,

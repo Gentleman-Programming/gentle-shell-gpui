@@ -1115,6 +1115,7 @@ impl SessionView {
     /// What `get_state` says of the model, thinking, name and compaction.
     pub(super) fn apply_state(&mut self, state: &Value) {
         self.models.current = ModelInfo::parse(&state["model"]);
+        self.model_reread_for = None;
         self.models.thinking = state["thinkingLevel"].as_str().unwrap_or("off").to_string();
         self.session_name = state["sessionName"].as_str().map(str::to_string);
         self.usage.auto_compaction = state["autoCompactionEnabled"].as_bool();
@@ -1311,6 +1312,16 @@ impl SessionView {
             if let Some(state) = this.report(result) {
                 this.models.current = ModelInfo::parse(&state["model"]);
                 this.models.thinking = state["thinkingLevel"].as_str().unwrap_or("off").to_string();
+                // The tab caught up with the message: a later one from the
+                // same model, once this changes again, is news.
+                if let (Some(answering), Some(current)) =
+                    (&this.model_reread_for, &this.models.current)
+                    && answering.is(current)
+                {
+                    this.model_reread_for = None;
+                }
+            } else {
+                this.model_reread_for = None;
             }
         });
         self.refresh_thinking_levels(cx);
