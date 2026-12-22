@@ -557,10 +557,11 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The order the sidebar's Machines section just painted `machine`'s
-    /// session rows in — `drawn`, the session ids the search left
-    /// matching, in the order [`Self::machine_session_order`] drew
-    /// them — noted as the order a later entry seeds the freeze from
+    /// The order the sidebar's Machines section just painted the session
+    /// rows of the machine `fingerprint` in — `drawn`, the ids of the
+    /// sessions the search left in its workspaces, its folder groups and
+    /// its flat rows (those of a folded one too), in the order
+    /// [`Self::machine_session_order`] gave them — noted as the order a later entry seeds the freeze from
     /// ([`Self::machine_order_drawn`]): only this paint notes it, and
     /// only the rows that rendered — a machine the search hides
     /// entirely never notes one, and neither do its hidden sessions —
@@ -570,17 +571,15 @@ impl Workspace {
     /// order no frame painted. Only a sorted order notes it: Manual
     /// never freezes a machine's rows, and its own paints — the
     /// server's order — are never a freeze's seed either.
-    pub(super) fn note_machine_order_drawn<'a>(
+    pub(super) fn note_machine_order_drawn(
         &mut self,
-        machine: &remote::Machine,
-        drawn: impl Iterator<Item = &'a str>,
+        fingerprint: &str,
+        drawn: impl Iterator<Item = String>,
         cx: &App,
     ) {
         if choice(cx) != WorkspaceOrder::Manual {
-            self.machine_order_drawn.insert(
-                machine.saved.fingerprint.clone(),
-                drawn.map(str::to_string).collect(),
-            );
+            self.machine_order_drawn
+                .insert(fingerprint.to_owned(), drawn.collect());
         }
     }
 
