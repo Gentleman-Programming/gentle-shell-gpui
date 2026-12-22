@@ -271,6 +271,23 @@ impl OnboardingView {
         self.refresh(cx);
     }
 
+    /// Look at the machine again without dropping a Retry's intent, as
+    /// Settings does once the new backend's homes are synced: a Retry
+    /// asked for since the switch (for the new backend) survives this
+    /// look, while one from before it was forgotten at the switch
+    /// ([`Self::forget_pending_retry`]).
+    pub fn check_again_preserving_retry(&mut self, cx: &mut Context<Self>) {
+        self.refresh_preserving_retry(cx);
+    }
+
+    /// Drop a Retry's intent: Settings calls it when the backend
+    /// changes, so the delayed re-check for the new backend never
+    /// installs or announces on a request made for the previous one.
+    pub fn forget_pending_retry(&mut self) {
+        self.pending_retry = None;
+        self.rechecking = None;
+    }
+
     /// Gentle Shell's model registry answered which providers have
     /// credentials (by id): the provider check follows it from now on,
     /// instead of reading `auth.json`, `models.json` and the environment.

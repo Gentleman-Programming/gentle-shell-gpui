@@ -260,6 +260,11 @@ impl SettingsView {
             eprintln!("gentle-shell-gpui: could not save where agents run: {err}");
         }
         self.runs_on.choice = choice.clone();
+        // A Retry asked for the previous backend belongs to it: forget
+        // it now, so the delayed re-check below (which preserves Retry
+        // intent) only carries requests made for the new backend.
+        self.setup
+            .update(cx, |setup, _| setup.forget_pending_retry());
         self.runs_on.found = None;
         self.check_runs_on(cx);
         // The update card follows the new environment at once, without a
@@ -287,8 +292,12 @@ impl SettingsView {
                     // the local Windows install found or missing) while
                     // Retry/install already act on the newly saved
                     // backend — pressing Retry would then install on the
-                    // other machine than the one on screen.
-                    this.setup.update(cx, |setup, cx| setup.check_again(cx));
+                    // other machine than the one on screen. A Retry
+                    // pressed since the switch, while homes synced,
+                    // survives this look; one from before was forgotten
+                    // above.
+                    this.setup
+                        .update(cx, |setup, cx| setup.check_again_preserving_retry(cx));
                     this.reload(cx);
                 }
             });

@@ -10,6 +10,14 @@ use crate::features::setup::{self, CheckId, Fix};
 impl OnboardingView {
     pub(super) fn refresh(&mut self, cx: &mut Context<Self>) {
         self.pending_retry = None;
+        self.refresh_look(cx);
+    }
+
+    pub(super) fn refresh_preserving_retry(&mut self, cx: &mut Context<Self>) {
+        self.refresh_look(cx);
+    }
+
+    fn refresh_look(&mut self, cx: &mut Context<Self>) {
         self.checking = true;
         self.look(cx);
         cx.notify();

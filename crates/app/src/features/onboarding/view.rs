@@ -853,6 +853,65 @@ mod tests {
     }
 
     #[gpui::test]
+    fn preserving_check_again_announces_the_recovery_a_retry_asked_for(cx: &mut TestAppContext) {
+        let (view, installs, announced, cx) = open(
+            cx,
+            vec![Status::Failed("not found".into())],
+            vec![Status::Ok("found".into())],
+        );
+        // Settings switches backend, homes sync in the background, and the
+        // person presses Retry on the new backend before the delayed
+        // re-check lands. That re-check must not swallow the Retry: when
+        // its look finds the row healthy, the workspace still hears the
+        // recovery the Retry asked for.
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.retry(CheckId::GentleShell, cx);
+                view.check_again_preserving_retry(cx);
+            });
+        });
+        settle(cx);
+        assert_eq!(
+            installs.load(Ordering::SeqCst),
+            0,
+            "no install on a passing re-check"
+        );
+        assert_eq!(
+            announced.load(Ordering::SeqCst),
+            1,
+            "the Retry's recovery is announced once"
+        );
+        assert_eq!(status(&view, cx), Status::Ok("found".into()));
+    }
+
+    #[gpui::test]
+    fn a_forgotten_retry_is_not_preserved_by_the_switch_recheck(cx: &mut TestAppContext) {
+        let (view, installs, announced, cx) = open(
+            cx,
+            vec![Status::Failed("not found".into())],
+            vec![Status::Ok("found".into())],
+        );
+        // A Retry asked for the previous backend is forgotten at the
+        // switch, so the delayed re-check for the new backend has no
+        // Retry to preserve and announces nothing.
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.retry(CheckId::GentleShell, cx);
+                view.forget_pending_retry();
+                view.check_again_preserving_retry(cx);
+            });
+        });
+        settle(cx);
+        assert_eq!(installs.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            announced.load(Ordering::SeqCst),
+            0,
+            "a retry from the previous backend announces nothing"
+        );
+        assert_eq!(status(&view, cx), Status::Ok("found".into()));
+    }
+
+    #[gpui::test]
     fn install_and_update_buttons_still_install_directly(cx: &mut TestAppContext) {
         let initial = vec![
             Status::Missing("not found".into()),
