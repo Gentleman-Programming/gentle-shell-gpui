@@ -10,7 +10,9 @@ use gentle_core::skill_source::SkillSource;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
 use pi_rpc::PiProcess;
-use pi_rpc::desktop_rpc::{ConfigStore, ConfigWrite, DesktopMethod, ReviewScope, Telemetry};
+use pi_rpc::desktop_rpc::{
+    ConfigStore, ConfigWrite, DesktopMethod, INTERCOM_LINK_DECIDE_WAIT, ReviewScope, Telemetry,
+};
 use serde_json::{Value, json};
 
 use super::state::desktop::config::Applied as ConfigApplied;
@@ -39,16 +41,26 @@ const DESKTOP_TIMEOUT: Duration = Duration::from_secs(10);
 /// The reads that may legitimately take longer: a listing or stats scan
 /// reads every session file in scope, a switch replaces the session, an
 /// update refresh is bounded by the server's own 15-second deadline, and a
-/// status read audits every managed asset file.
+/// status read audits every managed asset file. Starting or moving the
+/// intercom daemon and dialing the other machine can also take seconds.
 const DESKTOP_SLOW_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Extra time over the ten-minute pairing lifetime for the link decision's
+/// answer to reach the tab.
+const INTERCOM_LINK_DECIDE_MARGIN: Duration = Duration::from_secs(30);
 
 fn desktop_timeout(method: DesktopMethod) -> Duration {
     match method {
+        DesktopMethod::IntercomLinkDecide => {
+            INTERCOM_LINK_DECIDE_WAIT + INTERCOM_LINK_DECIDE_MARGIN
+        }
         DesktopMethod::ListSessions
         | DesktopMethod::SwitchSession
         | DesktopMethod::GetUsageStats
         | DesktopMethod::GetUpdateStatus
-        | DesktopMethod::GetStatus => DESKTOP_SLOW_TIMEOUT,
+        | DesktopMethod::GetStatus
+        | DesktopMethod::IntercomPairStart
+        | DesktopMethod::IntercomLinkStart => DESKTOP_SLOW_TIMEOUT,
         _ => DESKTOP_TIMEOUT,
     }
 }
@@ -850,6 +862,17 @@ impl SessionView {
                 let applied = self.desktop.reads_expire(generation);
                 self.apply_reads(applied, cx);
             }
+            // Intercom gets its own slice later; until then the channel's
+            // expire is a neutral no-op for methods it does not own.
+            DesktopMethod::IntercomStatus
+            | DesktopMethod::IntercomPairStart
+            | DesktopMethod::IntercomPairStatus
+            | DesktopMethod::IntercomPairDecide
+            | DesktopMethod::IntercomLinkStart
+            | DesktopMethod::IntercomLinkDecide => {
+                let sends = self.desktop.expire(generation);
+                self.send_desktop(sends, cx);
+            }
             // The voice slice owns its timers: roll its request back and
             // say what happened.
             DesktopMethod::VoiceStatus
@@ -939,6 +962,17 @@ impl SessionView {
             | DesktopMethod::SetTelemetry => {
                 let applied = self.desktop.reads_outer(generation, handled);
                 self.apply_reads(applied, cx);
+            }
+            // As in `expire_desktop`: neutral until intercom has its own slice
+            // owns its outer disposition.
+            DesktopMethod::IntercomStatus
+            | DesktopMethod::IntercomPairStart
+            | DesktopMethod::IntercomPairStatus
+            | DesktopMethod::IntercomPairDecide
+            | DesktopMethod::IntercomLinkStart
+            | DesktopMethod::IntercomLinkDecide => {
+                let applied = self.desktop.outer(generation, handled);
+                self.apply_desktop(applied, cx);
             }
             // As in `expire_desktop`: the voice slice rolls its own request
             // back when Pi did not take the prompt.
@@ -2114,6 +2148,34 @@ mod tests {
         ]}));
         assert_eq!(commands, vec![("a".to_string(), "d".to_string())]);
         assert!(parse_commands(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn intercom_timeouts_cover_slow_operations_and_the_ten_minute_wait() {
+        use std::time::Duration;
+
+        use pi_rpc::desktop_rpc::{DesktopMethod, INTERCOM_LINK_DECIDE_WAIT};
+
+        use super::{DESKTOP_SLOW_TIMEOUT, DESKTOP_TIMEOUT, desktop_timeout};
+
+        assert_eq!(
+            desktop_timeout(DesktopMethod::IntercomPairStart),
+            DESKTOP_SLOW_TIMEOUT
+        );
+        assert_eq!(
+            desktop_timeout(DesktopMethod::IntercomLinkStart),
+            DESKTOP_SLOW_TIMEOUT
+        );
+        let decide = desktop_timeout(DesktopMethod::IntercomLinkDecide);
+        assert!(decide > INTERCOM_LINK_DECIDE_WAIT);
+        assert!(
+            decide <= INTERCOM_LINK_DECIDE_WAIT + Duration::from_secs(60),
+            "the margin should stay small: {decide:?}"
+        );
+        assert_eq!(
+            desktop_timeout(DesktopMethod::IntercomStatus),
+            DESKTOP_TIMEOUT
+        );
     }
 
     #[test]

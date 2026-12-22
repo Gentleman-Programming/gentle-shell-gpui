@@ -106,6 +106,7 @@ mod background;
 mod binding;
 mod changes;
 mod definitions;
+mod intercom;
 mod output;
 mod review;
 mod session_state;
@@ -129,6 +130,13 @@ pub use changes::{ChangeDiff, ChangeRoot, ChangeStatus, ChangedFile, Changes};
 pub use definitions::{
     AgentDefinition, AgentDefinitionProblems, AgentDefinitionScope, AgentDefinitionSource,
     AgentDefinitions, DefaultOrchestrator, OrchestratorStatus, SubagentDefaults,
+};
+pub use intercom::{
+    INTERCOM_LINK_DECIDE_WAIT, IntercomDecision, IntercomErrorCode, IntercomLinkDecideResult,
+    IntercomLinkStartParams, IntercomLinkStartResult, IntercomPairStartResult, IntercomPairStatus,
+    IntercomPeer, IntercomServing, IntercomState, IntercomStatus, IntercomTailnetDevice,
+    MAX_INTERCOM_ADDRESS_UNITS, MAX_INTERCOM_CODE_UNITS, MAX_INTERCOM_ID_UNITS,
+    MAX_INTERCOM_NAME_UNITS,
 };
 pub use output::{JobOutput, SubagentThread, ThreadItem};
 pub use review::{
@@ -233,6 +241,12 @@ pub enum DesktopMethod {
     ReloadCredentials,
     GetTelemetry,
     SetTelemetry,
+    IntercomStatus,
+    IntercomPairStart,
+    IntercomPairStatus,
+    IntercomPairDecide,
+    IntercomLinkStart,
+    IntercomLinkDecide,
 }
 
 impl DesktopMethod {
@@ -241,7 +255,7 @@ impl DesktopMethod {
     /// main lists it, and the voice slice follows `get_job_output`). Which
     /// ones a peer offers is only what its `capabilities` say: Gentle Shell
     /// 4.8.0 offers fourteen of them.
-    pub const ALL: [Self; 39] = [
+    pub const ALL: [Self; 45] = [
         Self::Capabilities,
         Self::GetSnapshot,
         Self::GetConfig,
@@ -281,6 +295,12 @@ impl DesktopMethod {
         Self::ReloadCredentials,
         Self::GetTelemetry,
         Self::SetTelemetry,
+        Self::IntercomStatus,
+        Self::IntercomPairStart,
+        Self::IntercomPairStatus,
+        Self::IntercomPairDecide,
+        Self::IntercomLinkStart,
+        Self::IntercomLinkDecide,
     ];
 
     /// The wire name of the method.
@@ -325,6 +345,12 @@ impl DesktopMethod {
             Self::ReloadCredentials => "reload_credentials",
             Self::GetTelemetry => "get_telemetry",
             Self::SetTelemetry => "set_telemetry",
+            Self::IntercomStatus => "intercom_status",
+            Self::IntercomPairStart => "intercom_pair_start",
+            Self::IntercomPairStatus => "intercom_pair_status",
+            Self::IntercomPairDecide => "intercom_pair_decide",
+            Self::IntercomLinkStart => "intercom_link_start",
+            Self::IntercomLinkDecide => "intercom_link_decide",
         }
     }
 
@@ -347,6 +373,10 @@ impl DesktopMethod {
                 | Self::SetReviewMode
                 | Self::SetBackgroundSubagents
                 | Self::SetTelemetry
+                | Self::IntercomPairStatus
+                | Self::IntercomPairDecide
+                | Self::IntercomLinkStart
+                | Self::IntercomLinkDecide
         )
     }
 
@@ -392,6 +422,12 @@ impl DesktopMethod {
             "reload_credentials" => Ok(Self::ReloadCredentials),
             "get_telemetry" => Ok(Self::GetTelemetry),
             "set_telemetry" => Ok(Self::SetTelemetry),
+            "intercom_status" => Ok(Self::IntercomStatus),
+            "intercom_pair_start" => Ok(Self::IntercomPairStart),
+            "intercom_pair_status" => Ok(Self::IntercomPairStatus),
+            "intercom_pair_decide" => Ok(Self::IntercomPairDecide),
+            "intercom_link_start" => Ok(Self::IntercomLinkStart),
+            "intercom_link_decide" => Ok(Self::IntercomLinkDecide),
             other => Err(DesktopRpcError::UnsupportedMethod(other.to_string())),
         }
     }
@@ -559,11 +595,27 @@ impl fmt::Display for DesktopAgentStep {
 }
 
 /// One validated inner request, ready to be sent as a prompt.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DesktopRequest {
     request_id: String,
     method: DesktopMethod,
     payload: String,
+}
+
+impl fmt::Debug for DesktopRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let payload = if self.method == DesktopMethod::IntercomLinkStart {
+            "<redacted>"
+        } else {
+            self.payload.as_str()
+        };
+        formatter
+            .debug_struct("DesktopRequest")
+            .field("request_id", &self.request_id)
+            .field("method", &self.method)
+            .field("payload", &payload)
+            .finish()
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -985,6 +1037,76 @@ impl DesktopRequest {
         )
     }
 
+    /// The `intercom_status` request. It takes no params.
+    pub fn intercom_status(request_id: impl Into<String>) -> Result<Self, DesktopRpcError> {
+        Self::build(request_id, DesktopMethod::IntercomStatus, json!({}))
+    }
+
+    /// The `intercom_pair_start` request: `{}` or exactly `{ address }` with
+    /// a `host:port` address. An invalid address is refused before sending.
+    pub fn intercom_pair_start(
+        request_id: impl Into<String>,
+        address: Option<&str>,
+    ) -> Result<Self, DesktopRpcError> {
+        Self::build(
+            request_id,
+            DesktopMethod::IntercomPairStart,
+            intercom::pair_start_params(address)?,
+        )
+    }
+
+    /// The `intercom_pair_status` request: exactly `{ pairingId }`.
+    pub fn intercom_pair_status(
+        request_id: impl Into<String>,
+        pairing_id: &str,
+    ) -> Result<Self, DesktopRpcError> {
+        Self::build(
+            request_id,
+            DesktopMethod::IntercomPairStatus,
+            intercom::pair_status_params(pairing_id)?,
+        )
+    }
+
+    /// The `intercom_pair_decide` request: `{ pairingId, decision }`.
+    pub fn intercom_pair_decide(
+        request_id: impl Into<String>,
+        pairing_id: &str,
+        decision: IntercomDecision,
+    ) -> Result<Self, DesktopRpcError> {
+        Self::build(
+            request_id,
+            DesktopMethod::IntercomPairDecide,
+            intercom::pair_decide_params(pairing_id, decision)?,
+        )
+    }
+
+    /// The `intercom_link_start` request: `{ address, code }`, plus `name`
+    /// when given. `code` stays out of this request's `Debug`.
+    pub fn intercom_link_start(
+        request_id: impl Into<String>,
+        params: &IntercomLinkStartParams,
+    ) -> Result<Self, DesktopRpcError> {
+        Self::build(
+            request_id,
+            DesktopMethod::IntercomLinkStart,
+            params.params()?,
+        )
+    }
+
+    /// The `intercom_link_decide` request: `{ linkId, decision }`. With
+    /// `Confirm`, the answer may take up to [`INTERCOM_LINK_DECIDE_WAIT`].
+    pub fn intercom_link_decide(
+        request_id: impl Into<String>,
+        link_id: &str,
+        decision: IntercomDecision,
+    ) -> Result<Self, DesktopRpcError> {
+        Self::build(
+            request_id,
+            DesktopMethod::IntercomLinkDecide,
+            intercom::link_decide_params(link_id, decision)?,
+        )
+    }
+
     /// A request for a known method, validated against the id and size limits
     /// before anything reaches the transport. The config methods are refused
     /// here: their params come only from [`Self::get_config`] and
@@ -1081,6 +1203,13 @@ impl DesktopErrorInfo {
         ProfileApplyErrorCode::parse(&self.code)
     }
 
+    /// The documented intercom pairing failure this error reports, if it is
+    /// one. `message` stays on the error so the UI can show the firewall
+    /// hint of `intercom_link_unreachable`.
+    pub fn intercom_error(&self) -> Option<IntercomErrorCode> {
+        IntercomErrorCode::parse(&self.code)
+    }
+
     /// The documented failure this error reports, if the code is one this
     /// client knows.
     pub fn kind(&self) -> Option<DesktopErrorCode> {
@@ -1132,6 +1261,16 @@ wire_enum! {
         TelemetryCommandFailed => "telemetry_command_failed",
         TelemetryOutputInvalid => "telemetry_output_invalid",
         TelemetryPolicyUnsupported => "telemetry_policy_unsupported",
+        IntercomPairingBusy => "intercom_pairing_busy",
+        IntercomLinkBusy => "intercom_link_busy",
+        IntercomPairingNotFound => "intercom_pairing_not_found",
+        IntercomLinkNotFound => "intercom_link_not_found",
+        IntercomNotServing => "intercom_not_serving",
+        IntercomLinkUnverified => "intercom_link_unverified",
+        IntercomLinkUnreachable => "intercom_link_unreachable",
+        IntercomLinkRefused => "intercom_link_refused",
+        IntercomLinkInvalid => "intercom_link_invalid",
+        IntercomUnavailable => "intercom_unavailable",
         NotFound => "not_found",
         InternalError => "internal_error",
     }
@@ -1149,6 +1288,8 @@ impl DesktopErrorCode {
                 | Self::ReviewModeBusy
                 | Self::ProfileApplyBusy
                 | Self::BackgroundSubagentsBusy
+                | Self::IntercomPairingBusy
+                | Self::IntercomLinkBusy
         )
     }
 }
@@ -1375,6 +1516,38 @@ impl DesktopResponse {
         Telemetry::from_data(self.data()?)
     }
 
+    /// The response to `intercom_status`.
+    pub fn intercom_status(&self) -> Result<IntercomStatus, DesktopRpcError> {
+        IntercomStatus::from_data(self.data()?)
+    }
+
+    /// The response to `intercom_pair_start`. Its `code` is redacted from
+    /// `Debug`.
+    pub fn intercom_pair_start(&self) -> Result<IntercomPairStartResult, DesktopRpcError> {
+        IntercomPairStartResult::from_data(self.data()?)
+    }
+
+    /// The response to `intercom_pair_status`, and the status `pair_decide`
+    /// answers after its decision.
+    pub fn intercom_pair_status(&self) -> Result<IntercomPairStatus, DesktopRpcError> {
+        IntercomPairStatus::from_data(self.data()?)
+    }
+
+    /// The response to `intercom_pair_decide`: the status after the decision.
+    pub fn intercom_pair_decide(&self) -> Result<IntercomPairStatus, DesktopRpcError> {
+        IntercomPairStatus::from_data(self.data()?)
+    }
+
+    /// The response to `intercom_link_start`.
+    pub fn intercom_link_start(&self) -> Result<IntercomLinkStartResult, DesktopRpcError> {
+        IntercomLinkStartResult::from_data(self.data()?)
+    }
+
+    /// The response to `intercom_link_decide`.
+    pub fn intercom_link_decide(&self) -> Result<IntercomLinkDecideResult, DesktopRpcError> {
+        IntercomLinkDecideResult::from_data(self.data()?)
+    }
+
     fn data(&self) -> Result<&Value, DesktopRpcError> {
         self.result
             .as_ref()
@@ -1535,6 +1708,22 @@ impl Capabilities {
     /// Gentle Shell 4.8.0 ignores the param instead of refusing it.
     pub fn supports_session_sections(&self) -> bool {
         self.supports(DesktopMethod::GetSnapshot) && self.emits("session_snapshot")
+    }
+
+    /// Whether the peer offers all six intercom pairing methods. Every one
+    /// is newer than the release peers that predate this slice, so the UI
+    /// shows the entry point only when all are announced.
+    pub fn supports_intercom(&self) -> bool {
+        [
+            DesktopMethod::IntercomStatus,
+            DesktopMethod::IntercomPairStart,
+            DesktopMethod::IntercomPairStatus,
+            DesktopMethod::IntercomPairDecide,
+            DesktopMethod::IntercomLinkStart,
+            DesktopMethod::IntercomLinkDecide,
+        ]
+        .into_iter()
+        .all(|method| self.supports(method))
     }
 
     fn from_data(data: &Value) -> Result<Self, DesktopRpcError> {
@@ -4113,6 +4302,66 @@ impl DesktopSession {
         )
     }
 
+    /// Issue `intercom_status` with its empty params.
+    pub fn issue_intercom_status(&mut self) -> Result<DesktopRequest, DesktopRpcError> {
+        self.issue_with(DesktopMethod::IntercomStatus, json!({}))
+    }
+
+    /// Issue `intercom_pair_start` with `{}` or exactly `{ address }`.
+    pub fn issue_intercom_pair_start(
+        &mut self,
+        address: Option<&str>,
+    ) -> Result<DesktopRequest, DesktopRpcError> {
+        self.issue_with(
+            DesktopMethod::IntercomPairStart,
+            intercom::pair_start_params(address)?,
+        )
+    }
+
+    /// Issue `intercom_pair_status` with exactly `{ pairingId }`.
+    pub fn issue_intercom_pair_status(
+        &mut self,
+        pairing_id: &str,
+    ) -> Result<DesktopRequest, DesktopRpcError> {
+        self.issue_with(
+            DesktopMethod::IntercomPairStatus,
+            intercom::pair_status_params(pairing_id)?,
+        )
+    }
+
+    /// Issue `intercom_pair_decide` with `{ pairingId, decision }`.
+    pub fn issue_intercom_pair_decide(
+        &mut self,
+        pairing_id: &str,
+        decision: IntercomDecision,
+    ) -> Result<DesktopRequest, DesktopRpcError> {
+        self.issue_with(
+            DesktopMethod::IntercomPairDecide,
+            intercom::pair_decide_params(pairing_id, decision)?,
+        )
+    }
+
+    /// Issue `intercom_link_start` with `{ address, code }` and, when given,
+    /// `name`.
+    pub fn issue_intercom_link_start(
+        &mut self,
+        params: &IntercomLinkStartParams,
+    ) -> Result<DesktopRequest, DesktopRpcError> {
+        self.issue_with(DesktopMethod::IntercomLinkStart, params.params()?)
+    }
+
+    /// Issue `intercom_link_decide` with `{ linkId, decision }`.
+    pub fn issue_intercom_link_decide(
+        &mut self,
+        link_id: &str,
+        decision: IntercomDecision,
+    ) -> Result<DesktopRequest, DesktopRpcError> {
+        self.issue_with(
+            DesktopMethod::IntercomLinkDecide,
+            intercom::link_decide_params(link_id, decision)?,
+        )
+    }
+
     /// A new request with a fresh id; `params` is built by the typed callers
     /// above, never from app-supplied JSON.
     fn issue_with(
@@ -4431,6 +4680,12 @@ pub enum DesktopRpcError {
     InvalidSessionsCursor,
     /// `get_snapshot` sections that are empty or repeat a name.
     InvalidSessionSections,
+    /// An `intercom_link_start` code outside 1–32 characters.
+    InvalidIntercomCode,
+    /// An `intercom_link_start` name outside 1–32 characters.
+    InvalidIntercomName,
+    /// An intercom `address` outside `host:port`.
+    InvalidIntercomAddress,
     /// A method whose params only its typed constructor may build was sent
     /// through the generic path.
     TypedParamsRequired(DesktopMethod),
@@ -4577,6 +4832,17 @@ impl fmt::Display for DesktopRpcError {
             }
             Self::InvalidSessionSections => formatter
                 .write_str("desktop snapshot sections must be a non-empty list of unique names"),
+            Self::InvalidIntercomCode => write!(
+                formatter,
+                "desktop intercom code must be 1 to {MAX_INTERCOM_CODE_UNITS} characters"
+            ),
+            Self::InvalidIntercomName => write!(
+                formatter,
+                "desktop intercom name must be 1 to {MAX_INTERCOM_NAME_UNITS} characters"
+            ),
+            Self::InvalidIntercomAddress => {
+                formatter.write_str("desktop intercom address must be host:port")
+            }
             Self::TypedParamsRequired(method) => {
                 write!(
                     formatter,
