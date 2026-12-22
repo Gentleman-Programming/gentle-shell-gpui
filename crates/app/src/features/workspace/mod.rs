@@ -233,6 +233,9 @@ struct Pane {
     seen_run: u64,
     /// Its agent's task list, for the ring on its tab.
     todo: Option<crate::features::session::TodoBrief>,
+    /// A terminal pane's "all keys" chip: every key goes to its shell
+    /// (`shared::terminal_shortcuts`); other panes never read it.
+    terminal_first: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -316,6 +319,57 @@ impl Workspace {
             && !self.pane_mode
             && self.overlay.is_none()
             && !self.floating_terminal_visible()
+    }
+
+    /// The focused pane's "all keys" choice ([`Pane::terminal_first`]):
+    /// Terminal first for a terminal pane whose chip is pressed, App first
+    /// for every other pane.
+    pub(super) fn terminal_pane_policy(&self) -> gentle_core::terminal_shortcuts::Policy {
+        use gentle_core::terminal_shortcuts::Policy;
+
+        self.focused_pane()
+            .and_then(|id| self.panes.get(&id))
+            .filter(|pane| pane.terminal_view().is_some() && pane.terminal_first)
+            .map_or(Policy::AppFirst, |_| Policy::TerminalFirst)
+    }
+
+    /// The "all keys" chip's click: the focused terminal pane's choice
+    /// turned, saved with the pane, and bound at once.
+    pub(super) fn toggle_terminal_first(&mut self, cx: &mut Context<Self>) {
+        use gentle_core::terminal_shortcuts::Policy;
+
+        let next = match self.terminal_pane_policy() {
+            Policy::TerminalFirst => Policy::AppFirst,
+            Policy::AppFirst => Policy::TerminalFirst,
+        };
+        if let Some(pane) = self.focused_pane().and_then(|id| self.panes.get_mut(&id))
+            && pane.terminal_view().is_some()
+        {
+            pane.terminal_first = next == Policy::TerminalFirst;
+            self.schedule_save(cx);
+        }
+        crate::shared::terminal_shortcuts::set(next, cx);
+    }
+
+    /// A test's choice for the focused terminal pane, as its chip makes it.
+    #[cfg(test)]
+    pub(super) fn choose_terminal_first(&mut self, on: bool, cx: &mut Context<Self>) {
+        let focused = self.focused_pane();
+        if let Some(pane) = focused.and_then(|id| self.panes.get_mut(&id)) {
+            assert!(
+                pane.terminal_view().is_some(),
+                "the focused pane is a terminal"
+            );
+            pane.terminal_first = on;
+        }
+        crate::shared::terminal_shortcuts::set(
+            if on {
+                gentle_core::terminal_shortcuts::Policy::TerminalFirst
+            } else {
+                gentle_core::terminal_shortcuts::Policy::AppFirst
+            },
+            cx,
+        );
     }
 
     /// A key pressed while the workspace's frame itself has the keyboard (no

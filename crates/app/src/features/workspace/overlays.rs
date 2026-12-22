@@ -160,9 +160,8 @@ impl Workspace {
         self.app_notice::<KeymapToast>("workspace.keymap.title", level, messages, window, cx);
     }
 
-    /// The first app shortcut a terminal lost to the app in this run (with
-    /// Shortcuts in terminal set to App first): named, with where to change
-    /// the policy.
+    /// The first app shortcut a terminal lost to the app in this run (the
+    /// pane's all keys chip off): named, with where to turn the chip on.
     pub(super) fn shortcut_captured(
         &mut self,
         keys: &str,
@@ -2198,6 +2197,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         // A folder that's gone, so neither agent starts a backend.
         let saved = SavedPane {
+            terminal_first: None,
             kind: PaneKind::Agent,
             cwd: root.join("gone"),
             path: None,
@@ -2561,6 +2561,7 @@ mod tests {
                 ));
                 workspace.update(cx, |ws, cx| {
                     let saved = super::super::SavedPane {
+                        terminal_first: None,
                         kind: super::super::PaneKind::Agent,
                         cwd: dir.0.join("gone"),
                         path: None,
@@ -2631,6 +2632,7 @@ mod tests {
                 workspace.update(cx, |ws, cx| {
                     assert!(ws.active_machine(cx).is_some(), "the remote tab");
                     let saved = super::super::SavedPane {
+                        terminal_first: None,
                         kind: super::super::PaneKind::Agent,
                         cwd: dir.0.join("gone"),
                         path: None,

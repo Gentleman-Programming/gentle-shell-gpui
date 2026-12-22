@@ -980,6 +980,7 @@ pub(super) mod tests {
             state: TabState::Unbuilt(SavedTab {
                 stamps: Default::default(),
                 layout: PaneTree::Leaf(SavedPane {
+                    terminal_first: None,
                     kind: PaneKind::Terminal,
                     cwd: PathBuf::from("/x"),
                     path: None,
@@ -1629,6 +1630,7 @@ pub(super) mod tests {
             ws.panes.insert(
                 1,
                 Pane {
+                    terminal_first: false,
                     item,
                     session: None,
                     cwd: std::env::temp_dir(),
@@ -1659,6 +1661,7 @@ pub(super) mod tests {
             state: TabState::Unbuilt(SavedTab {
                 stamps: Default::default(),
                 layout: PaneTree::Leaf(SavedPane {
+                    terminal_first: None,
                     kind: PaneKind::Terminal,
                     cwd: folder,
                     path: None,

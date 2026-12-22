@@ -10,6 +10,7 @@ use crate::shared::pane::{PaneKind, PaneTree, SplitAxis};
 
 fn sample() -> SavedState {
     let agent = SavedPane {
+        terminal_first: None,
         kind: PaneKind::Agent,
         cwd: PathBuf::from("/tmp/project"),
         path: None,
@@ -18,6 +19,7 @@ fn sample() -> SavedState {
         served: None,
     };
     let terminal = SavedPane {
+        terminal_first: None,
         kind: PaneKind::Terminal,
         cwd: PathBuf::from("/tmp/project"),
         path: None,
@@ -26,6 +28,7 @@ fn sample() -> SavedState {
         served: None,
     };
     let file = SavedPane {
+        terminal_first: None,
         kind: PaneKind::File,
         cwd: PathBuf::from("/tmp/project"),
         path: Some(PathBuf::from("/tmp/project/README.md")),

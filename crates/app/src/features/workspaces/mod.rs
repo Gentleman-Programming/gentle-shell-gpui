@@ -42,6 +42,10 @@ pub struct SavedPane {
     /// pane follows it again when it still runs there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub served: Option<String>,
+    /// A terminal pane with every key going to its shell (the title bar's
+    /// "all keys" chip): its own choice, kept while the pane lives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_first: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -191,6 +191,7 @@ impl Workspace {
         )];
         let seen_run = session.read(cx).last_finished().0;
         let mut pane = Pane {
+            terminal_first: false,
             item: PaneItem {
                 kind: PaneKind::Agent,
                 view: session.clone().into(),
@@ -510,6 +511,7 @@ impl Workspace {
             .into_iter()
             .collect();
         let mut pane = Pane {
+            terminal_first: false,
             item,
             session: None,
             cwd,
@@ -596,6 +598,7 @@ impl Workspace {
     ) -> PaneId {
         let id = self.alloc_id();
         let mut pane = Pane {
+            terminal_first: false,
             item,
             session: None,
             cwd,
@@ -971,6 +974,9 @@ impl Workspace {
         // Saved with its own folder, wherever it opened.
         if let Some(pane) = self.panes.get_mut(&id) {
             pane.cwd = saved.cwd.clone();
+            if saved.kind == PaneKind::Terminal && saved.terminal_first == Some(true) {
+                pane.terminal_first = true;
+            }
         }
         Some(id)
     }
@@ -2324,7 +2330,6 @@ mod tests {
 
         use crate::features::files::FileTreeView;
         use crate::features::terminal::TerminalView;
-        use gentle_core::terminal_shortcuts::Policy;
 
         cx.executor().allow_parking();
         let dir = std::env::temp_dir().join(format!(
@@ -2384,14 +2389,17 @@ mod tests {
                 ws.notices
                     .read(cx)
                     .iter()
-                    .filter(|n| n.message.contains("App first"))
+                    .filter(|n| n.message.contains("all keys chip is off"))
                     .count()
             })
         };
-        cx.update(|_, cx| crate::shared::terminal_shortcuts::set(Policy::TerminalFirst, cx));
         // The terminal owns the keys: give it focus and make sure of it.
         cx.update(|window, cx| {
             workspace.update(cx, |ws, cx| ws.focus_active(window, cx));
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.choose_terminal_first(true, cx));
+            let _ = window.draw(cx);
         });
         draw(&mut cx);
         assert!(
@@ -2407,8 +2415,10 @@ mod tests {
             "Terminal first: the chord is the shell's"
         );
         assert_eq!(notes(&mut cx), 0);
-        cx.update(|_, cx| {
-            crate::shared::terminal_shortcuts::set(Policy::AppFirst, cx);
+        // The pane's chip turned off again.
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.choose_terminal_first(false, cx));
+            let _ = window.draw(cx);
             crate::shared::terminal_shortcuts::reset_capture();
         });
         draw(&mut cx);
@@ -2694,6 +2704,7 @@ mod tests {
             state: TabState::Unbuilt(SavedTab {
                 stamps: Default::default(),
                 layout: PaneTree::Leaf(SavedPane {
+                    terminal_first: None,
                     kind: PaneKind::Terminal,
                     cwd: root.clone(),
                     path: None,
@@ -2957,6 +2968,7 @@ mod tests {
         ));
         assert!(!conversation.exists());
         let saved = SavedPane {
+            terminal_first: None,
             kind: PaneKind::Agent,
             cwd: PathBuf::from(r"\\wsl.localhost\Ubuntu\home\shop"),
             path: None,
@@ -2984,6 +2996,7 @@ mod tests {
         let conversation = root.join("conversation.jsonl");
         std::fs::write(&conversation, "").unwrap();
         let saved = SavedPane {
+            terminal_first: None,
             kind: PaneKind::Agent,
             cwd: root.join("shop.worktrees").join("restore-me"),
             path: None,

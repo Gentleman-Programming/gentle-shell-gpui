@@ -11,9 +11,8 @@ use gpui_kit::*;
 
 use super::layout::{Tone, actions, note, row, section, section_described, setting, switch};
 use super::{SettingsEvent, SettingsView};
-use crate::shared::{alt_meta, command_key, keymap, language, terminal_shortcuts, ui, vim_keys};
+use crate::shared::{alt_meta, command_key, keymap, language, ui, vim_keys};
 use gentle_core::command_key::{CommandKey, Desktop};
-use gentle_core::terminal_shortcuts::Policy;
 
 /// The shortcuts list: its search, the key capture and the last save's
 /// error.
@@ -137,35 +136,6 @@ fn command_key_setting(cx: &mut Context<SettingsView>) -> Div {
         )
 }
 
-/// Configuration › Keyboard's "Shortcuts in terminal": a focused terminal
-/// gets every app shortcut (Terminal first) or the app's run there (App
-/// first), with the line that says what the chosen one means.
-fn terminal_shortcuts_setting(cx: &mut Context<SettingsView>) -> Div {
-    let policy = terminal_shortcuts::current(cx);
-    let hint = match policy {
-        Policy::TerminalFirst => "settings.keyboard.terminal_shortcuts.terminal_first_hint",
-        Policy::AppFirst => "settings.keyboard.terminal_shortcuts.app_first_hint",
-    };
-    let labels = [
-        language::text(cx, "settings.keyboard.terminal_shortcuts.terminal_first"),
-        language::text(cx, "settings.keyboard.terminal_shortcuts.app_first"),
-    ];
-    v_flex().child(setting(
-        language::text(cx, "settings.keyboard.terminal_shortcuts"),
-        Some(language::text(cx, hint).into()),
-        ui::segmented(
-            "terminal-shortcuts",
-            language::text(cx, "settings.keyboard.terminal_shortcuts"),
-            &labels,
-            Policy::ALL.iter().position(|p| *p == policy),
-            cx.listener(|_, index: &usize, _, cx| {
-                terminal_shortcuts::set(Policy::ALL[*index], cx);
-                cx.notify();
-            }),
-        ),
-    ))
-}
-
 impl SettingsView {
     /// One keystroke while "Change" waits: Esc cancels, a modifier alone
     /// waits for its key, anything else becomes the new keys. Returns
@@ -244,7 +214,6 @@ impl SettingsView {
             IconName::Keyboard,
             language::text(cx, "settings.keyboard.section"),
         )
-        .child(terminal_shortcuts_setting(cx))
         .child(setting(
             language::text(cx, "settings.keyboard.alt_meta"),
             Some(language::text(cx, "settings.keyboard.alt_meta_hint").into()),
