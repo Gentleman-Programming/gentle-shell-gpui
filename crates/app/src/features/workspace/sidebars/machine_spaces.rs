@@ -902,7 +902,7 @@ impl Workspace {
         // Folded, its sessions' most urgent state stays visible on the row.
         let indicator = super::tone_status(tone.filter(|_| !open), cx.reduce_motion());
         let (machine, root) = (space.machine.clone(), space.root.clone());
-        let plus_name = format!("machine-workspace-new-session-{ix}-{w}");
+        let new_session_plus = format!("machine-workspace-new-session-{ix}-{w}");
         let row = h_flex()
             .id(SharedString::from(format!("machine-workspace-{ix}-{w}")))
             .role(Role::Button)
@@ -980,7 +980,7 @@ impl Workspace {
                     .text_color(ui::faint())
                     .child(inside.len().to_string()),
             )
-            .children(connected.then(|| self.machine_plus(plus_name, &machine, &root, None, cx)))
+            .children(connected.then(|| self.machine_plus(new_session_plus, &machine, &root, cx)))
             .on_drag(
                 MachineSpaceDrag {
                     machine: machine.clone(),
@@ -1052,15 +1052,31 @@ impl Workspace {
         v_flex().gap_px().child(row).child(guide).into_any_element()
     }
 
-    /// The `+` at the end of a machine workspace's row, or of a folder's
-    /// (`among`: the ids of the sessions the folder lists): a click opens its
-    /// menu ([`Self::open_machine_space_add_menu`]). `id` names it for tests.
+    /// Where the `+` of `folder`'s row on `machine` starts things: that
+    /// folder, spelled so it can be started in. `None`, for no `+`, when a
+    /// workspace there is on it: that row has the one.
+    pub(super) fn folder_plus_root(
+        &self,
+        machine: &str,
+        folder: &machines::Folder,
+        ignore_case: bool,
+    ) -> Option<String> {
+        let taken = self.machine_spaces.list.iter().any(|space| {
+            space.machine == machine
+                && machines::folder(&space.root, ignore_case)
+                    .is_some_and(|root| root.key == folder.key)
+        });
+        paths::absolute_folder(&folder.path).filter(|_| !taken)
+    }
+
+    /// The `+` at the end of a machine workspace's row, or of a folder's: a
+    /// click opens its menu ([`Self::open_machine_space_add_menu`]). `id`
+    /// names it for tests.
     pub(super) fn machine_plus(
         &self,
         id: String,
         machine: &str,
         root: &str,
-        among: Option<Vec<String>>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let new_label = language::text(cx, "workspace.sidebar.new_agent_or_terminal");
@@ -1091,14 +1107,7 @@ impl Workspace {
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    this.open_machine_space_add_menu(
-                        &machine,
-                        &root,
-                        among.as_deref(),
-                        event.position,
-                        window,
-                        cx,
-                    );
+                    this.open_machine_space_add_menu(&machine, &root, event.position, window, cx);
                 }),
             )
             .on_click(|_, _, cx| cx.stop_propagation())
@@ -1111,13 +1120,12 @@ impl Workspace {
     /// local workspace's: New agent starts a session in its folder there;
     /// New terminal, offered while the machine offers terminals, opens one
     /// there in that folder; Continue last session attaches to the latest
-    /// session listed under it (`among`: the one of those ids, for a folder
-    /// no workspace holds), and is greyed while none is.
+    /// session listed under it, and is greyed while none is. A folder no
+    /// workspace holds gets the same menu.
     fn open_machine_space_add_menu(
         &mut self,
         machine: &str,
         root: &str,
-        among: Option<&[String]>,
         position: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1142,12 +1150,12 @@ impl Workspace {
                 this.open_relay_terminal(&terminal_at.0, start, None, window, cx);
             })
         });
-        let resume = self
-            .last_machine_space_session(machine, root, among, cx)
-            .map(|at| -> AddMenuAction {
-                let open = remote::OpenSession(at);
-                Rc::new(move |this, window, cx| this.on_open_remote_session(&open, window, cx))
-            });
+        let resume =
+            self.last_machine_space_session(machine, root, cx)
+                .map(|at| -> AddMenuAction {
+                    let open = remote::OpenSession(at);
+                    Rc::new(move |this, window, cx| this.on_open_remote_session(&open, window, cx))
+                });
         let actions = AddMenu {
             agent,
             terminal,
@@ -1158,57 +1166,49 @@ impl Workspace {
     }
 
     /// Of `machine`'s sessions listed under its workspace at `root`, the
-    /// one whose activity began last; without times, the last listed. For a
-    /// folder no workspace holds, of the sessions `among` names instead.
+    /// one whose activity began last; without times, the last listed. When
+    /// `root` is no workspace, of those the machine's own list groups by that
+    /// folder, also the ones a search hides.
     fn last_machine_space_session(
         &self,
         machine: &str,
         root: &str,
-        among: Option<&[String]>,
         cx: &App,
     ) -> Option<SessionRef> {
         let entry = remote::get(cx)?
             .machines()
             .iter()
             .find(|entry| entry.saved.fingerprint == machine)?;
-        let held: Vec<bool> = match among {
-            Some(ids) => entry
-                .sessions
-                .iter()
-                .map(|info| ids.contains(&info.id))
-                .collect(),
-            None => {
-                let spaces: Vec<SavedMachineWorkspace> = self
-                    .machine_spaces
-                    .list
-                    .iter()
-                    .filter(|space| space.machine == machine)
-                    .cloned()
-                    .collect();
-                let here =
-                    Placement::Workspace(spaces.iter().position(|space| space.root == root)?);
-                let sessions: Vec<ListedSession> = entry
-                    .sessions
-                    .iter()
-                    .map(|info| ListedSession {
-                        id: info.id.clone(),
-                        title: info.title.clone(),
-                        status: None,
-                        cwd: info.cwd.clone(),
-                    })
-                    .collect();
-                let placed = self.place_in_machine_spaces(machine, &spaces, &sessions, cx);
-                placed
-                    .into_iter()
-                    .map(|placement| placement == here)
-                    .collect()
-            }
-        };
+        let spaces: Vec<SavedMachineWorkspace> = self
+            .machine_spaces
+            .list
+            .iter()
+            .filter(|space| space.machine == machine)
+            .cloned()
+            .collect();
+        let here = spaces.iter().position(|space| space.root == root);
+        let key = |cwd: &str| machines::folder(cwd, entry.ignore_case()).map(|folder| folder.key);
+        let folder = key(root);
+        let sessions: Vec<ListedSession> = entry
+            .sessions
+            .iter()
+            .map(|info| ListedSession {
+                id: info.id.clone(),
+                title: info.title.clone(),
+                status: None,
+                cwd: info.cwd.clone(),
+            })
+            .collect();
+        let placed = self.place_in_machine_spaces(machine, &spaces, &sessions, cx);
         let (_, info) = entry
             .sessions
             .iter()
-            .zip(held)
-            .filter(|(_, held)| *held)
+            .zip(placed)
+            .filter(|(info, placement)| match (here, placement) {
+                (Some(here), placement) => *placement == Placement::Workspace(here),
+                (None, Placement::Workspace(_)) => false,
+                (None, _) => folder.is_some() && info.cwd.as_deref().and_then(key) == folder,
+            })
             .map(|(info, _)| info)
             .enumerate()
             .max_by_key(|(n, info)| (info.since, *n))?;
@@ -2167,6 +2167,51 @@ mod tests {
                 .is_some()
         );
         assert!(cx.debug_bounds("machine-folder-new-session-0-0").is_none());
+        // Dragged onto the machine it lists by folder again, with no +.
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                let (machine, item) = (
+                    &saved.fingerprint,
+                    super::MachineItem::Session("inside".into()),
+                );
+                assert!(ws.machine_spaces.pin(machine, item, (machine, None)));
+                cx.notify();
+            })
+        });
+        draw(&mut cx);
+        assert!(cx.debug_bounds("machine-folder-new-session-0-0").is_none());
+    }
+
+    /// Continue last session of a folder opens its latest session, also
+    /// while a search shows only an older one.
+    #[gpui_kit::test]
+    fn a_folder_group_continues_its_latest_session_while_searching(cx: &mut TestAppContext) {
+        let sessions = vec![
+            started("older", "/srv/app", 10),
+            started("newer", "/srv/app", 20),
+        ];
+        let (workspace, mut cx, _saved, _scratch, received) = served(cx, "group-search", sessions);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.tab_search
+                    .update(cx, |state, cx| state.set_value("older", window, cx))
+            })
+        });
+        let group = "machine-folder-new-session-0-0";
+        pick_from_plus_at(&workspace, group, "down down enter", &mut cx);
+        let (attach, _) = sent(&received, "attach");
+        assert_eq!(attach["session"], "newer");
+    }
+
+    /// A drive's root is started in as `C:/`: `C:` alone names no folder.
+    #[gpui_kit::test]
+    fn a_drive_root_group_starts_in_the_root(cx: &mut TestAppContext) {
+        let sessions = vec![started("root", "C:\\", 10)];
+        let (workspace, mut cx, _saved, _scratch, received) = served(cx, "group-drive", sessions);
+        let group = "machine-folder-new-session-0-0";
+        pick_from_plus_at(&workspace, group, "down enter", &mut cx);
+        let (open, _) = sent(&received, "open");
+        assert_eq!(open["cwd"], "C:/");
     }
 
     /// A local workspace's `+` menu still offers New agent, New terminal

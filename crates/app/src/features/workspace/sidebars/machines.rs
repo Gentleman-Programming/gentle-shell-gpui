@@ -259,12 +259,13 @@ impl Workspace {
                         .iter()
                         .filter_map(|session| session.status.as_ref().map(|status| status.tone)),
                 );
-                let plus = (connection == MachineState::Connected).then(|| {
-                    let among = group.sessions.iter().map(|s| s.id.clone()).collect();
-                    let id = format!("machine-folder-new-session-{ix}-{n}");
-                    let path = &group.folder.path;
-                    self.machine_plus(id, &saved.fingerprint, path, Some(among), cx)
-                });
+                let plus = self
+                    .folder_plus_root(&saved.fingerprint, &group.folder, ignore_case)
+                    .filter(|_| connection == MachineState::Connected)
+                    .map(|root| {
+                        let id = format!("machine-folder-new-session-{ix}-{n}");
+                        self.machine_plus(id, &saved.fingerprint, &root, cx)
+                    });
                 guide = guide.child(self.remote_folder_row(
                     key,
                     &group.folder,
