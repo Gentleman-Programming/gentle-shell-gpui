@@ -116,14 +116,17 @@ pub fn managed_daemon_port(ps_output: &str) -> Option<u16> {
     port.parse::<u16>().ok().filter(|port| *port != 0)
 }
 
-/// Whether `served` is older than `installed`, both stable `X.Y.Z` (an
-/// optional `v` prefix). Versions that can't be compared (a dev build) are not
-/// older.
+/// Comparable Engram version, allowing the server's optional `v` prefix.
+pub fn server_version_parts(version: &str) -> Option<[&str; 3]> {
+    crate::version::stable_parts(version.strip_prefix('v').unwrap_or(version))
+}
+
+/// Only a known older version is eligible for automatic restart.
 pub fn server_version_older(served: &str, installed: &str) -> bool {
-    fn parts(version: &str) -> Option<[&str; 3]> {
-        crate::version::stable_parts(version.strip_prefix('v').unwrap_or(version))
-    }
-    match (parts(served), parts(installed)) {
+    match (
+        server_version_parts(served),
+        server_version_parts(installed),
+    ) {
         (Some(served), Some(installed)) => crate::version::is_newer(installed, served),
         _ => false,
     }

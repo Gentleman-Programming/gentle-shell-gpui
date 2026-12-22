@@ -614,6 +614,9 @@ fn engram_base_url() -> String {
 fn engram_health_version(base: &str) -> Option<ServerHealth> {
     #[cfg(test)]
     if tests::isolated_update() {
+        if let Ok(body) = std::fs::read_to_string(engram_bin()?.with_extension("health")) {
+            return ServerHealth::from_json(&serde_json::from_str(&body).ok()?);
+        }
         return ServerHealth::from_json(&serde_json::json!({
             "status": "ok", "service": "engram", "version": "3.6.2",
             "instance_id": tests::INSTANCE,
@@ -647,7 +650,12 @@ fn restart_engram_server(
     words: &Words,
 ) -> Option<String> {
     let base = engram_base_url();
-    let served = engram_health_version(&base)?;
+    let warning = |message: &str| Some(message.replace("{version}", installed));
+    let Some(served) = engram_health_version(&base)
+        .filter(|health| engram::server_version_parts(&health.version).is_some())
+    else {
+        return warning(&words.engram_server_unknown);
+    };
     if !engram::server_version_older(&served.version, installed) {
         return None;
     }
@@ -657,7 +665,6 @@ fn restart_engram_server(
         .and_then(|ps| engram::managed_daemon_port(&ps));
     let local = managed_port.and_then(|_| engram_output(engram, &["instance-id"]));
     let local = local.as_deref();
-    let warning = |message: &str| Some(message.replace("{version}", installed));
     match engram::server_update(Some(&served), installed, managed_port, health_port, local) {
         ServerUpdate::Nothing => None,
         ServerUpdate::Report => warning(&words.engram_server_unmanaged),
@@ -1033,6 +1040,40 @@ mod tests {
         let target = dunce::canonicalize(active).unwrap();
         let installed = format!("Engram 3.7.2 {} {}.", words.installed_in, target.display());
         assert_eq!(lines.into_inner().unwrap(), [installed]);
+    }
+
+    #[test]
+    fn local_upgrade_advises_only_when_the_server_version_is_unknown() {
+        if !isolated_update() {
+            return run_update_apart(
+                "features::setup::extras::tests::local_upgrade_advises_only_when_the_server_version_is_unknown",
+                "http://127.0.0.1:7437",
+            );
+        }
+        let active = engram_bin().unwrap();
+        fixture(&active, OLD);
+        let words = Words::english();
+        let advice = Some(
+            "Engram 3.7.2 is installed. We couldn't check the server version. If a server is running an older version, restart it manually.",
+        );
+        for (body, expected) in [
+            ("", advice),
+            (r#"{"service":"engram"}"#, advice),
+            (r#"{"service":"engram","version":"dev"}"#, advice),
+            (r#"{"service":"engram","version":"v3.7.2"}"#, None),
+            (r#"{"service":"engram","version":"3.8.0"}"#, None),
+        ] {
+            fs::write(active.with_extension("health"), body).unwrap();
+            let lines = Mutex::new(Vec::new());
+            let log = |line| lines.lock().unwrap().push(line);
+            let update = super::super::upgrade_engram(&log, &words).unwrap();
+            assert_eq!(update.version, "3.7.2");
+            assert_eq!(update.restart_warning.as_deref(), expected, "{body}");
+            assert_eq!(fs::read_to_string(&active).unwrap(), NEW);
+            let target = dunce::canonicalize(&active).unwrap();
+            let installed = format!("Engram 3.7.2 {} {}.", words.installed_in, target.display());
+            assert_eq!(lines.into_inner().unwrap(), [installed]);
+        }
     }
 
     #[test]

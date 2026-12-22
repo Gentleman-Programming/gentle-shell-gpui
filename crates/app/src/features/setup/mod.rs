@@ -185,6 +185,7 @@ pub struct Words {
     engram_server_serves: String,
     engram_restart_failed: String,
     engram_restart_unverified: String,
+    engram_server_unknown: String,
     engram_server_unmanaged: String,
     // The provider sign-in.
     provider_signed_in: String,
@@ -428,6 +429,7 @@ impl Words {
             engram_server_serves: text("setup.engram.server_serves"),
             engram_restart_failed: text("setup.engram.restart_failed"),
             engram_restart_unverified: text("setup.engram.restart_unverified"),
+            engram_server_unknown: text("setup.engram.server_unknown"),
             engram_server_unmanaged: text("setup.engram.server_unmanaged"),
             provider_signed_in: text("setup.provider.signed_in"),
             provider_key_set: text("setup.provider.key_set"),

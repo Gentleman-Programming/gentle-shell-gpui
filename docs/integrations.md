@@ -783,7 +783,7 @@ Engram (`engram.rs`): the installed version from `engram version`, the latest fr
 
 After a local upgrade, Setup reads `/health` at the Memory screen's endpoint (2 s, no proxy, credentials or redirects). For an older server, it runs the updated executable's `restart -p <port>` only if `engram ps` reports one managed daemon at the exact IPv4 endpoint `http://127.0.0.1:<port>` it probes (not `localhost` or `[::1]`) and the healthy response's `instance_id` matches the executable's `engram instance-id` (32 hex digits). A shared port alone is not proof, particularly with WSL. If identity is missing or uncertain, Setup requests a manual restart instead.
 
-A verified binary installation remains successful even if the server needs attention. Both Setup and Configuration show a separate warning if the restart command fails or if the same endpoint does not confirm the same installation serving the installed version afterwards.
+A verified binary installation remains successful even if the server needs attention. If the initial local health check times out or returns no comparable version, Setup advises a manual restart only if an older server is running. Both Setup and Configuration show a separate warning if the restart command fails or if the same endpoint does not confirm the same installation serving the installed version afterwards.
 
 ### App update (`features/app_update/`)
 

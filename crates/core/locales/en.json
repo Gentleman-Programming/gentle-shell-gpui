@@ -3428,6 +3428,7 @@
   "setup.engram.restart_failed": "Engram {version} is installed. The server restart failed. Restart it manually.",
   "setup.engram.restart_unverified": "Engram {version} is installed. We couldn't confirm that this server is running it after the restart. Check the server and restart it manually if needed.",
   "setup.engram.close": "Close Engram if it is running, then try again.",
+  "setup.engram.server_unknown": "Engram {version} is installed. We couldn't check the server version. If a server is running an older version, restart it manually.",
   "setup.engram.server_unmanaged": "Engram {version} is installed. The server still runs an older version. We couldn't verify that it's safe to restart it automatically. Restart it manually.",
   "setup.provider.signed_in": "Signed in:",
   "setup.provider.key_set": "is set",
