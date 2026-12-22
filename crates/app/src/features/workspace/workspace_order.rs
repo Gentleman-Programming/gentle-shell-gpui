@@ -52,7 +52,8 @@
 //! order Manual asks for there; rows that come while it holds append at
 //! the end, in arrival order — a machine's sessions in the order their
 //! machine's lists first brought them, so a list that lands before the
-//! next draw never reorders an earlier arrival — and a machine whose
+//! next draw never reorders an earlier arrival, and below its workspaces
+//! and folder groups, which take them once the freeze lifts — and a machine whose
 //! list goes empty while its rows are frozen keeps the view through
 //! every rebuild: the sessions that come back draw in the order they
 //! froze in, not the one their returning list sorts them into, while
@@ -718,6 +719,9 @@ impl Workspace {
                 fingerprint.clone(),
                 MachineOrderView::new(&keys, painted, &fresh),
             );
+            if let Some(view) = self.machine_order_views.get_mut(fingerprint) {
+                view.hold_folders(machine);
+            }
             remote::machine_rows_froze(fingerprint, cx);
         }
         let drawn = self
@@ -741,7 +745,18 @@ impl Workspace {
     /// that connected under the pointer getting its frozen view there,
     /// on its first draw ([`remote::machine_rows_froze`]) — so the set
     /// the lists read is the set of machines a freeze really holds.
-    fn note_machine_freezes(&self, cx: &mut App) {
+    ///
+    /// Each frozen session's folder is held here too, before a later list
+    /// can change it ([`MachineOrderView::hold_folders`]).
+    fn note_machine_freezes(&mut self, cx: &mut App) {
+        for machine in remote::get(cx)
+            .into_iter()
+            .flat_map(|state| state.machines())
+        {
+            if let Some(view) = self.machine_order_views.get_mut(&machine.saved.fingerprint) {
+                view.hold_folders(machine);
+            }
+        }
         remote::frozen_machines_replaced(self.machine_order_views.keys().cloned().collect(), cx);
     }
 
@@ -791,8 +806,16 @@ impl Workspace {
 /// it is gone and, its id being the session itself rather than a name
 /// a new row could reuse, takes its frozen place back when its server
 /// lists it again.
+///
+/// The rows are split among the machine's workspaces and folder groups, so
+/// the end of the list is not the end of each: a session that came while
+/// the freeze holds has no folder here ([`Self::is_late`]) and draws below
+/// all of them until it lifts, moving no row already painted.
 pub(super) struct MachineOrderView {
     order: FrozenOrder<String>,
+    /// The folder each frozen session ran in when it froze, by its id:
+    /// what keeps it, and its folder's place, where they were painted.
+    folders: HashMap<String, Option<String>>,
 }
 
 impl MachineOrderView {
@@ -802,9 +825,48 @@ impl MachineOrderView {
     fn new(keys: &[String], drawn: &[String], fresh: &[usize]) -> Self {
         let mut view = Self {
             order: FrozenOrder::default(),
+            folders: HashMap::new(),
         };
         view.order.pointer(true, false, true, keys, drawn, fresh);
         view
+    }
+
+    /// Hold the folder each frozen session of `machine` runs in, unless
+    /// it is held already.
+    fn hold_folders(&mut self, machine: &remote::Machine) {
+        let frozen = self.order.frozen();
+        for session in &machine.sessions {
+            if frozen.contains(&session.id) {
+                self.folders
+                    .entry(session.id.clone())
+                    .or_insert_with(|| session.cwd.clone());
+            }
+        }
+    }
+
+    /// Whether the session `id` came while the freeze holds.
+    pub(super) fn is_late(&self, id: &str) -> bool {
+        !self.folders.contains_key(id)
+    }
+
+    /// The folder the session `id` froze in; `None` when it didn't freeze.
+    pub(super) fn folder_of(&self, id: &str) -> Option<&Option<String>> {
+        self.folders.get(id)
+    }
+
+    /// The frozen sessions and their folders, in the frozen order, those
+    /// gone since included.
+    pub(super) fn frozen_folders(&self) -> impl Iterator<Item = (&String, &Option<String>)> {
+        self.order
+            .frozen()
+            .iter()
+            .filter_map(|id| self.folders.get_key_value(id))
+    }
+
+    /// The user dragged the session `id`, running in `folder`, somewhere:
+    /// it lists there at once, late or not.
+    pub(super) fn admit(&mut self, id: &str, folder: Option<String>) {
+        self.folders.entry(id.to_owned()).or_insert(folder);
     }
 
     /// The order its rows draw in, as positions into `keys`
@@ -842,6 +904,8 @@ impl MachineOrderView {
 
     /// The order setting changed ([`FrozenOrder::changed`]).
     fn changed(&mut self, freezable: bool, keys: &[String], fresh: &[usize]) -> bool {
+        // The rows freeze anew, each where it runs now.
+        self.folders.clear();
         self.order.changed(freezable, keys, fresh)
     }
 }

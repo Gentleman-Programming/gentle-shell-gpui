@@ -536,6 +536,12 @@ impl<K: Eq + Hash + Clone> FrozenOrder<K> {
         self.frozen.is_some() && (self.pointer_over || self.dragging)
     }
 
+    /// The keys the freeze holds, in their frozen order, those gone since
+    /// included; none without a freeze.
+    pub fn frozen(&self) -> &[K] {
+        self.frozen.as_deref().unwrap_or_default()
+    }
+
     /// The frozen rows as they draw now, as positions into `keys` (each
     /// row's key, in the list's own order): each frozen key matched to a
     /// row of its own, used once, keys that are gone skipped, keys that

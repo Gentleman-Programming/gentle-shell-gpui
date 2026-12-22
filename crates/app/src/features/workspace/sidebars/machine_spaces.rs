@@ -114,10 +114,10 @@ struct MachineSpaceDrag {
 /// Dragged by one of another machine's session or shell rows: dropped on
 /// one of that machine's workspaces, or on the machine, it lists there.
 #[derive(Clone)]
-struct MachineItemDrag {
-    machine: String,
-    item: MachineItem,
-    label: SharedString,
+pub(super) struct MachineItemDrag {
+    pub machine: String,
+    pub item: MachineItem,
+    pub label: SharedString,
 }
 
 impl MachineSpaces {
@@ -614,7 +614,7 @@ impl Workspace {
     /// One of another machine's sessions or shells dropped on `onto`: a
     /// row's machine and the root of its workspace there (none: the
     /// machine's own row).
-    fn drop_machine_item(
+    pub(super) fn drop_machine_item(
         &mut self,
         drag: &MachineItemDrag,
         onto: (&str, Option<&str>),
@@ -624,6 +624,14 @@ impl Workspace {
             .machine_spaces
             .pin(&drag.machine, drag.item.clone(), onto)
         {
+            if let MachineItem::Session(id) = &drag.item
+                && let Some(view) = self.machine_order_views.get_mut(&drag.machine)
+            {
+                let cwd = listed_machine(&drag.machine, cx)
+                    .and_then(|entry| entry.sessions.iter().find(|info| info.id == *id))
+                    .and_then(|info| info.cwd.clone());
+                view.admit(id, cwd);
+            }
             self.schedule_save(cx);
             cx.notify();
         }
@@ -727,7 +735,11 @@ impl Workspace {
         let mut flat = MachineList::default();
         for (session, placement) in listing.sessions.into_iter().zip(placed) {
             match placement {
-                Placement::Workspace(index) => nested[index].sessions.push(session),
+                // One that came while the rows are frozen would move those
+                // below: it waits at the end of the machine's list.
+                Placement::Workspace(index) if !session.late => {
+                    nested[index].sessions.push(session)
+                }
                 _ => flat.sessions.push(session),
             }
         }
@@ -769,6 +781,45 @@ impl Workspace {
             })
             .collect();
         (rows, left, flat.matching(found))
+    }
+
+    /// The keys of the folders `machine`'s own list groups its sessions by,
+    /// in the order they froze in; none while its rows aren't frozen. A
+    /// session gone since still counts, so its folder keeps its place.
+    pub(super) fn frozen_machine_folders(
+        &self,
+        machine: &str,
+        ignore_case: bool,
+        cx: &App,
+    ) -> Vec<String> {
+        let Some(view) = self.machine_order_views.get(machine) else {
+            return Vec::new();
+        };
+        let sessions: Vec<ListedSession> = view
+            .frozen_folders()
+            .map(|(id, cwd)| ListedSession {
+                id: id.clone(),
+                title: String::new(),
+                status: None,
+                cwd: cwd.clone(),
+                late: false,
+            })
+            .collect();
+        let spaces: Vec<SavedMachineWorkspace> = self
+            .machine_spaces
+            .list
+            .iter()
+            .filter(|space| space.machine == machine)
+            .cloned()
+            .collect();
+        let placed = self.place_in_machine_spaces(machine, &spaces, &sessions, cx);
+        sessions
+            .iter()
+            .zip(placed)
+            .filter(|(_, placement)| !matches!(placement, Placement::Workspace(_)))
+            .filter_map(|(session, _)| machines::folder(session.cwd.as_deref()?, ignore_case))
+            .map(|folder| folder.key)
+            .collect()
     }
 
     /// Where each of `machine`'s `sessions` lists among its workspaces
@@ -1176,6 +1227,7 @@ impl Workspace {
                 title: info.title.clone(),
                 status: None,
                 cwd: info.cwd.clone(),
+                late: false,
             })
             .collect();
         let placed = self.place_in_machine_spaces(machine, &spaces, &sessions, cx);

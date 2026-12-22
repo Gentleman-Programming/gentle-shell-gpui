@@ -19,6 +19,7 @@ use crate::features::remote::{
 use crate::features::terminal::{INITIAL_GRID, TerminalView};
 use crate::features::workspaces::MachineItem;
 use gentle_core::remote_machines::{self as machines, Placement, SessionStatus, Tone};
+use std::collections::HashSet;
 
 /// Whether this computer's folders compare without case: its own file
 /// system doesn't tell `Repo` from `repo` apart. Another machine's folders
@@ -41,8 +42,11 @@ pub(super) struct ListedSession {
     pub id: String,
     pub title: String,
     pub status: Option<SessionStatus>,
-    /// The folder it runs in, on its own machine: what groups it.
+    /// The folder it runs in, on its own machine: what groups it. While
+    /// the rows are frozen, the one it froze in.
     pub cwd: Option<String>,
+    /// It came while the rows are frozen: it draws below them all.
+    pub late: bool,
 }
 
 impl ListedSession {
@@ -191,18 +195,23 @@ impl Workspace {
                 // order notes nothing yet: the paint is noted below, only
                 // for the rows the search leaves this frame drawing
                 // ([`Self::note_machine_order_drawn`]).
-                let sessions: Vec<_> = self
-                    .machine_session_order(machine, cx)
+                let order = self.machine_session_order(machine, cx);
+                let fingerprint = machine.saved.fingerprint.as_str();
+                let frozen = self.machine_order_views.get(fingerprint);
+                let sessions: Vec<_> = order
                     .into_iter()
                     .map(|at| &machine.sessions[at])
                     .map(|info| ListedSession {
                         id: info.id.clone(),
                         title: info.title.clone(),
                         status: machine.status(info),
-                        cwd: info.cwd.clone(),
+                        cwd: frozen
+                            .and_then(|view| view.folder_of(&info.id))
+                            .unwrap_or(&info.cwd)
+                            .clone(),
+                        late: frozen.is_some_and(|view| view.is_late(&info.id)),
                     })
                     .collect();
-                let fingerprint = machine.saved.fingerprint.as_str();
                 let open = open_terminals
                     .get(fingerprint)
                     .map_or(&[][..], Vec::as_slice);
@@ -349,7 +358,9 @@ impl Workspace {
             // workspace; the ones
             // whose server didn't say where they run list flat, as they
             // always did.
-            let (folders, loose) = machines::group_by_folder(
+            let (late, sessions): (Vec<_>, Vec<_>) =
+                sessions.into_iter().partition(|session| session.late);
+            let (mut folders, loose) = machines::group_by_folder(
                 sessions
                     .into_iter()
                     .map(|session| (session.cwd.clone(), session))
@@ -357,39 +368,23 @@ impl Workspace {
                 ignore_case,
             );
             let searching = !query.is_empty();
+            // Frozen, the folders keep their painted order, whichever of
+            // their sessions ended since.
+            let frozen = self.frozen_machine_folders(&saved.fingerprint, ignore_case, cx);
+            folders.sort_by_key(|group| {
+                frozen
+                    .iter()
+                    .position(|key| *key == group.folder.key)
+                    .unwrap_or(usize::MAX)
+            });
+            let painted = folders.len();
+            let mut grouped: HashSet<String> = folders
+                .iter()
+                .map(|group| group.folder.key.clone())
+                .collect();
             for (n, group) in folders.into_iter().enumerate() {
-                let key = format!("{}\u{1}{}", saved.fingerprint, group.folder.key);
-                let folder_open = searching || !self.remote_closed.contains(&key);
-                let count = group.sessions.len();
-                let tone = machines::folder_tone(
-                    group
-                        .sessions
-                        .iter()
-                        .filter_map(|session| session.status.as_ref().map(|status| status.tone)),
-                );
-                guide = guide.child(self.remote_folder_row(
-                    key,
-                    &group.folder,
-                    count,
-                    folder_open,
-                    tone,
-                    cx,
-                ));
-                if !folder_open {
-                    continue;
-                }
-                let mut nested = Self::indent_guide();
-                for (m, session) in group.sessions.into_iter().enumerate() {
-                    let at = session.at(&saved);
-                    nested = nested.child(self.remote_session_row(
-                        format!("{ix}-{n}-{m}"),
-                        at,
-                        session.status,
-                        None,
-                        cx,
-                    ));
-                }
-                guide = guide.child(nested);
+                guide =
+                    guide.children(self.remote_folder_group((ix, n), &saved, group, searching, cx));
             }
             for (n, session) in loose.into_iter().enumerate() {
                 let at = session.at(&saved);
@@ -421,6 +416,47 @@ impl Workspace {
                         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                         .debug_selector(|| "machine-terminals-error".into()),
                 );
+            }
+            // Last, the sessions that came while the rows are frozen, as
+            // they came: under their folder's name when no row has it yet,
+            // else alone, so that none already drawn moves. Each joins its
+            // workspace or folder once the pointer leaves.
+            let folder_of = |session: &ListedSession| {
+                let cwd = session.cwd.as_deref()?;
+                machines::folder(cwd, ignore_case)
+            };
+            let (mut groups, mut alone) = (painted, 0);
+            let mut late = late.into_iter().peekable();
+            while let Some(session) = late.next() {
+                if let Some(folder) = folder_of(&session)
+                    && grouped.insert(folder.key.clone())
+                {
+                    let mut sessions = vec![session];
+                    while let Some(next) = late.next_if(|next| {
+                        folder_of(next).is_some_and(|other| other.key == folder.key)
+                    }) {
+                        sessions.push(next);
+                    }
+                    let group = machines::FolderGroup { folder, sessions };
+                    guide = guide.children(self.remote_folder_group(
+                        (ix, groups),
+                        &saved,
+                        group,
+                        searching,
+                        cx,
+                    ));
+                    groups += 1;
+                } else {
+                    let at = session.at(&saved);
+                    guide = guide.child(self.remote_session_row(
+                        format!("{ix}-late-{alone}"),
+                        at,
+                        session.status,
+                        None,
+                        cx,
+                    ));
+                    alone += 1;
+                }
             }
             let bot_query = if found(&saved.name) { "" } else { &query };
             section =
@@ -631,6 +667,44 @@ impl Workspace {
             .border_l_1()
             .border_color(ui::border().opacity(0.6))
             .gap_px()
+    }
+
+    /// Folder `n` of machine `saved` (row `ix`): its row and, unless it is
+    /// folded, its sessions; a search shows them folded or not.
+    fn remote_folder_group(
+        &self,
+        (ix, n): (usize, usize),
+        saved: &SavedMachine,
+        group: machines::FolderGroup<ListedSession>,
+        searching: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let key = format!("{}\u{1}{}", saved.fingerprint, group.folder.key);
+        let open = searching || !self.remote_closed.contains(&key);
+        let count = group.sessions.len();
+        let tone = machines::folder_tone(
+            group
+                .sessions
+                .iter()
+                .filter_map(|session| session.status.as_ref().map(|status| status.tone)),
+        );
+        let row = self.remote_folder_row(key, &group.folder, count, open, tone, cx);
+        let mut drawn = vec![row.into_any_element()];
+        if open {
+            let mut nested = Self::indent_guide();
+            for (m, session) in group.sessions.into_iter().enumerate() {
+                let at = session.at(saved);
+                nested = nested.child(self.remote_session_row(
+                    format!("{ix}-{n}-{m}"),
+                    at,
+                    session.status,
+                    None,
+                    cx,
+                ));
+            }
+            drawn.push(nested.into_any_element());
+        }
+        drawn
     }
 
     /// A folder of another machine as a row: a chevron that opens or closes
@@ -9149,5 +9223,253 @@ mod tests {
         );
         workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(false, cx));
         assert_eq!(folders(&mut cx), ["/a", "/b"], "leaving swaps the folders");
+    }
+
+    /// A session of the machine [`frozen_machine`] serves: working in
+    /// `cwd` there since `since`.
+    fn at_work(id: &str, cwd: &str, since: u64) -> SessionInfo {
+        SessionInfo {
+            activity: Some(pi_rpc::remote::relay::Activity::Working),
+            since: Some(since),
+            cwd: Some(cwd.into()),
+            ..SessionInfo::named(id, id)
+        }
+    }
+
+    /// A machine serving `sessions` under Last activity, with a workspace
+    /// for each of `roots`, painted, and then the pointer over the list.
+    fn frozen_machine(
+        cx: &mut TestAppContext,
+        name: &str,
+        roots: &[&str],
+        sessions: Vec<SessionInfo>,
+    ) -> (
+        gpui_kit::Entity<super::Workspace>,
+        gpui_kit::VisualTestContext,
+        String,
+        Scratch,
+    ) {
+        use crate::features::workspace::{TabLayout, workspace_order};
+        use gentle_core::remote_machines::TailnetAddress;
+        use gentle_core::workspaces::WorkspaceOrder;
+
+        // The re-served list arrives on the connection's reader thread.
+        cx.executor().allow_parking();
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-frozen-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let space = Space::new("app".into(), scratch.0.clone());
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        let saved =
+            SavedMachine::over_tailnet(&TailnetAddress::parse("tailscale://127.0.0.1").unwrap());
+        let fingerprint = saved.fingerprint.clone();
+        cx.update(|_, cx| {
+            remote::load(Some(store), Some(dir), false, cx);
+            let (connection, _) = recorded();
+            remote::serve_machine(
+                saved,
+                connection,
+                &pi_rpc::remote::plain::hello(),
+                sessions,
+                cx,
+            );
+            cx.set_global(workspace_order::Choice(WorkspaceOrder::Activity));
+            workspace.update(cx, |ws, cx| {
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+                for root in roots {
+                    ws.add_machine_space(&fingerprint, root, cx);
+                }
+            });
+        });
+        row_top(&mut cx, "sidebar-machine-0");
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(true, cx));
+        (workspace, cx, fingerprint, scratch)
+    }
+
+    /// Where the row `selector` draws now, if it does.
+    fn row_top(
+        cx: &mut gpui_kit::VisualTestContext,
+        selector: &'static str,
+    ) -> Option<gpui_kit::Pixels> {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.debug_bounds(selector).map(|bounds| bounds.top())
+    }
+
+    /// A session that comes to a painted folder while the pointer is over
+    /// the list draws below every painted row, so none moves; it joins its
+    /// folder once the pointer leaves. A second one never moves the first.
+    #[gpui_kit::test]
+    fn a_session_coming_to_a_frozen_folder_moves_no_painted_row(cx: &mut TestAppContext) {
+        let (a1, b1) = (at_work("a1", "/a", 900), at_work("b1", "/b", 50));
+        let (workspace, mut cx, fingerprint, _scratch) =
+            frozen_machine(cx, "folder", &[], vec![a1.clone(), b1.clone()]);
+        let (first, second) = (
+            "sidebar-remote-session-0-0-0",
+            "sidebar-remote-session-0-1-0",
+        );
+        let painted = (row_top(&mut cx, first), row_top(&mut cx, second));
+        assert!(painted.0.is_some() && painted.0 < painted.1);
+
+        let a2 = at_work("a2", "/a", 2000);
+        let list = [a1.clone(), b1.clone(), a2.clone()];
+        re_serve(&fingerprint, &mut cx, &list, 2);
+        assert_eq!(
+            (row_top(&mut cx, first), row_top(&mut cx, second)),
+            painted,
+            "the painted rows hold their places"
+        );
+        let late = "sidebar-remote-session-0-late-0";
+        let came = row_top(&mut cx, late);
+        assert!(came > painted.1, "the one that came draws below them");
+
+        // One more for each folder: nothing drawn so far moves.
+        let list = [
+            a1,
+            b1,
+            a2,
+            at_work("b2", "/b", 3000),
+            at_work("a3", "/a", 4000),
+        ];
+        re_serve(&fingerprint, &mut cx, &list, 3);
+        assert_eq!((row_top(&mut cx, first), row_top(&mut cx, second)), painted);
+        assert_eq!(row_top(&mut cx, late), came);
+        let next = row_top(&mut cx, "sidebar-remote-session-0-late-1");
+        assert!(next > came);
+        assert!(row_top(&mut cx, "sidebar-remote-session-0-late-2") > next);
+
+        // Left: /a (a3, a2, a1), then /b (b2, b1).
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(false, cx));
+        assert!(row_top(&mut cx, late).is_none());
+        assert!(row_top(&mut cx, "sidebar-remote-session-0-0-2").is_some());
+        assert!(row_top(&mut cx, "sidebar-remote-session-0-1-1").is_some());
+        assert!(row_top(&mut cx, "sidebar-remote-session-0-1-2").is_none());
+    }
+
+    /// The same for a machine's workspaces: the one that comes to the
+    /// first leaves the second's rows where they are.
+    #[gpui_kit::test]
+    fn a_session_coming_to_a_frozen_machine_workspace_moves_no_painted_row(
+        cx: &mut TestAppContext,
+    ) {
+        let (a1, b1) = (at_work("a1", "/a", 900), at_work("b1", "/b", 50));
+        let (workspace, mut cx, fingerprint, _scratch) =
+            frozen_machine(cx, "space", &["/a", "/b"], vec![a1.clone(), b1.clone()]);
+        let (first, second) = (
+            "sidebar-remote-session-0-w0-0",
+            "sidebar-remote-session-0-w1-0",
+        );
+        let painted = (row_top(&mut cx, first), row_top(&mut cx, second));
+        assert!(painted.0.is_some() && painted.0 < painted.1);
+
+        let b2 = at_work("b2", "/b", 1500);
+        let list = [a1.clone(), b1.clone(), b2.clone()];
+        re_serve(&fingerprint, &mut cx, &list, 2);
+        // Below the workspaces, under its folder's name.
+        let came = row_top(&mut cx, "sidebar-remote-session-0-0-0");
+        assert!(came > painted.1);
+
+        let list = [a1, b1, b2, at_work("a2", "/a", 2000)];
+        re_serve(&fingerprint, &mut cx, &list, 3);
+        assert_eq!(
+            (row_top(&mut cx, first), row_top(&mut cx, second)),
+            painted,
+            "the painted rows hold their places"
+        );
+        assert_eq!(row_top(&mut cx, "sidebar-remote-session-0-0-0"), came);
+        assert!(row_top(&mut cx, "sidebar-remote-session-0-1-0") > came);
+
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(false, cx));
+        assert!(row_top(&mut cx, "sidebar-remote-session-0-w0-1").is_some());
+        assert!(row_top(&mut cx, "sidebar-remote-session-0-w1-1").is_some());
+        assert!(row_top(&mut cx, "sidebar-remote-session-0-0-0").is_none());
+    }
+
+    /// A folder that comes while frozen draws below every painted row,
+    /// though its session is the last active, and first once the pointer
+    /// leaves.
+    #[gpui_kit::test]
+    fn a_folder_coming_to_a_frozen_machine_draws_below_the_painted_rows(cx: &mut TestAppContext) {
+        let list = [
+            at_work("a1", "/a", 900),
+            at_work("b1", "/b", 50),
+            at_work("b2", "/b", 40),
+        ];
+        let (workspace, mut cx, fingerprint, _scratch) =
+            frozen_machine(cx, "new-folder", &[], list.to_vec());
+        let (first, last) = (
+            "sidebar-remote-session-0-0-0",
+            "sidebar-remote-session-0-1-1",
+        );
+        let painted = (row_top(&mut cx, first), row_top(&mut cx, last));
+        assert!(painted.0.is_some() && painted.0 < painted.1);
+        let mut list = list.to_vec();
+        list.insert(0, at_work("c1", "/c", 2000));
+        re_serve(&fingerprint, &mut cx, &list, 2);
+        assert_eq!((row_top(&mut cx, first), row_top(&mut cx, last)), painted);
+        assert!(row_top(&mut cx, "sidebar-remote-session-0-2-0") > painted.1);
+
+        // Left: /c, /a, then /b with its two.
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(false, cx));
+        assert!(row_top(&mut cx, last).is_none());
+        assert!(row_top(&mut cx, "sidebar-remote-session-0-2-1").is_some());
+    }
+
+    /// A frozen folder keeps its place when the session that put it there
+    /// ends, before any repaint too: /a (a1, a2) stays above /b (b1, b2,
+    /// b3), though b1 now comes before a2.
+    #[gpui_kit::test]
+    fn a_frozen_folder_keeps_its_place_without_its_first_session(cx: &mut TestAppContext) {
+        let list = [
+            at_work("a1", "/a", 900),
+            at_work("b1", "/b", 800),
+            at_work("a2", "/a", 700),
+            at_work("b2", "/b", 600),
+            at_work("b3", "/b", 500),
+        ];
+        let (workspace, mut cx, fingerprint, _scratch) =
+            frozen_machine(cx, "first-gone", &[], list.to_vec());
+        re_serve(&fingerprint, &mut cx, &list[1..], 2);
+        assert!(row_top(&mut cx, "sidebar-remote-session-0-0-0").is_some());
+        assert!(
+            row_top(&mut cx, "sidebar-remote-session-0-0-1").is_none(),
+            "/a, with one session left, still draws first"
+        );
+        workspace.update(&mut cx, |ws, cx| ws.workspace_order_hover(false, cx));
+        assert!(row_top(&mut cx, "sidebar-remote-session-0-0-2").is_some());
+    }
+
+    /// A session that came while frozen lists where the user drags it at
+    /// once, the freeze or not.
+    #[gpui_kit::test]
+    fn a_late_session_dragged_to_a_machine_workspace_lists_there(cx: &mut TestAppContext) {
+        use super::super::machine_spaces::MachineItemDrag;
+        use crate::features::workspaces::MachineItem;
+
+        let (a1, b1) = (at_work("a1", "/a", 900), at_work("b1", "/b", 50));
+        let (workspace, mut cx, fingerprint, _scratch) =
+            frozen_machine(cx, "drag", &["/a", "/b"], vec![a1.clone(), b1.clone()]);
+        re_serve(
+            &fingerprint,
+            &mut cx,
+            &[a1, b1, at_work("c1", "/c", 2000)],
+            2,
+        );
+        assert!(row_top(&mut cx, "sidebar-remote-session-0-w0-1").is_none());
+        workspace.update(&mut cx, |ws, cx| {
+            let drag = MachineItemDrag {
+                machine: fingerprint.clone(),
+                item: MachineItem::Session("c1".into()),
+                label: "c1".into(),
+            };
+            ws.drop_machine_item(&drag, (&fingerprint, Some("/a")), cx);
+        });
+        assert!(row_top(&mut cx, "sidebar-remote-session-0-w0-1").is_some());
     }
 }
