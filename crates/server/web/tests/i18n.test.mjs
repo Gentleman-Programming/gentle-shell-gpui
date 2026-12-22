@@ -82,3 +82,9 @@ test('a value that looks like a replacement pattern is shown as typed', () => {
   assert.equal(serverError('echo "$&" is not reachable'), 'echo "$&" is not reachable.');
   assert.equal(serverError("it's $' is not reachable"), "it's $' is not reachable.");
 });
+
+test('a value that names another placeholder is shown as typed', () => {
+  useTexts(english);
+  const { failed } = profilesOf({ name: '{message}', host: false });
+  assert.equal(failed('no answer'), english['phone.ui.profiles_failed_on'].replace('{message}', 'no answer').replace('{machine}', '{message}'));
+});

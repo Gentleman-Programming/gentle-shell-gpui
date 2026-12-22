@@ -26,7 +26,8 @@ export function useTexts(catalog) {
 }
 function ui(name, vars = {}) {
   const text = (words || botTexts)?.[`phone.ui.${name}`] ?? name;
-  return Object.entries(vars).reduce((out, [k, v]) => out.replaceAll(`{${k}}`, () => String(v)), text);
+  // In one pass: a value that reads as another placeholder stays as typed.
+  return text.replace(/\{(\w+)\}/g, (all, k) => (Object.hasOwn(vars, k) ? String(vars[k]) : all));
 }
 // A count's words: the catalog's `<name>_one` for one, `<name>_many` for any
 // other, as `need_one` and `need_many`; `{n}` is the count.
