@@ -134,20 +134,21 @@ impl PaletteView {
                     .child(Icon::new(row.icon).small()),
             )
             .map(|d| match renaming {
-                Some(state) => {
-                    d.child(
-                        ui::field()
-                            .h(rems(30. / 16.))
-                            .w(rems(280. / 16.))
-                            .child(div().flex_1().child(Input::new(&state).appearance(false)))
-                            .child(ui::key_button("palette-rename-enter", "↵").on_click(
-                                cx.listener(|this, _, window, cx| {
+                Some(state) => d.child(
+                    ui::field()
+                        .h(rems(30. / 16.))
+                        .w(rems(280. / 16.))
+                        .child(div().flex_1().child(Input::new(&state).appearance(false)))
+                        .child(
+                            ui::key_button("palette-rename-enter", "↵")
+                                .aria_label(language::text(cx, "palette.row.rename"))
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     cx.stop_propagation();
                                     this.press_enter(window, cx);
-                                }),
-                            )),
-                    )
-                }
+                                }))
+                                .test_support(),
+                        ),
+                ),
                 None => d.child(
                     h_flex()
                         .flex_1()
@@ -233,6 +234,30 @@ impl PaletteView {
                                     })),
                             )
                         }),
+                )
+            })
+            .when_some(recent_folder(&row.action), |d, folder| {
+                d.child(
+                    h_flex()
+                        .flex_none()
+                        .invisible()
+                        .when(selected, |d| d.visible())
+                        .group_hover("palette-row", |s| s.visible())
+                        .child(
+                            ActionButton::new(("recent-forget", i))
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(IconName::X))
+                                .tooltip(format!(
+                                    "{} ({})",
+                                    language::text(cx, "palette.row.forget_folder"),
+                                    super::keyboard::forget_folder_keys()
+                                ))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.forget_folder(folder.clone(), cx);
+                                })),
+                        ),
                 )
             })
             .test_support()
@@ -333,6 +358,32 @@ impl Render for PaletteView {
         if empty {
             list = list.child(self.render_empty(cx));
         }
+        // Enter and Escape finish a rename in progress (`press_enter`,
+        // `press_escape`), so their controls say so.
+        let renaming = self.renaming.is_some();
+        // A selected recent folder can be forgotten from the keyboard
+        // (`forget_selected_folder`), so the footer shows its keys.
+        let forgets = !renaming
+            && self
+                .rows
+                .get(self.selected.min(self.rows.len().saturating_sub(1)))
+                .is_some_and(|row| recent_folder(&row.action).is_some());
+        let enter_label = language::text(
+            cx,
+            if renaming {
+                "palette.footer.rename"
+            } else {
+                "palette.footer.run"
+            },
+        );
+        let escape_label = language::text(
+            cx,
+            if renaming {
+                "palette.footer.cancel_rename"
+            } else {
+                "palette.footer.close"
+            },
+        );
         let panel = v_flex()
             .id("palette")
             .w(rems(680. / 16.))
@@ -366,6 +417,7 @@ impl Render for PaletteView {
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(IconName::X))
+                            .tooltip(escape_label.clone())
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.press_escape(window, cx)),
                             ),
@@ -398,12 +450,27 @@ impl Render for PaletteView {
                             ),
                             ui::hint(
                                 [ui::key_button("palette-run", "↵")
+                                    .aria_label(enter_label)
                                     .debug_selector(|| "palette-run".into())
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.press_enter(window, cx)
-                                    }))],
+                                    }))
+                                    .test_support()],
                                 language::text(cx, "palette.footer.run"),
                             ),
+                        ])
+                        .when(forgets, |row| {
+                            row.child(
+                                ui::hint(
+                                    super::keyboard::forget_folder_caps()
+                                        .into_iter()
+                                        .map(ui::kbd),
+                                    language::text(cx, "palette.row.forget_folder"),
+                                )
+                                .debug_selector(|| "palette-forget-hint".into()),
+                            )
+                        })
+                        .children([
                             ui::hint(
                                 ["←", "→"].map(ui::kbd),
                                 language::text(cx, "palette.footer.category"),
@@ -417,10 +484,12 @@ impl Render for PaletteView {
                     )
                     .child(ui::hint(
                         [ui::key_button("palette-close", "esc")
+                            .aria_label(escape_label)
                             .debug_selector(|| "palette-esc".into())
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.press_escape(window, cx)),
-                            )],
+                            )
+                            .test_support()],
                         language::text(cx, "palette.footer.close"),
                     )),
             );
@@ -442,5 +511,13 @@ impl Render for PaletteView {
                 "palette-in",
                 div().flex().max_w_full().max_h_full().child(panel),
             ))
+    }
+}
+
+/// The folder a recent-folder row opens, which its remove button forgets.
+fn recent_folder(action: &PaletteAction) -> Option<std::path::PathBuf> {
+    match action {
+        PaletteAction::OpenFolder(folder) => Some(folder.clone()),
+        _ => None,
     }
 }
