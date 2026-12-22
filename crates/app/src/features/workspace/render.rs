@@ -102,6 +102,48 @@ impl Workspace {
         )
     }
 
+    /// While a terminal pane has the keyboard: a chip in the Host chip's form
+    /// saying whether every key goes to the shell. Pressed (the accent) is
+    /// Terminal first; a click turns it on and off, for every terminal pane,
+    /// until the keyboard leaves the terminals.
+    fn render_terminal_focus_chip(
+        &self,
+        terminal_has_keyboard: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        use gentle_core::terminal_shortcuts::Policy;
+
+        if !terminal_has_keyboard {
+            return None;
+        }
+        let on = crate::shared::terminal_shortcuts::current(cx) == Policy::TerminalFirst;
+        let label = language::text(cx, "workspace.terminal_focus");
+        let tip: SharedString = language::text(cx, "workspace.terminal_focus_tip").into();
+        let color = if on { ui::accent() } else { ui::info() };
+        Some(
+            div()
+                .id("terminal-focus-chip")
+                .role(Role::Button)
+                .aria_label(label.clone())
+                .debug_selector(|| "terminal-focus-chip".into())
+                .flex_none()
+                .cursor_pointer()
+                .hover(|s| s.opacity(0.8))
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|_, _, _, cx| {
+                    let next = match crate::shared::terminal_shortcuts::current(cx) {
+                        Policy::TerminalFirst => Policy::AppFirst,
+                        Policy::AppFirst => Policy::TerminalFirst,
+                    };
+                    crate::shared::terminal_shortcuts::set(next, cx);
+                }))
+                .child(ui::chip(label, color))
+                .test_support()
+                .into_any_element(),
+        )
+    }
+
     /// Something over the window holds the keyboard and the pointer: a
     /// screen, the agents panel, a dialog or sheet, a drag or a browser
     /// popover. `agents_session` is whether the agents panel is open.
@@ -285,6 +327,10 @@ impl Render for Workspace {
         {
             tab.state.set_focused(inside);
         }
+        // The title bar's "all keys" chip follows this (a terminal
+        // pane owns the keys); the keyboard leaving the terminals ends Terminal first.
+        let terminal_has_keyboard = self.terminal_owns_keys();
+        crate::shared::terminal_shortcuts::keyboard_in_terminal(terminal_has_keyboard, cx);
         self.sync_sidebar_cwd(cx);
         self.sync_docked(window, cx);
         let has_files_sidebar = self.sidebar.is_some();
@@ -736,6 +782,10 @@ impl Render for Workspace {
                                     })
                                     // First in this group, which never shrinks: the
                                     // tabs to its left yield before it does.
+                                    // Left of Host, while a terminal pane has the keyboard.
+                                    .children(
+                                        self.render_terminal_focus_chip(terminal_has_keyboard, cx),
+                                    )
                                     .children(self.render_host_chip(cx))
                                     // Tern keeps pane layout in the title bar, so
                                     // panes carry no header: one menu acts on the
@@ -1820,5 +1870,131 @@ pub(super) mod tests {
             !selected_text(&mut cx).is_empty(),
             "a drag on the text selects it"
         );
+    }
+
+    /// The title bar's "all keys" chip: shown while a terminal pane has the
+    /// keyboard, gone when it loses it, which also returns the policy to App
+    /// first; a click turns Terminal first on for every terminal pane, and a
+    /// second click turns it off.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn the_all_keys_chip_follows_the_terminal_focus(cx: &mut TestAppContext) {
+        use super::super::view::tests::workspace_window;
+        use crate::features::workspace::isolated_with_shell;
+        use gentle_core::terminal_shortcuts::Policy;
+
+        const NAME: &str =
+            "features::workspace::render::tests::the_all_keys_chip_follows_the_terminal_focus";
+        if isolated_with_shell(NAME, true) {
+            return;
+        }
+        cx.executor().allow_parking();
+        let (ws, mut cx) = workspace_window(cx);
+        let draw = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            })
+        };
+        let policy = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| crate::shared::terminal_shortcuts::current(cx))
+        };
+        let focus_terminal = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                ws.update(cx, |ws, cx| ws.focus_active(window, cx));
+                let _ = window.draw(cx);
+            })
+        };
+        let focus_frame = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                ws.update(cx, |ws, cx| ws.focus.focus(window, cx));
+                let _ = window.draw(cx);
+            })
+        };
+        cx.update(|window, cx| {
+            crate::platform::shims::install();
+            crate::app::integration::register(cx);
+            crate::shared::terminal_shortcuts::set(Policy::AppFirst, cx);
+            crate::app::bind_keys(cx);
+            for _ in 0..2 {
+                ws.update(cx, |ws, cx| {
+                    ws.open_tab(PaneKind::Terminal, ws.root(), None, None, window, cx)
+                });
+            }
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        let terminals = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                ws.read(cx)
+                    .panes
+                    .values()
+                    .filter(|pane| pane.terminal_view().is_some())
+                    .count()
+            })
+        };
+        assert_eq!(terminals(&mut cx), 2, "two terminal panes are open");
+
+        // The frame's keyboard, with a terminal pane owning every
+        // key: the chip is shown, not pressed (App first).
+        focus_frame(&mut cx);
+        assert_eq!(policy(&mut cx), Policy::AppFirst);
+        draw(&mut cx);
+        assert!(cx.debug_bounds("terminal-focus-chip").is_some());
+
+        // A click on the chip: Terminal first, for both panes.
+        focus_terminal(&mut cx);
+        let chip = cx
+            .debug_bounds("terminal-focus-chip")
+            .expect("the chip while a terminal pane has the keyboard");
+        assert!(chip.size.width > px(0.) && chip.size.height > px(0.));
+        cx.simulate_click(chip.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(policy(&mut cx), Policy::TerminalFirst);
+        draw(&mut cx);
+        let keyboard_on_terminal = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                ws.read(cx).focused_pane().is_some_and(|id| {
+                    ws.read(cx).panes[&id]
+                        .item
+                        .focus
+                        .contains_focused(window, cx)
+                })
+            })
+        };
+        assert!(
+            keyboard_on_terminal(&mut cx),
+            "the click must leave the keyboard on the terminal"
+        );
+        assert!(cx.debug_bounds("terminal-focus-chip").is_some());
+
+        // The keyboard leaves the terminals (a screen opens over the workspace):
+        // the chip goes, and App first.
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.open_palette(Category::Workspaces, window, cx)
+            });
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("terminal-focus-chip").is_none());
+        assert_eq!(policy(&mut cx), Policy::AppFirst);
+        draw(&mut cx);
+        assert!(cx.debug_bounds("terminal-focus-chip").is_none());
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| ws.close_overlay(window, cx));
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+
+        // A second click turns it off again.
+        focus_terminal(&mut cx);
+        let chip = cx.debug_bounds("terminal-focus-chip").unwrap().center();
+        cx.simulate_click(chip, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(policy(&mut cx), Policy::TerminalFirst);
+        let chip = cx.debug_bounds("terminal-focus-chip").unwrap().center();
+        cx.simulate_click(chip, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(policy(&mut cx), Policy::AppFirst);
     }
 }

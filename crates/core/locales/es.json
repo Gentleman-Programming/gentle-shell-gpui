@@ -2210,6 +2210,8 @@
   "workspace.tabs.vertical": "Pestañas verticales",
   "workspace.remote.host_chip": "Host",
   "workspace.remote.host_tip": "Esta máquina acepta conexiones remotas en {}",
+  "workspace.terminal_focus": "todas las teclas",
+  "workspace.terminal_focus_tip": "enviar todas las teclas a la terminal",
   "bots.title": "Bots",
   "bots.on_machine": "Bots · {}",
   "bots.name": "Nombre",
