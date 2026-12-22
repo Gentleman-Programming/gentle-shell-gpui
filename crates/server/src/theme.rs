@@ -10,7 +10,8 @@
 //! [`of_app`] what this machine tells another host (the relay's `theme`).
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use gentle_core::theme::{
     Source, builtin_themes, by_name, chosen_name, css_roles, embedded_gentle, example_themes,
@@ -62,10 +63,31 @@ fn read_theme_dir(dir: &Path, source: Source) -> Vec<Theme> {
     )
 }
 
-/// The installed `gentle-pi`'s root, resolved once: finding the launcher can
+/// The installed `gentle-pi`'s root, and when it was last resolved: a
+/// success forever, a failure for [`ROOT_RETRY`]. Finding the launcher can
 /// spawn a login shell (as the app's `themes::init` does off the main
-/// thread), so never per request.
-static GENTLE_ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
+/// thread), so it is never read per request.
+static GENTLE_ROOT: Mutex<Option<(Instant, Option<PathBuf>)>> = Mutex::new(None);
+
+/// How long a failed root resolve waits before it is tried again, so a
+/// transient failure or a late gentle-pi install heals without a restart
+/// while an absent gentle-pi is not probed per request.
+const ROOT_RETRY: Duration = Duration::from_secs(60);
+
+/// The root at `now`: the cache's when it holds one — a success forever, a
+/// failure within [`ROOT_RETRY`] of when it was tried — else what `read`
+/// says, which restarts the cooldown when it fails again.
+fn gentle_root_at(now: Instant, read: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
+    let mut cache = GENTLE_ROOT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, root)) = cache.as_ref()
+        && (root.is_some() || now.saturating_duration_since(*at) < ROOT_RETRY)
+    {
+        return root.clone();
+    }
+    let root = read();
+    *cache = Some((now, root.clone()));
+    root
+}
 
 /// The app's settings file in `app_dir`, when this machine has the app.
 fn app_settings(app_dir: Option<&Path>) -> Option<PathBuf> {
@@ -96,7 +118,7 @@ fn resolve(app_dir: Option<&Path>, agent: &Path, gentle_root: Option<&Path>) -> 
 
 /// The host's active theme for the phone client.
 pub fn active() -> Theme {
-    let root = GENTLE_ROOT.get_or_init(|| {
+    let root = gentle_root_at(Instant::now(), || {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         pi_rpc::resolve_backend(&home)
             .ok()
@@ -195,6 +217,26 @@ fn vars_of(theme: &Theme) -> serde_json::Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_failed_root_is_read_again_after_the_cooldown_and_a_success_never() {
+        GENTLE_ROOT.lock().unwrap().take();
+        let t0 = Instant::now();
+        assert_eq!(gentle_root_at(t0, || None), None);
+        assert_eq!(
+            gentle_root_at(t0 + ROOT_RETRY / 2, || Some(PathBuf::from("/late"))),
+            None
+        );
+        assert_eq!(
+            gentle_root_at(t0 + ROOT_RETRY, || Some(PathBuf::from("/late"))),
+            Some(PathBuf::from("/late"))
+        );
+        assert_eq!(
+            gentle_root_at(t0 + 10 * ROOT_RETRY, || None),
+            Some(PathBuf::from("/late"))
+        );
+        GENTLE_ROOT.lock().unwrap().take();
+    }
+
     use super::*;
     use serde_json::json;
 
